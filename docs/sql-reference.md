@@ -1645,8 +1645,12 @@ length, and takes none of the other options; its stream layout is in the wire pr
 specification, section 12.4. Export takes a table (optionally with a column list) or a `(query)`;
 the query form is `TO STDOUT` only and runs like any `SELECT` of the session: with the caller's
 privileges and row policies, under its `SET` variables and time zone, and resolving unqualified
-names through its `search_path`. Load takes a table only. A load larger than `--copy-max-bytes` is
-refused rather than buffered without bound. Columns a load leaves out take their defaults. Loading
+names through its `search_path`. Load takes a table only. An unqualified table name, in either
+direction, resolves like any other in the session: a temporary table first, then the `search_path`
+in order, and the privilege check is on the table it reaches. A load larger than `--copy-max-bytes`
+is refused rather than buffered without bound. Columns a load leaves out take their defaults, and a
+load runs as an `INSERT` of the session would: a default or a trigger sees the role it acts as, its
+`SET` variables, `search_path`, time zone and block start time. Loading
 into a partitioned table sends each row
 to its partition, and a row no partition accepts refuses the whole load; loading into a partition
 refuses a row outside its bound.

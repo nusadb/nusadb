@@ -572,6 +572,67 @@ pub fn copy_from_bytes_in(
     run_copy_from(copy, data, engine, txn)
 }
 
+/// [`copy_from_bytes_in`] under a connection's session: its user and `SET` variables.
+///
+/// A column default, a trigger and anything else the load evaluates then see the role that issued
+/// it, its zone, `search_path`, block start and `current_setting` values, as they would in an
+/// `INSERT`. COPY runs outside the ordinary statement pipeline, on a thread that may last have run
+/// another connection's statement, so nothing else pins them.
+///
+/// # Errors
+/// As [`copy_from_bytes_in`]. The caller owns rollback on error.
+#[allow(
+    clippy::implicit_hasher,
+    reason = "the wire server's per-connection GUC store is a default-hasher HashMap"
+)]
+pub fn copy_from_bytes_with_settings_in(
+    engine: &dyn StorageEngine,
+    copy: &ast::Copy,
+    data: &[u8],
+    user: &str,
+    settings: &HashMap<String, String>,
+    txn: nusadb_core::TxnId,
+) -> Result<usize, Error> {
+    session_ctx::set_session_user_with_settings(user, settings);
+    run_copy_from(copy, data, engine, txn)
+}
+
+/// Resolve the table an unqualified table-form `COPY` names under a connection's session.
+///
+/// It resolves as in any other statement: the session's temporary table first, then the
+/// `search_path` in order. The schema is written into `copy`, so the access check and the transfer
+/// that follow it are about the same table. A name found nowhere, or a `copy` already qualified,
+/// stays as it is.
+///
+/// # Errors
+/// Propagates storage errors.
+#[allow(
+    clippy::implicit_hasher,
+    reason = "the wire server's per-connection GUC store is a default-hasher HashMap"
+)]
+pub fn resolve_copy_table(
+    engine: &dyn StorageEngine,
+    copy: &mut ast::Copy,
+    settings: &HashMap<String, String>,
+    txn: nusadb_core::TxnId,
+) -> Result<(), Error> {
+    if copy.query.is_some() || copy.schema.is_some() {
+        return Ok(());
+    }
+    let temp = settings.get(crate::CONNECTION_TEMP_SCHEMA_SETTING).cloned();
+    let path = crate::search_path_schemas(settings.get("search_path").map(String::as_str));
+    for schema in temp.into_iter().chain(path) {
+        if engine
+            .lookup_table_as_of_in(txn, &schema, &copy.table)?
+            .is_some()
+        {
+            copy.schema = Some(schema);
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// `COPY <table> TO STDOUT` within a caller-owned transaction — the read-only counterpart of
 /// [`copy_from_in`]. Text and CSV only; [`copy_to_bytes_in`] serves every format.
 ///

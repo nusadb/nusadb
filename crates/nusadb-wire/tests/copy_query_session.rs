@@ -1,6 +1,7 @@
-//! `COPY (<query>) TO STDOUT` over a connection runs its query under the connection's session: its
-//! time zone, its other settings, the block's start time and the role it acts as, for the plan and
-//! for the run alike. COPY is rendered on a blocking worker that other connections use too.
+//! `COPY` over a connection runs under the connection's session: its time zone, its other settings,
+//! the block's start time and the role it acts as, for the plan and for the run alike. A table form
+//! finds its table the way any statement of the session would. COPY runs on a blocking worker that
+//! other connections use too.
 
 #![allow(
     clippy::unwrap_used,
@@ -77,6 +78,34 @@ async fn run(conn: &mut Conn, sql: &str) -> Result<String, String> {
         }
     }
     refused.map_or(Ok(out), Err)
+}
+
+/// Run a `COPY ... FROM STDIN`, sending `data`, and return its command tag or the SQLSTATE of its
+/// error.
+async fn copy_in(conn: &mut Conn, sql: &str, data: &str) -> Result<String, String> {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut tag = String::new();
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::CopyInResponse { .. } => {
+                let data = data.as_bytes().to_vec();
+                send(conn, FrontendMessage::CopyData { data }).await;
+                send(conn, FrontendMessage::CopyDone).await;
+            },
+            BackendMessage::CommandComplete { tag: done } => tag = done,
+            BackendMessage::Error { code, .. } => refused = Some(code),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.map_or(Ok(tag), Err)
 }
 
 /// Run `sql` and expect it to succeed.
@@ -294,4 +323,237 @@ async fn concurrent_copies_keep_their_own_user_and_zone() {
     for task in tasks {
         task.await.unwrap();
     }
+}
+
+/// Two tables `t`, in `a` and in `public`, and a role that reads only `public.t`.
+async fn path_fixture() -> (Arc<dyn StorageEngine>, Conn) {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut root = open(&engine, "nusadb-root").await;
+    for sql in [
+        "CREATE SCHEMA a",
+        "CREATE TABLE public.t (v TEXT)",
+        "CREATE TABLE a.t (v TEXT)",
+        "INSERT INTO public.t VALUES ('public')",
+        "INSERT INTO a.t VALUES ('a')",
+        "CREATE ROLE clerk LOGIN",
+        "GRANT SELECT, INSERT ON public.t TO clerk",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    (engine, root)
+}
+
+#[tokio::test]
+async fn copy_table_follows_the_search_path() {
+    let (_engine, mut conn) = path_fixture().await;
+    assert_eq!(ok(&mut conn, "COPY t TO STDOUT").await, "public\n");
+    ok(&mut conn, "SET search_path = a, public").await;
+    assert_eq!(ok(&mut conn, "COPY t TO STDOUT").await, "a\n");
+    copy_in(&mut conn, "COPY t FROM STDIN", "loaded\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&mut conn, "SELECT v FROM a.t ORDER BY v").await,
+        "a\nloaded\n"
+    );
+    assert_eq!(ok(&mut conn, "SELECT v FROM public.t").await, "public\n");
+    assert_eq!(ok(&mut conn, "COPY public.t TO STDOUT").await, "public\n");
+    ok(&mut conn, "SET search_path = public, a").await;
+    assert_eq!(ok(&mut conn, "COPY t TO STDOUT").await, "public\n");
+    // A table only the later schema has.
+    ok(&mut conn, "CREATE TABLE a.only_a (v TEXT)").await;
+    ok(&mut conn, "SET search_path = a").await;
+    assert_eq!(ok(&mut conn, "COPY only_a TO STDOUT").await, "");
+    ok(&mut conn, "SET search_path = public").await;
+    assert_eq!(
+        run(&mut conn, "COPY only_a TO STDOUT").await.unwrap_err(),
+        "42P01"
+    );
+}
+
+#[tokio::test]
+async fn copy_table_is_checked_against_the_table_the_path_reaches() {
+    let (engine, _root) = path_fixture().await;
+    let mut clerk = open(&engine, "clerk").await;
+    assert_eq!(ok(&mut clerk, "COPY t TO STDOUT").await, "public\n");
+    ok(&mut clerk, "SET search_path = a, public").await;
+    assert_eq!(
+        run(&mut clerk, "COPY t TO STDOUT").await.unwrap_err(),
+        "42501"
+    );
+    assert_eq!(
+        copy_in(&mut clerk, "COPY t FROM STDIN", "x\n")
+            .await
+            .unwrap_err(),
+        "42501"
+    );
+    assert_eq!(
+        ok(&mut clerk, "COPY public.t TO STDOUT").await,
+        "public\n",
+        "a qualified name is not walked"
+    );
+}
+
+#[tokio::test]
+async fn copy_table_a_role_owns_does_not_open_the_same_name_elsewhere() {
+    let (engine, mut root) = path_fixture().await;
+    ok(&mut root, "CREATE SCHEMA mine").await;
+    ok(&mut root, "GRANT CREATE ON SCHEMA mine TO clerk").await;
+    let mut clerk = open(&engine, "clerk").await;
+    ok(&mut clerk, "CREATE TABLE mine.t (v TEXT)").await;
+    ok(&mut clerk, "INSERT INTO mine.t VALUES ('mine')").await;
+    ok(&mut clerk, "SET search_path = mine, a").await;
+    assert_eq!(ok(&mut clerk, "COPY t TO STDOUT").await, "mine\n");
+    ok(&mut clerk, "SET search_path = a, mine").await;
+    assert_eq!(
+        run(&mut clerk, "COPY t TO STDOUT").await.unwrap_err(),
+        "42501"
+    );
+}
+
+#[tokio::test]
+async fn copy_table_sees_a_temporary_table_first() {
+    let (_engine, mut conn) = path_fixture().await;
+    ok(&mut conn, "CREATE TEMP TABLE t (v TEXT)").await;
+    ok(&mut conn, "INSERT INTO t VALUES ('temp')").await;
+    assert_eq!(ok(&mut conn, "COPY t TO STDOUT").await, "temp\n");
+    copy_in(&mut conn, "COPY t FROM STDIN", "loaded\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&mut conn, "SELECT v FROM t ORDER BY v").await,
+        "loaded\ntemp\n"
+    );
+    assert_eq!(ok(&mut conn, "SELECT v FROM public.t").await, "public\n");
+    assert_eq!(ok(&mut conn, "COPY public.t TO STDOUT").await, "public\n");
+}
+
+#[tokio::test]
+async fn copy_table_sees_a_table_of_its_own_block() {
+    let (_engine, mut conn) = path_fixture().await;
+    ok(&mut conn, "SET search_path = a, public").await;
+    ok(&mut conn, "BEGIN").await;
+    ok(&mut conn, "CREATE TABLE a.fresh (v TEXT)").await;
+    copy_in(&mut conn, "COPY fresh FROM STDIN", "x\n")
+        .await
+        .unwrap();
+    assert_eq!(ok(&mut conn, "COPY fresh TO STDOUT").await, "x\n");
+    ok(&mut conn, "ROLLBACK").await;
+}
+
+/// `d`'s defaults report the session a row was written under.
+async fn session_defaults(conn: &mut Conn) {
+    ok(
+        conn,
+        "CREATE TABLE d (\
+           id INT, \
+           who TEXT DEFAULT current_user, \
+           app TEXT DEFAULT current_setting('app.mark'), \
+           sch TEXT DEFAULT current_schema, \
+           at TIMESTAMPTZ DEFAULT now())",
+    )
+    .await;
+    ok(conn, "CREATE ROLE clerk LOGIN").await;
+    ok(conn, "GRANT SELECT, INSERT ON d TO clerk").await;
+    ok(conn, "CREATE SCHEMA a").await;
+}
+
+#[tokio::test]
+async fn copy_from_evaluates_defaults_as_the_session() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut root = open(&engine, "nusadb-root").await;
+    session_defaults(&mut root).await;
+    let mut clerk = open(&engine, "clerk").await;
+    ok(&mut clerk, "SET app.mark = 'loaded'").await;
+    ok(&mut clerk, "SET search_path = a, public").await;
+    ok(&mut clerk, "SET TIME ZONE '+07'").await;
+    copy_in(&mut clerk, "COPY d (id) FROM STDIN", "1\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&mut root, "SELECT who, app, sch FROM d").await,
+        "clerk\tloaded\ta\n"
+    );
+    // The same defaults, written by an INSERT of the same session, agree.
+    ok(&mut clerk, "INSERT INTO d (id) VALUES (2)").await;
+    assert_eq!(
+        ok(&mut root, "SELECT DISTINCT who, app, sch FROM d").await,
+        "clerk\tloaded\ta\n"
+    );
+}
+
+#[tokio::test]
+async fn copy_from_runs_as_the_role_the_session_acts_as() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut root = open(&engine, "nusadb-root").await;
+    session_defaults(&mut root).await;
+    ok(&mut root, "SET app.mark = 'x'").await;
+    ok(&mut root, "SET ROLE clerk").await;
+    copy_in(&mut root, "COPY d (id) FROM STDIN", "1\n")
+        .await
+        .unwrap();
+    ok(&mut root, "RESET ROLE").await;
+    assert_eq!(ok(&mut root, "SELECT who FROM d").await, "clerk\n");
+}
+
+#[tokio::test]
+async fn copy_from_fires_triggers_as_the_session() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut root = open(&engine, "nusadb-root").await;
+    for sql in [
+        "CREATE TABLE t (id INT, who TEXT)",
+        "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN NEW.who := current_user; RETURN NEW; END $$",
+        "CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp()",
+        "CREATE ROLE clerk LOGIN",
+        "GRANT SELECT, INSERT ON t TO clerk",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut clerk = open(&engine, "clerk").await;
+    copy_in(&mut clerk, "COPY t (id) FROM STDIN", "1\n")
+        .await
+        .unwrap();
+    assert_eq!(ok(&mut root, "SELECT who FROM t").await, "clerk\n");
+}
+
+#[tokio::test]
+async fn copy_from_stays_refused_under_row_level_security() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut root = open(&engine, "nusadb-root").await;
+    for sql in [
+        "CREATE TABLE r (id INT, who TEXT DEFAULT current_user)",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY mine ON r FOR ALL USING (who = current_user) \
+         WITH CHECK (who = current_user)",
+        "CREATE ROLE clerk LOGIN",
+        "GRANT SELECT, INSERT ON r TO clerk",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut clerk = open(&engine, "clerk").await;
+    assert_eq!(
+        copy_in(&mut clerk, "COPY r (id) FROM STDIN", "1\n")
+            .await
+            .unwrap_err(),
+        "42501"
+    );
+    assert_eq!(ok(&mut root, "SELECT count(*) FROM r").await, "0\n");
+}
+
+#[tokio::test]
+async fn copy_from_in_a_block_sees_the_start_of_the_block() {
+    let (_engine, mut conn) = path_fixture().await;
+    ok(
+        &mut conn,
+        "CREATE TABLE stamped (id INT, at TIMESTAMPTZ DEFAULT now())",
+    )
+    .await;
+    ok(&mut conn, "BEGIN").await;
+    let started = ok(&mut conn, "SELECT now()").await;
+    copy_in(&mut conn, "COPY stamped (id) FROM STDIN", "1\n")
+        .await
+        .unwrap();
+    assert_eq!(ok(&mut conn, "SELECT at FROM stamped").await, started);
+    ok(&mut conn, "ROLLBACK").await;
 }

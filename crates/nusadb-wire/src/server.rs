@@ -986,20 +986,26 @@ where
                     // The gate opens a short read transaction; while the engine holds new
                     // transactions back for a checkpoint, take it on the blocking pool rather
                     // than parking this reactor thread.
-                    let gate = if copy.query.is_some() || matches!(txn_state, TxnState::Failed { .. })
-                    {
-                        None
-                    } else if engine.admission_paused() {
-                        let (engine, copy, actor) =
-                            (Arc::clone(&engine), copy.clone(), copy_actor.clone());
-                        tokio::task::spawn_blocking(move || {
-                            copy_rls_block(engine.as_ref(), &copy, &actor, copy.direction, copy_txn)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Some("could not verify access for COPY".to_owned()))
-                    } else {
-                        copy_rls_block(engine.as_ref(), &copy, &copy_actor, copy.direction, copy_txn)
-                    };
+                    let mut snapshot = settings_snapshot(&settings, &database);
+                    stamp_transaction_state(&mut snapshot, *txn_state);
+                    let (copy, gate) =
+                        if copy.query.is_some() || matches!(txn_state, TxnState::Failed { .. }) {
+                            (copy, None)
+                        } else if engine.admission_paused() {
+                            let (engine, actor, session) =
+                                (Arc::clone(&engine), copy_actor.clone(), snapshot.clone());
+                            let fallback = copy.clone();
+                            tokio::task::spawn_blocking(move || {
+                                copy_rls_block(engine.as_ref(), copy, &session, &actor, copy_txn)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                let denied = "could not verify access for COPY".to_owned();
+                                (fallback, Some(denied))
+                            })
+                        } else {
+                            copy_rls_block(engine.as_ref(), copy, &snapshot, &copy_actor, copy_txn)
+                        };
                     let outcome = if matches!(txn_state, TxnState::Failed { .. }) {
                         Err((
                             "current transaction is aborted, commands ignored until end of \
@@ -1022,17 +1028,13 @@ where
                                     &mut shutdown,
                                     copy_from_max_bytes,
                                     &copy_actor,
-                                    settings_snapshot(&settings, &database)
-                                        .get("timezone")
-                                        .cloned(),
-                                    txn_state.open_block(),
+                                    snapshot,
+                                    txn_state.open_txn(),
                                     &stores.in_flight,
                                 )
                                 .await?
                             },
                             nusadb_sql::ast::CopyDirection::To => {
-                                let mut snapshot = settings_snapshot(&settings, &database);
-                                stamp_transaction_state(&mut snapshot, *txn_state);
                                 handle_copy_out(
                                     &mut conn,
                                     &engine,
@@ -1810,14 +1812,13 @@ async fn handle_copy_in<S>(
     shutdown: &mut Option<watch::Receiver<bool>>,
     max_bytes: Option<usize>,
     actor: &str,
-    timezone: Option<String>,
-    open_block: Option<(TxnId, i64)>,
+    settings: HashMap<String, String>,
+    open_txn: Option<TxnId>,
     in_flight: &InFlight,
 ) -> io::Result<Result<usize, Failure>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let open_txn = open_block.map(|(txn, _)| txn);
     let columns = copy_in_column_count(engine, &copy, open_txn, in_flight).await;
     let format = copy_wire_format(&copy);
     conn.write_frame(&BackendMessage::CopyInResponse { format, columns }.encode()?)
@@ -1885,11 +1886,6 @@ where
     let in_flight = in_flight.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _busy = in_flight.enter();
-        // COPY runs outside the ordinary statement pipeline, so pin the session zone here —
-        // a `timestamptz` field with no explicit offset is read as session-local wall time.
-        nusadb_sql::pin_statement_timezone(timezone.as_deref());
-        // ... and the block's start time, which a column DEFAULT `now()` reports.
-        nusadb_sql::pin_transaction_start(open_block);
         // The access check runs in the SAME transaction as the load, so a REVOKE that lands after
         // the pre-upload fast-fail check still bites — there is no window between "allowed" and
         // "written" for a concurrent change to slip through. Inside a transaction block that is
@@ -1910,8 +1906,16 @@ where
         }
         // A load failure — a value the column type rejects (`22P02`), a duplicate key (`23505`),
         // and so on — carries its own SQLSTATE, so the client sees the real class rather than the
-        // generic internal-error code.
-        match nusadb_sql::copy_from_bytes_in(engine.as_ref(), &copy, &data, txn) {
+        // generic internal-error code. The load pins the session itself: a column default and a
+        // trigger see the role, zone, `search_path` and block start of the connection.
+        match nusadb_sql::copy_from_bytes_with_settings_in(
+            engine.as_ref(),
+            &copy,
+            &data,
+            &actor,
+            &settings,
+            txn,
+        ) {
             Ok(count) if !owned => Ok(count),
             Ok(count) => match deferred::commit(engine.as_ref(), txn) {
                 Ok(()) => Ok(count),
@@ -2675,27 +2679,37 @@ where
 /// `COPY` does not pass through the RLS-aware analyzer, so — like writes and joins over an RLS table
 /// — it fails closed rather than read or write rows a policy would restrict. The reserved
 /// `nusadb_*` namespace is likewise refused here, or COPY would be the one remaining path a user
-/// could read or rewrite the policy/RLS catalogs through. Returns an error message to relay, or
-/// `None` to proceed. If the RLS flag cannot be read, it fails closed.
+/// could read or rewrite the policy/RLS catalogs through. If the RLS flag cannot be read, it fails
+/// closed.
+///
+/// Returns `copy` naming the schema its table resolved to under `settings`, so what was checked
+/// here is what the transfer touches, and an error message to relay, or `None` to proceed.
 fn copy_rls_block(
     engine: &dyn StorageEngine,
-    copy: &nusadb_sql::ast::Copy,
+    mut copy: nusadb_sql::ast::Copy,
+    settings: &HashMap<String, String>,
     user: &str,
-    direction: nusadb_sql::ast::CopyDirection,
     open_txn: Option<nusadb_core::TxnId>,
-) -> Option<String> {
+) -> (nusadb_sql::ast::Copy, Option<String>) {
+    let check = |copy: &mut nusadb_sql::ast::Copy, txn| {
+        if nusadb_sql::resolve_copy_table(engine, copy, settings, txn).is_err() {
+            return Some("could not verify access for COPY".to_owned());
+        }
+        copy_access_verdict(engine, txn, copy, user, copy.direction)
+    };
     // Inside a transaction block, check under the block's own transaction: the table, its owner
     // and its grants may have been created there and not committed yet.
     if let Some(txn) = open_txn {
-        return copy_access_verdict(engine, txn, copy, user, direction);
+        let verdict = check(&mut copy, txn);
+        return (copy, verdict);
     }
     let Ok(txn) = engine.begin(IsolationLevel::default()) else {
-        return Some("could not verify access for COPY".to_owned());
+        return (copy, Some("could not verify access for COPY".to_owned()));
     };
     let _unwind = RollbackOnUnwind::new(engine, txn);
-    let verdict = copy_access_verdict(engine, txn, copy, user, direction);
+    let verdict = check(&mut copy, txn);
     let _ = deferred::rollback(engine, txn);
-    verdict
+    (copy, verdict)
 }
 
 /// The access decision for a `COPY`, evaluated under `txn`. Split out so the transaction is closed
@@ -2732,8 +2746,8 @@ fn copy_access_verdict(
         nusadb_sql::ast::CopyDirection::From => nusadb_sql::ast::Privilege::Insert,
     };
     // The privilege catalog keys tables by canonical `schema.name`, so this has to name the exact
-    // object the load will resolve: a qualifier when the statement carried one, the default
-    // namespace when it did not — which is also what `lookup_copy_table` does.
+    // object the load will resolve: the schema the session's lookup found, or the default namespace
+    // when it found none, which is also what `lookup_copy_table` does.
     let object = match &copy.schema {
         Some(schema) => format!("{schema}.{table}"),
         // A dot already inside an unqualified name — a flat `information_schema.x`, or a quoted

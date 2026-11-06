@@ -2520,9 +2520,10 @@ fn resolve_arbiter(
 
 /// Resolve the table a `COPY` names.
 ///
-/// An explicit qualifier resolves in exactly that schema. Without one the lookup is left as it was
-/// — the public namespace — rather than quietly gaining a search-path walk that this path has no
-/// session to perform.
+/// An explicit qualifier resolves in exactly that schema. A connection's `COPY` carries one by the
+/// time it gets here: [`resolve_copy_table`](super::resolve_copy_table) walks the session's temporary
+/// schema and `search_path` first. Without one the lookup is the default namespace, for a caller
+/// with no session.
 ///
 /// The wire layer's access check keys the privilege catalog by the same rule, and must keep doing
 /// so: a check that drops the qualifier is asking about a different table than the one loaded.
