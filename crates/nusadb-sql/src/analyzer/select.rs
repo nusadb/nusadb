@@ -1403,6 +1403,16 @@ fn join_equality_predicate(
                     "join column `{name}` is not present on the right side"
                 ))
             })?;
+        // The join compares both copies and its output merges them, so each side is read.
+        let right_scoped = scope.get(left_width + right_pos);
+        for side in std::iter::once(left_col).chain(right_scoped) {
+            if !side.select_granted {
+                return Err(Error::PermissionDenied(format!(
+                    "SELECT on column `{name}` of table `{}`",
+                    side.qualifier
+                )));
+            }
+        }
         // Compare physical types so a `VARCHAR(n)` USING/NATURAL-join column matches a `TEXT`
         // (or differently-sized character) column on the other side.
         let left_ty = left_col.def.ty.physical();

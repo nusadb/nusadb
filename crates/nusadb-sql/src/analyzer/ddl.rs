@@ -41,6 +41,8 @@ pub(super) fn analyze_create_table(
             .ok_or_else(|| Error::TableNotFound {
                 name: source.clone(),
             })?;
+        // Copying a table's definition reads all of it, so a grant on some columns does not reach.
+        super::dcl::require_table_privilege(catalog, &src, ast::Privilege::Select)?;
         let mut merged: Vec<ast::ColumnDef> = src
             .columns
             .iter()

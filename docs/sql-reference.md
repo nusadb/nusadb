@@ -548,7 +548,9 @@ CREATE TABLE recent AS SELECT * FROM orders WHERE total > 100;
 DROP TABLE IF EXISTS recent;
 ```
 
-The bare `LIKE` copies columns with their types, widths and `NOT NULL`. The options add more:
+`LIKE` needs `SELECT` on the whole source table: a grant on some of its columns is not enough, since
+the copy reads the definition of every column. The bare `LIKE` copies columns with their types,
+widths and `NOT NULL`. The options add more:
 `INCLUDING DEFAULTS` (a `SERIAL` column's default keeps drawing from the source's sequence),
 `INCLUDING CONSTRAINTS` (user `CHECK`s), `INCLUDING INDEXES` (primary key, unique constraints and
 secondary indexes, renamed onto the new table), `INCLUDING IDENTITY` (with a fresh sequence),
@@ -1713,6 +1715,8 @@ SELECT email, nick FROM customers JOIN profiles USING (id);
 ```
 
 Join types: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL`, `LATERAL`, and `USING (...)`.
+`USING` and `NATURAL` read each column they join on from both sides, so a role needs `SELECT` on it
+in both tables, however the output is used.
 Subqueries may be scalar, `IN` / `NOT IN`, `EXISTS`, quantified (`ANY` / `SOME` / `ALL`), correlated,
 and used in `FROM` as a derived table. `IN (subquery)` and a quantified comparison require the same
 type on both sides (`BIGINT` against `BIGINT`, `NUMERIC(12,2)` against `NUMERIC(12,2)`); cast when
