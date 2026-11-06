@@ -1503,11 +1503,8 @@ trigger, sequence, type or domain, `42883` for a function or procedure and `3F00
 `IS NULL` or `IS ''` removes a comment, and setting one again replaces it. A materialized view
 has one comment: `COMMENT ON TABLE` and `COMMENT ON MATERIALIZED VIEW` write the same one.
 
-Commenting on an object needs its owner or a superuser. Tables (and their columns, constraints,
-indexes and triggers), materialized views and schemas record an owner, and commenting on them
-follows the same rule as dropping them. Plain views and sequences read as owned by the bootstrap
-superuser, and functions, procedures, types and domains record no owner, so only a superuser
-comments on those, even where another role may drop them. Nobody
+Commenting on an object needs its owner or a superuser, the same rule as dropping it (see
+[Access control](#access-control)). A column, constraint, index or trigger follows its table. Nobody
 comments on another session's temporary objects.
 
 Function and procedure names are unique, so the name alone identifies one. An argument list, when
@@ -2965,6 +2962,23 @@ PUBLIC` restores the default. Temporary tables need no grant. `CREATE INDEX` nee
 table and `CREATE TRIGGER` the `TRIGGER` privilege on it. `CREATE SCHEMA` and `CREATE DATABASE` need
 the `CREATEDB` role attribute. `USAGE` on a schema can be granted and revoked but is not checked
 when a name is looked up.
+
+The role that creates a table, view, materialized view, sequence, function, procedure, type or
+domain owns it, and so does every member of that role. Replacing, changing or removing an object is
+its owner's right, or a superuser's, and no grant confers it: `CREATE OR REPLACE`, `DROP`, `ALTER`,
+`COMMENT ON`, `REFRESH MATERIALIZED VIEW`, `REINDEX`, and on a table its indexes and triggers
+(`CREATE INDEX`, `DROP INDEX`, `DROP TRIGGER`, `ALTER TRIGGER`). Anyone else is refused with `42501`.
+`CREATE OR REPLACE TRIGGER` needs the `TRIGGER` privilege, on a view as on a table.
+
+`CREATE OR REPLACE` keeps the object's owner and its grants, whoever runs it. It replaces only an
+object of its own kind: a table or a materialized view under the name of an `OR REPLACE VIEW` is
+refused with `42809` for its owner and `42501` for anyone else, and `DROP VIEW` never takes a table.
+A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
+its owner, and a dropped object takes its grants with it.
+
+An object created by a release that recorded no owner for its kind (a view, a sequence, a function,
+a procedure, a type or a domain) reads as owned by the bootstrap superuser, so only a superuser may
+replace, change or remove it until it is dropped and created again by the role that should own it.
 
 Row-level security restricts which rows a role sees or may write:
 

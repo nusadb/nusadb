@@ -160,6 +160,7 @@ mod lock_skip;
 mod move_skip;
 mod object_schema;
 pub mod ops;
+mod ownership;
 mod partition;
 mod partition_index;
 mod procedure;
@@ -3192,7 +3193,10 @@ fn dispatch_plan(
         PhysicalPlan::DropTable(p) => run_drop_table(&p, engine, txn),
         PhysicalPlan::CreateMaterializedView(p) => run_create_materialized_view(p, engine, txn),
         PhysicalPlan::CreateView(p) => run_create_view(&p, engine, txn),
-        PhysicalPlan::DropView(p) => run_drop_view(&p, engine, txn),
+        PhysicalPlan::DropView(p) => {
+            check_drop_view(&p, engine, txn)?;
+            run_drop_view(&p, engine, txn)
+        },
         PhysicalPlan::CreateEnum(p) => run_create_enum(&p, engine, txn),
         PhysicalPlan::DropType(p) => run_drop_type(&p, engine, txn),
         PhysicalPlan::CreateComposite(p) => run_create_composite(&p, engine, txn),
@@ -3268,7 +3272,12 @@ fn dispatch_plan(
         PhysicalPlan::CreateExtension { .. } => Ok(ExecutionResult::ExtensionCreated),
         PhysicalPlan::CreateSequence(p) => run_create_sequence(&p, engine, txn),
         PhysicalPlan::AlterSequence(p) => run_alter_sequence(&p, engine, txn),
-        PhysicalPlan::DropSequence(p) => run_drop_sequence(&p, engine, txn),
+        PhysicalPlan::DropSequence(p) => {
+            if engine.lookup_sequence(&p.name)?.is_some() {
+                ownership::require(engine, txn, ast::ObjectKind::Sequence, &p.name, "drop")?;
+            }
+            run_drop_sequence(&p, engine, txn)
+        },
         PhysicalPlan::CreateIndex(p) => run_create_index(&p, engine, txn),
         PhysicalPlan::DropIndex(p) => run_drop_index(&p, engine, txn),
         PhysicalPlan::SetOperation(p) => run_set_operation(&p, engine, txn),
@@ -6163,9 +6172,44 @@ fn replace_rows(
 /// Monotonic id for refresh spill file names (process-local uniqueness; not persisted).
 static REFRESH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// What `CREATE OR REPLACE` finds under the catalog key `name`, whose own kind is defined in
+/// `catalog` (`kind` names it in a message). Returns the owner of the object it replaces, or `None`
+/// when the name is free.
+///
+/// A plain view and a materialized view share the table namespace, so the name may hold a relation
+/// of another kind. Like the object it would have replaced, that one needs its owner: a stranger is
+/// told `42501`, its owner `42809`.
+///
+/// # Errors
+/// [`Error::PermissionDenied`] when the session does not own the relation under the name;
+/// [`Error::WrongObjectType`] when that relation is not of the kind `catalog` holds.
+fn replace_target_owner(
+    name: &str,
+    catalog: &str,
+    kind: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<String>, Error> {
+    let (schema, bare) = ownership::relation_of(name);
+    let found = load_view_def(engine, txn, catalog, name)?.is_some();
+    let exists = found
+        || load_view_def(engine, txn, VIEW_CATALOG, name)?.is_some()
+        || load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some()
+        || engine.lookup_table_as_of_in(txn, schema, bare)?.is_some();
+    if !exists {
+        return Ok(None);
+    }
+    let object = format!("{schema}.{bare}");
+    ownership::require(engine, txn, ast::ObjectKind::Table, &object, "replace")?;
+    if !found {
+        return Err(Error::WrongObjectType(format!("\"{name}\" is not {kind}")));
+    }
+    crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &object).map(Some)
+}
+
 /// `CREATE MATERIALIZED VIEW`: run the body once and store its rows in a backing table named
 /// after the view, so reads are ordinary table scans, and record its defining SQL so it can be
-/// refreshed. `OR REPLACE` drops an existing same-named table first; otherwise a name clash errors.
+/// refreshed. `OR REPLACE` replaces an existing materialized view; otherwise a name clash errors.
 fn run_create_materialized_view(
     p: PhysicalMaterializedView,
     engine: &dyn StorageEngine,
@@ -6178,6 +6222,13 @@ fn run_create_materialized_view(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewCreated);
     }
+    // `OR REPLACE` replaces a materialized view, keeping its owner and grants. Any other relation of
+    // the name stays: it is refused, after the same ownership check a real replacement passes.
+    let replaced_owner = if p.or_replace {
+        replace_target_owner(&p.name, MATVIEW_CATALOG, "a materialized view", engine, txn)?
+    } else {
+        None
+    };
     match engine.lookup_table_as_of(txn, &p.name)? {
         Some(existing) if p.or_replace => engine.drop_table(txn, existing.id)?,
         Some(_) if p.if_not_exists => {
@@ -6201,13 +6252,14 @@ fn run_create_materialized_view(
             .collect(),
     };
     let table_id = engine.create_table(txn, &def)?;
-    // Own the backing table under the creator, like every other table-creating path.
+    // Own the backing table under the creator, like every other table-creating path; a replacement
+    // stays with the owner of what it replaced.
     crate::rbac::set_owner(
         engine,
         txn,
         crate::ast::ObjectKind::Table,
         &format!("{}.{}", def.schema, def.name),
-        &session_ctx::current_user(),
+        &replaced_owner.unwrap_or_else(session_ctx::current_user),
     )?;
     // The backing table is new, so the body cannot read it: stream the rows straight in.
     let schema: Vec<ColumnType> = p.columns.iter().map(|(_, ty)| *ty).collect();
@@ -6380,6 +6432,13 @@ fn run_create_view(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);
     }
+    if !p.or_replace
+        || replace_target_owner(&p.name, VIEW_CATALOG, "a view", engine, txn)?.is_none()
+    {
+        let (schema, bare) = ownership::relation_of(&p.name);
+        let object = format!("{schema}.{bare}");
+        ownership::record(engine, txn, ast::ObjectKind::Table, &object)?;
+    }
     store_view_def(engine, txn, VIEW_CATALOG, &p.name, &p.definition_sql)?;
     // Which schema the key is in, for a key the name alone cannot say it of.
     object_schema::record(engine, txn, object_schema::VIEW, &p.name, &p.schema)?;
@@ -6434,6 +6493,7 @@ fn run_refresh_materialized_view(
         .ok_or_else(|| Error::TableNotFound {
             name: name.to_owned(),
         })?;
+    ownership::require_relation(engine, txn, &table.schema, &table.name, "refresh")?;
     // Re-analyze and re-plan the stored SELECT against the current catalog, then run it.
     let logical = crate::analyze(crate::parse(&def_sql)?, &ExecCatalog::new(engine, txn))?;
     let PhysicalPlan::Select(op, _) = crate::plan(logical) else {
@@ -6474,6 +6534,27 @@ fn run_refresh_materialized_view(
     Ok(ExecutionResult::MaterializedViewRefreshed(count))
 }
 
+/// Whether the session may drop what the name in `p` holds: a view or a materialized view (a table
+/// is `42809`, whoever asks) it owns.
+///
+/// Only the statement a session wrote is checked. A `CASCADE` from a table or a schema drops the
+/// dependent views through [`run_drop_view`] on that owner's authority, whoever owns them.
+fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    let (schema, name) = ownership::relation_of(&p.name);
+    let matview = load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
+    let view = load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some();
+    if !matview && !view {
+        if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
+            return Err(Error::WrongObjectType(format!(
+                "\"{}\" is not a view",
+                p.name
+            )));
+        }
+        return Ok(());
+    }
+    ownership::require_relation(engine, txn, schema, name, "drop")
+}
+
 /// `DROP [MATERIALIZED] VIEW` — drop the view's backing table and forget its definition (sqlparser
 /// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement).
 fn run_drop_view(
@@ -6489,6 +6570,12 @@ fn run_drop_view(
         ivm::unregister_ivm_view(engine, txn, &p.name)?;
         comment::forget(engine, txn, &comment::matview_key(&p.name))?;
         comment::forget_table(engine, txn, &schema.schema, &schema.name)?;
+        ownership::forget(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &format!("{}.{}", schema.schema, schema.name),
+        )?;
         return Ok(ExecutionResult::MaterializedViewDropped);
     }
     // No backing table — it may be a non-materialized view (catalog entry only).
@@ -6499,6 +6586,11 @@ fn run_drop_view(
     // Forget any `WITH CHECK OPTION` flag (no-op if the view had none).
     delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
     comment::forget(engine, txn, &comment::view_key(&p.name))?;
+    if removed {
+        let (schema, name) = ownership::relation_of(&p.name);
+        let object = format!("{schema}.{name}");
+        ownership::forget(engine, txn, ast::ObjectKind::Table, &object)?;
+    }
     if !removed && !p.if_exists {
         return Err(Error::TableNotFound {
             name: p.name.clone(),
@@ -6536,7 +6628,15 @@ fn run_create_enum(
     }
     let joined = p.labels.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, ENUM_CATALOG, &p.name, &joined)?;
+    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
+}
+
+/// Whether a type of any kind (enum, composite or domain) is named `name`.
+fn type_exists(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<bool, Error> {
+    Ok(lookup_enum(engine, txn, name)?.is_some()
+        || composite_defined(engine, txn, name)?
+        || lookup_domain(engine, txn, name)?.is_some())
 }
 
 /// `DROP TYPE [IF EXISTS] name`: forget a user-defined enum or composite type. Both share
@@ -6548,6 +6648,9 @@ fn run_drop_type(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if lookup_enum(engine, txn, &p.name)?.is_some() || composite_defined(engine, txn, &p.name)? {
+        ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
+    }
     // A composite type still used by a column cannot be dropped — report the first dependent column.
     // Read the stored definition only: resolving the whole nested type is not needed to drop it.
     if composite_defined(engine, txn, &p.name)?
@@ -6579,6 +6682,9 @@ fn run_drop_type(
     let removed = delete_view_def(engine, txn, ENUM_CATALOG, &p.name)?
         | delete_view_def(engine, txn, COMPOSITE_CATALOG, &p.name)?;
     comment::forget(engine, txn, &comment::type_key(&p.name))?;
+    if removed {
+        ownership::forget(engine, txn, ast::ObjectKind::Type, &p.name)?;
+    }
     if !removed && !p.if_exists {
         return Err(Error::ObjectNotFound(format!(
             "type {:?} does not exist",
@@ -6652,6 +6758,7 @@ fn run_create_composite(
     }
     let encoded = parts.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, COMPOSITE_CATALOG, &p.name, &encoded)?;
+    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
 }
 
@@ -7099,6 +7206,7 @@ fn run_create_domain(
     fields.extend(p.checks.iter().cloned());
     let encoded = fields.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, DOMAIN_CATALOG, &p.name, &encoded)?;
+    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
     Ok(ExecutionResult::DomainCreated)
 }
 
@@ -7108,8 +7216,14 @@ fn run_drop_domain(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if lookup_domain(engine, txn, &p.name)?.is_some() {
+        ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
+    }
     let removed = delete_view_def(engine, txn, DOMAIN_CATALOG, &p.name)?;
     comment::forget(engine, txn, &comment::domain_key(&p.name))?;
+    if removed {
+        ownership::forget(engine, txn, ast::ObjectKind::Type, &p.name)?;
+    }
     if !removed && !p.if_exists {
         return Err(Error::ObjectNotFound(format!(
             "domain {:?} does not exist",

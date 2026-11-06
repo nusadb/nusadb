@@ -458,13 +458,42 @@ fn first_object_owned_by(
     txn: TxnId,
     owner: &str,
 ) -> Result<Option<String>, Error> {
-    for (schema, table) in engine.list_tables_qualified_as_of(txn)? {
-        let name = format!("{schema}.{table}");
-        if rbac::object_owner(engine, txn, ObjectKind::Table, &name)? == owner {
-            return Ok(Some(name));
+    for (kind, object) in rbac::objects_owned_by(engine, txn, owner)? {
+        if object_exists(engine, txn, kind, &object)? {
+            return Ok(Some(object));
         }
     }
     Ok(None)
+}
+
+/// Whether the object an ownership row names is still there: a row outlives an object dropped by a
+/// path that does not clear it.
+fn object_exists(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<bool, Error> {
+    Ok(match kind {
+        ObjectKind::Table => {
+            let (schema, name) = super::ownership::relation_of(object);
+            engine.lookup_table_as_of_in(txn, schema, name)?.is_some()
+                || super::lookup_view_definition(
+                    engine,
+                    txn,
+                    &crate::analyzer::qualified_display(schema, name),
+                )?
+                .is_some()
+        },
+        ObjectKind::Schema => engine.lookup_schema(object)?.is_some(),
+        ObjectKind::Database => true,
+        ObjectKind::Sequence => engine.lookup_sequence(object)?.is_some(),
+        ObjectKind::Function => {
+            super::function::lookup_function_definition(engine, txn, object)?.is_some()
+        },
+        ObjectKind::Procedure => super::procedure::procedure_exists(engine, txn, object)?,
+        ObjectKind::Type => super::type_exists(engine, txn, object)?,
+    })
 }
 
 /// `ALTER ROLE`.

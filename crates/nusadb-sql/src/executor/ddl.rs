@@ -2722,7 +2722,7 @@ fn create_sequence_named(
         });
     }
     engine.create_sequence(txn, def)?;
-    Ok(())
+    super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
 }
 
 pub(super) fn run_create_sequence(
@@ -2758,6 +2758,7 @@ pub(super) fn run_drop_sequence(
             super::seqcatalog::remove(engine, txn, &plan.name)?;
             super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;
             super::comment::forget(engine, txn, &super::comment::sequence_key(&plan.name))?;
+            super::ownership::forget(engine, txn, crate::ast::ObjectKind::Sequence, &plan.name)?;
         },
         None => skip_missing(
             plan.if_exists,
@@ -2777,6 +2778,13 @@ pub(super) fn run_alter_sequence(
 ) -> Result<ExecutionResult, Error> {
     match engine.lookup_sequence(&plan.name)? {
         Some(id) => {
+            super::ownership::require(
+                engine,
+                txn,
+                crate::ast::ObjectKind::Sequence,
+                &plan.name,
+                "alter",
+            )?;
             engine.alter_sequence(txn, id, &plan.change)?;
             super::seqcatalog::apply_change(engine, txn, &plan.name, &plan.change)?;
         },
@@ -2898,7 +2906,14 @@ pub(super) fn run_drop_index(
 ) -> Result<ExecutionResult, Error> {
     // The table the index is on, whose comments are re-checked once the index is gone.
     let owners = super::comment::index_owners(engine, txn, None, &plan.name)?;
+    for (schema, name) in &owners {
+        super::ownership::require_relation(engine, txn, schema, name, "drop an index on")?;
+    }
     if let Some(id) = engine.lookup_index(&plan.name)? {
+        // An index with no user table behind it is a system catalog's.
+        if owners.is_empty() {
+            super::ownership::require_superuser(engine, txn, "drop a system index")?;
+        }
         // An index on a partitioned table takes its partitions' indexes with it, and a partition's
         // index stays while the partitioned table's index needs it.
         for (schema, name) in &owners {

@@ -1087,6 +1087,36 @@ pub fn object_owner(
     Ok(crate::BOOTSTRAP_SUPERUSER.to_owned())
 }
 
+/// Every `(kind, object)` the owner catalog records for `owner`.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn objects_owned_by(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    owner: &str,
+) -> Result<Vec<(ObjectKind, String)>, Error> {
+    let mut owned = Vec::new();
+    let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
+        return Ok(owned);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &OWNER_SCHEMA)?;
+        if let [
+            ast::Value::Text(k),
+            ast::Value::Text(o),
+            ast::Value::Text(who),
+        ] = row.as_slice()
+            && who == owner
+            && let Some(kind) = ObjectKind::from_catalog(k)
+        {
+            owned.push((kind, o.clone()));
+        }
+    }
+    Ok(owned)
+}
+
 /// Rename an object's ownership record, keeping the owner. Called from `ALTER ... RENAME` so a
 /// renamed object does not silently revert to the unowned (superuser-only) default.
 ///

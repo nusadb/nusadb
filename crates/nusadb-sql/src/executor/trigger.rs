@@ -220,6 +220,13 @@ pub(super) fn run_alter_trigger(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    super::ownership::require_relation(
+        engine,
+        txn,
+        &plan.schema,
+        &plan.table,
+        "rename a trigger on",
+    )?;
     if plan.new_name != plan.name
         && trigger_exists(engine, txn, &plan.schema, &plan.table, &plan.new_name)?
     {
@@ -325,6 +332,15 @@ pub(super) fn run_drop_trigger(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if trigger_exists(engine, txn, &plan.schema, &plan.table, &plan.name)? {
+        super::ownership::require_relation(
+            engine,
+            txn,
+            &plan.schema,
+            &plan.table,
+            "drop a trigger on",
+        )?;
+    }
     refuse_inherited_trigger(&plan.schema, &plan.table, &plan.name, "drop", engine, txn)?;
     let removed = delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
     super::comment::forget(

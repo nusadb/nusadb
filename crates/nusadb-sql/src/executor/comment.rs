@@ -540,7 +540,13 @@ fn resolve(
                     name: signature(name, args.as_deref()),
                 });
             }
-            require_superuser_owned(&session, "function", name)?;
+            require_owner(
+                engine,
+                txn,
+                &session,
+                crate::ast::ObjectKind::Function,
+                name,
+            )?;
             key
         },
         CommentObject::Procedure { name, args } => {
@@ -561,7 +567,13 @@ fn resolve(
                     name: signature(name, args.as_deref()),
                 });
             }
-            require_superuser_owned(&session, "procedure", name)?;
+            require_owner(
+                engine,
+                txn,
+                &session,
+                crate::ast::ObjectKind::Procedure,
+                name,
+            )?;
             key
         },
         CommentObject::View { key: view } => {
@@ -579,7 +591,6 @@ fn resolve(
                 }
                 return Err(Error::TableNotFound { name: view.clone() });
             }
-            // A plain view records no owner, so it reads as the bootstrap superuser's.
             require_owner(
                 engine,
                 txn,
@@ -646,7 +657,7 @@ fn resolve(
                     "type {name:?} does not exist"
                 )));
             };
-            require_superuser_owned(&session, "type", name)?;
+            require_owner(engine, txn, &session, crate::ast::ObjectKind::Type, name)?;
             key
         },
         CommentObject::Domain { name } => {
@@ -665,7 +676,7 @@ fn resolve(
                     "domain {name:?} does not exist"
                 )));
             }
-            require_superuser_owned(&session, "domain", name)?;
+            require_owner(engine, txn, &session, crate::ast::ObjectKind::Type, name)?;
             key
         },
     };
@@ -673,8 +684,8 @@ fn resolve(
 }
 
 /// The session must own the object (`kind`, `object` as the ownership catalog keys it), or be a
-/// superuser: the rule `DROP` applies to the objects that record an owner. An object with no
-/// recorded owner reads as the bootstrap superuser's.
+/// superuser: the rule `DROP` applies. An object with no recorded owner reads as the bootstrap
+/// superuser's.
 fn require_owner(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -682,27 +693,7 @@ fn require_owner(
     kind: crate::ast::ObjectKind,
     object: &str,
 ) -> Result<(), Error> {
-    if session.is_superuser() || session.owns_object(engine, txn, kind, object)? {
-        return Ok(());
-    }
-    Err(Error::PermissionDenied(format!(
-        "must be the owner of {} `{object}` to comment on it",
-        kind.as_str().to_lowercase()
-    )))
-}
-
-/// For the objects that record no owner at all (routines, types, domains): only a superuser.
-fn require_superuser_owned(
-    session: &crate::rbac::ResolvedSession,
-    what: &str,
-    name: &str,
-) -> Result<(), Error> {
-    if session.is_superuser() {
-        return Ok(());
-    }
-    Err(Error::PermissionDenied(format!(
-        "must be a superuser to comment on {what} `{name}` (it records no owner)"
-    )))
+    super::ownership::require_as(engine, txn, session, kind, object, "comment on")
 }
 
 /// `name(arg, ...)` for an error message, or the bare name when no argument list was given.

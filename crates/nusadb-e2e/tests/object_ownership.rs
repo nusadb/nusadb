@@ -1,0 +1,489 @@
+//! Who may replace, change or remove an object.
+//!
+//! Replacing or removing an object is its owner's right, or a superuser's: no grant confers it. An
+//! index and a trigger belong to the owner of their table. Replacing an object keeps its owner and
+//! its grants.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use wire_session::{DENIED, Db, WRONG_KIND, ok, one, open, refused};
+
+#[tokio::test]
+async fn or_replace_view_needs_the_owner() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT, secret TEXT)").await;
+    ok(&mut db.owner, "INSERT INTO t VALUES (1, 'kept')").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(&mut db.owner, "GRANT SELECT ON t TO alice").await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE VIEW v AS SELECT id, secret FROM t",
+        DENIED,
+    )
+    .await;
+    let rows = ok(&mut db.root, "SELECT * FROM v").await;
+    assert_eq!(
+        rows.first().map(Vec::len),
+        Some(1),
+        "the view must keep its definition"
+    );
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE VIEW v AS SELECT id, secret FROM t",
+    )
+    .await;
+    ok(
+        &mut db.alice,
+        "CREATE OR REPLACE VIEW mine AS SELECT 1 AS a",
+    )
+    .await;
+    ok(
+        &mut db.alice,
+        "CREATE OR REPLACE VIEW mine AS SELECT 2 AS a",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn or_replace_never_takes_a_relation_of_another_kind() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "INSERT INTO t VALUES (1), (2)").await;
+    ok(&mut db.owner, "GRANT SELECT ON t TO alice").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    )
+    .await;
+    let attempts = [
+        "CREATE OR REPLACE VIEW t AS SELECT 1 AS id",
+        "CREATE OR REPLACE VIEW mv AS SELECT 1 AS id",
+        "CREATE OR REPLACE MATERIALIZED VIEW t AS SELECT 1 AS id",
+        "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1 AS id",
+    ];
+    for sql in attempts {
+        refused(&mut db.alice, sql, DENIED).await;
+        refused(&mut db.owner, sql, WRONG_KIND).await;
+        refused(&mut db.root, sql, WRONG_KIND).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM t").await, "2");
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM v").await, "2");
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM mv").await, "2");
+}
+
+#[tokio::test]
+async fn or_replace_materialized_view_needs_the_owner() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "INSERT INTO t VALUES (1), (2)").await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    )
+    .await;
+    ok(&mut db.owner, "GRANT SELECT ON mv TO alice").await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT 9 AS id",
+        DENIED,
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM mv").await, "2");
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT 9 AS id",
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, "SELECT id FROM mv").await, "9");
+}
+
+#[tokio::test]
+async fn or_replace_routines_need_the_owner() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 2 $$",
+        DENIED,
+    )
+    .await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 2 $$",
+        DENIED,
+    )
+    .await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN RETURN NULL; END $$",
+        DENIED,
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, "SELECT f()").await, "1");
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 3 $$",
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, "SELECT f()").await, "3");
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 3 $$",
+    )
+    .await;
+    // A name nobody holds yet is free for anyone who may create in the schema.
+    ok(
+        &mut db.alice,
+        "CREATE OR REPLACE FUNCTION mine() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_superuser_replacing_an_object_leaves_it_with_its_owner() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    for sql in [
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM t",
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT id FROM t",
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 2 $$",
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 2 $$",
+    ] {
+        ok(&mut db.root, sql).await;
+        ok(&mut db.owner, sql).await;
+        refused(&mut db.alice, sql, DENIED).await;
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_relation_keeps_its_grants() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    )
+    .await;
+    ok(&mut db.owner, "GRANT SELECT ON v TO alice").await;
+    ok(&mut db.owner, "GRANT SELECT ON mv TO alice").await;
+    let listed = "SELECT table_name FROM information_schema.table_privileges \
+                  WHERE grantee = 'alice' ORDER BY table_name";
+    let before = ok(&mut db.root, listed).await;
+    assert_eq!(before.len(), 2);
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM t",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    )
+    .await;
+    assert_eq!(ok(&mut db.root, listed).await, before);
+    ok(&mut db.alice, "SELECT id FROM mv").await;
+}
+
+#[tokio::test]
+async fn a_member_of_the_owning_role_may_replace() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "GRANT owner TO alice").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT 1 AS a").await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    let mut alice = open(&db.engine, "alice").await;
+    ok(&mut alice, "CREATE OR REPLACE VIEW v AS SELECT 2 AS a").await;
+    ok(
+        &mut alice,
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 2 $$",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn replacing_a_trigger_needs_the_trigger_privilege() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .await;
+    let on_table = "CREATE OR REPLACE TRIGGER tg BEFORE INSERT ON t \
+                    FOR EACH ROW EXECUTE FUNCTION tf()";
+    let on_view = "CREATE OR REPLACE TRIGGER vg INSTEAD OF INSERT ON v \
+                   FOR EACH ROW EXECUTE FUNCTION tf()";
+    ok(&mut db.owner, on_table).await;
+    ok(&mut db.owner, on_view).await;
+    refused(&mut db.alice, on_table, DENIED).await;
+    refused(&mut db.alice, on_view, DENIED).await;
+    ok(&mut db.owner, "GRANT TRIGGER ON t TO alice").await;
+    ok(&mut db.owner, "GRANT TRIGGER ON v TO alice").await;
+    ok(&mut db.alice, on_table).await;
+    ok(&mut db.alice, on_view).await;
+}
+
+#[tokio::test]
+async fn a_role_owning_any_object_cannot_be_dropped() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT 1 AS a").await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP VIEW v").await;
+    ok(
+        &mut db.owner,
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP FUNCTION f").await;
+    ok(
+        &mut db.owner,
+        "CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$",
+    )
+    .await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP PROCEDURE p").await;
+    ok(&mut db.root, "DROP ROLE owner").await;
+}
+
+/// One of each kind of object, created by `owner`, with `alice` holding `SELECT` on what has it.
+async fn objects(db: &mut Db) {
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, w INT)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "CREATE INDEX ti ON t (w)",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+        "CREATE INDEX mvi ON mv (id)",
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+        "CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()",
+        "CREATE TRIGGER vg INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION tf()",
+        "CREATE SEQUENCE sq",
+        "CREATE TYPE ty AS ENUM ('a', 'b')",
+        "CREATE TYPE cty AS (a INT, b INT)",
+        "CREATE DOMAIN dm AS INT CHECK (VALUE > 0)",
+        "GRANT SELECT ON t TO alice",
+        "GRANT SELECT ON v TO alice",
+        "GRANT SELECT ON mv TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stranger_may_not_change_or_remove_another_roles_objects() {
+    let mut db = Db::new().await;
+    objects(&mut db).await;
+    for sql in [
+        "DROP VIEW v",
+        "DROP MATERIALIZED VIEW mv",
+        "DROP FUNCTION f",
+        "DROP PROCEDURE p",
+        "DROP SEQUENCE sq",
+        "DROP TYPE ty",
+        "DROP TYPE cty",
+        "DROP DOMAIN dm",
+        "DROP INDEX ti",
+        "DROP INDEX mvi",
+        "DROP TRIGGER tg ON t",
+        "DROP TRIGGER vg ON v",
+        "ALTER TRIGGER tg ON t RENAME TO other",
+        "ALTER SEQUENCE sq RESTART",
+        "ALTER SEQUENCE sq INCREMENT 2",
+        "REFRESH MATERIALIZED VIEW mv",
+        "COMMENT ON VIEW v IS 'x'",
+        "COMMENT ON MATERIALIZED VIEW mv IS 'x'",
+        "COMMENT ON FUNCTION f IS 'x'",
+        "COMMENT ON PROCEDURE p IS 'x'",
+        "COMMENT ON SEQUENCE sq IS 'x'",
+        "COMMENT ON TYPE ty IS 'x'",
+        "COMMENT ON DOMAIN dm IS 'x'",
+    ] {
+        refused(&mut db.alice, sql, DENIED).await;
+    }
+    // Nothing the refused statements named went away.
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM v").await, "2");
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM mv").await, "2");
+    assert_eq!(one(&mut db.root, "SELECT nextval('sq')").await, "1");
+    assert_eq!(one(&mut db.root, "SELECT f()").await, "1");
+    ok(&mut db.root, "CALL p()").await;
+}
+
+#[tokio::test]
+async fn the_owner_changes_and_removes_its_own_objects() {
+    let mut db = Db::new().await;
+    objects(&mut db).await;
+    for sql in [
+        "COMMENT ON VIEW v IS 'x'",
+        "COMMENT ON MATERIALIZED VIEW mv IS 'x'",
+        "COMMENT ON FUNCTION f IS 'x'",
+        "COMMENT ON PROCEDURE p IS 'x'",
+        "COMMENT ON SEQUENCE sq IS 'x'",
+        "COMMENT ON TYPE ty IS 'x'",
+        "COMMENT ON DOMAIN dm IS 'x'",
+        "ALTER SEQUENCE sq RESTART",
+        "ALTER TRIGGER tg ON t RENAME TO other",
+        "REFRESH MATERIALIZED VIEW mv",
+        "DROP TRIGGER other ON t",
+        "DROP TRIGGER vg ON v",
+        "DROP VIEW v",
+        "DROP INDEX mvi",
+        "DROP MATERIALIZED VIEW mv",
+        "DROP FUNCTION f",
+        "DROP PROCEDURE p",
+        "DROP SEQUENCE sq",
+        "DROP TYPE ty",
+        "DROP TYPE cty",
+        "DROP DOMAIN dm",
+        "DROP INDEX ti",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_holds_nothing_stays_a_missing_object() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON t TO alice").await;
+    for sql in [
+        "DROP FUNCTION IF EXISTS nothing",
+        "DROP PROCEDURE IF EXISTS nothing",
+        "DROP SEQUENCE IF EXISTS nothing",
+        "DROP TYPE IF EXISTS nothing",
+        "DROP DOMAIN IF EXISTS nothing",
+        "DROP INDEX IF EXISTS nothing",
+        "DROP VIEW IF EXISTS nothing",
+        "DROP MATERIALIZED VIEW IF EXISTS nothing",
+        "DROP TRIGGER IF EXISTS nothing ON t",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    refused(&mut db.alice, "DROP TRIGGER nothing ON t", "42704").await;
+    refused(&mut db.alice, "DROP FUNCTION nothing", "42883").await;
+    refused(&mut db.alice, "DROP SEQUENCE nothing", "42704").await;
+}
+
+#[tokio::test]
+async fn drop_view_never_takes_a_table() {
+    let mut db = Db::new().await;
+    objects(&mut db).await;
+    for sql in [
+        "DROP VIEW t",
+        "DROP MATERIALIZED VIEW t",
+        "DROP VIEW IF EXISTS t",
+    ] {
+        refused(&mut db.alice, sql, WRONG_KIND).await;
+        refused(&mut db.owner, sql, WRONG_KIND).await;
+        refused(&mut db.root, sql, WRONG_KIND).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM t").await, "2");
+}
+
+#[tokio::test]
+async fn dropping_a_partitioned_tables_index_needs_its_owner_and_keeps_the_dependency_rule() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE p (id INT, w INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE INDEX pi ON p (w)",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    let listed = "SELECT DISTINCT index_name FROM information_schema.statistics \
+                  WHERE table_name = 'p1'";
+    let child = one(&mut db.root, listed).await;
+    assert_eq!(child, "p1_w_idx");
+    refused(&mut db.alice, "DROP INDEX pi", DENIED).await;
+    refused(&mut db.alice, "DROP INDEX p1_w_idx", DENIED).await;
+    refused(&mut db.owner, "DROP INDEX p1_w_idx", "2BP01").await;
+    ok(&mut db.owner, "DROP INDEX pi").await;
+    let rows = ok(&mut db.root, listed).await;
+    assert!(
+        rows.is_empty(),
+        "the partition's index goes with it: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_index_of_a_system_catalog_is_out_of_reach() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "COMMENT ON SCHEMA public IS 'x'").await;
+    refused(&mut db.alice, "DROP INDEX nusadb_comments_owner", DENIED).await;
+}
+
+#[tokio::test]
+async fn a_new_object_does_not_inherit_the_owner_or_grants_of_a_dropped_one() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE SEQUENCE sq").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE sq TO alice").await;
+    ok(&mut db.owner, "DROP SEQUENCE sq").await;
+    ok(&mut db.alice, "CREATE SEQUENCE sq").await;
+    refused(&mut db.owner, "DROP SEQUENCE sq", DENIED).await;
+    ok(&mut db.alice, "DROP SEQUENCE sq").await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT 1 AS a").await;
+    ok(&mut db.owner, "DROP VIEW v").await;
+    ok(&mut db.alice, "CREATE VIEW v AS SELECT 2 AS a").await;
+    refused(&mut db.owner, "DROP VIEW v", DENIED).await;
+}
+
+#[tokio::test]
+async fn a_role_owning_a_sequence_or_type_cannot_be_dropped() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE SEQUENCE sq").await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP SEQUENCE sq").await;
+    ok(&mut db.owner, "CREATE TYPE ty AS ENUM ('a')").await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP TYPE ty").await;
+    ok(&mut db.owner, "CREATE DOMAIN dm AS INT").await;
+    refused(&mut db.root, "DROP ROLE owner", "2BP01").await;
+    ok(&mut db.root, "DROP DOMAIN dm").await;
+    ok(&mut db.root, "DROP ROLE owner").await;
+}

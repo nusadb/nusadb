@@ -220,10 +220,20 @@ pub(super) fn run_create_function(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if !plan.or_replace && lookup_function_definition(engine, txn, &plan.name)?.is_some() {
-        return Err(Error::FunctionExists {
-            name: plan.name.clone(),
-        });
+    let replacing = lookup_function_definition(engine, txn, &plan.name)?.is_some();
+    if replacing {
+        if !plan.or_replace {
+            return Err(Error::FunctionExists {
+                name: plan.name.clone(),
+            });
+        }
+        super::ownership::require(
+            engine,
+            txn,
+            ast::ObjectKind::Function,
+            &plan.name,
+            "replace",
+        )?;
     }
     let cat = ensure_function_catalog(engine, txn)?;
     delete_function_row(engine, txn, &plan.name)?;
@@ -236,6 +246,9 @@ pub(super) fn run_create_function(
         ast::Value::Text(super::ddl::type_name(plan.return_type)),
     ];
     engine.insert(txn, cat, &row::encode(&row, &FUNCTION_CATALOG_SCHEMA)?)?;
+    if !replacing {
+        super::ownership::record(engine, txn, ast::ObjectKind::Function, &plan.name)?;
+    }
     Ok(ExecutionResult::FunctionCreated)
 }
 
@@ -245,8 +258,14 @@ pub(super) fn run_drop_function(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if lookup_function_definition(engine, txn, &plan.name)?.is_some() {
+        super::ownership::require(engine, txn, ast::ObjectKind::Function, &plan.name, "drop")?;
+    }
     let removed = delete_function_row(engine, txn, &plan.name)?;
     super::comment::forget(engine, txn, &super::comment::function_key(&plan.name))?;
+    if removed {
+        super::ownership::forget(engine, txn, ast::ObjectKind::Function, &plan.name)?;
+    }
     if !removed && !plan.if_exists {
         return Err(Error::FunctionNotFound {
             name: plan.name.clone(),

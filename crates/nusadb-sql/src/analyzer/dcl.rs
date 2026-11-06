@@ -267,10 +267,18 @@ fn canonical_object(catalog: &dyn Catalog, name: &str) -> Result<String, Error> 
     if name.contains('.') {
         return Ok(name.to_owned());
     }
-    Ok(match catalog.lookup_table(name)? {
-        Some(schema) => format!("{}.{}", schema.schema, schema.name),
-        None => name.to_owned(),
-    })
+    if let Some(schema) = catalog.lookup_table(name)? {
+        return Ok(format!("{}.{}", schema.schema, schema.name));
+    }
+    // A plain view has no table schema: its catalog key is bare in the default schema.
+    let key = super::select::view_lookup_key(None, name, catalog)?;
+    Ok(key.map_or_else(
+        || name.to_owned(),
+        |key| {
+            let (schema, view) = super::split_qualified(&key);
+            format!("{}.{view}", schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA))
+        },
+    ))
 }
 
 /// Resolve the parsed target list into the plan's form, canonicalizing what can be canonicalized.

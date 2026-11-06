@@ -1330,17 +1330,21 @@ fn analyze_create_trigger(
 ) -> Result<LogicalPlan, Error> {
     enforce_system_catalog(&ct.table, catalog)?;
     // An `INSTEAD OF` trigger attaches to a VIEW (the executor validates timing × object kind);
-    // a `BEFORE`/`AFTER` trigger attaches to a real table. Resolve accordingly — a view has no
-    // TableSchema, so its privilege ride is the view object's TRIGGER grant (owner-checked by
-    // `require_table_privilege`'s object fallback is not available; views are owned objects, and
-    // only their owner or a superuser may attach — enforced by the executor's view lookup under
-    // the caller's rights).
+    // a `BEFORE`/`AFTER` trigger attaches to a real table. Either needs the TRIGGER privilege on
+    // what it attaches to, which its owner holds.
     let schema = if let Some(key) = select::view_lookup_key(None, &ct.table, catalog)? {
         // The stored key is schema-qualified for a non-public schema, bare for public.
-        crate::analyzer::split_qualified(&key)
-            .0
-            .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
-            .to_owned()
+        let (schema, view) = crate::analyzer::split_qualified(&key);
+        let schema = schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+        if !catalog.is_superuser() {
+            dcl::require_privilege(
+                catalog,
+                ast::ObjectKind::Table,
+                &format!("{schema}.{view}"),
+                ast::Privilege::Trigger,
+            )?;
+        }
+        schema.to_owned()
     } else {
         let table = resolve_table(None, &ct.table, catalog)?;
         // Attaching a trigger needs the TRIGGER privilege on the table (the grantable right that

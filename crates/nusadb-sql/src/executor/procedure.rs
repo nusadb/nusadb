@@ -82,10 +82,20 @@ pub(super) fn run_create_procedure(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if !plan.or_replace && procedure_exists(engine, txn, &plan.name)? {
-        return Err(Error::ProcedureExists {
-            name: plan.name.clone(),
-        });
+    let replacing = procedure_exists(engine, txn, &plan.name)?;
+    if replacing {
+        if !plan.or_replace {
+            return Err(Error::ProcedureExists {
+                name: plan.name.clone(),
+            });
+        }
+        super::ownership::require(
+            engine,
+            txn,
+            ast::ObjectKind::Procedure,
+            &plan.name,
+            "replace",
+        )?;
     }
     let cat = ensure_procedure_catalog(engine, txn)?;
     delete_procedure_row(engine, txn, &plan.name)?;
@@ -97,6 +107,9 @@ pub(super) fn run_create_procedure(
         ast::Value::Text(plan.body.clone()),
     ];
     engine.insert(txn, cat, &row::encode(&row, &PROCEDURE_CATALOG_SCHEMA)?)?;
+    if !replacing {
+        super::ownership::record(engine, txn, ast::ObjectKind::Procedure, &plan.name)?;
+    }
     Ok(ExecutionResult::ProcedureCreated)
 }
 
@@ -106,8 +119,14 @@ pub(super) fn run_drop_procedure(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if procedure_exists(engine, txn, &plan.name)? {
+        super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &plan.name, "drop")?;
+    }
     let removed = delete_procedure_row(engine, txn, &plan.name)?;
     super::comment::forget(engine, txn, &super::comment::procedure_key(&plan.name))?;
+    if removed {
+        super::ownership::forget(engine, txn, ast::ObjectKind::Procedure, &plan.name)?;
+    }
     if !removed && !plan.if_exists {
         return Err(Error::ProcedureNotFound {
             name: plan.name.clone(),
@@ -301,7 +320,11 @@ pub(super) fn procedure_arity(
 }
 
 /// Whether a procedure named `name` exists.
-fn procedure_exists(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<bool, Error> {
+pub(super) fn procedure_exists(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<bool, Error> {
     Ok(load_procedure(engine, txn, name)?.is_some())
 }
 

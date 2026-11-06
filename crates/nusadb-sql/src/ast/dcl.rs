@@ -105,6 +105,8 @@ impl Privilege {
             ObjectKind::Schema => matches!(self, Self::Usage | Self::Create),
             ObjectKind::Database => matches!(self, Self::Connect | Self::Create | Self::Temporary),
             ObjectKind::Sequence => matches!(self, Self::Usage | Self::Select | Self::Update),
+            // These kinds record an owner and nothing else: no statement grants anything on them.
+            ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Type => false,
         }
     }
 
@@ -144,6 +146,12 @@ pub enum ObjectKind {
     Database,
     /// A sequence.
     Sequence,
+    /// A function.
+    Function,
+    /// A procedure.
+    Procedure,
+    /// An enum type, a composite type or a domain, which share one namespace.
+    Type,
 }
 
 impl ObjectKind {
@@ -156,6 +164,9 @@ impl ObjectKind {
             Self::Schema => "SCHEMA",
             Self::Database => "DATABASE",
             Self::Sequence => "SEQUENCE",
+            Self::Function => "FUNCTION",
+            Self::Procedure => "PROCEDURE",
+            Self::Type => "TYPE",
         }
     }
 
@@ -168,6 +179,9 @@ impl ObjectKind {
             "SCHEMA" => Self::Schema,
             "DATABASE" => Self::Database,
             "SEQUENCE" => Self::Sequence,
+            "FUNCTION" => Self::Function,
+            "PROCEDURE" => Self::Procedure,
+            "TYPE" => Self::Type,
             _ => return None,
         })
     }
@@ -180,6 +194,9 @@ impl ObjectKind {
             Self::Schema => "schema",
             Self::Database => "database",
             Self::Sequence => "sequence",
+            Self::Function => "function",
+            Self::Procedure => "procedure",
+            Self::Type => "type",
         }
     }
 }

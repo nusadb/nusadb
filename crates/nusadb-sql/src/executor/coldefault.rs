@@ -445,6 +445,7 @@ pub(super) fn drop_owned_sequence(
         super::seqcatalog::remove(engine, txn, seq)?;
         super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, seq)?;
         super::comment::forget(engine, txn, &super::comment::sequence_key(seq))?;
+        super::ownership::forget(engine, txn, crate::ast::ObjectKind::Sequence, seq)?;
     }
     Ok(())
 }
