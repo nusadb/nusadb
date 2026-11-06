@@ -9,16 +9,16 @@ use super::*;
 
 // === INSERT ===============================================================
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "flat INSERT analysis: column resolution, per-cell typing, RETURNING, ON CONFLICT, RLS"
-)]
 pub(super) fn analyze_insert(ins: ast::Insert, catalog: &dyn Catalog) -> Result<InsertPlan, Error> {
     analyze_insert_named(ins, None, catalog)
 }
 
 /// [`analyze_insert`], with `RETURNING` naming the target `name` when the statement wrote a name
 /// other than the table's: a view it was rewritten from.
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat INSERT analysis: column resolution, per-cell typing, RETURNING, ON CONFLICT, RLS"
+)]
 fn analyze_insert_named(
     ins: ast::Insert,
     name: Option<&str>,
