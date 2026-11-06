@@ -6234,6 +6234,21 @@ fn replace_rows(
 /// Monotonic id for refresh spill file names (process-local uniqueness; not persisted).
 static REFRESH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Drop a materialized view's backing table and the indexes on it.
+fn drop_backing_table(
+    table: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    for def in engine.list_indexes_as_of(txn, table.id)? {
+        if let Some(id) = engine.lookup_index(&def.name)? {
+            engine.drop_index(txn, id)?;
+        }
+    }
+    engine.drop_table(txn, table.id)?;
+    Ok(())
+}
+
 /// What `CREATE OR REPLACE` finds under the catalog key `name`, whose own kind is defined in
 /// `catalog` (`kind` names it in a message). Returns the owner of the object it replaces, or `None`
 /// when the name is free.
@@ -6292,7 +6307,7 @@ fn run_create_materialized_view(
         None
     };
     match engine.lookup_table_as_of(txn, &p.name)? {
-        Some(existing) if p.or_replace => engine.drop_table(txn, existing.id)?,
+        Some(existing) if p.or_replace => drop_backing_table(&existing, engine, txn)?,
         Some(_) if p.if_not_exists => {
             crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
             return Ok(ExecutionResult::MaterializedViewCreated);
@@ -6625,9 +6640,9 @@ fn run_drop_view(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     if let Some(schema) = engine.lookup_table_as_of(txn, &p.name)? {
-        // A materialized view's backing table — drop it, forget its definition, and stop maintaining
-        // it incrementally.
-        engine.drop_table(txn, schema.id)?;
+        // A materialized view's backing table: drop it with its indexes, forget its definition,
+        // and stop maintaining it incrementally.
+        drop_backing_table(&schema, engine, txn)?;
         delete_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?;
         ivm::unregister_ivm_view(engine, txn, &p.name)?;
         comment::forget(engine, txn, &comment::matview_key(&p.name))?;

@@ -487,3 +487,23 @@ async fn a_role_owning_a_sequence_or_type_cannot_be_dropped() {
     ok(&mut db.root, "DROP DOMAIN dm").await;
     ok(&mut db.root, "DROP ROLE owner").await;
 }
+
+#[tokio::test]
+async fn a_materialized_view_takes_its_indexes_with_it() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS id",
+    )
+    .await;
+    ok(&mut db.owner, "CREATE INDEX mvi ON mv (id)").await;
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT 2 AS id",
+    )
+    .await;
+    ok(&mut db.owner, "CREATE INDEX mvi ON mv (id)").await;
+    ok(&mut db.owner, "DROP MATERIALIZED VIEW mv").await;
+    ok(&mut db.owner, "DROP INDEX IF EXISTS mvi").await;
+    refused(&mut db.owner, "DROP INDEX mvi", "42704").await;
+}
