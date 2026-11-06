@@ -7290,6 +7290,12 @@ fn restart_serial_sequences(
                     "serial column \"{column}\" has no backing sequence"
                 ))
             })?;
+            // Restarting is a change to the sequence, which the TRUNCATE privilege does not cover.
+            // A sequence with no recorded owner is left to the table's privilege, as it was.
+            let kind = ast::ObjectKind::Sequence;
+            if crate::rbac::recorded_owner(engine, txn, kind, seq)?.is_some() {
+                super::ownership::require(engine, txn, kind, seq, "restart")?;
+            }
             engine.sequence_set(id, 0)?;
         }
     }

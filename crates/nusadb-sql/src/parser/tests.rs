@@ -33,6 +33,7 @@ fn create_table_columns_and_constraints() {
                 generated: None,
                 serial: false,
                 identity_always: false,
+                identity_by_default: false,
             },
             ast::ColumnDef {
                 name: "name".to_owned(),
@@ -46,6 +47,7 @@ fn create_table_columns_and_constraints() {
                 generated: None,
                 serial: false,
                 identity_always: false,
+                identity_by_default: false,
             },
             ast::ColumnDef {
                 name: "active".to_owned(),
@@ -59,6 +61,7 @@ fn create_table_columns_and_constraints() {
                 generated: None,
                 serial: false,
                 identity_always: false,
+                identity_by_default: false,
             },
         ],
     );

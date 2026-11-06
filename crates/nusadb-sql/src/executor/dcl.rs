@@ -49,18 +49,31 @@ fn expand_targets(
             .filter(|(_, name)| !is_access_control_catalog(name))
             .map(|(schema, name)| (ObjectKind::Table, format!("{schema}.{name}")))
             .collect(),
-        // The storage treaty exposes no way to enumerate a schema's sequences, and widening it is
-        // a coordinated change rather than something to slip in here. Refusing is the honest
-        // option: silently expanding to nothing would report success while granting nobody
-        // anything. Naming sequences explicitly works.
-        GrantTargetsPlan::AllSequencesInSchemas(_) => {
-            return Err(Error::Unsupported(
-                "GRANT/REVOKE ... ON ALL SEQUENCES IN SCHEMA is not supported (sequences cannot \
-                 yet be enumerated per schema); name the sequences explicitly instead"
-                    .to_owned(),
-            ));
+        GrantTargetsPlan::AllSequencesInSchemas(schemas) => {
+            let mut objects = Vec::new();
+            for schema in schemas {
+                for name in super::ddl::schema_sequences(engine, txn, schema)? {
+                    objects.push((ObjectKind::Sequence, name));
+                }
+            }
+            objects
         },
     })
+}
+
+/// A sequence a `GRANT` or `REVOKE` names must exist: no row is written for a name nothing holds.
+fn require_sequence_exists(
+    kind: ObjectKind,
+    object: &str,
+    engine: &dyn StorageEngine,
+) -> Result<(), Error> {
+    if kind == ObjectKind::Sequence && engine.lookup_sequence(object)?.is_none() {
+        return Err(Error::Coded {
+            message: format!("sequence \"{object}\" does not exist"),
+            sqlstate: "42P01",
+        });
+    }
+    Ok(())
 }
 
 /// Whether `name` is one of the catalogs access control itself is stored in.
@@ -91,6 +104,7 @@ pub(super) fn run_grant(
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
     for (kind, object) in expand_targets(&plan.targets, engine, txn)? {
+        require_sequence_exists(kind, &object, engine)?;
         let wanted = plan
             .privileges
             .clone()
@@ -182,6 +196,7 @@ pub(super) fn run_revoke(
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
     for (kind, object) in expand_targets(&plan.targets, engine, txn)? {
+        require_sequence_exists(kind, &object, engine)?;
         let wanted = plan
             .privileges
             .clone()

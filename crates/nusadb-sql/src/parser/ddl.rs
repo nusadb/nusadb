@@ -329,6 +329,7 @@ pub(super) fn convert_column_def(
     let name = fold_ident(&col.name);
     let mut nullable = !serial;
     let mut identity_always = false;
+    let mut identity_by_default = false;
     let mut primary_key = false;
     let mut unique = false;
     let mut default = None;
@@ -438,6 +439,7 @@ pub(super) fn convert_column_def(
                 serial = true;
                 nullable = false;
                 identity_always = matches!(generated_as, sql::GeneratedAs::Always);
+                identity_by_default = !identity_always;
             },
             // Column-level `COLLATE`: accept the byte-order `C`/`POSIX` (a no-op, since NusaDB
             // already sorts text by byte value) and reject a locale collation loudly.
@@ -468,6 +470,7 @@ pub(super) fn convert_column_def(
         generated,
         serial,
         identity_always,
+        identity_by_default,
     };
     Ok((column, lifted))
 }

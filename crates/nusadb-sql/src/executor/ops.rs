@@ -1039,6 +1039,12 @@ fn eval_sequence_call(
     let id = engine
         .lookup_sequence(&name)?
         .ok_or_else(|| Error::ObjectNotFound(format!("sequence \"{name}\" does not exist")))?;
+    let using = match func {
+        ast::ScalarFunc::SequenceCurrent => super::seqcatalog::SequenceUse::Read,
+        ast::ScalarFunc::SequenceSet => super::seqcatalog::SequenceUse::Set,
+        _ => super::seqcatalog::SequenceUse::Draw,
+    };
+    super::seqcatalog::require_use(engine, &name, using)?;
     match func {
         ast::ScalarFunc::SequenceNext => super::seqcatalog::next_value(engine, id, &name),
         ast::ScalarFunc::SequenceCurrent => Ok(engine.sequence_current(id)?),
@@ -3725,7 +3731,19 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
 /// altered). Every sequence is a 64-bit integer counter, so the numeric columns are fixed.
 fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
+    let user = super::session_ctx::current_user();
+    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
+    let kind = crate::ast::ObjectKind::Sequence;
+    let privileges = crate::ast::Privilege::all_for(kind);
     for def in super::seqcatalog::list(engine, txn)? {
+        // A sequence is listed for a role with some privilege on it.
+        let mut visible = false;
+        for &privilege in &privileges {
+            visible = visible || session.has_privilege(engine, txn, kind, &def.name, privilege)?;
+        }
+        if !visible {
+            continue;
+        }
         rows.push(vec![
             ast::Value::Text("nusadb".to_owned()),
             ast::Value::Text("public".to_owned()),

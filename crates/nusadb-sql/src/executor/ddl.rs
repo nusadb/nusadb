@@ -282,7 +282,7 @@ pub(super) fn run_create_table(
     // default, so INSERT's `lookup_sequence` resolves.
     for (_, sql) in &plan.defaults {
         if let Some(seq) = super::coldefault::serial_sequence(sql) {
-            let def = nusadb_core::engine::SequenceDef {
+            let seq_def = nusadb_core::engine::SequenceDef {
                 name: seq.to_owned(),
                 start: 1,
                 increment: 1,
@@ -290,9 +290,16 @@ pub(super) fn run_create_table(
                 max_value: i64::MAX,
                 cycle: false,
             };
-            create_sequence_named(engine, txn, &def)?;
+            create_sequence_named(engine, txn, &seq_def)?;
             // Mirror it so `information_schema.sequences` lists serial-backing sequences too.
-            super::seqcatalog::record(engine, txn, &def)?;
+            super::seqcatalog::record(engine, txn, &seq_def)?;
+            super::object_schema::record(
+                engine,
+                txn,
+                super::object_schema::SEQUENCE,
+                seq,
+                &def.schema,
+            )?;
         }
     }
     // Persist column DEFAULTs / SERIAL sentinels in the SQL-layer catalog so INSERT can fill
@@ -1588,6 +1595,13 @@ fn copy_like_metadata(
                     let _ = seq;
                     create_sequence_named(engine, txn, &seq_def)?;
                     super::seqcatalog::record(engine, txn, &seq_def)?;
+                    super::object_schema::record(
+                        engine,
+                        txn,
+                        super::object_schema::SEQUENCE,
+                        &fresh,
+                        &def.schema,
+                    )?;
                     super::coldefault::set_default(
                         &new_key,
                         &column,
@@ -1603,10 +1617,11 @@ fn copy_like_metadata(
                     super::coldefault::set_default(&new_key, &column, &sql, engine, txn)?;
                 }
             } else if options.defaults {
-                // A plain DEFAULT, or a SERIAL / BY DEFAULT identity sentinel: copied verbatim —
-                // the serial's default keeps drawing from the SOURCE table's sequence, the
-                // reference engine's documented INCLUDING DEFAULTS behavior.
-                super::coldefault::set_default(&new_key, &column, &sql, engine, txn)?;
+                // A plain DEFAULT, or a SERIAL / BY DEFAULT identity sentinel: the serial's default
+                // keeps drawing from the SOURCE table's sequence, the reference engine's documented
+                // INCLUDING DEFAULTS behavior.
+                let copied = super::coldefault::copied_default_sql(&sql);
+                super::coldefault::set_default(&new_key, &column, &copied, engine, txn)?;
             }
         }
     }
@@ -2583,6 +2598,15 @@ fn schema_members(
         views,
         sequences,
     })
+}
+
+/// The keys of the sequences of `schema`, as `GRANT ... ON ALL SEQUENCES IN SCHEMA` reaches them.
+pub(super) fn schema_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<Vec<String>, Error> {
+    Ok(schema_members(engine, txn, schema)?.sequences)
 }
 
 /// How many times `DROP SCHEMA ... CASCADE` lists the schema again for members another session

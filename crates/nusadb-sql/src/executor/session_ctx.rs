@@ -42,6 +42,40 @@ thread_local! {
     static STATEMENT_TZ_OFFSET: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// The sequence uses this statement has passed the access check for, so a call per row checks
+    /// once. Cleared with the statement's context.
+    static CHECKED_SEQUENCES: RefCell<CheckedSequences> = RefCell::default();
+}
+
+/// The access checks a statement has passed, per sequence: a bit for each use.
+#[derive(Default)]
+struct CheckedSequences {
+    /// The statement's transaction: the record is for it alone.
+    txn: Option<nusadb_core::TxnId>,
+    uses: HashMap<String, u8>,
+}
+
+/// Whether the statement already passed the access check for the use `bit` of sequence `name`.
+pub(super) fn sequence_checked(txn: nusadb_core::TxnId, name: &str, bit: u8) -> bool {
+    CHECKED_SEQUENCES.with(|cell| {
+        let checked = cell.borrow();
+        checked.txn == Some(txn) && checked.uses.get(name).is_some_and(|uses| uses & bit != 0)
+    })
+}
+
+/// Record that the statement passed the access check for the use `bit` of sequence `name`.
+pub(super) fn note_sequence_checked(txn: nusadb_core::TxnId, name: &str, bit: u8) {
+    CHECKED_SEQUENCES.with(|cell| {
+        let mut checked = cell.borrow_mut();
+        if checked.txn != Some(txn) {
+            checked.txn = Some(txn);
+            checked.uses.clear();
+        }
+        *checked.uses.entry(name.to_owned()).or_default() |= bit;
+    });
+}
+
 /// A snapshot of the session state the niladic session functions read.
 struct Context {
     /// The session user (`CURRENT_USER` / `SESSION_USER`).
@@ -67,6 +101,7 @@ pub(super) fn set_session_context(
     schema: &str,
     temp_schema: Option<&str>,
 ) {
+    CHECKED_SEQUENCES.with(|cell| cell.borrow_mut().uses.clear());
     SESSION_CONTEXT.with(|cell| {
         *cell.borrow_mut() = Some(Context {
             user: user.to_owned(),

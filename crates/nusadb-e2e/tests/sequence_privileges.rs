@@ -1,0 +1,322 @@
+//! Privileges on sequences.
+//!
+//! `nextval` needs `USAGE` or `UPDATE`, `currval` needs `SELECT` or `USAGE`, `setval` needs `UPDATE`.
+//! A `SERIAL` column draws with the inserting role's privileges, an identity column does not need
+//! any. A sequence created before sequences recorded owners stays open until `PUBLIC` loses it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use wire_session::{DENIED, Db, ok, one, open, refused, run};
+
+async fn sequence(db: &mut Db) {
+    ok(&mut db.owner, "CREATE SEQUENCE s").await;
+    ok(&mut db.owner, "SELECT nextval('s')").await;
+}
+
+#[tokio::test]
+async fn a_role_with_nothing_may_do_nothing_with_a_sequence() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    for sql in [
+        "SELECT nextval('s')",
+        "SELECT currval('s')",
+        "SELECT setval('s', 10)",
+    ] {
+        refused(&mut db.alice, sql, DENIED).await;
+    }
+    assert_eq!(one(&mut db.owner, "SELECT nextval('s')").await, "2");
+}
+
+#[tokio::test]
+async fn each_function_takes_its_own_privileges() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    // (privilege, nextval, currval, setval), as the reference answers.
+    for (privilege, draw, read, set) in [
+        ("USAGE", true, true, false),
+        ("SELECT", false, true, false),
+        ("UPDATE", true, false, true),
+    ] {
+        ok(
+            &mut db.owner,
+            &format!("GRANT {privilege} ON SEQUENCE s TO alice"),
+        )
+        .await;
+        for (allowed, sql) in [
+            (draw, "SELECT nextval('s')"),
+            (read, "SELECT currval('s')"),
+            (set, "SELECT setval('s', 100)"),
+        ] {
+            if allowed {
+                ok(&mut db.alice, sql).await;
+            } else {
+                refused(&mut db.alice, sql, DENIED).await;
+            }
+        }
+        ok(
+            &mut db.owner,
+            &format!("REVOKE {privilege} ON SEQUENCE s FROM alice"),
+        )
+        .await;
+    }
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+}
+
+#[tokio::test]
+async fn a_grant_reaches_a_member_and_public() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.root, "CREATE ROLE staff").await;
+    ok(&mut db.root, "GRANT staff TO alice").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO staff").await;
+    let mut alice = open(&db.engine, "alice").await;
+    ok(&mut alice, "SELECT nextval('s')").await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM staff").await;
+    refused(&mut alice, "SELECT nextval('s')", DENIED).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO PUBLIC").await;
+    ok(&mut alice, "SELECT nextval('s')").await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM PUBLIC").await;
+    refused(&mut alice, "SELECT nextval('s')", DENIED).await;
+}
+
+#[tokio::test]
+async fn a_revoke_bites_the_next_statement_of_a_session() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    ok(&mut db.alice, "SELECT nextval('s')").await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM alice").await;
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+    ok(&mut db.alice, "BEGIN").await;
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+    ok(&mut db.alice, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn a_statement_drawing_per_row_is_checked_like_one_drawing_once() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.owner, "CREATE TABLE t (id INT)").await;
+    ok(&mut db.owner, "GRANT INSERT ON t TO alice").await;
+    let per_row = "INSERT INTO t VALUES (nextval('s')), (nextval('s')), (nextval('s'))";
+    refused(&mut db.alice, per_row, DENIED).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    ok(&mut db.alice, per_row).await;
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM t").await, "3");
+}
+
+#[tokio::test]
+async fn a_serial_column_draws_with_the_inserting_roles_privileges() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id SERIAL, v TEXT)").await;
+    ok(&mut db.owner, "GRANT SELECT, INSERT ON t TO alice").await;
+    ok(&mut db.owner, "INSERT INTO t (v) VALUES ('owner')").await;
+    refused(&mut db.alice, "INSERT INTO t (v) VALUES ('a')", DENIED).await;
+    // An explicit value draws nothing.
+    ok(&mut db.alice, "INSERT INTO t (id, v) VALUES (100, 'b')").await;
+    // Neither SELECT on the sequence.
+    ok(&mut db.owner, "GRANT SELECT ON SEQUENCE t_id_seq TO alice").await;
+    refused(&mut db.alice, "INSERT INTO t (v) VALUES ('c')", DENIED).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE t_id_seq TO alice").await;
+    ok(&mut db.alice, "INSERT INTO t (v) VALUES ('d')").await;
+    ok(
+        &mut db.owner,
+        "REVOKE USAGE ON SEQUENCE t_id_seq FROM alice",
+    )
+    .await;
+    ok(&mut db.owner, "GRANT UPDATE ON SEQUENCE t_id_seq TO alice").await;
+    ok(&mut db.alice, "INSERT INTO t (v) VALUES ('e')").await;
+}
+
+#[tokio::test]
+async fn an_identity_column_needs_no_privilege_on_its_sequence() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE d (id INT GENERATED BY DEFAULT AS IDENTITY, v TEXT)",
+        "CREATE TABLE a (id INT GENERATED ALWAYS AS IDENTITY, v TEXT)",
+        "GRANT SELECT, INSERT ON d TO alice",
+        "GRANT SELECT, INSERT ON a TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    assert_eq!(
+        one(&mut db.alice, "INSERT INTO d (v) VALUES ('x') RETURNING id").await,
+        "1"
+    );
+    assert_eq!(
+        one(&mut db.alice, "INSERT INTO a (v) VALUES ('x') RETURNING id").await,
+        "1"
+    );
+    // The sequence itself stays closed.
+    refused(&mut db.alice, "SELECT nextval('d_id_seq')", DENIED).await;
+    refused(&mut db.alice, "SELECT setval('a_id_seq', 5)", DENIED).await;
+}
+
+#[tokio::test]
+async fn a_copy_of_a_by_default_identity_column_draws_as_a_serial_column() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.owner,
+        "CREATE TABLE src (id INT GENERATED BY DEFAULT AS IDENTITY, v TEXT)",
+    )
+    .await;
+    ok(&mut db.owner, "GRANT SELECT ON src TO alice").await;
+    ok(
+        &mut db.alice,
+        "CREATE TABLE mine (LIKE src INCLUDING DEFAULTS)",
+    )
+    .await;
+    refused(&mut db.alice, "INSERT INTO mine (v) VALUES ('x')", DENIED).await;
+}
+
+#[tokio::test]
+async fn truncate_restart_identity_needs_the_sequences_owner() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id SERIAL, v TEXT)").await;
+    ok(&mut db.owner, "INSERT INTO t (v) VALUES ('x')").await;
+    ok(&mut db.owner, "GRANT TRUNCATE ON t TO alice").await;
+    refused(&mut db.alice, "TRUNCATE t RESTART IDENTITY", DENIED).await;
+    ok(&mut db.alice, "TRUNCATE t").await;
+    ok(&mut db.owner, "TRUNCATE t RESTART IDENTITY").await;
+}
+
+#[tokio::test]
+async fn altering_a_sequence_stays_with_its_owner_whatever_is_granted() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(
+        &mut db.owner,
+        "GRANT USAGE, SELECT, UPDATE ON SEQUENCE s TO alice",
+    )
+    .await;
+    refused(&mut db.alice, "ALTER SEQUENCE s RESTART", DENIED).await;
+    refused(&mut db.alice, "DROP SEQUENCE s", DENIED).await;
+    ok(&mut db.owner, "ALTER SEQUENCE s RESTART").await;
+}
+
+#[tokio::test]
+async fn a_holder_cannot_pass_a_grant_on() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    refused(&mut db.alice, "GRANT USAGE ON SEQUENCE s TO alice", DENIED).await;
+    ok(
+        &mut db.owner,
+        "GRANT USAGE ON SEQUENCE s TO alice WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut db.alice, "GRANT USAGE ON SEQUENCE s TO alice").await;
+}
+
+#[tokio::test]
+async fn a_grant_names_the_sequence_the_session_reaches() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA app TO owner").await;
+    ok(&mut db.owner, "CREATE SEQUENCE app.s").await;
+    ok(&mut db.owner, "SET search_path = app").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    ok(&mut db.alice, "SELECT nextval('app.s')").await;
+    ok(&mut db.owner, "RESET search_path").await;
+    ok(&mut db.owner, "GRANT SELECT ON SEQUENCE app.s TO alice").await;
+    ok(&mut db.alice, "SELECT currval('app.s')").await;
+    refused(
+        &mut db.root,
+        "GRANT USAGE ON SEQUENCE nothing TO alice",
+        "42P01",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn all_sequences_in_a_schema_reaches_each_of_them() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA app TO owner").await;
+    for sql in [
+        "CREATE SEQUENCE s",
+        "CREATE SEQUENCE app.s",
+        "CREATE TABLE app.t (id SERIAL)",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(
+        &mut db.owner,
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA app TO alice",
+    )
+    .await;
+    ok(&mut db.alice, "SELECT nextval('app.s')").await;
+    ok(&mut db.alice, "SELECT nextval('app.t_id_seq')").await;
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+    ok(
+        &mut db.owner,
+        "REVOKE USAGE ON ALL SEQUENCES IN SCHEMA app FROM alice",
+    )
+    .await;
+    refused(&mut db.alice, "SELECT nextval('app.s')", DENIED).await;
+}
+
+#[tokio::test]
+async fn information_schema_lists_a_sequence_to_who_holds_a_privilege_on_it() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    let listed = "SELECT count(*) FROM information_schema.sequences";
+    assert_eq!(one(&mut db.alice, listed).await, "0");
+    assert_eq!(one(&mut db.owner, listed).await, "1");
+    ok(&mut db.owner, "GRANT SELECT ON SEQUENCE s TO alice").await;
+    assert_eq!(one(&mut db.alice, listed).await, "1");
+}
+
+/// Take the owner row off sequence `name`, the state a sequence of an earlier release is in.
+async fn as_if_from_an_earlier_release(db: &mut Db, name: &str) {
+    ok(
+        &mut db.root,
+        &format!("DELETE FROM nusadb_owners WHERE object = '{name}'"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_sequence_from_an_earlier_release_stays_open_until_public_loses_it() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE t (id SERIAL, v TEXT)").await;
+    ok(&mut db.owner, "GRANT INSERT ON t TO alice").await;
+    as_if_from_an_earlier_release(&mut db, "t_id_seq").await;
+    ok(&mut db.alice, "INSERT INTO t (v) VALUES ('a')").await;
+    ok(&mut db.alice, "SELECT nextval('t_id_seq')").await;
+    ok(&mut db.alice, "SELECT setval('t_id_seq', 50)").await;
+    // It reads as the superuser's: nobody else may change it.
+    refused(&mut db.alice, "ALTER SEQUENCE t_id_seq RESTART", DENIED).await;
+    refused(&mut db.owner, "ALTER SEQUENCE t_id_seq RESTART", DENIED).await;
+    refused(
+        &mut db.owner,
+        "REVOKE USAGE ON SEQUENCE t_id_seq FROM PUBLIC",
+        DENIED,
+    )
+    .await;
+    // TRUNCATE ... RESTART IDENTITY by the table's owner keeps working on it.
+    ok(&mut db.owner, "TRUNCATE t RESTART IDENTITY").await;
+    for privilege in ["USAGE", "SELECT", "UPDATE"] {
+        ok(
+            &mut db.root,
+            &format!("REVOKE {privilege} ON SEQUENCE t_id_seq FROM PUBLIC"),
+        )
+        .await;
+    }
+    refused(&mut db.alice, "SELECT nextval('t_id_seq')", DENIED).await;
+    refused(&mut db.alice, "INSERT INTO t (v) VALUES ('b')", DENIED).await;
+    ok(&mut db.root, "GRANT USAGE ON SEQUENCE t_id_seq TO PUBLIC").await;
+    ok(&mut db.alice, "SELECT nextval('t_id_seq')").await;
+    assert!(
+        run(&mut db.alice, "SELECT setval('t_id_seq', 5)")
+            .await
+            .is_err()
+    );
+}

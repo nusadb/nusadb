@@ -281,6 +281,16 @@ fn canonical_object(catalog: &dyn Catalog, name: &str) -> Result<String, Error> 
     ))
 }
 
+/// Resolve a sequence name written in a `GRANT` into the key the engine files it under: bare in the
+/// default schema, `schema.name` in any other. A bare name lands in the session's current schema,
+/// as `ALTER SEQUENCE` resolves it.
+fn canonical_sequence(catalog: &dyn Catalog, name: &str) -> String {
+    match super::split_qualified(name) {
+        (Some(schema), bare) => super::qualified_display(schema, bare),
+        (None, bare) => super::qualified_display(&catalog.current_schema(), bare),
+    }
+}
+
 /// Resolve the parsed target list into the plan's form, canonicalizing what can be canonicalized.
 fn resolve_targets(
     catalog: &dyn Catalog,
@@ -308,7 +318,7 @@ fn resolve_targets(
             for name in names {
                 out.push(ast::GrantObject {
                     kind: ObjectKind::Sequence,
-                    name: canonical_object(catalog, &name)?,
+                    name: canonical_sequence(catalog, &name),
                 });
             }
             GrantTargetsPlan::Objects(out)

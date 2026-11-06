@@ -2846,7 +2846,8 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 
 ### Sequences
 
-`nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`.
+`nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`. See
+[Access control](#access-control) for the privileges each needs.
 
 ### Aggregates
 
@@ -2987,6 +2988,35 @@ its owner, and a dropped object takes its grants with it.
 An object created by a release that recorded no owner for its kind (a view, a sequence, a function,
 a procedure, a type or a domain) reads as owned by the bootstrap superuser, so only a superuser may
 replace, change or remove it until it is dropped and created again by the role that should own it.
+
+A sequence has its own privileges, granted with `GRANT ... ON SEQUENCE s` or `GRANT ... ON ALL
+SEQUENCES IN SCHEMA app`:
+
+| Call | Needs |
+| --- | --- |
+| `nextval` | `USAGE` or `UPDATE` |
+| `currval` | `SELECT` or `USAGE` |
+| `setval` | `UPDATE` |
+
+```sql
+CREATE TABLE orders (id SERIAL, total INT);
+GRANT INSERT ON orders TO app;
+GRANT USAGE ON SEQUENCE orders_id_seq TO app;    -- without it an INSERT leaving out id is 42501
+```
+
+A `SERIAL` column draws with the privileges of the role inserting, so a role other than the owner
+that leaves the column out needs `USAGE` or `UPDATE` on the column's sequence. An explicit value
+draws nothing. An identity column (`GENERATED ... AS IDENTITY`) needs no privilege on its sequence:
+`INSERT` on the table is enough, and a direct call on that sequence is checked as above.
+`ALTER SEQUENCE`, `DROP SEQUENCE` and `TRUNCATE ... RESTART IDENTITY` need the sequence's owner, the
+role that created it or its table. `information_schema.sequences` lists a sequence to a role holding
+some privilege on it.
+
+A sequence created by a release that recorded no owner for sequences keeps working for every role,
+so tables drawing from it do not stop accepting rows: `USAGE`, `SELECT` and `UPDATE` stay granted to
+`PUBLIC` until a superuser revokes them (`REVOKE USAGE, SELECT, UPDATE ON SEQUENCE s FROM PUBLIC`).
+So does a by-default identity column created by such a release, which also draws as a `SERIAL`
+column does.
 
 Row-level security restricts which rows a role sees or may write:
 

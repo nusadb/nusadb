@@ -145,6 +145,71 @@ fn exhausted(name: &str, ascending: bool, bound: i64) -> Error {
     ))
 }
 
+/// What a call does with a sequence, which decides the privileges that admit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SequenceUse {
+    /// `nextval` and a `SERIAL` column's draw: `USAGE` or `UPDATE`.
+    Draw,
+    /// `currval`: `SELECT` or `USAGE`.
+    Read,
+    /// `setval`: `UPDATE`.
+    Set,
+}
+
+impl SequenceUse {
+    /// The privilege a denial names, which admits this use on its own, and the other that does.
+    const fn privileges(self) -> (ast::Privilege, Option<ast::Privilege>) {
+        match self {
+            Self::Draw => (ast::Privilege::Usage, Some(ast::Privilege::Update)),
+            Self::Read => (ast::Privilege::Select, Some(ast::Privilege::Usage)),
+            Self::Set => (ast::Privilege::Update, None),
+        }
+    }
+
+    /// A distinct bit, for the statement's record of what it already checked.
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Draw => 1,
+            Self::Read => 2,
+            Self::Set => 4,
+        }
+    }
+}
+
+/// The session must hold a privilege that admits `using` the sequence `name`, or be a superuser.
+/// The answer holds for the statement, so a call per row reads the catalogs once.
+///
+/// # Errors
+/// [`Error::PermissionDenied`] when it does not; propagates storage errors.
+pub(super) fn require_use(
+    engine: &dyn StorageEngine,
+    name: &str,
+    using: SequenceUse,
+) -> Result<(), Error> {
+    let Some(txn) = super::eval::exec_txn() else {
+        return Err(Error::Internal(
+            "a sequence was used outside a statement".to_owned(),
+        ));
+    };
+    if super::session_ctx::sequence_checked(txn, name, using.bit()) {
+        return Ok(());
+    }
+    let user = super::session_ctx::current_user();
+    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
+    let (first, second) = using.privileges();
+    let kind = ast::ObjectKind::Sequence;
+    let admitted = session.has_privilege(engine, txn, kind, name, first)?
+        || match second {
+            Some(privilege) => session.has_privilege(engine, txn, kind, name, privilege)?,
+            None => false,
+        };
+    if !admitted {
+        return Err(crate::rbac::denied(kind, name, first));
+    }
+    super::session_ctx::note_sequence_checked(txn, name, using.bit());
+    Ok(())
+}
+
 /// `nextval` on sequence `id`, named `name`. A sequence that has handed out its last value and does
 /// not cycle reports `2200H` instead of the storage error the engine raises for it. Whether it ran
 /// out is the engine's verdict; the recorded definition only supplies the bound for the message,
@@ -193,16 +258,24 @@ pub(super) struct DrawLimits {
     txn: TxnId,
     /// The recorded definition, once a draw at the edge of the range has needed it.
     def: std::sync::OnceLock<Option<nusadb_core::engine::SequenceDef>>,
+    /// Whether a draw needs the privileges of a `nextval`, as a `SERIAL` column's does. An identity
+    /// column's sequence belongs to the column, so a role that may insert may draw from it.
+    needs_use: bool,
 }
 
 impl DrawLimits {
     /// The limits of a column of declared range `type_range`, drawn in transaction `txn`. Reads
     /// nothing: the sequence's definition is fetched on demand.
-    pub(super) const fn resolve(type_range: Option<(i64, i64)>, txn: TxnId) -> Self {
+    pub(super) const fn resolve(
+        type_range: Option<(i64, i64)>,
+        txn: TxnId,
+        needs_use: bool,
+    ) -> Self {
         Self {
             type_range,
             txn,
             def: std::sync::OnceLock::new(),
+            needs_use,
         }
     }
 
@@ -240,6 +313,9 @@ pub(super) fn next_value_within(
     name: &str,
     limits: &DrawLimits,
 ) -> Result<i64, Error> {
+    if limits.needs_use {
+        require_use(engine, name, SequenceUse::Draw)?;
+    }
     let Some((type_min, type_max)) = limits.type_range else {
         return next_value(engine, id, name);
     };

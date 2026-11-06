@@ -2398,6 +2398,7 @@ impl<'engine> Session<'engine> {
         self.pin_statement_context();
         self.run_read(|txn| {
             let _clock = clock::enter_statement(txn);
+            let _exec_ctx = eval::bind_exec_context(self.engine, txn);
             stream_select_rows(op, self.engine, txn, sink)
         })
     }

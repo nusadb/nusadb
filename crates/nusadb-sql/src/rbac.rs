@@ -624,8 +624,8 @@ struct AccessReads {
     columns: HashMap<(TxnId, String, Privilege), ColumnAccess>,
     /// The table of grants.
     grants: HashMap<TxnId, Arc<[GrantRecord]>>,
-    /// The owners of the objects asked about.
-    owners: HashMap<(TxnId, ObjectKind, String), String>,
+    /// The recorded owners of the objects asked about.
+    owners: HashMap<(TxnId, ObjectKind, String), Option<String>>,
 }
 
 /// A session resolved to the roles it effectively holds and whether it is a superuser — the two
@@ -752,8 +752,11 @@ impl ResolvedSession {
             return Ok(true);
         }
         // A built-in grant to `PUBLIC` that no catalog row records holds until it is revoked.
-        Ok(is_builtin_public_grant(kind, object, privilege)
-            && !builtin_grant_revoked(engine, txn, kind, object, privilege)?)
+        let builtin = is_builtin_public_grant(kind, object, privilege)
+            || unowned_sequence_grant(kind, privilege, || {
+                self.recorded_owner(engine, txn, kind, object)
+            })?;
+        Ok(builtin && !builtin_grant_revoked(engine, txn, kind, object, privilege)?)
     }
 
     /// Read the session's access to the columns of `object`: a table-wide privilege on the object
@@ -836,11 +839,24 @@ impl ResolvedSession {
         kind: ObjectKind,
         object: &str,
     ) -> Result<String, Error> {
+        Ok(self
+            .recorded_owner(engine, txn, kind, object)?
+            .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned()))
+    }
+
+    /// The owner recorded for `object`, as this session last read it in `txn`.
+    fn recorded_owner(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        kind: ObjectKind,
+        object: &str,
+    ) -> Result<Option<String>, Error> {
         let key = (txn, kind, object.to_owned());
         if let Some(owner) = self.reads().owners.get(&key) {
             return Ok(owner.clone());
         }
-        let owner = object_owner(engine, txn, kind, object)?;
+        let owner = recorded_owner(engine, txn, kind, object)?;
         self.reads().owners.insert(key, owner.clone());
         Ok(owner)
     }
@@ -1067,8 +1083,22 @@ pub fn object_owner(
     kind: ObjectKind,
     object: &str,
 ) -> Result<String, Error> {
+    Ok(recorded_owner(engine, txn, kind, object)?
+        .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned()))
+}
+
+/// The owner the catalog records for an object, or `None` for an object with no row.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn recorded_owner(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<Option<String>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
-        return Ok(crate::BOOTSTRAP_SUPERUSER.to_owned());
+        return Ok(None);
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
@@ -1081,10 +1111,10 @@ pub fn object_owner(
             && k == kind.as_str()
             && o == object
         {
-            return Ok(owner.clone());
+            return Ok(Some(owner.clone()));
         }
     }
-    Ok(crate::BOOTSTRAP_SUPERUSER.to_owned())
+    Ok(None)
 }
 
 /// Every `(kind, object)` the owner catalog records for `owner`.
@@ -1413,15 +1443,31 @@ pub fn downgrade_grant_option(
 
 /// Whether `privilege` on `object` is held by `PUBLIC` out of the box, without a catalog row.
 ///
-/// There is exactly one: `CREATE` on the `public` schema, so that every role can create tables in
-/// the default namespace as it always could. It stays in force until an operator runs `REVOKE
+/// The fixed one: `CREATE` on the `public` schema, so that every role can create tables in the
+/// default namespace as it always could. It stays in force until an operator runs `REVOKE
 /// CREATE ON SCHEMA public FROM PUBLIC`, which [`set_builtin_grant_revoked`] records. An explicit
-/// `GRANT ... TO PUBLIC` afterwards brings it back as an ordinary catalog row.
+/// `GRANT ... TO PUBLIC` afterwards brings it back as an ordinary catalog row. A sequence with no
+/// recorded owner has built-in grants too, which [`ResolvedSession::has_privilege`] answers from the
+/// owner catalog.
 #[must_use]
 pub fn is_builtin_public_grant(kind: ObjectKind, object: &str, privilege: Privilege) -> bool {
     kind == ObjectKind::Schema
         && privilege == Privilege::Create
         && object == nusadb_core::PUBLIC_SCHEMA
+}
+
+/// Whether `privilege` on a `kind` object with the recorded owner `owner` is a built-in `PUBLIC`
+/// grant of a sequence from before sequences recorded owners.
+///
+/// Every role could use such a sequence, and the tables that draw from it depend on that, so it
+/// stays open until an operator revokes the grant from `PUBLIC`. A sequence created since then has
+/// an owner row and starts with no grants at all.
+fn unowned_sequence_grant(
+    kind: ObjectKind,
+    privilege: Privilege,
+    owner: impl FnOnce() -> Result<Option<String>, Error>,
+) -> Result<bool, Error> {
+    Ok(kind == ObjectKind::Sequence && privilege.applies_to(kind) && owner()?.is_none())
 }
 
 /// Whether the built-in `PUBLIC` grant of `privilege` on `object` has been revoked.
@@ -1472,7 +1518,11 @@ pub fn set_builtin_grant_revoked(
     privilege: Privilege,
     revoked: bool,
 ) -> Result<(), Error> {
-    if !is_builtin_public_grant(kind, object, privilege) {
+    if !is_builtin_public_grant(kind, object, privilege)
+        && !unowned_sequence_grant(kind, privilege, || {
+            recorded_owner(engine, txn, kind, object)
+        })?
+    {
         return Ok(());
     }
     clear_revoked_defaults(engine, txn, kind, object, Some(privilege))?;

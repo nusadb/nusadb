@@ -58,6 +58,7 @@ pub(super) fn analyze_create_table(
                 generated: None,
                 serial: false,
                 identity_always: false,
+                identity_by_default: false,
             })
             .collect();
         merged.append(&mut ct.columns);
@@ -242,6 +243,7 @@ fn resolve_partition_of(
             generated: None,
             serial: false,
             identity_always: false,
+            identity_by_default: false,
         })
         .collect();
     let bound = convert_partition_bound(&po.bound)?;
@@ -335,6 +337,7 @@ fn merge_inherited_columns(
         generated: None,
         serial: false,
         identity_always: false,
+        identity_by_default: false,
     };
     // Column counts are small, so a linear find-by-name (rather than a side index) keeps this simple
     // and avoids any fallible indexing.
@@ -688,6 +691,8 @@ fn resolve_column_defaults(
             let seq = crate::executor::coldefault::sequence_name(name_base, &column.name);
             let sentinel = if column.identity_always {
                 crate::executor::coldefault::identity_always_default_sql(&seq)
+            } else if column.identity_by_default {
+                crate::executor::coldefault::identity_by_default_sql(&seq)
             } else {
                 crate::executor::coldefault::serial_default_sql(&seq)
             };
