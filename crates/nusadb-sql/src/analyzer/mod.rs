@@ -2444,6 +2444,25 @@ fn column_select_grants(table: &TableSchema, catalog: &dyn Catalog) -> Result<Ve
         .collect()
 }
 
+/// The target's columns, which lead `scope`, under the name `qualifier`: how a definition stored
+/// apart from the statement (a policy, a view's filter) sees the target, which goes by whatever
+/// name the statement gave it.
+pub(crate) fn target_named(
+    scope: &[ScopedColumn],
+    width: usize,
+    qualifier: &str,
+) -> Vec<ScopedColumn> {
+    scope
+        .iter()
+        .take(width)
+        .cloned()
+        .map(|col| ScopedColumn {
+            qualifier: qualifier.to_owned(),
+            ..col
+        })
+        .collect()
+}
+
 /// The scope of a single table, its columns qualified by `qualifier` (the table's name or an
 /// alias): a write's target and its RETURNING, and the secondary table of `UPDATE ... FROM` /
 /// `DELETE ... USING` / `MERGE`, where the same table may appear under an alias.

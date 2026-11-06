@@ -2119,6 +2119,11 @@ fn analyze_row_to_json(
             }
             typed
         },
+        ast::Expr::Column(name) if !scope.iter().any(|c| c.def.name == *name) => {
+            return Err(Error::UndefinedColumn(format!(
+                "column \"{name}\" does not exist"
+            )));
+        },
         _ => {
             return Err(Error::FunctionArgs(
                 "row_to_json() expects a ROW(...) constructor or a table/alias in the FROM clause \

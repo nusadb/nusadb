@@ -1239,11 +1239,12 @@ fn apply_rls(
             base.name
         )));
     }
+    let policy_scope = super::target_named(scope, base.columns.len(), &base.name);
     let policy = build_rls_predicate(
         &base.schema,
         &base.name,
         ast::PolicyCommand::Select,
-        scope,
+        &policy_scope,
         catalog,
     )?;
     Ok(Some(match filter {
@@ -1556,6 +1557,28 @@ fn analyze_row_lock(
         matches!(lock.wait, ast::LockWait::SkipLocked),
         matches!(lock.wait, ast::LockWait::NoWait),
     )))
+}
+
+/// A row lock is a claim to change the row, so beside reading the columns it selects it needs
+/// `UPDATE` on the table it names, table-wide or on a column. A parent is checked as itself, like
+/// any other statement on it.
+fn require_lock_privilege(base: &ast::TableRef, catalog: &dyn Catalog) -> Result<(), Error> {
+    if catalog.is_superuser() {
+        return Ok(());
+    }
+    let Some(table) = lookup_table_ref(base.schema.as_deref(), &base.name, catalog)? else {
+        return Ok(());
+    };
+    let object = format!("{}.{}", table.schema, table.name);
+    let privilege = ast::Privilege::Update;
+    if catalog.has_any_column_privilege(&object, privilege)? {
+        return Ok(());
+    }
+    Err(crate::rbac::denied(
+        ast::ObjectKind::Table,
+        &object,
+        privilege,
+    ))
 }
 
 /// Resolve a `UNION`/`INTERSECT`/`EXCEPT` statement: analyze the operand tree, enforce
@@ -2278,6 +2301,11 @@ fn analyze_select_scoped(
         filter.as_ref(),
         base_qualifier.as_deref(),
     )?;
+    if row_lock.is_some()
+        && let Some(base) = sel.from.as_ref().map(|f| &f.base)
+    {
+        require_lock_privilege(base, catalog)?;
+    }
     // The lock targets for the expanded-parent case; empty when `table` itself is the one target.
     let lock_tables = if row_lock.is_some() && !simple_shape {
         expanded_lock_tables

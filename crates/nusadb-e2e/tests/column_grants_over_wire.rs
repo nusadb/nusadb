@@ -482,9 +482,9 @@ async fn a_write_reads_no_whole_row_without_select_on_every_column() {
         "UPDATE t SET a = 1 WHERE row_to_json(t)::text LIKE '%hunter2%'",
         "UPDATE t SET a = length(row_to_json(t)::text)",
         "DELETE FROM t WHERE row_to_json(t)::text LIKE '%hunter2%'",
-        "UPDATE v SET a = 5 RETURNING row_to_json(t)",
-        "UPDATE v SET a = 5 WHERE row_to_json(t)::text LIKE '%hunter2%'",
-        "DELETE FROM v RETURNING row_to_json(t)",
+        "UPDATE v SET a = 5 RETURNING row_to_json(v)",
+        "UPDATE v SET a = 5 WHERE row_to_json(v)::text LIKE '%hunter2%'",
+        "DELETE FROM v RETURNING row_to_json(v)",
     ] {
         denied_both(&mut clerk, sql).await;
     }

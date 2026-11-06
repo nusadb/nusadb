@@ -14,6 +14,16 @@ use super::*;
     reason = "flat INSERT analysis: column resolution, per-cell typing, RETURNING, ON CONFLICT, RLS"
 )]
 pub(super) fn analyze_insert(ins: ast::Insert, catalog: &dyn Catalog) -> Result<InsertPlan, Error> {
+    analyze_insert_named(ins, None, catalog)
+}
+
+/// [`analyze_insert`], with `RETURNING` naming the target `name` when the statement wrote a name
+/// other than the table's: a view it was rewritten from.
+fn analyze_insert_named(
+    ins: ast::Insert,
+    name: Option<&str>,
+    catalog: &dyn Catalog,
+) -> Result<InsertPlan, Error> {
     let overriding = ins.overriding;
     // The system-catalog namespace is reserved: a user INSERT into e.g. `nusadb_policies`
     // would forge a policy and bypass RLS entirely.
@@ -54,7 +64,8 @@ pub(super) fn analyze_insert(ins: ast::Insert, catalog: &dyn Catalog) -> Result<
             .is_some_and(|c| matches!(c.action, ast::ConflictAction::DoUpdate { .. }));
     let target_cols = target_columns(&table, None, reads_target, catalog)?;
     // RETURNING projects the inserted rows: resolve it against the table's columns.
-    let returning = analyze_returning(&ins.returning, &table, &table.name, &target_cols, catalog)?;
+    let target_name = name.unwrap_or(&table.name);
+    let returning = analyze_returning(&ins.returning, &table, target_name, &target_cols, catalog)?;
     // `ON CONFLICT`: `DO NOTHING` skips conflicting rows; `DO UPDATE` upserts the existing
     // row. Resolved against the target table (DO UPDATE also resolves the arbiter + EXCLUDED scope).
     let on_conflict = match ins.on_conflict {
@@ -811,13 +822,22 @@ pub(super) fn analyze_update_stmt(
     upd: ast::Update,
     catalog: &dyn Catalog,
 ) -> Result<UpdatePlan, Error> {
+    update_with_descendants(upd, None, catalog)
+}
+
+/// [`analyze_update_stmt`], for a statement rewritten from the view `view` when it has one.
+fn update_with_descendants(
+    upd: ast::Update,
+    view: Option<&ViewWrite>,
+    catalog: &dyn Catalog,
+) -> Result<UpdatePlan, Error> {
     let descendants = write_descendants(upd.only, upd.schema.as_deref(), &upd.table, catalog)?;
     if descendants.is_empty() {
-        return analyze_update(upd, catalog, None);
+        return analyze_update(upd, catalog, None, view);
     }
     let mut parent = upd.clone();
     parent.only = true;
-    let mut plan = analyze_update(parent, catalog, None)?;
+    let mut plan = analyze_update(parent, catalog, None, view)?;
     // Each descendant is reached through the parent: its target takes the parent's privileges and
     // row-level security, so all of them share one lookup of the parent's grants.
     let UpdatePlan {
@@ -825,7 +845,8 @@ pub(super) fn analyze_update_stmt(
         propagate,
         ..
     } = &mut plan;
-    let via = Via::new(parent_table, update_reads_target(&upd), catalog)?;
+    let reads_target = update_reads_target(&upd) || view.is_some_and(ViewWrite::reads_target);
+    let via = Via::new(parent_table, reads_target, catalog)?;
     for descendant in descendants {
         // The descendant is a schema-qualified edge key, bare for `public`; split it and name the
         // schema explicitly so the sub-plan targets exactly the recorded table. A bare name would
@@ -836,7 +857,7 @@ pub(super) fn analyze_update_stmt(
         sub.only = true;
         sub.schema = Some(sub_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
         sub_name.clone_into(&mut sub.table);
-        let mut sub_plan = analyze_update(sub, catalog, Some(&via))?;
+        let mut sub_plan = analyze_update(sub, catalog, Some(&via), view)?;
         // Reached through the parent: a bound-leaving new image moves to its sibling partition.
         sub_plan.partition_via_parent = true;
         propagate.push(sub_plan);
@@ -850,20 +871,30 @@ pub(super) fn analyze_delete_stmt(
     del: ast::Delete,
     catalog: &dyn Catalog,
 ) -> Result<DeletePlan, Error> {
+    delete_with_descendants(del, None, catalog)
+}
+
+/// [`analyze_delete_stmt`], for a statement rewritten from the view `view` when it has one.
+fn delete_with_descendants(
+    del: ast::Delete,
+    view: Option<&ViewWrite>,
+    catalog: &dyn Catalog,
+) -> Result<DeletePlan, Error> {
     let descendants = write_descendants(del.only, del.schema.as_deref(), &del.table, catalog)?;
     if descendants.is_empty() {
-        return analyze_delete(del, catalog, None);
+        return analyze_delete(del, catalog, None, view);
     }
     let mut parent = del.clone();
     parent.only = true;
-    let mut plan = analyze_delete(parent, catalog, None)?;
+    let mut plan = analyze_delete(parent, catalog, None, view)?;
     // As in `analyze_update_stmt`: each descendant's target is reached through the parent.
     let DeletePlan {
         table: parent_table,
         propagate,
         ..
     } = &mut plan;
-    let via = Via::new(parent_table, delete_reads_target(&del), catalog)?;
+    let reads_target = delete_reads_target(&del) || view.is_some_and(ViewWrite::reads_target);
+    let via = Via::new(parent_table, reads_target, catalog)?;
     for descendant in descendants {
         // As in `analyze_update_stmt`: split the qualified edge key into the sub-plan's target.
         let (sub_schema, sub_name) = super::split_qualified(&descendant);
@@ -871,7 +902,7 @@ pub(super) fn analyze_delete_stmt(
         sub.only = true;
         sub.schema = Some(sub_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
         sub_name.clone_into(&mut sub.table);
-        propagate.push(analyze_delete(sub, catalog, Some(&via))?);
+        propagate.push(analyze_delete(sub, catalog, Some(&via), view)?);
     }
     Ok(plan)
 }
@@ -1000,6 +1031,40 @@ fn gate_target_scope(scope: &mut [ScopedColumn], target_cols: &[TargetColumn]) {
     }
 }
 
+/// What a write rewritten from an auto-updatable view keeps of the view: the rows it exposes. The
+/// statement itself names the view, so this is resolved apart from it, under the name the view's
+/// definition gives its base table.
+pub(super) struct ViewWrite {
+    /// The name of the base table in the view's definition.
+    qualifier: String,
+    /// The view's row filter.
+    filter: Option<ast::Expr>,
+}
+
+impl ViewWrite {
+    /// Whether the view's filter reads a column of the target.
+    const fn reads_target(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// `filter` narrowed to the rows the view exposes. `scope` leads with the `width` columns of the
+    /// target.
+    fn narrow(
+        &self,
+        filter: Option<TypedExpr>,
+        scope: &[ScopedColumn],
+        width: usize,
+        catalog: &dyn Catalog,
+    ) -> Result<Option<TypedExpr>, Error> {
+        let scope = super::target_named(scope, width, &self.qualifier);
+        let exposed = analyze_predicate(self.filter.clone(), &scope, catalog)?;
+        Ok(match (filter, exposed) {
+            (Some(filter), Some(exposed)) => Some(and_exprs(filter, exposed)),
+            (filter, exposed) => filter.or(exposed),
+        })
+    }
+}
+
 /// Refuse a secondary UPDATE/DELETE source that has the target's name: `name.col` would then mean
 /// either table. One of them needs an alias, as in a SELECT's FROM.
 fn reject_repeated_qualifier(target: &str, source: &str) -> Result<(), Error> {
@@ -1025,6 +1090,7 @@ pub(super) fn analyze_update(
     upd: ast::Update,
     catalog: &dyn Catalog,
     via: Option<&Via<'_>>,
+    view: Option<&ViewWrite>,
 ) -> Result<UpdatePlan, Error> {
     // The system-catalog namespace is reserved: a user UPDATE of e.g. `nusadb_policies`
     // could widen a policy's USING predicate and bypass RLS.
@@ -1055,7 +1121,8 @@ pub(super) fn analyze_update(
     // correlated subquery, needs SELECT on it (table-wide or on the column). An unconditional
     // `UPDATE t SET c = 1` reads nothing and needs only UPDATE, which keeps a write-only role
     // write-only.
-    let target_cols = target_columns(&table, via, update_reads_target(&upd), catalog)?;
+    let reads_target = update_reads_target(&upd) || view.is_some_and(ViewWrite::reads_target);
+    let target_cols = target_columns(&table, via, reads_target, catalog)?;
     // The statement names the target by its alias, else by the table it names: the parent, for a
     // sub-plan reached through it.
     let target_qual = upd.alias.clone().unwrap_or_else(|| access.name.clone());
@@ -1118,17 +1185,21 @@ pub(super) fn analyze_update(
         });
     }
     let mut filter = analyze_predicate(upd.filter, &scope, catalog)?;
+    if let Some(view) = view {
+        filter = view.narrow(filter, &scope, table.columns.len(), catalog)?;
+    }
     // Row-level security: a non-superuser may update only the rows the UPDATE/ALL policies'
     // USING grant (AND-injected into the filter, like DELETE), and only to values their WITH CHECK
     // admit (`rls_check`, evaluated against each post-update row by the executor). Default-deny
     // FALSE on both sides when no policy applies.
     let rls_check =
         if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
+            let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
             let using = build_rls_predicate(
                 &access.schema,
                 &access.name,
                 ast::PolicyCommand::Update,
-                &scope,
+                &policy_scope,
                 catalog,
             )?;
             filter = Some(match filter {
@@ -1139,7 +1210,7 @@ pub(super) fn analyze_update(
                 &access.schema,
                 &access.name,
                 ast::PolicyCommand::Update,
-                &scope,
+                &policy_scope,
                 catalog,
             )?)
         } else {
@@ -1209,6 +1280,7 @@ pub(super) fn analyze_delete(
     del: ast::Delete,
     catalog: &dyn Catalog,
     via: Option<&Via<'_>>,
+    view: Option<&ViewWrite>,
 ) -> Result<DeletePlan, Error> {
     // The system-catalog namespace is reserved: a user DELETE on e.g. `nusadb_rls` would
     // switch row-level security off for the affected tables.
@@ -1235,7 +1307,8 @@ pub(super) fn analyze_delete(
     let access = via.map_or(&table, |v| v.parent);
     super::dcl::require_table_privilege(catalog, access, ast::Privilege::Delete)?;
     // As for UPDATE: every column of the target the statement reads needs SELECT on it.
-    let target_cols = target_columns(&table, via, delete_reads_target(&del), catalog)?;
+    let reads_target = delete_reads_target(&del) || view.is_some_and(ViewWrite::reads_target);
+    let target_cols = target_columns(&table, via, reads_target, catalog)?;
     // As for UPDATE: the target goes by its alias, else by the table the statement names.
     let target_qual = del.alias.clone().unwrap_or_else(|| access.name.clone());
     // RETURNING projects the deleted rows, resolved against the table's columns.
@@ -1273,15 +1346,19 @@ pub(super) fn analyze_delete(
         using_table = Some(schema);
     }
     let mut filter = analyze_predicate(del.filter, &scope, catalog)?;
+    if let Some(view) = view {
+        filter = view.narrow(filter, &scope, table.columns.len(), catalog)?;
+    }
     // Row-level security: a non-superuser may only delete rows the DELETE/ALL policies grant.
     // DELETE has no WITH CHECK, so injecting the USING predicate is complete (default-deny FALSE
     // when no policy applies, like SELECT).
     if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
+        let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
         let policy = build_rls_predicate(
             &access.schema,
             &access.name,
             ast::PolicyCommand::Delete,
-            &scope,
+            &policy_scope,
             catalog,
         )?;
         filter = Some(match filter {
@@ -1724,6 +1801,8 @@ pub(super) struct UpdatableView {
     base_schema: Option<String>,
     /// The base table's name.
     base_table: String,
+    /// The base table's name in the view's definition: its alias there, else its name.
+    base_qualifier: String,
     /// The view's own row filter (its `WHERE`, written in terms of base columns), combined under
     /// `AND` into an UPDATE/DELETE so the statement only affects the rows the view exposes.
     filter: Option<ast::Expr>,
@@ -1838,23 +1917,11 @@ pub(super) fn resolve_updatable_view(
     Ok(Some(UpdatableView {
         base_schema: base.schema.clone(),
         base_table: base.name.clone(),
+        base_qualifier: base.alias.clone().unwrap_or_else(|| base.name.clone()),
         filter: select.filter.clone(),
         col_map: out_names.into_iter().zip(base_cols).collect(),
         check_option: catalog.lookup_view_check_option(&key)?,
     }))
-}
-
-/// Combine a statement filter with the view's own filter under `AND` (either may be absent).
-fn and_filters(stmt: Option<ast::Expr>, view: Option<ast::Expr>) -> Option<ast::Expr> {
-    match (stmt, view) {
-        (Some(a), Some(b)) => Some(ast::Expr::Binary {
-            left: Box::new(a),
-            op: ast::BinaryOp::And,
-            right: Box::new(b),
-        }),
-        (Some(only), None) | (None, Some(only)) => Some(only),
-        (None, None) => None,
-    }
 }
 
 /// INSERT through an auto-updatable view: map the (view) target columns to base columns and re-run
@@ -1900,7 +1967,7 @@ fn insert_through_view(
     ins.schema = view.base_schema;
     ins.table = view.base_table;
     ins.columns = base_columns;
-    let mut plan = analyze_insert(ins, catalog)?;
+    let mut plan = analyze_insert_named(ins, Some(&view_name), catalog)?;
     // WITH CHECK OPTION: every row inserted through the view must satisfy the view's `WHERE` (in base
     // columns), enforced against the fully-defaulted row at execution.
     if check_option {
@@ -1948,8 +2015,8 @@ fn require_full_identity_view(
     Ok(())
 }
 
-/// UPDATE through an auto-updatable view: retarget the base table and AND the view's filter into the
-/// WHERE so only rows the view exposes are updated.
+/// UPDATE through an auto-updatable view: retarget the base table, keep the statement on the name
+/// it gave the view, and narrow it to the rows the view exposes.
 fn update_through_view(
     mut upd: ast::Update,
     view: UpdatableView,
@@ -1961,7 +2028,6 @@ fn update_through_view(
     // retargeted base table.
     require_full_identity_view(&view, view_name, catalog)?;
     let check_option = view.check_option;
-    let view_filter = view.filter.clone();
     // `SET v = DEFAULT` assigns the view column's default, and a view column has none: the value
     // is NULL, as for a column an INSERT through the view leaves out, not the base column's default.
     for assignment in &mut upd.assignments {
@@ -1969,27 +2035,44 @@ fn update_through_view(
             assignment.value = Some(ast::Expr::Literal(ast::Value::Null));
         }
     }
-    upd.filter = and_filters(upd.filter.take(), view.filter);
+    let write = ViewWrite {
+        qualifier: view.base_qualifier,
+        filter: view.filter,
+    };
+    upd.alias.get_or_insert_with(|| view_name.to_owned());
     upd.schema = view.base_schema;
     upd.table = view.base_table;
-    let mut plan = analyze_update(upd, catalog, None)?;
+    let mut plan = update_with_descendants(upd, Some(&write), catalog)?;
     // WITH CHECK OPTION: each post-update row must still be visible through the view (satisfy its
-    // `WHERE`), enforced against the post-update row at execution.
+    // `WHERE`), enforced against the post-update row at execution, wherever the row lives.
     if check_option {
-        let scope = super::single_table_scope(&plan.table);
-        plan.view_check =
-            super::analyze_predicate(view_filter, &scope, catalog)?.map(|predicate| {
-                crate::planner::ViewCheck {
-                    predicate,
-                    view: view_name.to_owned(),
-                }
-            });
+        attach_view_check(&mut plan, &write, view_name, catalog)?;
     }
     Ok(plan)
 }
 
-/// DELETE through an auto-updatable view: retarget the base table and AND the view's filter into the
-/// WHERE so only rows the view exposes are deleted.
+/// Give `plan` and the sub-plans of the tables below it the check of a view `WITH CHECK OPTION`.
+fn attach_view_check(
+    plan: &mut UpdatePlan,
+    write: &ViewWrite,
+    view_name: &str,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
+    let scope = super::scope_of_aliased(&plan.table, &write.qualifier);
+    plan.view_check = analyze_predicate(write.filter.clone(), &scope, catalog)?.map(|predicate| {
+        crate::planner::ViewCheck {
+            predicate,
+            view: view_name.to_owned(),
+        }
+    });
+    for sub_plan in &mut plan.propagate {
+        attach_view_check(sub_plan, write, view_name, catalog)?;
+    }
+    Ok(())
+}
+
+/// DELETE through an auto-updatable view: retarget the base table, keep the statement on the name
+/// it gave the view, and narrow it to the rows the view exposes.
 fn delete_through_view(
     mut del: ast::Delete,
     view: UpdatableView,
@@ -1999,8 +2082,12 @@ fn delete_through_view(
     // RETURNING flows through: the identity check guarantees every base column is exposed under its
     // own name, so RETURNING resolves against the retargeted base table.
     require_full_identity_view(&view, view_name, catalog)?;
-    del.filter = and_filters(del.filter.take(), view.filter);
+    let write = ViewWrite {
+        qualifier: view.base_qualifier,
+        filter: view.filter,
+    };
+    del.alias.get_or_insert_with(|| view_name.to_owned());
     del.schema = view.base_schema;
     del.table = view.base_table;
-    analyze_delete(del, catalog, None)
+    delete_with_descendants(del, Some(&write), catalog)
 }
