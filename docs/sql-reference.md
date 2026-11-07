@@ -2971,6 +2971,11 @@ transaction's isolation level: a grant, a revoke or an owner change another sess
 to the next statement of a `REPEATABLE READ` or `SERIALIZABLE` transaction as well. Row-level
 security policies are read with the statement's snapshot.
 
+A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
+option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
+unless the statement ends in `CASCADE`, which also revokes, entirely, what that role passed on and
+what was passed on from there.
+
 A `GRANT` or `REVOKE` naming a table, view or sequence that does not exist is refused with `42P01`,
 whoever runs it, and `ALL TABLES IN SCHEMA` or `ALL SEQUENCES IN SCHEMA` naming a schema that does
 not exist with `3F000`. `ALL TABLES IN SCHEMA public` reaches the tables users made there, never the

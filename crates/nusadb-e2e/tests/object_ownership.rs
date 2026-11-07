@@ -745,6 +745,51 @@ async fn all_tables_in_the_default_schema_leaves_out_the_system_catalogs() {
     );
 }
 
+/// A revoke on every table of a schema takes each grant, honours the grant chains on each table,
+/// and leaves the grants on other objects.
+#[tokio::test]
+async fn a_schema_wide_revoke_follows_each_tables_grant_chain() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+    let mut carol_as = wire_session::session(&db, "carol").await;
+    for sql in [
+        "CREATE TABLE a1 (x INT)",
+        "CREATE TABLE a2 (x INT)",
+        "CREATE SEQUENCE sq",
+        "GRANT SELECT, INSERT ON a1, a2 TO alice WITH GRANT OPTION",
+        "GRANT USAGE ON SEQUENCE sq TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(&mut db.alice, "GRANT SELECT ON a1, a2 TO carol").await;
+    refused(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON ALL TABLES IN SCHEMA public FROM alice",
+        "2BP01",
+    )
+    .await;
+    ok(&mut carol_as, "SELECT count(*) FROM a2").await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON ALL TABLES IN SCHEMA public FROM alice CASCADE",
+    )
+    .await;
+    refused(&mut carol_as, "SELECT count(*) FROM a1", DENIED).await;
+    refused(&mut carol_as, "SELECT count(*) FROM a2", DENIED).await;
+    ok(&mut db.alice, "SELECT count(*) FROM a2").await;
+    refused(&mut db.alice, "GRANT SELECT ON a1 TO carol", DENIED).await;
+    ok(&mut db.alice, "GRANT INSERT ON a1 TO carol").await;
+    ok(
+        &mut db.owner,
+        "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM alice",
+    )
+    .await;
+    refused(&mut db.alice, "SELECT count(*) FROM a1", DENIED).await;
+    ok(&mut db.alice, "INSERT INTO a2 VALUES (1)").await;
+    ok(&mut carol_as, "INSERT INTO a1 VALUES (1)").await;
+    ok(&mut db.alice, "SELECT nextval('sq')").await;
+}
+
 #[tokio::test]
 async fn a_dropped_object_takes_its_grants_with_it() {
     let mut db = Db::new().await;

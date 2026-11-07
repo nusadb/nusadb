@@ -238,7 +238,13 @@ pub(super) fn run_revoke(
             };
             for grantee in &plan.grantees {
                 let mut visited = std::collections::HashSet::new();
-                revoke_one(&target, grantee, &mut visited, &mut book)?;
+                revoke_one(
+                    &target,
+                    grantee,
+                    &mut visited,
+                    &mut book,
+                    plan.grant_option_for,
+                )?;
                 // A built-in `PUBLIC` privilege has no catalog row for the revoke to delete, so
                 // the revoke is recorded instead. Only the direct form counts: a cascade that
                 // happens to reach `PUBLIC` removes the rows it found and nothing more.
@@ -308,6 +314,10 @@ struct RevokeTarget<'a> {
 /// Revoke one (grantee, object, privilege) triple, honouring `GRANT OPTION FOR` and the
 /// cascade/restrict behaviour.
 ///
+/// `GRANT OPTION FOR` takes only the option from the grantee it names (`option_only`); what that
+/// grantee passed on with the option goes entirely, as everything it passed on goes with a revoke
+/// of the privilege itself.
+///
 /// `visited` guards the cascade against a cycle in the *grantor* graph. A grant is stored as one
 /// row per `(grantee, kind, object, privilege)`, so a re-grant re-parents the existing row to the
 /// new grantor — two ordinary roles passing a grant option back and forth end up with `a`'s grantor
@@ -318,6 +328,7 @@ fn revoke_one(
     grantee: &Grantee,
     visited: &mut std::collections::HashSet<String>,
     book: &mut rbac::GrantBook,
+    option_only: bool,
 ) -> Result<(), Error> {
     if !visited.insert(grantee.as_str().to_owned()) {
         return Ok(());
@@ -343,10 +354,10 @@ fn revoke_one(
         }
         for dependent in dependents {
             // Recurse so a chain of grant-option handoffs is unwound to its end, not just one link.
-            revoke_one(target, &dependent.grantee, visited, book)?;
+            revoke_one(target, &dependent.grantee, visited, book, false)?;
         }
     }
-    if plan.grant_option_for {
+    if option_only {
         book.downgrade(grantee, kind, object, privilege);
     } else {
         book.remove(grantee, kind, object, privilege);
