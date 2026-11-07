@@ -207,7 +207,12 @@ pub(super) fn run_revoke(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
-    for (kind, object) in expand_targets(&plan.targets, engine, txn)? {
+    let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
+    let targets = expand_targets(&plan.targets, engine, txn)?;
+    // The table-wide grants on every target are read in one pass, revoked there, and written back
+    // together once every object is checked, however many objects the statement reaches.
+    let mut book = rbac::GrantBook::load(engine, txn, &targets)?;
+    for (kind, object) in targets {
         require_sequence_exists(kind, &object, engine)?;
         let wanted = plan
             .privileges
@@ -217,7 +222,7 @@ pub(super) fn run_revoke(
             if !privilege.applies_to(kind) {
                 continue;
             }
-            if !rbac::may_grant(engine, txn, &actor, kind, &object, privilege)? {
+            if !session.may_grant(engine, txn, kind, &object, privilege)? {
                 return Err(Error::PermissionDenied(format!(
                     "cannot revoke {privilege} on {noun} `{object}` — the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
@@ -226,8 +231,6 @@ pub(super) fn run_revoke(
                 )));
             }
             let target = RevokeTarget {
-                engine,
-                txn,
                 plan,
                 kind,
                 object: &object,
@@ -235,7 +238,7 @@ pub(super) fn run_revoke(
             };
             for grantee in &plan.grantees {
                 let mut visited = std::collections::HashSet::new();
-                revoke_one(&target, grantee, &mut visited)?;
+                revoke_one(&target, grantee, &mut visited, &mut book)?;
                 // A built-in `PUBLIC` privilege has no catalog row for the revoke to delete, so
                 // the revoke is recorded instead. Only the direct form counts: a cascade that
                 // happens to reach `PUBLIC` removes the rows it found and nothing more.
@@ -247,10 +250,9 @@ pub(super) fn run_revoke(
         // Column-scoped revokes (all targets are tables — the analyzer validated this).
         if kind == ObjectKind::Table {
             for column_privilege in &plan.column_privileges {
-                if !rbac::may_grant(
+                if !session.may_grant(
                     engine,
                     txn,
-                    &actor,
                     ObjectKind::Table,
                     &object,
                     column_privilege.privilege,
@@ -291,13 +293,12 @@ pub(super) fn run_revoke(
             }
         }
     }
+    book.apply(engine, txn)?;
     Ok(ExecutionResult::Revoked)
 }
 
 /// The parts of a `REVOKE` that stay fixed while the cascade walks from grantee to grantee.
 struct RevokeTarget<'a> {
-    engine: &'a dyn StorageEngine,
-    txn: TxnId,
     plan: &'a RevokePlan,
     kind: ObjectKind,
     object: &'a str,
@@ -316,19 +317,19 @@ fn revoke_one(
     target: &RevokeTarget,
     grantee: &Grantee,
     visited: &mut std::collections::HashSet<String>,
+    book: &mut rbac::GrantBook,
 ) -> Result<(), Error> {
     if !visited.insert(grantee.as_str().to_owned()) {
         return Ok(());
     }
     let RevokeTarget {
-        engine,
-        txn,
         plan,
         kind,
         object,
         privilege,
+        ..
     } = *target;
-    let dependents = rbac::dependent_grants(engine, txn, grantee, kind, object, privilege)?;
+    let dependents = book.dependents(grantee, kind, object, privilege);
     if !dependents.is_empty() {
         if !plan.cascade {
             return Err(Error::DependentObjects(format!(
@@ -342,13 +343,13 @@ fn revoke_one(
         }
         for dependent in dependents {
             // Recurse so a chain of grant-option handoffs is unwound to its end, not just one link.
-            revoke_one(target, &dependent.grantee, visited)?;
+            revoke_one(target, &dependent.grantee, visited, book)?;
         }
     }
     if plan.grant_option_for {
-        rbac::downgrade_grant_option(engine, txn, grantee, kind, object, privilege)?;
+        book.downgrade(grantee, kind, object, privilege);
     } else {
-        rbac::delete_grant(engine, txn, grantee, kind, object, Some(privilege))?;
+        book.remove(grantee, kind, object, privilege);
     }
     Ok(())
 }

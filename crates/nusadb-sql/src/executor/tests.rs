@@ -4912,6 +4912,45 @@ fn a_resolved_session_decides_every_column_from_one_read() {
     assert_eq!(engine.scans_of(COLUMN_PRIVILEGE_CATALOG) - before, 1);
 }
 
+/// A revoke on many tables reads the privilege catalog a fixed number of times, however many tables
+/// it names, and takes every grant it names.
+#[test]
+fn a_revoke_on_many_tables_reads_the_privilege_catalog_once() {
+    use crate::rbac::PRIVILEGE_CATALOG;
+
+    let engine = MockEngine::new();
+    run("CREATE ROLE reader", &engine).unwrap();
+    let tables: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+    for table in &tables {
+        run(&format!("CREATE TABLE {table} (a INT)"), &engine).unwrap();
+    }
+    let list = tables.join(", ");
+    run(
+        &format!("GRANT SELECT, INSERT ON {list} TO reader WITH GRANT OPTION"),
+        &engine,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::rbac::all_grants(&engine, TxnId(1)).unwrap().len(),
+        80
+    );
+    let before = engine.scans_of(PRIVILEGE_CATALOG);
+    run(
+        &format!("REVOKE GRANT OPTION FOR INSERT ON {list} FROM reader"),
+        &engine,
+    )
+    .unwrap();
+    run(&format!("REVOKE SELECT ON {list} FROM reader"), &engine).unwrap();
+    assert!(engine.scans_of(PRIVILEGE_CATALOG) - before <= 2);
+    let grants = crate::rbac::all_grants(&engine, TxnId(1)).unwrap();
+    assert_eq!(grants.len(), 40);
+    assert!(
+        grants
+            .iter()
+            .all(|g| g.privilege == crate::ast::Privilege::Insert && !g.grantable)
+    );
+}
+
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches
 /// the next statement of that transaction, for a statement that was allowed before.
 #[test]

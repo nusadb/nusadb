@@ -1644,6 +1644,161 @@ pub fn delete_column_grant(
     Ok(count)
 }
 
+/// The stored grants on a set of objects, read in one pass.
+///
+/// A statement that revokes on many objects (`REVOKE ... ON ALL TABLES IN SCHEMA`) works its
+/// revokes out against it, and [`GrantBook::apply`] writes them back together.
+#[derive(Debug)]
+pub struct GrantBook {
+    /// The privilege catalog, when it exists.
+    catalog: Option<nusadb_core::TableId>,
+    /// The rows on each object of the set: where each is stored, the grant it holds as the
+    /// statement has left it so far, and whether the statement removed or changed it.
+    rows: HashMap<(ObjectKind, String), Vec<BookRow>>,
+}
+
+/// One row of a [`GrantBook`].
+#[derive(Debug)]
+struct BookRow {
+    tid: nusadb_core::Tid,
+    grant: GrantRecord,
+    removed: bool,
+    changed: bool,
+}
+
+impl GrantBook {
+    /// Read the stored grants on `objects`, one scan of the privilege catalog for all of them.
+    /// Rows naming an unknown kind or privilege are left out, as [`all_grants`] leaves them.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn load(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        objects: &[(ObjectKind, String)],
+    ) -> Result<Self, Error> {
+        let mut rows: HashMap<(ObjectKind, String), Vec<BookRow>> = objects
+            .iter()
+            .map(|(kind, object)| ((*kind, object.clone()), Vec::new()))
+            .collect();
+        let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? else {
+            return Ok(Self {
+                catalog: None,
+                rows,
+            });
+        };
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((tid, bytes)) = scan.try_next()? {
+            if let Some(grant) = decode_grant(&bytes)?
+                && let Some(held) = rows.get_mut(&(grant.kind, grant.object.clone()))
+            {
+                held.push(BookRow {
+                    tid,
+                    grant,
+                    removed: false,
+                    changed: false,
+                });
+            }
+        }
+        Ok(Self {
+            catalog: Some(cat.id),
+            rows,
+        })
+    }
+
+    /// The live rows granting `privilege` on the `kind` object `object`.
+    fn live(
+        &mut self,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+    ) -> impl Iterator<Item = &mut BookRow> {
+        self.rows
+            .get_mut(&(kind, object.to_owned()))
+            .into_iter()
+            .flatten()
+            .filter(move |r| !r.removed && r.grant.privilege == privilege)
+    }
+
+    /// [`dependent_grants`], as the statement has left the grants so far.
+    pub fn dependents(
+        &mut self,
+        grantor: &Grantee,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+    ) -> Vec<GrantRecord> {
+        let grantor = grantor.as_str();
+        self.live(kind, object, privilege)
+            .filter(|r| r.grant.grantor == grantor && r.grant.grantee.as_str() != grantor)
+            .map(|r| r.grant.clone())
+            .collect()
+    }
+
+    /// [`delete_grant`] of one privilege, written back by [`GrantBook::apply`].
+    pub fn remove(
+        &mut self,
+        grantee: &Grantee,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+    ) {
+        for row in self.live(kind, object, privilege) {
+            if &row.grant.grantee == grantee {
+                row.removed = true;
+            }
+        }
+    }
+
+    /// [`downgrade_grant_option`], written back by [`GrantBook::apply`].
+    pub fn downgrade(
+        &mut self,
+        grantee: &Grantee,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+    ) {
+        for row in self.live(kind, object, privilege) {
+            if &row.grant.grantee == grantee && row.grant.grantable {
+                row.grant.grantable = false;
+                row.changed = true;
+            }
+        }
+    }
+
+    /// Write the statement's revokes to the privilege catalog: removed rows are deleted, and a row
+    /// that lost its grant option is stored again without it.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn apply(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+        let Some(cat) = self.catalog else {
+            return Ok(());
+        };
+        let mut rewritten = Vec::new();
+        for row in self.rows.into_values().flatten() {
+            if row.removed || row.changed {
+                engine.delete(txn, cat, row.tid)?;
+            }
+            if row.changed && !row.removed {
+                rewritten.push(row.grant);
+            }
+        }
+        for grant in rewritten {
+            let row = [
+                ast::Value::Text(grant.grantee.as_str().to_owned()),
+                ast::Value::Text(grant.kind.as_str().to_owned()),
+                ast::Value::Text(grant.object.clone()),
+                ast::Value::Text(grant.privilege.as_str().to_owned()),
+                ast::Value::Text(grant.grantor.clone()),
+                ast::Value::Text(flag(grant.grantable)),
+            ];
+            engine.insert(txn, cat, &row::encode(&row, &PRIVILEGE_SCHEMA)?)?;
+        }
+        Ok(())
+    }
+}
+
 /// Drop the grant option on a grant while keeping the privilege — `REVOKE GRANT OPTION FOR`.
 ///
 /// # Errors
