@@ -1325,6 +1325,59 @@ async fn privileges_are_read_as_last_committed_whatever_the_snapshot() {
     }
 }
 
+/// A role granted or taken back after a transaction's snapshot counts from the next statement, as
+/// the grants on objects do.
+#[tokio::test]
+async fn memberships_are_read_as_last_committed_whatever_the_snapshot() {
+    for (isolation, extended) in [
+        ("REPEATABLE READ", false),
+        ("SERIALIZABLE", false),
+        ("REPEATABLE READ", true),
+        ("SERIALIZABLE", true),
+    ] {
+        let mut db = Db::new().await;
+        for sql in [
+            "CREATE ROLE joined NOLOGIN",
+            "CREATE ROLE left_team NOLOGIN",
+            "GRANT left_team TO alice",
+        ] {
+            ok(&mut db.root, sql).await;
+        }
+        for sql in [
+            "CREATE TABLE seen (a INT)",
+            "CREATE TABLE tin (a INT)",
+            "CREATE TABLE tout (a INT)",
+            "GRANT SELECT ON seen TO alice",
+            "GRANT SELECT ON tin TO joined",
+            "GRANT SELECT ON tout TO left_team",
+        ] {
+            ok(&mut db.owner, sql).await;
+        }
+        let what = format!("{isolation}, extended {extended}");
+        ok(&mut db.alice, &format!("BEGIN ISOLATION LEVEL {isolation}")).await;
+        ok(&mut db.alice, "SELECT count(*) FROM seen").await;
+        ok(&mut db.root, "GRANT joined TO alice").await;
+        ok(&mut db.root, "REVOKE left_team FROM alice").await;
+        for (sql, allowed) in [
+            ("SELECT count(*) FROM tin", true),
+            ("SELECT count(*) FROM tout", false),
+            ("SET ROLE joined", true),
+            ("SET ROLE left_team", false),
+        ] {
+            ok(&mut db.alice, "SAVEPOINT p").await;
+            let got = wire_session::run_as(&mut db.alice, sql, extended).await;
+            if allowed {
+                assert!(got.is_ok(), "{what}: {sql} got {got:?}");
+            } else {
+                assert_eq!(got, Err(DENIED.to_owned()), "{what}: {sql}");
+            }
+            ok(&mut db.alice, "ROLLBACK TO SAVEPOINT p").await;
+            ok(&mut db.alice, "RESET ROLE").await;
+        }
+        ok(&mut db.alice, "ROLLBACK").await;
+    }
+}
+
 #[tokio::test]
 async fn a_system_catalog_has_no_owner_to_change() {
     let mut db = Db::new().await;
