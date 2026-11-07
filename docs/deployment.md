@@ -995,6 +995,13 @@ ALTER TABLE t OWNER TO app;      -- the table's owner may run this too; it takes
                                  -- SERIAL and identity sequences along
 ```
 
+An earlier release also let a default-schema view whose own name holds a dot (`"app.v"`) exist next
+to the table `v` of schema `app`. Both are filed under one owner key, which belongs to the table, so
+such a view has no owner of its own and reads as the bootstrap superuser's: only a superuser may
+replace it, comment on it or drop it, its drop leaves the table's owner and grants alone, and its
+owner cannot be changed (`0A000`). The grants under that key still reach both, so a role granted
+`SELECT` on the table reads the view too. Drop the view and create it again under a name of its own.
+
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
 this release opens a database it records which sequences those are, every sequence the database

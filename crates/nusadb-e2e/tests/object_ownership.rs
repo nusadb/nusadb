@@ -1220,6 +1220,81 @@ async fn rollback_to_savepoint_gives_back_the_name_of_an_undone_create() {
     refused(&mut db.alice, "CREATE TABLE kept (a INT)", "42P07").await;
 }
 
+/// A materialized view's owner row is its own, whatever its name holds: its owner replaces and drops
+/// it, and the owner of a table its dotted name also reads as cannot.
+#[tokio::test]
+async fn a_materialized_view_named_with_a_dot_has_an_owner_of_its_own() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW \"x.m\" AS SELECT 1 AS a",
+    )
+    .await;
+    refused(&mut db.alice, "DROP MATERIALIZED VIEW \"x.m\"", DENIED).await;
+    ok(
+        &mut db.owner,
+        "CREATE OR REPLACE MATERIALIZED VIEW \"x.m\" AS SELECT 2 AS a",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "ALTER MATERIALIZED VIEW \"x.m\" OWNER TO owner",
+    )
+    .await;
+    ok(&mut db.owner, "DROP MATERIALIZED VIEW \"x.m\"").await;
+    // A plain view of such a name is reached by its quoted name too.
+    ok(&mut db.owner, "CREATE VIEW \"x.v\" AS SELECT 1 AS a").await;
+    ok(&mut db.root, "ALTER VIEW \"x.v\" OWNER TO alice").await;
+    ok(&mut db.alice, "DROP VIEW \"x.v\"").await;
+}
+
+/// An earlier release let a default-schema view whose name holds a dot (`"app.v"`) and the table
+/// `v` of schema `app` both exist, though they are filed under one owner key. Such a view has no
+/// owner of its own: only a superuser replaces, alters or drops it, and its drop leaves the table's
+/// owner row and grants alone.
+#[tokio::test]
+async fn a_view_sharing_its_owner_key_with_a_table_is_a_superusers() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT CREATE, USAGE ON SCHEMA app TO alice",
+        "GRANT USAGE ON SCHEMA app TO owner",
+        "CREATE VIEW any_view AS SELECT 1 AS x",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TABLE app.v (a INT)").await;
+    ok(&mut db.alice, "GRANT SELECT ON app.v TO owner").await;
+    // The view as an earlier release left it: in the view catalog, with no record of its schema.
+    ok(
+        &mut db.root,
+        "INSERT INTO nusadb_views VALUES ('app.v', 'SELECT 7 AS x')",
+    )
+    .await;
+    assert_eq!(one(&mut db.owner, "SELECT x FROM \"app.v\"").await, "7");
+    for (sql, code) in [
+        ("CREATE OR REPLACE VIEW \"app.v\" AS SELECT 8 AS x", DENIED),
+        ("DROP VIEW \"app.v\"", DENIED),
+        ("COMMENT ON VIEW \"app.v\" IS 'mine'", DENIED),
+        ("ALTER VIEW \"app.v\" OWNER TO alice", "0A000"),
+    ] {
+        refused(&mut db.alice, sql, code).await;
+    }
+    refused(&mut db.root, "ALTER VIEW \"app.v\" OWNER TO alice", "0A000").await;
+    assert_eq!(one(&mut db.owner, "SELECT x FROM \"app.v\"").await, "7");
+    ok(&mut db.root, "DROP VIEW \"app.v\"").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT owner FROM nusadb_owners WHERE object = 'app.v'"
+        )
+        .await,
+        "alice"
+    );
+    ok(&mut db.owner, "SELECT count(*) FROM app.v").await;
+    ok(&mut db.alice, "DROP TABLE app.v").await;
+}
+
 #[tokio::test]
 async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
     let mut db = Db::new().await;

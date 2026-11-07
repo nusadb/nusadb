@@ -748,10 +748,16 @@ pub(super) fn analyze_alter_owner(
             if let Some(table) = catalog.lookup_table(&ao.name)? {
                 table.schema
             } else if let Some(key) = super::select::view_lookup_key(None, &ao.name, catalog)? {
-                super::split_qualified(&key)
-                    .0
-                    .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
-                    .to_owned()
+                // A key that is the name itself is a default-schema view's, whatever dot the
+                // name holds (`"x.v"`); any other key is `schema.name`.
+                if key == ao.name {
+                    nusadb_core::PUBLIC_SCHEMA.to_owned()
+                } else {
+                    super::split_qualified(&key)
+                        .0
+                        .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+                        .to_owned()
+                }
             } else {
                 catalog.current_schema()
             }

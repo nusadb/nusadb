@@ -296,7 +296,16 @@ fn find_relation(
             key: if held == Relation::Table {
                 format!("{schema}.{name}")
             } else {
-                super::ownership::view_object(&display)
+                super::ownership::relation_owner_key(engine, txn, &display, held)?.ok_or_else(
+                    || Error::Coded {
+                        message: format!(
+                            "the owner of view \"{display}\" cannot be changed: a table of \
+                             another schema is filed under the same name; drop the view and \
+                             create it again under a name of its own"
+                        ),
+                        sqlstate: "0A000",
+                    },
+                )?
             },
             schema: Some(schema.to_owned()),
             table: if held == Relation::Table {

@@ -78,6 +78,61 @@ pub(super) fn view_object(key: &str) -> String {
     format!("{schema}.{name}")
 }
 
+/// The owner catalog's key of the view or materialized view (`held`) filed under the catalog key
+/// `key`, or `None` when that key is not the object's alone.
+///
+/// A materialized view is the default schema's, and its owner row is its backing table's,
+/// `public.<key>`. A view's row is filed as `schema.name` read from the key, so the row of a
+/// default-schema view whose own name holds a dot (`"app.v"`) is also the row of the table `v` of
+/// schema `app`. An earlier release let both exist; such a view reads as the bootstrap
+/// superuser's, and its owner row stays the table's.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn relation_owner_key(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    held: super::Relation,
+) -> Result<Option<String>, Error> {
+    if held == super::Relation::MaterializedView {
+        return Ok(Some(format!("{}.{key}", nusadb_core::PUBLIC_SCHEMA)));
+    }
+    let (schema, name) = relation_of(key);
+    if schema != nusadb_core::PUBLIC_SCHEMA {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+        if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(format!("{schema}.{name}")))
+}
+
+/// [`require`] for the view or materialized view (`held`) filed under `key`: one whose owner key
+/// is not its own (see [`relation_owner_key`]) is a superuser's to `action`.
+///
+/// # Errors
+/// [`Error::PermissionDenied`] when the session may not; propagates storage errors.
+pub(super) fn require_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    held: super::Relation,
+    action: &str,
+) -> Result<(), Error> {
+    if let Some(object) = relation_owner_key(engine, txn, key, held)? {
+        return require(engine, txn, ObjectKind::Table, &object, action);
+    }
+    let session = ResolvedSession::resolve(engine, txn, &session_ctx::current_user())?;
+    if session.is_superuser() {
+        return Ok(());
+    }
+    Err(Error::PermissionDenied(format!(
+        "must be a superuser to {action} view `{key}`: a table of another schema is filed under \
+         the same name, so the view has no owner of its own"
+    )))
+}
+
 /// The session must own the table or view `schema.name`, or be a superuser.
 ///
 /// # Errors

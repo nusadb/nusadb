@@ -591,13 +591,7 @@ fn resolve(
                 }
                 return Err(Error::TableNotFound { name: view.clone() });
             }
-            require_owner(
-                engine,
-                txn,
-                &session,
-                crate::ast::ObjectKind::Table,
-                &format!("{}.{}", key.schema, key.object),
-            )?;
+            super::ownership::require_view(engine, txn, view, super::Relation::View, "comment on")?;
             key
         },
         CommentObject::MaterializedView { name } => {

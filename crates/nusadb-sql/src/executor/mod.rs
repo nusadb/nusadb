@@ -6581,10 +6581,12 @@ fn replace_target_owner(
     let Some(held) = relation_named(engine, txn, schema, bare)? else {
         return Ok(None);
     };
-    let object = if held == Relation::Table {
-        format!("{schema}.{bare}")
-    } else {
-        ownership::view_object(name)
+    let object = match held {
+        Relation::Table => Some(format!("{schema}.{bare}")),
+        Relation::View | Relation::MaterializedView => {
+            ownership::relation_owner_key(engine, txn, name, held)?
+        },
+        Relation::Sequence | Relation::Index => None,
     };
     match held {
         Relation::Sequence => {
@@ -6592,8 +6594,17 @@ fn replace_target_owner(
         },
         // An index belongs to its table's owner; it is never a view, whoever asks.
         Relation::Index => {},
-        Relation::Table | Relation::View | Relation::MaterializedView => {
-            ownership::require(engine, txn, ast::ObjectKind::Table, &object, "replace")?;
+        Relation::Table => {
+            ownership::require(
+                engine,
+                txn,
+                ast::ObjectKind::Table,
+                &format!("{schema}.{bare}"),
+                "replace",
+            )?;
+        },
+        Relation::View | Relation::MaterializedView => {
+            ownership::require_view(engine, txn, name, held, "replace")?;
         },
     }
     if held != kind {
@@ -6602,7 +6613,11 @@ fn replace_target_owner(
             kind.with_article()
         )));
     }
-    crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &object).map(Some)
+    // A view whose owner key is a table's as well reads as the bootstrap superuser's.
+    object.map_or_else(
+        || Ok(Some(crate::BOOTSTRAP_SUPERUSER.to_owned())),
+        |object| crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &object).map(Some),
+    )
 }
 
 /// `CREATE MATERIALIZED VIEW`: run the body once and store its rows in a backing table named
@@ -6962,13 +6977,7 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
     };
     match relation_named(engine, txn, schema, name)? {
         None => Ok(()),
-        Some(held) if held == wanted => ownership::require(
-            engine,
-            txn,
-            ast::ObjectKind::Table,
-            &ownership::view_object(&p.name),
-            "drop",
-        ),
+        Some(held) if held == wanted => ownership::require_view(engine, txn, &p.name, held, "drop"),
         Some(_) => Err(Error::WrongObjectType(format!(
             "\"{}\" is not {}",
             p.name,
@@ -7026,6 +7035,13 @@ fn run_drop_view(
         crate::notice::skipped_missing(&format!("materialized view \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewDropped);
     }
+    // The view's owner row, unless its key is a table's as well (see
+    // `ownership::relation_owner_key`): that row and the grants under it stay the table's.
+    let owner_key = if view_here {
+        ownership::relation_owner_key(engine, txn, &p.name, Relation::View)?
+    } else {
+        None
+    };
     // No backing table — it may be a non-materialized view (catalog entry only).
     let removed = view_here && delete_view_def(engine, txn, VIEW_CATALOG, &p.name)?;
     if view_here {
@@ -7036,9 +7052,7 @@ fn run_drop_view(
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
         comment::forget(engine, txn, &comment::view_key(&p.name))?;
     }
-    if removed {
-        let (schema, name) = ownership::relation_of(&p.name);
-        let object = format!("{schema}.{name}");
+    if removed && let Some(object) = owner_key {
         ownership::forget(engine, txn, ast::ObjectKind::Table, &object)?;
     }
     if !removed && !p.if_exists {
