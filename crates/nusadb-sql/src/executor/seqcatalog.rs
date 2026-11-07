@@ -558,6 +558,80 @@ fn legacy_sequences_in(
     Ok(Some(legacy.len()))
 }
 
+/// What [`settle_unowned_sequences`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SettledSequences {
+    /// Sequences an earlier release created after this one first recorded its legacy sequences
+    /// (on a return to that release), now recorded with them.
+    pub recorded: Vec<String>,
+    /// Sequences that have no owner and that nothing shows an earlier release made, left as they
+    /// are: usable by superusers only until a superuser gives each an owner or drops it.
+    pub closed: Vec<String>,
+}
+
+/// Settle, when a database opens, the sequences among `existing` (every sequence the engine
+/// holds) that have no owner and that the record of legacy sequences does not hold.
+///
+/// One the sequence catalog or a column default names was made by an earlier release after a
+/// return to it, as that release wrote the catalog row or the default with the sequence: it is
+/// recorded with the other legacy sequences, so it keeps the grants that release gave it. Any
+/// other is kept as it is and only reported. Its creating transaction may never have committed
+/// (the engine logs a sequence's creation outside its transaction), but a release without the
+/// sequence catalog leaves the same state behind for sequences it committed, so nothing here
+/// tells the two apart and no sequence is ever dropped: it stays usable by superusers only.
+/// Nothing is done before the record exists.
+///
+/// # Errors
+/// Storage errors; the transaction is rolled back and nothing changes.
+pub fn settle_unowned_sequences(
+    engine: &dyn StorageEngine,
+    existing: &[String],
+) -> Result<SettledSequences, Error> {
+    let txn = engine.begin(IsolationLevel::default())?;
+    match settle_unowned_in(engine, txn, existing) {
+        Ok(settled) => {
+            super::deferred::commit(engine, txn)?;
+            Ok(settled)
+        },
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
+/// The body of [`settle_unowned_sequences`], inside `txn`.
+fn settle_unowned_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    existing: &[String],
+) -> Result<SettledSequences, Error> {
+    let mut settled = SettledSequences::default();
+    let Some(listed) = crate::rbac::legacy_sequence_names(engine, txn)? else {
+        return Ok(settled);
+    };
+    let owned = crate::rbac::owned_sequences(engine, txn)?;
+    let unowned: Vec<&String> = existing
+        .iter()
+        .filter(|name| !owned.contains(*name) && !listed.contains(*name))
+        .collect();
+    if unowned.is_empty() {
+        return Ok(settled);
+    }
+    let mut catalogued: std::collections::HashSet<String> =
+        list(engine, txn)?.into_iter().map(|def| def.name).collect();
+    catalogued.extend(super::coldefault::all_column_sequences(engine, txn)?);
+    for name in unowned {
+        if catalogued.contains(name) {
+            settled.recorded.push(name.clone());
+        } else {
+            settled.closed.push(name.clone());
+        }
+    }
+    crate::rbac::add_legacy_sequences(engine, txn, &settled.recorded)?;
+    Ok(settled)
+}
+
 /// Take the record of [`note_legacy_sequences`] if no session of this build has yet. A lookup by
 /// name once it exists.
 ///

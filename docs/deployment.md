@@ -1012,6 +1012,34 @@ functions, procedures, types and domains, so dropping one of those there leaves 
 behind: an object created under the same name on that release reads, back on this one, as owned by
 the dropped object's owner and carries its grants. After such a round trip, a superuser gives each
 re-created object its owner with `ALTER ... OWNER TO` and checks its grants in `nusadb_privileges`.
+A sequence created on that release under a new name has no owner either. When this release opens
+the database again it records it with the earlier release's sequences and logs it at `WARN`, so
+every role keeps using it as it could there, provided that release lists its sequences in the
+sequence catalog (0.1.0-beta.11 and later) or a `SERIAL` or identity column draws from it. A
+standalone sequence created by a release before 0.1.0-beta.11 is not in any catalog, so this release
+cannot tell it from one whose creating transaction never committed (see below): it keeps it with
+its value, usable by superusers only, and names it at `WARN` each time the database opens. A view,
+function, procedure, type or domain created there reads as the bootstrap superuser's. A superuser
+gives each its owner, which for a sequence is also how its creator gets it back:
+
+```sql
+ALTER SEQUENCE made_on_old OWNER TO app;
+REVOKE USAGE, SELECT, UPDATE ON SEQUENCE made_on_old FROM PUBLIC;   -- then grant what is needed
+```
+
+A sequence whose `CREATE SEQUENCE` (or `CREATE TABLE` with a `SERIAL` or identity column) had not
+committed when the server stopped can come back after the restart, because the engine logs a
+sequence's creation outside its transaction. It has no owner and no catalog lists it, so it is
+handled like the standalone sequences above: it is never dropped automatically, it is usable by
+superusers only, the log names it at `WARN` each time the database opens, and its name stays taken.
+A `SERIAL` or identity column created later picks a free name of its own, while `CREATE SEQUENCE`
+under that name reports that it exists. A superuser who knows the sequence is not wanted removes
+it, or gives it an owner if it is:
+
+```sql
+DROP SEQUENCE leftover_seq;
+ALTER SEQUENCE leftover_seq OWNER TO app;
+```
 
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into

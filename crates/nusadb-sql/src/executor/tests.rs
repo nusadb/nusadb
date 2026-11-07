@@ -5084,6 +5084,142 @@ fn the_record_of_earlier_sequences_takes_a_free_index_name() {
     engine.commit(txn).unwrap();
 }
 
+/// When the database opens again, a sequence with no owner that the record of earlier sequences
+/// does not hold is settled: one the sequence catalog names (an earlier release made it, on a return
+/// to that release) joins the record, and one no catalog names is kept, closed to all but
+/// superusers, and reported again at every open. A sequence with an owner stays as it is.
+#[test]
+fn sequences_without_an_owner_are_settled_when_the_database_opens() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::SequenceDef;
+
+    let def = |name: &str| SequenceDef {
+        name: name.to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    };
+    let engine = BtreeEngine::new();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        Some(0)
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    engine.create_sequence(txn, &def("orphan")).unwrap();
+    engine.create_sequence(txn, &def("made_on_old")).unwrap();
+    super::seqcatalog::record(&engine, txn, &def("made_on_old")).unwrap();
+    engine.create_sequence(txn, &def("mine")).unwrap();
+    super::seqcatalog::record(&engine, txn, &def("mine")).unwrap();
+    crate::rbac::set_owner(
+        &engine,
+        txn,
+        crate::ast::ObjectKind::Sequence,
+        "mine",
+        "alice",
+    )
+    .unwrap();
+    engine.commit(txn).unwrap();
+
+    let existing = engine.sequence_names().unwrap();
+    let settled = super::seqcatalog::settle_unowned_sequences(&engine, &existing).unwrap();
+    assert_eq!(settled.recorded, ["made_on_old"]);
+    assert_eq!(settled.closed, ["orphan"]);
+    assert!(engine.lookup_sequence("orphan").unwrap().is_some());
+    assert!(engine.lookup_sequence("mine").unwrap().is_some());
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "made_on_old").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "mine").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "orphan").unwrap());
+    engine.commit(txn).unwrap();
+    // Settled once, only the kept sequence is named again at the next open.
+    let existing = engine.sequence_names().unwrap();
+    assert_eq!(
+        super::seqcatalog::settle_unowned_sequences(&engine, &existing).unwrap(),
+        super::seqcatalog::SettledSequences {
+            recorded: Vec::new(),
+            closed: vec!["orphan".to_owned()],
+        }
+    );
+}
+
+/// Before the record of earlier sequences exists, nothing is settled: the first open records them.
+#[test]
+fn nothing_is_settled_before_the_record_exists() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::SequenceDef;
+
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let def = SequenceDef {
+        name: "bare".to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    };
+    engine.create_sequence(txn, &def).unwrap();
+    engine.commit(txn).unwrap();
+    let existing = engine.sequence_names().unwrap();
+    assert_eq!(
+        super::seqcatalog::settle_unowned_sequences(&engine, &existing).unwrap(),
+        super::seqcatalog::SettledSequences::default()
+    );
+    assert!(engine.lookup_sequence("bare").unwrap().is_some());
+}
+
+/// A release without the sequence catalog, run again on a database this one has opened, creates
+/// sequences that no catalog lists and no owner row names. Opening the database again keeps every
+/// one of them with its value: a standalone one stays usable by superusers only, and one a `SERIAL`
+/// column's default draws from joins the record, as its table's default shows it committed.
+#[test]
+fn sequences_of_a_release_without_the_sequence_catalog_are_kept() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::SequenceDef;
+
+    let def = |name: &str| SequenceDef {
+        name: name.to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    };
+    let engine = BtreeEngine::new();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        Some(0)
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let plain = engine.create_sequence(txn, &def("made_there")).unwrap();
+    engine.create_sequence(txn, &def("t_id_seq")).unwrap();
+    super::coldefault::store_defaults(
+        "t",
+        &[(
+            "id".to_owned(),
+            super::coldefault::serial_default_sql("t_id_seq"),
+        )],
+        &engine,
+        txn,
+    )
+    .unwrap();
+    engine.commit(txn).unwrap();
+    engine.sequence_set(plain, 500).unwrap();
+
+    let existing = engine.sequence_names().unwrap();
+    let settled = super::seqcatalog::settle_unowned_sequences(&engine, &existing).unwrap();
+    assert_eq!(settled.recorded, ["t_id_seq"]);
+    assert_eq!(settled.closed, ["made_there"]);
+    assert_eq!(engine.lookup_sequence("made_there").unwrap(), Some(plain));
+    assert_eq!(engine.sequence_next(plain).unwrap(), 501);
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "t_id_seq").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "made_there").unwrap());
+    engine.commit(txn).unwrap();
+}
+
 /// A sequence an earlier release created without recording it in any catalog the SQL layer reads
 /// is found through the engine's own list, and kept open like the others.
 #[test]

@@ -62,8 +62,8 @@ pub use batch::{
 pub use error::{Error, INTERNAL_ERROR};
 pub use executor::{
     AmbiguousDefault, ColumnShape, CursorStore, DefaultRepair, ExecutionResult,
-    OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session, SpillConfig,
-    StreamOutcome, auto_analyze_stale_tables, canonicalize_client_min_messages,
+    OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session, SettledSequences,
+    SpillConfig, StreamOutcome, auto_analyze_stale_tables, canonicalize_client_min_messages,
     canonicalize_timezone_setting, catalog_approx_row_count, catalog_approx_row_count_in,
     catalog_list_indexes, catalog_list_indexes_in, catalog_table_stats, catalog_table_stats_in,
     check_settable_parameter, copy_column_count_in, copy_from, copy_from_bytes_in,
@@ -81,9 +81,9 @@ pub use executor::{
     partitions_to_prune, pin_statement_timezone, pin_transaction_start, purge_schema_catalogs,
     reindex_each_table, reindex_in_block, release_advisory_locks, repair_misfiled_column_defaults,
     resolve_copy_table, rls_table_enabled, sequence_filed_in, set_maintenance_work_mem,
-    set_spill_config, set_spill_encryption, set_work_mem, show_session_variable,
-    stamp_transaction_start, statement_tz_offset_secs, view_filed_in, view_has_instead_of_trigger,
-    wall_clock_micros, work_mem,
+    set_spill_config, set_spill_encryption, set_work_mem, settle_unowned_sequences,
+    show_session_variable, stamp_transaction_start, statement_tz_offset_secs, view_filed_in,
+    view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.

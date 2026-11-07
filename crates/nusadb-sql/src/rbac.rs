@@ -2027,6 +2027,45 @@ pub fn record_legacy_sequences(
     Ok(())
 }
 
+/// Every name the record of legacy sequences holds, or `None` while there is no record.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn legacy_sequence_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<std::collections::HashSet<String>>, Error> {
+    let Some(list) = LegacyList::find(engine, txn)? else {
+        return Ok(None);
+    };
+    let mut names = std::collections::HashSet::new();
+    let mut scan = engine.scan(txn, list.table)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(name)] = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?.as_slice() {
+            names.insert(name.clone());
+        }
+    }
+    Ok(Some(names))
+}
+
+/// Add `names` to the record of legacy sequences, which must exist.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn add_legacy_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: &[String],
+) -> Result<(), Error> {
+    let Some(list) = LegacyList::find(engine, txn)? else {
+        return Ok(());
+    };
+    for name in names {
+        list.insert(engine, txn, name)?;
+    }
+    Ok(())
+}
+
 /// Forget that the dropped sequence `name` predated owner records, so a sequence created later
 /// under the name does not inherit it.
 ///

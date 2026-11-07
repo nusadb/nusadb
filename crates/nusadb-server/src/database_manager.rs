@@ -2283,6 +2283,32 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             );
         },
     }
+    match nusadb_sql::settle_unowned_sequences(engine, &existing) {
+        Ok(settled) => {
+            for name in &settled.recorded {
+                tracing::warn!(
+                    db,
+                    "sequence {name} was created by an earlier release, which recorded no owner; \
+                     every role keeps USAGE, SELECT and UPDATE on it until REVOKE ... ON SEQUENCE \
+                     ... FROM PUBLIC, and ALTER SEQUENCE ... OWNER TO gives it an owner"
+                );
+            }
+            for name in &settled.closed {
+                tracing::warn!(
+                    db,
+                    "sequence {name} has no owner and is not recorded as made by an earlier \
+                     release; it is kept with its value and usable by superusers only. A superuser \
+                     gives it an owner with ALTER SEQUENCE ... OWNER TO, or drops it with DROP \
+                     SEQUENCE if it is not wanted"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not settle the sequences that have no owner; they stay usable by superusers only"
+        ),
+    }
 }
 
 /// Name the views and sequences an earlier release left filed under a dropped schema (see

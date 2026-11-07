@@ -127,7 +127,9 @@ mod advisory;
 pub mod agg;
 pub(crate) mod coldefault;
 pub use char_canon::{note_legacy_char_indexes, reindex_each_table};
-pub use seqcatalog::{note_legacy_sequences, note_legacy_sequences_among};
+pub use seqcatalog::{
+    SettledSequences, note_legacy_sequences, note_legacy_sequences_among, settle_unowned_sequences,
+};
 
 /// The key a B-tree index over the text columns `values` files a row under, for the catalogs kept
 /// outside this module.
