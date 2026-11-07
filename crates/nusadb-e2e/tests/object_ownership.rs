@@ -1214,3 +1214,63 @@ async fn an_index_name_is_taken_in_its_tables_schema() {
     ok(&mut db.root, "CREATE SEQUENCE app.ix2").await;
     refused(&mut db.root, "CREATE SEQUENCE ix2", "42P07").await;
 }
+
+#[tokio::test]
+async fn privileges_are_read_as_last_committed_whatever_the_snapshot() {
+    for (isolation, extended) in [
+        ("REPEATABLE READ", false),
+        ("SERIALIZABLE", false),
+        ("REPEATABLE READ", true),
+        ("SERIALIZABLE", true),
+    ] {
+        let mut db = Db::new().await;
+        for sql in [
+            "CREATE TABLE t0 (a INT)",
+            "CREATE TABLE t1 (a INT)",
+            "CREATE TABLE t2 (a INT)",
+            "CREATE TABLE t3 (a INT, b INT)",
+            "CREATE TABLE t5 (a INT)",
+            "CREATE SEQUENCE s2",
+            "INSERT INTO t1 VALUES (1)",
+            "INSERT INTO t2 VALUES (1)",
+            "INSERT INTO t3 VALUES (1, 2)",
+            "GRANT SELECT ON t0, t2 TO alice",
+            "GRANT USAGE ON SEQUENCE s2 TO alice",
+        ] {
+            ok(&mut db.owner, sql).await;
+        }
+        let what = format!("{isolation}, extended {extended}");
+        ok(&mut db.alice, &format!("BEGIN ISOLATION LEVEL {isolation}")).await;
+        ok(&mut db.alice, "SELECT count(*) FROM t0").await;
+        for sql in [
+            "GRANT SELECT ON t1 TO alice",
+            "REVOKE SELECT ON t2 FROM alice",
+            "GRANT SELECT (a) ON t3 TO alice",
+            "CREATE SEQUENCE s1",
+            "GRANT USAGE ON SEQUENCE s1 TO alice",
+            "REVOKE USAGE ON SEQUENCE s2 FROM alice",
+        ] {
+            ok(&mut db.owner, sql).await;
+        }
+        ok(&mut db.root, "ALTER TABLE t5 OWNER TO alice").await;
+        for (sql, allowed) in [
+            ("SELECT count(*) FROM t1", true),
+            ("SELECT count(*) FROM t2", false),
+            ("SELECT a FROM t3", true),
+            ("SELECT b FROM t3", false),
+            ("SELECT nextval('s1')", true),
+            ("SELECT nextval('s2')", false),
+            ("SELECT count(*) FROM t5", true),
+        ] {
+            ok(&mut db.alice, "SAVEPOINT p").await;
+            let got = wire_session::run_as(&mut db.alice, sql, extended).await;
+            if allowed {
+                assert!(got.is_ok(), "{what}: {sql} got {got:?}");
+            } else {
+                assert_eq!(got, Err(DENIED.to_owned()), "{what}: {sql}");
+            }
+            ok(&mut db.alice, "ROLLBACK TO SAVEPOINT p").await;
+        }
+        ok(&mut db.alice, "ROLLBACK").await;
+    }
+}

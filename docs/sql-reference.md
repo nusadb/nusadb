@@ -2962,6 +2962,11 @@ every column of `t`, and needs `SELECT` on each of them wherever a statement rea
 row-level security policy reads need no `SELECT`. The bootstrap superuser `nusadb-root` bypasses
 every check.
 
+Privileges, column grants, owners and role memberships are read as last committed whatever the
+transaction's isolation level: a grant, a revoke or an owner change another session commits applies
+to the next statement of a `REPEATABLE READ` or `SERIALIZABLE` transaction as well. Row-level
+security policies are read with the statement's snapshot.
+
 A `GRANT` or `REVOKE` naming a table, view or sequence that does not exist is refused with `42P01`,
 whoever runs it, and `ALL TABLES IN SCHEMA` or `ALL SEQUENCES IN SCHEMA` naming a schema that does
 not exist with `3F000`. An index of a system catalog (`nusadb_*`) cannot be dropped, by a superuser

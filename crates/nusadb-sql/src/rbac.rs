@@ -689,8 +689,10 @@ impl ResolvedSession {
                 reads: Arc::default(),
             });
         }
-        let memberships = all_memberships(engine, txn)?;
-        let roles = all_roles(engine, txn)?;
+        let (memberships, roles) = {
+            let _latest = LatestReads::begin(engine, txn)?;
+            (all_memberships(engine, txn)?, all_roles(engine, txn)?)
+        };
         let effective = effective_roles_from(&memberships, &roles, user);
         let assumable = membership_closure_from(&memberships, user);
         let superuser = roles
@@ -774,7 +776,10 @@ impl ResolvedSession {
             || unowned_sequence_grant(engine, txn, kind, object, privilege, || {
                 self.recorded_owner(engine, txn, kind, object)
             })?;
-        Ok(builtin && !builtin_grant_revoked(engine, txn, kind, object, privilege)?)
+        Ok(builtin && {
+            let _latest = LatestReads::begin(engine, txn)?;
+            !builtin_grant_revoked(engine, txn, kind, object, privilege)?
+        })
     }
 
     /// Read the session's access to the columns of `object`: a table-wide privilege on the object
@@ -789,7 +794,7 @@ impl ResolvedSession {
     ) -> Result<ColumnAccess, Error> {
         let owner = self.owner_of(engine, txn, ObjectKind::Table, object)?;
         let table_grants = self.grants(engine, txn, ObjectKind::Table, object)?;
-        let column_grants = all_column_grants(engine, txn)?;
+        let column_grants = latest_column_grants(engine, txn)?;
         // A table-wide grant (or ownership, via `decide`) covers every column.
         let table_wide = self.decide(
             &owner,
@@ -863,6 +868,11 @@ impl ResolvedSession {
     }
 
     /// The owner recorded for `object`, as this session last read it in `txn`.
+    ///
+    /// Privileges are decided on the access catalogs as last committed (plus the transaction's own
+    /// changes), whatever the transaction's snapshot: a grant, a revoke or an owner change another
+    /// session committed applies to the next statement of a `REPEATABLE READ` or `SERIALIZABLE`
+    /// transaction as it does to a `READ COMMITTED` one.
     fn recorded_owner(
         &self,
         engine: &dyn StorageEngine,
@@ -874,12 +884,7 @@ impl ResolvedSession {
         if let Some(owner) = self.reads().owners.get(&key) {
             return Ok(owner.clone());
         }
-        let mut owner = recorded_owner(engine, txn, kind, object)?;
-        if owner.is_none() && kind == ObjectKind::Sequence {
-            // A sequence is found whatever the statement's snapshot, so its owner is read the
-            // same way: one committed after the snapshot was taken still owns it.
-            owner = latest_recorded_owner(engine, txn, kind, object)?;
-        }
+        let owner = latest_recorded_owner(engine, txn, kind, object)?;
         self.reads().owners.insert(key, owner.clone());
         Ok(owner)
     }
@@ -896,7 +901,10 @@ impl ResolvedSession {
         if let Some(grants) = self.reads().grants.get(&key) {
             return Ok(Arc::clone(grants));
         }
-        let grants: Arc<[GrantRecord]> = grants_on(engine, txn, kind, object)?.into();
+        let grants: Arc<[GrantRecord]> = {
+            let _latest = LatestReads::begin(engine, txn)?;
+            grants_on(engine, txn, kind, object)?.into()
+        };
         self.reads().grants.insert(key, Arc::clone(&grants));
         Ok(grants)
     }
@@ -929,7 +937,7 @@ impl ResolvedSession {
         ) {
             return Ok(true);
         }
-        let column_grants = all_column_grants(engine, txn)?;
+        let column_grants = latest_column_grants(engine, txn)?;
         Ok(column_grants.iter().any(|g| {
             g.object == object
                 && g.privilege == privilege
@@ -1188,6 +1196,16 @@ pub fn latest_recorded_owner(
 ) -> Result<Option<String>, Error> {
     let _latest = LatestReads::begin(engine, txn)?;
     recorded_owner(engine, txn, kind, object)
+}
+
+/// Every column grant as last committed (plus `txn`'s own), for a privilege decision (see
+/// `ResolvedSession::recorded_owner`).
+fn latest_column_grants(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<ColumnGrantRecord>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    all_column_grants(engine, txn)
 }
 
 /// While it lives, `txn` reads the latest committed rows plus its own writes.
