@@ -397,6 +397,70 @@ fn ensure_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core:
     Ok(engine.create_table(txn, &def)?)
 }
 
+/// Record, once per database, which sequences predate owner records.
+///
+/// They are the sequences the catalogs name (this one, the column defaults and the schema
+/// attributions) that exist and have no owner row. Those keep their built-in `PUBLIC` grants; a sequence created afterwards does not (see
+/// [`crate::rbac::is_legacy_sequence`]). Returns how many were recorded, or `None` when the record
+/// already existed.
+///
+/// # Errors
+/// Storage errors; the transaction is rolled back and nothing is recorded.
+pub fn note_legacy_sequences(engine: &dyn StorageEngine) -> Result<Option<usize>, Error> {
+    if crate::rbac::legacy_sequences_recorded(engine)? {
+        return Ok(None);
+    }
+    let txn = engine.begin(IsolationLevel::default())?;
+    match legacy_sequences_in(engine, txn) {
+        Ok(count) => {
+            super::deferred::commit(engine, txn)?;
+            Ok(count)
+        },
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
+/// The body of [`note_legacy_sequences`], inside `txn`.
+fn legacy_sequences_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<usize>, Error> {
+    if engine
+        .lookup_table_as_of(txn, crate::rbac::LEGACY_SEQUENCE_CATALOG)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let mut named: std::collections::BTreeSet<String> =
+        list(engine, txn)?.into_iter().map(|def| def.name).collect();
+    named.extend(super::coldefault::all_column_sequences(engine, txn)?);
+    named.extend(
+        super::object_schema::load(engine, txn)?
+            .into_keys()
+            .filter(|(kind, _)| kind == super::object_schema::SEQUENCE)
+            .map(|(_, name)| name),
+    );
+    let mut legacy = Vec::new();
+    for name in named {
+        if engine.lookup_sequence(&name)?.is_some()
+            && crate::rbac::recorded_owner(engine, txn, ast::ObjectKind::Sequence, &name)?.is_none()
+        {
+            legacy.push(name);
+        }
+    }
+    crate::rbac::record_legacy_sequences(engine, txn, &legacy)?;
+    Ok(Some(legacy.len()))
+}
+
+/// Take the record of [`note_legacy_sequences`] if no session of this build has yet. A lookup by
+/// name once it exists. A failure (a read-only standby, say) leaves every sequence without an owner
+/// row open as before.
+pub(super) fn ensure_legacy_sequences(engine: &dyn StorageEngine) {
+    if let Err(e) = note_legacy_sequences(engine) {
+        tracing::debug!(error = %e, "could not record the sequences that predate owner records");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_limit_error;

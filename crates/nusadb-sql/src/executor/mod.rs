@@ -127,6 +127,7 @@ mod advisory;
 pub mod agg;
 pub(crate) mod coldefault;
 pub use char_canon::{note_legacy_char_indexes, reindex_each_table};
+pub use seqcatalog::note_legacy_sequences;
 
 /// The refusal of `REINDEX DATABASE` / `REINDEX SCHEMA` inside a transaction block: it commits
 /// table by table.
@@ -1912,6 +1913,7 @@ impl<'engine> Session<'engine> {
     pub fn new(engine: &'engine dyn StorageEngine) -> Self {
         deferred::session_started();
         char_canon::ensure_snapshot(engine);
+        seqcatalog::ensure_legacy_sequences(engine);
         Self {
             engine,
             current_txn: None,

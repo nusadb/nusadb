@@ -530,6 +530,30 @@ pub(super) fn drop_defaults_and_sequences(
 
 /// Load `table`'s defaults as `(column, default SQL)` pairs. The fast path (no catalog, or no default
 /// for `table`) costs a single catalog lookup.
+/// The sequence of every `SERIAL` or identity column in the catalog.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn all_column_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let Some(ast::Value::Text(sql)) = row.get(2)
+            && let Some(seq) = serial_sequence(sql)
+        {
+            out.push(seq.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn load_defaults(
     table: &str,
     engine: &dyn StorageEngine,

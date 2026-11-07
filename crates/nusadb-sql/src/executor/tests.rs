@@ -4930,3 +4930,41 @@ fn a_revoke_reaches_the_next_statement_of_the_transaction() {
     let refused = analyze(parse(allowed).unwrap(), &catalog).unwrap_err();
     assert!(matches!(refused, Error::PermissionDenied(_)), "{refused:?}");
 }
+
+/// A sequence an earlier release left with no owner row is recorded once, when this build first
+/// opens the database, and keeps its built-in grants; a name the record does not hold does not.
+#[test]
+fn the_sequences_that_predate_owner_records_are_recorded_once() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::SequenceDef;
+
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let def = SequenceDef {
+        name: "old_s".to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    };
+    engine.create_sequence(txn, &def).unwrap();
+    super::seqcatalog::record(&engine, txn, &def).unwrap();
+    engine.commit(txn).unwrap();
+    // Before the record exists, a sequence with no owner row counts as an earlier release's.
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
+    engine.commit(txn).unwrap();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        None
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "old_s").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
+    engine.commit(txn).unwrap();
+}

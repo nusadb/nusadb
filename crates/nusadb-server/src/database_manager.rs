@@ -428,6 +428,7 @@ impl DatabaseManager {
             repair_column_defaults(&engine, name);
             note_orphaned_schema_objects(&engine, name);
             note_legacy_char_indexes(&engine, name);
+            note_legacy_sequences(&engine, name);
         }
         spawn_purge_scheduler(&engine, name);
         // Keep this database's planner statistics fresh in the background (no-op if disabled).
@@ -2240,6 +2241,25 @@ fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
         ),
         Err(e) => {
             tracing::warn!(db, error = %e, "could not record the indexes built by an earlier release");
+        },
+    }
+}
+
+/// Record, once per database, which sequences an earlier release created without an owner (see
+/// [`note_legacy_sequences`](nusadb_sql::note_legacy_sequences)): they keep their built-in `PUBLIC`
+/// grants until revoked. A failure is logged and every sequence without an owner stays open.
+fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::note_legacy_sequences(engine) {
+        Ok(None | Some(0)) => {},
+        Ok(Some(count)) => tracing::warn!(
+            db,
+            sequences = count,
+            "{count} sequence(s) were created by an earlier release, which recorded no owner; \
+             every role keeps USAGE, SELECT and UPDATE on them until REVOKE ... ON SEQUENCE ... \
+             FROM PUBLIC, and ALTER SEQUENCE ... OWNER TO gives each one an owner"
+        ),
+        Err(e) => {
+            tracing::warn!(db, error = %e, "could not record the sequences an earlier release created");
         },
     }
 }

@@ -64,6 +64,13 @@ pub const COLUMN_PRIVILEGE_CATALOG: &str = "nusadb_column_privileges";
 pub const OWNER_CATALOG: &str = "nusadb_owners";
 /// Built-in `PUBLIC` grants that have been revoked. See [`is_builtin_public_grant`].
 pub const REVOKED_DEFAULT_CATALOG: &str = "nusadb_revoked_defaults";
+/// The sequences that existed, with no recorded owner, when this build first opened the database.
+/// See [`is_legacy_sequence`].
+pub const LEGACY_SEQUENCE_CATALOG: &str = "nusadb_legacy_sequences";
+/// The row of [`LEGACY_SEQUENCE_CATALOG`] that says the record is complete.
+const LEGACY_SEQUENCE_MARKER: &str = "\u{0}snapshot";
+/// `(name)`.
+const LEGACY_SEQUENCE_SCHEMA: [ColumnType; 1] = [ColumnType::Text];
 
 /// `(name, superuser, login, createdb, createrole, inherit)`.
 const ROLE_SCHEMA: [ColumnType; 6] = [
@@ -753,7 +760,7 @@ impl ResolvedSession {
         }
         // A built-in grant to `PUBLIC` that no catalog row records holds until it is revoked.
         let builtin = is_builtin_public_grant(kind, object, privilege)
-            || unowned_sequence_grant(kind, privilege, || {
+            || unowned_sequence_grant(engine, txn, kind, object, privilege, || {
                 self.recorded_owner(engine, txn, kind, object)
             })?;
         Ok(builtin && !builtin_grant_revoked(engine, txn, kind, object, privilege)?)
@@ -856,7 +863,12 @@ impl ResolvedSession {
         if let Some(owner) = self.reads().owners.get(&key) {
             return Ok(owner.clone());
         }
-        let owner = recorded_owner(engine, txn, kind, object)?;
+        let mut owner = recorded_owner(engine, txn, kind, object)?;
+        if owner.is_none() && kind == ObjectKind::Sequence {
+            // A sequence is found whatever the statement's snapshot, so its owner is read the
+            // same way: one committed after the snapshot was taken still owns it.
+            owner = latest_recorded_owner(engine, txn, kind, object)?;
+        }
         self.reads().owners.insert(key, owner.clone());
         Ok(owner)
     }
@@ -1115,6 +1127,39 @@ pub fn recorded_owner(
         }
     }
     Ok(None)
+}
+
+/// [`recorded_owner`] as last committed (or written by `txn`), whatever `txn`'s snapshot.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn latest_recorded_owner(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<Option<String>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    recorded_owner(engine, txn, kind, object)
+}
+
+/// While it lives, `txn` reads the latest committed rows plus its own writes.
+struct LatestReads<'e> {
+    engine: &'e dyn StorageEngine,
+    txn: TxnId,
+}
+
+impl<'e> LatestReads<'e> {
+    fn begin(engine: &'e dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        engine.begin_fresh_reads(txn)?;
+        Ok(Self { engine, txn })
+    }
+}
+
+impl Drop for LatestReads<'_> {
+    fn drop(&mut self) {
+        let _ = self.engine.end_fresh_reads(self.txn);
+    }
 }
 
 /// Every `(kind, object)` the owner catalog records for `owner`.
@@ -1456,18 +1501,111 @@ pub fn is_builtin_public_grant(kind: ObjectKind, object: &str, privilege: Privil
         && object == nusadb_core::PUBLIC_SCHEMA
 }
 
-/// Whether `privilege` on a `kind` object with the recorded owner `owner` is a built-in `PUBLIC`
-/// grant of a sequence from before sequences recorded owners.
+/// Whether `privilege` on the `kind` object `object`, whose recorded owner `owner` reads, is a
+/// built-in `PUBLIC` grant of a sequence from before sequences recorded owners.
 ///
 /// Every role could use such a sequence, and the tables that draw from it depend on that, so it
-/// stays open until an operator revokes the grant from `PUBLIC`. A sequence created since then has
-/// an owner row and starts with no grants at all.
+/// stays open until an operator revokes the grant from `PUBLIC`. Which sequences those are is
+/// recorded once, when this build first opens the database ([`record_legacy_sequences`]): a sequence
+/// created since has an owner row written with it, and starts with no grants at all, even for a
+/// statement whose snapshot cannot see that row yet. Until the record exists, every sequence with no
+/// owner row counts.
 fn unowned_sequence_grant(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
     kind: ObjectKind,
+    object: &str,
     privilege: Privilege,
     owner: impl FnOnce() -> Result<Option<String>, Error>,
 ) -> Result<bool, Error> {
-    Ok(kind == ObjectKind::Sequence && privilege.applies_to(kind) && owner()?.is_none())
+    Ok(kind == ObjectKind::Sequence
+        && privilege.applies_to(kind)
+        && owner()?.is_none()
+        && is_legacy_sequence(engine, txn, object)?)
+}
+
+/// Whether `name` is a sequence recorded as predating owner records, or no record exists yet. Read
+/// as last committed, since the record is written once and may be newer than `txn`'s snapshot.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn is_legacy_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<bool, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    let Some(cat) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
+        return Ok(true);
+    };
+    let mut complete = false;
+    let mut listed = false;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?;
+        if let [ast::Value::Text(n)] = row.as_slice() {
+            complete |= n == LEGACY_SEQUENCE_MARKER;
+            listed |= n == name;
+        }
+    }
+    Ok(listed || !complete)
+}
+
+/// Whether the record of legacy sequences exists. A lookup by name, whatever the snapshot.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn legacy_sequences_recorded(engine: &dyn StorageEngine) -> Result<bool, Error> {
+    Ok(engine.lookup_table(LEGACY_SEQUENCE_CATALOG)?.is_some())
+}
+
+/// Record `names` as the sequences that predate owner records, and the record as complete.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn record_legacy_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: &[String],
+) -> Result<(), Error> {
+    let cat = ensure_catalog(engine, txn, LEGACY_SEQUENCE_CATALOG, &["name"])?;
+    for name in names
+        .iter()
+        .map(String::as_str)
+        .chain([LEGACY_SEQUENCE_MARKER])
+    {
+        let row = [ast::Value::Text(name.to_owned())];
+        engine.insert(txn, cat, &row::encode(&row, &LEGACY_SEQUENCE_SCHEMA)?)?;
+    }
+    Ok(())
+}
+
+/// Forget that the dropped sequence `name` predated owner records, so a sequence created later
+/// under the name does not inherit it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn forget_legacy_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
+        return Ok(());
+    };
+    let mut victims = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?;
+        if matches!(row.as_slice(), [ast::Value::Text(n)] if n == name) {
+            victims.push(tid);
+        }
+    }
+    drop(scan);
+    for tid in victims {
+        engine.delete(txn, cat.id, tid)?;
+    }
+    Ok(())
 }
 
 /// Whether the built-in `PUBLIC` grant of `privilege` on `object` has been revoked.
@@ -1519,7 +1657,7 @@ pub fn set_builtin_grant_revoked(
     revoked: bool,
 ) -> Result<(), Error> {
     if !is_builtin_public_grant(kind, object, privilege)
-        && !unowned_sequence_grant(kind, privilege, || {
+        && !unowned_sequence_grant(engine, txn, kind, object, privilege, || {
             recorded_owner(engine, txn, kind, object)
         })?
     {

@@ -471,10 +471,13 @@ pub fn session_started() {
     super::global_unique::session_started();
 }
 
-/// A connection is bound to `engine`: record, if no session of this build has yet, which of its
-/// indexes predate this release (`executor::char_canon`). A catalog lookup once recorded.
+/// A connection is bound to `engine`: record what predates this release, if no session has yet.
+///
+/// That is which indexes (`executor::char_canon`) and sequences (`executor::seqcatalog`) an earlier
+/// release left. A catalog lookup once recorded.
 pub fn connection_bound(engine: &dyn StorageEngine) {
     super::char_canon::ensure_snapshot(engine);
+    super::seqcatalog::ensure_legacy_sequences(engine);
 }
 
 /// `SAVEPOINT name` in `txn`, remembering the queue length and mode for [`rollback_to`].
