@@ -484,7 +484,11 @@ fn missing_and_duplicate_objects_report_their_class() {
     c.fails("CREATE SEQUENCE s1", "42P07");
     c.run("CREATE SEQUENCE IF NOT EXISTS s1");
     c.run("CREATE SEQUENCE e3_id_seq");
-    c.fails("CREATE TABLE e3 (id SERIAL)", "42P07");
+    // The column's sequence takes the next free name rather than the one a sequence holds.
+    c.run("CREATE TABLE e3 (id SERIAL)");
+    c.run("INSERT INTO e3 DEFAULT VALUES");
+    assert_eq!(c.int("SELECT nextval('e3_id_seq')"), 1);
+    assert_eq!(c.int("SELECT nextval('e3_id_seq1')"), 2);
 }
 
 /// After `DROP COLUMN` and `RENAME COLUMN`, the table survives a crash-reopen (WAL replay) and a
