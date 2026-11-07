@@ -4680,47 +4680,26 @@ fn validate_function_body(
     }
 }
 
-/// Drive `DROP FUNCTION [IF EXISTS] name`.
-/// Recognize `ALTER <kind> [IF EXISTS] name OWNER TO role`: a statement that starts with `ALTER`
-/// and ends with `OWNER TO <role>`.
+/// Recognize `ALTER <kind> [IF EXISTS] name [(argument types)] OWNER TO role`: the statement is
+/// claimed only when the word right after the object's name (and a routine's argument list) is
+/// `OWNER`, so `ALTER TABLE t RENAME COLUMN owner TO x` and the like reach the generic parser.
 fn recognize_alter_owner(sql: &str) -> Option<Result<ast::Statement, Error>> {
-    let words: Vec<&str> = sql
-        .trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect();
-    let [first, kind, .., owner, to, _] = words.as_slice() else {
+    let first = sql.split_whitespace().next()?;
+    if !first.eq_ignore_ascii_case("alter") {
         return None;
-    };
-    let named = [
-        "table",
-        "view",
-        "materialized",
-        "sequence",
-        "function",
-        "procedure",
-        "type",
-        "domain",
-        "schema",
-    ];
-    (first.eq_ignore_ascii_case("alter")
-        && named.iter().any(|k| kind.eq_ignore_ascii_case(k))
-        && owner.eq_ignore_ascii_case("owner")
-        && to.eq_ignore_ascii_case("to"))
-    .then(|| parse_alter_owner(sql))
+    }
+    parse_alter_owner(sql)
 }
 
 /// Drive `ALTER <kind> [IF EXISTS] name OWNER TO role`. A routine's argument-type list is accepted
-/// and skipped, as `DROP FUNCTION` skips it: a routine is identified by its name alone.
-fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
+/// and skipped, as `DROP FUNCTION` skips it: a routine is identified by its name alone. `None` when
+/// the statement is some other `ALTER`.
+fn parse_alter_owner(sql: &str) -> Option<Result<ast::Statement, Error>> {
     use sqlparser::keywords::Keyword;
-    use sqlparser::parser::ParserError;
-    use sqlparser::tokenizer::Word;
 
-    let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
-    parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect).try_with_sql(sql).ok()?;
+    parser.expect_keyword(Keyword::ALTER).ok()?;
     let kind = match parser
         .expect_one_of_keywords(&[
             Keyword::TABLE,
@@ -4733,12 +4712,12 @@ fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
             Keyword::DOMAIN,
             Keyword::SCHEMA,
         ])
-        .map_err(syntax)?
+        .ok()?
     {
         Keyword::TABLE => ast::OwnedKind::Table,
         Keyword::VIEW => ast::OwnedKind::View,
         Keyword::MATERIALIZED => {
-            parser.expect_keyword(Keyword::VIEW).map_err(syntax)?;
+            parser.expect_keyword(Keyword::VIEW).ok()?;
             ast::OwnedKind::MaterializedView
         },
         Keyword::SEQUENCE => ast::OwnedKind::Sequence,
@@ -4749,14 +4728,7 @@ fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
         _ => ast::OwnedKind::Schema,
     };
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let object = parser.parse_object_name(false).map_err(syntax)?;
-    let (schema, name) = match kind {
-        ast::OwnedKind::Table
-        | ast::OwnedKind::View
-        | ast::OwnedKind::MaterializedView
-        | ast::OwnedKind::Sequence => table_ref_name(&object)?,
-        _ => (None, object_name(&object)?),
-    };
+    let object = parser.parse_object_name(false).ok()?;
     if matches!(kind, ast::OwnedKind::Function | ast::OwnedKind::Procedure)
         && parser.consume_token(&Token::LParen)
     {
@@ -4765,18 +4737,37 @@ fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
             match parser.next_token().token {
                 Token::LParen => depth += 1,
                 Token::RParen => depth -= 1,
-                Token::EOF => {
-                    return Err(Error::Syntax(
-                        "unterminated argument list in ALTER ... OWNER TO".to_owned(),
-                    ));
-                },
+                Token::EOF => return None,
                 _ => {},
             }
         }
     }
-    parser
-        .expect_keywords(&[Keyword::OWNER, Keyword::TO])
-        .map_err(syntax)?;
+    if !parser.parse_keyword(Keyword::OWNER) {
+        return None;
+    }
+    Some(finish_alter_owner(&mut parser, kind, &object, if_exists))
+}
+
+/// The rest of [`parse_alter_owner`], after `OWNER`: `TO role` and the end of the statement.
+fn finish_alter_owner(
+    parser: &mut Parser<'_>,
+    kind: ast::OwnedKind,
+    object: &sql::ObjectName,
+    if_exists: bool,
+) -> Result<ast::Statement, Error> {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::parser::ParserError;
+    use sqlparser::tokenizer::Word;
+
+    let syntax = |e: ParserError| Error::Syntax(e.to_string());
+    let (schema, name) = match kind {
+        ast::OwnedKind::Table
+        | ast::OwnedKind::View
+        | ast::OwnedKind::MaterializedView
+        | ast::OwnedKind::Sequence => table_ref_name(object)?,
+        _ => (None, object_name(object)?),
+    };
+    parser.expect_keyword(Keyword::TO).map_err(syntax)?;
     let new_owner = match parser.peek_token().token {
         Token::Word(Word {
             keyword: Keyword::CURRENT_USER | Keyword::CURRENT_ROLE,
@@ -4796,7 +4787,7 @@ fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
         },
         _ => ast::RoleSpec::Named(fold_ident(&parser.parse_identifier().map_err(syntax)?)),
     };
-    expect_statement_end(&mut parser)?;
+    expect_statement_end(parser)?;
     Ok(ast::Statement::AlterOwner(ast::AlterOwner {
         kind,
         schema,
@@ -4806,6 +4797,7 @@ fn parse_alter_owner(sql: &str) -> Result<ast::Statement, Error> {
     }))
 }
 
+/// Drive `DROP FUNCTION [IF EXISTS] name`.
 fn parse_drop_function(sql: &str) -> Result<ast::Statement, Error> {
     use sqlparser::keywords::Keyword;
     use sqlparser::parser::ParserError;

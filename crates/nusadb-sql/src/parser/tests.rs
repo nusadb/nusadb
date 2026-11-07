@@ -6587,3 +6587,109 @@ fn two_phase_statements_parse_with_any_spacing_and_comments() {
         ast::Statement::Prepare { .. }
     ));
 }
+
+#[test]
+fn a_column_or_table_named_owner_is_renamed_not_given_away() {
+    for (sql, from, to) in [
+        (
+            "ALTER TABLE t RENAME COLUMN owner TO owner_id",
+            "owner",
+            "owner_id",
+        ),
+        (
+            "ALTER TABLE t RENAME owner TO owner_name",
+            "owner",
+            "owner_name",
+        ),
+        (
+            r#"ALTER TABLE t RENAME COLUMN "owner" TO "OWNER""#,
+            "owner",
+            "OWNER",
+        ),
+        ("alter table app.t rename column owner to x;", "owner", "x"),
+        (
+            "ALTER TABLE owner RENAME COLUMN owner TO owner",
+            "owner",
+            "owner",
+        ),
+    ] {
+        let ast::Statement::AlterTable(a) = ok(sql) else {
+            panic!("expected AlterTable for {sql}");
+        };
+        let ast::AlterTableAction::RenameColumn { from: f, to: t } = a.action else {
+            panic!("expected RenameColumn for {sql}");
+        };
+        assert_eq!((f.as_str(), t.as_str()), (from, to), "{sql}");
+    }
+    let ast::Statement::AlterTable(a) = ok("ALTER TABLE owner RENAME TO owner2") else {
+        panic!("expected AlterTable");
+    };
+    assert!(
+        matches!(a.action, ast::AlterTableAction::RenameTable { .. }),
+        "{:?}",
+        a.action
+    );
+}
+
+#[test]
+fn alter_owner_is_read_only_when_owner_follows_the_name() {
+    for (sql, kind, schema, name, role) in [
+        (
+            "ALTER TABLE owner OWNER TO owner",
+            ast::OwnedKind::Table,
+            None,
+            "owner",
+            "owner",
+        ),
+        (
+            r#"ALTER TABLE "Owner" OWNER TO "Owner""#,
+            ast::OwnedKind::Table,
+            None,
+            "Owner",
+            "Owner",
+        ),
+        (
+            "ALTER TABLE IF EXISTS app.owner OWNER TO bob;",
+            ast::OwnedKind::Table,
+            Some("app"),
+            "owner",
+            "bob",
+        ),
+        (
+            "ALTER MATERIALIZED VIEW owner OWNER TO bob",
+            ast::OwnedKind::MaterializedView,
+            None,
+            "owner",
+            "bob",
+        ),
+        (
+            "ALTER FUNCTION owner(int, text) OWNER TO bob",
+            ast::OwnedKind::Function,
+            None,
+            "owner",
+            "bob",
+        ),
+        (
+            "ALTER SCHEMA owner OWNER TO bob",
+            ast::OwnedKind::Schema,
+            None,
+            "owner",
+            "bob",
+        ),
+    ] {
+        let ast::Statement::AlterOwner(a) = ok(sql) else {
+            panic!("expected AlterOwner for {sql}");
+        };
+        assert_eq!(a.kind, kind, "{sql}");
+        assert_eq!(a.schema.as_deref(), schema, "{sql}");
+        assert_eq!(a.name, name, "{sql}");
+        assert_eq!(a.new_owner, ast::RoleSpec::Named(role.to_owned()), "{sql}");
+    }
+    for sql in [
+        "ALTER TABLE t OWNER TO",
+        "ALTER TABLE t OWNER bob",
+        "ALTER TABLE t OWNER TO bob extra",
+    ] {
+        assert!(parse(sql).is_err(), "{sql} should not parse");
+    }
+}
