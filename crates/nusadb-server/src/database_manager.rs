@@ -2248,12 +2248,19 @@ fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
 /// Record, once per database, which sequences an earlier release created without an owner (see
 /// [`note_legacy_sequences_among`](nusadb_sql::note_legacy_sequences_among)), every sequence the
 /// engine holds counted: they keep their built-in `PUBLIC` grants until revoked. A failure is
-/// logged and every sequence without an owner stays open.
+/// logged as an error: until the record exists, a sequence without an owner is usable by superusers
+/// only, and every new session tries to record it again.
 fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
     let existing = match engine.sequence_names() {
         Ok(names) => names,
         Err(e) => {
-            tracing::warn!(db, error = %e, "could not list the sequences of the database");
+            tracing::error!(
+                db,
+                error = %e,
+                "could not list the sequences of the database to record the ones an earlier \
+                 release created; until they are recorded, a sequence with no owner is usable by \
+                 superusers only"
+            );
             return;
         },
     };
@@ -2268,7 +2275,12 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
              sequence) gives each one an owner"
         ),
         Err(e) => {
-            tracing::warn!(db, error = %e, "could not record the sequences an earlier release created");
+            tracing::error!(
+                db,
+                error = %e,
+                "could not record the sequences an earlier release created; until they are \
+                 recorded, a sequence with no owner is usable by superusers only"
+            );
         },
     }
 }

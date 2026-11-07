@@ -1694,8 +1694,8 @@ pub fn is_builtin_public_grant(kind: ObjectKind, object: &str, privilege: Privil
 /// stays open until an operator revokes the grant from `PUBLIC`. Which sequences those are is
 /// recorded once, when this build first opens the database ([`record_legacy_sequences`]): a sequence
 /// created since has an owner row written with it, and starts with no grants at all, even for a
-/// statement whose snapshot cannot see that row yet. Until the record exists, every sequence with no
-/// owner row counts.
+/// statement whose snapshot cannot see that row yet. Without the record, no sequence counts: one
+/// with no owner row is then left to superusers, whatever left it so.
 fn unowned_sequence_grant(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -1710,8 +1710,12 @@ fn unowned_sequence_grant(
         && is_legacy_sequence(engine, txn, object)?)
 }
 
-/// Whether `name` is a sequence recorded as predating owner records, or no record exists yet. Read
-/// as last committed, since the record is written once and may be newer than `txn`'s snapshot.
+/// Whether `name` is a sequence recorded as predating owner records. Read as last committed, since
+/// the record is written once and may be newer than `txn`'s snapshot.
+///
+/// Only a name the record holds counts. While there is no record (it could not be written, say),
+/// no sequence does: a sequence with no owner row is then left to superusers rather than opened to
+/// every role.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -1722,12 +1726,9 @@ pub fn is_legacy_sequence(
 ) -> Result<bool, Error> {
     let _latest = LatestReads::begin(engine, txn)?;
     let Some(list) = LegacyList::find(engine, txn)? else {
-        return Ok(true);
+        return Ok(false);
     };
-    Ok(!list.rows_naming(engine, txn, name)?.is_empty()
-        || list
-            .rows_naming(engine, txn, LEGACY_SEQUENCE_MARKER)?
-            .is_empty())
+    Ok(!list.rows_naming(engine, txn, name)?.is_empty())
 }
 
 /// [`LEGACY_SEQUENCE_CATALOG`], with its name index when it has one (a record written by an earlier
@@ -1742,14 +1743,19 @@ impl LegacyList {
         let Some(table) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
             return Ok(None);
         };
-        let index = if engine
+        // The index is the one over the name alone, whatever it is called: the record takes another
+        // name when an index of an earlier release already holds the usual one.
+        let index = match engine
             .list_indexes_as_of(txn, table.id)?
-            .iter()
-            .any(|i| i.name == LEGACY_SEQUENCE_INDEX)
-        {
-            engine.lookup_index(LEGACY_SEQUENCE_INDEX)?
-        } else {
-            None
+            .into_iter()
+            .find(|i| {
+                i.columns == ["name"]
+                    && i.key_exprs.is_empty()
+                    && i.predicate.is_none()
+                    && i.kind == nusadb_core::engine::IndexKind::BTree
+            }) {
+            Some(def) => engine.lookup_index(&def.name)?,
+            None => None,
         };
         Ok(Some(Self {
             table: table.id,
@@ -1757,11 +1763,18 @@ impl LegacyList {
         }))
     }
 
-    /// Create the list with its index.
+    /// Create the list with its index, named [`LEGACY_SEQUENCE_INDEX`] or, when an index holds that
+    /// name already, the first free one with a number appended.
     fn create(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
         let table = ensure_catalog(engine, txn, LEGACY_SEQUENCE_CATALOG, &["name"])?;
+        let mut name = LEGACY_SEQUENCE_INDEX.to_owned();
+        let mut suffix = 0u32;
+        while engine.lookup_index(&name)?.is_some() {
+            suffix += 1;
+            name = format!("{LEGACY_SEQUENCE_INDEX}{suffix}");
+        }
         let def = nusadb_core::engine::IndexDef {
-            name: LEGACY_SEQUENCE_INDEX.to_owned(),
+            name,
             table,
             columns: vec!["name".to_owned()],
             key_exprs: Vec::new(),

@@ -1991,6 +1991,35 @@ pub(super) fn enforce_system_catalog(name: &str, catalog: &dyn Catalog) -> Resul
     Ok(())
 }
 
+/// Reserve `nusadb_*` index names to superusers, like relation names (see
+/// [`enforce_system_catalog`]): the system catalogs' indexes share one list of index names with
+/// every table's, and a catalog created later must find its index name free.
+pub(super) fn enforce_system_index_name(name: &str, catalog: &dyn Catalog) -> Result<(), Error> {
+    if name.starts_with(SYSTEM_TABLE_PREFIX) && !catalog.is_superuser() {
+        return Err(Error::PermissionDenied(format!(
+            "index name `{name}` is in the reserved system-catalog namespace \
+             (`{SYSTEM_TABLE_PREFIX}*`); only a superuser may use it"
+        )));
+    }
+    Ok(())
+}
+
+/// [`enforce_system_index_name`] for the name of a constraint backed by an index: a primary key,
+/// a unique or an exclusion constraint. Any other constraint has no index.
+pub(super) fn enforce_system_constraint_index(
+    constraint: &ast::TableConstraint,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
+    match constraint {
+        ast::TableConstraint::PrimaryKey { name, .. }
+        | ast::TableConstraint::Unique { name, .. }
+        | ast::TableConstraint::Exclusion { name, .. } => name
+            .as_ref()
+            .map_or(Ok(()), |name| enforce_system_index_name(name, catalog)),
+        ast::TableConstraint::ForeignKey { .. } | ast::TableConstraint::Check { .. } => Ok(()),
+    }
+}
+
 /// A table reference for an error message — and the catalog key for inheritance/partition edges:
 /// `schema.name` when qualified by a non-default schema, otherwise the bare name (so every key
 /// recorded before namespaces existed, which is necessarily a `public` table, reads back unchanged).

@@ -441,6 +441,7 @@ pub(super) fn analyze_create_index(
     use nusadb_core::engine::{IndexDef, IndexKind};
 
     enforce_system_catalog(&ci.table, catalog)?;
+    super::enforce_system_index_name(&ci.name, catalog)?;
     let table = super::lookup_table_ref(ci.table_schema.as_deref(), &ci.table, catalog)?
         .ok_or_else(|| Error::TableNotFound {
             name: super::qualified_display_opt(ci.table_schema.as_deref(), &ci.table),

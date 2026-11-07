@@ -559,11 +559,22 @@ fn legacy_sequences_in(
 }
 
 /// Take the record of [`note_legacy_sequences`] if no session of this build has yet. A lookup by
-/// name once it exists. A failure (a read-only standby, say) leaves every sequence without an owner
-/// row open as before.
+/// name once it exists.
+///
+/// Without the record, a sequence with no owner row is left to superusers (see
+/// [`crate::rbac::is_legacy_sequence`]), so a failure is an error in the log, except on a read-only
+/// standby, which gets the record from its primary.
 pub(super) fn ensure_legacy_sequences(engine: &dyn StorageEngine) {
-    if let Err(e) = note_legacy_sequences(engine) {
-        tracing::debug!(error = %e, "could not record the sequences that predate owner records");
+    match note_legacy_sequences(engine) {
+        Ok(_) => {},
+        Err(Error::Core(nusadb_core::Error::ReadOnly(_))) => {
+            tracing::debug!("a read-only database records no sequences of an earlier release");
+        },
+        Err(e) => tracing::error!(
+            error = %e,
+            "could not record the sequences an earlier release created; until it is recorded, \
+             a sequence with no owner is usable by superusers only"
+        ),
     }
 }
 

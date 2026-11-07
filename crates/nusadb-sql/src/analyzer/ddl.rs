@@ -18,6 +18,9 @@ pub(super) fn analyze_create_table(
     // A non-superuser must not squat a system-catalog name (e.g. pre-create `nusadb_policies`
     // before the engine does, forging what later reads as the policy catalog).
     enforce_system_catalog(&ct.name, catalog)?;
+    for constraint in &ct.constraints {
+        super::enforce_system_constraint_index(constraint, catalog)?;
+    }
     // `ON COMMIT {DELETE ROWS | DROP}` only means anything for a temporary table (its rows/lifetime
     // are tied to the transaction). On an ordinary table it is meaningless, so reject it loudly rather
     // than create a persistent table that silently ignores the clause.
@@ -1049,6 +1052,9 @@ pub(super) fn analyze_alter_table(
             if_not_exists,
             constraints,
         } => {
+            for constraint in &constraints {
+                super::enforce_system_constraint_index(constraint, catalog)?;
+            }
             if column.primary_key
                 || constraints
                     .iter()
@@ -1196,6 +1202,7 @@ pub(super) fn analyze_alter_table(
             }
         },
         ast::AlterTableAction::AddConstraint(constraint) => {
+            super::enforce_system_constraint_index(&constraint, catalog)?;
             return analyze_add_constraint(table, constraint, catalog);
         },
         ast::AlterTableAction::DropConstraint { name, if_exists } => {

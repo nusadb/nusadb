@@ -404,6 +404,127 @@ async fn a_sequence_from_an_earlier_release_stays_open_until_public_loses_it() {
     );
 }
 
+/// An engine as an earlier release leaves it: a sequence with no owner, and a user index holding the
+/// name the record of such sequences gives its own index.
+fn earlier_release_engine() -> std::sync::Arc<dyn nusadb_core::StorageEngine> {
+    use nusadb_core::StorageEngine as _;
+    use nusadb_core::engine::{ColumnDef, ColumnType, IndexDef, IndexKind, TableDef};
+
+    let engine = nusadb_btree::BtreeEngine::new();
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    let table = engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: "public".to_owned(),
+                name: "bt".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "a".to_owned(),
+                    ty: ColumnType::Int,
+                    nullable: true,
+                }],
+            },
+        )
+        .unwrap();
+    engine
+        .create_index(
+            txn,
+            &IndexDef {
+                name: "nusadb_legacy_sequences_name".to_owned(),
+                table,
+                columns: vec!["a".to_owned()],
+                key_exprs: Vec::new(),
+                predicate: None,
+                include: Vec::new(),
+                kind: IndexKind::BTree,
+                unique: false,
+            },
+        )
+        .unwrap();
+    engine.create_sequence(txn, &unowned("old")).unwrap();
+    engine.commit(txn).unwrap();
+    // What the server does when it opens the database, before any session: a failure is logged,
+    // and the database opens all the same.
+    let existing = engine.sequence_names().unwrap();
+    let _ = nusadb_sql::note_legacy_sequences_among(&engine, &existing);
+    std::sync::Arc::new(engine)
+}
+
+/// A sequence created through the engine alone, with no owner row.
+fn unowned(name: &str) -> nusadb_core::engine::SequenceDef {
+    nusadb_core::engine::SequenceDef {
+        name: name.to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    }
+}
+
+/// The record of an earlier release's sequences is taken even when an index of that release holds
+/// the name its index would take, and a sequence with no owner that the record does not hold stays
+/// with superusers.
+#[tokio::test]
+async fn the_record_of_earlier_sequences_is_taken_when_its_index_name_is_held() {
+    let engine = earlier_release_engine();
+    let mut root = open(&engine, wire_session::ROOT).await;
+    ok(&mut root, "CREATE ROLE alice LOGIN").await;
+    let mut alice = open(&engine, "alice").await;
+    assert_eq!(one(&mut alice, "SELECT nextval('old')").await, "1");
+    // A sequence left with no owner after the record (as a crash during its create leaves it).
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    engine.create_sequence(txn, &unowned("orphan")).unwrap();
+    engine.commit(txn).unwrap();
+    for sql in [
+        "SELECT nextval('orphan')",
+        "SELECT setval('orphan', 9)",
+        "SELECT currval('orphan')",
+    ] {
+        refused(&mut alice, sql, DENIED).await;
+    }
+    assert_eq!(one(&mut root, "SELECT nextval('orphan')").await, "1");
+    assert_eq!(one(&mut alice, "SELECT nextval('old')").await, "2");
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT count(*) FROM nusadb_legacy_sequences WHERE name = 'old'"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// Index names of the system catalogs' namespace are a superuser's, like relation names.
+#[tokio::test]
+async fn a_system_catalog_index_name_is_reserved() {
+    let mut db = Db::new().await;
+    ok(&mut db.alice, "CREATE TABLE mine (a INT, b INT)").await;
+    for sql in [
+        "CREATE INDEX nusadb_legacy_sequences_name ON mine (a)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS nusadb_x ON mine (a)",
+        "CREATE TABLE t2 (a INT, CONSTRAINT nusadb_k UNIQUE (a))",
+        "CREATE TABLE t3 (a INT, CONSTRAINT nusadb_k PRIMARY KEY (a))",
+        "ALTER TABLE mine ADD CONSTRAINT nusadb_k UNIQUE (a)",
+        "ALTER TABLE mine ADD CONSTRAINT nusadb_k PRIMARY KEY (a)",
+        "ALTER TABLE mine ADD COLUMN c INT CONSTRAINT nusadb_k UNIQUE",
+    ] {
+        refused(&mut db.alice, sql, DENIED).await;
+    }
+    // A constraint without an index may take any name, and so may a superuser's index.
+    ok(
+        &mut db.alice,
+        "ALTER TABLE mine ADD CONSTRAINT nusadb_c CHECK (a > 0)",
+    )
+    .await;
+    ok(&mut db.alice, "CREATE INDEX mine_a ON mine (a)").await;
+    ok(&mut db.root, "CREATE INDEX nusadb_root_ix ON mine (b)").await;
+}
+
 #[tokio::test]
 async fn a_sequence_another_transaction_is_creating_is_closed_to_others() {
     let mut db = Db::new().await;

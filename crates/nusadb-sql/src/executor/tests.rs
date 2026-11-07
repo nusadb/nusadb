@@ -4951,9 +4951,10 @@ fn the_sequences_that_predate_owner_records_are_recorded_once() {
     engine.create_sequence(txn, &def).unwrap();
     super::seqcatalog::record(&engine, txn, &def).unwrap();
     engine.commit(txn).unwrap();
-    // Before the record exists, a sequence with no owner row counts as an earlier release's.
+    // Before the record exists, no sequence counts as an earlier release's.
     let txn = engine.begin(IsolationLevel::default()).unwrap();
-    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "old_s").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
     engine.commit(txn).unwrap();
     assert_eq!(
         super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
@@ -4964,6 +4965,81 @@ fn the_sequences_that_predate_owner_records_are_recorded_once() {
         None
     );
     let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "old_s").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
+    engine.commit(txn).unwrap();
+}
+
+/// The record is taken, with an index, when an index of an earlier release already holds the name
+/// its index would take; the record reads through the index it got.
+#[test]
+fn the_record_of_earlier_sequences_takes_a_free_index_name() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::{ColumnDef, IndexDef, IndexKind, SequenceDef};
+
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let table = engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: "public".to_owned(),
+                name: "bt".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "a".to_owned(),
+                    ty: ColumnType::Int,
+                    nullable: true,
+                }],
+            },
+        )
+        .unwrap();
+    for name in [
+        "nusadb_legacy_sequences_name",
+        "nusadb_legacy_sequences_name1",
+    ] {
+        engine
+            .create_index(
+                txn,
+                &IndexDef {
+                    name: name.to_owned(),
+                    table,
+                    columns: vec!["a".to_owned()],
+                    key_exprs: Vec::new(),
+                    predicate: None,
+                    include: Vec::new(),
+                    kind: IndexKind::BTree,
+                    unique: false,
+                },
+            )
+            .unwrap();
+    }
+    let def = SequenceDef {
+        name: "old_s".to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    };
+    engine.create_sequence(txn, &def).unwrap();
+    engine.commit(txn).unwrap();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences_among(&engine, &["old_s".to_owned()]).unwrap(),
+        Some(1)
+    );
+    let record = engine
+        .lookup_table(crate::rbac::LEGACY_SEQUENCE_CATALOG)
+        .unwrap()
+        .unwrap()
+        .id;
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let indexes: Vec<String> = engine
+        .list_indexes_as_of(txn, record)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(indexes, ["nusadb_legacy_sequences_name2"]);
     assert!(crate::rbac::is_legacy_sequence(&engine, txn, "old_s").unwrap());
     assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
     engine.commit(txn).unwrap();
