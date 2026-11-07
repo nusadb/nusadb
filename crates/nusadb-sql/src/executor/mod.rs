@@ -6338,18 +6338,53 @@ pub(super) fn relation_named(
     )
 }
 
+/// The key-lock namespace in which creators of a name meet. No table is ever given this id (ids
+/// are allocated upward from 1), so these locks share nothing with a real table's.
+const NAME_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 102);
+
+/// Take the name `name` of `namespace` for `txn` until it ends: a second transaction claiming it
+/// meanwhile is refused (`40001`, the engine does not wait), so two creators of one name never
+/// both find it free.
+fn claim_name(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    namespace: &str,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (namespace, schema, name).hash(&mut hasher);
+    engine.lock_key(
+        txn,
+        NAME_LOCK_SPACE,
+        hasher.finish(),
+        nusadb_core::engine::RowLockMode::Exclusive,
+    )?;
+    Ok(())
+}
+
 /// The name `name` must be free in `schema` for a new relation of any kind.
 ///
+/// The name is claimed for the transaction first, and read as last committed: a relation another
+/// transaction created after this one's snapshot holds it as well, and one still being created
+/// holds the claim.
+///
 /// # Errors
-/// `42P07` when a table, view, materialized view, sequence or index holds it; propagates storage
-/// errors.
+/// `42P07` when a table, view, materialized view, sequence or index holds it; `40001` while another
+/// transaction is creating a relation of the name; propagates storage errors.
 pub(super) fn require_relation_name_free(
     engine: &dyn StorageEngine,
     txn: TxnId,
     schema: &str,
     name: &str,
 ) -> Result<(), Error> {
-    if relation_named(engine, txn, schema, name)?.is_none() {
+    claim_name(engine, txn, "relation", schema, name)?;
+    let held = {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+        relation_named(engine, txn, schema, name)?
+    };
+    if held.is_none() {
         return Ok(());
     }
     Err(Error::Coded {
@@ -6837,16 +6872,28 @@ fn run_create_enum(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     // Enums, composite types and domains share one namespace, as a table's row type does.
-    if type_exists(engine, txn, &p.name)? || engine.lookup_table_as_of(txn, &p.name)?.is_some() {
-        return Err(Error::ObjectExists(format!(
-            "type {:?} already exists",
-            p.name
-        )));
-    }
+    require_type_name_free(engine, txn, &p.name)?;
     let joined = p.labels.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, ENUM_CATALOG, &p.name, &joined)?;
     ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
+}
+
+/// The name `name` must be free for a new type of any kind (enum, composite or domain), and no table
+/// of the default schema may hold it: a table's row type shares the namespace.
+///
+/// Claimed and read as [`require_relation_name_free`] does.
+///
+/// # Errors
+/// `42710` when it is taken; `40001` while another transaction is creating a type of the name;
+/// propagates storage errors.
+fn require_type_name_free(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
+    claim_name(engine, txn, "type", nusadb_core::PUBLIC_SCHEMA, name)?;
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    if type_exists(engine, txn, name)? || engine.lookup_table_as_of(txn, name)?.is_some() {
+        return Err(Error::ObjectExists(format!("type {name:?} already exists")));
+    }
+    Ok(())
 }
 
 /// Whether a type of any kind (enum, composite or domain) is named `name`.
@@ -6954,16 +7001,8 @@ fn run_create_composite(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if composite_defined(engine, txn, &p.name)?
-        || lookup_enum(engine, txn, &p.name)?.is_some()
-        || lookup_domain(engine, txn, &p.name)?.is_some()
-        || engine.lookup_table_as_of(txn, &p.name)?.is_some()
-    {
-        return Err(Error::ObjectExists(format!(
-            "type {:?} already exists",
-            p.name
-        )));
-    }
+    // Enums, composite types and domains share one namespace, as a table's row type does.
+    require_type_name_free(engine, txn, &p.name)?;
     // A field type that is not a built-in must name an existing composite type: the parser lets
     // such a name through because only the catalog knows the user-defined types. The field is
     // resolved one level below the new type, exactly as a later lookup of the new type resolves it,
@@ -7415,12 +7454,8 @@ fn run_create_domain(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if type_exists(engine, txn, &p.name)? || engine.lookup_table_as_of(txn, &p.name)?.is_some() {
-        return Err(Error::ObjectExists(format!(
-            "type {:?} already exists",
-            p.name
-        )));
-    }
+    // Enums, composite types and domains share one namespace, as a table's row type does.
+    require_type_name_free(engine, txn, &p.name)?;
     // Encode `base_type`, then `not_null`, then each CHECK, separated by the unit separator.
     let mut fields = Vec::with_capacity(2 + p.checks.len());
     fields.push(p.base_type_sql.clone());

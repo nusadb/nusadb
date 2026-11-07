@@ -935,3 +935,125 @@ async fn a_table_changing_owner_takes_only_the_sequences_made_for_it() {
     ok(&mut carol, "SELECT setval('pt_id_seq', 50)").await;
     refused(&mut db.owner, "SELECT setval('ta_id_seq', 60)", DENIED).await;
 }
+
+/// Two kinds of object created under one name by two sessions at once: one per row, `@n` the
+/// name. The first may run in an open transaction.
+const RACING_CREATES: [(&str, &str); 12] = [
+    (
+        "CREATE VIEW @n AS SELECT 1 AS x",
+        "CREATE MATERIALIZED VIEW @n AS SELECT 2 AS x",
+    ),
+    ("CREATE VIEW @n AS SELECT 1 AS x", "CREATE SEQUENCE @n"),
+    ("CREATE VIEW @n AS SELECT 1 AS x", "CREATE TABLE @n (a INT)"),
+    ("CREATE TABLE @n (a INT)", "CREATE SEQUENCE @n"),
+    (
+        "CREATE SEQUENCE @n",
+        "CREATE MATERIALIZED VIEW @n AS SELECT 1 AS x",
+    ),
+    ("CREATE TYPE @n AS ENUM ('y')", "CREATE DOMAIN @n AS INT"),
+    ("CREATE TYPE @n AS (a INT)", "CREATE TYPE @n AS ENUM ('y')"),
+    ("CREATE DOMAIN @n AS INT", "CREATE TYPE @n AS (a INT)"),
+    (
+        "CREATE INDEX @n ON mine (a)",
+        "CREATE VIEW @n AS SELECT 1 AS x",
+    ),
+    (
+        "ALTER TABLE @n_r RENAME TO @n",
+        "CREATE VIEW @n AS SELECT 1 AS x",
+    ),
+    (
+        "CREATE VIEW @n AS SELECT 1 AS x",
+        "ALTER TABLE @n_s RENAME TO @n",
+    ),
+    ("CREATE SEQUENCE @n", "CREATE TABLE @n (a INT)"),
+];
+
+/// The codes a creator that finds its name taken, or being taken, may get.
+fn name_taken(code: &str) -> bool {
+    matches!(code, "42P07" | "42710" | "40001")
+}
+
+#[tokio::test]
+async fn two_sessions_creating_one_name_never_both_get_it() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE mine (a INT)").await;
+    let mut case = 0;
+    for extended in [false, true] {
+        for isolation in ["READ COMMITTED", "REPEATABLE READ"] {
+            for first_waits in [false, true] {
+                for (first, second) in RACING_CREATES {
+                    case += 1;
+                    let n = format!("n{case}");
+                    let (first, second) = (first.replace("@n", &n), second.replace("@n", &n));
+                    ok(&mut db.owner, &format!("CREATE TABLE {n}_r (a INT)")).await;
+                    ok(&mut db.alice, &format!("CREATE TABLE {n}_s (a INT)")).await;
+                    let what = format!("{first} / {second}, {isolation}, extended {extended}");
+                    ok(&mut db.owner, &format!("BEGIN ISOLATION LEVEL {isolation}")).await;
+                    ok(&mut db.owner, "SELECT 1").await;
+                    if first_waits {
+                        // The other session creates and commits first; the open transaction's
+                        // snapshot predates it.
+                        wire_session::run_as(&mut db.alice, &second, extended)
+                            .await
+                            .unwrap_or_else(|code| panic!("{what}: second refused {code}"));
+                        let got = wire_session::run_as(&mut db.owner, &first, extended).await;
+                        assert!(
+                            got.as_ref().is_err_and(|code| name_taken(code)),
+                            "{what}: the later creator got {got:?}"
+                        );
+                    } else {
+                        wire_session::run_as(&mut db.owner, &first, extended)
+                            .await
+                            .unwrap_or_else(|code| panic!("{what}: first refused {code}"));
+                        let got = wire_session::run_as(&mut db.alice, &second, extended).await;
+                        assert!(
+                            got.as_ref().is_err_and(|code| name_taken(code)),
+                            "{what}: the concurrent creator got {got:?}"
+                        );
+                    }
+                    let _ = run(&mut db.owner, "COMMIT").await;
+                    let owners = one(
+                        &mut db.root,
+                        &format!(
+                            "SELECT count(*) FROM nusadb_owners WHERE object IN ('{n}', \
+                             'public.{n}')"
+                        ),
+                    )
+                    .await;
+                    // An index has no owner row of its own.
+                    let expected = if first.starts_with("CREATE INDEX") && !first_waits {
+                        "0"
+                    } else {
+                        "1"
+                    };
+                    assert_eq!(owners, expected, "{what}: one owner row for the name");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TYPE ty AS ENUM ('y')").await;
+    ok(
+        &mut db.root,
+        "INSERT INTO nusadb_owners VALUES ('TYPE', 'ty', 'alice')",
+    )
+    .await;
+    for conn in [&mut db.owner, &mut db.alice] {
+        refused(conn, "DROP TYPE ty", DENIED).await;
+        refused(conn, "ALTER TYPE ty OWNER TO alice", DENIED).await;
+    }
+    ok(&mut db.root, "ALTER TYPE ty OWNER TO alice").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_owners WHERE object = 'ty'"
+        )
+        .await,
+        "1"
+    );
+    ok(&mut db.alice, "DROP TYPE ty").await;
+}

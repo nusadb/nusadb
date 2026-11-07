@@ -1130,6 +1130,11 @@ pub fn object_owner(
 
 /// The owner the catalog records for an object, or `None` for an object with no row.
 ///
+/// An object has one owner row. Should the catalog hold rows naming two owners for it (an earlier
+/// build of this release could write them when two sessions created the name at once), no row is
+/// preferred over another: the object reads as the bootstrap superuser's until a superuser gives it
+/// an owner with `ALTER ... OWNER TO`, which replaces them all.
+///
 /// # Errors
 /// Propagates storage errors.
 pub fn recorded_owner(
@@ -1141,6 +1146,7 @@ pub fn recorded_owner(
     let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
         return Ok(None);
     };
+    let mut found: Option<String> = None;
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         if !may_name(&bytes, object) {
@@ -1155,10 +1161,16 @@ pub fn recorded_owner(
             && k == kind.as_str()
             && o == object
         {
-            return Ok(Some(owner.clone()));
+            match &found {
+                Some(seen) if seen != owner => {
+                    return Ok(Some(crate::BOOTSTRAP_SUPERUSER.to_owned()));
+                },
+                Some(_) => {},
+                None => found = Some(owner.clone()),
+            }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// [`recorded_owner`] as last committed (or written by `txn`), whatever `txn`'s snapshot.
@@ -1176,13 +1188,14 @@ pub fn latest_recorded_owner(
 }
 
 /// While it lives, `txn` reads the latest committed rows plus its own writes.
-struct LatestReads<'e> {
+pub(crate) struct LatestReads<'e> {
     engine: &'e dyn StorageEngine,
     txn: TxnId,
 }
 
 impl<'e> LatestReads<'e> {
-    fn begin(engine: &'e dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+    /// Start reading the latest committed state in `txn`.
+    pub(crate) fn begin(engine: &'e dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
         engine.begin_fresh_reads(txn)?;
         Ok(Self { engine, txn })
     }
