@@ -709,6 +709,42 @@ async fn enums_composites_and_domains_share_one_type_namespace() {
     ok(&mut db.owner, "DROP TYPE en").await;
 }
 
+/// `ALL TABLES IN SCHEMA public` means the tables users made, never the system catalogs kept there,
+/// so the owner of every such table may grant and revoke on all of them at once.
+#[tokio::test]
+async fn all_tables_in_the_default_schema_leaves_out_the_system_catalogs() {
+    let mut db = Db::new().await;
+    for sql in ["CREATE TABLE p1 (x INT)", "CREATE TABLE p2 (x INT)"] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO alice",
+    )
+    .await;
+    ok(&mut db.alice, "SELECT count(*) FROM p1").await;
+    ok(&mut db.alice, "SELECT count(*) FROM p2").await;
+    ok(
+        &mut db.owner,
+        "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM alice",
+    )
+    .await;
+    refused(&mut db.alice, "SELECT count(*) FROM p1", DENIED).await;
+    ok(
+        &mut db.root,
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO alice",
+    )
+    .await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE object LIKE 'public.nusadb%'"
+        )
+        .await,
+        "0"
+    );
+}
+
 #[tokio::test]
 async fn a_dropped_object_takes_its_grants_with_it() {
     let mut db = Db::new().await;

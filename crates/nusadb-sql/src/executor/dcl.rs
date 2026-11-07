@@ -44,10 +44,11 @@ fn expand_targets(
             engine.list_tables_qualified_as_of(txn)?
             .into_iter()
             .filter(|(schema, _)| schemas.contains(schema))
-            // The privilege catalogs are themselves tables. Handing them out under `ALL TABLES IN
-            // SCHEMA public` would let a grantee rewrite its own grants, so they are never
-            // included in a wildcard expansion.
-            .filter(|(_, name)| !is_access_control_catalog(name))
+            // The system catalogs are themselves tables of the default schema, but not the
+            // schema's tables a wildcard means: they are never included. (Handing out the
+            // privilege catalogs would let a grantee rewrite its own grants, and a role other than
+            // a superuser may neither grant nor revoke on any of them.)
+            .filter(|(_, name)| !name.starts_with(crate::SYSTEM_TABLE_PREFIX))
             .map(|(schema, name)| (ObjectKind::Table, format!("{schema}.{name}")))
             .collect()
         },
@@ -101,22 +102,6 @@ fn require_sequence_exists(
         });
     }
     Ok(())
-}
-
-/// Whether `name` is one of the catalogs access control itself is stored in.
-///
-/// Write access to any of these is equivalent to superuser, so they are excluded from wildcard
-/// grants. Naming one explicitly still works for a superuser, who could do it anyway.
-fn is_access_control_catalog(name: &str) -> bool {
-    matches!(
-        name,
-        rbac::ROLE_CATALOG
-            | rbac::ROLE_MEMBER_CATALOG
-            | rbac::PRIVILEGE_CATALOG
-            | rbac::OWNER_CATALOG
-            | rbac::COLUMN_PRIVILEGE_CATALOG
-            | rbac::REVOKED_DEFAULT_CATALOG
-    )
 }
 
 /// `GRANT privileges ON objects TO grantees`.

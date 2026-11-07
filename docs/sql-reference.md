@@ -2973,8 +2973,9 @@ security policies are read with the statement's snapshot.
 
 A `GRANT` or `REVOKE` naming a table, view or sequence that does not exist is refused with `42P01`,
 whoever runs it, and `ALL TABLES IN SCHEMA` or `ALL SEQUENCES IN SCHEMA` naming a schema that does
-not exist with `3F000`. An index of a system catalog (`nusadb_*`) cannot be dropped, by a superuser
-either (`42501`).
+not exist with `3F000`. `ALL TABLES IN SCHEMA public` reaches the tables users made there, never the
+system catalogs (`nusadb_*`) kept in the default schema. An index of a system catalog cannot be
+dropped, by a superuser either (`42501`).
 
 Creating a table, view, materialized view, sequence, function, procedure, type or domain needs
 `CREATE` on the schema it lands in. A schema's owner (the role that created it) always has it, and
