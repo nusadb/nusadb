@@ -6431,8 +6431,8 @@ fn key_readings(key: &str) -> Vec<(String, String)> {
     readings
 }
 
-/// Whether the view and sequence catalog key `key` is held: a sequence or a composite type is filed
-/// under it, or a relation of any schema it reads as (see [`key_readings`]) holds the name. A relation create
+/// Whether the view and sequence catalog key `key` is held: a sequence or a type is filed under it,
+/// or a relation of any schema it reads as (see [`key_readings`]) holds the name. A relation create
 /// refuses such a key, so a name chosen for a new relation must avoid it.
 ///
 /// # Errors
@@ -6442,7 +6442,7 @@ pub(super) fn relation_key_taken(
     txn: TxnId,
     key: &str,
 ) -> Result<bool, Error> {
-    if engine.lookup_sequence(key)?.is_some() || composite_defined(engine, txn, key)? {
+    if engine.lookup_sequence(key)?.is_some() || type_exists(engine, txn, key)? {
         return Ok(true);
     }
     for (schema, name) in key_readings(key) {
@@ -6482,9 +6482,10 @@ fn claim_name(
 /// The name `name` must be free in `schema` for a new relation of kind `kind`, and no relation of
 /// another schema may be filed under the same key (see [`relation_named`]).
 ///
-/// Types live in the default schema and share its namespace with relations: a table, view or
-/// materialized view has a row type, so no type may hold its name, and a composite type is a
-/// relation of its own, so no relation may take its name.
+/// Types live in the default schema and share its namespace with relations: a table, view,
+/// materialized view or sequence makes a row type of its name, so it may not take the name of a
+/// type, and a composite type is a relation of its own, so no relation may take its name. (A type
+/// may still take the name of a sequence, as in the reference.)
 ///
 /// The name is claimed for the transaction first, under the key a type of the name claims too, and
 /// read as last committed: a relation or type another transaction created after this one's
@@ -6515,7 +6516,7 @@ pub(super) fn require_relation_name_free(
     if schema == nusadb_core::PUBLIC_SCHEMA
         && matches!(
             kind,
-            Relation::Table | Relation::View | Relation::MaterializedView
+            Relation::Table | Relation::View | Relation::MaterializedView | Relation::Sequence
         )
         && type_exists(engine, txn, name)?
     {

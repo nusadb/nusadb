@@ -698,6 +698,18 @@ async fn enums_composites_and_domains_share_one_type_namespace() {
         }
         refused(&mut db.alice, &format!("DROP TYPE {name}"), DENIED).await;
     }
+    // A sequence makes a row type of its name, so it may not take a type's; a type may take a
+    // sequence's.
+    for name in ["en", "co", "dm"] {
+        let code = if name == "co" { "42P07" } else { "42710" };
+        refused(&mut db.alice, &format!("CREATE SEQUENCE {name}"), code).await;
+    }
+    ok(&mut db.alice, "CREATE SEQUENCE sq0").await;
+    ok(&mut db.alice, "CREATE TYPE sq0 AS ENUM ('x')").await;
+    // A column's sequence skips a name a type holds.
+    ok(&mut db.alice, "CREATE TYPE ser_id_seq AS ENUM ('x')").await;
+    ok(&mut db.alice, "CREATE TABLE ser (id SERIAL)").await;
+    ok(&mut db.alice, "SELECT nextval('ser_id_seq1')").await;
     refused(&mut db.alice, "DROP DOMAIN dm", DENIED).await;
     refused(&mut db.owner, "DROP DOMAIN en", WRONG_KIND).await;
     refused(&mut db.owner, "DROP DOMAIN co", WRONG_KIND).await;
