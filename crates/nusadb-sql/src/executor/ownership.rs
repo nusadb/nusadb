@@ -123,6 +123,7 @@ pub(super) fn forget(
     crate::rbac::clear_owner(engine, txn, kind, object)?;
     if kind == ObjectKind::Sequence {
         crate::rbac::forget_legacy_sequence(engine, txn, object)?;
+        super::seqcatalog::forget_identity(engine, txn, object)?;
     }
     crate::rbac::delete_grants_on(engine, txn, kind, object)
 }

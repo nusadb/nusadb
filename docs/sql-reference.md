@@ -551,9 +551,11 @@ DROP TABLE IF EXISTS recent;
 `LIKE` needs `SELECT` on the whole source table: a grant on some of its columns is not enough, since
 the copy reads the definition of every column. The bare `LIKE` copies columns with their types,
 widths and `NOT NULL`. The options add more:
-`INCLUDING DEFAULTS` (a `SERIAL` column's default keeps drawing from the source's sequence),
+`INCLUDING DEFAULTS` (a `SERIAL` column's default keeps drawing from the source's sequence, with the
+inserting role's privileges on it; an identity column is not a default and is not copied by it),
 `INCLUDING CONSTRAINTS` (user `CHECK`s), `INCLUDING INDEXES` (primary key, unique constraints and
-secondary indexes, renamed onto the new table), `INCLUDING IDENTITY` (with a fresh sequence),
+secondary indexes, renamed onto the new table), `INCLUDING IDENTITY` (an identity column, `ALWAYS` or
+`BY DEFAULT`, with a fresh sequence of its own),
 `INCLUDING GENERATED`, and `INCLUDING ALL` for everything. `COMMENTS`, `STATISTICS`, `STORAGE`
 and `COMPRESSION` are accepted with nothing to copy. Foreign keys are never copied.
 

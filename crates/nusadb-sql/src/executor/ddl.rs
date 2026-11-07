@@ -308,6 +308,14 @@ pub(super) fn run_create_table(
             create_sequence_named(engine, txn, &seq_def)?;
             // Mirror it so `information_schema.sequences` lists serial-backing sequences too.
             super::seqcatalog::record(engine, txn, &seq_def)?;
+            // A by-default identity column is stored with a `SERIAL` sentinel, which every release
+            // reads, and its sequence is recorded as an identity column's.
+            if super::coldefault::identity_by_default_sequence(sql).is_some() {
+                super::seqcatalog::record_identity(engine, txn, seq)?;
+                *sql = super::coldefault::serial_default_sql(seq);
+            } else {
+                super::seqcatalog::forget_identity(engine, txn, seq)?;
+            }
             super::object_schema::record(
                 engine,
                 txn,
@@ -1594,9 +1602,15 @@ fn copy_like_metadata(
         let src_key = super::coldefault::catalog_key(&src.schema, &src.name);
         let new_key = super::coldefault::catalog_key(&def.schema, &def.name);
         for (column, sql) in super::coldefault::load_defaults(&src_key, engine, txn)? {
-            if let Some(seq) = super::coldefault::identity_always_sequence(&sql) {
-                // `GENERATED ALWAYS AS IDENTITY`: copied only under INCLUDING IDENTITY, with a
-                // fresh backing sequence — the reference engine never shares an identity sequence.
+            let always = super::coldefault::identity_always_sequence(&sql).is_some();
+            let by_default = match super::coldefault::serial_prefixed_sequence(&sql) {
+                Some(seq) => super::seqcatalog::is_identity(engine, txn, seq)?,
+                None => super::coldefault::identity_by_default_sequence(&sql).is_some(),
+            };
+            if always || by_default {
+                // An identity column is copied only under INCLUDING IDENTITY, with a fresh
+                // sequence of its own: the reference engine never shares an identity sequence, and
+                // INCLUDING DEFAULTS does not copy it, since an identity is not a default.
                 if options.identity {
                     let fresh = free_sequence_name(
                         engine,
@@ -1611,7 +1625,6 @@ fn copy_like_metadata(
                         max_value: i64::MAX,
                         cycle: false,
                     };
-                    let _ = seq;
                     create_sequence_named(engine, txn, &seq_def)?;
                     super::seqcatalog::record(engine, txn, &seq_def)?;
                     super::object_schema::record(
@@ -1621,13 +1634,13 @@ fn copy_like_metadata(
                         &fresh,
                         &def.schema,
                     )?;
-                    super::coldefault::set_default(
-                        &new_key,
-                        &column,
-                        &super::coldefault::identity_always_default_sql(&fresh),
-                        engine,
-                        txn,
-                    )?;
+                    let copied = if always {
+                        super::coldefault::identity_always_default_sql(&fresh)
+                    } else {
+                        super::seqcatalog::record_identity(engine, txn, &fresh)?;
+                        super::coldefault::serial_default_sql(&fresh)
+                    };
+                    super::coldefault::set_default(&new_key, &column, &copied, engine, txn)?;
                 }
             } else if super::coldefault::generated_expr(&sql).is_some() {
                 // `GENERATED ALWAYS AS (...) STORED`: the expression references this table's own
@@ -1636,11 +1649,10 @@ fn copy_like_metadata(
                     super::coldefault::set_default(&new_key, &column, &sql, engine, txn)?;
                 }
             } else if options.defaults {
-                // A plain DEFAULT, or a SERIAL / BY DEFAULT identity sentinel: the serial's default
-                // keeps drawing from the SOURCE table's sequence, the reference engine's documented
-                // INCLUDING DEFAULTS behavior.
-                let copied = super::coldefault::copied_default_sql(&sql);
-                super::coldefault::set_default(&new_key, &column, &copied, engine, txn)?;
+                // A plain DEFAULT, or a SERIAL sentinel: the serial's default keeps drawing from the
+                // SOURCE table's sequence, the reference engine's documented INCLUDING DEFAULTS
+                // behavior, with the inserting role's privileges on it.
+                super::coldefault::set_default(&new_key, &column, &sql, engine, txn)?;
             }
         }
     }
