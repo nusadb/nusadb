@@ -494,3 +494,44 @@ async fn all_sequences_in_a_schema_reaches_a_column_sequence_an_earlier_release_
     .await;
     ok(&mut db.alice, "SELECT nextval('app.t_id_seq')").await;
 }
+
+#[tokio::test]
+async fn an_owner_reaches_a_sequence_created_after_its_snapshot() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE TABLE t (a INT)").await;
+    ok(&mut db.root, "GRANT SELECT ON t TO owner").await;
+    let mut other = open(&db.engine, "owner").await;
+    ok(&mut db.owner, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut db.owner, "SELECT count(*) FROM t").await;
+    // Another session of the same role creates it after the snapshot was taken.
+    ok(&mut other, "CREATE SEQUENCE later").await;
+    assert_eq!(one(&mut db.owner, "SELECT nextval('later')").await, "1");
+    ok(&mut db.owner, "SELECT setval('later', 10)").await;
+    ok(&mut db.owner, "COMMIT").await;
+}
+
+#[tokio::test]
+async fn a_dropped_sequence_leaves_the_record_of_earlier_releases() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE SEQUENCE old").await;
+    as_if_from_an_earlier_release(&mut db, "old").await;
+    ok(&mut db.alice, "SELECT nextval('old')").await;
+    ok(&mut db.root, "DROP SEQUENCE old").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_legacy_sequences WHERE name = 'old'"
+        )
+        .await,
+        "0"
+    );
+    // A sequence created under the name later is its creator's alone, whatever the snapshot.
+    ok(&mut db.root, "CREATE TABLE t (a INT)").await;
+    ok(&mut db.root, "GRANT SELECT ON t TO alice").await;
+    ok(&mut db.alice, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut db.alice, "SELECT count(*) FROM t").await;
+    ok(&mut db.owner, "CREATE SEQUENCE old").await;
+    refused(&mut db.alice, "SELECT nextval('old')", DENIED).await;
+    ok(&mut db.alice, "ROLLBACK").await;
+    refused(&mut db.alice, "SELECT nextval('old')", DENIED).await;
+}

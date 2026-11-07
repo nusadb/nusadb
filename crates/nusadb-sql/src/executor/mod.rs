@@ -127,7 +127,13 @@ mod advisory;
 pub mod agg;
 pub(crate) mod coldefault;
 pub use char_canon::{note_legacy_char_indexes, reindex_each_table};
-pub use seqcatalog::note_legacy_sequences;
+pub use seqcatalog::{note_legacy_sequences, note_legacy_sequences_among};
+
+/// The key a B-tree index over the text columns `values` files a row under, for the catalogs kept
+/// outside this module.
+pub(crate) fn catalog_index_key(values: &[ast::Value]) -> Result<Vec<u8>, Error> {
+    index_key::encode_index_key(values)
+}
 
 /// The refusal of `REINDEX DATABASE` / `REINDEX SCHEMA` inside a transaction block: it commits
 /// table by table.

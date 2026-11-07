@@ -4968,3 +4968,36 @@ fn the_sequences_that_predate_owner_records_are_recorded_once() {
     assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
     engine.commit(txn).unwrap();
 }
+
+/// A sequence an earlier release created without recording it in any catalog the SQL layer reads
+/// is found through the engine's own list, and kept open like the others.
+#[test]
+fn a_sequence_no_catalog_names_is_recorded_from_the_engines_list() {
+    use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::SequenceDef;
+
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for name in ["bare_s", "app.other_s"] {
+        let def = SequenceDef {
+            name: name.to_owned(),
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            cycle: false,
+        };
+        engine.create_sequence(txn, &def).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    let existing = engine.sequence_names().unwrap();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences_among(&engine, &existing).unwrap(),
+        Some(2)
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "bare_s").unwrap());
+    assert!(crate::rbac::is_legacy_sequence(&engine, txn, "app.other_s").unwrap());
+    assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
+    engine.commit(txn).unwrap();
+}

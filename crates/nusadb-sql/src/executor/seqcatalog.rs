@@ -486,18 +486,33 @@ fn identity_rows(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<V
 /// Record, once per database, which sequences predate owner records.
 ///
 /// They are the sequences the catalogs name (this one, the column defaults and the schema
-/// attributions) that exist and have no owner row. Those keep their built-in `PUBLIC` grants; a sequence created afterwards does not (see
+/// attributions) that exist and have no owner row; [`note_legacy_sequences_among`] adds the ones the
+/// engine lists. Those keep their built-in `PUBLIC` grants; a sequence created afterwards does not (see
 /// [`crate::rbac::is_legacy_sequence`]). Returns how many were recorded, or `None` when the record
 /// already existed.
 ///
 /// # Errors
 /// Storage errors; the transaction is rolled back and nothing is recorded.
 pub fn note_legacy_sequences(engine: &dyn StorageEngine) -> Result<Option<usize>, Error> {
+    note_legacy_sequences_among(engine, &[])
+}
+
+/// [`note_legacy_sequences`], counting the sequences `existing` names too.
+///
+/// A caller that can list every sequence the engine holds passes them, so that a sequence an earlier
+/// release created without recording it anywhere the catalogs can read is found as well.
+///
+/// # Errors
+/// Storage errors; the transaction is rolled back and nothing is recorded.
+pub fn note_legacy_sequences_among(
+    engine: &dyn StorageEngine,
+    existing: &[String],
+) -> Result<Option<usize>, Error> {
     if crate::rbac::legacy_sequences_recorded(engine)? {
         return Ok(None);
     }
     let txn = engine.begin(IsolationLevel::default())?;
-    match legacy_sequences_in(engine, txn) {
+    match legacy_sequences_in(engine, txn, existing) {
         Ok(count) => {
             super::deferred::commit(engine, txn)?;
             Ok(count)
@@ -510,7 +525,11 @@ pub fn note_legacy_sequences(engine: &dyn StorageEngine) -> Result<Option<usize>
 }
 
 /// The body of [`note_legacy_sequences`], inside `txn`.
-fn legacy_sequences_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<usize>, Error> {
+fn legacy_sequences_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    existing: &[String],
+) -> Result<Option<usize>, Error> {
     if engine
         .lookup_table_as_of(txn, crate::rbac::LEGACY_SEQUENCE_CATALOG)?
         .is_some()
@@ -526,11 +545,12 @@ fn legacy_sequences_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<
             .filter(|(kind, _)| kind == super::object_schema::SEQUENCE)
             .map(|(_, name)| name),
     );
+    named.extend(existing.iter().cloned());
+    // One pass over the owner catalog for every sequence, not one per sequence.
+    let owned = crate::rbac::owned_sequences(engine, txn)?;
     let mut legacy = Vec::new();
     for name in named {
-        if engine.lookup_sequence(&name)?.is_some()
-            && crate::rbac::recorded_owner(engine, txn, ast::ObjectKind::Sequence, &name)?.is_none()
-        {
+        if !owned.contains(&name) && engine.lookup_sequence(&name)?.is_some() {
             legacy.push(name);
         }
     }

@@ -1968,6 +1968,16 @@ impl BtreeEngine {
         Ok(())
     }
 
+    /// The names of every sequence the engine holds, in no particular order. Sequences are not
+    /// transactional, so this is the engine's whole list, whatever any transaction sees.
+    ///
+    /// # Errors
+    /// Fails only on a poisoned sequence lock.
+    pub fn sequence_names(&self) -> Result<Vec<String>> {
+        let seqs = self.seqs.lock().map_err(|_| poisoned())?;
+        Ok(seqs.seq_by_name.keys().cloned().collect())
+    }
+
     /// The position of the last record written to the durable log, `None` for the in-memory
     /// engine. A restore target given as a log position refers to these numbers.
     pub fn wal_last_lsn(&self) -> Result<Option<u64>> {

@@ -2246,10 +2246,18 @@ fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
 }
 
 /// Record, once per database, which sequences an earlier release created without an owner (see
-/// [`note_legacy_sequences`](nusadb_sql::note_legacy_sequences)): they keep their built-in `PUBLIC`
-/// grants until revoked. A failure is logged and every sequence without an owner stays open.
+/// [`note_legacy_sequences_among`](nusadb_sql::note_legacy_sequences_among)), every sequence the
+/// engine holds counted: they keep their built-in `PUBLIC` grants until revoked. A failure is
+/// logged and every sequence without an owner stays open.
 fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
-    match nusadb_sql::note_legacy_sequences(engine) {
+    let existing = match engine.sequence_names() {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::warn!(db, error = %e, "could not list the sequences of the database");
+            return;
+        },
+    };
+    match nusadb_sql::note_legacy_sequences_among(engine, &existing) {
         Ok(None | Some(0)) => {},
         Ok(Some(count)) => tracing::warn!(
             db,

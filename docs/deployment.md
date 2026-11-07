@@ -997,8 +997,9 @@ ALTER TABLE t OWNER TO app;      -- the table's owner may run this too; it takes
 
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
-this release opens a database it records which sequences those are and logs how many at `WARN`; a
-sequence created afterwards starts with no grants. To close one, run `REVOKE USAGE, SELECT, UPDATE
+this release opens a database it records which sequences those are, every sequence the database
+holds without an owner (standalone sequences of releases before 0.1.0-beta.11 included), and logs
+how many at `WARN`; a sequence created afterwards starts with no grants. To close one, run `REVOKE USAGE, SELECT, UPDATE
 ON SEQUENCE s FROM PUBLIC` and grant what each role needs. Once its table or the sequence itself
 has an owner (`ALTER ... OWNER TO` above), the `PUBLIC` grants stay as ordinary grants that the
 owner may revoke; until then only a superuser may. A role inserting into a `SERIAL` column needs

@@ -69,6 +69,9 @@ pub const REVOKED_DEFAULT_CATALOG: &str = "nusadb_revoked_defaults";
 pub const LEGACY_SEQUENCE_CATALOG: &str = "nusadb_legacy_sequences";
 /// The row of [`LEGACY_SEQUENCE_CATALOG`] that says the record is complete.
 const LEGACY_SEQUENCE_MARKER: &str = "\u{0}snapshot";
+/// The index over [`LEGACY_SEQUENCE_CATALOG`]'s name, so a privilege check reads the rows of one
+/// sequence instead of the whole list.
+const LEGACY_SEQUENCE_INDEX: &str = "nusadb_legacy_sequences_name";
 /// `(name)`.
 const LEGACY_SEQUENCE_SCHEMA: [ColumnType; 1] = [ColumnType::Text];
 
@@ -1639,20 +1642,114 @@ pub fn is_legacy_sequence(
     name: &str,
 ) -> Result<bool, Error> {
     let _latest = LatestReads::begin(engine, txn)?;
-    let Some(cat) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
+    let Some(list) = LegacyList::find(engine, txn)? else {
         return Ok(true);
     };
-    let mut complete = false;
-    let mut listed = false;
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((_, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?;
-        if let [ast::Value::Text(n)] = row.as_slice() {
-            complete |= n == LEGACY_SEQUENCE_MARKER;
-            listed |= n == name;
-        }
+    Ok(!list.rows_naming(engine, txn, name)?.is_empty()
+        || list
+            .rows_naming(engine, txn, LEGACY_SEQUENCE_MARKER)?
+            .is_empty())
+}
+
+/// [`LEGACY_SEQUENCE_CATALOG`], with its name index when it has one (a record written by an earlier
+/// build of this release has none, and is read by a scan).
+struct LegacyList {
+    table: nusadb_core::TableId,
+    index: Option<nusadb_core::IndexId>,
+}
+
+impl LegacyList {
+    fn find(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<Self>, Error> {
+        let Some(table) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
+            return Ok(None);
+        };
+        let index = if engine
+            .list_indexes_as_of(txn, table.id)?
+            .iter()
+            .any(|i| i.name == LEGACY_SEQUENCE_INDEX)
+        {
+            engine.lookup_index(LEGACY_SEQUENCE_INDEX)?
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            table: table.id,
+            index,
+        }))
     }
-    Ok(listed || !complete)
+
+    /// Create the list with its index.
+    fn create(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        let table = ensure_catalog(engine, txn, LEGACY_SEQUENCE_CATALOG, &["name"])?;
+        let def = nusadb_core::engine::IndexDef {
+            name: LEGACY_SEQUENCE_INDEX.to_owned(),
+            table,
+            columns: vec!["name".to_owned()],
+            key_exprs: Vec::new(),
+            predicate: None,
+            include: Vec::new(),
+            kind: nusadb_core::engine::IndexKind::BTree,
+            unique: false,
+        };
+        let index = match engine.create_index(txn, &def) {
+            Ok(id) => Some(id),
+            // An engine without secondary indexes (the in-memory test double) is read by a scan.
+            Err(nusadb_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { table, index })
+    }
+
+    /// The addresses of the rows naming `name`.
+    fn rows_naming(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        name: &str,
+    ) -> Result<Vec<nusadb_core::Tid>, Error> {
+        let mut scan = match self.index {
+            Some(index) => {
+                let key = name_key(name)?;
+                engine.index_scan(
+                    txn,
+                    index,
+                    std::ops::Bound::Included(key.clone()),
+                    std::ops::Bound::Included(key),
+                )?
+            },
+            None => engine.scan(txn, self.table)?,
+        };
+        let mut out = Vec::new();
+        while let Some((tid, bytes)) = scan.try_next()? {
+            if !may_name(&bytes, name) {
+                continue;
+            }
+            let row = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?;
+            if matches!(row.as_slice(), [ast::Value::Text(n)] if n == name) {
+                out.push(tid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add a row naming `name`, maintaining the index.
+    fn insert(&self, engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
+        let row = [ast::Value::Text(name.to_owned())];
+        let tid = engine.insert(
+            txn,
+            self.table,
+            &row::encode(&row, &LEGACY_SEQUENCE_SCHEMA)?,
+        )?;
+        if let Some(index) = self.index {
+            engine.index_insert(txn, index, &name_key(name)?, tid)?;
+        }
+        Ok(())
+    }
+}
+
+/// The index key of a name in [`LEGACY_SEQUENCE_CATALOG`].
+fn name_key(name: &str) -> Result<Vec<u8>, Error> {
+    crate::executor::catalog_index_key(&[ast::Value::Text(name.to_owned())])
 }
 
 /// Whether the record of legacy sequences exists. A lookup by name, whatever the snapshot.
@@ -1672,14 +1769,13 @@ pub fn record_legacy_sequences(
     txn: TxnId,
     names: &[String],
 ) -> Result<(), Error> {
-    let cat = ensure_catalog(engine, txn, LEGACY_SEQUENCE_CATALOG, &["name"])?;
+    let list = LegacyList::create(engine, txn)?;
     for name in names
         .iter()
         .map(String::as_str)
         .chain([LEGACY_SEQUENCE_MARKER])
     {
-        let row = [ast::Value::Text(name.to_owned())];
-        engine.insert(txn, cat, &row::encode(&row, &LEGACY_SEQUENCE_SCHEMA)?)?;
+        list.insert(engine, txn, name)?;
     }
     Ok(())
 }
@@ -1694,22 +1790,41 @@ pub fn forget_legacy_sequence(
     txn: TxnId,
     name: &str,
 ) -> Result<(), Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, LEGACY_SEQUENCE_CATALOG)? else {
+    let Some(list) = LegacyList::find(engine, txn)? else {
         return Ok(());
     };
-    let mut victims = Vec::new();
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &LEGACY_SEQUENCE_SCHEMA)?;
-        if matches!(row.as_slice(), [ast::Value::Text(n)] if n == name) {
-            victims.push(tid);
-        }
-    }
-    drop(scan);
-    for tid in victims {
-        engine.delete(txn, cat.id, tid)?;
+    for tid in list.rows_naming(engine, txn, name)? {
+        engine.delete(txn, list.table, tid)?;
     }
     Ok(())
+}
+
+/// The names of every sequence the owner catalog records an owner for.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn owned_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::collections::HashSet<String>, Error> {
+    let mut out = std::collections::HashSet::new();
+    let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
+        return Ok(out);
+    };
+    let kind = ObjectKind::Sequence.as_str();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if !may_name(&bytes, kind) {
+            continue;
+        }
+        if let [ast::Value::Text(k), ast::Value::Text(o), _] =
+            row::decode(&bytes, &OWNER_SCHEMA)?.as_slice()
+            && k == kind
+        {
+            out.insert(o.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the built-in `PUBLIC` grant of `privilege` on `object` has been revoked.
