@@ -624,3 +624,35 @@ async fn a_view_drop_names_its_kind_and_never_takes_a_table() {
     ok(&mut db.owner, "DROP MATERIALIZED VIEW mv").await;
     ok(&mut db.owner, "DROP VIEW v").await;
 }
+
+#[tokio::test]
+async fn enums_composites_and_domains_share_one_type_namespace() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TYPE en AS ENUM ('x')",
+        "CREATE TYPE co AS (a INT)",
+        "CREATE DOMAIN dm AS INT",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for name in ["en", "co", "dm"] {
+        for sql in [
+            format!("CREATE TYPE {name} AS ENUM ('y')"),
+            format!("CREATE TYPE {name} AS (b INT)"),
+            format!("CREATE DOMAIN {name} AS TEXT"),
+        ] {
+            refused(&mut db.alice, &sql, "42710").await;
+            refused(&mut db.root, &sql, "42710").await;
+        }
+        refused(&mut db.alice, &format!("DROP TYPE {name}"), DENIED).await;
+    }
+    refused(&mut db.alice, "DROP DOMAIN dm", DENIED).await;
+    refused(&mut db.owner, "DROP DOMAIN en", WRONG_KIND).await;
+    refused(&mut db.owner, "DROP DOMAIN co", WRONG_KIND).await;
+    ok(&mut db.owner, "CREATE TABLE uses (e en, c co, d dm)").await;
+    ok(&mut db.owner, "INSERT INTO uses VALUES ('x', ROW(1), 2)").await;
+    ok(&mut db.owner, "DROP TABLE uses").await;
+    ok(&mut db.owner, "DROP TYPE dm").await;
+    ok(&mut db.owner, "DROP TYPE co").await;
+    ok(&mut db.owner, "DROP TYPE en").await;
+}

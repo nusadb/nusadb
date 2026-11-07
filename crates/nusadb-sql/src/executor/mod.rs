@@ -6804,9 +6804,8 @@ fn run_create_enum(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if lookup_enum(engine, txn, &p.name)?.is_some()
-        || engine.lookup_table_as_of(txn, &p.name)?.is_some()
-    {
+    // Enums, composite types and domains share one namespace, as a table's row type does.
+    if type_exists(engine, txn, &p.name)? || engine.lookup_table_as_of(txn, &p.name)?.is_some() {
         return Err(Error::ObjectExists(format!(
             "type {:?} already exists",
             p.name
@@ -6836,6 +6835,14 @@ fn run_drop_type(
 ) -> Result<ExecutionResult, Error> {
     if lookup_enum(engine, txn, &p.name)?.is_some() || composite_defined(engine, txn, &p.name)? {
         ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
+    } else if lookup_domain(engine, txn, &p.name)?.is_some() {
+        // A domain is a type too, and `DROP TYPE` takes it.
+        let domain = ast::DropDomain {
+            name: p.name.clone(),
+            if_exists: p.if_exists,
+        };
+        run_drop_domain(&domain, engine, txn)?;
+        return Ok(ExecutionResult::TypeDropped);
     }
     // A composite type still used by a column cannot be dropped — report the first dependent column.
     // Read the stored definition only: resolving the whole nested type is not needed to drop it.
@@ -7376,10 +7383,7 @@ fn run_create_domain(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if lookup_domain(engine, txn, &p.name)?.is_some()
-        || lookup_enum(engine, txn, &p.name)?.is_some()
-        || engine.lookup_table_as_of(txn, &p.name)?.is_some()
-    {
+    if type_exists(engine, txn, &p.name)? || engine.lookup_table_as_of(txn, &p.name)?.is_some() {
         return Err(Error::ObjectExists(format!(
             "type {:?} already exists",
             p.name
@@ -7404,6 +7408,11 @@ fn run_drop_domain(
 ) -> Result<ExecutionResult, Error> {
     if lookup_domain(engine, txn, &p.name)?.is_some() {
         ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
+    } else if type_exists(engine, txn, &p.name)? {
+        return Err(Error::WrongObjectType(format!(
+            "\"{}\" is not a domain",
+            p.name
+        )));
     }
     let removed = delete_view_def(engine, txn, DOMAIN_CATALOG, &p.name)?;
     comment::forget(engine, txn, &comment::domain_key(&p.name))?;

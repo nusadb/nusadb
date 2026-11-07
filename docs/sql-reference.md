@@ -2994,6 +2994,9 @@ a name another relation holds is refused with `42P07`, whoever owns it. A `SERIA
 whose sequence name (`table_column_seq`) is taken gets the first free name with a number appended
 (`table_column_seq1`). `DROP VIEW` drops only a view and `DROP MATERIALIZED VIEW` only a materialized
 view; either named on a relation of another kind is refused with `42809`, even with `IF EXISTS`.
+Enum types, composite types and domains share one type namespace as well (`42710` for a name
+taken by any of them or by a table); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another
+kind of type is `42809`.
 A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
 its owner, and a dropped object takes its grants with it.
 
