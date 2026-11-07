@@ -593,6 +593,56 @@ async fn a_serial_column_takes_a_free_sequence_name() {
     );
 }
 
+/// A key a quoted default-schema name holds is taken for every schema it reads as, so a column's
+/// sequence in that schema gets the next free name, as it does for a name its own schema holds.
+#[tokio::test]
+async fn a_column_sequence_skips_a_key_a_quoted_name_holds() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SEQUENCE \"newapp.orders_id_seq\"",
+        "CREATE VIEW \"newapp.items_id_seq\" AS SELECT 7 AS x",
+        "CREATE TABLE \"newapp.lines_id_seq\" (x INT)",
+        "CREATE VIEW \"newapp.copied_id_seq\" AS SELECT 8 AS x",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    ok(&mut db.root, "CREATE SCHEMA newapp").await;
+    for sql in [
+        "CREATE TABLE newapp.orders (id SERIAL, v INT)",
+        "CREATE TABLE newapp.items (id INT GENERATED ALWAYS AS IDENTITY, v INT)",
+        "CREATE TABLE newapp.lines (id BIGSERIAL, v INT)",
+        "CREATE TABLE src (id INT GENERATED ALWAYS AS IDENTITY, v INT)",
+        "CREATE TABLE newapp.copied (LIKE src INCLUDING IDENTITY)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for table in ["orders", "items", "lines", "copied"] {
+        ok(
+            &mut db.root,
+            &format!("INSERT INTO newapp.{table} (v) VALUES (1)"),
+        )
+        .await;
+        assert_eq!(
+            one(
+                &mut db.root,
+                &format!("SELECT nextval('newapp.{table}_id_seq1')")
+            )
+            .await,
+            "2",
+            "the sequence of newapp.{table} takes the next free name"
+        );
+    }
+    assert_eq!(
+        one(&mut db.alice, "SELECT nextval('\"newapp.orders_id_seq\"')").await,
+        "1"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT x FROM \"newapp.items_id_seq\"").await,
+        "7"
+    );
+    ok(&mut db.alice, "SELECT x FROM \"newapp.lines_id_seq\"").await;
+}
+
 #[tokio::test]
 async fn a_view_drop_names_its_kind_and_never_takes_a_table() {
     let mut db = Db::new().await;

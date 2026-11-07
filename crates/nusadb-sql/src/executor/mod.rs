@@ -6429,6 +6429,28 @@ fn key_readings(key: &str) -> Vec<(String, String)> {
     readings
 }
 
+/// Whether the view and sequence catalog key `key` is held: a sequence is filed under it, or a
+/// relation of any schema it reads as (see [`key_readings`]) holds the name. A relation create
+/// refuses such a key, so a name chosen for a new relation must avoid it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn relation_key_taken(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<bool, Error> {
+    if engine.lookup_sequence(key)?.is_some() {
+        return Ok(true);
+    }
+    for (schema, name) in key_readings(key) {
+        if relation_named(engine, txn, &schema, &name)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The key-lock namespace in which creators of a name meet. No table is ever given this id (ids
 /// are allocated upward from 1), so these locks share nothing with a real table's.
 const NAME_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 102);

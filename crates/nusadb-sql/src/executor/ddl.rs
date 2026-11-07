@@ -1612,10 +1612,14 @@ fn copy_like_metadata(
                 // sequence of its own: the reference engine never shares an identity sequence, and
                 // INCLUDING DEFAULTS does not copy it, since an identity is not a default.
                 if options.identity {
+                    // Named in the new table's schema, as a SERIAL column of it would be.
                     let fresh = free_sequence_name(
                         engine,
                         txn,
-                        &super::coldefault::sequence_name(&def.name, &column),
+                        &super::coldefault::sequence_name(
+                            &super::coldefault::catalog_key(&def.schema, &def.name),
+                            &column,
+                        ),
                     )?;
                     let seq_def = nusadb_core::engine::SequenceDef {
                         name: fresh.clone(),
@@ -2783,6 +2787,9 @@ fn drop_schema_with(
 /// The name a sequence created for a column takes: `wanted` (a sequence key) when no relation holds
 /// it, else the first of `wanted1`, `wanted2`, ... that is free.
 ///
+/// A key is taken when a relation of any schema is filed under it (see
+/// [`super::relation_key_taken`]), as last committed, so the name chosen is one the create can take.
+///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn free_sequence_name(
@@ -2790,10 +2797,8 @@ pub(super) fn free_sequence_name(
     txn: TxnId,
     wanted: &str,
 ) -> Result<String, Error> {
-    let taken = |key: &str| -> Result<bool, Error> {
-        let (schema, name) = super::ownership::relation_of(key);
-        Ok(super::relation_named(engine, txn, schema, name)?.is_some())
-    };
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    let taken = |key: &str| super::relation_key_taken(engine, txn, key);
     if !taken(wanted)? {
         return Ok(wanted.to_owned());
     }
