@@ -1005,7 +1005,11 @@ has an owner (`ALTER ... OWNER TO` above), the `PUBLIC` grants stay as ordinary 
 owner may revoke; until then only a superuser may. A role inserting into a `SERIAL` column needs
 `USAGE` on its sequence once `PUBLIC` no longer has it, while a `GENERATED ... AS IDENTITY` column
 created by this release needs none. A data directory written by this release opens with the release
-before it.
+before it. That release does not know the owner rows of views, materialized views, sequences,
+functions, procedures, types and domains, so dropping one of those there leaves its owner and grants
+behind: an object created under the same name on that release reads, back on this one, as owned by
+the dropped object's owner and carries its grants. After such a round trip, a superuser gives each
+re-created object its owner with `ALTER ... OWNER TO` and checks its grants in `nusadb_privileges`.
 
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into

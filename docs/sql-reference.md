@@ -3007,8 +3007,14 @@ whose sequence name (`table_column_seq`) is taken gets the first free name with 
 (`table_column_seq1`). `DROP VIEW` drops only a view and `DROP MATERIALIZED VIEW` only a materialized
 view; either named on a relation of another kind is refused with `42809`, even with `IF EXISTS`.
 A view or sequence of the default schema whose own name holds a dot (`CREATE VIEW "app.v"`) is
-reached by that quoted name (`"app.v"`, `nextval('"app.v"')`); `app.v` and `nextval('app.v')` name
-an object of schema `app` and never reach it.
+reached by that quoted name (`"app.v"`, `nextval('"app.v"')`); `app.v`, `nextval('app.v')` and a
+bare `v` under `search_path = app` name an object of schema `app` and never reach it, and the quoted
+name never reaches an object of schema `app` either. Views, sequences and the catalogs of grants,
+owners, comments and column defaults file a relation by one key, `schema.name` (the bare name in the
+default schema), so a key holds one relation: creating a relation whose key another schema's
+relation already holds (`app.t` while the default schema has `"app.t"`, or the other way round) is
+refused with `42P07`. An index takes its name in the schema of its table. Index names are also kept
+in one list for the whole database, so two indexes of one name in two schemas are still refused.
 Enum types, composite types and domains share one type namespace as well (`42710` for a name
 taken by any of them or by a table); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another
 kind of type is `42809`.
@@ -3034,9 +3040,12 @@ ROLE` to the new owner, and the new owner needs `CREATE` on the object's schema;
 schema's owner needs `CREATEDB`, as creating a schema does. A superuser may do any of it. Otherwise
 the statement is refused with `42501`; a role that does not exist is `42704`, and a statement that
 names an object of another kind (`ALTER VIEW` on a table) is `42809`. The grants the previous
-owner made on the object become the new owner's. A table takes the sequences of its `SERIAL` and
-identity columns along (their owner cannot be changed on their own: `0A000`), and its indexes and
-triggers belong to whoever owns it; a partition or an inheriting table keeps its own owner.
+owner made on the object become the new owner's. A table takes along the sequences created for its
+own `SERIAL` and identity columns (their owner cannot be changed on their own: `0A000`), and its
+indexes and triggers belong to whoever owns it. A sequence the table only draws from stays with its
+owner: a copy made with `LIKE ... INCLUDING DEFAULTS` draws from its source's sequence, and a
+partition or an inheriting table from its parent's. A partition or an inheriting table keeps its own
+owner.
 `CURRENT_USER` and `CURRENT_ROLE` name the role the statement acts as, `SESSION_USER` the role the
 session logged in as (which `SET ROLE` does not change), and `IF EXISTS` on a missing object is a
 no-op. A system catalog (`nusadb_*`) has no owner to change: `42501`, for a superuser too.
