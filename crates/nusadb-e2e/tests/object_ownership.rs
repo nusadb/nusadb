@@ -1319,3 +1319,29 @@ async fn owner_to_session_user_names_the_role_the_session_logged_in_as() {
     ok(&mut db.alice, "ALTER TABLE tsu OWNER TO SESSION_USER").await;
     assert_eq!(one(&mut db.root, owner).await, "alice");
 }
+
+#[tokio::test]
+async fn a_copy_left_drawing_from_a_dropped_tables_sequence_does_not_take_it() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE ta (id SERIAL, v INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON ta TO alice").await;
+    ok(
+        &mut db.alice,
+        "CREATE TABLE tb (LIKE ta INCLUDING DEFAULTS)",
+    )
+    .await;
+    // The copy still draws from the sequence, so it outlives its table, and the copy is now the
+    // only table drawing from it: still not the copy's to take along.
+    ok(&mut db.owner, "DROP TABLE ta").await;
+    ok(&mut db.alice, "ALTER TABLE tb OWNER TO alice").await;
+    ok(&mut db.root, "ALTER TABLE tb OWNER TO alice").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT owner FROM nusadb_owners WHERE kind = 'SEQUENCE' AND object = 'ta_id_seq'"
+        )
+        .await,
+        "owner"
+    );
+    refused(&mut db.alice, "SELECT setval('ta_id_seq', 100)", DENIED).await;
+}
