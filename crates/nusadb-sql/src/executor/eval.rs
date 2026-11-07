@@ -640,9 +640,13 @@ fn eval_scalar_function(
                 wall.rem_euclid(super::clock::MICROS_PER_DAY),
             ));
         },
-        // The niladic session-user built-ins read the statement's pinned session user.
-        F::CurrentUser | F::SessionUser => {
+        // `CURRENT_USER` is the role the statement acts as, `SESSION_USER` the role the session
+        // logged in as, which `SET ROLE` does not change.
+        F::CurrentUser => {
             return Ok(Text(super::session_ctx::current_user()));
+        },
+        F::SessionUser => {
+            return Ok(Text(super::session_ctx::session_user()));
         },
         // Niladic system built-ins: read the pinned session context.
         F::Version => {

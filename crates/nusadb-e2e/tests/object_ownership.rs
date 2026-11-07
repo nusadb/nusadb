@@ -13,7 +13,7 @@
 
 mod wire_session;
 
-use wire_session::{DENIED, Db, WRONG_KIND, ok, one, open, refused, run};
+use wire_session::{DENIED, Db, ROOT, WRONG_KIND, ok, one, open, refused, run};
 
 #[tokio::test]
 async fn or_replace_view_needs_the_owner() {
@@ -1368,6 +1368,42 @@ async fn owner_to_session_user_names_the_role_the_session_logged_in_as() {
     ok(&mut db.alice, "RESET ROLE").await;
     ok(&mut db.alice, "ALTER TABLE tsu OWNER TO SESSION_USER").await;
     assert_eq!(one(&mut db.root, owner).await, "alice");
+}
+
+/// `SESSION_USER` names the role the session logged in as, whatever `SET ROLE` chose; `CURRENT_USER`,
+/// `CURRENT_ROLE` and `USER` name the role the statement acts as.
+#[tokio::test]
+async fn session_user_stays_the_login_role_under_set_role() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE team").await;
+    ok(&mut db.root, "GRANT team TO alice").await;
+    for extended in [false, true] {
+        ok(&mut db.alice, "SET ROLE team").await;
+        for (sql, want) in [
+            ("SELECT session_user", "alice"),
+            ("SELECT SESSION_USER", "alice"),
+            ("SELECT current_user", "team"),
+            ("SELECT CURRENT_ROLE", "team"),
+            ("SELECT current_role", "team"),
+            ("SELECT user", "team"),
+            (
+                "SELECT count(*) FROM (SELECT 1 AS x) s WHERE session_user = 'alice'",
+                "1",
+            ),
+        ] {
+            let got = wire_session::run_as(&mut db.alice, sql, extended)
+                .await
+                .unwrap();
+            assert_eq!(
+                got[0][0].as_deref(),
+                Some(want),
+                "{sql}, extended {extended}"
+            );
+        }
+        ok(&mut db.alice, "RESET ROLE").await;
+        assert_eq!(one(&mut db.alice, "SELECT current_user").await, "alice");
+    }
+    assert_eq!(one(&mut db.root, "SELECT session_user").await, ROOT);
 }
 
 #[tokio::test]

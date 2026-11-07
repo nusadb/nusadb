@@ -2852,8 +2852,10 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 
 ### System
 
-`version`, `current_user`, `session_user`, `user`, `current_database`, `current_catalog`,
-`current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`.
+`version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
+`current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`. `current_user`,
+`current_role` and `user` name the role the statement acts as, which `SET ROLE` changes;
+`session_user` names the role the session logged in as, which it does not.
 
 ### Sequences
 

@@ -578,11 +578,11 @@ pub enum ScalarFunc {
     CurrentDate,
     /// `CURRENT_TIME`: the transaction instant's time of day in the session zone. Niladic.
     CurrentTime,
-    /// `CURRENT_USER` / `USER` — the session user as `TEXT` (RLS). Niladic; read from the
-    /// session, stable for every row of one statement.
+    /// `CURRENT_USER` / `CURRENT_ROLE` / `USER`: the role the statement acts as, as `TEXT` (RLS).
+    /// Niladic; read from the session, stable for every row of one statement.
     CurrentUser,
-    /// `SESSION_USER` — the session user as `TEXT` (RLS). Niladic. NusaDB does not yet
-    /// distinguish `SET ROLE` from the login user, so it is a synonym of [`CURRENT_USER`](Self::CurrentUser).
+    /// `SESSION_USER`: the role the session logged in as, as `TEXT`, which `SET ROLE` does not
+    /// change. Niladic.
     SessionUser,
     /// `current_setting(name)` — the value of session setting `name` as `TEXT`, or `NULL` if it is
     /// unset. Reads the session's `SET`/`RESET` store.

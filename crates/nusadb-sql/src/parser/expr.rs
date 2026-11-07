@@ -230,17 +230,20 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
                  supported; parenthesise it, e.g. `(x IS JSON) BETWEEN a AND b`",
             )
         },
-        // The niladic keywords `current_schema` / `current_catalog` are parsed as bare identifiers
-        // (unlike `current_user`, which the parser models specially). Unquoted, they are the standard
-        // special values, not a column reference — map them to their built-in. A column of that name
-        // is still reachable when qualified (`t.current_schema`) or quoted.
+        // The niladic keywords `current_schema`, `current_catalog` and `current_role` are parsed as
+        // bare identifiers (unlike `current_user`, which the parser models specially). Unquoted, they
+        // are the standard special values, not a column reference: map them to their built-in. A
+        // column of that name is still reachable when qualified (`t.current_schema`) or quoted.
         sql::Expr::Identifier(ident)
             if ident.quote_style.is_none()
                 && (ident.value.eq_ignore_ascii_case("current_schema")
-                    || ident.value.eq_ignore_ascii_case("current_catalog")) =>
+                    || ident.value.eq_ignore_ascii_case("current_catalog")
+                    || ident.value.eq_ignore_ascii_case("current_role")) =>
         {
             let func = if ident.value.eq_ignore_ascii_case("current_schema") {
                 ast::ScalarFunc::CurrentSchema
+            } else if ident.value.eq_ignore_ascii_case("current_role") {
+                ast::ScalarFunc::CurrentUser
             } else {
                 ast::ScalarFunc::CurrentDatabase
             };
