@@ -112,6 +112,14 @@ const TRUE: &str = "t";
 /// See [`TRUE`]. Any value that is not [`TRUE`] reads as false, so an unreadable flag denies.
 const FALSE: &str = "f";
 
+/// Whether the stored bytes of a catalog row may hold the text `needle`. A text value is stored as
+/// its own bytes, so a row without them cannot name it, and a lookup of one object skips decoding
+/// the rows of every other.
+fn may_name(bytes: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty() || bytes.windows(needle.len()).any(|window| window == needle)
+}
+
 /// Render a flag for storage.
 fn flag(value: bool) -> String {
     if value { TRUE } else { FALSE }.to_owned()
@@ -629,8 +637,8 @@ impl ColumnAccess {
 struct AccessReads {
     /// The column decisions, per table and privilege.
     columns: HashMap<(TxnId, String, Privilege), ColumnAccess>,
-    /// The table of grants.
-    grants: HashMap<TxnId, Arc<[GrantRecord]>>,
+    /// The grants on each object asked about.
+    grants: HashMap<(TxnId, ObjectKind, String), Arc<[GrantRecord]>>,
     /// The recorded owners of the objects asked about.
     owners: HashMap<(TxnId, ObjectKind, String), Option<String>>,
 }
@@ -754,7 +762,7 @@ impl ResolvedSession {
             return Ok(true);
         }
         let owner = self.owner_of(engine, txn, kind, object)?;
-        let grants = self.grants(engine, txn)?;
+        let grants = self.grants(engine, txn, kind, object)?;
         if self.decide(&owner, &grants, kind, object, privilege, false) {
             return Ok(true);
         }
@@ -777,7 +785,7 @@ impl ResolvedSession {
         privilege: Privilege,
     ) -> Result<ColumnAccess, Error> {
         let owner = self.owner_of(engine, txn, ObjectKind::Table, object)?;
-        let table_grants = self.grants(engine, txn)?;
+        let table_grants = self.grants(engine, txn, ObjectKind::Table, object)?;
         let column_grants = all_column_grants(engine, txn)?;
         // A table-wide grant (or ownership, via `decide`) covers every column.
         let table_wide = self.decide(
@@ -873,13 +881,20 @@ impl ResolvedSession {
         Ok(owner)
     }
 
-    /// The table of grants, as this session last read it in `txn`.
-    fn grants(&self, engine: &dyn StorageEngine, txn: TxnId) -> Result<Arc<[GrantRecord]>, Error> {
-        if let Some(grants) = self.reads().grants.get(&txn) {
+    /// The grants on `object`, as this session last read them in `txn`.
+    fn grants(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        kind: ObjectKind,
+        object: &str,
+    ) -> Result<Arc<[GrantRecord]>, Error> {
+        let key = (txn, kind, object.to_owned());
+        if let Some(grants) = self.reads().grants.get(&key) {
             return Ok(Arc::clone(grants));
         }
-        let grants: Arc<[GrantRecord]> = all_grants(engine, txn)?.into();
-        self.reads().grants.insert(txn, Arc::clone(&grants));
+        let grants: Arc<[GrantRecord]> = grants_on(engine, txn, kind, object)?.into();
+        self.reads().grants.insert(key, Arc::clone(&grants));
         Ok(grants)
     }
 
@@ -900,7 +915,7 @@ impl ResolvedSession {
             return Ok(true);
         }
         let owner = self.owner_of(engine, txn, ObjectKind::Table, object)?;
-        let table_grants = self.grants(engine, txn)?;
+        let table_grants = self.grants(engine, txn, ObjectKind::Table, object)?;
         if self.decide(
             &owner,
             &table_grants,
@@ -938,7 +953,7 @@ impl ResolvedSession {
             return Ok(true);
         }
         let owner = self.owner_of(engine, txn, kind, object)?;
-        let grants = self.grants(engine, txn)?;
+        let grants = self.grants(engine, txn, kind, object)?;
         Ok(self.decide(&owner, &grants, kind, object, privilege, true))
     }
 
@@ -1045,7 +1060,7 @@ pub fn clear_owner(
     kind: ObjectKind,
     object: &str,
 ) -> Result<bool, Error> {
-    clear_owners_where(engine, txn, kind, |o| o == object)
+    clear_owners_matching(engine, txn, kind, Some(object), |o| o == object)
 }
 
 /// Forget the owner of every `kind` object whose name satisfies `pick`, in one pass over the
@@ -1060,12 +1075,26 @@ pub fn clear_owners_where(
     kind: ObjectKind,
     pick: impl Fn(&str) -> bool,
 ) -> Result<bool, Error> {
+    clear_owners_matching(engine, txn, kind, None, pick)
+}
+
+/// [`clear_owners_where`], skipping without decoding a row that cannot hold `needle` when given.
+fn clear_owners_matching(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    needle: Option<&str>,
+    pick: impl Fn(&str) -> bool,
+) -> Result<bool, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
         return Ok(false);
     };
     let mut victims = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
+        if needle.is_some_and(|needle| !may_name(&bytes, needle)) {
+            continue;
+        }
         let row = row::decode(&bytes, &OWNER_SCHEMA)?;
         if matches!((row.first(), row.get(1)),
             (Some(ast::Value::Text(k)), Some(ast::Value::Text(o)))
@@ -1114,6 +1143,9 @@ pub fn recorded_owner(
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
+        if !may_name(&bytes, object) {
+            continue;
+        }
         let row = row::decode(&bytes, &OWNER_SCHEMA)?;
         if let [
             ast::Value::Text(k),
@@ -1248,6 +1280,65 @@ pub fn all_grants(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<GrantRec
         }
     }
     Ok(out)
+}
+
+/// The stored grants on the `kind` object `object`.
+///
+/// # Errors
+/// Propagates storage errors. Unreadable rows are skipped, as in [`all_grants`].
+fn grants_on(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<Vec<GrantRecord>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if !may_name(&bytes, object) {
+            continue;
+        }
+        if let Some(grant) = decode_grant(&bytes)?
+            && grant.kind == kind
+            && grant.object == object
+        {
+            out.push(grant);
+        }
+    }
+    Ok(out)
+}
+
+/// One row of [`PRIVILEGE_CATALOG`], or `None` when it names an unknown kind or privilege.
+fn decode_grant(bytes: &[u8]) -> Result<Option<GrantRecord>, Error> {
+    let row = row::decode(bytes, &PRIVILEGE_SCHEMA)?;
+    let [
+        ast::Value::Text(grantee),
+        ast::Value::Text(kind),
+        ast::Value::Text(object),
+        ast::Value::Text(privilege),
+        ast::Value::Text(grantor),
+        ast::Value::Text(grantable),
+    ] = row.as_slice()
+    else {
+        return Ok(None);
+    };
+    let (Some(kind), Some(privilege)) = (
+        ObjectKind::from_catalog(kind),
+        Privilege::from_catalog(privilege),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(GrantRecord {
+        grantee: Grantee::from_catalog(grantee),
+        kind,
+        object: object.clone(),
+        privilege,
+        grantor: grantor.clone(),
+        grantable: grantable == TRUE,
+    }))
 }
 
 /// Record a grant. Re-granting an existing privilege replaces the row, so `WITH GRANT OPTION` on
@@ -1727,7 +1818,7 @@ pub fn delete_grants_on(
     kind: ObjectKind,
     object: &str,
 ) -> Result<(), Error> {
-    delete_grants_where(engine, txn, kind, |o| o == object)
+    delete_grants_matching(engine, txn, kind, Some(object), |o| o == object)
 }
 
 /// Remove every grant on each `kind` object whose name satisfies `pick`, in one pass over each
@@ -1741,10 +1832,25 @@ pub fn delete_grants_where(
     kind: ObjectKind,
     pick: impl Fn(&str) -> bool,
 ) -> Result<(), Error> {
+    delete_grants_matching(engine, txn, kind, None, pick)
+}
+
+/// [`delete_grants_where`], skipping without decoding a row that cannot hold `needle` when given.
+fn delete_grants_matching(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    needle: Option<&str>,
+    pick: impl Fn(&str) -> bool,
+) -> Result<(), Error> {
+    let skip = |bytes: &[u8]| needle.is_some_and(|needle| !may_name(bytes, needle));
     if let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? {
         let mut victims = Vec::new();
         let mut scan = engine.scan(txn, cat.id)?;
         while let Some((tid, bytes)) = scan.try_next()? {
+            if skip(&bytes) {
+                continue;
+            }
             let row = row::decode(&bytes, &PRIVILEGE_SCHEMA)?;
             if matches!((row.get(1), row.get(2)),
                 (Some(ast::Value::Text(k)), Some(ast::Value::Text(o)))
@@ -1767,6 +1873,9 @@ pub fn delete_grants_where(
         let mut victims = Vec::new();
         let mut scan = engine.scan(txn, cat.id)?;
         while let Some((tid, bytes)) = scan.try_next()? {
+            if skip(&bytes) {
+                continue;
+            }
             let row = row::decode(&bytes, &COLUMN_PRIVILEGE_SCHEMA)?;
             if matches!(row.get(1), Some(ast::Value::Text(o)) if pick(o)) {
                 victims.push(tid);
