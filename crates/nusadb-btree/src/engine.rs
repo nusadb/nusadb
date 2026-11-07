@@ -1563,10 +1563,22 @@ impl IndexData {
     }
 }
 
+/// A savepoint of a transaction: its name, and the lengths of the transaction's undo list and lock
+/// list when it was taken. `ROLLBACK TO` undoes the writes past the first and releases the locks
+/// past the second.
+#[derive(Debug)]
+struct Savepoint {
+    name: String,
+    undo: usize,
+    locks: usize,
+}
+
 #[derive(Debug)]
 struct TxnState {
     undo: Vec<UndoOp>,
-    savepoints: Vec<(String, usize)>,
+    /// Each open savepoint: its name, and how long the undo list and the lock list were when it
+    /// was taken.
+    savepoints: Vec<Savepoint>,
     level: IsolationLevel,
     /// The transaction's current visibility snapshot (`view_for`). Fixed at `BEGIN` for
     /// `REPEATABLE READ`/`SERIALIZABLE`; refreshed at each statement start for `READ COMMITTED`/
@@ -8333,41 +8345,57 @@ impl nusadb_core::StorageEngine for BtreeEngine {
     fn savepoint(&self, txn: TxnId, name: &str) -> Result<()> {
         let mut t = self.txns.lock().map_err(|_| poisoned())?;
         let txn_state = t.txns.get_mut(&txn.0).ok_or_else(|| unknown_txn(txn))?;
-        let mark = txn_state.undo.len();
+        let (undo, locks) = (txn_state.undo.len(), txn_state.locks.len());
         // A same-named savepoint replaces the older one (SQL semantics).
-        txn_state.savepoints.retain(|(n, _)| n != name);
-        txn_state.savepoints.push((name.to_owned(), mark));
+        txn_state.savepoints.retain(|sp| sp.name != name);
+        txn_state.savepoints.push(Savepoint {
+            name: name.to_owned(),
+            undo,
+            locks,
+        });
         Ok(())
     }
 
     fn rollback_to(&self, txn: TxnId, name: &str) -> Result<()> {
         self.ensure_healthy()?;
         self.drain_open_scans(txn, None)?;
-        let tail = {
+        let (tail, lock_mark) = {
             let mut t = self.txns.lock().map_err(|_| poisoned())?;
             let txn_state = t.txns.get_mut(&txn.0).ok_or_else(|| unknown_txn(txn))?;
-            let Some(pos) = txn_state.savepoints.iter().rposition(|(n, _)| n == name) else {
+            let Some(pos) = txn_state.savepoints.iter().rposition(|sp| sp.name == name) else {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!("savepoint {name} does not exist"),
                 )));
             };
-            let mark = txn_state.savepoints.get(pos).map_or(0, |(_, m)| *m);
+            let (mark, lock_mark) = txn_state
+                .savepoints
+                .get(pos)
+                .map_or((0, 0), |sp| (sp.undo, sp.locks));
             // Keep the savepoint itself (SQL: ROLLBACK TO leaves it re-usable); drop later ones.
             txn_state.savepoints.truncate(pos + 1);
-            txn_state.undo.split_off(mark)
+            (txn_state.undo.split_off(mark), lock_mark)
         };
         // Compensations are appended and the memory undo applied under one catalog guard, so
         // replay's view of catalog-shaped inverses can never interleave with a concurrent DDL.
         // A standby logged nothing for these ops (every write of its own is refused at its log
         // step), so there is nothing to compensate and nothing it may append.
-        self.rollback_tail(txn, tail, !self.is_standby())
+        self.rollback_tail(txn, tail, !self.is_standby())?;
+        // The locks first taken since the savepoint go with the work they guarded, now undone, as
+        // the reference does. A lock held before it stays, in the mode it has now.
+        let mut t = self.txns.lock().map_err(|_| poisoned())?;
+        let taken = match t.txns.get_mut(&txn.0) {
+            Some(state) if state.locks.len() > lock_mark => state.locks.split_off(lock_mark),
+            _ => Vec::new(),
+        };
+        t.release_locks(txn.0, &taken);
+        Ok(())
     }
 
     fn release_savepoint(&self, txn: TxnId, name: &str) -> Result<()> {
         let mut t = self.txns.lock().map_err(|_| poisoned())?;
         let txn_state = t.txns.get_mut(&txn.0).ok_or_else(|| unknown_txn(txn))?;
-        let Some(pos) = txn_state.savepoints.iter().rposition(|(n, _)| n == name) else {
+        let Some(pos) = txn_state.savepoints.iter().rposition(|sp| sp.name == name) else {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("savepoint {name} does not exist"),

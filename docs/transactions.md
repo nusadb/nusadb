@@ -122,6 +122,11 @@ COMMIT;
 `ROLLBACK TO SAVEPOINT` is also the way out of an aborted transaction (`25P02`) when the work before
 the savepoint is worth keeping.
 
+The locks taken since the savepoint go with the work it undoes: rows locked with `FOR UPDATE`, keys
+written, tables locked and names of objects created after the savepoint are free for other sessions
+again. A lock the transaction already held when it took the savepoint stays until the transaction
+ends, in the strongest mode it was taken in.
+
 ## Deferred constraint checks
 
 A `DEFERRABLE` key, foreign key or exclusion constraint in deferred mode is checked when the

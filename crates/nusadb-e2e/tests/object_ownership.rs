@@ -1095,6 +1095,50 @@ async fn two_sessions_creating_one_name_never_both_get_it() {
     }
 }
 
+/// A create undone by `ROLLBACK TO SAVEPOINT` gives its name back at once; one made before the
+/// savepoint keeps it until the transaction ends.
+#[tokio::test]
+async fn rollback_to_savepoint_gives_back_the_name_of_an_undone_create() {
+    let mut db = Db::new().await;
+    // The catalogs these creates write exist already, so the two sessions share nothing but names.
+    for sql in [
+        "CREATE TABLE t0 (a INT)",
+        "CREATE TYPE ty0 AS ENUM ('x')",
+        "CREATE VIEW v0 AS SELECT 1 AS x",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE kept (a INT)",
+        "SAVEPOINT s",
+        "CREATE TABLE t2 (a INT)",
+        "CREATE TYPE ty2 AS ENUM ('x')",
+        "CREATE VIEW v2 AS SELECT 1 AS x",
+        "ROLLBACK TO SAVEPOINT s",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE t2 (b INT)",
+        "CREATE TYPE ty2 AS ENUM ('y')",
+        "CREATE VIEW v2 AS SELECT 2 AS x",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    refused(&mut db.alice, "CREATE TABLE kept (a INT)", "40001").await;
+    ok(&mut db.owner, "COMMIT").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT owner FROM nusadb_owners WHERE object = 'public.t2'"
+        )
+        .await,
+        "alice"
+    );
+    refused(&mut db.alice, "CREATE TABLE kept (a INT)", "42P07").await;
+}
+
 #[tokio::test]
 async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
     let mut db = Db::new().await;

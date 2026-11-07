@@ -1908,6 +1908,66 @@ mod tests {
         engine.commit(b).unwrap();
     }
 
+    /// `ROLLBACK TO SAVEPOINT` releases the locks first taken since the savepoint, and keeps the
+    /// ones held before it, whatever happened to them since.
+    #[test]
+    fn rollback_to_savepoint_releases_the_locks_taken_since() {
+        use nusadb_core::engine::RowLockMode;
+        let engine = BtreeEngine::new();
+        let setup = engine.begin(RC).unwrap();
+        let table = engine.create_table(setup, &table_def("t")).unwrap();
+        engine.commit(setup).unwrap();
+
+        let a = engine.begin(RC).unwrap();
+        engine
+            .lock_key(a, table, 1, RowLockMode::Exclusive)
+            .unwrap();
+        engine.lock_key(a, table, 2, RowLockMode::Shared).unwrap();
+        engine.savepoint(a, "s").unwrap();
+        engine
+            .lock_key(a, table, 2, RowLockMode::Exclusive)
+            .unwrap();
+        engine
+            .lock_key(a, table, 3, RowLockMode::Exclusive)
+            .unwrap();
+        engine.savepoint(a, "inner").unwrap();
+        engine
+            .lock_key(a, table, 4, RowLockMode::Exclusive)
+            .unwrap();
+        engine.rollback_to(a, "inner").unwrap();
+
+        let b = engine.begin(RC).unwrap();
+        let conflict = |key| {
+            matches!(
+                engine.lock_key(b, table, key, RowLockMode::Exclusive),
+                Err(nusadb_core::Error::SerializationConflict { .. })
+            )
+        };
+        assert!(!conflict(4), "a lock taken after the savepoint is released");
+        engine.rollback(b).unwrap();
+        let b = engine.begin(RC).unwrap();
+        let conflict = |key| {
+            matches!(
+                engine.lock_key(b, table, key, RowLockMode::Exclusive),
+                Err(nusadb_core::Error::SerializationConflict { .. })
+            )
+        };
+        assert!(conflict(3), "a lock taken before the inner savepoint stays");
+        engine.rollback_to(a, "s").unwrap();
+        assert!(!conflict(3), "and goes with the outer one");
+        assert!(conflict(1), "a lock taken before the savepoint stays");
+        assert!(
+            matches!(
+                engine.lock_key(b, table, 2, RowLockMode::Shared),
+                Err(nusadb_core::Error::SerializationConflict { .. })
+            ),
+            "a lock held before the savepoint keeps the mode it was raised to"
+        );
+        engine.commit(a).unwrap();
+        assert!(!conflict(1));
+        engine.commit(b).unwrap();
+    }
+
     /// A rolled-back transaction releases its locks and leaves the active set, so a conflicting
     /// transaction can proceed and purge is never pinned by it (`abort`'s
     /// in-memory teardown — remove from `active`, drop locks — must always run, so a transaction
