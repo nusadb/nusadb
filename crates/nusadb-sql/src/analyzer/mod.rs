@@ -191,6 +191,12 @@ pub trait Catalog {
         let _ = key;
         Ok(None)
     }
+    /// The schema the sequence filed under the dotted key `key` was created in, when that is
+    /// recorded, as [`Catalog::view_filed_in`] tells it of a view. Default `None`: not known.
+    fn sequence_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        let _ = key;
+        Ok(None)
+    }
 
     /// The explicit output column names of the non-materialized view `name`, as declared in
     /// `CREATE VIEW name (cols) AS ...`, or an empty list if the view declared none (then the body's
@@ -825,17 +831,19 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             // An explicit qualifier names that schema. A bare name resolves like a reference: the
             // current schema if a view/matview exists there, else the bare (`public`) name — so a
             // public-keyed materialized view stays droppable under a non-public search path.
-            let name = if let Some(schema) = &dv.schema {
-                qualified_display(schema, &dv.name)
+            let (schema, name) = if let Some(schema) = &dv.schema {
+                (schema.clone(), qualified_display(schema, &dv.name))
             } else {
-                let current = qualified_display(&catalog.current_schema(), &dv.name);
+                let schema = catalog.current_schema();
+                let current = qualified_display(&schema, &dv.name);
                 if current != dv.name
-                    && (catalog.lookup_view(&current)?.is_some()
+                    && ((select::view_filed_here(catalog, &current, &schema)?
+                        && catalog.lookup_view(&current)?.is_some())
                         || catalog.lookup_table(&current)?.is_some())
                 {
-                    current
+                    (schema, current)
                 } else {
-                    dv.name.clone()
+                    (nusadb_core::PUBLIC_SCHEMA.to_owned(), dv.name.clone())
                 }
             };
             // The backing store is an ordinary table, so a system-catalog name must not be
@@ -843,6 +851,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             enforce_system_catalog(&name, catalog)?;
             Ok(LogicalPlan::DropView(DropViewPlan {
                 name,
+                schema: Some(schema),
                 if_exists: dv.if_exists,
                 materialized: Some(dv.materialized),
             }))
@@ -1107,6 +1116,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             // non-public schema through the same name key.
             let schema = a.schema.clone().unwrap_or_else(|| catalog.current_schema());
             a.name = qualified_display(&schema, &a.name);
+            a.schema = Some(schema);
             analyze_alter_sequence(a).map(LogicalPlan::AlterSequence)
         },
         ast::Statement::DropSequence(ds) => {
@@ -1116,6 +1126,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
                 .unwrap_or_else(|| catalog.current_schema());
             Ok(LogicalPlan::DropSequence(DropSequencePlan {
                 name: qualified_display(&schema, &ds.name),
+                schema: Some(schema),
                 if_exists: ds.if_exists,
             }))
         },
@@ -1890,17 +1901,26 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
         ast::CommentTarget::View { schema, name } => {
             // The key `DROP VIEW` would drop: an explicit schema names it, a bare name is the
             // current schema's view when there is one there, else the `public` one.
-            let key = if let Some(schema) = &schema {
-                qualified_display(schema, &name)
+            let (schema, key) = if let Some(schema) = schema {
+                let key = qualified_display(&schema, &name);
+                (schema, key)
             } else {
-                let current = qualified_display(&catalog.current_schema(), &name);
-                if current != name && catalog.lookup_view(&current)?.is_some() {
-                    current
+                let schema = catalog.current_schema();
+                let current = qualified_display(&schema, &name);
+                if current != name
+                    && select::view_filed_here(catalog, &current, &schema)?
+                    && catalog.lookup_view(&current)?.is_some()
+                {
+                    (schema, current)
                 } else {
-                    name
+                    (nusadb_core::PUBLIC_SCHEMA.to_owned(), name)
                 }
             };
             enforce_system_catalog(&key, catalog)?;
+            // A key holding a dot may be another schema's view.
+            if !select::view_filed_here(catalog, &key, &schema)? {
+                return Err(Error::TableNotFound { name: key });
+            }
             CommentObject::View { key }
         },
         ast::CommentTarget::MaterializedView { name } => {
@@ -1913,6 +1933,7 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
             let schema = schema.unwrap_or_else(|| catalog.current_schema());
             CommentObject::Sequence {
                 key: qualified_display(&schema, &name),
+                schema,
             }
         },
         ast::CommentTarget::Type { name } => CommentObject::Type { name },

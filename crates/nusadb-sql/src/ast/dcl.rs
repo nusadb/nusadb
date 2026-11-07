@@ -223,16 +223,16 @@ pub struct GrantObject {
 /// than it promises.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantTargets {
-    /// `ON [TABLE] a, b` — named tables or views.
-    Tables(Vec<String>),
+    /// `ON [TABLE] a, b`: named tables or views, each with its schema when qualified.
+    Tables(Vec<(Option<String>, String)>),
     /// `ON ALL TABLES IN SCHEMA s [, ...]` — expanded when the statement runs.
     AllTablesInSchemas(Vec<String>),
     /// `ON SCHEMA a, b`.
     Schemas(Vec<String>),
     /// `ON DATABASE a, b`.
     Databases(Vec<String>),
-    /// `ON SEQUENCE a, b`.
-    Sequences(Vec<String>),
+    /// `ON SEQUENCE a, b`, each with its schema when qualified.
+    Sequences(Vec<(Option<String>, String)>),
     /// `ON ALL SEQUENCES IN SCHEMA s [, ...]` — expanded when the statement runs.
     AllSequencesInSchemas(Vec<String>),
 }

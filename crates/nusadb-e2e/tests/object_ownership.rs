@@ -1057,3 +1057,160 @@ async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
     );
     ok(&mut db.alice, "DROP TYPE ty").await;
 }
+
+/// A default-schema object whose quoted name holds a dot, set up by `alice` with what a role that
+/// may create in the default schema can make, under names that read like objects of schema `app`.
+async fn dotted_names(db: &mut Db) {
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
+    ok(&mut db.root, "GRANT ALL ON SCHEMA app TO owner").await;
+    for sql in [
+        "CREATE TABLE sink (x TEXT)",
+        "GRANT ALL ON sink TO PUBLIC",
+        "CREATE VIEW \"app.audit\" AS SELECT * FROM sink",
+        "GRANT ALL ON \"app.audit\" TO PUBLIC",
+        "CREATE TABLE \"app.t\" (x TEXT)",
+        "GRANT ALL ON \"app.t\" TO PUBLIC",
+        "CREATE MATERIALIZED VIEW \"app.m\" AS SELECT 'alice' AS x",
+        "CREATE SEQUENCE \"app.s\"",
+        "GRANT ALL ON SEQUENCE \"app.s\" TO PUBLIC",
+        "CREATE FUNCTION \"app.f\"() RETURNS INT LANGUAGE sql AS 'SELECT 666'",
+        "CREATE TYPE \"app.e\" AS ENUM ('planted')",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
+    let mut db = Db::new().await;
+    dotted_names(&mut db).await;
+    // Reads and writes through the search path or a qualifier never reach the default schema's
+    // objects.
+    for conn in [&mut db.root, &mut db.owner] {
+        ok(conn, "SET search_path = app, public").await;
+        refused(conn, "INSERT INTO audit VALUES ('secret')", "42P01").await;
+        refused(conn, "SELECT * FROM audit", "42P01").await;
+        refused(conn, "SELECT * FROM app.audit", "42P01").await;
+        refused(conn, "INSERT INTO app.t VALUES ('secret')", "42P01").await;
+        refused(conn, "SELECT * FROM m", "42P01").await;
+        refused(conn, "SELECT * FROM app.m", "42P01").await;
+        assert!(run(conn, "SELECT nextval('app.s')").await.is_err());
+        assert!(run(conn, "SELECT nextval('s')").await.is_err());
+        assert!(run(conn, "SELECT app.f()").await.is_err());
+        ok(conn, "RESET search_path").await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM sink").await, "0");
+    // Statements naming the schema's object find nothing rather than the dotted one.
+    for sql in [
+        "DROP VIEW app.audit",
+        "DROP TABLE app.t",
+        "DROP MATERIALIZED VIEW app.m",
+        "ALTER VIEW app.audit OWNER TO owner",
+        "ALTER TABLE app.t OWNER TO owner",
+        "COMMENT ON VIEW app.audit IS 'x'",
+        "CREATE INDEX ix ON app.t (x)",
+        "GRANT SELECT ON app.audit TO owner",
+        "GRANT SELECT ON TABLE app.t TO owner",
+    ] {
+        refused(&mut db.root, sql, "42P01").await;
+    }
+    for sql in [
+        "GRANT USAGE ON SEQUENCE app.s TO owner",
+        "CREATE TABLE app.typed (c app.e)",
+        "CALL app.f()",
+        "CREATE POLICY p ON app.t USING (true)",
+        "CREATE TRIGGER tr BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION nothing()",
+        "DROP SEQUENCE app.s",
+        "ALTER SEQUENCE app.s RESTART",
+        "COMMENT ON SEQUENCE app.s IS 'x'",
+        "ALTER SEQUENCE app.s OWNER TO owner",
+    ] {
+        assert!(run(&mut db.root, sql).await.is_err(), "{sql}");
+    }
+    ok(&mut db.root, "DROP VIEW IF EXISTS app.audit").await;
+    ok(&mut db.root, "DROP SEQUENCE IF EXISTS app.s").await;
+    // The dotted objects are all still there, reached by their quoted names.
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) FROM \"app.audit\"").await,
+        "0"
+    );
+    assert_eq!(one(&mut db.alice, "SELECT x FROM \"app.m\"").await, "alice");
+    assert_eq!(one(&mut db.alice, "SELECT nextval('\"app.s\"')").await, "1");
+    assert_eq!(one(&mut db.alice, "SELECT \"app.f\"()").await, "666");
+    ok(&mut db.alice, "INSERT INTO \"app.t\" VALUES ('mine')").await;
+    // The schema's owner may not take a name filed under a key a default-schema object holds, so
+    // no grant, owner, comment or default is shared between two objects.
+    for sql in [
+        "CREATE TABLE app.audit (x TEXT)",
+        "CREATE VIEW app.t AS SELECT 1 AS x",
+        "CREATE SEQUENCE app.m",
+        "CREATE TABLE app.s (x TEXT)",
+    ] {
+        refused(&mut db.owner, sql, "42P07").await;
+    }
+    ok(&mut db.owner, "CREATE TABLE app.other (x TEXT)").await;
+}
+
+#[tokio::test]
+async fn a_schemas_object_is_never_read_as_a_quoted_name_with_a_dot() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT ALL ON SCHEMA app TO owner").await;
+    for sql in [
+        "CREATE TABLE app.t (x TEXT)",
+        "CREATE VIEW app.v AS SELECT 'owner' AS x",
+        "CREATE SEQUENCE app.s",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for conn in [&mut db.root, &mut db.alice] {
+        refused(conn, "SELECT * FROM \"app.t\"", "42P01").await;
+        refused(conn, "SELECT * FROM \"app.v\"", "42P01").await;
+        refused(conn, "SELECT * FROM public.\"app.v\"", "42P01").await;
+        assert!(run(conn, "SELECT nextval('\"app.s\"')").await.is_err());
+    }
+    for sql in [
+        "DROP VIEW \"app.v\"",
+        "COMMENT ON VIEW \"app.v\" IS 'x'",
+        "ALTER VIEW \"app.v\" OWNER TO alice",
+        "GRANT SELECT ON \"app.t\" TO alice",
+        "GRANT SELECT ON \"app.v\" TO alice",
+    ] {
+        refused(&mut db.root, sql, "42P01").await;
+    }
+    for sql in [
+        "GRANT USAGE ON SEQUENCE \"app.s\" TO alice",
+        "DROP SEQUENCE \"app.s\"",
+        "ALTER SEQUENCE \"app.s\" RESTART",
+        "COMMENT ON SEQUENCE \"app.s\" IS 'x'",
+    ] {
+        assert!(run(&mut db.root, sql).await.is_err(), "{sql}");
+    }
+    // And a quoted dotted name is refused where the schema's object files it.
+    for sql in [
+        "CREATE VIEW \"app.t\" AS SELECT 1 AS x",
+        "CREATE TABLE \"app.v\" (x INT)",
+        "CREATE SEQUENCE \"app.v\"",
+        "CREATE TABLE \"app.s\" (x INT)",
+    ] {
+        refused(&mut db.alice, sql, "42P07").await;
+    }
+    assert_eq!(one(&mut db.owner, "SELECT x FROM app.v").await, "owner");
+    assert_eq!(one(&mut db.owner, "SELECT nextval('app.s')").await, "1");
+}
+
+#[tokio::test]
+async fn an_index_name_is_taken_in_its_tables_schema() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "CREATE TABLE app.users (id INT PRIMARY KEY)").await;
+    ok(&mut db.root, "CREATE INDEX idx_x ON app.users (id)").await;
+    refused(&mut db.root, "CREATE TABLE app.idx_x (a INT)", "42P07").await;
+    refused(&mut db.root, "CREATE SEQUENCE app.idx_x", "42P07").await;
+    ok(&mut db.root, "CREATE TABLE idx_x (a INT)").await;
+    ok(&mut db.root, "CREATE TABLE pt (a INT)").await;
+    ok(&mut db.root, "CREATE INDEX ix2 ON pt (a)").await;
+    ok(&mut db.root, "CREATE SEQUENCE app.ix2").await;
+    refused(&mut db.root, "CREATE SEQUENCE ix2", "42P07").await;
+}

@@ -5947,6 +5947,10 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::view_filed_in(self.engine, self.txn, key)
     }
 
+    fn sequence_filed_in(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        nusadb_sql::sequence_filed_in(self.engine, self.txn, key)
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,

@@ -2016,6 +2016,7 @@ fn comment_on_sequence_and_view_use_their_catalog_keys() {
         p.target,
         CommentObject::Sequence {
             key: "app.s".to_owned(),
+            schema: "app".to_owned(),
         }
     );
     let LogicalPlan::Comment(p) = plan("COMMENT ON SEQUENCE public.s IS 'x'", &catalog()).unwrap()
@@ -2025,7 +2026,8 @@ fn comment_on_sequence_and_view_use_their_catalog_keys() {
     assert_eq!(
         p.target,
         CommentObject::Sequence {
-            key: "s".to_owned()
+            key: "s".to_owned(),
+            schema: "public".to_owned(),
         }
     );
     let LogicalPlan::Comment(p) = plan("COMMENT ON VIEW app.v IS 'x'", &catalog()).unwrap() else {

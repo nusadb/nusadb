@@ -703,6 +703,7 @@ pub(super) fn analyze_alter_sequence(a: ast::AlterSequence) -> Result<AlterSeque
     }
     Ok(AlterSequencePlan {
         name: a.name,
+        schema: a.schema,
         if_exists: a.if_exists,
         change,
     })

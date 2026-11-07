@@ -1012,6 +1012,20 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         .and_then(|rest| rest.strip_suffix('"'))
         && !quoted.contains('"')
     {
+        // The default schema's sequence of that whole name, never another schema's of that key.
+        if let Some(txn) = super::eval::exec_txn()
+            && !super::filed_key_is(
+                engine,
+                txn,
+                super::object_schema::SEQUENCE,
+                quoted,
+                nusadb_core::PUBLIC_SCHEMA,
+            )?
+        {
+            return Err(Error::ObjectNotFound(format!(
+                "sequence \"{quoted}\" does not exist"
+            )));
+        }
         return Ok(quoted.to_owned());
     }
     let Some((schema, _)) = text.split_once('.') else {

@@ -257,38 +257,62 @@ pub(super) fn require_createdb(catalog: &dyn Catalog, action: &str) -> Result<()
     )))
 }
 
-/// Resolve a table or sequence name written in a `GRANT` into the canonical `schema.name` the
-/// privilege catalog keys on.
+/// Resolve a table, view or materialized view a `GRANT` names, `schema.name` when qualified, into
+/// the key the privilege catalog files it under: `schema.name` for a table, the owner key for a view
+/// (see `ownership::view_object`). A bare name resolves through the catalog, so it lands on the
+/// object the session's other statements would reach.
 ///
-/// An already-qualified name is taken as written. A bare name is resolved through the catalog so
-/// it lands on the same object the session's other statements would reach; a name that resolves to
-/// nothing keeps its bare spelling and is reported as a missing object by the caller.
-fn canonical_object(catalog: &dyn Catalog, name: &str) -> Result<String, Error> {
-    if name.contains('.') {
-        return Ok(name.to_owned());
+/// # Errors
+/// `42P01` when nothing of the name is there: no row is written for a name nothing holds, which a
+/// relation created later would pick up.
+fn canonical_object(
+    catalog: &dyn Catalog,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<String, Error> {
+    let table = match schema {
+        Some(schema) => catalog.lookup_table_in(schema, name)?,
+        None => catalog.lookup_table(name)?,
+    };
+    if let Some(table) = table {
+        return Ok(format!("{}.{}", table.schema, table.name));
     }
-    if let Some(schema) = catalog.lookup_table(name)? {
-        return Ok(format!("{}.{}", schema.schema, schema.name));
+    if let Some(key) = super::select::view_lookup_key(schema, name, catalog)? {
+        let (schema, view) = super::split_qualified(&key);
+        return Ok(format!(
+            "{}.{view}",
+            schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+        ));
     }
-    // A plain view has no table schema: its catalog key is bare in the default schema.
-    let key = super::select::view_lookup_key(None, name, catalog)?;
-    Ok(key.map_or_else(
-        || name.to_owned(),
-        |key| {
-            let (schema, view) = super::split_qualified(&key);
-            format!("{}.{view}", schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA))
-        },
-    ))
+    Err(Error::TableNotFound {
+        name: super::qualified_display_opt(schema, name),
+    })
 }
 
-/// Resolve a sequence name written in a `GRANT` into the key the engine files it under: bare in the
-/// default schema, `schema.name` in any other. A bare name lands in the session's current schema,
-/// as `ALTER SEQUENCE` resolves it.
-fn canonical_sequence(catalog: &dyn Catalog, name: &str) -> String {
-    match super::split_qualified(name) {
-        (Some(schema), bare) => super::qualified_display(schema, bare),
-        (None, bare) => super::qualified_display(&catalog.current_schema(), bare),
+/// Resolve a sequence a `GRANT` names into the key the engine files it under: bare in the default
+/// schema, `schema.name` in any other. A bare name lands in the session's current schema, as `ALTER
+/// SEQUENCE` resolves it. A key another schema's sequence is filed under is not this one's.
+///
+/// # Errors
+/// `42P01` when the key is another schema's sequence.
+fn canonical_sequence(
+    catalog: &dyn Catalog,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<String, Error> {
+    let schema = schema.map_or_else(|| catalog.current_schema(), str::to_owned);
+    let key = super::qualified_display(&schema, name);
+    if key.contains('.')
+        && catalog
+            .sequence_filed_in(&key)?
+            .is_some_and(|filed| filed != schema)
+    {
+        return Err(Error::Coded {
+            message: format!("sequence \"{key}\" does not exist"),
+            sqlstate: "42P01",
+        });
     }
+    Ok(key)
 }
 
 /// Resolve the parsed target list into the plan's form, canonicalizing what can be canonicalized.
@@ -305,20 +329,20 @@ fn resolve_targets(
     Ok(match targets {
         ast::GrantTargets::Tables(names) => {
             let mut out = Vec::with_capacity(names.len());
-            for name in names {
+            for (schema, name) in names {
                 out.push(ast::GrantObject {
                     kind: ObjectKind::Table,
-                    name: canonical_object(catalog, &name)?,
+                    name: canonical_object(catalog, schema.as_deref(), &name)?,
                 });
             }
             GrantTargetsPlan::Objects(out)
         },
         ast::GrantTargets::Sequences(names) => {
             let mut out = Vec::with_capacity(names.len());
-            for name in names {
+            for (schema, name) in names {
                 out.push(ast::GrantObject {
                     kind: ObjectKind::Sequence,
-                    name: canonical_sequence(catalog, &name),
+                    name: canonical_sequence(catalog, schema.as_deref(), &name)?,
                 });
             }
             GrantTargetsPlan::Objects(out)
@@ -384,11 +408,10 @@ fn check_may_grant(
         return Ok(());
     };
     for object in objects {
-        match object.kind {
-            // A sequence's existence is checked at execution, before its grants.
-            ObjectKind::Sequence => continue,
-            ObjectKind::Table => require_grant_relation(catalog, &object.name)?,
-            _ => {},
+        // A sequence's existence is checked at execution, before its grants. A relation's was
+        // checked when its name was resolved.
+        if object.kind == ObjectKind::Sequence {
+            continue;
         }
         let wanted = privileges
             .cloned()
@@ -409,25 +432,6 @@ fn check_may_grant(
         }
     }
     Ok(())
-}
-
-/// A table, view or materialized view a `GRANT` or `REVOKE` names must exist, whoever runs it: no
-/// row is written for a name nothing holds, which a relation created later would pick up.
-fn require_grant_relation(catalog: &dyn Catalog, canonical: &str) -> Result<(), Error> {
-    let (schema, name) = match super::split_qualified(canonical) {
-        (Some(schema), name) => (Some(schema), name),
-        (None, name) => (None, name),
-    };
-    let found = match schema {
-        Some(schema) => catalog.lookup_table_in(schema, name)?.is_some(),
-        None => catalog.lookup_table(name)?.is_some(),
-    } || super::select::view_lookup_key(schema, name, catalog)?.is_some();
-    if found {
-        return Ok(());
-    }
-    Err(Error::TableNotFound {
-        name: canonical.to_owned(),
-    })
 }
 
 /// Resolve a `GRANT`/`REVOKE` target's canonical (`schema.table` or bare) name to its table schema.

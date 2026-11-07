@@ -630,10 +630,10 @@ fn resolve(
             require_owner(engine, txn, &session, crate::ast::ObjectKind::Schema, name)?;
             key
         },
-        CommentObject::Sequence { key: seq } => {
+        CommentObject::Sequence { key: seq, schema } => {
             let key = sequence_key(seq);
             key.lock(engine, txn)?;
-            if engine.lookup_sequence(seq)?.is_none() {
+            if super::ddl::sequence_named(engine, txn, seq, Some(schema))?.is_none() {
                 return Err(Error::SequenceNotFound { name: seq.clone() });
             }
             // Its owner, or the bootstrap superuser for one an earlier release created.

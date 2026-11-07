@@ -2701,6 +2701,7 @@ fn drop_members(
         super::run_drop_view(
             &DropViewPlan {
                 name: view.clone(),
+                schema: None,
                 if_exists: true,
                 materialized: None,
             },
@@ -2714,6 +2715,7 @@ fn drop_members(
             run_drop_sequence(
                 &DropSequencePlan {
                     name: sequence.clone(),
+                    schema: None,
                     if_exists: true,
                 },
                 engine,
@@ -2851,12 +2853,32 @@ pub(super) fn run_create_sequence(
     Ok(ExecutionResult::SequenceCreated)
 }
 
+/// The sequence filed under the key `key`, when it is the one of `schema` (any, when `None`): a
+/// default-schema sequence whose own name holds a dot shares its key with a sequence of another
+/// schema.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn sequence_named(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    schema: Option<&str>,
+) -> Result<Option<nusadb_core::SequenceId>, Error> {
+    if let Some(schema) = schema
+        && !super::filed_key_is(engine, txn, super::object_schema::SEQUENCE, key, schema)?
+    {
+        return Ok(None);
+    }
+    Ok(engine.lookup_sequence(key)?)
+}
+
 pub(super) fn run_drop_sequence(
     plan: &DropSequencePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    match engine.lookup_sequence(&plan.name)? {
+    match sequence_named(engine, txn, &plan.name, plan.schema.as_deref())? {
         Some(id) => {
             engine.drop_sequence(txn, id)?;
             super::seqcatalog::remove(engine, txn, &plan.name)?;
@@ -2880,7 +2902,7 @@ pub(super) fn run_alter_sequence(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    match engine.lookup_sequence(&plan.name)? {
+    match sequence_named(engine, txn, &plan.name, plan.schema.as_deref())? {
         Some(id) => {
             super::ownership::require(
                 engine,

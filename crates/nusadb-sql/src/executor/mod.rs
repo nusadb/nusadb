@@ -3341,7 +3341,7 @@ fn dispatch_plan(
         PhysicalPlan::CreateSequence(p) => run_create_sequence(&p, engine, txn),
         PhysicalPlan::AlterSequence(p) => run_alter_sequence(&p, engine, txn),
         PhysicalPlan::DropSequence(p) => {
-            if engine.lookup_sequence(&p.name)?.is_some() {
+            if ddl::sequence_named(engine, txn, &p.name, p.schema.as_deref())?.is_some() {
                 ownership::require(engine, txn, ast::ObjectKind::Sequence, &p.name, "drop")?;
             }
             run_drop_sequence(&p, engine, txn)
@@ -4710,6 +4710,19 @@ pub fn view_filed_in(
     object_schema::filed_in(engine, txn, object_schema::VIEW, key)
 }
 
+/// The schema the sequence filed under the dotted key `key` was created in, when recorded (see
+/// `Catalog::sequence_filed_in`).
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn sequence_filed_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    object_schema::filed_in(engine, txn, object_schema::SEQUENCE, key)
+}
+
 /// The defining SQL of the non-materialized view `name`, read from the view catalog under `txn`'s
 /// snapshot. Used by the analyzer's `Catalog::lookup_view` adapters to inline the view body.
 ///
@@ -5759,6 +5772,10 @@ impl crate::Catalog for ExecCatalog<'_> {
         object_schema::filed_in(self.engine, self.txn, object_schema::VIEW, key)
     }
 
+    fn sequence_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        object_schema::filed_in(self.engine, self.txn, object_schema::SEQUENCE, key)
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,
@@ -6048,6 +6065,10 @@ impl crate::Catalog for SessionCatalog<'_> {
         object_schema::filed_in(self.engine, self.txn, object_schema::VIEW, key)
     }
 
+    fn sequence_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        object_schema::filed_in(self.engine, self.txn, object_schema::SEQUENCE, key)
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,
@@ -6312,6 +6333,11 @@ impl Relation {
 
 /// The relation the name `name` holds in `schema`, if any.
 ///
+/// Views and sequences are filed by one text key (`schema.name`, the bare name in the default
+/// schema), so a default-schema object whose own name holds a dot shares its key with an object of
+/// another schema. Only the one filed in `schema` is this schema's (see [`filed_key_is`]). A
+/// materialized view lives in the default schema, and an index in its table's schema.
+///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn relation_named(
@@ -6321,21 +6347,80 @@ pub(super) fn relation_named(
     name: &str,
 ) -> Result<Option<Relation>, Error> {
     let key = crate::analyzer::qualified_display(schema, name);
+    let public = schema == nusadb_core::PUBLIC_SCHEMA;
     Ok(
-        if load_view_def(engine, txn, MATVIEW_CATALOG, &key)?.is_some() {
+        if public && load_view_def(engine, txn, MATVIEW_CATALOG, &key)?.is_some() {
             Some(Relation::MaterializedView)
-        } else if load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some() {
+        } else if filed_key_is(engine, txn, object_schema::VIEW, &key, schema)?
+            && load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some()
+        {
             Some(Relation::View)
         } else if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
             Some(Relation::Table)
-        } else if engine.lookup_sequence(&key)?.is_some() {
+        } else if filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?
+            && engine.lookup_sequence(&key)?.is_some()
+        {
             Some(Relation::Sequence)
-        } else if engine.lookup_index(&key)?.is_some() || vector_index_exists(engine, txn, &key)? {
+        } else if index_in_schema(engine, txn, schema, name)? {
             Some(Relation::Index)
         } else {
             None
         },
     )
+}
+
+/// Whether the view or sequence (`kind`, an [`object_schema`] kind) filed under `key`, the key
+/// `(schema, name)` makes, is `schema`'s. A key without a dot is the default schema's. A dotted key
+/// is the schema's it was recorded in; one an earlier release filed without a record reads as
+/// either, as it always did.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn filed_key_is(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: &str,
+    key: &str,
+    schema: &str,
+) -> Result<bool, Error> {
+    if !key.contains('.') {
+        return Ok(true);
+    }
+    Ok(object_schema::filed_in(engine, txn, kind, key)?.is_none_or(|filed| filed == schema))
+}
+
+/// Whether an index named `name` is on a table of `schema`. Index names are kept in one list for
+/// every schema, so the index found by the name is checked for its table's schema. An index with no
+/// user table behind it is a system catalog's, of the default schema.
+fn index_in_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    if engine.lookup_index(name)?.is_none() && !vector_index_exists(engine, txn, name)? {
+        return Ok(false);
+    }
+    let owners = comment::index_owners(engine, txn, None, name)?;
+    Ok(if owners.is_empty() {
+        schema == nusadb_core::PUBLIC_SCHEMA
+    } else {
+        owners.iter().any(|(owner, _)| owner == schema)
+    })
+}
+
+/// Every `(schema, name)` whose view and sequence catalog key is `key`: the default schema's object
+/// of that whole name, and for each dot in it, the object named by what follows the dot in the
+/// schema named by what precedes it.
+fn key_readings(key: &str) -> Vec<(String, String)> {
+    let mut readings = vec![(nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned())];
+    for (at, _) in key.match_indices('.') {
+        let (schema, name) = (&key[..at], &key[at + 1..]);
+        if schema != nusadb_core::PUBLIC_SCHEMA {
+            readings.push((schema.to_owned(), name.to_owned()));
+        }
+    }
+    readings
 }
 
 /// The key-lock namespace in which creators of a name meet. No table is ever given this id (ids
@@ -6364,7 +6449,8 @@ fn claim_name(
     Ok(())
 }
 
-/// The name `name` must be free in `schema` for a new relation of any kind.
+/// The name `name` must be free in `schema` for a new relation of any kind, and no relation of
+/// another schema may be filed under the same key (see [`relation_named`]).
 ///
 /// The name is claimed for the transaction first, and read as last committed: a relation another
 /// transaction created after this one's snapshot holds it as well, and one still being created
@@ -6379,21 +6465,32 @@ pub(super) fn require_relation_name_free(
     schema: &str,
     name: &str,
 ) -> Result<(), Error> {
-    claim_name(engine, txn, "relation", schema, name)?;
-    let held = {
-        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
-        relation_named(engine, txn, schema, name)?
-    };
-    if held.is_none() {
-        return Ok(());
+    let key = crate::analyzer::qualified_display(schema, name);
+    claim_name(engine, txn, "relation", "", &key)?;
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    if relation_named(engine, txn, schema, name)?.is_some() {
+        return Err(Error::Coded {
+            message: format!("relation \"{key}\" already exists"),
+            sqlstate: "42P07",
+        });
     }
-    Err(Error::Coded {
-        message: format!(
-            "relation \"{}\" already exists",
-            crate::analyzer::qualified_display(schema, name)
-        ),
-        sqlstate: "42P07",
-    })
+    // The catalogs of views, sequences, column defaults and grants file a relation by its key, so
+    // a key holds one relation, whichever schema it reads as.
+    for (other_schema, other) in key_readings(&key) {
+        if (other_schema.as_str(), other.as_str()) != (schema, name)
+            && relation_named(engine, txn, &other_schema, &other)?.is_some()
+        {
+            return Err(Error::Coded {
+                message: format!(
+                    "relation \"{name}\" cannot be created in schema \"{schema}\": relation \
+                     \"{other}\" of schema \"{other_schema}\" is filed under the same name \
+                     \"{key}\""
+                ),
+                sqlstate: "42P07",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// What `CREATE OR REPLACE` of a `kind` relation finds under the catalog key `name`. Returns the
@@ -6408,15 +6505,20 @@ pub(super) fn require_relation_name_free(
 /// [`Error::WrongObjectType`] when that relation is not of `kind`.
 fn replace_target_owner(
     name: &str,
+    schema: &str,
     kind: Relation,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Option<String>, Error> {
-    let (schema, bare) = ownership::relation_of(name);
+    let (schema, bare) = ownership::relation_in(schema, name);
     let Some(held) = relation_named(engine, txn, schema, bare)? else {
         return Ok(None);
     };
-    let object = format!("{schema}.{bare}");
+    let object = if held == Relation::Table {
+        format!("{schema}.{bare}")
+    } else {
+        ownership::view_object(name)
+    };
     match held {
         Relation::Sequence => {
             ownership::require(engine, txn, ast::ObjectKind::Sequence, name, "replace")?;
@@ -6447,7 +6549,8 @@ fn run_create_materialized_view(
     // IF NOT EXISTS must also no-op on an existing PLAIN view (it has no backing table, so the
     // table lookup below cannot see it) — otherwise the new backing table would silently shadow
     // the view (reads resolve tables before views).
-    let (schema, bare) = ownership::relation_of(&p.name);
+    // A materialized view is the default schema's, whatever its name holds.
+    let (schema, bare) = (nusadb_core::PUBLIC_SCHEMA, p.name.as_str());
     if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewCreated);
@@ -6455,7 +6558,7 @@ fn run_create_materialized_view(
     // `OR REPLACE` replaces a materialized view, keeping its owner and grants. Any other relation of
     // the name stays: it is refused, after the same ownership check a real replacement passes.
     let replaced_owner = if p.or_replace {
-        replace_target_owner(&p.name, Relation::MaterializedView, engine, txn)?
+        replace_target_owner(&p.name, schema, Relation::MaterializedView, engine, txn)?
     } else {
         None
     };
@@ -6661,15 +6764,21 @@ fn run_create_view(
 ) -> Result<ExecutionResult, Error> {
     // IF NOT EXISTS: re-checked here under the statement's own snapshot (the analyzer skipped
     // its clash error) — an existing view or table of the name makes this a no-op.
-    let (schema, bare) = ownership::relation_of(&p.name);
+    let (schema, bare) = ownership::relation_in(&p.schema, &p.name);
     if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);
     }
-    if !p.or_replace || replace_target_owner(&p.name, Relation::View, engine, txn)?.is_none() {
+    if !p.or_replace
+        || replace_target_owner(&p.name, schema, Relation::View, engine, txn)?.is_none()
+    {
         require_relation_name_free(engine, txn, schema, bare)?;
-        let object = format!("{schema}.{bare}");
-        ownership::record(engine, txn, ast::ObjectKind::Table, &object)?;
+        ownership::record(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &ownership::view_object(&p.name),
+        )?;
     }
     store_view_def(engine, txn, VIEW_CATALOG, &p.name, &p.definition_sql)?;
     // Which schema the key is in, for a key the name alone cannot say it of.
@@ -6773,7 +6882,10 @@ fn run_refresh_materialized_view(
 /// Only the statement a session wrote is checked. A `CASCADE` from a table or a schema drops the
 /// dependent views through [`run_drop_view`] on that owner's authority, whoever owns them.
 fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
-    let (schema, name) = ownership::relation_of(&p.name);
+    let (schema, name) = p.schema.as_ref().map_or_else(
+        || ownership::relation_of(&p.name),
+        |schema| ownership::relation_in(schema, &p.name),
+    );
     let wanted = if p.materialized == Some(true) {
         Relation::MaterializedView
     } else {
@@ -6781,9 +6893,13 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
     };
     match relation_named(engine, txn, schema, name)? {
         None => Ok(()),
-        Some(held) if held == wanted => {
-            ownership::require_relation(engine, txn, schema, name, "drop")
-        },
+        Some(held) if held == wanted => ownership::require(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &ownership::view_object(&p.name),
+            "drop",
+        ),
         Some(_) => Err(Error::WrongObjectType(format!(
             "\"{}\" is not {}",
             p.name,
@@ -6799,9 +6915,19 @@ fn run_drop_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    // A statement naming a schema reaches neither a materialized view of another schema (one is
+    // always the default schema's) nor a view filed in another schema under the same key.
+    let view_here = match &p.schema {
+        Some(schema) => filed_key_is(engine, txn, object_schema::VIEW, &p.name, schema)?,
+        None => true,
+    };
     // Only a materialized view has a backing table: a table that merely carries the name is never
     // taken by a view's drop.
-    let matview = load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
+    let matview = p
+        .schema
+        .as_deref()
+        .is_none_or(|schema| schema == nusadb_core::PUBLIC_SCHEMA)
+        && load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
     if matview
         && p.materialized != Some(false)
         && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
@@ -6832,13 +6958,15 @@ fn run_drop_view(
         return Ok(ExecutionResult::MaterializedViewDropped);
     }
     // No backing table — it may be a non-materialized view (catalog entry only).
-    let removed = delete_view_def(engine, txn, VIEW_CATALOG, &p.name)?;
-    object_schema::forget(engine, txn, object_schema::VIEW, &p.name)?;
-    // Forget any explicit column-name list (no-op if the view declared none).
-    delete_view_def(engine, txn, VIEW_COLUMNS_CATALOG, &p.name)?;
-    // Forget any `WITH CHECK OPTION` flag (no-op if the view had none).
-    delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
-    comment::forget(engine, txn, &comment::view_key(&p.name))?;
+    let removed = view_here && delete_view_def(engine, txn, VIEW_CATALOG, &p.name)?;
+    if view_here {
+        object_schema::forget(engine, txn, object_schema::VIEW, &p.name)?;
+        // Forget any explicit column-name list (no-op if the view declared none).
+        delete_view_def(engine, txn, VIEW_COLUMNS_CATALOG, &p.name)?;
+        // Forget any `WITH CHECK OPTION` flag (no-op if the view had none).
+        delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
+        comment::forget(engine, txn, &comment::view_key(&p.name))?;
+    }
     if removed {
         let (schema, name) = ownership::relation_of(&p.name);
         let object = format!("{schema}.{name}");

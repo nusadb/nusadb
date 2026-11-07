@@ -285,7 +285,12 @@ fn find_relation(
     } else {
         Target {
             kind: ObjectKind::Table,
-            key: format!("{schema}.{name}"),
+            // A view's owner row is filed by its catalog key, as its drop forgets it.
+            key: if held == Relation::Table {
+                format!("{schema}.{name}")
+            } else {
+                super::ownership::view_object(&display)
+            },
             schema: Some(schema.to_owned()),
             table: if held == Relation::Table {
                 engine.lookup_table_as_of_in(txn, schema, name)?

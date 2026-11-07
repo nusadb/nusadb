@@ -203,6 +203,19 @@ fn parse_name_list(parser: &mut Parser) -> Result<Vec<String>, Error> {
     }
 }
 
+/// Parse a comma-separated list of relation names, each as its schema (when qualified) and name, so
+/// a quoted name holding a dot stays one name.
+fn parse_relation_list(parser: &mut Parser) -> Result<Vec<(Option<String>, String)>, Error> {
+    let mut out = Vec::new();
+    loop {
+        let name = parser.parse_object_name(false).map_err(|e| syntax(&e))?;
+        out.push(table_ref_name(&name)?);
+        if !parser.consume_token(&Token::Comma) {
+            return Ok(out);
+        }
+    }
+}
+
 /// Parse the `ON <target>` clause shared by `GRANT` and `REVOKE`.
 fn parse_targets(parser: &mut Parser) -> Result<ast::GrantTargets, Error> {
     // `ALL TABLES IN SCHEMA s` / `ALL SEQUENCES IN SCHEMA s`.
@@ -240,14 +253,14 @@ fn parse_targets(parser: &mut Parser) -> Result<ast::GrantTargets, Error> {
         },
         Some("sequence") => {
             eat_word(parser);
-            Ok(ast::GrantTargets::Sequences(parse_name_list(parser)?))
+            Ok(ast::GrantTargets::Sequences(parse_relation_list(parser)?))
         },
         // `ON TABLE t` and the bare `ON t` are the same thing; `TABLE` is optional in the standard.
         Some("table") => {
             eat_word(parser);
-            Ok(ast::GrantTargets::Tables(parse_name_list(parser)?))
+            Ok(ast::GrantTargets::Tables(parse_relation_list(parser)?))
         },
-        _ => Ok(ast::GrantTargets::Tables(parse_name_list(parser)?)),
+        _ => Ok(ast::GrantTargets::Tables(parse_relation_list(parser)?)),
     }
 }
 

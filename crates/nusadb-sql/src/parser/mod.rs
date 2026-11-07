@@ -2973,30 +2973,32 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
             "DROP MATERIALIZED must be `DROP MATERIALIZED VIEW <name>`",
         ));
     }
-    let mut rest: Vec<&str> = words.collect();
-    let if_exists = matches!(
-        rest.as_slice(),
-        [a, b, ..] if a.eq_ignore_ascii_case("if") && b.eq_ignore_ascii_case("exists")
-    );
-    if if_exists {
-        rest.drain(..2);
-    }
-    let [raw] = rest.as_slice() else {
-        return Some(unsupported(
-            "DROP MATERIALIZED VIEW requires a single view name",
-        ));
-    };
-    let name = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        raw[1..raw.len() - 1].to_owned()
-    } else {
-        raw.to_ascii_lowercase()
-    };
-    Some(Ok(ast::Statement::DropView(ast::DropView {
-        schema: None,
-        name,
-        if_exists,
-        materialized: true,
-    })))
+    // The name is read by the generic tokenizer, so a qualifier and a quoted name holding a dot
+    // stay apart.
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let parsed = (|| {
+        let mut parser = Parser::new(&dialect)
+            .try_with_sql(trimmed)
+            .map_err(syntax)?;
+        parser
+            .expect_keywords(&[Keyword::DROP, Keyword::MATERIALIZED, Keyword::VIEW])
+            .map_err(syntax)?;
+        let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        let object = parser.parse_object_name(false).map_err(syntax)?;
+        if parser.consume_token(&Token::Comma) {
+            return unsupported("DROP MATERIALIZED VIEW requires a single view name");
+        }
+        expect_statement_end(&mut parser)?;
+        let (schema, name) = table_ref_name(&object)?;
+        Ok(ast::Statement::DropView(ast::DropView {
+            schema,
+            name,
+            if_exists,
+            materialized: true,
+        }))
+    })();
+    Some(parsed)
 }
 
 /// Recognize `ALTER TABLE [IF EXISTS] parent {ATTACH|DETACH} PARTITION child [FOR VALUES <bound>]`.

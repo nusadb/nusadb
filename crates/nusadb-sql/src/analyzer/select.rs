@@ -1799,23 +1799,44 @@ pub(super) fn view_lookup_key(
 ) -> Result<Option<String>, Error> {
     if let Some(schema) = schema {
         let key = qualified_display(schema, name);
-        // A dotted key may be a default-schema view whose own name holds the dot: it is not this
-        // schema's.
-        if key.contains('.')
-            && catalog
-                .view_filed_in(&key)?
-                .is_some_and(|filed| filed != schema)
-        {
+        if !view_filed_here(catalog, &key, schema)? {
             return Ok(None);
         }
         return Ok(catalog.lookup_view(&key)?.map(|_| key));
     }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
-    let current = qualified_display(&catalog.current_schema(), name);
-    if current != name && catalog.lookup_view(&current)?.is_some() {
+    let schema = catalog.current_schema();
+    let current = qualified_display(&schema, name);
+    if current != name
+        && view_filed_here(catalog, &current, &schema)?
+        && catalog.lookup_view(&current)?.is_some()
+    {
         return Ok(Some(current));
     }
+    if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)? {
+        return Ok(None);
+    }
     Ok(catalog.lookup_view(name)?.map(|_| name.to_owned()))
+}
+
+/// Whether the view catalog key `key`, made from a name in `schema`, is that schema's view. A
+/// default-schema view may hold a dot in its own name (`"app.v"`), and its key then reads like view
+/// `v` of schema `app`: a dotted key is the schema's it was recorded in. One an earlier release
+/// filed without a record reads as either, as it always did.
+///
+/// # Errors
+/// Propagates catalog errors.
+pub(super) fn view_filed_here(
+    catalog: &dyn Catalog,
+    key: &str,
+    schema: &str,
+) -> Result<bool, Error> {
+    if !key.contains('.') {
+        return Ok(true);
+    }
+    Ok(catalog
+        .view_filed_in(key)?
+        .is_none_or(|filed| filed == schema))
 }
 
 /// Resolve a non-materialized view name to its analyzed body by parsing + analyzing its stored SQL,
@@ -3166,6 +3187,9 @@ impl Catalog for CteCatalog<'_> {
 
     fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
         self.inner.view_filed_in(key)
+    }
+    fn sequence_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.sequence_filed_in(key)
     }
 
     fn lookup_view_columns(&self, name: &str) -> Result<Vec<String>, Error> {

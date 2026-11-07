@@ -52,10 +52,30 @@ pub(super) fn require_as(
 }
 
 /// The `(schema, name)` of a view or materialized view from its catalog key, which is bare in the
-/// default schema.
+/// default schema. A key holding a dot reads as `schema.name`; [`relation_in`] reads the key of an
+/// object whose schema is known.
 pub(super) fn relation_of(key: &str) -> (&str, &str) {
     let (schema, name) = crate::analyzer::split_qualified(key);
     (schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA), name)
+}
+
+/// The `(schema, name)` of the relation of `schema` filed under the catalog key `key`: the key
+/// itself in the default schema, which may hold a dot of its own.
+pub(super) fn relation_in<'a>(schema: &'a str, key: &'a str) -> (&'a str, &'a str) {
+    if schema == nusadb_core::PUBLIC_SCHEMA {
+        return (schema, key);
+    }
+    let name = key
+        .strip_prefix(schema)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(key);
+    (schema, name)
+}
+
+/// The owner catalog's key of the view or materialized view filed under the catalog key `key`.
+pub(super) fn view_object(key: &str) -> String {
+    let (schema, name) = relation_of(key);
+    format!("{schema}.{name}")
 }
 
 /// The session must own the table or view `schema.name`, or be a superuser.

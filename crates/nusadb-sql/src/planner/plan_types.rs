@@ -652,6 +652,9 @@ pub struct CreateSequencePlan {
 pub struct DropSequencePlan {
     /// Sequence name.
     pub name: String,
+    /// The schema the statement names the sequence in, which the key must be filed in. `None` for a
+    /// drop that follows a dependency and already has the key.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }
@@ -661,6 +664,8 @@ pub struct DropSequencePlan {
 pub struct AlterSequencePlan {
     /// Sequence name (sequences share a flat namespace, like `CREATE`/`DROP SEQUENCE`).
     pub name: String,
+    /// The schema the statement names the sequence in, which the key must be filed in.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given (a missing sequence is then a no-op).
     pub if_exists: bool,
     /// The requested changes.
@@ -809,6 +814,8 @@ pub enum CommentObject {
     Sequence {
         /// The sequence key.
         key: String,
+        /// The schema the statement names it in, which the key must be filed in.
+        schema: String,
     },
     /// A user-defined enum, composite or domain type.
     Type {
@@ -875,7 +882,7 @@ impl CommentObject {
             Self::View { key } => format!("VIEW {key}"),
             Self::MaterializedView { name } => format!("MATERIALIZED VIEW {name}"),
             Self::Schema { name } => format!("SCHEMA {name}"),
-            Self::Sequence { key } => format!("SEQUENCE {key}"),
+            Self::Sequence { key, .. } => format!("SEQUENCE {key}"),
             Self::Type { name } => format!("TYPE {name}"),
             Self::Domain { name } => format!("DOMAIN {name}"),
         }
@@ -1109,6 +1116,9 @@ pub struct AlterOwnerPlan {
 pub struct DropViewPlan {
     /// View name.
     pub name: String,
+    /// The schema the statement names the view in, which the key must be filed in. `None` for a
+    /// drop that follows a dependency and already has the key.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
     /// The kind the statement names: `Some(true)` for `DROP MATERIALIZED VIEW`, `Some(false)` for
