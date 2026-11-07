@@ -226,6 +226,20 @@ pub(super) fn current_user() -> String {
     })
 }
 
+/// The role the session logged in as: the one the wire stamped, else the pinned user (an execution
+/// path with no login of its own runs as the user it was given).
+pub(super) fn session_user() -> String {
+    SESSION_CONTEXT
+        .with(|cell| {
+            cell.borrow().as_ref().and_then(|ctx| {
+                ctx.settings
+                    .get(crate::CONNECTION_SESSION_USER_SETTING)
+                    .cloned()
+            })
+        })
+        .unwrap_or_else(current_user)
+}
+
 /// The pinned current database, or [`DEFAULT_DATABASE`] if nothing has been pinned.
 pub(super) fn current_database() -> String {
     SESSION_CONTEXT.with(|cell| {

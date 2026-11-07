@@ -101,6 +101,13 @@ pub const BOOTSTRAP_SUPERUSER: &str = "nusadb-root";
 /// [reserved setting](is_reserved_setting), a client can neither `SET` nor read it.
 pub const CONNECTION_DATABASE_SETTING: &str = "\u{0}conn_database";
 
+/// The reserved settings-snapshot key the wire stamps with the role the connection logged in as.
+///
+/// `SET ROLE` changes the role a statement acts as; this key keeps the session's own role, which
+/// `ALTER ... OWNER TO SESSION_USER` names. Like every [reserved setting](is_reserved_setting), a
+/// client can neither `SET` nor read it.
+pub const CONNECTION_SESSION_USER_SETTING: &str = "\u{0}conn_session_user";
+
 /// The reserved settings-snapshot key the wire stamps with the connection's temporary schema name
 /// (`nusadb_temp_<backend-pid>`).
 ///

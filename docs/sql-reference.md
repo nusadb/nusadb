@@ -3037,8 +3037,9 @@ names an object of another kind (`ALTER VIEW` on a table) is `42809`. The grants
 owner made on the object become the new owner's. A table takes the sequences of its `SERIAL` and
 identity columns along (their owner cannot be changed on their own: `0A000`), and its indexes and
 triggers belong to whoever owns it; a partition or an inheriting table keeps its own owner.
-`CURRENT_USER` and `SESSION_USER` name the session's role, and `IF EXISTS` on a missing object is
-a no-op.
+`CURRENT_USER` and `CURRENT_ROLE` name the role the statement acts as, `SESSION_USER` the role the
+session logged in as (which `SET ROLE` does not change), and `IF EXISTS` on a missing object is a
+no-op. A system catalog (`nusadb_*`) has no owner to change: `42501`, for a superuser too.
 
 An object created by a release that recorded no owner for its kind (a view, a sequence, a function,
 a procedure, a type or a domain) reads as owned by the bootstrap superuser, so only a superuser may

@@ -1274,3 +1274,48 @@ async fn privileges_are_read_as_last_committed_whatever_the_snapshot() {
         ok(&mut db.alice, "ROLLBACK").await;
     }
 }
+
+#[tokio::test]
+async fn a_system_catalog_has_no_owner_to_change() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE SEQUENCE s").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    for catalog in [
+        "nusadb_owners",
+        "nusadb_privileges",
+        "nusadb_roles",
+        "nusadb_legacy_sequences",
+    ] {
+        refused(
+            &mut db.root,
+            &format!("ALTER TABLE {catalog} OWNER TO alice"),
+            DENIED,
+        )
+        .await;
+    }
+    ok(&mut db.root, "DROP ROLE alice").await;
+}
+
+#[tokio::test]
+async fn owner_to_session_user_names_the_role_the_session_logged_in_as() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE team").await;
+    ok(&mut db.root, "GRANT team TO alice").await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA public TO team").await;
+    ok(&mut db.alice, "SET ROLE team").await;
+    ok(&mut db.alice, "CREATE TABLE tsu (a INT)").await;
+    // The session's role is alice, whom team may not act as.
+    refused(
+        &mut db.alice,
+        "ALTER TABLE tsu OWNER TO SESSION_USER",
+        DENIED,
+    )
+    .await;
+    ok(&mut db.alice, "ALTER TABLE tsu OWNER TO CURRENT_USER").await;
+    ok(&mut db.alice, "ALTER TABLE tsu OWNER TO CURRENT_ROLE").await;
+    let owner = "SELECT owner FROM nusadb_owners WHERE object = 'public.tsu'";
+    assert_eq!(one(&mut db.root, owner).await, "team");
+    ok(&mut db.alice, "RESET ROLE").await;
+    ok(&mut db.alice, "ALTER TABLE tsu OWNER TO SESSION_USER").await;
+    assert_eq!(one(&mut db.root, owner).await, "alice");
+}

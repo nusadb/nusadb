@@ -53,7 +53,8 @@ pub(super) fn run_alter_owner(
     let user = session_ctx::current_user();
     let new_owner = match &plan.new_owner {
         RoleSpec::Named(name) => name.clone(),
-        RoleSpec::CurrentUser | RoleSpec::SessionUser => user.clone(),
+        RoleSpec::CurrentUser => user.clone(),
+        RoleSpec::SessionUser => session_ctx::session_user(),
     };
     if new_owner != crate::BOOTSTRAP_SUPERUSER
         && rbac::lookup_role(engine, txn, &new_owner)?.is_none()
@@ -248,6 +249,12 @@ fn find_relation(
 ) -> Result<Option<Target>, Error> {
     let (schema, name) = (plan.schema.as_str(), plan.name.as_str());
     let display = crate::analyzer::qualified_display(schema, name);
+    // The catalogs the engine keeps in the reserved namespace have no owner to change, whoever asks.
+    if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        return Err(Error::PermissionDenied(format!(
+            "\"{display}\" is a system catalog; its owner cannot be changed"
+        )));
+    }
     let Some(held) = super::relation_named(engine, txn, schema, name)? else {
         return Ok(None);
     };

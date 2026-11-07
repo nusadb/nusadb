@@ -857,6 +857,11 @@ where
             nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING.to_owned(),
             temp_schema_name.clone(),
         );
+        // The role the connection logged in as, which `SET ROLE` leaves unchanged.
+        store.insert(
+            nusadb_sql::CONNECTION_SESSION_USER_SETTING.to_owned(),
+            user.clone(),
+        );
     }
     // Per-connection plan cache: reuses a planned read query when the same SQL is issued again
     // and none of its tables changed schema. Scoped to this connection (hence this user), so a cached
