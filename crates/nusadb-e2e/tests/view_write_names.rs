@@ -130,6 +130,45 @@ async fn a_view_over_an_inheritance_parent_reaches_its_children() {
 }
 
 #[tokio::test]
+async fn a_view_over_only_its_parent_leaves_the_children_alone() {
+    let mut db = Db::new().await;
+    parent_and_child(&mut db).await;
+    for sql in [
+        "CREATE VIEW ipo AS SELECT * FROM ONLY ip",
+        "CREATE VIEW ipall AS SELECT * FROM ip",
+        "CREATE TABLE pt (id INT, v INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100)",
+        "INSERT INTO pt VALUES (11, 1)",
+        "CREATE VIEW pto AS SELECT * FROM ONLY pt",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.root, "UPDATE ipo SET v = 100").await;
+    ok(&mut db.root, "DELETE FROM ipo WHERE id = 2").await;
+    assert_eq!(one(&mut db.root, "SELECT v FROM ic").await, "2");
+    ok(&mut db.root, "INSERT INTO ipo VALUES (3, 'c', 3)").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM ip"
+        )
+        .await,
+        "1:100,2:2,3:3"
+    );
+    ok(&mut db.root, "DELETE FROM ipo").await;
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM ic").await, "1");
+    // An ONLY written on the view does not narrow it: the view's own definition decides.
+    ok(&mut db.root, "UPDATE ONLY ipall SET v = 7").await;
+    assert_eq!(one(&mut db.root, "SELECT v FROM ic").await, "7");
+    ok(&mut db.root, "UPDATE pto SET v = 9").await;
+    ok(&mut db.root, "DELETE FROM pto").await;
+    assert_eq!(
+        one(&mut db.root, "SELECT id || ':' || v FROM pt").await,
+        "11:1"
+    );
+}
+
+#[tokio::test]
 async fn a_view_check_option_covers_the_children_of_its_parent() {
     let mut db = Db::new().await;
     parent_and_child(&mut db).await;

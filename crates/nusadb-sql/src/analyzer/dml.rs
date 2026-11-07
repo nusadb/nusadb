@@ -1803,6 +1803,9 @@ pub(super) struct UpdatableView {
     base_table: String,
     /// The base table's name in the view's definition: its alias there, else its name.
     base_qualifier: String,
+    /// Whether the view reads `FROM ONLY` its base: an UPDATE or DELETE through it then leaves the
+    /// rows of the tables that inherit from the base, or of its partitions, alone.
+    base_only: bool,
     /// The view's own row filter (its `WHERE`, written in terms of base columns), combined under
     /// `AND` into an UPDATE/DELETE so the statement only affects the rows the view exposes.
     filter: Option<ast::Expr>,
@@ -1918,6 +1921,7 @@ pub(super) fn resolve_updatable_view(
         base_schema: base.schema.clone(),
         base_table: base.name.clone(),
         base_qualifier: base.alias.clone().unwrap_or_else(|| base.name.clone()),
+        base_only: base.only,
         filter: select.filter.clone(),
         col_map: out_names.into_iter().zip(base_cols).collect(),
         check_option: catalog.lookup_view_check_option(&key)?,
@@ -2042,6 +2046,8 @@ fn update_through_view(
     upd.alias.get_or_insert_with(|| view_name.to_owned());
     upd.schema = view.base_schema;
     upd.table = view.base_table;
+    // The view decides which tables it covers: an `ONLY` written on the view itself does not.
+    upd.only = view.base_only;
     let mut plan = update_with_descendants(upd, Some(&write), catalog)?;
     // WITH CHECK OPTION: each post-update row must still be visible through the view (satisfy its
     // `WHERE`), enforced against the post-update row at execution, wherever the row lives.
@@ -2089,5 +2095,7 @@ fn delete_through_view(
     del.alias.get_or_insert_with(|| view_name.to_owned());
     del.schema = view.base_schema;
     del.table = view.base_table;
+    // The view decides which tables it covers: an `ONLY` written on the view itself does not.
+    del.only = view.base_only;
     delete_with_descendants(del, Some(&write), catalog)
 }

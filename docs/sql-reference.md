@@ -1435,7 +1435,10 @@ exists is not dropped by `DROP SCHEMA ... CASCADE` (nor counted by `RESTRICT`); 
 
 A view over a single table with no aggregate is auto-updatable: `INSERT`, `UPDATE` and `DELETE`
 through it reach the base table, and the rows of its children when the table is an inheritance
-parent or a partitioned table. The statement names the view, in `WHERE` and in `RETURNING`
+parent or a partitioned table. A view defined over `FROM ONLY parent` covers the parent's own rows:
+`UPDATE` and `DELETE` through it leave the children's rows alone, as a read through it does.
+`ONLY` written on the view in the statement (`UPDATE ONLY v`) changes nothing, since the view's
+definition decides which tables it covers. The statement names the view, in `WHERE` and in `RETURNING`
 (`RETURNING row_to_json(v)`), and the base table's name means nothing there. With `WITH CHECK
 OPTION`, a row written through the view must stay visible through it:
 
