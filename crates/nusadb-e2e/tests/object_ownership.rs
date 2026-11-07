@@ -988,7 +988,7 @@ async fn a_table_changing_owner_takes_only_the_sequences_made_for_it() {
 
 /// Two kinds of object created under one name by two sessions at once: one per row, `@n` the
 /// name. The first may run in an open transaction.
-const RACING_CREATES: [(&str, &str); 12] = [
+const RACING_CREATES: [(&str, &str); 20] = [
     (
         "CREATE VIEW @n AS SELECT 1 AS x",
         "CREATE MATERIALIZED VIEW @n AS SELECT 2 AS x",
@@ -1016,6 +1016,18 @@ const RACING_CREATES: [(&str, &str); 12] = [
         "ALTER TABLE @n_s RENAME TO @n",
     ),
     ("CREATE SEQUENCE @n", "CREATE TABLE @n (a INT)"),
+    // A table, view or materialized view has a row type, and a composite type is a relation.
+    ("CREATE TABLE @n (a INT)", "CREATE TYPE @n AS ENUM ('y')"),
+    ("CREATE TYPE @n AS ENUM ('y')", "CREATE TABLE @n (a INT)"),
+    ("CREATE VIEW @n AS SELECT 1 AS x", "CREATE DOMAIN @n AS INT"),
+    ("CREATE DOMAIN @n AS INT", "CREATE VIEW @n AS SELECT 1 AS x"),
+    (
+        "CREATE MATERIALIZED VIEW @n AS SELECT 1 AS x",
+        "CREATE TYPE @n AS (a INT)",
+    ),
+    ("CREATE TYPE @n AS (a INT)", "CREATE SEQUENCE @n"),
+    ("CREATE INDEX @n ON mine (a)", "CREATE TYPE @n AS (a INT)"),
+    ("CREATE TYPE @n AS (a INT)", "ALTER TABLE @n_s RENAME TO @n"),
 ];
 
 /// The codes a creator that finds its name taken, or being taken, may get.

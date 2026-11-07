@@ -6429,8 +6429,8 @@ fn key_readings(key: &str) -> Vec<(String, String)> {
     readings
 }
 
-/// Whether the view and sequence catalog key `key` is held: a sequence is filed under it, or a
-/// relation of any schema it reads as (see [`key_readings`]) holds the name. A relation create
+/// Whether the view and sequence catalog key `key` is held: a sequence or a composite type is filed
+/// under it, or a relation of any schema it reads as (see [`key_readings`]) holds the name. A relation create
 /// refuses such a key, so a name chosen for a new relation must avoid it.
 ///
 /// # Errors
@@ -6440,7 +6440,7 @@ pub(super) fn relation_key_taken(
     txn: TxnId,
     key: &str,
 ) -> Result<bool, Error> {
-    if engine.lookup_sequence(key)?.is_some() {
+    if engine.lookup_sequence(key)?.is_some() || composite_defined(engine, txn, key)? {
         return Ok(true);
     }
     for (schema, name) in key_readings(key) {
@@ -6477,30 +6477,47 @@ fn claim_name(
     Ok(())
 }
 
-/// The name `name` must be free in `schema` for a new relation of any kind, and no relation of
+/// The name `name` must be free in `schema` for a new relation of kind `kind`, and no relation of
 /// another schema may be filed under the same key (see [`relation_named`]).
 ///
-/// The name is claimed for the transaction first, and read as last committed: a relation another
-/// transaction created after this one's snapshot holds it as well, and one still being created
-/// holds the claim.
+/// Types live in the default schema and share its namespace with relations: a table, view or
+/// materialized view has a row type, so no type may hold its name, and a composite type is a
+/// relation of its own, so no relation may take its name.
+///
+/// The name is claimed for the transaction first, under the key a type of the name claims too, and
+/// read as last committed: a relation or type another transaction created after this one's
+/// snapshot holds it as well, and one still being created holds the claim.
 ///
 /// # Errors
-/// `42P07` when a table, view, materialized view, sequence or index holds it; `40001` while another
-/// transaction is creating a relation of the name; propagates storage errors.
+/// `42P07` when a table, view, materialized view, sequence, index or composite type holds it;
+/// `42710` when an enum or a domain holds the name of a relation with a row type; `40001` while
+/// another transaction is creating a relation or type of the name; propagates storage errors.
 pub(super) fn require_relation_name_free(
     engine: &dyn StorageEngine,
     txn: TxnId,
     schema: &str,
     name: &str,
+    kind: Relation,
 ) -> Result<(), Error> {
     let key = crate::analyzer::qualified_display(schema, name);
     claim_name(engine, txn, "relation", "", &key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
-    if relation_named(engine, txn, schema, name)?.is_some() {
+    if relation_named(engine, txn, schema, name)?.is_some()
+        || (schema == nusadb_core::PUBLIC_SCHEMA && composite_defined(engine, txn, name)?)
+    {
         return Err(Error::Coded {
             message: format!("relation \"{key}\" already exists"),
             sqlstate: "42P07",
         });
+    }
+    if schema == nusadb_core::PUBLIC_SCHEMA
+        && matches!(
+            kind,
+            Relation::Table | Relation::View | Relation::MaterializedView
+        )
+        && type_exists(engine, txn, name)?
+    {
+        return Err(Error::ObjectExists(format!("type {name:?} already exists")));
     }
     // The catalogs of views, sequences, column defaults and grants file a relation by its key, so
     // a key holds one relation, whichever schema it reads as.
@@ -6617,7 +6634,9 @@ fn run_create_materialized_view(
             return Ok(ExecutionResult::MaterializedViewCreated);
         },
         Some(_) => return Err(Error::TableExists { name: p.name }),
-        None if replaced_owner.is_none() => require_relation_name_free(engine, txn, schema, bare)?,
+        None if replaced_owner.is_none() => {
+            require_relation_name_free(engine, txn, schema, bare, Relation::MaterializedView)?;
+        },
         None => {},
     }
     let def = TableDef {
@@ -6768,7 +6787,7 @@ fn run_create_table_as(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
     }
-    require_relation_name_free(engine, txn, &p.schema, &p.name)?;
+    require_relation_name_free(engine, txn, &p.schema, &p.name, Relation::Table)?;
     let def = TableDef {
         schema: p.schema.clone(),
         name: p.name.clone(),
@@ -6820,7 +6839,7 @@ fn run_create_view(
     if !p.or_replace
         || replace_target_owner(&p.name, schema, Relation::View, engine, txn)?.is_none()
     {
-        require_relation_name_free(engine, txn, schema, bare)?;
+        require_relation_name_free(engine, txn, schema, bare, Relation::View)?;
         ownership::record(
             engine,
             txn,
@@ -7048,26 +7067,47 @@ fn run_create_enum(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     // Enums, composite types and domains share one namespace, as a table's row type does.
-    require_type_name_free(engine, txn, &p.name)?;
+    require_type_name_free(engine, txn, &p.name, false)?;
     let joined = p.labels.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, ENUM_CATALOG, &p.name, &joined)?;
     ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
 }
 
-/// The name `name` must be free for a new type of any kind (enum, composite or domain), and no table
-/// of the default schema may hold it: a table's row type shares the namespace.
+/// The name `name` must be free for a new type of any kind (enum, composite or domain), and no
+/// table, view or materialized view of the default schema may hold it: their row types share the
+/// namespace. A composite type is a relation as well, so no sequence or index may hold its name
+/// either.
 ///
-/// Claimed and read as [`require_relation_name_free`] does.
+/// Claimed under the key a relation of the name claims, and read as last committed, as
+/// [`require_relation_name_free`] does.
 ///
 /// # Errors
-/// `42710` when it is taken; `40001` while another transaction is creating a type of the name;
-/// propagates storage errors.
-fn require_type_name_free(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
-    claim_name(engine, txn, "type", nusadb_core::PUBLIC_SCHEMA, name)?;
+/// `42710` when a type or a relation with a row type holds it; `42P07` when a sequence or an index
+/// holds the name of a composite type; `40001` while another transaction is creating a type or a
+/// relation of the name; propagates storage errors.
+fn require_type_name_free(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    composite: bool,
+) -> Result<(), Error> {
+    claim_name(engine, txn, "relation", "", name)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
-    if type_exists(engine, txn, name)? || engine.lookup_table_as_of(txn, name)?.is_some() {
+    let relation = relation_named(engine, txn, nusadb_core::PUBLIC_SCHEMA, name)?;
+    if type_exists(engine, txn, name)?
+        || matches!(
+            relation,
+            Some(Relation::Table | Relation::View | Relation::MaterializedView)
+        )
+    {
         return Err(Error::ObjectExists(format!("type {name:?} already exists")));
+    }
+    if composite && relation.is_some() {
+        return Err(Error::Coded {
+            message: format!("relation \"{name}\" already exists"),
+            sqlstate: "42P07",
+        });
     }
     Ok(())
 }
@@ -7178,7 +7218,7 @@ fn run_create_composite(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     // Enums, composite types and domains share one namespace, as a table's row type does.
-    require_type_name_free(engine, txn, &p.name)?;
+    require_type_name_free(engine, txn, &p.name, true)?;
     // A field type that is not a built-in must name an existing composite type: the parser lets
     // such a name through because only the catalog knows the user-defined types. The field is
     // resolved one level below the new type, exactly as a later lookup of the new type resolves it,
@@ -7631,7 +7671,7 @@ fn run_create_domain(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     // Enums, composite types and domains share one namespace, as a table's row type does.
-    require_type_name_free(engine, txn, &p.name)?;
+    require_type_name_free(engine, txn, &p.name, false)?;
     // Encode `base_type`, then `not_null`, then each CHECK, separated by the unit separator.
     let mut fields = Vec::with_capacity(2 + p.checks.len());
     fields.push(p.base_type_sql.clone());

@@ -3020,8 +3020,12 @@ relation already holds (`app.t` while the default schema has `"app.t"`, or the o
 refused with `42P07`. An index takes its name in the schema of its table. Index names are also kept
 in one list for the whole database, so two indexes of one name in two schemas are still refused.
 Enum types, composite types and domains share one type namespace as well (`42710` for a name
-taken by any of them or by a table); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another
-kind of type is `42809`.
+taken by any of them); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another kind of type
+is `42809`. Types live in the default schema, where a table, view or materialized view has a row
+type of its own name: a type and one of those relations cannot share a name, whichever is created
+first (`42710`). A composite type is a relation too, so no relation of the default schema may share
+its name (`42P07`). Two sessions creating a relation and a type of one name at once meet as two
+creators of one relation do: the second is refused with `40001` until the first ends.
 A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
 its owner, and a dropped object takes its grants with it.
 

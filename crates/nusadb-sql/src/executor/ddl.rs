@@ -126,7 +126,13 @@ pub(super) fn run_create_table(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.table));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
     }
-    super::require_relation_name_free(engine, txn, &plan.schema, &plan.table)?;
+    super::require_relation_name_free(
+        engine,
+        txn,
+        &plan.schema,
+        &plan.table,
+        super::Relation::Table,
+    )?;
     // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
     // created lazily on the first temp CREATE and reused by later ones. Only mint it when absent — a
     // second `CREATE TEMP TABLE` in the same session must not fail on "schema already exists".
@@ -2826,7 +2832,7 @@ fn create_sequence_named(
         });
     }
     let (schema, name) = super::ownership::relation_of(&def.name);
-    super::require_relation_name_free(engine, txn, schema, name)?;
+    super::require_relation_name_free(engine, txn, schema, name, super::Relation::Sequence)?;
     engine.create_sequence(txn, def)?;
     super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
 }
@@ -2985,7 +2991,13 @@ pub(super) fn run_create_index(
             crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
             return Ok(ExecutionResult::IndexCreated);
         }
-        super::require_relation_name_free(engine, txn, &table.schema, &plan.def.name)?;
+        super::require_relation_name_free(
+            engine,
+            txn,
+            &table.schema,
+            &plan.def.name,
+            super::Relation::Index,
+        )?;
     }
     build_index(&plan.def, engine, txn)?;
     // An index on a partitioned table is built on each of its partitions too.
@@ -3313,7 +3325,7 @@ pub(super) fn run_alter_table(
             old,
         } => {
             let to = format!("{schema}.{name}");
-            super::require_relation_name_free(engine, txn, &schema, &name)?;
+            super::require_relation_name_free(engine, txn, &schema, &name, super::Relation::Table)?;
             refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             // Ownership and grants (table- and column-level): without this the renamed table
