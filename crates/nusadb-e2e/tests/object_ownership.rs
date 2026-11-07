@@ -656,3 +656,19 @@ async fn enums_composites_and_domains_share_one_type_namespace() {
     ok(&mut db.owner, "DROP TYPE co").await;
     ok(&mut db.owner, "DROP TYPE en").await;
 }
+
+#[tokio::test]
+async fn a_dropped_object_takes_its_grants_with_it() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE SEQUENCE sq").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE sq TO alice").await;
+    ok(&mut db.alice, "SELECT nextval('sq')").await;
+    ok(&mut db.owner, "DROP SEQUENCE sq").await;
+    ok(&mut db.owner, "CREATE SEQUENCE sq").await;
+    refused(&mut db.alice, "SELECT nextval('sq')", DENIED).await;
+    ok(&mut db.owner, "CREATE TABLE t (id SERIAL)").await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE t_id_seq TO alice").await;
+    ok(&mut db.owner, "DROP TABLE t").await;
+    ok(&mut db.owner, "CREATE SEQUENCE t_id_seq").await;
+    refused(&mut db.alice, "SELECT nextval('t_id_seq')", DENIED).await;
+}

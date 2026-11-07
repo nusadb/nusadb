@@ -100,6 +100,33 @@ async fn a_revoke_bites_the_next_statement_of_a_session() {
 }
 
 #[tokio::test]
+async fn a_revoke_bites_the_next_statement_of_a_transaction_block() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    ok(&mut db.alice, "BEGIN").await;
+    ok(&mut db.alice, "SELECT nextval('s')").await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM alice").await;
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+    ok(&mut db.alice, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn one_statement_checks_each_use_of_a_sequence_on_its_own() {
+    let mut db = Db::new().await;
+    sequence(&mut db).await;
+    ok(&mut db.owner, "GRANT USAGE ON SEQUENCE s TO alice").await;
+    refused(&mut db.alice, "SELECT nextval('s'), setval('s', 5)", DENIED).await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM alice").await;
+    ok(&mut db.owner, "GRANT UPDATE ON SEQUENCE s TO alice").await;
+    refused(&mut db.alice, "SELECT nextval('s'), currval('s')", DENIED).await;
+    assert_eq!(
+        one(&mut db.alice, "SELECT setval('s', 40) + nextval('s')").await,
+        "81"
+    );
+}
+
+#[tokio::test]
 async fn a_statement_drawing_per_row_is_checked_like_one_drawing_once() {
     let mut db = Db::new().await;
     sequence(&mut db).await;

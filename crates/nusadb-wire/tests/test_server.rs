@@ -2631,16 +2631,36 @@ async fn copy_is_refused_without_the_matching_table_privilege() {
         (conn, handle)
     }
 
-    /// Drain a statement, returning the error message if one arrived.
+    /// Drain a statement, returning the error message if one arrived. A refused `COPY FROM` must
+    /// be refused before the server asks for its data: if it asks, the load is abandoned and the
+    /// outcome says so instead of waiting for a refusal that only comes after an upload.
     async fn outcome(conn: &mut Connection<tokio::io::DuplexStream>, sql: &str) -> Option<String> {
         query(conn, sql).await;
         let mut err = None;
+        let mut asked_for_data = false;
         loop {
             match next(conn).await {
                 BackendMessage::Error { message, .. } => err = Some(message),
+                BackendMessage::CopyInResponse { .. } => {
+                    asked_for_data = true;
+                    conn.write_frame(
+                        &FrontendMessage::CopyFail {
+                            message: "abandoned by the test".to_owned(),
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                },
                 BackendMessage::ReadyForQuery(_) => break,
                 _ => {},
             }
+        }
+        if asked_for_data {
+            return Some(format!(
+                "the server asked for the data of `{sql}` before refusing it"
+            ));
         }
         err
     }
