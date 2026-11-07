@@ -115,6 +115,10 @@ impl Catalog for ViaParent<'_> {
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
         self.inner.lookup_view(name)
     }
+
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_filed_in(key)
+    }
     fn lookup_view_columns(&self, name: &str) -> Result<Vec<String>, Error> {
         self.inner.lookup_view_columns(name)
     }

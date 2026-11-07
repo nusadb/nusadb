@@ -184,6 +184,13 @@ pub trait Catalog {
         let _ = name;
         Ok(None)
     }
+    /// The schema the view filed under the dotted key `key` was created in, when that is recorded.
+    /// A default-schema view may hold a dot in its name (`"app.v"`), and its key then reads like
+    /// `app.v`; this tells the two apart. Default `None`: not known.
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        let _ = key;
+        Ok(None)
+    }
 
     /// The explicit output column names of the non-materialized view `name`, as declared in
     /// `CREATE VIEW name (cols) AS ...`, or an empty list if the view declared none (then the body's

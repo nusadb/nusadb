@@ -4697,6 +4697,19 @@ pub fn catalog_approx_row_count_in(
     engine.approx_row_count(table.id).map_err(Into::into)
 }
 
+/// The schema the view filed under the dotted key `key` was created in, when recorded (see
+/// `Catalog::view_filed_in`).
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn view_filed_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    object_schema::filed_in(engine, txn, object_schema::VIEW, key)
+}
+
 /// The defining SQL of the non-materialized view `name`, read from the view catalog under `txn`'s
 /// snapshot. Used by the analyzer's `Catalog::lookup_view` adapters to inline the view body.
 ///
@@ -5742,6 +5755,10 @@ impl crate::Catalog for ExecCatalog<'_> {
         lookup_view_definition(self.engine, self.txn, name)
     }
 
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        object_schema::filed_in(self.engine, self.txn, object_schema::VIEW, key)
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,
@@ -6025,6 +6042,10 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
         lookup_view_definition(self.engine, self.txn, name)
+    }
+
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        object_schema::filed_in(self.engine, self.txn, object_schema::VIEW, key)
     }
 
     fn has_instead_of_trigger(

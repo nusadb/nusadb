@@ -1003,6 +1003,32 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
     }
 }
 
+/// The sequence key a `nextval`/`currval`/`setval` argument names. `'"app.q"'` names the sequence
+/// whose own name is `app.q`, filed in the default schema under that key; `'app.q'` names sequence
+/// `q` of schema `app`, so a default-schema sequence whose name merely holds that dot is not it.
+fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
+    if let Some(quoted) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        && !quoted.contains('"')
+    {
+        return Ok(quoted.to_owned());
+    }
+    let Some((schema, _)) = text.split_once('.') else {
+        return Ok(text.to_owned());
+    };
+    let Some(txn) = super::eval::exec_txn() else {
+        return Ok(text.to_owned());
+    };
+    let filed = super::object_schema::filed_in(engine, txn, super::object_schema::SEQUENCE, text)?;
+    if filed.is_some_and(|filed| filed != schema) {
+        return Err(Error::ObjectNotFound(format!(
+            "sequence \"{text}\" does not exist"
+        )));
+    }
+    Ok(text.to_owned())
+}
+
 /// Evaluate one sequence built-in against the engine, returning its `INT` result. The first
 /// argument is the sequence name (text); `setval` additionally takes the target value and an
 /// optional `is_called`. Arguments are evaluated against the empty row — a sequence call is only
@@ -1036,6 +1062,7 @@ fn eval_sequence_call(
             )));
         },
     };
+    let name = sequence_key(engine, &name)?;
     let id = engine
         .lookup_sequence(&name)?
         .ok_or_else(|| Error::ObjectNotFound(format!("sequence \"{name}\" does not exist")))?;

@@ -1799,6 +1799,15 @@ pub(super) fn view_lookup_key(
 ) -> Result<Option<String>, Error> {
     if let Some(schema) = schema {
         let key = qualified_display(schema, name);
+        // A dotted key may be a default-schema view whose own name holds the dot: it is not this
+        // schema's.
+        if key.contains('.')
+            && catalog
+                .view_filed_in(&key)?
+                .is_some_and(|filed| filed != schema)
+        {
+            return Ok(None);
+        }
         return Ok(catalog.lookup_view(&key)?.map(|_| key));
     }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
@@ -3153,6 +3162,10 @@ impl Catalog for CteCatalog<'_> {
 
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
         self.inner.lookup_view(name)
+    }
+
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_filed_in(key)
     }
 
     fn lookup_view_columns(&self, name: &str) -> Result<Vec<String>, Error> {

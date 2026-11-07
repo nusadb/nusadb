@@ -3001,6 +3001,9 @@ a name another relation holds is refused with `42P07`, whoever owns it. A `SERIA
 whose sequence name (`table_column_seq`) is taken gets the first free name with a number appended
 (`table_column_seq1`). `DROP VIEW` drops only a view and `DROP MATERIALIZED VIEW` only a materialized
 view; either named on a relation of another kind is refused with `42809`, even with `IF EXISTS`.
+A view or sequence of the default schema whose own name holds a dot (`CREATE VIEW "app.v"`) is
+reached by that quoted name (`"app.v"`, `nextval('"app.v"')`); `app.v` and `nextval('app.v')` name
+an object of schema `app` and never reach it.
 Enum types, composite types and domains share one type namespace as well (`42710` for a name
 taken by any of them or by a table); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another
 kind of type is `42809`.

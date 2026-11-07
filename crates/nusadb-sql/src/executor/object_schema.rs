@@ -109,6 +109,25 @@ pub(super) fn schema_of<'a>(
         .map(String::as_str)
 }
 
+/// The schema the `kind` object filed under the dotted key `key` was created in, when recorded.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn filed_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: &str,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    if !key.contains('.') {
+        return Ok(None);
+    }
+    Ok(rows(engine, txn)?
+        .into_iter()
+        .find(|(_, k, name, _)| k == kind && name == key)
+        .map(|(_, _, _, schema)| schema))
+}
+
 /// Record that the `kind` object filed as `key` was created in `schema`. A key without a dot
 /// needs no row; any earlier row for the key is replaced.
 ///

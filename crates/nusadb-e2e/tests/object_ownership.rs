@@ -829,3 +829,38 @@ async fn an_object_from_an_earlier_release_gets_an_owner_from_a_superuser() {
     .await;
     refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
 }
+
+#[tokio::test]
+async fn a_name_with_a_dot_is_never_read_as_another_schemas_object() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
+    ok(
+        &mut db.alice,
+        "CREATE VIEW \"app.planted\" AS SELECT 666 AS x",
+    )
+    .await;
+    ok(&mut db.alice, "CREATE SEQUENCE \"app.pq\"").await;
+    refused(&mut db.root, "SELECT * FROM app.planted", "42P01").await;
+    refused(
+        &mut db.root,
+        "GRANT SELECT ON app.planted TO owner",
+        "42P01",
+    )
+    .await;
+    assert!(run(&mut db.root, "SELECT nextval('app.pq')").await.is_err());
+    // The dotted names still reach the objects that hold them.
+    assert_eq!(
+        one(&mut db.alice, "SELECT x FROM \"app.planted\"").await,
+        "666"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT nextval('\"app.pq\"')").await,
+        "1"
+    );
+    // And a real object of the schema is found as before.
+    ok(&mut db.root, "CREATE VIEW app.real AS SELECT 1 AS y").await;
+    ok(&mut db.root, "CREATE SEQUENCE app.rq").await;
+    assert_eq!(one(&mut db.root, "SELECT y FROM app.real").await, "1");
+    assert_eq!(one(&mut db.root, "SELECT nextval('app.rq')").await, "1");
+}

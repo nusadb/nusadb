@@ -82,7 +82,7 @@ pub use executor::{
     reindex_in_block, release_advisory_locks, repair_misfiled_column_defaults, resolve_copy_table,
     rls_table_enabled, set_maintenance_work_mem, set_spill_config, set_spill_encryption,
     set_work_mem, show_session_variable, stamp_transaction_start, statement_tz_offset_secs,
-    view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.

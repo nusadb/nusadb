@@ -5943,6 +5943,10 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::lookup_view_definition(self.engine, self.txn, name)
     }
 
+    fn view_filed_in(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        nusadb_sql::view_filed_in(self.engine, self.txn, key)
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,
