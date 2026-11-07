@@ -51,24 +51,6 @@ pub(super) fn require_as(
     )))
 }
 
-/// The session must be a superuser, to `action`.
-///
-/// # Errors
-/// [`Error::PermissionDenied`] when it is not; propagates storage errors.
-pub(super) fn require_superuser(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    action: &str,
-) -> Result<(), Error> {
-    let session = ResolvedSession::resolve(engine, txn, &session_ctx::current_user())?;
-    if session.is_superuser() {
-        return Ok(());
-    }
-    Err(Error::PermissionDenied(format!(
-        "must be a superuser to {action}"
-    )))
-}
-
 /// The `(schema, name)` of a view or materialized view from its catalog key, which is bare in the
 /// default schema.
 pub(super) fn relation_of(key: &str) -> (&str, &str) {

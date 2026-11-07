@@ -2962,6 +2962,11 @@ every column of `t`, and needs `SELECT` on each of them wherever a statement rea
 row-level security policy reads need no `SELECT`. The bootstrap superuser `nusadb-root` bypasses
 every check.
 
+A `GRANT` or `REVOKE` naming a table, view or sequence that does not exist is refused with `42P01`,
+whoever runs it, and `ALL TABLES IN SCHEMA` or `ALL SEQUENCES IN SCHEMA` naming a schema that does
+not exist with `3F000`. An index of a system catalog (`nusadb_*`) cannot be dropped, by a superuser
+either (`42501`).
+
 Creating a table, view, materialized view, sequence, function, procedure, type or domain needs
 `CREATE` on the schema it lands in. A schema's owner (the role that created it) always has it, and
 other roles need a grant. Functions, procedures, types, domains and materialized views always live

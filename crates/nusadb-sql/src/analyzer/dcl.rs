@@ -384,6 +384,12 @@ fn check_may_grant(
         return Ok(());
     };
     for object in objects {
+        match object.kind {
+            // A sequence's existence is checked at execution, before its grants.
+            ObjectKind::Sequence => continue,
+            ObjectKind::Table => require_grant_relation(catalog, &object.name)?,
+            _ => {},
+        }
         let wanted = privileges
             .cloned()
             .unwrap_or_else(|| Privilege::all_for(object.kind));
@@ -403,6 +409,25 @@ fn check_may_grant(
         }
     }
     Ok(())
+}
+
+/// A table, view or materialized view a `GRANT` or `REVOKE` names must exist, whoever runs it: no
+/// row is written for a name nothing holds, which a relation created later would pick up.
+fn require_grant_relation(catalog: &dyn Catalog, canonical: &str) -> Result<(), Error> {
+    let (schema, name) = match super::split_qualified(canonical) {
+        (Some(schema), name) => (Some(schema), name),
+        (None, name) => (None, name),
+    };
+    let found = match schema {
+        Some(schema) => catalog.lookup_table_in(schema, name)?.is_some(),
+        None => catalog.lookup_table(name)?.is_some(),
+    } || super::select::view_lookup_key(schema, name, catalog)?.is_some();
+    if found {
+        return Ok(());
+    }
+    Err(Error::TableNotFound {
+        name: canonical.to_owned(),
+    })
 }
 
 /// Resolve a `GRANT`/`REVOKE` target's canonical (`schema.table` or bare) name to its table schema.

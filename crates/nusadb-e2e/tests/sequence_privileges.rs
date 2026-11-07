@@ -450,3 +450,47 @@ async fn a_sequence_newer_than_the_snapshot_is_still_closed() {
     assert_eq!(one(&mut db.owner, "SELECT nextval('newq')").await, "2");
     ok(&mut db.owner, "COMMIT").await;
 }
+
+#[tokio::test]
+async fn a_grant_names_objects_that_exist() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    for conn in [&mut db.root, &mut db.alice] {
+        for sql in [
+            "GRANT ALL ON SEQUENCE nosuch TO owner",
+            "GRANT USAGE ON SEQUENCE app.nosuch TO owner",
+            "REVOKE USAGE ON SEQUENCE nosuch FROM owner",
+            "GRANT SELECT ON TABLE nosuch TO owner",
+            "REVOKE SELECT ON TABLE nosuch FROM owner",
+        ] {
+            refused(conn, sql, "42P01").await;
+        }
+        for sql in [
+            "GRANT USAGE ON SEQUENCE nosuch.q TO owner",
+            "GRANT USAGE ON ALL SEQUENCES IN SCHEMA nosuch TO owner",
+            "REVOKE USAGE ON ALL SEQUENCES IN SCHEMA nosuch FROM owner",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA nosuch TO owner",
+        ] {
+            refused(conn, sql, "3F000").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_sequences_in_a_schema_reaches_a_column_sequence_an_earlier_release_filed() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "CREATE TABLE app.t (id SERIAL)").await;
+    // An earlier release recorded no schema for the sequence of a column.
+    ok(
+        &mut db.root,
+        "DELETE FROM nusadb_object_schemas WHERE name = 'app.t_id_seq'",
+    )
+    .await;
+    ok(
+        &mut db.root,
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA app TO alice",
+    )
+    .await;
+    ok(&mut db.alice, "SELECT nextval('app.t_id_seq')").await;
+}

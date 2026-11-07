@@ -636,7 +636,7 @@ fn resolve(
             if engine.lookup_sequence(seq)?.is_none() {
                 return Err(Error::SequenceNotFound { name: seq.clone() });
             }
-            // A sequence records no owner, so it reads as the bootstrap superuser's.
+            // Its owner, or the bootstrap superuser for one an earlier release created.
             require_owner(engine, txn, &session, crate::ast::ObjectKind::Sequence, seq)?;
             key
         },

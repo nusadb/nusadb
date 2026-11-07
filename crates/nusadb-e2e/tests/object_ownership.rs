@@ -456,6 +456,8 @@ async fn an_index_of_a_system_catalog_is_out_of_reach() {
     let mut db = Db::new().await;
     ok(&mut db.root, "COMMENT ON SCHEMA public IS 'x'").await;
     refused(&mut db.alice, "DROP INDEX nusadb_comments_owner", DENIED).await;
+    refused(&mut db.root, "DROP INDEX nusadb_comments_owner", DENIED).await;
+    ok(&mut db.root, "COMMENT ON SCHEMA public IS 'y'").await;
 }
 
 #[tokio::test]

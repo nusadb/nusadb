@@ -2637,7 +2637,25 @@ pub(super) fn schema_sequences(
     txn: TxnId,
     schema: &str,
 ) -> Result<Vec<String>, Error> {
-    Ok(schema_members(engine, txn, schema)?.sequences)
+    let mut sequences = schema_members(engine, txn, schema)?.sequences;
+    // A column's sequence is in its table's schema, which an earlier release did not record for
+    // the sequence itself.
+    for (table_schema, table) in engine.list_tables_qualified_as_of(txn)? {
+        if table_schema != schema {
+            continue;
+        }
+        let key = super::coldefault::catalog_key(&table_schema, &table);
+        for (_, sql) in super::coldefault::load_defaults(&key, engine, txn)? {
+            if let Some(seq) = super::coldefault::serial_sequence(&sql)
+                && engine.lookup_sequence(seq)?.is_some()
+            {
+                sequences.push(seq.to_owned());
+            }
+        }
+    }
+    sequences.sort();
+    sequences.dedup();
+    Ok(sequences)
 }
 
 /// How many times `DROP SCHEMA ... CASCADE` lists the schema again for members another session
@@ -3006,9 +3024,12 @@ pub(super) fn run_drop_index(
         super::ownership::require_relation(engine, txn, schema, name, "drop an index on")?;
     }
     if let Some(id) = engine.lookup_index(&plan.name)? {
-        // An index with no user table behind it is a system catalog's.
+        // An index with no user table behind it is a system catalog's, which nobody drops.
         if owners.is_empty() {
-            super::ownership::require_superuser(engine, txn, "drop a system index")?;
+            return Err(Error::PermissionDenied(format!(
+                "index \"{}\" belongs to a system catalog and cannot be dropped",
+                plan.name
+            )));
         }
         // An index on a partitioned table takes its partitions' indexes with it, and a partition's
         // index stays while the partitioned table's index needs it.

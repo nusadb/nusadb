@@ -39,8 +39,9 @@ fn expand_targets(
         GrantTargetsPlan::Objects(objects) => {
             objects.iter().map(|o| (o.kind, o.name.clone())).collect()
         },
-        GrantTargetsPlan::AllTablesInSchemas(schemas) => engine
-            .list_tables_qualified_as_of(txn)?
+        GrantTargetsPlan::AllTablesInSchemas(schemas) => {
+            require_schemas(schemas, engine)?;
+            engine.list_tables_qualified_as_of(txn)?
             .into_iter()
             .filter(|(schema, _)| schemas.contains(schema))
             // The privilege catalogs are themselves tables. Handing them out under `ALL TABLES IN
@@ -48,8 +49,10 @@ fn expand_targets(
             // included in a wildcard expansion.
             .filter(|(_, name)| !is_access_control_catalog(name))
             .map(|(schema, name)| (ObjectKind::Table, format!("{schema}.{name}")))
-            .collect(),
+            .collect()
+        },
         GrantTargetsPlan::AllSequencesInSchemas(schemas) => {
+            require_schemas(schemas, engine)?;
             let mut objects = Vec::new();
             for schema in schemas {
                 for name in super::ddl::schema_sequences(engine, txn, schema)? {
@@ -61,6 +64,23 @@ fn expand_targets(
     })
 }
 
+/// Whether `schema` exists; the default schema always does.
+fn schema_exists(schema: &str, engine: &dyn StorageEngine) -> Result<bool, Error> {
+    Ok(schema == nusadb_core::PUBLIC_SCHEMA || engine.lookup_schema(schema)?.is_some())
+}
+
+/// Each schema an `ALL ... IN SCHEMA` names must exist.
+fn require_schemas(schemas: &[String], engine: &dyn StorageEngine) -> Result<(), Error> {
+    for schema in schemas {
+        if !schema_exists(schema, engine)? {
+            return Err(Error::SchemaNotFound {
+                name: schema.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A sequence a `GRANT` or `REVOKE` names must exist: no row is written for a name nothing holds.
 fn require_sequence_exists(
     kind: ObjectKind,
@@ -68,6 +88,13 @@ fn require_sequence_exists(
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
     if kind == ObjectKind::Sequence && engine.lookup_sequence(object)?.is_none() {
+        if let (Some(schema), _) = crate::analyzer::split_qualified(object)
+            && !schema_exists(schema, engine)?
+        {
+            return Err(Error::SchemaNotFound {
+                name: schema.to_owned(),
+            });
+        }
         return Err(Error::Coded {
             message: format!("sequence \"{object}\" does not exist"),
             sqlstate: "42P01",
