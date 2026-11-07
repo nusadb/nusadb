@@ -1325,6 +1325,64 @@ async fn privileges_are_read_as_last_committed_whatever_the_snapshot() {
     }
 }
 
+/// `IF NOT EXISTS` finds a relation committed after the transaction's snapshot, as the create
+/// without it does, and skips instead of failing.
+#[tokio::test]
+async fn if_not_exists_skips_a_relation_newer_than_the_snapshot() {
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut db = Db::new().await;
+        ok(&mut db.owner, "CREATE TABLE base (a INT)").await;
+        ok(&mut db.owner, &format!("BEGIN ISOLATION LEVEL {isolation}")).await;
+        ok(&mut db.owner, "SELECT count(*) FROM base").await;
+        for sql in [
+            "CREATE VIEW v2 AS SELECT 1 AS x",
+            "CREATE TABLE t2 (a INT)",
+            "CREATE SEQUENCE s2",
+            "CREATE INDEX i2 ON base (a)",
+            "CREATE MATERIALIZED VIEW m2 AS SELECT 1 AS x",
+            "CREATE VIEW vt AS SELECT 1 AS x",
+            "CREATE VIEW vs AS SELECT 1 AS x",
+            "CREATE VIEW vi AS SELECT 1 AS x",
+            "CREATE VIEW vm AS SELECT 1 AS x",
+        ] {
+            ok(&mut db.root, sql).await;
+        }
+        for sql in [
+            "CREATE VIEW IF NOT EXISTS v2 AS SELECT 2 AS x",
+            "CREATE TABLE IF NOT EXISTS t2 (b INT)",
+            "CREATE SEQUENCE IF NOT EXISTS s2",
+            "CREATE INDEX IF NOT EXISTS i2 ON base (a)",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS m2 AS SELECT 2 AS x",
+            "CREATE TABLE IF NOT EXISTS vt (a INT)",
+            "CREATE SEQUENCE IF NOT EXISTS vs",
+            "CREATE INDEX IF NOT EXISTS vi ON base (a)",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS vm AS SELECT 2 AS x",
+            "CREATE TABLE IF NOT EXISTS vc AS SELECT 1 AS x",
+        ] {
+            if sql.contains(" vc ") {
+                ok(&mut db.root, "CREATE VIEW vc AS SELECT 1 AS x").await;
+            }
+            ok(&mut db.owner, sql).await;
+        }
+        ok(&mut db.owner, "ROLLBACK").await;
+        assert_eq!(
+            one(&mut db.root, "SELECT x FROM v2").await,
+            "1",
+            "{isolation}"
+        );
+        assert_eq!(
+            one(&mut db.root, "SELECT x FROM m2").await,
+            "1",
+            "{isolation}"
+        );
+        assert_eq!(
+            one(&mut db.root, "SELECT x FROM vt").await,
+            "1",
+            "{isolation}"
+        );
+    }
+}
+
 /// A role granted or taken back after a transaction's snapshot counts from the next statement, as
 /// the grants on objects do.
 #[tokio::test]

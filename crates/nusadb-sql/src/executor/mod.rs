@@ -6521,6 +6521,26 @@ pub(super) fn require_relation_name_free(
     Ok(())
 }
 
+/// Whether a relation holds `name` in `schema`, for `IF NOT EXISTS`: read as the create without it
+/// reads, so a relation it would refuse makes the statement a no-op instead.
+///
+/// The name is claimed first and then read as last committed: a relation another transaction
+/// committed after this one's snapshot holds it, and one still being created holds the claim.
+///
+/// # Errors
+/// `40001` while another transaction is creating a relation of the name; propagates storage errors.
+pub(super) fn relation_name_held(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    let key = crate::analyzer::qualified_display(schema, name);
+    claim_name(engine, txn, "relation", "", &key)?;
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    Ok(relation_named(engine, txn, schema, name)?.is_some())
+}
+
 /// What `CREATE OR REPLACE` of a `kind` relation finds under the catalog key `name`. Returns the
 /// owner of the object it replaces, or `None` when the name is free.
 ///
@@ -6579,7 +6599,7 @@ fn run_create_materialized_view(
     // the view (reads resolve tables before views).
     // A materialized view is the default schema's, whatever its name holds.
     let (schema, bare) = (nusadb_core::PUBLIC_SCHEMA, p.name.as_str());
-    if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
+    if p.if_not_exists && relation_name_held(engine, txn, schema, bare)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewCreated);
     }
@@ -6744,7 +6764,7 @@ fn run_create_table_as(
             name: crate::analyzer::qualified_display(&p.schema, &p.name),
         });
     }
-    if p.if_not_exists && relation_named(engine, txn, &p.schema, &p.name)?.is_some() {
+    if p.if_not_exists && relation_name_held(engine, txn, &p.schema, &p.name)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
     }
@@ -6790,10 +6810,10 @@ fn run_create_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    // IF NOT EXISTS: re-checked here under the statement's own snapshot (the analyzer skipped
-    // its clash error) — an existing view or table of the name makes this a no-op.
+    // IF NOT EXISTS: re-checked here as last committed (the analyzer skipped its clash error): an
+    // existing relation of the name makes this a no-op.
     let (schema, bare) = ownership::relation_in(&p.schema, &p.name);
-    if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
+    if p.if_not_exists && relation_name_held(engine, txn, schema, bare)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);
     }

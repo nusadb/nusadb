@@ -122,9 +122,7 @@ pub(super) fn run_create_table(
         });
     }
     // A view, a sequence or an index of the name holds it as surely as a table does.
-    if plan.if_not_exists
-        && super::relation_named(engine, txn, &plan.schema, &plan.table)?.is_some()
-    {
+    if plan.if_not_exists && super::relation_name_held(engine, txn, &plan.schema, &plan.table)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.table));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
     }
@@ -2839,7 +2837,7 @@ pub(super) fn run_create_sequence(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let (schema, name) = super::ownership::relation_of(&plan.def.name);
-    if plan.if_not_exists && super::relation_named(engine, txn, schema, name)?.is_some() {
+    if plan.if_not_exists && super::relation_name_held(engine, txn, schema, name)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
         return Ok(ExecutionResult::SequenceCreated);
     }
@@ -2982,7 +2980,7 @@ pub(super) fn run_create_index(
     // An index takes its name in its table's schema, where a table, view or sequence may hold it.
     if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
         if plan.if_not_exists
-            && super::relation_named(engine, txn, &table.schema, &plan.def.name)?.is_some()
+            && super::relation_name_held(engine, txn, &table.schema, &plan.def.name)?
         {
             crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
             return Ok(ExecutionResult::IndexCreated);
