@@ -535,3 +535,40 @@ async fn a_dropped_sequence_leaves_the_record_of_earlier_releases() {
     ok(&mut db.alice, "ROLLBACK").await;
     refused(&mut db.alice, "SELECT nextval('old')", DENIED).await;
 }
+
+#[tokio::test]
+async fn a_schema_wide_grant_replaces_the_grants_it_repeats() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE a (id SERIAL)",
+        "CREATE TABLE b (id SERIAL)",
+        "CREATE SEQUENCE c",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let count = "SELECT count(*) FROM nusadb_privileges WHERE grantee = 'alice' AND object NOT LIKE 'public.nusadb%'";
+    for _ in 0..2 {
+        ok(
+            &mut db.root,
+            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO alice",
+        )
+        .await;
+        ok(
+            &mut db.root,
+            "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO alice",
+        )
+        .await;
+        ok(&mut db.root, "GRANT SELECT ON a, a, b TO alice").await;
+    }
+    assert_eq!(one(&mut db.root, count).await, "5");
+    // A repeat with the grant option upgrades the row in place.
+    ok(
+        &mut db.root,
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO alice WITH GRANT OPTION",
+    )
+    .await;
+    assert_eq!(one(&mut db.root, count).await, "5");
+    ok(&mut db.alice, "GRANT USAGE ON SEQUENCE c TO owner").await;
+    ok(&mut db.owner, "SELECT nextval('c')").await;
+    refused(&mut db.alice, "GRANT SELECT ON a TO owner", DENIED).await;
+}

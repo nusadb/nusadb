@@ -130,6 +130,9 @@ pub(super) fn run_grant(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
+    // The table-wide grants are recorded together once every object is checked: one pass over the
+    // privilege catalog for the whole statement, however many objects it reaches.
+    let mut granted = Vec::new();
     for (kind, object) in expand_targets(&plan.targets, engine, txn)? {
         require_sequence_exists(kind, &object, engine)?;
         let wanted = plan
@@ -151,18 +154,14 @@ pub(super) fn run_grant(
                 )));
             }
             for grantee in &plan.grantees {
-                rbac::insert_grant(
-                    engine,
-                    txn,
-                    &GrantRecord {
-                        grantee: grantee.clone(),
-                        kind,
-                        object: object.clone(),
-                        privilege,
-                        grantor: actor.clone(),
-                        grantable: plan.with_grant_option,
-                    },
-                )?;
+                granted.push(GrantRecord {
+                    grantee: grantee.clone(),
+                    kind,
+                    object: object.clone(),
+                    privilege,
+                    grantor: actor.clone(),
+                    grantable: plan.with_grant_option,
+                });
                 // Granting a built-in `PUBLIC` privilege back to `PUBLIC` lifts an earlier revoke.
                 if *grantee == Grantee::Public {
                     rbac::set_builtin_grant_revoked(engine, txn, kind, &object, privilege, false)?;
@@ -205,6 +204,7 @@ pub(super) fn run_grant(
             }
         }
     }
+    rbac::insert_grants(engine, txn, &granted)?;
     Ok(ExecutionResult::Granted)
 }
 

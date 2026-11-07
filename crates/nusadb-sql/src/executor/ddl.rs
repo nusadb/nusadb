@@ -2639,18 +2639,16 @@ pub(super) fn schema_sequences(
 ) -> Result<Vec<String>, Error> {
     let mut sequences = schema_members(engine, txn, schema)?.sequences;
     // A column's sequence is in its table's schema, which an earlier release did not record for
-    // the sequence itself.
-    for (table_schema, table) in engine.list_tables_qualified_as_of(txn)? {
-        if table_schema != schema {
-            continue;
-        }
-        let key = super::coldefault::catalog_key(&table_schema, &table);
-        for (_, sql) in super::coldefault::load_defaults(&key, engine, txn)? {
-            if let Some(seq) = super::coldefault::serial_sequence(&sql)
-                && engine.lookup_sequence(seq)?.is_some()
-            {
-                sequences.push(seq.to_owned());
-            }
+    // the sequence itself. The defaults are read in one pass, not once per table.
+    let tables: std::collections::HashSet<String> = engine
+        .list_tables_qualified_as_of(txn)?
+        .into_iter()
+        .filter(|(table_schema, _)| table_schema == schema)
+        .map(|(table_schema, table)| super::coldefault::catalog_key(&table_schema, &table))
+        .collect();
+    for (table, seq) in super::coldefault::all_serial_defaults(engine, txn)? {
+        if tables.contains(&table) && engine.lookup_sequence(&seq)?.is_some() {
+            sequences.push(seq);
         }
     }
     sequences.sort();

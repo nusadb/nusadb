@@ -1389,6 +1389,67 @@ pub fn insert_grant(
     Ok(())
 }
 
+/// [`insert_grant`] for many grants at once.
+///
+/// The privilege catalog is read once for all of them rather than once per grant: how a statement
+/// granting on every table or sequence of a schema records its rows.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn insert_grants(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    grants: &[GrantRecord],
+) -> Result<(), Error> {
+    if grants.is_empty() {
+        return Ok(());
+    }
+    let key = |g: &GrantRecord| {
+        (
+            g.grantee.as_str().to_owned(),
+            g.kind.as_str().to_owned(),
+            g.object.clone(),
+            g.privilege.as_str().to_owned(),
+        )
+    };
+    let mut fresh = HashMap::new();
+    for grant in grants {
+        fresh.insert(key(grant), grant);
+    }
+    let cat = ensure_privilege_catalog(engine, txn)?;
+    let mut victims = Vec::new();
+    let mut scan = engine.scan(txn, cat)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [
+            ast::Value::Text(g),
+            ast::Value::Text(k),
+            ast::Value::Text(o),
+            ast::Value::Text(p),
+            ..,
+        ] = row::decode(&bytes, &PRIVILEGE_SCHEMA)?.as_slice()
+            && fresh.contains_key(&(g.clone(), k.clone(), o.clone(), p.clone()))
+        {
+            victims.push(tid);
+        }
+    }
+    drop(scan);
+    for tid in victims {
+        engine.delete(txn, cat, tid)?;
+    }
+    for grant in fresh.into_values() {
+        let row = [
+            ast::Value::Text(grant.grantee.as_str().to_owned()),
+            ast::Value::Text(grant.kind.as_str().to_owned()),
+            ast::Value::Text(grant.object.clone()),
+            ast::Value::Text(grant.privilege.as_str().to_owned()),
+            ast::Value::Text(grant.grantor.clone()),
+            ast::Value::Text(flag(grant.grantable)),
+        ];
+        engine.insert(txn, cat, &row::encode(&row, &PRIVILEGE_SCHEMA)?)?;
+    }
+    Ok(())
+}
+
 /// Remove grants matching `grantee`/`kind`/`object`, and `privilege` when given (`None` removes
 /// every privilege on the object). Reports how many rows went.
 ///

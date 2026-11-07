@@ -540,6 +540,32 @@ pub(super) fn drop_defaults_and_sequences(
 ///
 /// # Errors
 /// Propagates storage errors.
+/// Every `(table catalog key, sequence)` a `SERIAL` or identity column draws from, in one pass over
+/// the defaults catalog.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn all_serial_defaults(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String)>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let (Some(ast::Value::Text(table)), Some(ast::Value::Text(sql))) =
+            (row.first(), row.get(2))
+            && let Some(seq) = serial_sequence(sql)
+        {
+            out.push((table.clone(), seq.to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn all_column_sequences(
     engine: &dyn StorageEngine,
     txn: TxnId,
