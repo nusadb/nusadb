@@ -140,6 +140,7 @@ pub fn reindex_in_block() -> Error {
     }
 }
 pub use coldefault::{AmbiguousDefault, DefaultRepair, repair_misfiled_column_defaults};
+mod alter_owner;
 mod char_canon;
 mod column_deps;
 mod comment;
@@ -351,6 +352,8 @@ pub enum ExecutionResult {
     SequenceCreated,
     /// `ALTER SEQUENCE` succeeded (or `IF EXISTS` made it a no-op).
     SequenceAltered,
+    /// `ALTER <kind> ... OWNER TO` succeeded (or `IF EXISTS` made it a no-op).
+    OwnerChanged(ast::OwnedKind),
     /// `DROP SEQUENCE` succeeded (or `IF EXISTS` made it a no-op).
     SequenceDropped,
     /// `CREATE INDEX` succeeded (or `IF NOT EXISTS` made it a no-op).
@@ -3266,6 +3269,7 @@ fn dispatch_plan(
         PhysicalPlan::CreateComposite(p) => run_create_composite(&p, engine, txn),
         PhysicalPlan::CreateDomain(p) => run_create_domain(&p, engine, txn),
         PhysicalPlan::DropDomain(p) => run_drop_domain(&p, engine, txn),
+        PhysicalPlan::AlterOwner(p) => alter_owner::run_alter_owner(&p, engine, txn),
         PhysicalPlan::CreateTrigger(p) => trigger::run_create_trigger(&p, engine, txn),
         PhysicalPlan::InsteadOfDml(p) => dml::run_instead_of_dml(&p, engine, txn),
         PhysicalPlan::DropTrigger(p) => trigger::run_drop_trigger(&p, engine, txn),
@@ -3753,6 +3757,11 @@ fn format_plan(
         PhysicalPlan::CreateComposite(p) => vec![format!("{indent}CreateComposite: {}", p.name)],
         PhysicalPlan::CreateDomain(p) => vec![format!("{indent}CreateDomain: {}", p.name)],
         PhysicalPlan::DropDomain(p) => vec![format!("{indent}DropDomain: {}", p.name)],
+        PhysicalPlan::AlterOwner(p) => vec![format!(
+            "{indent}AlterOwner: {} {}",
+            p.kind.keyword(),
+            p.name
+        )],
         PhysicalPlan::CreateTrigger(p) => {
             vec![format!("{indent}CreateTrigger: {} ON {}", p.name, p.table)]
         },

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use nusadb_core::{IsolationLevel, StorageEngine, TableSchema, TxnId};
-use nusadb_sql::ast::Value;
+use nusadb_sql::ast::{OwnedKind, Value};
 use nusadb_sql::executor::deferred;
 use nusadb_sql::{
     Catalog, ExecutionResult, INTERNAL_ERROR, IndexInfo, RowSink, RowsCommand, StreamOutcome,
@@ -6565,6 +6565,18 @@ fn command_tag(result: &ExecutionResult) -> String {
         ExecutionResult::ExtensionCreated => "CREATE EXTENSION".to_owned(),
         ExecutionResult::SequenceCreated => "CREATE SEQUENCE".to_owned(),
         ExecutionResult::SequenceAltered => "ALTER SEQUENCE".to_owned(),
+        ExecutionResult::OwnerChanged(kind) => match kind {
+            OwnedKind::Table => "ALTER TABLE",
+            OwnedKind::View => "ALTER VIEW",
+            OwnedKind::MaterializedView => "ALTER MATERIALIZED VIEW",
+            OwnedKind::Sequence => "ALTER SEQUENCE",
+            OwnedKind::Function => "ALTER FUNCTION",
+            OwnedKind::Procedure => "ALTER PROCEDURE",
+            OwnedKind::Type => "ALTER TYPE",
+            OwnedKind::Domain => "ALTER DOMAIN",
+            OwnedKind::Schema => "ALTER SCHEMA",
+        }
+        .to_owned(),
         ExecutionResult::SequenceDropped => "DROP SEQUENCE".to_owned(),
         ExecutionResult::IndexCreated => "CREATE INDEX".to_owned(),
         ExecutionResult::IndexDropped => "DROP INDEX".to_owned(),

@@ -342,6 +342,9 @@ The tag is a human-readable completion string. Known forms (1.0):
 | `VACUUM` / `ANALYZE` / `COMMENT` | `VACUUM` / `ANALYZE` / `COMMENT` |
 | `REINDEX` / `CHECKPOINT` | `REINDEX` / `CHECKPOINT` |
 | `CLUSTER` (accepted, no-op) | `CLUSTER` |
+| `ALTER VIEW` / `ALTER MATERIALIZED VIEW` ... `OWNER TO` | `ALTER VIEW` / `ALTER MATERIALIZED VIEW` |
+| `ALTER FUNCTION` / `ALTER PROCEDURE` ... `OWNER TO` | `ALTER FUNCTION` / `ALTER PROCEDURE` |
+| `ALTER TYPE` / `ALTER DOMAIN` / `ALTER SCHEMA` ... `OWNER TO` | `ALTER TYPE` / `ALTER DOMAIN` / `ALTER SCHEMA` |
 
 A statement with `RETURNING` still reports its own action, not `SELECT`: an
 `INSERT ... RETURNING` streams the returned rows and completes with `INSERT <n>` (and likewise

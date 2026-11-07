@@ -60,6 +60,7 @@ pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
         LogicalPlan::CreateComposite(p) => PhysicalPlan::CreateComposite(p),
         LogicalPlan::CreateDomain(p) => PhysicalPlan::CreateDomain(p),
         LogicalPlan::DropDomain(p) => PhysicalPlan::DropDomain(p),
+        LogicalPlan::AlterOwner(p) => PhysicalPlan::AlterOwner(p),
         LogicalPlan::CreateTrigger(p) => PhysicalPlan::CreateTrigger(p),
         LogicalPlan::InsteadOfDml(p) => PhysicalPlan::InsteadOfDml(p),
         LogicalPlan::DropTrigger(p) => PhysicalPlan::DropTrigger(p),

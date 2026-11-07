@@ -728,3 +728,37 @@ pub(super) fn analyze_set_role(
     }
     Ok(SetRolePlan { role: s.role })
 }
+
+/// Resolve `ALTER <kind> name OWNER TO role`: a relation named without a schema is found along the
+/// `search_path` as a reference to it would be (a sequence in the current schema, as `ALTER
+/// SEQUENCE` finds it). Whether the object exists, and whether the session may give it away, is
+/// decided at execution.
+pub(super) fn analyze_alter_owner(
+    ao: ast::AlterOwner,
+    catalog: &dyn Catalog,
+) -> Result<crate::planner::AlterOwnerPlan, Error> {
+    let schema = match (ao.kind, ao.schema) {
+        (_, Some(schema)) => schema,
+        (ast::OwnedKind::Sequence, None) => catalog.current_schema(),
+        (ast::OwnedKind::Table | ast::OwnedKind::View | ast::OwnedKind::MaterializedView, None) => {
+            if let Some(table) = catalog.lookup_table(&ao.name)? {
+                table.schema
+            } else if let Some(key) = super::select::view_lookup_key(None, &ao.name, catalog)? {
+                super::split_qualified(&key)
+                    .0
+                    .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+                    .to_owned()
+            } else {
+                catalog.current_schema()
+            }
+        },
+        (_, None) => nusadb_core::PUBLIC_SCHEMA.to_owned(),
+    };
+    Ok(crate::planner::AlterOwnerPlan {
+        kind: ao.kind,
+        schema,
+        name: ao.name,
+        if_exists: ao.if_exists,
+        new_owner: ao.new_owner,
+    })
+}

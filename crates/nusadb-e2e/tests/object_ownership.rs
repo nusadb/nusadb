@@ -674,3 +674,158 @@ async fn a_dropped_object_takes_its_grants_with_it() {
     ok(&mut db.owner, "CREATE SEQUENCE t_id_seq").await;
     refused(&mut db.alice, "SELECT nextval('t_id_seq')", DENIED).await;
 }
+
+#[tokio::test]
+async fn alter_owner_needs_the_owner_a_membership_and_create_on_the_schema() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE t (id SERIAL, a INT)",
+        "CREATE INDEX ti ON t (a)",
+        "CREATE VIEW v AS SELECT 1 AS x",
+        "CREATE SEQUENCE q",
+        "GRANT SELECT ON t TO alice WITH GRANT OPTION",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    refused(&mut db.alice, "ALTER TABLE t OWNER TO alice", DENIED).await;
+    // The owner may not give an object to a role it cannot act as.
+    refused(&mut db.owner, "ALTER TABLE t OWNER TO alice", DENIED).await;
+    ok(&mut db.root, "GRANT alice TO owner").await;
+    refused(&mut db.owner, "ALTER TABLE t OWNER TO nosuch", "42704").await;
+    refused(&mut db.owner, "ALTER VIEW t OWNER TO alice", WRONG_KIND).await;
+    refused(&mut db.owner, "ALTER SEQUENCE v OWNER TO alice", WRONG_KIND).await;
+    refused(
+        &mut db.owner,
+        "ALTER SEQUENCE t_id_seq OWNER TO alice",
+        "0A000",
+    )
+    .await;
+    refused(&mut db.owner, "ALTER TABLE gone OWNER TO alice", "42P01").await;
+    ok(&mut db.owner, "ALTER TABLE IF EXISTS gone OWNER TO alice").await;
+    ok(&mut db.owner, "ALTER TABLE t OWNER TO alice").await;
+    ok(&mut db.owner, "ALTER VIEW v OWNER TO alice").await;
+    ok(&mut db.owner, "ALTER SEQUENCE q OWNER TO alice").await;
+    ok(&mut db.root, "REVOKE alice FROM owner").await;
+    // The new owner holds everything, the column's sequence and the indexes went with the table,
+    // and the grants the previous owner made are now the new owner's.
+    ok(&mut db.alice, "INSERT INTO t (a) VALUES (1)").await;
+    ok(&mut db.alice, "SELECT nextval('t_id_seq')").await;
+    ok(&mut db.alice, "DROP INDEX ti").await;
+    ok(&mut db.alice, "CREATE OR REPLACE VIEW v AS SELECT 2 AS x").await;
+    ok(&mut db.alice, "ALTER SEQUENCE q RESTART").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT grantor FROM nusadb_privileges WHERE object = 'public.t'"
+        )
+        .await,
+        "alice"
+    );
+    for sql in [
+        "INSERT INTO t (a) VALUES (2)",
+        "CREATE OR REPLACE VIEW v AS SELECT 3 AS x",
+        "SELECT nextval('q')",
+        "ALTER TABLE t OWNER TO owner",
+    ] {
+        refused(&mut db.owner, sql, DENIED).await;
+    }
+    // The new owner needs CREATE on the object's schema, unless a superuser gives it.
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO owner, alice").await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA app TO owner").await;
+    ok(&mut db.owner, "CREATE TABLE app.at (a INT)").await;
+    ok(&mut db.root, "GRANT alice TO owner").await;
+    refused(&mut db.owner, "ALTER TABLE app.at OWNER TO alice", DENIED).await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA app TO alice").await;
+    ok(&mut db.owner, "ALTER TABLE app.at OWNER TO alice").await;
+    ok(&mut db.root, "ALTER TABLE app.at OWNER TO owner").await;
+}
+
+#[tokio::test]
+async fn alter_owner_reaches_routines_types_and_schemas() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "GRANT alice TO owner").await;
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE en AS ENUM ('x')",
+        "CREATE DOMAIN dm AS INT",
+        "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    refused(&mut db.owner, "ALTER FUNCTION p OWNER TO alice", "42883").await;
+    refused(&mut db.owner, "ALTER DOMAIN en OWNER TO alice", WRONG_KIND).await;
+    refused(
+        &mut db.owner,
+        "ALTER MATERIALIZED VIEW f OWNER TO alice",
+        "42P01",
+    )
+    .await;
+    for sql in [
+        "ALTER FUNCTION f() OWNER TO alice",
+        "ALTER PROCEDURE p OWNER TO alice",
+        "ALTER TYPE en OWNER TO alice",
+        "ALTER TYPE dm OWNER TO alice",
+        "ALTER MATERIALIZED VIEW mv OWNER TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(&mut db.root, "REVOKE alice FROM owner").await;
+    for sql in [
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 2'",
+        "DROP PROCEDURE p",
+        "DROP TYPE en",
+        "DROP DOMAIN dm",
+        "REFRESH MATERIALIZED VIEW mv",
+    ] {
+        refused(&mut db.owner, sql, DENIED).await;
+        ok(&mut db.alice, sql).await;
+    }
+    // A schema needs CREATEDB of the session that hands it over.
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "ALTER SCHEMA app OWNER TO owner").await;
+    ok(&mut db.root, "GRANT alice TO owner").await;
+    refused(&mut db.owner, "ALTER SCHEMA app OWNER TO alice", DENIED).await;
+    ok(&mut db.root, "ALTER ROLE owner CREATEDB").await;
+    ok(&mut db.owner, "ALTER SCHEMA app OWNER TO alice").await;
+    refused(&mut db.owner, "ALTER SCHEMA nope OWNER TO alice", "3F000").await;
+}
+
+#[tokio::test]
+async fn an_object_from_an_earlier_release_gets_an_owner_from_a_superuser() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE VIEW v AS SELECT 1 AS x").await;
+    ok(&mut db.owner, "CREATE SEQUENCE s").await;
+    ok(
+        &mut db.root,
+        "DELETE FROM nusadb_owners WHERE object IN ('public.v', 's')",
+    )
+    .await;
+    ok(
+        &mut db.root,
+        "INSERT INTO nusadb_legacy_sequences VALUES ('s')",
+    )
+    .await;
+    refused(
+        &mut db.owner,
+        "CREATE OR REPLACE VIEW v AS SELECT 2 AS x",
+        DENIED,
+    )
+    .await;
+    refused(&mut db.owner, "ALTER VIEW v OWNER TO owner", DENIED).await;
+    ok(&mut db.root, "ALTER VIEW v OWNER TO owner").await;
+    ok(&mut db.owner, "CREATE OR REPLACE VIEW v AS SELECT 2 AS x").await;
+    // A sequence keeps what PUBLIC held on it, as grants its new owner may revoke.
+    ok(&mut db.root, "REVOKE UPDATE ON SEQUENCE s FROM PUBLIC").await;
+    ok(&mut db.root, "ALTER SEQUENCE s OWNER TO owner").await;
+    ok(&mut db.alice, "SELECT nextval('s')").await;
+    refused(&mut db.alice, "SELECT setval('s', 5)", DENIED).await;
+    ok(&mut db.owner, "ALTER SEQUENCE s RESTART").await;
+    ok(
+        &mut db.owner,
+        "REVOKE USAGE, SELECT ON SEQUENCE s FROM PUBLIC",
+    )
+    .await;
+    refused(&mut db.alice, "SELECT nextval('s')", DENIED).await;
+}

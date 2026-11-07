@@ -891,6 +891,9 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             Ok(LogicalPlan::CreateDomain(cd))
         },
         ast::Statement::DropDomain(dd) => Ok(LogicalPlan::DropDomain(dd)),
+        ast::Statement::AlterOwner(ao) => {
+            dcl::analyze_alter_owner(ao, catalog).map(LogicalPlan::AlterOwner)
+        },
         // CREATE/DROP TRIGGER: validate the target table; the action + WHEN bodies
         // are kept as text and re-analyzed (with NEW/OLD bound) when the trigger fires.
         ast::Statement::CreateTrigger(ct) => analyze_create_trigger(ct, catalog),

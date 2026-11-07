@@ -1857,6 +1857,81 @@ fn rename_object_grants(
     Ok(())
 }
 
+/// Give the object a new owner: record `to` as its owner and credit `to` with the grants the
+/// previous owner `from` made on it, table-wide and on columns, as if `to` had made them.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn change_owner(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), Error> {
+    set_owner(engine, txn, kind, object, to)?;
+    let moving: Vec<GrantRecord> = all_grants(engine, txn)?
+        .into_iter()
+        .filter(|g| g.kind == kind && g.object == object && g.grantor == from)
+        .collect();
+    for mut record in moving {
+        to.clone_into(&mut record.grantor);
+        insert_grant(engine, txn, &record)?;
+    }
+    if kind != ObjectKind::Table {
+        return Ok(());
+    }
+    let moving: Vec<ColumnGrantRecord> = all_column_grants(engine, txn)?
+        .into_iter()
+        .filter(|g| g.object == object && g.grantor == from)
+        .collect();
+    for mut record in moving {
+        to.clone_into(&mut record.grantor);
+        insert_column_grant(engine, txn, &record)?;
+    }
+    Ok(())
+}
+
+/// Turn the built-in `PUBLIC` grants of a sequence an earlier release created into ordinary grants.
+///
+/// They are made by `grantor`, and the sequence no longer counts as predating owner records: once
+/// it has an owner, these grants are what keeps it open, and its owner may revoke them.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn adopt_legacy_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    grantor: &str,
+) -> Result<(), Error> {
+    let kind = ObjectKind::Sequence;
+    if recorded_owner(engine, txn, kind, name)?.is_some() || !is_legacy_sequence(engine, txn, name)?
+    {
+        return Ok(());
+    }
+    for privilege in Privilege::all_for(kind) {
+        if builtin_grant_revoked(engine, txn, kind, name, privilege)? {
+            continue;
+        }
+        insert_grant(
+            engine,
+            txn,
+            &GrantRecord {
+                grantee: Grantee::Public,
+                kind,
+                object: name.to_owned(),
+                privilege,
+                grantor: grantor.to_owned(),
+                grantable: false,
+            },
+        )?;
+    }
+    clear_revoked_defaults(engine, txn, kind, name, None)?;
+    forget_legacy_sequence(engine, txn, name)
+}
+
 /// Remove every grant held by `name`, and every grant it made — used when a role is dropped.
 ///
 /// Grants the dropped role *made* go too: leaving them would credit a privilege to a grantor that

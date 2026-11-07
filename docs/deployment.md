@@ -982,6 +982,30 @@ The repair runs once per database; `information_schema.columns` shows the defaul
 The server prints log lines only for the levels `RUST_LOG` enables, so start it with, for example,
 `RUST_LOG=info` (or `RUST_LOG=warn`) to see these messages.
 
+**Object owners from earlier releases.** Releases before owner records for views, materialized
+views, sequences, functions, procedures, types and domains created those objects without an owner;
+tables and schemas always had one. Such an object reads as owned by the bootstrap superuser, so the
+role that created it can no longer replace, alter or drop it. A superuser gives it back:
+
+```sql
+ALTER VIEW v OWNER TO app;
+ALTER FUNCTION f OWNER TO app;
+ALTER SEQUENCE s OWNER TO app;
+ALTER TABLE t OWNER TO app;      -- the table's owner may run this too; it takes the table's
+                                 -- SERIAL and identity sequences along
+```
+
+A sequence from such a release stays usable by every role, so tables drawing from it keep
+accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
+this release opens a database it records which sequences those are and logs how many at `WARN`; a
+sequence created afterwards starts with no grants. To close one, run `REVOKE USAGE, SELECT, UPDATE
+ON SEQUENCE s FROM PUBLIC` and grant what each role needs. Once its table or the sequence itself
+has an owner (`ALTER ... OWNER TO` above), the `PUBLIC` grants stay as ordinary grants that the
+owner may revoke; until then only a superuser may. A role inserting into a `SERIAL` column needs
+`USAGE` on its sequence once `PUBLIC` no longer has it, while a `GENERATED ... AS IDENTITY` column
+created by this release needs none. A data directory written by this release opens with the release
+before it.
+
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
 a fresh `--data-dir`.

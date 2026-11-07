@@ -342,6 +342,8 @@ pub enum LogicalPlan {
     CreateDomain(ast::CreateDomain),
     /// `DROP DOMAIN [IF EXISTS] name` — drop a user-defined domain.
     DropDomain(ast::DropDomain),
+    /// `ALTER <kind> name OWNER TO role`: give an object a new owner.
+    AlterOwner(AlterOwnerPlan),
     /// `CREATE [OR REPLACE] TRIGGER ...` — a triggered SQL action to persist.
     CreateTrigger(CreateTriggerPlan),
     /// DML on a view whose `INSTEAD OF` trigger replaces the write.
@@ -1084,6 +1086,22 @@ pub struct PhysicalCreateTableAs {
     pub body: Box<PhysicalOperator>,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+}
+
+/// `ALTER <kind> name OWNER TO role`, with a relation's schema resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterOwnerPlan {
+    /// The kind the statement names.
+    pub kind: ast::OwnedKind,
+    /// The schema of a relation (a table, view, materialized view or sequence); the default schema
+    /// for any other kind.
+    pub schema: String,
+    /// The object's name: a relation's name within `schema`, any other object's catalog name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+    /// The new owner.
+    pub new_owner: ast::RoleSpec,
 }
 
 /// `DROP [MATERIALIZED] VIEW name`.
@@ -2883,6 +2901,8 @@ pub enum PhysicalPlan {
     CreateDomain(ast::CreateDomain),
     /// `DROP DOMAIN [IF EXISTS] name` — drop a user-defined domain.
     DropDomain(ast::DropDomain),
+    /// `ALTER <kind> name OWNER TO role`: give an object a new owner.
+    AlterOwner(AlterOwnerPlan),
     /// `CREATE [OR REPLACE] TRIGGER ...` — a triggered SQL action to persist.
     CreateTrigger(CreateTriggerPlan),
     /// DML on a view whose `INSTEAD OF` trigger replaces the write.

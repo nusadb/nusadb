@@ -402,3 +402,70 @@ pub struct SetRole {
     /// The role to assume, or `None` for `NONE`/`RESET`.
     pub role: Option<String>,
 }
+
+/// The kind of object an `ALTER ... OWNER TO` names, as the statement spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedKind {
+    /// `ALTER TABLE`: a table, a view or a materialized view.
+    Table,
+    /// `ALTER VIEW`.
+    View,
+    /// `ALTER MATERIALIZED VIEW`.
+    MaterializedView,
+    /// `ALTER SEQUENCE`.
+    Sequence,
+    /// `ALTER FUNCTION`.
+    Function,
+    /// `ALTER PROCEDURE`.
+    Procedure,
+    /// `ALTER TYPE`: an enum, a composite type or a domain.
+    Type,
+    /// `ALTER DOMAIN`.
+    Domain,
+    /// `ALTER SCHEMA`.
+    Schema,
+}
+
+impl OwnedKind {
+    /// The statement's keywords, which are also its command tag after `ALTER`.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::MaterializedView => "MATERIALIZED VIEW",
+            Self::Sequence => "SEQUENCE",
+            Self::Function => "FUNCTION",
+            Self::Procedure => "PROCEDURE",
+            Self::Type => "TYPE",
+            Self::Domain => "DOMAIN",
+            Self::Schema => "SCHEMA",
+        }
+    }
+}
+
+/// The role an `ALTER ... OWNER TO` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleSpec {
+    /// A role by name.
+    Named(String),
+    /// `CURRENT_USER` or `CURRENT_ROLE`.
+    CurrentUser,
+    /// `SESSION_USER`.
+    SessionUser,
+}
+
+/// `ALTER <kind> [IF EXISTS] name OWNER TO role`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterOwner {
+    /// The kind the statement names.
+    pub kind: OwnedKind,
+    /// The explicit schema of a relation, when given.
+    pub schema: Option<String>,
+    /// The object's name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+    /// The new owner.
+    pub new_owner: RoleSpec,
+}

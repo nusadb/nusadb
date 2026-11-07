@@ -2256,7 +2256,8 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             sequences = count,
             "{count} sequence(s) were created by an earlier release, which recorded no owner; \
              every role keeps USAGE, SELECT and UPDATE on them until REVOKE ... ON SEQUENCE ... \
-             FROM PUBLIC, and ALTER SEQUENCE ... OWNER TO gives each one an owner"
+             FROM PUBLIC; ALTER SEQUENCE ... OWNER TO (ALTER TABLE ... OWNER TO for a column's \
+             sequence) gives each one an owner"
         ),
         Err(e) => {
             tracing::warn!(db, error = %e, "could not record the sequences an earlier release created");

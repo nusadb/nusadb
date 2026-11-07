@@ -260,6 +260,8 @@ pub enum Statement {
     CreateDomain(CreateDomain),
     /// `DROP DOMAIN [IF EXISTS] name`. Custom-parsed.
     DropDomain(DropDomain),
+    /// `ALTER <kind> name OWNER TO role`. Custom-parsed.
+    AlterOwner(AlterOwner),
     /// `CREATE [OR REPLACE] TRIGGER ...` — a triggered SQL action. Recognized by a custom
     /// parser pass (sqlparser 0.51 only models the `EXECUTE FUNCTION` trigger form).
     CreateTrigger(CreateTrigger),
