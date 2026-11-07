@@ -837,6 +837,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             Ok(LogicalPlan::DropView(DropViewPlan {
                 name,
                 if_exists: dv.if_exists,
+                materialized: Some(dv.materialized),
             }))
         },
         // CREATE TYPE ... AS ENUM: validate the labels (at least one, distinct) and persist.

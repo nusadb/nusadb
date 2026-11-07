@@ -1093,6 +1093,9 @@ pub struct DropViewPlan {
     pub name: String,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
+    /// The kind the statement names: `Some(true)` for `DROP MATERIALIZED VIEW`, `Some(false)` for
+    /// `DROP VIEW`, `None` for a drop that follows a dependency and takes either.
+    pub materialized: Option<bool>,
 }
 
 /// `CREATE [OR REPLACE] TRIGGER ...` — a validated trigger ready to persist.

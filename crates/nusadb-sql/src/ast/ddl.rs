@@ -349,6 +349,8 @@ pub struct DropView {
     pub name: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// `DROP MATERIALIZED VIEW` rather than `DROP VIEW`.
+    pub materialized: bool,
 }
 
 /// `CREATE TYPE name AS ENUM ('a', 'b', ...)`: a user-defined enumerated type. Stored as a

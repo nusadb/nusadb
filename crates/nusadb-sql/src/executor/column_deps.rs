@@ -290,6 +290,7 @@ pub(super) fn drop_column_dependents(
                     &crate::planner::DropViewPlan {
                         name: dep.name.clone(),
                         if_exists: true,
+                        materialized: None,
                     },
                     engine,
                     txn,

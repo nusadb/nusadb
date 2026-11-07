@@ -2992,6 +2992,7 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
         schema: None,
         name,
         if_exists,
+        materialized: true,
     })))
 }
 

@@ -1795,6 +1795,7 @@ pub(super) fn convert_drop(
                     schema,
                     name,
                     if_exists,
+                    materialized: false,
                 }))
             },
             sql::ObjectType::Schema => Ok(ast::Statement::DropSchema(ast::DropSchema {

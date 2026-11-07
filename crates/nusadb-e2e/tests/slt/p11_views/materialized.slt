@@ -57,7 +57,7 @@ SELECT r, t FROM rt2 ORDER BY r
 east 1040
 west 20
 
-# DROP MATERIALIZED VIEW removes it (the plain DROP VIEW spelling works too).
+# DROP MATERIALIZED VIEW removes it.
 statement ok
 DROP MATERIALIZED VIEW region_totals
 
@@ -68,6 +68,18 @@ SELECT * FROM region_totals
 statement ok
 DROP MATERIALIZED VIEW IF EXISTS region_totals
 
-# The plain DROP VIEW spelling still works (rt2 was created above).
-statement ok
+# DROP VIEW names a plain view: a materialized view is refused (42809) and stays.
+statement error is not a view
 DROP VIEW rt2
+
+statement error is not a view
+DROP VIEW IF EXISTS rt2
+
+query T
+SELECT r FROM rt2 ORDER BY r
+----
+east
+west
+
+statement ok
+DROP MATERIALIZED VIEW rt2

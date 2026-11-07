@@ -108,7 +108,7 @@ pub(super) fn type_name(ty: ColumnType) -> String {
     reason = "flat CREATE TABLE: udt resolution, constraints, defaults, composite columns, ownership"
 )]
 pub(super) fn run_create_table(
-    plan: CreateTablePlan,
+    mut plan: CreateTablePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
@@ -121,6 +121,14 @@ pub(super) fn run_create_table(
             name: crate::analyzer::qualified_display(&plan.schema, &plan.table),
         });
     }
+    // A view, a sequence or an index of the name holds it as surely as a table does.
+    if plan.if_not_exists
+        && super::relation_named(engine, txn, &plan.schema, &plan.table)?.is_some()
+    {
+        crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.table));
+        return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
+    }
+    super::require_relation_name_free(engine, txn, &plan.schema, &plan.table)?;
     // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
     // created lazily on the first temp CREATE and reused by later ones. Only mint it when absent — a
     // second `CREATE TEMP TABLE` in the same session must not fail on "schema already exists".
@@ -280,8 +288,15 @@ pub(super) fn run_create_table(
     }
     // Create the backing sequence for each SERIAL column before persisting its sentinel
     // default, so INSERT's `lookup_sequence` resolves.
-    for (_, sql) in &plan.defaults {
-        if let Some(seq) = super::coldefault::serial_sequence(sql) {
+    for (_, sql) in &mut plan.defaults {
+        if let Some(wanted) = super::coldefault::serial_sequence(sql) {
+            // A name another relation holds is not taken over: the sequence gets the first free
+            // name with a number appended, and the column's default draws from it.
+            let chosen = free_sequence_name(engine, txn, wanted)?;
+            if chosen != wanted {
+                *sql = super::coldefault::with_sequence(sql, &chosen);
+            }
+            let seq = chosen.as_str();
             let seq_def = nusadb_core::engine::SequenceDef {
                 name: seq.to_owned(),
                 start: 1,
@@ -1583,7 +1598,11 @@ fn copy_like_metadata(
                 // `GENERATED ALWAYS AS IDENTITY`: copied only under INCLUDING IDENTITY, with a
                 // fresh backing sequence — the reference engine never shares an identity sequence.
                 if options.identity {
-                    let fresh = super::coldefault::sequence_name(&def.name, &column);
+                    let fresh = free_sequence_name(
+                        engine,
+                        txn,
+                        &super::coldefault::sequence_name(&def.name, &column),
+                    )?;
                     let seq_def = nusadb_core::engine::SequenceDef {
                         name: fresh.clone(),
                         start: 1,
@@ -2653,6 +2672,7 @@ fn drop_members(
             &DropViewPlan {
                 name: view.clone(),
                 if_exists: true,
+                materialized: None,
             },
             engine,
             txn,
@@ -2730,6 +2750,33 @@ fn drop_schema_with(
     Ok(())
 }
 
+/// The name a sequence created for a column takes: `wanted` (a sequence key) when no relation holds
+/// it, else the first of `wanted1`, `wanted2`, ... that is free.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn free_sequence_name(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    wanted: &str,
+) -> Result<String, Error> {
+    let taken = |key: &str| -> Result<bool, Error> {
+        let (schema, name) = super::ownership::relation_of(key);
+        Ok(super::relation_named(engine, txn, schema, name)?.is_some())
+    };
+    if !taken(wanted)? {
+        return Ok(wanted.to_owned());
+    }
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{wanted}{suffix}");
+        if !taken(&candidate)? {
+            return Ok(candidate);
+        }
+        suffix += 1;
+    }
+}
+
 // === CREATE / DROP SEQUENCE =======================================
 
 /// Create the sequence `def`, reporting a name already taken as `42P07` (`duplicate_table`, the
@@ -2745,6 +2792,8 @@ fn create_sequence_named(
             sqlstate: "42P07",
         });
     }
+    let (schema, name) = super::ownership::relation_of(&def.name);
+    super::require_relation_name_free(engine, txn, schema, name)?;
     engine.create_sequence(txn, def)?;
     super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
 }
@@ -2754,7 +2803,8 @@ pub(super) fn run_create_sequence(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if plan.if_not_exists && engine.lookup_sequence(&plan.def.name)?.is_some() {
+    let (schema, name) = super::ownership::relation_of(&plan.def.name);
+    if plan.if_not_exists && super::relation_named(engine, txn, schema, name)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
         return Ok(ExecutionResult::SequenceCreated);
     }
@@ -2873,6 +2923,16 @@ pub(super) fn run_create_index(
     if plan.if_not_exists && engine.lookup_index(&plan.def.name)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
         return Ok(ExecutionResult::IndexCreated);
+    }
+    // An index takes its name in its table's schema, where a table, view or sequence may hold it.
+    if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
+        if plan.if_not_exists
+            && super::relation_named(engine, txn, &table.schema, &plan.def.name)?.is_some()
+        {
+            crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
+            return Ok(ExecutionResult::IndexCreated);
+        }
+        super::require_relation_name_free(engine, txn, &table.schema, &plan.def.name)?;
     }
     build_index(&plan.def, engine, txn)?;
     // An index on a partitioned table is built on each of its partitions too.
@@ -3197,6 +3257,7 @@ pub(super) fn run_alter_table(
             old,
         } => {
             let to = format!("{schema}.{name}");
+            super::require_relation_name_free(engine, txn, &schema, &name)?;
             refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             // Ownership and grants (table- and column-level): without this the renamed table

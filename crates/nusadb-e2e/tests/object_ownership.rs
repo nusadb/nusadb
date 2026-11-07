@@ -13,7 +13,7 @@
 
 mod wire_session;
 
-use wire_session::{DENIED, Db, WRONG_KIND, ok, one, open, refused};
+use wire_session::{DENIED, Db, WRONG_KIND, ok, one, open, refused, run};
 
 #[tokio::test]
 async fn or_replace_view_needs_the_owner() {
@@ -506,4 +506,121 @@ async fn a_materialized_view_takes_its_indexes_with_it() {
     ok(&mut db.owner, "DROP MATERIALIZED VIEW mv").await;
     ok(&mut db.owner, "DROP INDEX IF EXISTS mvi").await;
     refused(&mut db.owner, "DROP INDEX mvi", "42704").await;
+}
+
+#[tokio::test]
+async fn a_relation_name_holds_one_relation_of_any_kind() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE t (a INT)",
+        "CREATE VIEW v AS SELECT 1 AS x",
+        "CREATE SEQUENCE q",
+        "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x",
+        "CREATE INDEX ix ON t (a)",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TABLE mine (a INT)").await;
+    ok(&mut db.alice, "CREATE VIEW myview AS SELECT 1 AS x").await;
+    for name in ["t", "v", "q", "mv", "ix"] {
+        for sql in [
+            format!("CREATE TABLE {name} (a INT)"),
+            format!("CREATE TABLE {name} AS SELECT 1 AS a"),
+            format!("SELECT 1 AS a INTO {name}"),
+            format!("CREATE VIEW {name} AS SELECT 1 AS x"),
+            format!("CREATE MATERIALIZED VIEW {name} AS SELECT 1 AS x"),
+            format!("CREATE SEQUENCE {name}"),
+            format!("CREATE INDEX {name} ON mine (a)"),
+            format!("ALTER TABLE mine RENAME TO {name}"),
+        ] {
+            refused(&mut db.alice, &sql, "42P07").await;
+            refused(&mut db.root, &sql, "42P07").await;
+        }
+    }
+    // Nothing the attempts did reached the owner's objects.
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE VIEW v AS SELECT 666 AS x",
+        DENIED,
+    )
+    .await;
+    refused(&mut db.alice, "DROP VIEW v", DENIED).await;
+    ok(&mut db.owner, "CREATE OR REPLACE VIEW v AS SELECT 2 AS x").await;
+    assert_eq!(one(&mut db.root, "SELECT x FROM v").await, "2");
+    refused(
+        &mut db.owner,
+        "CREATE OR REPLACE VIEW q AS SELECT 1 AS x",
+        WRONG_KIND,
+    )
+    .await;
+    refused(
+        &mut db.alice,
+        "CREATE OR REPLACE VIEW q AS SELECT 1 AS x",
+        DENIED,
+    )
+    .await;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS v (a INT)",
+        "CREATE SEQUENCE IF NOT EXISTS v",
+        "CREATE INDEX IF NOT EXISTS v ON mine (a)",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    ok(&mut db.owner, "DROP VIEW v").await;
+    ok(&mut db.owner, "DROP SEQUENCE q").await;
+}
+
+#[tokio::test]
+async fn a_serial_column_takes_a_free_sequence_name() {
+    let mut db = Db::new().await;
+    ok(&mut db.alice, "CREATE VIEW bt_id_seq AS SELECT 7 AS x").await;
+    ok(&mut db.owner, "CREATE TABLE bt (id SERIAL, v TEXT)").await;
+    ok(&mut db.owner, "INSERT INTO bt (v) VALUES ('a')").await;
+    assert_eq!(one(&mut db.owner, "SELECT id FROM bt").await, "1");
+    assert_eq!(
+        one(&mut db.owner, "SELECT nextval('bt_id_seq1')").await,
+        "2"
+    );
+    assert_eq!(one(&mut db.alice, "SELECT x FROM bt_id_seq").await, "7");
+    ok(&mut db.owner, "DROP TABLE bt").await;
+    assert!(
+        run(&mut db.owner, "SELECT nextval('bt_id_seq1')")
+            .await
+            .is_err(),
+        "the column's sequence goes with its table"
+    );
+}
+
+#[tokio::test]
+async fn a_view_drop_names_its_kind_and_never_takes_a_table() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE t (a INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE VIEW v AS SELECT 1 AS x",
+        "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x",
+        "CREATE SEQUENCE q",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for sql in [
+        "DROP VIEW mv",
+        "DROP VIEW IF EXISTS mv",
+        "DROP VIEW t",
+        "DROP VIEW q",
+        "DROP MATERIALIZED VIEW v",
+        "DROP MATERIALIZED VIEW IF EXISTS v",
+        "DROP MATERIALIZED VIEW t",
+        "DROP MATERIALIZED VIEW q",
+    ] {
+        refused(&mut db.owner, sql, WRONG_KIND).await;
+        refused(&mut db.root, sql, WRONG_KIND).await;
+    }
+    assert_eq!(one(&mut db.owner, "SELECT count(*) FROM t").await, "1");
+    assert_eq!(one(&mut db.owner, "SELECT x FROM v").await, "1");
+    assert_eq!(one(&mut db.owner, "SELECT x FROM mv").await, "1");
+    ok(&mut db.owner, "DROP MATERIALIZED VIEW IF EXISTS gone").await;
+    refused(&mut db.owner, "DROP MATERIALIZED VIEW gone", "42P01").await;
+    ok(&mut db.owner, "DROP MATERIALIZED VIEW mv").await;
+    ok(&mut db.owner, "DROP VIEW v").await;
 }

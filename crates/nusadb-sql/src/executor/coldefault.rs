@@ -123,6 +123,19 @@ pub(crate) fn identity_by_default_sql(seq: &str) -> String {
     format!("{IDENTITY_BY_DEFAULT_PREFIX}{seq}")
 }
 
+/// The sentinel `default_sql` (a `SERIAL` or identity one) drawing from sequence `seq` instead.
+pub(super) fn with_sequence(default_sql: &str, seq: &str) -> String {
+    let prefix = [
+        SERIAL_PREFIX,
+        IDENTITY_ALWAYS_PREFIX,
+        IDENTITY_BY_DEFAULT_PREFIX,
+    ]
+    .into_iter()
+    .find(|prefix| default_sql.starts_with(prefix))
+    .unwrap_or(SERIAL_PREFIX);
+    format!("{prefix}{seq}")
+}
+
 /// The deterministic backing-sequence name for `table.column`'s `SERIAL`.
 #[must_use]
 pub(crate) fn sequence_name(table: &str, column: &str) -> String {

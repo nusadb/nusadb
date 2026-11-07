@@ -2988,7 +2988,12 @@ its owner's right, or a superuser's, and no grant confers it: `CREATE OR REPLACE
 
 `CREATE OR REPLACE` keeps the object's owner and its grants, whoever runs it. It replaces only an
 object of its own kind: a table or a materialized view under the name of an `OR REPLACE VIEW` is
-refused with `42809` for its owner and `42501` for anyone else, and `DROP VIEW` never takes a table.
+refused with `42809` for its owner and `42501` for anyone else. Tables, views, materialized views,
+sequences and indexes share one namespace per schema: creating any of them, or renaming a table, under
+a name another relation holds is refused with `42P07`, whoever owns it. A `SERIAL` or identity column
+whose sequence name (`table_column_seq`) is taken gets the first free name with a number appended
+(`table_column_seq1`). `DROP VIEW` drops only a view and `DROP MATERIALIZED VIEW` only a materialized
+view; either named on a relation of another kind is refused with `42809`, even with `IF EXISTS`.
 A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
 its owner, and a dropped object takes its grants with it.
 

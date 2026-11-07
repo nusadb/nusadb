@@ -6249,37 +6249,122 @@ fn drop_backing_table(
     Ok(())
 }
 
-/// What `CREATE OR REPLACE` finds under the catalog key `name`, whose own kind is defined in
-/// `catalog` (`kind` names it in a message). Returns the owner of the object it replaces, or `None`
-/// when the name is free.
+/// A kind of relation. Tables, views, materialized views, sequences and indexes share one
+/// namespace per schema, so a name holds at most one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relation {
+    /// A table.
+    Table,
+    /// A view.
+    View,
+    /// A materialized view.
+    MaterializedView,
+    /// A sequence.
+    Sequence,
+    /// An index.
+    Index,
+}
+
+impl Relation {
+    /// The kind, with its article, for a `"x" is not <kind>` diagnostic.
+    pub(super) const fn with_article(self) -> &'static str {
+        match self {
+            Self::Table => "a table",
+            Self::View => "a view",
+            Self::MaterializedView => "a materialized view",
+            Self::Sequence => "a sequence",
+            Self::Index => "an index",
+        }
+    }
+}
+
+/// The relation the name `name` holds in `schema`, if any.
 ///
-/// A plain view and a materialized view share the table namespace, so the name may hold a relation
-/// of another kind. Like the object it would have replaced, that one needs its owner: a stranger is
-/// told `42501`, its owner `42809`.
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn relation_named(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<Option<Relation>, Error> {
+    let key = crate::analyzer::qualified_display(schema, name);
+    Ok(
+        if load_view_def(engine, txn, MATVIEW_CATALOG, &key)?.is_some() {
+            Some(Relation::MaterializedView)
+        } else if load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some() {
+            Some(Relation::View)
+        } else if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
+            Some(Relation::Table)
+        } else if engine.lookup_sequence(&key)?.is_some() {
+            Some(Relation::Sequence)
+        } else if engine.lookup_index(&key)?.is_some() || vector_index_exists(engine, txn, &key)? {
+            Some(Relation::Index)
+        } else {
+            None
+        },
+    )
+}
+
+/// The name `name` must be free in `schema` for a new relation of any kind.
+///
+/// # Errors
+/// `42P07` when a table, view, materialized view, sequence or index holds it; propagates storage
+/// errors.
+pub(super) fn require_relation_name_free(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    if relation_named(engine, txn, schema, name)?.is_none() {
+        return Ok(());
+    }
+    Err(Error::Coded {
+        message: format!(
+            "relation \"{}\" already exists",
+            crate::analyzer::qualified_display(schema, name)
+        ),
+        sqlstate: "42P07",
+    })
+}
+
+/// What `CREATE OR REPLACE` of a `kind` relation finds under the catalog key `name`. Returns the
+/// owner of the object it replaces, or `None` when the name is free.
+///
+/// Every relation shares one namespace, so the name may hold a relation of another kind. Like the
+/// object it would have replaced, that one needs its owner: a stranger is told `42501`, its owner
+/// `42809`.
 ///
 /// # Errors
 /// [`Error::PermissionDenied`] when the session does not own the relation under the name;
-/// [`Error::WrongObjectType`] when that relation is not of the kind `catalog` holds.
+/// [`Error::WrongObjectType`] when that relation is not of `kind`.
 fn replace_target_owner(
     name: &str,
-    catalog: &str,
-    kind: &str,
+    kind: Relation,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Option<String>, Error> {
     let (schema, bare) = ownership::relation_of(name);
-    let found = load_view_def(engine, txn, catalog, name)?.is_some();
-    let exists = found
-        || load_view_def(engine, txn, VIEW_CATALOG, name)?.is_some()
-        || load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some()
-        || engine.lookup_table_as_of_in(txn, schema, bare)?.is_some();
-    if !exists {
+    let Some(held) = relation_named(engine, txn, schema, bare)? else {
         return Ok(None);
-    }
+    };
     let object = format!("{schema}.{bare}");
-    ownership::require(engine, txn, ast::ObjectKind::Table, &object, "replace")?;
-    if !found {
-        return Err(Error::WrongObjectType(format!("\"{name}\" is not {kind}")));
+    match held {
+        Relation::Sequence => {
+            ownership::require(engine, txn, ast::ObjectKind::Sequence, name, "replace")?;
+        },
+        // An index belongs to its table's owner; it is never a view, whoever asks.
+        Relation::Index => {},
+        Relation::Table | Relation::View | Relation::MaterializedView => {
+            ownership::require(engine, txn, ast::ObjectKind::Table, &object, "replace")?;
+        },
+    }
+    if held != kind {
+        return Err(Error::WrongObjectType(format!(
+            "\"{name}\" is not {}",
+            kind.with_article()
+        )));
     }
     crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &object).map(Some)
 }
@@ -6295,14 +6380,15 @@ fn run_create_materialized_view(
     // IF NOT EXISTS must also no-op on an existing PLAIN view (it has no backing table, so the
     // table lookup below cannot see it) — otherwise the new backing table would silently shadow
     // the view (reads resolve tables before views).
-    if p.if_not_exists && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some() {
+    let (schema, bare) = ownership::relation_of(&p.name);
+    if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewCreated);
     }
     // `OR REPLACE` replaces a materialized view, keeping its owner and grants. Any other relation of
     // the name stays: it is refused, after the same ownership check a real replacement passes.
     let replaced_owner = if p.or_replace {
-        replace_target_owner(&p.name, MATVIEW_CATALOG, "a materialized view", engine, txn)?
+        replace_target_owner(&p.name, Relation::MaterializedView, engine, txn)?
     } else {
         None
     };
@@ -6313,6 +6399,7 @@ fn run_create_materialized_view(
             return Ok(ExecutionResult::MaterializedViewCreated);
         },
         Some(_) => return Err(Error::TableExists { name: p.name }),
+        None if replaced_owner.is_none() => require_relation_name_free(engine, txn, schema, bare)?,
         None => {},
     }
     let def = TableDef {
@@ -6459,6 +6546,11 @@ fn run_create_table_as(
             name: crate::analyzer::qualified_display(&p.schema, &p.name),
         });
     }
+    if p.if_not_exists && relation_named(engine, txn, &p.schema, &p.name)?.is_some() {
+        crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
+        return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
+    }
+    require_relation_name_free(engine, txn, &p.schema, &p.name)?;
     let def = TableDef {
         schema: p.schema.clone(),
         name: p.name.clone(),
@@ -6502,17 +6594,13 @@ fn run_create_view(
 ) -> Result<ExecutionResult, Error> {
     // IF NOT EXISTS: re-checked here under the statement's own snapshot (the analyzer skipped
     // its clash error) — an existing view or table of the name makes this a no-op.
-    if p.if_not_exists
-        && (load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some()
-            || engine.lookup_table_as_of(txn, &p.name)?.is_some())
-    {
+    let (schema, bare) = ownership::relation_of(&p.name);
+    if p.if_not_exists && relation_named(engine, txn, schema, bare)?.is_some() {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);
     }
-    if !p.or_replace
-        || replace_target_owner(&p.name, VIEW_CATALOG, "a view", engine, txn)?.is_none()
-    {
-        let (schema, bare) = ownership::relation_of(&p.name);
+    if !p.or_replace || replace_target_owner(&p.name, Relation::View, engine, txn)?.is_none() {
+        require_relation_name_free(engine, txn, schema, bare)?;
         let object = format!("{schema}.{bare}");
         ownership::record(engine, txn, ast::ObjectKind::Table, &object)?;
     }
@@ -6611,25 +6699,30 @@ fn run_refresh_materialized_view(
     Ok(ExecutionResult::MaterializedViewRefreshed(count))
 }
 
-/// Whether the session may drop what the name in `p` holds: a view or a materialized view (a table
-/// is `42809`, whoever asks) it owns.
+/// Whether the session may drop what the name in `p` holds: a view for `DROP VIEW`, a materialized
+/// view for `DROP MATERIALIZED VIEW`, which it owns. A relation of another kind is `42809`, whoever
+/// asks.
 ///
 /// Only the statement a session wrote is checked. A `CASCADE` from a table or a schema drops the
 /// dependent views through [`run_drop_view`] on that owner's authority, whoever owns them.
 fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
     let (schema, name) = ownership::relation_of(&p.name);
-    let matview = load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
-    let view = load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some();
-    if !matview && !view {
-        if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
-            return Err(Error::WrongObjectType(format!(
-                "\"{}\" is not a view",
-                p.name
-            )));
-        }
-        return Ok(());
+    let wanted = if p.materialized == Some(true) {
+        Relation::MaterializedView
+    } else {
+        Relation::View
+    };
+    match relation_named(engine, txn, schema, name)? {
+        None => Ok(()),
+        Some(held) if held == wanted => {
+            ownership::require_relation(engine, txn, schema, name, "drop")
+        },
+        Some(_) => Err(Error::WrongObjectType(format!(
+            "\"{}\" is not {}",
+            p.name,
+            wanted.with_article()
+        ))),
     }
-    ownership::require_relation(engine, txn, schema, name, "drop")
 }
 
 /// `DROP [MATERIALIZED] VIEW` — drop the view's backing table and forget its definition (sqlparser
@@ -6639,7 +6732,13 @@ fn run_drop_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if let Some(schema) = engine.lookup_table_as_of(txn, &p.name)? {
+    // Only a materialized view has a backing table: a table that merely carries the name is never
+    // taken by a view's drop.
+    let matview = load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
+    if matview
+        && p.materialized != Some(false)
+        && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
+    {
         // A materialized view's backing table: drop it with its indexes, forget its definition,
         // and stop maintaining it incrementally.
         drop_backing_table(&schema, engine, txn)?;
@@ -6653,6 +6752,16 @@ fn run_drop_view(
             ast::ObjectKind::Table,
             &format!("{}.{}", schema.schema, schema.name),
         )?;
+        return Ok(ExecutionResult::MaterializedViewDropped);
+    }
+    if p.materialized == Some(true) {
+        // Nothing of the name: a plain view under it was refused before the drop began.
+        if !p.if_exists {
+            return Err(Error::TableNotFound {
+                name: p.name.clone(),
+            });
+        }
+        crate::notice::skipped_missing(&format!("materialized view \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewDropped);
     }
     // No backing table — it may be a non-materialized view (catalog entry only).
