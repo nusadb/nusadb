@@ -125,3 +125,59 @@ pub async fn one(conn: &mut Conn, sql: &str) -> String {
     let rows = ok(conn, sql).await;
     rows[0][0].clone().unwrap()
 }
+
+/// [`run`] over the extended protocol (Parse, Bind, Execute, Sync) when `extended`, else [`run`].
+pub async fn run_as(conn: &mut Conn, sql: &str, extended: bool) -> Result<Rows, String> {
+    if !extended {
+        return run(conn, sql).await;
+    }
+    send(
+        conn,
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: Vec::new(),
+        },
+    )
+    .await;
+    send(
+        conn,
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: Vec::new(),
+            result_formats: Vec::new(),
+        },
+    )
+    .await;
+    send(
+        conn,
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+    )
+    .await;
+    send(conn, FrontendMessage::Sync).await;
+    let mut rows = Vec::new();
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::DataRow { values } => rows.push(
+                values
+                    .into_iter()
+                    .map(|v| v.map(|bytes| String::from_utf8(bytes).unwrap()))
+                    .collect(),
+            ),
+            BackendMessage::Error { code, .. } => refused = Some(code),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.map_or(Ok(rows), Err)
+}
+
+/// Connect a new session as `user`, a role created by the caller.
+pub async fn session(db: &Db, user: &str) -> Conn {
+    open(&db.engine, user).await
+}

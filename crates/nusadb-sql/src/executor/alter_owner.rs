@@ -5,8 +5,10 @@
 //! on its schema; for a schema, the session needs `CREATEDB`, as creating one does). A superuser
 //! may do it all. The grants the previous owner made on the object are credited to the new one.
 //!
-//! A table takes the sequences of its `SERIAL` and identity columns along, and its indexes and
-//! triggers have no owner of their own. A partition or an inheriting table keeps its owner.
+//! A table takes along the sequences created for its own `SERIAL` and identity columns, and its
+//! indexes and triggers have no owner of their own. A sequence it only shares (a `LIKE ... INCLUDING
+//! DEFAULTS` copy draws from its source's, a partition or an inheriting table from its parent's)
+//! stays with its owner. A partition or an inheriting table keeps its owner.
 
 use nusadb_core::{StorageEngine, TxnId};
 
@@ -17,12 +19,12 @@ use crate::planner::AlterOwnerPlan;
 use crate::rbac::{self, ResolvedSession};
 
 /// What the statement found: the owner catalog's `(kind, key)` of the object, the schema the new
-/// owner needs `CREATE` on (none for a schema), and the sequences that follow a table.
+/// owner needs `CREATE` on (none for a schema), and for a table, the table itself.
 struct Target {
     kind: ObjectKind,
     key: String,
     schema: Option<String>,
-    sequences: Vec<String>,
+    table: Option<nusadb_core::engine::TableSchema>,
 }
 
 /// Run `ALTER <kind> name OWNER TO role`.
@@ -106,7 +108,11 @@ pub(super) fn run_alter_owner(
         &old_owner,
         &new_owner,
     )?;
-    for sequence in &target.sequences {
+    let sequences = match &target.table {
+        Some(table) => table_sequences(engine, txn, table, &old_owner)?,
+        None => Vec::new(),
+    };
+    for sequence in &sequences {
         let from = rbac::object_owner(engine, txn, ObjectKind::Sequence, sequence)?;
         give(
             engine,
@@ -190,7 +196,7 @@ fn find(
                 kind: ObjectKind::Function,
                 key: name.to_owned(),
                 schema: public(),
-                sequences: Vec::new(),
+                table: None,
             }
         },
         OwnedKind::Procedure => {
@@ -201,7 +207,7 @@ fn find(
                 kind: ObjectKind::Procedure,
                 key: name.to_owned(),
                 schema: public(),
-                sequences: Vec::new(),
+                table: None,
             }
         },
         OwnedKind::Type | OwnedKind::Domain => {
@@ -216,7 +222,7 @@ fn find(
                 kind: ObjectKind::Type,
                 key: name.to_owned(),
                 schema: public(),
-                sequences: Vec::new(),
+                table: None,
             }
         },
         OwnedKind::Schema => {
@@ -227,7 +233,7 @@ fn find(
                 kind: ObjectKind::Schema,
                 key: name.to_owned(),
                 schema: None,
-                sequences: Vec::new(),
+                table: None,
             }
         },
     };
@@ -274,38 +280,71 @@ fn find_relation(
             kind: ObjectKind::Sequence,
             key: display,
             schema: Some(schema.to_owned()),
-            sequences: Vec::new(),
+            table: None,
         }
     } else {
         Target {
             kind: ObjectKind::Table,
             key: format!("{schema}.{name}"),
             schema: Some(schema.to_owned()),
-            sequences: if held == Relation::Table {
-                table_sequences(engine, txn, schema, name)?
+            table: if held == Relation::Table {
+                engine.lookup_table_as_of_in(txn, schema, name)?
             } else {
-                Vec::new()
+                None
             },
         }
     };
     Ok(Some(target))
 }
 
-/// The sequences the `SERIAL` and identity columns of table `schema.name` draw from.
+/// The sequences that follow `table` to a new owner: each one its `SERIAL` and identity columns
+/// draw from that was created for this table, and that `old_owner` (the table's owner) owns or that
+/// predates owner records. A sequence another table drew from first (the source of a `LIKE` copy,
+/// the parent of a partition or of an inheriting table) was created for that table; table ids only
+/// grow, so it is the one with the lowest id among the tables that draw from it.
 fn table_sequences(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    schema: &str,
-    name: &str,
+    table: &nusadb_core::engine::TableSchema,
+    old_owner: &str,
 ) -> Result<Vec<String>, Error> {
-    let key = super::coldefault::catalog_key(schema, name);
+    let key = super::coldefault::catalog_key(&table.schema, &table.name);
     let mut out = Vec::new();
     for (_, sql) in super::coldefault::load_defaults(&key, engine, txn)? {
-        if let Some(seq) = super::coldefault::serial_sequence(&sql)
-            && engine.lookup_sequence(seq)?.is_some()
-        {
+        let Some(seq) = super::coldefault::serial_sequence(&sql) else {
+            continue;
+        };
+        if engine.lookup_sequence(seq)?.is_none() || out.iter().any(|s| s == seq) {
+            continue;
+        }
+        if first_table_drawing_from(engine, txn, seq)? != Some(table.id) {
+            continue;
+        }
+        let owner = rbac::recorded_owner(engine, txn, ObjectKind::Sequence, seq)?;
+        if owner.is_none_or(|owner| owner == old_owner) {
             out.push(seq.to_owned());
         }
     }
     Ok(out)
+}
+
+/// The table, of those whose `SERIAL` or identity column draws from `seq`, created first.
+fn first_table_drawing_from(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    seq: &str,
+) -> Result<Option<nusadb_core::TableId>, Error> {
+    let mut first = None;
+    for key in super::coldefault::tables_drawing_from(seq, engine, txn)? {
+        // A key holding a dot is `schema.name`, or a default-schema table whose name holds the dot.
+        let mut found = Vec::new();
+        if let (Some(schema), name) = crate::analyzer::split_qualified(&key) {
+            found.extend(engine.lookup_table_as_of_in(txn, schema, name)?);
+        }
+        found.extend(engine.lookup_table_as_of_in(txn, nusadb_core::PUBLIC_SCHEMA, &key)?);
+        for table in found {
+            first = Some(first.map_or(table.id, |id: nusadb_core::TableId| id.min(table.id)));
+        }
+    }
+    Ok(first)
 }

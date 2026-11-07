@@ -560,6 +560,40 @@ pub(super) fn all_column_sequences(
     Ok(out)
 }
 
+/// The catalog keys of the tables whose `SERIAL` or identity column draws from sequence `seq`: the
+/// table it was created for, and any table that shares it (a `LIKE ... INCLUDING DEFAULTS` copy, a
+/// partition or an inheriting table).
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn tables_drawing_from(
+    seq: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if !bytes
+            .windows(seq.len())
+            .any(|window| window == seq.as_bytes())
+        {
+            continue;
+        }
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let (Some(ast::Value::Text(table)), Some(ast::Value::Text(sql))) =
+            (row.first(), row.get(2))
+            && serial_sequence(sql) == Some(seq)
+        {
+            out.push(table.clone());
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn load_defaults(
     table: &str,
     engine: &dyn StorageEngine,

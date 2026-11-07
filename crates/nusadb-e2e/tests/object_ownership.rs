@@ -864,3 +864,74 @@ async fn a_name_with_a_dot_is_never_read_as_another_schemas_object() {
     assert_eq!(one(&mut db.root, "SELECT y FROM app.real").await, "1");
     assert_eq!(one(&mut db.root, "SELECT nextval('app.rq')").await, "1");
 }
+
+#[tokio::test]
+async fn a_table_changing_owner_takes_only_the_sequences_made_for_it() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+    let mut carol = wire_session::session(&db, "carol").await;
+    ok(&mut db.owner, "CREATE TABLE ta (id SERIAL, v INT)").await;
+    ok(&mut db.owner, "INSERT INTO ta (v) VALUES (1)").await;
+    ok(&mut db.owner, "GRANT SELECT ON ta TO alice").await;
+    // A copy made with LIKE draws from its source's sequence; giving the copy away leaves it.
+    ok(
+        &mut db.alice,
+        "CREATE TABLE tb (LIKE ta INCLUDING DEFAULTS)",
+    )
+    .await;
+    ok(&mut db.alice, "ALTER TABLE tb OWNER TO alice").await;
+    ok(&mut db.root, "ALTER TABLE tb OWNER TO carol").await;
+    ok(
+        &mut db.owner,
+        "CREATE TABLE tc (LIKE ta INCLUDING DEFAULTS)",
+    )
+    .await;
+    ok(&mut db.root, "ALTER TABLE tc OWNER TO carol").await;
+    for sql in [
+        "SELECT setval('ta_id_seq', 1000)",
+        "ALTER SEQUENCE ta_id_seq RESTART",
+        "DROP SEQUENCE ta_id_seq",
+    ] {
+        refused(&mut db.alice, sql, DENIED).await;
+        refused(&mut carol, sql, DENIED).await;
+    }
+    ok(&mut db.owner, "INSERT INTO ta (v) VALUES (2)").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT owner FROM nusadb_owners WHERE kind = 'SEQUENCE' AND object = 'ta_id_seq'"
+        )
+        .await,
+        "owner"
+    );
+    // A partition and an inheriting table draw from their parent's sequence and leave it too.
+    ok(
+        &mut db.owner,
+        "CREATE TABLE pt (id SERIAL, v INT) PARTITION BY RANGE (v)",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE TABLE pc PARTITION OF pt FOR VALUES FROM (0) TO (10)",
+    )
+    .await;
+    ok(&mut db.owner, "CREATE TABLE ih (id SERIAL, v INT)").await;
+    ok(&mut db.owner, "CREATE TABLE ic (w INT) INHERITS (ih)").await;
+    ok(&mut db.root, "ALTER TABLE pc OWNER TO alice").await;
+    ok(&mut db.root, "ALTER TABLE ic OWNER TO alice").await;
+    for sql in [
+        "SELECT setval('pt_id_seq', 500)",
+        "SELECT setval('ih_id_seq', 500)",
+        "DROP SEQUENCE pt_id_seq",
+    ] {
+        refused(&mut db.alice, sql, DENIED).await;
+    }
+    ok(&mut db.owner, "INSERT INTO pt (v) VALUES (2)").await;
+    ok(&mut db.owner, "INSERT INTO ih (v) VALUES (2)").await;
+    // The table a sequence was made for still takes it along.
+    ok(&mut db.root, "ALTER TABLE ta OWNER TO carol").await;
+    ok(&mut db.root, "ALTER TABLE pt OWNER TO carol").await;
+    ok(&mut carol, "SELECT setval('ta_id_seq', 50)").await;
+    ok(&mut carol, "SELECT setval('pt_id_seq', 50)").await;
+    refused(&mut db.owner, "SELECT setval('ta_id_seq', 60)", DENIED).await;
+}
