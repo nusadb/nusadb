@@ -1775,6 +1775,50 @@ async fn session_user_stays_the_login_role_under_set_role() {
     assert_eq!(one(&mut db.root, "SELECT session_user").await, ROOT);
 }
 
+/// A column named like one of the role keywords is read as the column when qualified or quoted;
+/// only the bare keyword names the role.
+#[tokio::test]
+async fn a_qualified_column_named_like_a_role_keyword_is_the_column() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.owner,
+        "CREATE TABLE cr (\"session_user\" INT, \"current_user\" INT, \"current_role\" INT, \
+         \"user\" INT, \"current_timestamp\" INT)",
+    )
+    .await;
+    ok(&mut db.owner, "INSERT INTO cr VALUES (1, 2, 3, 4, 5)").await;
+    for extended in [false, true] {
+        for (sql, want) in [
+            ("SELECT cr.session_user FROM cr", "1"),
+            ("SELECT cr.current_user FROM cr", "2"),
+            ("SELECT cr.current_role FROM cr", "3"),
+            ("SELECT cr.user FROM cr", "4"),
+            ("SELECT cr.current_timestamp FROM cr", "5"),
+            ("SELECT t.session_user + t.user FROM cr t", "5"),
+            ("SELECT public.cr.session_user FROM cr", "1"),
+            ("SELECT \"session_user\" FROM cr", "1"),
+            ("SELECT cr.\"user\" FROM cr", "4"),
+            (
+                "SELECT count(*) FROM cr WHERE cr.session_user = 1 AND cr.current_user = 2",
+                "1",
+            ),
+            ("SELECT (SELECT x.session_user FROM cr x)", "1"),
+            ("SELECT session_user FROM cr", "owner"),
+            ("SELECT user FROM cr", "owner"),
+            ("SELECT current_role FROM cr", "owner"),
+        ] {
+            let got = wire_session::run_as(&mut db.owner, sql, extended)
+                .await
+                .unwrap();
+            assert_eq!(
+                got[0][0].as_deref(),
+                Some(want),
+                "{sql}, extended {extended}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_copy_left_drawing_from_a_dropped_tables_sequence_does_not_take_it() {
     let mut db = Db::new().await;

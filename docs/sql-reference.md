@@ -2858,7 +2858,9 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 `version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
 `current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`. `current_user`,
 `current_role` and `user` name the role the statement acts as, which `SET ROLE` changes;
-`session_user` names the role the session logged in as, which it does not.
+`session_user` names the role the session logged in as, which it does not. Written without
+parentheses these are keywords only when bare: a column of the same name is read when it is
+qualified (`t.session_user`) or quoted (`"session_user"`).
 
 ### Sequences
 

@@ -1163,6 +1163,19 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
     {
         return unsupported("function with NULLS / parametric clause");
     }
+    // A qualified keyword without an argument list (`t.session_user`, `t.user`) is a column of that
+    // name, which the parser hands over as a call of a qualified niladic keyword. Only the bare
+    // keyword is the built-in.
+    if matches!(function.args, sql::FunctionArguments::None) && function.name.0.len() > 1 {
+        let parts = function
+            .name
+            .0
+            .iter()
+            .map(|part| part.as_ident().cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::InvalidStatement(format!("bad column name {}", function.name)))?;
+        return convert_expr(sql::Expr::CompoundIdentifier(parts));
+    }
     let name_ident = function
         .name
         .0
