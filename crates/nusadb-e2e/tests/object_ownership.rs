@@ -643,6 +643,40 @@ async fn a_column_sequence_skips_a_key_a_quoted_name_holds() {
     ok(&mut db.alice, "SELECT x FROM \"newapp.lines_id_seq\"").await;
 }
 
+/// The other direction: a default-schema table named with a dot (`"app.t"`) takes a sequence key
+/// that a relation of schema `app` reads as, so the sequence gets the next free name too.
+#[tokio::test]
+async fn a_column_sequence_skips_a_key_another_schemas_relation_holds() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "CREATE VIEW app.t_id_seq AS SELECT 7 AS x").await;
+    ok(&mut db.root, "CREATE TABLE \"app.t\" (id SERIAL, v INT)").await;
+    ok(&mut db.root, "INSERT INTO \"app.t\" (v) VALUES (1)").await;
+    assert_eq!(
+        one(&mut db.root, "SELECT nextval('\"app.t_id_seq1\"')").await,
+        "2"
+    );
+    assert_eq!(one(&mut db.root, "SELECT x FROM app.t_id_seq").await, "7");
+}
+
+/// A relation committed after the transaction's snapshot holds its name for the sequence of a
+/// column as well: the sequence takes the next free name.
+#[tokio::test]
+async fn a_column_sequence_skips_a_name_taken_after_the_snapshot() {
+    let mut db = Db::new().await;
+    ok(&mut db.owner, "CREATE TABLE anchor (a INT)").await;
+    ok(&mut db.owner, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut db.owner, "SELECT count(*) FROM anchor").await;
+    ok(&mut db.alice, "CREATE VIEW cs_id_seq AS SELECT 7 AS x").await;
+    ok(&mut db.owner, "CREATE TABLE cs (id SERIAL, v INT)").await;
+    ok(&mut db.owner, "COMMIT").await;
+    ok(&mut db.owner, "INSERT INTO cs (v) VALUES (1)").await;
+    assert_eq!(
+        one(&mut db.owner, "SELECT nextval('cs_id_seq1')").await,
+        "2"
+    );
+}
+
 #[tokio::test]
 async fn a_view_drop_names_its_kind_and_never_takes_a_table() {
     let mut db = Db::new().await;
