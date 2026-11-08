@@ -1964,3 +1964,124 @@ async fn grants_and_revokes_on_one_object_take_turns() {
     ok(&mut db.owner, "COMMIT").await;
     ok(&mut carol, "SELECT * FROM r").await;
 }
+
+/// The grantor a grant is recorded with, read back.
+async fn grantor_of(db: &mut Db, grantee: &str, object: &str) -> String {
+    one(
+        &mut db.root,
+        &format!(
+            "SELECT grantor FROM nusadb_privileges WHERE grantee = '{grantee}' AND object = \
+             'public.{object}'"
+        ),
+    )
+    .await
+}
+
+/// A grant made through a grant option is recorded as given by the role that holds the option: the
+/// session's own role when it holds it, else the nearest role it inherits that does, and the
+/// object's owner when the session holds the owner's rights or is a superuser. Revoking that role's
+/// privilege or option then reaches the grant.
+#[tokio::test]
+async fn a_grant_is_recorded_as_given_by_the_role_holding_the_option() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE team",
+        "CREATE ROLE team2",
+        "CREATE ROLE owners",
+        "GRANT team TO erin",
+        "GRANT team2 TO team",
+        "GRANT owners TO erin",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    for t in ["g1", "g2", "g3", "g4", "g5", "g6"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {t} (a INT)")).await;
+    }
+
+    // Through one role: the role is the grantor, and revoking from it reaches the grant.
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g1 TO team WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut erin, "GRANT SELECT ON g1 TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g1").await, "team");
+    refused(&mut db.owner, "REVOKE SELECT ON g1 FROM team", "2BP01").await;
+    ok(&mut db.owner, "REVOKE SELECT ON g1 FROM team CASCADE").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE object = 'public.g1'"
+        )
+        .await,
+        "0"
+    );
+
+    // Through a role of a role, and taking back only the option.
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g2 TO team2 WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut erin, "GRANT SELECT ON g2 TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g2").await, "team2");
+    refused(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON g2 FROM team2",
+        "2BP01",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON g2 FROM team2 CASCADE",
+    )
+    .await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE object = 'public.g2' AND grantee = 'dave'"
+        )
+        .await,
+        "0"
+    );
+
+    // Held both directly and through a role: the session's own grant option counts first.
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g3 TO team WITH GRANT OPTION",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g3 TO erin WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut erin, "GRANT SELECT ON g3 TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g3").await, "erin");
+
+    // Held by two roles: the nearer one.
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g4 TO team2 WITH GRANT OPTION",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g4 TO team WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut erin, "GRANT SELECT ON g4 TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g4").await, "team");
+
+    // With the owner's rights through a membership: the owner.
+    ok(&mut db.root, "ALTER TABLE g5 OWNER TO owners").await;
+    ok(&mut erin, "GRANT SELECT ON g5 TO dave WITH GRANT OPTION").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g5").await, "owners");
+
+    // A superuser grants as the owner.
+    ok(&mut db.root, "GRANT SELECT ON g6 TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "g6").await, "owner");
+}

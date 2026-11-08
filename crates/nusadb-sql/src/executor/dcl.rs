@@ -135,7 +135,8 @@ fn claim_grants(
 /// `GRANT privileges ON objects TO grantees`.
 ///
 /// The grants on each object are claimed first, then read as last committed (plus this
-/// transaction's own), whatever the transaction's snapshot.
+/// transaction's own), whatever the transaction's snapshot. Each grant is recorded as given by
+/// the role its grant option comes from (see [`rbac::ResolvedSession::grantor_for`]).
 ///
 /// # Errors
 /// [`Error::PermissionDenied`] when the session may not pass on a privilege it named; `40001`
@@ -166,21 +167,21 @@ pub(super) fn run_grant(
                 // per object kind; an explicitly named mismatch was already refused by the analyzer.
                 continue;
             }
-            if !session.may_grant(engine, txn, kind, &object, privilege)? {
+            let Some(grantor) = session.grantor_for(engine, txn, kind, &object, privilege)? else {
                 return Err(Error::PermissionDenied(format!(
                     "cannot grant {privilege} on {noun} `{object}` — the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
                     privilege = privilege.as_str(),
                     noun = kind.noun(),
                 )));
-            }
+            };
             for grantee in &plan.grantees {
                 granted.push(GrantRecord {
                     grantee: grantee.clone(),
                     kind,
                     object: object.clone(),
                     privilege,
-                    grantor: actor.clone(),
+                    grantor: grantor.clone(),
                     grantable: plan.with_grant_option,
                 });
                 // Granting a built-in `PUBLIC` privilege back to `PUBLIC` lifts an earlier revoke.
@@ -192,19 +193,20 @@ pub(super) fn run_grant(
         // Column-scoped grants (all targets are tables — the analyzer validated this).
         if kind == ObjectKind::Table {
             for column_privilege in &plan.column_privileges {
-                if !session.may_grant(
+                let Some(grantor) = session.grantor_for(
                     engine,
                     txn,
                     ObjectKind::Table,
                     &object,
                     column_privilege.privilege,
-                )? {
+                )?
+                else {
                     return Err(Error::PermissionDenied(format!(
                         "cannot grant {privilege} on columns of table `{object}` — the session \
                          neither owns it nor holds that privilege WITH GRANT OPTION",
                         privilege = column_privilege.privilege.as_str(),
                     )));
-                }
+                };
                 for column in &column_privilege.columns {
                     for grantee in &plan.grantees {
                         rbac::insert_column_grant(
@@ -215,7 +217,7 @@ pub(super) fn run_grant(
                                 object: object.clone(),
                                 column: column.clone(),
                                 privilege: column_privilege.privilege,
-                                grantor: actor.clone(),
+                                grantor: grantor.clone(),
                                 grantable: plan.with_grant_option,
                             },
                         )?;
@@ -236,7 +238,7 @@ pub(super) fn run_grant(
 /// the transaction's snapshot is revoked and counts as a dependent.
 ///
 /// # Errors
-/// [`Error::PermissionDenied`] when the session may not revoke; [`Error::Unsupported`] when
+/// [`Error::PermissionDenied`] when the session may not revoke; [`Error::DependentObjects`] when
 /// `RESTRICT` meets a dependent grant; `40001` while another transaction is changing the grants
 /// on one of the objects.
 pub(super) fn run_revoke(

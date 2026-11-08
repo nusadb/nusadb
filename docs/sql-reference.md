@@ -2981,6 +2981,14 @@ option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refu
 unless the statement ends in `CASCADE`, which also revokes, entirely, what that role passed on and
 what was passed on from there.
 
+A grant is recorded (in the `grantor` column of `nusadb_privileges`) as given by the role its grant
+option comes from. That is the object's owner when the granting role is a superuser or holds the
+owner's rights, itself or through a role it inherits; otherwise the granting role itself when it
+holds the option, and else the nearest role it inherits that does. So when a member of `team` passes
+on a privilege `team` holds `WITH GRANT OPTION`, revoking it from `team` reaches that grant too: it
+is refused with `2BP01`, or revoked with `CASCADE`. Each privilege of a statement finds its grantor
+on its own.
+
 A `GRANT` or `REVOKE` works on the grants of its objects as last committed too, so a `REVOKE` in a
 `REPEATABLE READ` or `SERIALIZABLE` transaction also removes a grant committed after the
 transaction's snapshot, and counts it as passed on for `CASCADE` and `2BP01`. While one

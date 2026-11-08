@@ -563,13 +563,28 @@ fn effective_roles_from(
     roles: &[RoleRecord],
     user: &str,
 ) -> BTreeSet<String> {
+    effective_roles_in_order(memberships, roles, user)
+        .into_iter()
+        .collect()
+}
+
+/// [`effective_roles_from`] as a list, nearest first: `user` itself, then the roles it is a direct
+/// member of, then theirs, breadth first. The order in which a grant option is looked for among
+/// them (see [`ResolvedSession::grantor_for`]).
+fn effective_roles_in_order(
+    memberships: &[MembershipRecord],
+    roles: &[RoleRecord],
+    user: &str,
+) -> Vec<String> {
     let inherits: HashMap<&str, bool> =
         roles.iter().map(|r| (r.name.as_str(), r.inherit)).collect();
 
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    seen.insert(user.to_owned());
-    let mut frontier = vec![user.to_owned()];
-    while let Some(current) = frontier.pop() {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    seen.insert(user);
+    let mut order = vec![user.to_owned()];
+    let mut next = 0;
+    while let Some(current) = order.get(next).cloned() {
+        next += 1;
         // A role absent from the catalog (the bootstrap superuser, which is not a stored role)
         // inherits by default — the standard behaviour, and the conservative one only because the
         // bootstrap user bypasses checks anyway.
@@ -577,12 +592,12 @@ fn effective_roles_from(
             continue;
         }
         for edge in memberships.iter().filter(|e| e.member == current) {
-            if seen.insert(edge.role.clone()) {
-                frontier.push(edge.role.clone());
+            if seen.insert(edge.role.as_str()) {
+                order.push(edge.role.clone());
             }
         }
     }
-    seen
+    order
 }
 
 /// The full membership closure of `user`: every role it is a member of, directly or transitively,
@@ -659,6 +674,8 @@ pub struct ResolvedSession {
     /// Every role the session effectively holds — itself and everything it inherits, transitively.
     /// Used for privilege and ownership decisions.
     effective: BTreeSet<String>,
+    /// The same roles nearest first (see [`effective_roles_in_order`]).
+    nearest_first: Vec<String>,
     /// Every role the session may `SET ROLE` into — the full membership closure, ignoring
     /// `INHERIT`. A superset of `effective` (a `NOINHERIT` edge is in `assumable` but not
     /// `effective`).
@@ -685,6 +702,7 @@ impl ResolvedSession {
             return Ok(Self {
                 assumable: effective.clone(),
                 effective,
+                nearest_first: vec![user.to_owned()],
                 superuser: true,
                 reads: Arc::default(),
             });
@@ -693,13 +711,15 @@ impl ResolvedSession {
             let _latest = LatestReads::begin(engine, txn)?;
             (all_memberships(engine, txn)?, all_roles(engine, txn)?)
         };
-        let effective = effective_roles_from(&memberships, &roles, user);
+        let nearest_first = effective_roles_in_order(&memberships, &roles, user);
+        let effective: BTreeSet<String> = nearest_first.iter().cloned().collect();
         let assumable = membership_closure_from(&memberships, user);
         let superuser = roles
             .iter()
             .any(|r| r.superuser && effective.contains(&r.name));
         Ok(Self {
             effective,
+            nearest_first,
             assumable,
             superuser,
             reads: Arc::default(),
@@ -966,6 +986,51 @@ impl ResolvedSession {
         let owner = self.owner_of(engine, txn, kind, object)?;
         let grants = self.grants(engine, txn, kind, object)?;
         Ok(self.decide(&owner, &grants, kind, object, privilege, true))
+    }
+
+    /// The role a grant of `privilege` on `object` by this session is recorded as given by, or
+    /// `None` when the session may not pass the privilege on.
+    ///
+    /// As in the reference, the grant comes from where the grant option comes from: the object's
+    /// owner when the session is a superuser or holds the owner's rights (itself or through a role
+    /// it inherits); else the session's own role when that holds the privilege with grant option;
+    /// else the nearest role the session inherits that does. Revoking that role's privilege or
+    /// grant option then reaches the grant. An option held only by `PUBLIC` is the session's own.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn grantor_for(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+    ) -> Result<Option<String>, Error> {
+        let owner = self.owner_of(engine, txn, kind, object)?;
+        if self.superuser || self.owns(&owner) {
+            return Ok(Some(owner));
+        }
+        let grants = self.grants(engine, txn, kind, object)?;
+        let options: Vec<&Grantee> = grants
+            .iter()
+            .filter(|g| {
+                g.kind == kind && g.object == object && g.privilege == privilege && g.grantable
+            })
+            .map(|g| &g.grantee)
+            .collect();
+        let held_by = |role: &str| {
+            options
+                .iter()
+                .any(|grantee| matches!(grantee, Grantee::Role(name) if name == role))
+        };
+        if let Some(role) = self.nearest_first.iter().find(|role| held_by(role)) {
+            return Ok(Some(role.clone()));
+        }
+        let public = options.iter().any(|grantee| **grantee == Grantee::Public);
+        Ok(public
+            .then(|| self.nearest_first.first().cloned())
+            .flatten())
     }
 
     /// Whether the session owns `object`, fetching its owner.
