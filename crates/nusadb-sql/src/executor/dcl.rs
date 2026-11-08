@@ -104,21 +104,57 @@ fn require_sequence_exists(
     Ok(())
 }
 
+/// The key-lock namespace in which the grants and revokes on one object meet. No table is ever
+/// given this id (ids are allocated upward from 1), so these locks share nothing with a real
+/// table's.
+const GRANT_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 103);
+
+/// Take the grants on each of `targets` for `txn` until it ends. Another transaction granting or
+/// revoking on one of them meanwhile is refused (`40001`, the engine does not wait), as the
+/// reference refuses the later of two concurrent changes to an object's grants, so a grant made
+/// through a grant option and the revoke of that option never both land.
+fn claim_grants(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    targets: &[(ObjectKind, String)],
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    for (kind, object) in targets {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (kind.as_str(), object.as_str()).hash(&mut hasher);
+        engine.lock_key(
+            txn,
+            GRANT_LOCK_SPACE,
+            hasher.finish(),
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
+    }
+    Ok(())
+}
+
 /// `GRANT privileges ON objects TO grantees`.
 ///
+/// The grants on each object are claimed first, then read as last committed (plus this
+/// transaction's own), whatever the transaction's snapshot.
+///
 /// # Errors
-/// [`Error::PermissionDenied`] when the session may not pass on a privilege it named; propagates
-/// storage errors.
+/// [`Error::PermissionDenied`] when the session may not pass on a privilege it named; `40001`
+/// while another transaction is changing the grants on one of the objects; propagates storage
+/// errors.
 pub(super) fn run_grant(
     plan: &GrantPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
+    let targets = expand_targets(&plan.targets, engine, txn)?;
+    claim_grants(engine, txn, &targets)?;
+    let _latest = rbac::LatestReads::begin(engine, txn)?;
+    let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
     // The table-wide grants are recorded together once every object is checked: one pass over the
     // privilege catalog for the whole statement, however many objects it reaches.
     let mut granted = Vec::new();
-    for (kind, object) in expand_targets(&plan.targets, engine, txn)? {
+    for (kind, object) in targets {
         require_sequence_exists(kind, &object, engine)?;
         let wanted = plan
             .privileges
@@ -130,7 +166,7 @@ pub(super) fn run_grant(
                 // per object kind; an explicitly named mismatch was already refused by the analyzer.
                 continue;
             }
-            if !rbac::may_grant(engine, txn, &actor, kind, &object, privilege)? {
+            if !session.may_grant(engine, txn, kind, &object, privilege)? {
                 return Err(Error::PermissionDenied(format!(
                     "cannot grant {privilege} on {noun} `{object}` — the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
@@ -156,10 +192,9 @@ pub(super) fn run_grant(
         // Column-scoped grants (all targets are tables — the analyzer validated this).
         if kind == ObjectKind::Table {
             for column_privilege in &plan.column_privileges {
-                if !rbac::may_grant(
+                if !session.may_grant(
                     engine,
                     txn,
-                    &actor,
                     ObjectKind::Table,
                     &object,
                     column_privilege.privilege,
@@ -196,19 +231,24 @@ pub(super) fn run_grant(
 /// `REVOKE privileges ON objects FROM grantees`.
 ///
 /// `RESTRICT` (the default) refuses when the grantee has passed the privilege on; `CASCADE`
-/// removes those dependent grants too, following the chain to its end.
+/// removes those dependent grants too, following the chain to its end. As for a `GRANT`, the
+/// grants on each object are claimed first and read as last committed, so a grant committed after
+/// the transaction's snapshot is revoked and counts as a dependent.
 ///
 /// # Errors
 /// [`Error::PermissionDenied`] when the session may not revoke; [`Error::Unsupported`] when
-/// `RESTRICT` meets a dependent grant.
+/// `RESTRICT` meets a dependent grant; `40001` while another transaction is changing the grants
+/// on one of the objects.
 pub(super) fn run_revoke(
     plan: &RevokePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let actor = actor();
-    let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
     let targets = expand_targets(&plan.targets, engine, txn)?;
+    claim_grants(engine, txn, &targets)?;
+    let _latest = rbac::LatestReads::begin(engine, txn)?;
+    let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
     // The table-wide grants on every target are read in one pass, revoked there, and written back
     // together once every object is checked, however many objects the statement reaches.
     let mut book = rbac::GrantBook::load(engine, txn, &targets)?;

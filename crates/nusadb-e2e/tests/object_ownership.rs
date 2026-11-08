@@ -1844,3 +1844,123 @@ async fn a_copy_left_drawing_from_a_dropped_tables_sequence_does_not_take_it() {
     );
     refused(&mut db.alice, "SELECT setval('ta_id_seq', 100)", DENIED).await;
 }
+
+/// The grants a `REVOKE` works on are the ones last committed, whatever the transaction's snapshot:
+/// a grant committed after a `REPEATABLE READ` or `SERIALIZABLE` snapshot is revoked, its
+/// dependents go with `CASCADE`, and `RESTRICT` sees them.
+#[tokio::test]
+async fn revoke_reads_the_grants_last_committed() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut db = Db::new().await;
+        ok(&mut db.root, "CREATE ROLE bob LOGIN").await;
+        ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+        let mut bob = open(&db.engine, "bob").await;
+        let mut carol = open(&db.engine, "carol").await;
+        let mut owner2 = open(&db.engine, "owner").await;
+        for t in ["r1", "r2", "r3"] {
+            ok(&mut db.owner, &format!("CREATE TABLE {t} (a INT)")).await;
+        }
+        ok(&mut db.owner, "GRANT SELECT ON r2 TO bob WITH GRANT OPTION").await;
+        ok(&mut db.owner, "GRANT SELECT ON r3 TO bob WITH GRANT OPTION").await;
+
+        ok(&mut db.owner, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        ok(&mut db.owner, "SELECT 1").await;
+        ok(&mut owner2, "GRANT SELECT ON r1 TO carol").await;
+        ok(&mut bob, "GRANT SELECT ON r2 TO carol").await;
+        ok(&mut bob, "GRANT SELECT ON r3 TO alice").await;
+        ok(&mut db.owner, "REVOKE SELECT ON r1 FROM carol").await;
+        ok(&mut db.owner, "REVOKE SELECT ON r2 FROM bob CASCADE").await;
+        refused(&mut db.owner, "REVOKE SELECT ON r3 FROM bob", "2BP01").await;
+        ok(&mut db.owner, "ROLLBACK").await;
+        // The refusal rolled back the transaction: do the first two again, then commit.
+        ok(&mut db.owner, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        ok(&mut db.owner, "REVOKE SELECT ON r1 FROM carol").await;
+        ok(&mut db.owner, "REVOKE SELECT ON r2 FROM bob CASCADE").await;
+        ok(&mut db.owner, "COMMIT").await;
+        refused(&mut carol, "SELECT * FROM r1", DENIED).await;
+        refused(&mut carol, "SELECT * FROM r2", DENIED).await;
+        refused(&mut bob, "SELECT * FROM r2", DENIED).await;
+        ok(&mut db.alice, "SELECT * FROM r3").await;
+    }
+}
+
+/// A revoke in a transaction whose snapshot predates a dependent grant still removes it. Under
+/// `SERIALIZABLE` the commit may instead be refused (`40001`), since the transaction's own privilege
+/// checks read a catalog another transaction wrote; then nothing is revoked, and never only part.
+#[tokio::test]
+async fn revoke_after_a_snapshot_misses_no_grant() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut db = Db::new().await;
+        ok(&mut db.root, "CREATE ROLE bob LOGIN").await;
+        ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+        let mut bob = open(&db.engine, "bob").await;
+        let mut carol = open(&db.engine, "carol").await;
+        ok(&mut db.owner, "CREATE TABLE r (a INT)").await;
+        ok(&mut db.owner, "GRANT SELECT ON r TO bob WITH GRANT OPTION").await;
+        ok(&mut db.owner, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        ok(&mut db.owner, "SELECT 1").await;
+        ok(&mut bob, "GRANT SELECT ON r TO carol").await;
+        ok(&mut db.owner, "REVOKE SELECT ON r FROM bob CASCADE").await;
+        match run(&mut db.owner, "COMMIT").await {
+            Ok(_) => {
+                refused(&mut carol, "SELECT * FROM r", DENIED).await;
+                refused(&mut bob, "SELECT * FROM r", DENIED).await;
+            },
+            Err(code) if level == "SERIALIZABLE" => {
+                assert_eq!(code, "40001");
+                ok(&mut carol, "SELECT * FROM r").await;
+                ok(&mut bob, "SELECT * FROM r").await;
+            },
+            Err(code) => panic!("COMMIT under {level} was refused with {code}"),
+        }
+    }
+}
+
+/// A grant and a revoke on one object never interleave: while one transaction has changed the
+/// object's grants, another that grants or revokes on it is refused (`40001`, retryable), and the
+/// first one's outcome stands.
+#[tokio::test]
+async fn grants_and_revokes_on_one_object_take_turns() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE bob LOGIN").await;
+    ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+    let mut bob = open(&db.engine, "bob").await;
+    let mut carol = open(&db.engine, "carol").await;
+    ok(&mut db.owner, "CREATE TABLE r (a INT)").await;
+    ok(&mut db.owner, "CREATE TABLE other (a INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON r TO bob WITH GRANT OPTION").await;
+
+    // An uncommitted dependent grant: the cascade cannot run past it.
+    ok(&mut bob, "BEGIN").await;
+    ok(&mut bob, "GRANT SELECT ON r TO carol").await;
+    refused(
+        &mut db.owner,
+        "REVOKE SELECT ON r FROM bob CASCADE",
+        "40001",
+    )
+    .await;
+    // Another object's grants are not held.
+    ok(&mut db.owner, "GRANT SELECT ON other TO carol").await;
+    ok(&mut bob, "COMMIT").await;
+    ok(&mut carol, "SELECT * FROM r").await;
+    ok(&mut db.owner, "REVOKE SELECT ON r FROM bob CASCADE").await;
+    refused(&mut carol, "SELECT * FROM r", DENIED).await;
+
+    // An uncommitted revoke: a grant through the option it takes away cannot slip in.
+    ok(&mut db.owner, "GRANT SELECT ON r TO bob WITH GRANT OPTION").await;
+    ok(&mut db.owner, "BEGIN").await;
+    ok(&mut db.owner, "REVOKE SELECT ON r FROM bob CASCADE").await;
+    refused(&mut bob, "GRANT SELECT ON r TO carol", "40001").await;
+    ok(&mut db.owner, "COMMIT").await;
+    refused(&mut bob, "GRANT SELECT ON r TO carol", DENIED).await;
+    refused(&mut carol, "SELECT * FROM r", DENIED).await;
+
+    // A rolled-back savepoint gives the object back.
+    ok(&mut db.owner, "BEGIN").await;
+    ok(&mut db.owner, "SAVEPOINT s").await;
+    ok(&mut db.owner, "GRANT SELECT ON r TO carol").await;
+    ok(&mut db.owner, "ROLLBACK TO SAVEPOINT s").await;
+    ok(&mut db.root, "GRANT SELECT ON r TO carol").await;
+    ok(&mut db.owner, "COMMIT").await;
+    ok(&mut carol, "SELECT * FROM r").await;
+}

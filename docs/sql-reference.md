@@ -2981,6 +2981,14 @@ option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refu
 unless the statement ends in `CASCADE`, which also revokes, entirely, what that role passed on and
 what was passed on from there.
 
+A `GRANT` or `REVOKE` works on the grants of its objects as last committed too, so a `REVOKE` in a
+`REPEATABLE READ` or `SERIALIZABLE` transaction also removes a grant committed after the
+transaction's snapshot, and counts it as passed on for `CASCADE` and `2BP01`. While one
+transaction has granted or revoked on an object, another transaction granting or revoking on the
+same object is refused with `40001` until the first one ends; retry it then. A `SERIALIZABLE`
+transaction may also be refused with `40001` at `COMMIT` when another session changed grants after
+its snapshot, since its own privilege checks read them.
+
 A `GRANT` or `REVOKE` naming a table, view or sequence that does not exist is refused with `42P01`,
 whoever runs it, and `ALL TABLES IN SCHEMA` or `ALL SEQUENCES IN SCHEMA` naming a schema that does
 not exist with `3F000`. `ALL TABLES IN SCHEMA public` reaches the tables users made there, never the
