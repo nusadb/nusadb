@@ -1524,6 +1524,9 @@ struct Cursor {
     /// Declared in a transaction that has not ended yet. A rollback closes such a cursor even when
     /// it is held, since its declaration is undone with the rest of the transaction.
     pending: bool,
+    /// The order of the declaration among this store's cursors, compared with a savepoint's mark
+    /// to find the cursors declared since it.
+    serial: u64,
 }
 
 /// A cursor's captured rows: in memory, or (past the work-memory budget, with spill configured)
@@ -1716,6 +1719,12 @@ pub struct CursorRows {
 #[derive(Debug, Default)]
 pub struct CursorStore {
     cursors: HashMap<String, Cursor>,
+    /// The serial the next declared cursor gets.
+    next_serial: u64,
+    /// The open transaction's savepoints, oldest first, each with the serial of the first cursor
+    /// declared after it. Kept in step with the engine's by [`note_savepoint`](Self::note_savepoint),
+    /// [`note_release`](Self::note_release) and [`note_rollback_to`](Self::note_rollback_to).
+    savepoints: Vec<(String, u64)>,
 }
 
 impl CursorStore {
@@ -1747,6 +1756,8 @@ impl CursorStore {
     /// Open a cursor over an already-materialized row set, positioned before the first row.
     /// `pending` marks a cursor whose declaring transaction is still open.
     fn declare(&mut self, name: String, cursor: DeclaredCursor, pending: bool) {
+        let serial = self.next_serial;
+        self.next_serial += 1;
         self.cursors.insert(
             name,
             Cursor {
@@ -1756,8 +1767,34 @@ impl CursorStore {
                 pos: -1,
                 hold: cursor.hold,
                 pending,
+                serial,
             },
         );
+    }
+
+    /// A `SAVEPOINT name` succeeded in the open transaction.
+    pub fn note_savepoint(&mut self, name: &str) {
+        self.savepoints.push((name.to_owned(), self.next_serial));
+    }
+
+    /// A `RELEASE SAVEPOINT name` succeeded: the savepoint and every later one are gone, and the
+    /// cursors declared under them now belong to the enclosing level.
+    pub fn note_release(&mut self, name: &str) {
+        if let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name) {
+            self.savepoints.truncate(at);
+        }
+    }
+
+    /// A `ROLLBACK TO SAVEPOINT name` succeeded: every cursor declared since the savepoint closes,
+    /// held or not, as its declaration is undone. Cursors declared before it stay open where they
+    /// are. The savepoint stays; later ones are gone.
+    pub fn note_rollback_to(&mut self, name: &str) {
+        if let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name)
+            && let Some(&(_, since)) = self.savepoints.get(at)
+        {
+            self.cursors.retain(|_, cursor| cursor.serial < since);
+            self.savepoints.truncate(at + 1);
+        }
     }
 
     /// The output column names and types of the named open cursor, without moving it: what a
@@ -1826,6 +1863,7 @@ impl CursorStore {
     /// closes. On commit the held cursors stay open; on rollback the held cursors declared in that
     /// transaction close too, and only those declared by an earlier, committed transaction remain.
     pub fn end_transaction(&mut self, committed: bool) {
+        self.savepoints.clear();
         self.cursors
             .retain(|_, cursor| cursor.hold && (committed || !cursor.pending));
         for cursor in self.cursors.values_mut() {
@@ -2615,21 +2653,24 @@ impl<'engine> Session<'engine> {
         }
     }
 
-    fn savepoint(&self, name: &str) -> Result<ExecutionResult, Error> {
+    fn savepoint(&mut self, name: &str) -> Result<ExecutionResult, Error> {
         let txn = self.active_txn("SAVEPOINT")?;
         deferred::savepoint(self.engine, txn, name)?;
+        self.cursors.note_savepoint(name);
         Ok(ExecutionResult::SavepointCreated)
     }
 
-    fn rollback_to_savepoint(&self, name: &str) -> Result<ExecutionResult, Error> {
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<ExecutionResult, Error> {
         let txn = self.active_txn("ROLLBACK TO SAVEPOINT")?;
         deferred::rollback_to(self.engine, txn, name)?;
+        self.cursors.note_rollback_to(name);
         Ok(ExecutionResult::RolledBackToSavepoint)
     }
 
-    fn release_savepoint(&self, name: &str) -> Result<ExecutionResult, Error> {
+    fn release_savepoint(&mut self, name: &str) -> Result<ExecutionResult, Error> {
         let txn = self.active_txn("RELEASE SAVEPOINT")?;
         deferred::release_savepoint(self.engine, txn, name)?;
+        self.cursors.note_release(name);
         Ok(ExecutionResult::SavepointReleased)
     }
 

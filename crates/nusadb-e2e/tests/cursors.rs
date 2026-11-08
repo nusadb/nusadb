@@ -175,3 +175,125 @@ fn move_reports_the_rows_a_fetch_would_have_returned() {
     assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM c"), [1]);
     ok(&mut s, &engine, "COMMIT");
 }
+
+/// The SQLSTATE `sql` is refused with, probed under a savepoint of its own so the refusal leaves
+/// the transaction usable.
+fn probe(session: &mut Session, engine: &dyn StorageEngine, sql: &str) -> &'static str {
+    ok(session, engine, "SAVEPOINT probe");
+    let refused = code(session, engine, sql);
+    ok(session, engine, "ROLLBACK TO SAVEPOINT probe");
+    ok(session, engine, "RELEASE SAVEPOINT probe");
+    refused
+}
+
+/// `ROLLBACK TO SAVEPOINT` closes every cursor declared since the savepoint, held or not, and
+/// those of savepoints released into it. A cursor declared before the savepoint stays open where
+/// the last fetch left it, and one closed since stays closed.
+#[test]
+fn rollback_to_savepoint_closes_the_cursors_declared_since() {
+    let engine = fixture();
+    let mut s = Session::new(&engine);
+    ok(&mut s, &engine, "BEGIN");
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE early CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE gone CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(&mut s, &engine, "SAVEPOINT a");
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM early"), [1]);
+    ok(&mut s, &engine, "CLOSE gone");
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE inner CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE inner_held CURSOR WITH HOLD FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(&mut s, &engine, "SAVEPOINT b");
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE deeper CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(&mut s, &engine, "RELEASE SAVEPOINT b");
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM deeper"), [1]);
+    ok(&mut s, &engine, "ROLLBACK TO SAVEPOINT a");
+    for name in ["inner", "inner_held", "deeper", "gone"] {
+        assert_eq!(
+            probe(&mut s, &engine, &format!("FETCH NEXT FROM {name}")),
+            "34000",
+            "{name}"
+        );
+    }
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM early"), [2]);
+    // The names are free again.
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE inner CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM inner"), [1]);
+
+    // A cursor declared under a savepoint since released belongs to the enclosing level: rolling
+    // back to a savepoint taken after it leaves it open.
+    ok(&mut s, &engine, "SAVEPOINT c");
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE kept CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(&mut s, &engine, "RELEASE SAVEPOINT c");
+    ok(&mut s, &engine, "SAVEPOINT d");
+    ok(&mut s, &engine, "ROLLBACK TO SAVEPOINT d");
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM kept"), [1]);
+    // A failed ROLLBACK TO leaves the cursors alone.
+    probe(&mut s, &engine, "ROLLBACK TO SAVEPOINT nope");
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM kept"), [2]);
+    ok(&mut s, &engine, "COMMIT");
+}
+
+/// A `FOR UPDATE` cursor declared under a savepoint is closed by `ROLLBACK TO SAVEPOINT`, which
+/// also lets go of the row locks it took, so it can never hand out a row another session is free
+/// to change. A cursor declared before the savepoint keeps its rows locked.
+#[test]
+fn rollback_to_savepoint_never_leaves_a_cursor_over_released_locks() {
+    let engine = fixture();
+    let mut a = Session::new(&engine);
+    let mut b = Session::new(&engine);
+    ok(&mut a, &engine, "BEGIN");
+    ok(&mut a, &engine, "SAVEPOINT s");
+    ok(
+        &mut a,
+        &engine,
+        "DECLARE cu CURSOR FOR SELECT n FROM t ORDER BY n FOR UPDATE",
+    );
+    assert_eq!(fetched(&mut a, &engine, "FETCH NEXT FROM cu"), [1]);
+    ok(&mut a, &engine, "ROLLBACK TO SAVEPOINT s");
+    assert_eq!(probe(&mut a, &engine, "FETCH NEXT FROM cu"), "34000");
+    ok(&mut b, &engine, "UPDATE t SET n = n WHERE n = 1");
+    ok(&mut b, &engine, "UPDATE t SET n = n WHERE n = 2");
+
+    ok(
+        &mut a,
+        &engine,
+        "DECLARE before CURSOR FOR SELECT n FROM t ORDER BY n FOR UPDATE",
+    );
+    ok(&mut a, &engine, "SAVEPOINT s2");
+    assert_eq!(fetched(&mut a, &engine, "FETCH NEXT FROM before"), [1]);
+    ok(&mut a, &engine, "ROLLBACK TO SAVEPOINT s2");
+    assert_eq!(fetched(&mut a, &engine, "FETCH NEXT FROM before"), [2]);
+    assert_eq!(
+        code(&mut b, &engine, "UPDATE t SET n = n WHERE n = 2"),
+        "40001"
+    );
+    ok(&mut a, &engine, "COMMIT");
+    ok(&mut b, &engine, "UPDATE t SET n = n WHERE n = 2");
+}

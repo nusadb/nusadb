@@ -431,3 +431,68 @@ CLOSE ALL
 
 statement ok
 DROP TABLE c
+
+# ROLLBACK TO SAVEPOINT closes the cursors declared since the savepoint, held or not. One declared
+# before it stays open where the last fetch left it.
+statement ok
+CREATE TABLE sp (n INT)
+
+statement ok
+INSERT INTO sp VALUES (1), (2), (3)
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE before_sp CURSOR FOR SELECT n FROM sp ORDER BY n
+
+statement ok
+SAVEPOINT s
+
+query I
+FETCH NEXT FROM before_sp
+----
+1
+
+statement ok
+DECLARE after_sp CURSOR FOR SELECT n FROM sp ORDER BY n FOR UPDATE
+
+statement ok
+DECLARE held_sp CURSOR WITH HOLD FOR SELECT n FROM sp ORDER BY n
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+query I
+FETCH NEXT FROM before_sp
+----
+2
+
+statement ok
+SAVEPOINT probe
+
+statement error does not exist
+FETCH NEXT FROM after_sp
+
+statement ok
+ROLLBACK TO SAVEPOINT probe
+
+statement error does not exist
+FETCH NEXT FROM held_sp
+
+statement ok
+ROLLBACK TO SAVEPOINT probe
+
+statement ok
+DECLARE after_sp CURSOR FOR SELECT n FROM sp ORDER BY n
+
+query I
+FETCH NEXT FROM after_sp
+----
+1
+
+statement ok
+COMMIT
+
+statement ok
+DROP TABLE sp

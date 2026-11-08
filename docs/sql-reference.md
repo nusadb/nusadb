@@ -2410,6 +2410,9 @@ A cursor belongs to the transaction that declares it:
 - With `WITH HOLD`, the cursor stays open after its transaction commits, until `CLOSE` or the end of
   the session. It may be declared outside a transaction block. If its transaction rolls back, the
   cursor is closed with it.
+- `ROLLBACK TO SAVEPOINT` closes every cursor declared since that savepoint, with or without
+  `WITH HOLD`, and fetching from it afterwards is `34000`. A cursor declared before the savepoint
+  stays open, at the position the last `FETCH` or `MOVE` left it; a `CLOSE` is not undone.
 
 ```sql
 DECLARE recent CURSOR WITH HOLD FOR SELECT id FROM orders ORDER BY id DESC;

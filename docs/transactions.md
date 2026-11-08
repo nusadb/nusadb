@@ -224,7 +224,10 @@ A cursor reads a large result in pieces without holding it all on the client. It
 when the cursor is declared. A cursor declared without `WITH HOLD` belongs to its transaction: it
 can only be declared inside `BEGIN ... COMMIT` (`25P01` otherwise) and closes when the transaction
 commits or rolls back. A `WITH HOLD` cursor stays open after its transaction commits, until `CLOSE`
-or the end of the session, and is closed if that transaction rolls back. See
+or the end of the session, and is closed if that transaction rolls back. `ROLLBACK TO SAVEPOINT`
+closes every cursor declared since the savepoint, held or not, along with the row locks a
+`FOR UPDATE` cursor took; a cursor declared before the savepoint stays open where the last `FETCH`
+left it, and its rows stay locked, since they were locked when it was declared. See
 [the SQL reference](sql-reference.md#cursors) for `FETCH` and `MOVE`.
 
 ```sql

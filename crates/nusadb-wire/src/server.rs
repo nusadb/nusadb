@@ -4360,8 +4360,10 @@ fn detect_on_commit_create(sql: &str, temp_schema: &str) -> Option<OnCommitEntry
     }
 }
 
-/// Close the cursors that end with an explicit transaction. `old_state`/`new_state` bracket one
-/// statement: when it left the transaction block, the transaction committed only if it was active,
+/// Keep the cursors in step with one statement of an explicit transaction. A `SAVEPOINT`,
+/// `RELEASE SAVEPOINT` or `ROLLBACK TO SAVEPOINT` that succeeded is noted, the last closing the
+/// cursors declared since its savepoint. Otherwise the cursors that end with the transaction close:
+/// `old_state`/`new_state` bracket one statement: when it left the transaction block, the transaction committed only if it was active,
 /// the statement was a `COMMIT` and it succeeded. A `COMMIT` of a failed transaction, one the engine
 /// refused, and a `ROLLBACK` all roll back. Auto-commit statements settle their own cursors in
 /// [`stream_stmt_autocommit`].
@@ -4372,6 +4374,25 @@ fn settle_cursors_after_stmt(
     old_state: TxnState,
     new_state: TxnState,
 ) {
+    // A savepoint statement that succeeded inside the block: the cursors follow the savepoints.
+    if ok
+        && in_transaction_block(&new_state)
+        && let Some(
+            control @ (TxnControl::Savepoint(_)
+            | TxnControl::Release(_)
+            | TxnControl::RollbackTo(_)),
+        ) = control
+    {
+        if let Ok(mut store) = cursors.lock() {
+            match control {
+                TxnControl::Savepoint(name) => store.note_savepoint(name),
+                TxnControl::Release(name) => store.note_release(name),
+                TxnControl::RollbackTo(name) => store.note_rollback_to(name),
+                _ => {},
+            }
+        }
+        return;
+    }
     if !in_transaction_block(&old_state) || in_transaction_block(&new_state) {
         return;
     }
