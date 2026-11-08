@@ -257,6 +257,19 @@ fn rollback_to_savepoint_closes_the_cursors_declared_since() {
     // A failed ROLLBACK TO leaves the cursors alone.
     probe(&mut s, &engine, "ROLLBACK TO SAVEPOINT nope");
     assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM kept"), [2]);
+    // Once the newer of two savepoints of one name is released, ROLLBACK TO that name goes back
+    // to the older one and closes what was declared since it.
+    ok(&mut s, &engine, "SAVEPOINT x");
+    ok(
+        &mut s,
+        &engine,
+        "DECLARE twin CURSOR FOR SELECT n FROM t ORDER BY n",
+    );
+    ok(&mut s, &engine, "SAVEPOINT x");
+    ok(&mut s, &engine, "RELEASE SAVEPOINT x");
+    ok(&mut s, &engine, "ROLLBACK TO SAVEPOINT x");
+    assert_eq!(probe(&mut s, &engine, "FETCH NEXT FROM twin"), "34000");
+    assert_eq!(fetched(&mut s, &engine, "FETCH NEXT FROM kept"), [3]);
     ok(&mut s, &engine, "COMMIT");
 }
 

@@ -491,6 +491,34 @@ FETCH NEXT FROM after_sp
 ----
 1
 
+# Once the newer of two savepoints of one name is released, ROLLBACK TO that name goes back to the
+# older one and closes what was declared since it.
+statement ok
+SAVEPOINT x
+
+statement ok
+DECLARE twin CURSOR FOR SELECT n FROM sp ORDER BY n
+
+statement ok
+SAVEPOINT x
+
+statement ok
+RELEASE SAVEPOINT x
+
+statement ok
+ROLLBACK TO SAVEPOINT x
+
+statement error does not exist
+FETCH NEXT FROM twin
+
+statement ok
+ROLLBACK TO SAVEPOINT x
+
+query I
+FETCH NEXT FROM after_sp
+----
+2
+
 statement ok
 COMMIT
 

@@ -1916,6 +1916,35 @@ async fn revoke_after_a_snapshot_misses_no_grant() {
     }
 }
 
+/// A `GRANT` in a `REPEATABLE READ` transaction replaces a grant of the same privilege committed
+/// after its snapshot rather than adding a second row beside it.
+#[tokio::test]
+async fn grant_reads_the_grants_last_committed() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE carol LOGIN").await;
+    let mut owner2 = open(&db.engine, "owner").await;
+    let mut carol = open(&db.engine, "carol").await;
+    ok(&mut db.owner, "CREATE TABLE r (a INT)").await;
+    ok(&mut db.owner, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut db.owner, "SELECT 1").await;
+    ok(&mut owner2, "GRANT SELECT ON r TO carol").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON r TO carol WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut db.owner, "COMMIT").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE grantee = 'carol' AND object = 'public.r'"
+        )
+        .await,
+        "1"
+    );
+    ok(&mut carol, "GRANT SELECT ON r TO alice").await;
+}
+
 /// A grant and a revoke on one object never interleave: while one transaction has changed the
 /// object's grants, another that grants or revokes on it is refused (`40001`, retryable), and the
 /// first one's outcome stands.
