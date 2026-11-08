@@ -8346,8 +8346,8 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         let mut t = self.txns.lock().map_err(|_| poisoned())?;
         let txn_state = t.txns.get_mut(&txn.0).ok_or_else(|| unknown_txn(txn))?;
         let (undo, locks) = (txn_state.undo.len(), txn_state.locks.len());
-        // A same-named savepoint replaces the older one (SQL semantics).
-        txn_state.savepoints.retain(|sp| sp.name != name);
+        // A savepoint of a name already in use stacks on the older one, as in the reference:
+        // RELEASE and ROLLBACK TO find the newest, and the older one is still there after it.
         txn_state.savepoints.push(Savepoint {
             name: name.to_owned(),
             undo,

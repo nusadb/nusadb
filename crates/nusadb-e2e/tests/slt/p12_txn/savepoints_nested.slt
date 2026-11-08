@@ -103,3 +103,63 @@ SELECT v FROM t ORDER BY v
 10
 20
 21
+
+# --- a savepoint of a name already in use stacks on the older one: RELEASE or ROLLBACK TO takes the
+# newest, and the older one is still there afterwards ---
+statement ok
+CREATE TABLE same_name (v INT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO same_name VALUES (1)
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO same_name VALUES (2)
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO same_name VALUES (3)
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+query I
+SELECT v FROM same_name ORDER BY v
+----
+1
+2
+
+statement ok
+RELEASE SAVEPOINT s
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+query I
+SELECT v FROM same_name ORDER BY v
+----
+1
+
+statement ok
+RELEASE SAVEPOINT s
+
+statement error
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+COMMIT
+
+query I
+SELECT v FROM same_name ORDER BY v
+----
+1
+
+statement ok
+DROP TABLE same_name

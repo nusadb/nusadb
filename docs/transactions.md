@@ -122,6 +122,9 @@ COMMIT;
 `ROLLBACK TO SAVEPOINT` is also the way out of an aborted transaction (`25P02`) when the work before
 the savepoint is worth keeping.
 
+A savepoint may reuse the name of one still open. `ROLLBACK TO` and `RELEASE` then act on the newest
+of that name, and once it is released the older one is reachable again.
+
 The locks taken since the savepoint go with the work it undoes: rows locked with `FOR UPDATE`, keys
 written, tables locked and names of objects created after the savepoint are free for other sessions
 again. A lock the transaction already held when it took the savepoint stays until the transaction
