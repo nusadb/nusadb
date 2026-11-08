@@ -152,6 +152,9 @@ pub(super) fn run_grant(
     claim_grants(engine, txn, &targets)?;
     let _latest = rbac::LatestReads::begin(engine, txn)?;
     let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
+    if targets.len() > 1 {
+        session.read_ahead(engine, txn, &targets)?;
+    }
     // The table-wide grants are recorded together once every object is checked: one pass over the
     // privilege catalog for the whole statement, however many objects it reaches.
     let mut granted = Vec::new();

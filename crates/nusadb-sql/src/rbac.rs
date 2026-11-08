@@ -988,6 +988,72 @@ impl ResolvedSession {
         Ok(self.decide(&owner, &grants, kind, object, privilege, true))
     }
 
+    /// Read the recorded owners of, and the grants on, every one of `objects` at once, as last
+    /// committed, so the checks that follow ask nothing more of the catalogs: one pass over each
+    /// catalog for a statement reaching many objects (`ALL TABLES IN SCHEMA`), not one per object.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn read_ahead(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        objects: &[(ObjectKind, String)],
+    ) -> Result<(), Error> {
+        let mut owners: HashMap<(ObjectKind, String), Option<String>> = objects
+            .iter()
+            .map(|(kind, object)| ((*kind, object.clone()), None))
+            .collect();
+        let mut grants: HashMap<(ObjectKind, String), Vec<GrantRecord>> = objects
+            .iter()
+            .map(|(kind, object)| ((*kind, object.clone()), Vec::new()))
+            .collect();
+        {
+            let _latest = LatestReads::begin(engine, txn)?;
+            if let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? {
+                let mut scan = engine.scan(txn, cat.id)?;
+                while let Some((_, bytes)) = scan.try_next()? {
+                    if let [
+                        ast::Value::Text(k),
+                        ast::Value::Text(o),
+                        ast::Value::Text(owner),
+                    ] = row::decode(&bytes, &OWNER_SCHEMA)?.as_slice()
+                        && let Some(kind) = ObjectKind::from_catalog(k)
+                        && let Some(found) = owners.get_mut(&(kind, o.clone()))
+                    {
+                        // Two owner rows that disagree read as the bootstrap superuser's, as in
+                        // [`recorded_owner`].
+                        *found = match found.take() {
+                            Some(seen) if &seen != owner => {
+                                Some(crate::BOOTSTRAP_SUPERUSER.to_owned())
+                            },
+                            _ => Some(owner.clone()),
+                        };
+                    }
+                }
+            }
+            if let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? {
+                let mut scan = engine.scan(txn, cat.id)?;
+                while let Some((_, bytes)) = scan.try_next()? {
+                    if let Some(grant) = decode_grant(&bytes)?
+                        && let Some(held) = grants.get_mut(&(grant.kind, grant.object.clone()))
+                    {
+                        held.push(grant);
+                    }
+                }
+            }
+        }
+        let mut reads = self.reads();
+        for ((kind, object), owner) in owners {
+            reads.owners.insert((txn, kind, object), owner);
+        }
+        for ((kind, object), held) in grants {
+            reads.grants.insert((txn, kind, object), held.into());
+        }
+        drop(reads);
+        Ok(())
+    }
+
     /// The role a grant of `privilege` on `object` by this session is recorded as given by, or
     /// `None` when the session may not pass the privilege on.
     ///

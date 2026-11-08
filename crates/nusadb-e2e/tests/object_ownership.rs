@@ -2114,3 +2114,37 @@ async fn a_grant_is_recorded_as_given_by_the_role_holding_the_option() {
     ok(&mut db.root, "GRANT SELECT ON g6 TO dave").await;
     assert_eq!(grantor_of(&mut db, "dave", "g6").await, "owner");
 }
+
+/// A grant on several objects at once finds the grantor of each on its own.
+#[tokio::test]
+async fn a_grant_on_many_objects_finds_each_grantor() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE carol LOGIN",
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE team",
+        "CREATE ROLE owners",
+        "GRANT team TO erin",
+        "GRANT owners TO erin",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    for t in ["wa", "wb", "wc"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {t} (a INT)")).await;
+    }
+    ok(&mut db.root, "ALTER TABLE wb OWNER TO owners").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON wc TO team WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut db.root, "GRANT SELECT ON wa, wb TO carol").await;
+    assert_eq!(grantor_of(&mut db, "carol", "wa").await, "owner");
+    assert_eq!(grantor_of(&mut db, "carol", "wb").await, "owners");
+    ok(&mut erin, "GRANT SELECT ON wb, wc TO dave").await;
+    assert_eq!(grantor_of(&mut db, "dave", "wb").await, "owners");
+    assert_eq!(grantor_of(&mut db, "dave", "wc").await, "team");
+    refused(&mut erin, "GRANT SELECT ON wa, wc TO dave", DENIED).await;
+}
