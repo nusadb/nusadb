@@ -4951,21 +4951,11 @@ fn a_revoke_on_many_tables_reads_the_privilege_catalog_once() {
     );
 }
 
-/// Run `sql` as `user`, as a connection pins the role for its statements.
+/// Run `sql` as `user`, in a session of its own as a connection would.
 fn run_as(user: &str, sql: &str, engine: &MockEngine) -> Result<ExecutionResult, Error> {
-    let pin = |user: &str| {
-        super::session_ctx::set_session_context(
-            user,
-            &HashMap::new(),
-            "d",
-            nusadb_core::PUBLIC_SCHEMA,
-            None,
-        );
-    };
-    pin(user);
-    let result = run(sql, engine);
-    pin(crate::BOOTSTRAP_SUPERUSER);
-    result
+    let mut session = super::Session::new(engine);
+    session.set_current_user(user);
+    session.execute(plan(analyze(parse(sql)?, engine)?))
 }
 
 /// A revoke on many tables reads the owner catalog a fixed number of times, however many tables
@@ -5053,6 +5043,63 @@ fn a_revoke_on_many_tables_reads_the_owners_a_fixed_number_of_times() {
         left.iter().all(|g| g.privilege == Privilege::Insert),
         "{left:?}"
     );
+}
+
+/// The owners of several objects read in one pass are those read one at a time: an object with no
+/// owner row, and one with two rows that disagree, read as the bootstrap superuser's.
+#[test]
+fn owners_read_in_one_pass_match_those_read_one_at_a_time() {
+    use crate::ast::ObjectKind;
+    use crate::rbac::{OWNER_CATALOG, latest_owners, object_owner, set_owner};
+
+    let engine = MockEngine::new();
+    for sql in [
+        "CREATE TABLE a1 (a INT)",
+        "CREATE TABLE a2 (a INT)",
+        "CREATE TABLE a3 (a INT)",
+    ] {
+        run(sql, &engine).unwrap();
+    }
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.a1", "erin").unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.a2", "erin").unwrap();
+    // A second row naming another owner, as an earlier build could leave.
+    let catalog = engine
+        .lookup_table_as_of(txn, OWNER_CATALOG)
+        .unwrap()
+        .unwrap();
+    let second = super::row::encode(
+        &[
+            Value::Text(ObjectKind::Table.as_str().to_owned()),
+            Value::Text("public.a2".to_owned()),
+            Value::Text("dave".to_owned()),
+        ],
+        &[ColumnType::Text, ColumnType::Text, ColumnType::Text],
+    )
+    .unwrap();
+    engine.insert(txn, catalog.id, &second).unwrap();
+    crate::rbac::clear_owner(&engine, txn, ObjectKind::Table, "public.a3").unwrap();
+    engine.commit(txn).unwrap();
+
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let objects: Vec<(ObjectKind, String)> = ["public.a1", "public.a2", "public.a3"]
+        .into_iter()
+        .map(|o| (ObjectKind::Table, o.to_owned()))
+        .collect();
+    let read = latest_owners(&engine, txn, &objects).unwrap();
+    let expected = [
+        "erin",
+        crate::BOOTSTRAP_SUPERUSER,
+        crate::BOOTSTRAP_SUPERUSER,
+    ];
+    for ((kind, object), owner) in objects.iter().zip(expected) {
+        assert_eq!(read[&(*kind, object.clone())], owner, "{object}");
+        assert_eq!(
+            object_owner(&engine, txn, *kind, object).unwrap(),
+            owner,
+            "{object}"
+        );
+    }
 }
 
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches

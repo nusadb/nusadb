@@ -425,8 +425,8 @@ async fn an_uncommitted_table_in_the_schema_refuses_the_drop() {
     assert_no_dangling_foreign_key(&engine);
 }
 
-/// A view, sequence, index or renamed table another transaction is making in the schema refuses
-/// the drop with a serialization failure, as an uncommitted table does, so nothing is left filed
+/// A view, sequence, index, replaced view or renamed table another transaction is making in the
+/// schema refuses the drop with a serialization failure, as an uncommitted table does, so nothing is left filed
 /// under a schema that is gone once that transaction commits.
 #[tokio::test]
 async fn an_uncommitted_view_or_sequence_in_the_schema_refuses_the_drop() {
@@ -436,11 +436,20 @@ async fn an_uncommitted_view_or_sequence_in_the_schema_refuses_the_drop() {
         "CREATE SEQUENCE s.q",
         "CREATE INDEX ti ON s.t (id)",
         "ALTER TABLE s.t RENAME TO u",
+        "CREATE OR REPLACE VIEW s.w AS SELECT 2 AS x",
     ] {
         let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
         let (mut a, _) = open(&engine).await;
         let (mut b, _) = open(&engine).await;
-        ok(&mut a, &["CREATE SCHEMA s", "CREATE TABLE s.t (id INT)"]).await;
+        ok(
+            &mut a,
+            &[
+                "CREATE SCHEMA s",
+                "CREATE TABLE s.t (id INT)",
+                "CREATE VIEW s.w AS SELECT 1 AS x",
+            ],
+        )
+        .await;
         ok(&mut b, &["BEGIN", create]).await;
         assert_eq!(
             q(&mut a, "DROP SCHEMA s CASCADE").await,
