@@ -104,32 +104,19 @@ fn require_sequence_exists(
     Ok(())
 }
 
-/// The key-lock namespace in which the grants and revokes on one object meet. No table is ever
-/// given this id (ids are allocated upward from 1), so these locks share nothing with a real
-/// table's.
-const GRANT_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 103);
-
-/// Take the grants on each of `targets` for `txn` until it ends. Another transaction granting or
-/// revoking on one of them meanwhile is refused (`40001`, the engine does not wait), as the
-/// reference refuses the later of two concurrent changes to an object's grants, so a grant made
-/// through a grant option and the revoke of that option never both land.
+/// [`rbac::claim_grants`] of every target of a statement.
 fn claim_grants(
     engine: &dyn StorageEngine,
     txn: TxnId,
     targets: &[(ObjectKind, String)],
 ) -> Result<(), Error> {
-    use std::hash::{Hash, Hasher};
-    for (kind, object) in targets {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (kind.as_str(), object.as_str()).hash(&mut hasher);
-        engine.lock_key(
-            txn,
-            GRANT_LOCK_SPACE,
-            hasher.finish(),
-            nusadb_core::engine::RowLockMode::Exclusive,
-        )?;
-    }
-    Ok(())
+    rbac::claim_grants(
+        engine,
+        txn,
+        targets
+            .iter()
+            .map(|(kind, object)| (*kind, object.as_str())),
+    )
 }
 
 /// `GRANT privileges ON objects TO grantees`.

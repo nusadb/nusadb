@@ -153,16 +153,19 @@ pub(super) fn require_relation(
     )
 }
 
-/// Record the session's user as the owner of a new object.
+/// Record the session's user as the owner of a new object. A grant left under the name by an
+/// object that is gone does not pass to the new one (see [`crate::rbac::forget_grants_left_under`]).
 ///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction is changing the grants filed under the name; propagates
+/// storage errors.
 pub(super) fn record(
     engine: &dyn StorageEngine,
     txn: TxnId,
     kind: ObjectKind,
     object: &str,
 ) -> Result<(), Error> {
+    crate::rbac::forget_grants_left_under(engine, txn, kind, object)?;
     crate::rbac::set_owner(engine, txn, kind, object, &session_ctx::current_user())
 }
 

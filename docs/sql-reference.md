@@ -2993,7 +2993,15 @@ A `GRANT` or `REVOKE` works on the grants of its objects as last committed too, 
 `REPEATABLE READ` or `SERIALIZABLE` transaction also removes a grant committed after the
 transaction's snapshot, and counts it as passed on for `CASCADE` and `2BP01`. While one
 transaction has granted or revoked on an object, another transaction granting or revoking on the
-same object is refused with `40001` until the first one ends; retry it then. A `SERIALIZABLE`
+same object is refused with `40001` until the first one ends; retry it then. Dropping an object
+(including the tables, views and sequences a `DROP SCHEMA ... CASCADE` removes) and renaming a table
+hold its grants the same way: the drop or rename is refused with `40001` while another transaction
+has granted or revoked on the object and not yet ended, and a `GRANT` or `REVOKE` on it is refused
+while the drop or rename is open. The drop removes the grants as last committed, so a grant that
+committed after its snapshot goes with the object too, and no grant on a dropped object is left
+for a later object of the same name to take. An object created under a name, or renamed into it,
+never takes grant rows that an object of that name left behind (an earlier release could leave
+them after such a race); they are removed when the new object is created. A `SERIALIZABLE`
 transaction may also be refused with `40001` at `COMMIT` when another session changed grants after
 its snapshot, since its own privilege checks read them.
 

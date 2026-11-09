@@ -339,12 +339,15 @@ pub(super) fn run_create_table(
     )?;
     // Record who owns the new table. Without this the table would fall back to the "no recorded
     // owner" reading — owned by the bootstrap superuser — and the role that just created it would
-    // be unable to read its own table.
+    // be unable to read its own table. A grant left under the name by a table that is gone does
+    // not pass to this one.
+    let object = format!("{}.{}", def.schema, def.name);
+    crate::rbac::forget_grants_left_under(engine, txn, crate::ast::ObjectKind::Table, &object)?;
     crate::rbac::set_owner(
         engine,
         txn,
         crate::ast::ObjectKind::Table,
-        &format!("{}.{}", def.schema, def.name),
+        &object,
         &super::session_ctx::current_user(),
     )?;
     copy_like_metadata(
@@ -2396,7 +2399,9 @@ pub(super) fn run_create_schema(
         return Ok(ExecutionResult::SchemaCreated);
     }
     engine.create_schema(txn, &plan.name)?;
-    // Own the schema under its creator so its owner (not only a superuser) can later drop it.
+    // Own the schema under its creator so its owner (not only a superuser) can later drop it. A
+    // grant left under the name by a schema that is gone does not pass to this one.
+    crate::rbac::forget_grants_left_under(engine, txn, crate::ast::ObjectKind::Schema, &plan.name)?;
     crate::rbac::set_owner(
         engine,
         txn,
@@ -2686,7 +2691,7 @@ fn drop_members(
     if !owned.is_empty() {
         let kind = crate::ast::ObjectKind::Table;
         crate::rbac::clear_owners_where(engine, txn, kind, |o| owned.contains(o))?;
-        crate::rbac::delete_grants_where(engine, txn, kind, |o| owned.contains(o))?;
+        crate::rbac::delete_grants_on_each(engine, txn, kind, &owned)?;
     }
     for table in &members.tables {
         // `if_exists`: a member may already be gone, dropped with a partitioned or inherited

@@ -6713,12 +6713,17 @@ fn run_create_materialized_view(
     };
     let table_id = engine.create_table(txn, &def)?;
     // Own the backing table under the creator, like every other table-creating path; a replacement
-    // stays with the owner of what it replaced.
+    // stays with the owner of what it replaced, and keeps its grants. A new one takes no grant left
+    // under the name by a relation that is gone.
+    let object = format!("{}.{}", def.schema, def.name);
+    if replaced_owner.is_none() {
+        crate::rbac::forget_grants_left_under(engine, txn, ast::ObjectKind::Table, &object)?;
+    }
     crate::rbac::set_owner(
         engine,
         txn,
         crate::ast::ObjectKind::Table,
-        &format!("{}.{}", def.schema, def.name),
+        &object,
         &replaced_owner.unwrap_or_else(session_ctx::current_user),
     )?;
     // The backing table is new, so the body cannot read it: stream the rows straight in.
@@ -6862,12 +6867,15 @@ fn run_create_table_as(
     };
     let table_id = engine.create_table(txn, &def)?;
     // Record the creator as owner, exactly as `run_create_table` does — without it a CTAS table
-    // falls back to the bootstrap-superuser default and its own creator cannot read it.
+    // falls back to the bootstrap-superuser default and its own creator cannot read it. Like it,
+    // the table takes no grant left under its name.
+    let object = format!("{}.{}", def.schema, def.name);
+    crate::rbac::forget_grants_left_under(engine, txn, ast::ObjectKind::Table, &object)?;
     crate::rbac::set_owner(
         engine,
         txn,
         crate::ast::ObjectKind::Table,
-        &format!("{}.{}", def.schema, def.name),
+        &object,
         &session_ctx::current_user(),
     )?;
     // Stream the source rows straight into the new table: the body never reads the new (empty)

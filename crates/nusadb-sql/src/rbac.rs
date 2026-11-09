@@ -1401,6 +1401,10 @@ pub fn rename_owned_object(
     from: &str,
     to: &str,
 ) -> Result<(), Error> {
+    // The grants under both names are held, and any left under the new name by an object that is
+    // gone are dropped before the renamed object brings its own.
+    claim_grants(engine, txn, [(kind, from), (kind, to)])?;
+    forget_grants_left_under(engine, txn, kind, to)?;
     let owner = object_owner(engine, txn, kind, from)?;
     if clear_owner(engine, txn, kind, from)? {
         set_owner(engine, txn, kind, to, &owner)?;
@@ -2352,32 +2356,100 @@ fn clear_revoked_defaults(
     Ok(())
 }
 
-/// Remove every grant on an object — used when the object is dropped, so a later object reusing
+/// Remove every grant on an object, used when the object is dropped, so a later object reusing
 /// the name does not inherit the old one's permissions.
 ///
+/// The object's grants are claimed first ([`claim_grants`]) and then read as last committed plus
+/// this transaction's own, whatever its snapshot: a grant still being made in another transaction
+/// refuses the drop, and one committed after the snapshot is removed with the rest.
+///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction is changing the object's grants; propagates storage errors.
 pub fn delete_grants_on(
     engine: &dyn StorageEngine,
     txn: TxnId,
     kind: ObjectKind,
     object: &str,
 ) -> Result<(), Error> {
+    claim_grants(engine, txn, [(kind, object)])?;
+    let _latest = LatestReads::begin(engine, txn)?;
     delete_grants_matching(engine, txn, kind, Some(object), |o| o == object)
 }
 
-/// Remove every grant on each `kind` object whose name satisfies `pick`, in one pass over each
-/// privilege catalog: how a statement dropping many objects at once removes them.
+/// Remove every grant on each of the `kind` objects named in `objects`, in one pass over each
+/// privilege catalog.
+///
+/// How a statement dropping many objects at once removes them. Each object's grants are claimed
+/// and read as last committed, as [`delete_grants_on`] does.
 ///
 /// # Errors
-/// Propagates storage errors.
-pub fn delete_grants_where(
+/// `40001` while another transaction is changing the grants on one of them; propagates storage
+/// errors.
+pub fn delete_grants_on_each(
     engine: &dyn StorageEngine,
     txn: TxnId,
     kind: ObjectKind,
-    pick: impl Fn(&str) -> bool,
+    objects: &HashSet<String, impl std::hash::BuildHasher>,
 ) -> Result<(), Error> {
-    delete_grants_matching(engine, txn, kind, None, pick)
+    claim_grants(engine, txn, objects.iter().map(|o| (kind, o.as_str())))?;
+    let _latest = LatestReads::begin(engine, txn)?;
+    delete_grants_matching(engine, txn, kind, None, |o| objects.contains(o))
+}
+
+/// Remove the grants filed under `object`, which a new object is about to take.
+///
+/// Called by every statement that creates an object, or renames one into a name, once the name is
+/// known to be free and before it records the owner, which replaces any owner row under the name
+/// the same way. Rows found there were left behind by an object of the name that is gone (an
+/// earlier release could leave them), and must not pass to the new object.
+///
+/// # Errors
+/// `40001` while another transaction is changing the grants filed under the name; propagates
+/// storage errors.
+pub fn forget_grants_left_under(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<(), Error> {
+    claim_grants(engine, txn, [(kind, object)])?;
+    let _latest = LatestReads::begin(engine, txn)?;
+    delete_grants_matching(engine, txn, kind, Some(object), |o| o == object)
+}
+
+/// The key-lock namespace in which the statements changing one object's grants meet. No table is
+/// ever given this id (ids are allocated upward from 1), so these locks share nothing with a real
+/// table's.
+const GRANT_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 103);
+
+/// Hold the grants on each of `targets` for `txn` until it ends.
+///
+/// `GRANT` and `REVOKE` take them, and so does every statement that drops or renames an object or
+/// creates one under a name. Another transaction doing any of these on one of the objects meanwhile is refused (`40001`, the
+/// engine does not wait), as the reference refuses the later of two concurrent changes to an
+/// object's grants: a grant made through a grant option and the revoke of that option never both
+/// land, and a grant never lands on an object being dropped, where a later object of its name
+/// would take it.
+///
+/// # Errors
+/// `40001` while another transaction holds one of them; propagates storage errors.
+pub fn claim_grants<'a>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    targets: impl IntoIterator<Item = (ObjectKind, &'a str)>,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    for (kind, object) in targets {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (kind.as_str(), object).hash(&mut hasher);
+        engine.lock_key(
+            txn,
+            GRANT_LOCK_SPACE,
+            hasher.finish(),
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
+    }
+    Ok(())
 }
 
 /// [`delete_grants_where`], skipping without decoding a row that cannot hold `needle` when given.
@@ -2482,6 +2554,8 @@ fn rename_object_grants(
     from: &str,
     to: &str,
 ) -> Result<(), Error> {
+    // The grants as last committed: the caller holds them, so none is changing meanwhile.
+    let _latest = LatestReads::begin(engine, txn)?;
     let moving: Vec<GrantRecord> = all_grants(engine, txn)?
         .into_iter()
         .filter(|g| g.kind == kind && g.object == from)
