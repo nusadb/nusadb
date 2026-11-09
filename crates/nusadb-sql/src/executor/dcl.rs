@@ -244,8 +244,10 @@ pub(super) fn run_revoke(
     // The table-wide grants on every target are read in one pass, revoked there, and written back
     // together once every object is checked, however many objects the statement reaches.
     let mut book = rbac::GrantBook::load(engine, txn, &targets)?;
+    let members = rbac::MemberGrantors::load(engine, txn)?;
     for (kind, object) in targets {
         require_sequence_exists(kind, &object, engine)?;
+        let owner = rbac::object_owner(engine, txn, kind, &object)?;
         let wanted = plan
             .privileges
             .clone()
@@ -267,6 +269,8 @@ pub(super) fn run_revoke(
                 kind,
                 object: &object,
                 privilege,
+                owner: &owner,
+                members: &members,
             };
             for grantee in &plan.grantees {
                 let mut visited = std::collections::HashSet::new();
@@ -341,6 +345,10 @@ struct RevokeTarget<'a> {
     kind: ObjectKind,
     object: &'a str,
     privilege: Privilege,
+    /// The object's owner, whose right to grant comes with ownership.
+    owner: &'a str,
+    /// Who belongs to which role, for the grants an earlier release recorded under a member.
+    members: &'a rbac::MemberGrantors,
 }
 
 /// Revoke one (grantee, object, privilege) triple, honouring `GRANT OPTION FOR` and the
@@ -370,9 +378,17 @@ fn revoke_one(
         kind,
         object,
         privilege,
-        ..
+        owner,
+        members,
     } = *target;
-    let dependents = book.dependents(grantee, kind, object, privilege);
+    let mut dependents = book.dependents(grantee, kind, object, privilege);
+    // A grant an earlier release recorded under the member who made it through `grantee`'s
+    // option depends on that option too.
+    dependents.extend(
+        book.member_dependents(grantee, kind, object, privilege, |g| {
+            members.may_have_used(g, grantee, owner)
+        }),
+    );
     if !dependents.is_empty() {
         if !plan.cascade {
             return Err(Error::DependentObjects(format!(

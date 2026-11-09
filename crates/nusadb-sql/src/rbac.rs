@@ -1792,6 +1792,47 @@ pub struct GrantBook {
     rows: HashMap<(ObjectKind, String), Vec<BookRow>>,
 }
 
+/// The roles a revoke reads to tell which grants an earlier release recorded under the member who
+/// made them (see [`GrantBook::member_dependents`]).
+#[derive(Debug)]
+pub struct MemberGrantors {
+    memberships: Vec<MembershipRecord>,
+    superusers: HashSet<String>,
+}
+
+impl MemberGrantors {
+    /// Read the memberships and the superusers.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn load(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        let _latest = LatestReads::begin(engine, txn)?;
+        Ok(Self {
+            memberships: all_memberships(engine, txn)?,
+            superusers: all_roles(engine, txn)?
+                .into_iter()
+                .filter(|r| r.superuser)
+                .map(|r| r.name)
+                .collect(),
+        })
+    }
+
+    /// Whether `grantor` could have passed a privilege on through `role`'s grant option on an
+    /// object owned by `owner`: it is a member of `role` (every role is a member of `PUBLIC`), and
+    /// its right to grant did not come from being, or belonging to, the owner or a superuser.
+    #[must_use]
+    pub fn may_have_used(&self, grantor: &str, role: &Grantee, owner: &str) -> bool {
+        let held = membership_closure_from(&self.memberships, grantor);
+        if held.contains(owner) || held.iter().any(|r| self.superusers.contains(r)) {
+            return false;
+        }
+        match role {
+            Grantee::Public => true,
+            Grantee::Role(name) => name != grantor && held.contains(name),
+        }
+    }
+}
+
 /// One row of a [`GrantBook`].
 #[derive(Debug)]
 struct BookRow {
@@ -1853,6 +1894,45 @@ impl GrantBook {
             .into_iter()
             .flatten()
             .filter(move |r| !r.removed && r.grant.privilege == privilege)
+    }
+
+    /// The grants on the object recorded as given by a role that may have passed `privilege` on
+    /// through `role`'s grant option while holding none of its own.
+    ///
+    /// Earlier releases recorded a grant made through a role's grant option as given by the member
+    /// who made it, where this release records the role. Such a row depends on the
+    /// role's option as much as one naming the role does, so revoking the role's option reaches it
+    /// as well. A row counts when `role` holds the option there, its grantor holds no grant option
+    /// of its own for the privilege on the object, and `may_have_used` says the grantor could have
+    /// used `role`'s option (see [`MemberGrantors::may_have_used`]). This only ever adds
+    /// dependents: a revoke takes away more, or `RESTRICT` refuses more, never less.
+    pub fn member_dependents(
+        &mut self,
+        role: &Grantee,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+        may_have_used: impl Fn(&str) -> bool,
+    ) -> Vec<GrantRecord> {
+        let mut options = HashSet::new();
+        for row in self.live(kind, object, privilege) {
+            if row.grant.grantable {
+                options.insert(row.grant.grantee.as_str().to_owned());
+            }
+        }
+        if !options.contains(role.as_str()) {
+            return Vec::new();
+        }
+        self.live(kind, object, privilege)
+            .filter(|r| {
+                let grantor = r.grant.grantor.as_str();
+                grantor != role.as_str()
+                    && r.grant.grantee.as_str() != grantor
+                    && !options.contains(grantor)
+                    && may_have_used(grantor)
+            })
+            .map(|r| r.grant.clone())
+            .collect()
     }
 
     /// [`dependent_grants`], as the statement has left the grants so far.

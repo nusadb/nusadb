@@ -1002,6 +1002,20 @@ replace it, comment on it or drop it, its drop leaves the table's owner and gran
 owner cannot be changed (`0A000`). The grants under that key still reach both, so a role granted
 `SELECT` on the table reads the view too. Drop the view and create it again under a name of its own.
 
+**Grants passed on through a role's grant option.** This release records such a grant as given by
+the role whose option was used, so revoking that role's option with `CASCADE` removes the grant and
+`RESTRICT` refuses while it exists. Earlier releases recorded the member who made the grant as its
+grantor instead. Those rows are kept as they are, and a `REVOKE` of a role's privilege or of its
+grant option (`GRANT OPTION FOR`) also counts as dependent every grant on the object whose recorded
+grantor belongs to that role (every role belongs to `PUBLIC`), holds no grant option of its own for
+the privilege on that object, and is neither the object's owner, a member of the owner, nor a
+superuser or a member of one. `CASCADE` then removes those grants and `RESTRICT` refuses, as for a
+grant this release recorded. A grantor that belongs to several roles holding the option counts as
+dependent on each of them, so revoking any one of those options with `CASCADE` removes its grant;
+this can only take away more than the grantor's own role would have, never less. To see such rows,
+list the grants in `nusadb_privileges` whose grantor is not the owner and holds no grantable row of
+its own for the same object and privilege.
+
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
 this release opens a database it records which sequences those are, every sequence the database

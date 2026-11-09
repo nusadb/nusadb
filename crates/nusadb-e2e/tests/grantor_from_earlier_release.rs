@@ -1,0 +1,127 @@
+//! Grants an earlier release recorded under the member who made them.
+//!
+//! A grant made through a role's grant option is recorded as given by that role. Earlier releases
+//! recorded the member who made it instead. Revoking the role's option must still reach such a
+//! grant: `CASCADE` removes it and `RESTRICT` refuses, as for a grant recorded under the role. A
+//! grant whose grantor holds an option of its own is not touched.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use nusadb_core::IsolationLevel;
+use nusadb_sql::ast::{Grantee, ObjectKind, Privilege};
+use nusadb_sql::rbac::GrantRecord;
+use wire_session::{DENIED, Db, ok, open, refused};
+
+/// Write a `SELECT` grant on `public.<table>` to `grantee`, recorded as given by `grantor`, the way
+/// an earlier release wrote it.
+fn legacy_grant(db: &Db, table: &str, grantee: &str, grantor: &str, grantable: bool) {
+    let txn = db.engine.begin(IsolationLevel::default()).unwrap();
+    nusadb_sql::rbac::insert_grant(
+        &*db.engine,
+        txn,
+        &GrantRecord {
+            grantee: Grantee::Role(grantee.to_owned()),
+            kind: ObjectKind::Table,
+            object: format!("public.{table}"),
+            privilege: Privilege::Select,
+            grantor: grantor.to_owned(),
+            grantable,
+        },
+    )
+    .unwrap();
+    db.engine.commit(txn).unwrap();
+}
+
+#[tokio::test]
+async fn revoking_a_roles_option_reaches_grants_recorded_under_its_member() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO erin",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    let mut dave = open(&db.engine, "dave").await;
+    for table in ["gt", "gv", "gw"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {table} (a INT)")).await;
+        ok(
+            &mut db.owner,
+            &format!("GRANT SELECT ON {table} TO team WITH GRANT OPTION"),
+        )
+        .await;
+    }
+    // erin passed SELECT on through team's option; the row names erin.
+    legacy_grant(&db, "gt", "dave", "erin", false);
+    // On gv dave got the option too and passed it on to alice.
+    legacy_grant(&db, "gv", "dave", "erin", true);
+    ok(&mut dave, "GRANT SELECT ON gv TO alice").await;
+    // On gw erin holds an option of her own, so her grant does not hang on team's.
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON gw TO erin WITH GRANT OPTION",
+    )
+    .await;
+    legacy_grant(&db, "gw", "dave", "erin", false);
+
+    ok(&mut dave, "SELECT * FROM gt").await;
+    refused(&mut db.owner, "REVOKE SELECT ON gt FROM team", "2BP01").await;
+    ok(&mut dave, "SELECT * FROM gt").await;
+    ok(&mut db.owner, "REVOKE SELECT ON gt FROM team CASCADE").await;
+    refused(&mut dave, "SELECT * FROM gt", DENIED).await;
+    refused(&mut erin, "SELECT * FROM gt", DENIED).await;
+
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON gv FROM team CASCADE",
+    )
+    .await;
+    refused(&mut dave, "SELECT * FROM gv", DENIED).await;
+    refused(&mut db.alice, "SELECT * FROM gv", DENIED).await;
+    ok(&mut erin, "SELECT * FROM gv").await;
+
+    ok(&mut db.owner, "REVOKE SELECT ON gw FROM team").await;
+    ok(&mut dave, "SELECT * FROM gw").await;
+    ok(&mut erin, "SELECT * FROM gw").await;
+}
+
+/// A grant recorded under the object's owner, or under a member of a role the revoke does not
+/// name, is not a dependent of that role's option.
+#[tokio::test]
+async fn grants_of_the_owner_and_of_non_members_are_not_dependents() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "CREATE ROLE other",
+        "GRANT other TO erin",
+        "GRANT team TO owner",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE g (a INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON g TO team WITH GRANT OPTION").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON g TO other WITH GRANT OPTION",
+    )
+    .await;
+    // The owner belongs to team, but its right to grant comes with ownership.
+    ok(&mut db.owner, "GRANT SELECT ON g TO alice").await;
+    // erin is a member of other, not of team.
+    legacy_grant(&db, "g", "dave", "erin", false);
+    ok(&mut db.owner, "REVOKE SELECT ON g FROM team").await;
+    ok(&mut db.alice, "SELECT * FROM g").await;
+    ok(&mut dave, "SELECT * FROM g").await;
+}
