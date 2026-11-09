@@ -1945,6 +1945,79 @@ async fn grant_reads_the_grants_last_committed() {
     ok(&mut carol, "GRANT SELECT ON r TO alice").await;
 }
 
+/// A grant is recorded as given by the nearest role holding the grant option for the privilege
+/// granted, never by a nearer role whose option is for another privilege; revoking that option
+/// with `CASCADE` then takes the grant away.
+#[tokio::test]
+async fn the_grantor_holds_the_option_for_the_privilege_granted() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE near",
+        "CREATE ROLE mid",
+        "CREATE ROLE far",
+        "GRANT near TO erin",
+        "GRANT mid TO erin",
+        "GRANT far TO mid",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE g (a INT)").await;
+    ok(&mut db.owner, "GRANT UPDATE ON g TO near WITH GRANT OPTION").await;
+    ok(&mut db.owner, "GRANT SELECT ON g TO far WITH GRANT OPTION").await;
+    ok(&mut erin, "GRANT SELECT ON g TO dave").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT grantor FROM nusadb_privileges WHERE grantee = 'dave'"
+        )
+        .await,
+        "far"
+    );
+    ok(&mut db.owner, "REVOKE SELECT ON g FROM far CASCADE").await;
+    refused(&mut dave, "SELECT * FROM g", DENIED).await;
+}
+
+/// A `GRANT` naming several objects reads their owners and grants as last committed, as one naming
+/// a single object does: in a `REPEATABLE READ` transaction it uses a grant option committed after
+/// the snapshot, and records the grants as given by the role holding it.
+#[tokio::test]
+async fn a_grant_on_several_objects_reads_the_options_last_committed() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO erin",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    ok(&mut db.owner, "CREATE TABLE r1 (a INT)").await;
+    ok(&mut db.owner, "CREATE TABLE r2 (a INT)").await;
+    ok(&mut erin, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut erin, "SELECT 1").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON r1, r2 TO team WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut erin, "GRANT SELECT ON r1, r2 TO dave").await;
+    ok(&mut erin, "COMMIT").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(grantor, ',' ORDER BY object) FROM nusadb_privileges \
+             WHERE grantee = 'dave'"
+        )
+        .await,
+        "team,team"
+    );
+}
+
 /// A grant and a revoke on one object never interleave: while one transaction has changed the
 /// object's grants, another that grants or revokes on it is refused (`40001`, retryable), and the
 /// first one's outcome stands.
