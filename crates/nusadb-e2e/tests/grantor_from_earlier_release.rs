@@ -22,12 +22,24 @@ use wire_session::{DENIED, Db, ok, open, refused};
 /// Write a `SELECT` grant on `public.<table>` to `grantee`, recorded as given by `grantor`, the way
 /// an earlier release wrote it.
 fn legacy_grant(db: &Db, table: &str, grantee: &str, grantor: &str, grantable: bool) {
+    legacy_grant_to(
+        db,
+        table,
+        Grantee::Role(grantee.to_owned()),
+        grantor,
+        grantable,
+    );
+}
+
+/// [`legacy_grant`] to any grantee, `PUBLIC` included: an earlier release let `PUBLIC` hold a
+/// grant option.
+fn legacy_grant_to(db: &Db, table: &str, grantee: Grantee, grantor: &str, grantable: bool) {
     let txn = db.engine.begin(IsolationLevel::default()).unwrap();
     nusadb_sql::rbac::insert_grant(
         &*db.engine,
         txn,
         &GrantRecord {
-            grantee: Grantee::Role(grantee.to_owned()),
+            grantee,
             kind: ObjectKind::Table,
             object: format!("public.{table}"),
             privilege: Privilege::Select,
@@ -132,4 +144,48 @@ async fn grants_of_the_owner_and_of_non_members_are_not_dependents() {
     ok(&mut db.owner, "GRANT SELECT ON g TO plain").await;
     ok(&mut db.owner, "REVOKE SELECT ON g FROM plain").await;
     ok(&mut dave, "SELECT * FROM g").await;
+}
+
+/// A superuser that belongs to the role could grant without the role's option, so its grant is
+/// not a dependent of that option: revoking the option from the role leaves it in place.
+#[tokio::test]
+async fn a_grant_of_a_superuser_member_is_not_a_dependent() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE sam SUPERUSER LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO sam",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE gs (a INT)").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON gs TO team WITH GRANT OPTION",
+    )
+    .await;
+    legacy_grant(&db, "gs", "dave", "sam", false);
+    ok(&mut db.owner, "REVOKE SELECT ON gs FROM team").await;
+    ok(&mut dave, "SELECT * FROM gs").await;
+}
+
+/// Every role belongs to `PUBLIC`, so a grant an earlier release recorded under a role holding no
+/// option of its own may have been made through an option `PUBLIC` held: revoking from `PUBLIC`
+/// then needs `CASCADE`, which removes it.
+#[tokio::test]
+async fn a_grant_made_through_the_option_of_public_is_a_dependent() {
+    let mut db = Db::new().await;
+    for sql in ["CREATE ROLE gus LOGIN", "CREATE ROLE dave LOGIN"] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE gp (a INT)").await;
+    legacy_grant_to(&db, "gp", Grantee::Public, "owner", true);
+    legacy_grant(&db, "gp", "dave", "gus", false);
+    refused(&mut db.owner, "REVOKE SELECT ON gp FROM PUBLIC", "2BP01").await;
+    ok(&mut dave, "SELECT * FROM gp").await;
+    ok(&mut db.owner, "REVOKE SELECT ON gp FROM PUBLIC CASCADE").await;
+    refused(&mut dave, "SELECT * FROM gp", DENIED).await;
 }
