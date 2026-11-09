@@ -6522,6 +6522,79 @@ fn claim_name(
     Ok(())
 }
 
+/// The key-lock namespace in which the statements creating objects in a schema meet the statements
+/// creating or dropping that schema. No table is ever given this id (ids are allocated upward from
+/// 1), so these locks share nothing with a real table's.
+const SCHEMA_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 104);
+
+/// Take `schema` for `txn` until it ends, shared or exclusively.
+fn lock_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    mode: nusadb_core::engine::RowLockMode,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    schema.hash(&mut hasher);
+    engine.lock_key(txn, SCHEMA_LOCK_SPACE, hasher.finish(), mode)?;
+    Ok(())
+}
+
+/// Hold `schema` for an object `txn` creates in it, until `txn` ends, and require the schema to
+/// exist.
+///
+/// Creators hold it shared, so they never refuse one another; `CREATE SCHEMA` and `DROP SCHEMA`
+/// hold it exclusively ([`claim_schema_exclusively`]). Whichever comes second is refused with
+/// `40001` (the engine does not wait), so no object is created in a schema while another
+/// transaction drops it, or in one still being created that may yet roll back. The schema is looked
+/// up once the claim is held, as last committed: one dropped by a transaction that committed after
+/// this one's snapshot is gone. A temporary schema is made with the session's first temporary
+/// table, after this, so it need not exist yet; only its own session creates in it.
+///
+/// # Errors
+/// `40001` while another transaction is creating or dropping the schema; `3F000` when it does not
+/// exist; propagates storage errors.
+pub(super) fn claim_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<(), Error> {
+    lock_schema(
+        engine,
+        txn,
+        schema,
+        nusadb_core::engine::RowLockMode::Shared,
+    )?;
+    if schema != nusadb_core::PUBLIC_SCHEMA
+        && !schema.starts_with(comment::TEMP_SCHEMA_PREFIX)
+        && engine.lookup_schema(schema)?.is_none()
+    {
+        return Err(Error::SchemaNotFound {
+            name: schema.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Hold `schema` exclusively for `txn` until it ends, to create or drop it: a transaction creating
+/// an object in it meanwhile is refused, and this is refused while one is (see [`claim_schema`]).
+///
+/// # Errors
+/// `40001` while another transaction holds the schema; propagates storage errors.
+pub(super) fn claim_schema_exclusively(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<(), Error> {
+    lock_schema(
+        engine,
+        txn,
+        schema,
+        nusadb_core::engine::RowLockMode::Exclusive,
+    )
+}
+
 /// The name `name` must be free in `schema` for a new relation of kind `kind`, and no relation of
 /// another schema may be filed under the same key (see [`relation_named`]).
 ///
@@ -6545,6 +6618,7 @@ pub(super) fn require_relation_name_free(
     name: &str,
     kind: Relation,
 ) -> Result<(), Error> {
+    claim_schema(engine, txn, schema)?;
     let key = crate::analyzer::qualified_display(schema, name);
     claim_name(engine, txn, "relation", "", &key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
@@ -6598,6 +6672,7 @@ pub(super) fn relation_name_held(
     schema: &str,
     name: &str,
 ) -> Result<bool, Error> {
+    claim_schema(engine, txn, schema)?;
     let key = crate::analyzer::qualified_display(schema, name);
     claim_name(engine, txn, "relation", "", &key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
@@ -6901,6 +6976,8 @@ fn run_create_view(
     // IF NOT EXISTS: re-checked here as last committed (the analyzer skipped its clash error): an
     // existing relation of the name makes this a no-op.
     let (schema, bare) = ownership::relation_in(&p.schema, &p.name);
+    // A replacement is made in the schema too, so it holds the schema as a new view does.
+    claim_schema(engine, txn, schema)?;
     if p.if_not_exists && relation_name_held(engine, txn, schema, bare)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);

@@ -188,6 +188,9 @@ level:
 
 - a table another transaction created is not there yet (`42P01`), and creating one with the same
   name fails with `40001` until that transaction ends;
+- a schema another transaction is creating or dropping cannot be created in: a table, view,
+  sequence or index created there fails with `40001` until that transaction ends, and `DROP SCHEMA`
+  fails with `40001` while another transaction is creating something in the schema;
 - a table another transaction altered keeps its committed columns, so `SELECT *` returns the
   committed shape and an `INSERT` without a column list counts the committed columns;
 - a table another transaction renamed answers to its committed name only;

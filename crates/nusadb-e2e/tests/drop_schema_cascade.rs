@@ -425,11 +425,183 @@ async fn an_uncommitted_table_in_the_schema_refuses_the_drop() {
     assert_no_dangling_foreign_key(&engine);
 }
 
-/// Tables committed into the schema while `DROP SCHEMA ... CASCADE` runs are either dropped with
-/// their foreign keys or make the drop fail; none is dropped bare, so no foreign key is left
-/// naming a dropped table.
+/// A view, sequence, index or renamed table another transaction is making in the schema refuses
+/// the drop with a serialization failure, as an uncommitted table does, so nothing is left filed
+/// under a schema that is gone once that transaction commits.
+#[tokio::test]
+async fn an_uncommitted_view_or_sequence_in_the_schema_refuses_the_drop() {
+    for create in [
+        "CREATE VIEW s.v AS SELECT 1 AS x",
+        "CREATE TABLE s.c AS SELECT 1 AS x",
+        "CREATE SEQUENCE s.q",
+        "CREATE INDEX ti ON s.t (id)",
+        "ALTER TABLE s.t RENAME TO u",
+    ] {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+        let (mut a, _) = open(&engine).await;
+        let (mut b, _) = open(&engine).await;
+        ok(&mut a, &["CREATE SCHEMA s", "CREATE TABLE s.t (id INT)"]).await;
+        ok(&mut b, &["BEGIN", create]).await;
+        assert_eq!(
+            q(&mut a, "DROP SCHEMA s CASCADE").await,
+            ["E:40001"],
+            "{create}"
+        );
+        ok(&mut b, &["COMMIT"]).await;
+        ok(&mut a, &["DROP SCHEMA s CASCADE"]).await;
+        assert!(
+            nusadb_sql::orphaned_schema_objects(&*engine)
+                .unwrap()
+                .is_empty(),
+            "{create}"
+        );
+        for catalog in ["tables", "views", "sequences"] {
+            let schema = if catalog == "sequences" {
+                "sequence_schema"
+            } else {
+                "table_schema"
+            };
+            assert_eq!(
+                q(
+                    &mut a,
+                    &format!(
+                        "SELECT COUNT(*) FROM information_schema.{catalog} WHERE {schema} = 's'"
+                    )
+                )
+                .await,
+                ["D:0"],
+                "{create}: {catalog}"
+            );
+        }
+    }
+}
+
+/// A transaction whose snapshot predates a committed `DROP SCHEMA` cannot create in the schema
+/// afterwards: the schema is read as last committed.
+#[tokio::test]
+async fn a_create_after_the_drop_finds_the_schema_gone() {
+    for create in [
+        "CREATE TABLE s.t2 (id INT)",
+        "CREATE VIEW s.v AS SELECT 1 AS x",
+        "CREATE SEQUENCE s.q",
+    ] {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+        let (mut a, _) = open(&engine).await;
+        let (mut b, _) = open(&engine).await;
+        ok(&mut a, &["CREATE SCHEMA s", "CREATE TABLE s.t (id INT)"]).await;
+        ok(
+            &mut b,
+            &["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT 1 FROM s.t"],
+        )
+        .await;
+        ok(&mut a, &["DROP SCHEMA s CASCADE"]).await;
+        assert_eq!(q(&mut b, create).await, ["E:3F000"], "{create}");
+        ok(&mut b, &["ROLLBACK"]).await;
+        assert!(
+            nusadb_sql::orphaned_schema_objects(&*engine)
+                .unwrap()
+                .is_empty(),
+            "{create}"
+        );
+    }
+}
+
+/// A drop whose snapshot predates a view or sequence another transaction committed into the
+/// schema fails with a serialization failure rather than leave it behind, and a retry drops it.
+#[tokio::test]
+async fn a_drop_older_than_a_committed_view_is_retried() {
+    for create in ["CREATE VIEW s.v AS SELECT 1 AS x", "CREATE SEQUENCE s.q"] {
+        for drop in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
+            let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+            let (mut a, _) = open(&engine).await;
+            let (mut b, _) = open(&engine).await;
+            ok(
+                &mut a,
+                &["CREATE SCHEMA s", "BEGIN ISOLATION LEVEL REPEATABLE READ"],
+            )
+            .await;
+            // The transaction's snapshot is taken here, before the create.
+            assert_eq!(q(&mut a, "SELECT 1").await, ["D:1"]);
+            ok(&mut b, &[create]).await;
+            assert_eq!(q(&mut a, drop).await, ["E:40001"], "{create}; {drop}");
+            ok(&mut a, &["ROLLBACK", "DROP SCHEMA s CASCADE"]).await;
+            assert!(
+                nusadb_sql::orphaned_schema_objects(&*engine)
+                    .unwrap()
+                    .is_empty(),
+                "{create}; {drop}"
+            );
+        }
+    }
+}
+
+/// Transactions creating objects in one schema at once do not refuse one another; the drop waits
+/// for neither, and is refused while either is open.
+#[tokio::test]
+async fn creators_in_one_schema_do_not_refuse_one_another() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    let (mut b, _) = open(&engine).await;
+    let (mut c, _) = open(&engine).await;
+    ok(
+        &mut a,
+        &["CREATE SCHEMA s", "CREATE VIEW s.v AS SELECT 1 AS x"],
+    )
+    .await;
+    ok(&mut b, &["BEGIN", "CREATE TABLE s.x (id INT)"]).await;
+    ok(
+        &mut c,
+        &[
+            "BEGIN",
+            "CREATE SEQUENCE s.q",
+            "CREATE OR REPLACE VIEW s.v AS SELECT 2 AS x",
+        ],
+    )
+    .await;
+    assert_eq!(q(&mut a, "DROP SCHEMA s CASCADE").await, ["E:40001"]);
+    ok(&mut b, &["COMMIT"]).await;
+    assert_eq!(q(&mut a, "DROP SCHEMA s CASCADE").await, ["E:40001"]);
+    ok(&mut c, &["COMMIT"]).await;
+    ok(&mut a, &["DROP SCHEMA s CASCADE"]).await;
+    assert!(
+        nusadb_sql::orphaned_schema_objects(&*engine)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Nothing is created in a schema another transaction is still creating: it may yet roll back.
+#[tokio::test]
+async fn nothing_is_created_in_an_uncommitted_schema() {
+    for create in [
+        "CREATE TABLE n.t (id INT)",
+        "CREATE VIEW n.v AS SELECT 1 AS x",
+        "CREATE SEQUENCE n.q",
+    ] {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+        let (mut a, _) = open(&engine).await;
+        let (mut b, _) = open(&engine).await;
+        ok(&mut a, &["BEGIN", "CREATE SCHEMA n"]).await;
+        assert_eq!(q(&mut b, create).await, ["E:40001"], "{create}");
+        ok(&mut a, &["ROLLBACK"]).await;
+        assert!(
+            nusadb_sql::orphaned_schema_objects(&*engine)
+                .unwrap()
+                .is_empty(),
+            "{create}"
+        );
+        assert_eq!(q(&mut b, create).await, ["E:3F000"], "{create}");
+    }
+}
+
+/// Tables created in the schema while `DROP SCHEMA ... CASCADE` is retried are either dropped with
+/// their foreign keys, or not created at all: a create and the drop refuse each other with a
+/// serialization failure, and a create after the drop finds no schema. None is dropped bare, so no
+/// foreign key is left naming a dropped table, and none is left in the dropped schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tables_created_during_the_drop_are_never_dropped_bare() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut a, _) = open(&engine).await;
     ok(
@@ -446,16 +618,26 @@ async fn tables_created_during_the_drop_are_never_dropped_bare() {
         ok(&mut a, &[sql.as_str()]).await;
     }
     let (mut creator, _) = open(&engine).await;
-    let creating = tokio::spawn(async move {
-        let mut created = 0;
-        for k in 0..300 {
-            let sql = format!("CREATE TABLE s.late{k} (id INT, pid INT REFERENCES par)");
-            if q(&mut creator, &sql).await.is_empty() {
-                created += 1;
+    let created = Arc::new(AtomicUsize::new(0));
+    let creating = tokio::spawn({
+        let created = Arc::clone(&created);
+        async move {
+            for k in 0..300 {
+                let sql = format!("CREATE TABLE s.late{k} (id INT, pid INT REFERENCES par)");
+                match q(&mut creator, &sql).await.as_slice() {
+                    [] => {
+                        created.fetch_add(1, Ordering::SeqCst);
+                    },
+                    [e] if e == "E:40001" || e == "E:3F000" => {},
+                    other => panic!("{other:?}"),
+                }
             }
         }
-        created
     });
+    // The drop starts once the creates are under way, so the two race.
+    while created.load(Ordering::SeqCst) < 3 && !creating.is_finished() {
+        tokio::task::yield_now().await;
+    }
     let (mut dropper, _) = open(&engine).await;
     let dropped = loop {
         match q(&mut dropper, "DROP SCHEMA s CASCADE").await.as_slice() {
@@ -467,8 +649,11 @@ async fn tables_created_during_the_drop_are_never_dropped_bare() {
             break false;
         }
     };
-    let created = creating.await.unwrap();
-    assert!(created > 0, "no table was created while the drop ran");
+    creating.await.unwrap();
+    assert!(
+        created.load(Ordering::SeqCst) > 0,
+        "no table was created while the drop ran"
+    );
     if !dropped {
         ok(&mut a, &["DROP SCHEMA s CASCADE"]).await;
     }
@@ -476,6 +661,14 @@ async fn tables_created_during_the_drop_are_never_dropped_bare() {
     // The referenced table carries no foreign key of a dropped table.
     let par = engine.lookup_table("par").unwrap().unwrap();
     assert!(engine.list_foreign_keys(par.id).unwrap().is_empty());
+    assert_eq!(
+        q(
+            &mut a,
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 's'"
+        )
+        .await,
+        ["D:0"]
+    );
     ok(&mut a, &["DELETE FROM par WHERE id = 1"]).await;
 }
 

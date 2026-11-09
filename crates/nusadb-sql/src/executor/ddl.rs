@@ -309,7 +309,7 @@ pub(super) fn run_create_table(
                 max_value: i64::MAX,
                 cycle: false,
             };
-            create_sequence_named(engine, txn, &seq_def)?;
+            create_sequence_named(engine, txn, &def.schema, &seq_def)?;
             // Mirror it so `information_schema.sequences` lists serial-backing sequences too.
             super::seqcatalog::record(engine, txn, &seq_def)?;
             // A by-default identity column is stored with a `SERIAL` sentinel, which every release
@@ -1636,7 +1636,7 @@ fn copy_like_metadata(
                         max_value: i64::MAX,
                         cycle: false,
                     };
-                    create_sequence_named(engine, txn, &seq_def)?;
+                    create_sequence_named(engine, txn, &def.schema, &seq_def)?;
                     super::seqcatalog::record(engine, txn, &seq_def)?;
                     super::object_schema::record(
                         engine,
@@ -2398,6 +2398,11 @@ pub(super) fn run_create_schema(
         crate::notice::skipped_existing("42P06", &format!("schema \"{}\"", plan.name));
         return Ok(ExecutionResult::SchemaCreated);
     }
+    // Held until the schema commits, so nothing is created in it by a transaction that would
+    // outlive a rollback of this one. A name already taken is left for the engine to refuse.
+    if engine.lookup_schema(&plan.name)?.is_none() {
+        super::claim_schema_exclusively(engine, txn, &plan.name)?;
+    }
     engine.create_schema(txn, &plan.name)?;
     // Own the schema under its creator so its owner (not only a superuser) can later drop it. A
     // grant left under the name by a schema that is gone does not pass to this one.
@@ -2749,6 +2754,8 @@ fn drop_schema_with(
     id: nusadb_core::SchemaId,
     cascade: bool,
 ) -> Result<(), Error> {
+    // No object is created in the schema while this holds it, nor is one being created now.
+    super::claim_schema_exclusively(engine, txn, name)?;
     let members = schema_members(engine, txn, name)?;
     if !cascade && !members.is_empty() {
         return Err(Error::DependentObjects(format!(
@@ -2769,6 +2776,24 @@ fn drop_schema_with(
             }
             drop_members(engine, txn, name, &late)?;
         }
+    }
+    // A view or sequence another transaction committed into the schema after this one's snapshot
+    // is not among the members read above, and its row cannot be dropped under that snapshot.
+    // Nothing can be added since the claim, so what is still there as last committed is what the
+    // snapshot missed: retry with a fresh one rather than leave it under a schema that is gone.
+    let left = {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+        schema_members(engine, txn, name)?
+    };
+    if !left.is_empty() {
+        return Err(Error::Coded {
+            message: format!(
+                "could not drop schema \"{name}\": another transaction created {} in it after \
+                 this transaction began; retry the statement",
+                left.describe()
+            ),
+            sqlstate: "40001",
+        });
     }
     // Always RESTRICT at the engine: every member was dropped above with its foreign keys and
     // catalog rows, and an engine cascade would drop a member that appeared since (one another
@@ -2823,11 +2848,13 @@ pub(super) fn free_sequence_name(
 
 // === CREATE / DROP SEQUENCE =======================================
 
-/// Create the sequence `def`, reporting a name already taken as `42P07` (`duplicate_table`, the
-/// class a sequence shares with tables) rather than as the engine's internal error.
+/// Create the sequence `def` in `schema`, reporting a name already taken as `42P07`
+/// (`duplicate_table`, the class a sequence shares with tables) rather than as the engine's
+/// internal error.
 fn create_sequence_named(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    schema: &str,
     def: &nusadb_core::engine::SequenceDef,
 ) -> Result<(), Error> {
     if engine.lookup_sequence(&def.name)?.is_some() {
@@ -2836,7 +2863,9 @@ fn create_sequence_named(
             sqlstate: "42P07",
         });
     }
-    let (schema, name) = super::ownership::relation_of(&def.name);
+    // The key alone cannot tell a sequence of another schema from a default-schema one whose name
+    // holds a dot.
+    let (schema, name) = super::ownership::relation_in(schema, &def.name);
     super::require_relation_name_free(engine, txn, schema, name, super::Relation::Sequence)?;
     engine.create_sequence(txn, def)?;
     super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
@@ -2847,12 +2876,12 @@ pub(super) fn run_create_sequence(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    let (schema, name) = super::ownership::relation_of(&plan.def.name);
+    let (schema, name) = super::ownership::relation_in(&plan.schema, &plan.def.name);
     if plan.if_not_exists && super::relation_name_held(engine, txn, schema, name)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
         return Ok(ExecutionResult::SequenceCreated);
     }
-    create_sequence_named(engine, txn, &plan.def)?;
+    create_sequence_named(engine, txn, &plan.schema, &plan.def)?;
     // Mirror the definition so `information_schema.sequences` can enumerate it.
     super::seqcatalog::record(engine, txn, &plan.def)?;
     super::object_schema::record(

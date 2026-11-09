@@ -1420,9 +1420,15 @@ as for `DROP TABLE`: it fails with "table not found" when read until it is dropp
 The whole statement is one transaction step: inside `BEGIN`, a `ROLLBACK` restores the schema and
 everything in it. Dropping a foreign key takes the referenced table's lock without waiting, so a
 transaction that is writing to a table outside the schema that a member table references makes
-`DROP SCHEMA ... CASCADE` fail with `40001`; retry it once that transaction ends. A table another
-session commits into the schema while the drop runs is dropped with the rest; one it has created
-and not yet committed makes the drop fail with `40001` instead.
+`DROP SCHEMA ... CASCADE` fail with `40001`; retry it once that transaction ends.
+
+A transaction that creates a table, view, sequence or index in a schema, or renames a table there,
+holds the schema until it ends. `DROP SCHEMA` fails with `40001` meanwhile, and so does such a
+statement while another transaction is dropping the schema, or is creating it and has not
+committed. Once the schema is gone, creating an object in it fails with `3F000`, whatever the
+transaction's snapshot. A `DROP SCHEMA` in a transaction whose snapshot predates a view or sequence
+another session has since committed into the schema fails with `40001`; retried, it drops that
+object with the rest.
 
 A data directory written by an earlier release may still hold foreign keys, constraints and
 indexes of tables dropped through `DROP SCHEMA ... CASCADE`. The server removes them when it opens
