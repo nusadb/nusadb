@@ -1000,38 +1000,13 @@ impl ResolvedSession {
         txn: TxnId,
         objects: &[(ObjectKind, String)],
     ) -> Result<(), Error> {
-        let mut owners: HashMap<(ObjectKind, String), Option<String>> = objects
-            .iter()
-            .map(|(kind, object)| ((*kind, object.clone()), None))
-            .collect();
         let mut grants: HashMap<(ObjectKind, String), Vec<GrantRecord>> = objects
             .iter()
             .map(|(kind, object)| ((*kind, object.clone()), Vec::new()))
             .collect();
-        {
+        let owners = {
             let _latest = LatestReads::begin(engine, txn)?;
-            if let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? {
-                let mut scan = engine.scan(txn, cat.id)?;
-                while let Some((_, bytes)) = scan.try_next()? {
-                    if let [
-                        ast::Value::Text(k),
-                        ast::Value::Text(o),
-                        ast::Value::Text(owner),
-                    ] = row::decode(&bytes, &OWNER_SCHEMA)?.as_slice()
-                        && let Some(kind) = ObjectKind::from_catalog(k)
-                        && let Some(found) = owners.get_mut(&(kind, o.clone()))
-                    {
-                        // Two owner rows that disagree read as the bootstrap superuser's, as in
-                        // [`recorded_owner`].
-                        *found = match found.take() {
-                            Some(seen) if &seen != owner => {
-                                Some(crate::BOOTSTRAP_SUPERUSER.to_owned())
-                            },
-                            _ => Some(owner.clone()),
-                        };
-                    }
-                }
-            }
+            let owners = recorded_owners(engine, txn, objects)?;
             if let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? {
                 let mut scan = engine.scan(txn, cat.id)?;
                 while let Some((_, bytes)) = scan.try_next()? {
@@ -1042,7 +1017,8 @@ impl ResolvedSession {
                     }
                 }
             }
-        }
+            owners
+        };
         let mut reads = self.reads();
         for ((kind, object), owner) in owners {
             reads.owners.insert((txn, kind, object), owner);
@@ -1313,6 +1289,65 @@ pub fn recorded_owner(
         }
     }
     Ok(found)
+}
+
+/// [`recorded_owner`] of each of `objects`, in one pass over the owner catalog.
+///
+/// # Errors
+/// Propagates storage errors.
+fn recorded_owners(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    objects: &[(ObjectKind, String)],
+) -> Result<HashMap<(ObjectKind, String), Option<String>>, Error> {
+    let mut owners: HashMap<(ObjectKind, String), Option<String>> = objects
+        .iter()
+        .map(|(kind, object)| ((*kind, object.clone()), None))
+        .collect();
+    let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
+        return Ok(owners);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let [
+            ast::Value::Text(k),
+            ast::Value::Text(o),
+            ast::Value::Text(owner),
+        ] = row::decode(&bytes, &OWNER_SCHEMA)?.as_slice()
+            && let Some(kind) = ObjectKind::from_catalog(k)
+            && let Some(found) = owners.get_mut(&(kind, o.clone()))
+        {
+            // Two owner rows that disagree read as the bootstrap superuser's, as in
+            // [`recorded_owner`].
+            *found = match found.take() {
+                Some(seen) if &seen != owner => Some(crate::BOOTSTRAP_SUPERUSER.to_owned()),
+                _ => Some(owner.clone()),
+            };
+        }
+    }
+    Ok(owners)
+}
+
+/// [`object_owner`] of each of `objects` as last committed (or written by `txn`), whatever `txn`'s
+/// snapshot, in one pass over the owner catalog however many objects there are.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn latest_owners(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    objects: &[(ObjectKind, String)],
+) -> Result<HashMap<(ObjectKind, String), String>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    Ok(recorded_owners(engine, txn, objects)?
+        .into_iter()
+        .map(|(object, owner)| {
+            (
+                object,
+                owner.unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned()),
+            )
+        })
+        .collect())
 }
 
 /// [`recorded_owner`] as last committed (or written by `txn`), whatever `txn`'s snapshot.
@@ -1808,7 +1843,7 @@ pub struct GrantBook {
 }
 
 /// The roles a revoke reads to tell which grants an earlier release recorded under the member who
-/// made them (see [`GrantBook::member_dependents`]).
+/// made them (see [`GrantBook::member_candidates`]).
 #[derive(Debug)]
 pub struct MemberGrantors {
     memberships: Vec<MembershipRecord>,
@@ -1911,23 +1946,23 @@ impl GrantBook {
             .filter(move |r| !r.removed && r.grant.privilege == privilege)
     }
 
-    /// The grants on the object recorded as given by a role that may have passed `privilege` on
-    /// through `role`'s grant option while holding none of its own.
+    /// The grants on the object recorded as given by a role that holds no grant option of its own
+    /// for `privilege` there, while `role` holds one: those that may have been made through
+    /// `role`'s option.
     ///
     /// Earlier releases recorded a grant made through a role's grant option as given by the member
     /// who made it, where this release records the role. Such a row depends on the
     /// role's option as much as one naming the role does, so revoking the role's option reaches it
-    /// as well. A row counts when `role` holds the option there, its grantor holds no grant option
-    /// of its own for the privilege on the object, and `may_have_used` says the grantor could have
-    /// used `role`'s option (see [`MemberGrantors::may_have_used`]). This only ever adds
-    /// dependents: a revoke takes away more, or `RESTRICT` refuses more, never less.
-    pub fn member_dependents(
+    /// as well. Of the rows returned, those whose grantor [`MemberGrantors::may_have_used`] the
+    /// option count. This only ever adds dependents: a revoke takes away more, or `RESTRICT`
+    /// refuses more, never less. Rows this release wrote name the role, so it returns none for
+    /// them, and the owner `may_have_used` asks about need not be read.
+    pub fn member_candidates(
         &mut self,
         role: &Grantee,
         kind: ObjectKind,
         object: &str,
         privilege: Privilege,
-        may_have_used: impl Fn(&str) -> bool,
     ) -> Vec<GrantRecord> {
         let mut options = HashSet::new();
         for row in self.live(kind, object, privilege) {
@@ -1944,7 +1979,6 @@ impl GrantBook {
                 grantor != role.as_str()
                     && r.grant.grantee.as_str() != grantor
                     && !options.contains(grantor)
-                    && may_have_used(grantor)
             })
             .map(|r| r.grant.clone())
             .collect()

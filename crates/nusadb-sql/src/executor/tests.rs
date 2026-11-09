@@ -4951,6 +4951,110 @@ fn a_revoke_on_many_tables_reads_the_privilege_catalog_once() {
     );
 }
 
+/// Run `sql` as `user`, as a connection pins the role for its statements.
+fn run_as(user: &str, sql: &str, engine: &MockEngine) -> Result<ExecutionResult, Error> {
+    let pin = |user: &str| {
+        super::session_ctx::set_session_context(
+            user,
+            &HashMap::new(),
+            "d",
+            nusadb_core::PUBLIC_SCHEMA,
+            None,
+        );
+    };
+    pin(user);
+    let result = run(sql, engine);
+    pin(crate::BOOTSTRAP_SUPERUSER);
+    result
+}
+
+/// A revoke on many tables reads the owner catalog a fixed number of times, however many tables
+/// it names and whoever runs it, and still reaches the grants an earlier release recorded under
+/// the member who made them through the role's option.
+#[test]
+fn a_revoke_on_many_tables_reads_the_owners_a_fixed_number_of_times() {
+    use crate::ast::{Grantee, ObjectKind, Privilege};
+    use crate::rbac::{GrantRecord, OWNER_CATALOG, PRIVILEGE_CATALOG};
+
+    let engine = MockEngine::new();
+    for sql in [
+        "CREATE ROLE team",
+        "CREATE ROLE erin",
+        "CREATE ROLE dave",
+        "CREATE ROLE reader",
+        "GRANT team TO erin",
+    ] {
+        run(sql, &engine).unwrap();
+    }
+    let tables: Vec<String> = (0..40).map(|i| format!("o{i}")).collect();
+    for table in &tables {
+        run(&format!("CREATE TABLE {table} (a INT)"), &engine).unwrap();
+    }
+    let list = tables.join(", ");
+    run(
+        &format!("GRANT SELECT, INSERT ON {list} TO team WITH GRANT OPTION"),
+        &engine,
+    )
+    .unwrap();
+    let reads = |user: &str, sql: &str| {
+        let owners = engine.scans_of(OWNER_CATALOG);
+        let grants = engine.scans_of(PRIVILEGE_CATALOG);
+        run_as(user, sql, &engine).unwrap();
+        (
+            engine.scans_of(OWNER_CATALOG) - owners,
+            engine.scans_of(PRIVILEGE_CATALOG) - grants,
+        )
+    };
+
+    // A superuser's revoke, with nothing recorded under a member: no owner is needed.
+    run(&format!("GRANT INSERT ON {list} TO reader"), &engine).unwrap();
+    let (owners, _) = reads(
+        crate::BOOTSTRAP_SUPERUSER,
+        &format!("REVOKE INSERT ON {list} FROM reader"),
+    );
+    assert_eq!(owners, 0);
+
+    // A member revoking what it granted through its role's option.
+    run_as(
+        "erin",
+        &format!("GRANT INSERT ON {list} TO reader"),
+        &engine,
+    )
+    .unwrap();
+    let (owners, grants) = reads("erin", &format!("REVOKE INSERT ON {list} FROM reader"));
+    assert!(owners <= 1, "{owners} reads of the owners");
+    assert!(grants <= 2, "{grants} reads of the grants");
+
+    // Grants an earlier release recorded under erin, who made them through team's option.
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for table in &tables {
+        crate::rbac::insert_grant(
+            &engine,
+            txn,
+            &GrantRecord {
+                grantee: Grantee::Role("dave".to_owned()),
+                kind: ObjectKind::Table,
+                object: format!("public.{table}"),
+                privilege: Privilege::Select,
+                grantor: "erin".to_owned(),
+                grantable: false,
+            },
+        )
+        .unwrap();
+    }
+    engine.commit(txn).unwrap();
+    let (owners, _) = reads(
+        crate::BOOTSTRAP_SUPERUSER,
+        &format!("REVOKE SELECT ON {list} FROM team CASCADE"),
+    );
+    assert!(owners <= 1, "{owners} reads of the owners");
+    let left = crate::rbac::all_grants(&engine, TxnId(1)).unwrap();
+    assert!(
+        left.iter().all(|g| g.privilege == Privilege::Insert),
+        "{left:?}"
+    );
+}
+
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches
 /// the next statement of that transaction, for a statement that was allowed before.
 #[test]

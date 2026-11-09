@@ -238,6 +238,10 @@ pub(super) fn run_grant(
 /// [`Error::PermissionDenied`] when the session may not revoke; [`Error::DependentObjects`] when
 /// `RESTRICT` meets a dependent grant; `40001` while another transaction is changing the grants
 /// on one of the objects.
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat REVOKE: catalog reads for every target, table-wide and column revokes"
+)]
 pub(super) fn run_revoke(
     plan: &RevokePlan,
     engine: &dyn StorageEngine,
@@ -248,13 +252,24 @@ pub(super) fn run_revoke(
     claim_grants(engine, txn, &targets)?;
     let _latest = rbac::LatestReads::begin(engine, txn)?;
     let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
+    // A role that is no superuser is checked against the owner of, and its options on, each
+    // target: read them for all the targets at once, not once per target.
+    if targets.len() > 1 && !session.is_superuser() {
+        session.read_ahead(engine, txn, &targets)?;
+    }
     // The table-wide grants on every target are read in one pass, revoked there, and written back
     // together once every object is checked, however many objects the statement reaches.
     let mut book = rbac::GrantBook::load(engine, txn, &targets)?;
     let members = rbac::MemberGrantors::load(engine, txn)?;
-    for (kind, object) in targets {
-        require_sequence_exists(kind, &object, engine)?;
-        let owner = rbac::object_owner(engine, txn, kind, &object)?;
+    let owners = TargetOwners {
+        engine,
+        txn,
+        targets: &targets,
+        read: std::cell::RefCell::new(None),
+    };
+    for (kind, object) in &targets {
+        let (kind, object) = (*kind, object.as_str());
+        require_sequence_exists(kind, object, engine)?;
         let wanted = plan
             .privileges
             .clone()
@@ -263,7 +278,7 @@ pub(super) fn run_revoke(
             if !privilege.applies_to(kind) {
                 continue;
             }
-            if !session.may_grant(engine, txn, kind, &object, privilege)? {
+            if !session.may_grant(engine, txn, kind, object, privilege)? {
                 return Err(Error::PermissionDenied(format!(
                     "cannot revoke {privilege} on {noun} `{object}` — the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
@@ -274,9 +289,9 @@ pub(super) fn run_revoke(
             let target = RevokeTarget {
                 plan,
                 kind,
-                object: &object,
+                object,
                 privilege,
-                owner: &owner,
+                owners: &owners,
                 members: &members,
             };
             for grantee in &plan.grantees {
@@ -292,7 +307,7 @@ pub(super) fn run_revoke(
                 // the revoke is recorded instead. Only the direct form counts: a cascade that
                 // happens to reach `PUBLIC` removes the rows it found and nothing more.
                 if *grantee == Grantee::Public && !plan.grant_option_for {
-                    rbac::set_builtin_grant_revoked(engine, txn, kind, &object, privilege, true)?;
+                    rbac::set_builtin_grant_revoked(engine, txn, kind, object, privilege, true)?;
                 }
             }
         }
@@ -303,7 +318,7 @@ pub(super) fn run_revoke(
                     engine,
                     txn,
                     ObjectKind::Table,
-                    &object,
+                    object,
                     column_privilege.privilege,
                 )? {
                     return Err(Error::PermissionDenied(format!(
@@ -332,7 +347,7 @@ pub(super) fn run_revoke(
                                 engine,
                                 txn,
                                 grantee,
-                                &object,
+                                object,
                                 Some(column.as_str()),
                                 Some(column_privilege.privilege),
                             )?;
@@ -352,10 +367,36 @@ struct RevokeTarget<'a> {
     kind: ObjectKind,
     object: &'a str,
     privilege: Privilege,
-    /// The object's owner, whose right to grant comes with ownership.
-    owner: &'a str,
+    /// The owners of the statement's objects, whose right to grant comes with ownership.
+    owners: &'a TargetOwners<'a>,
     /// Who belongs to which role, for the grants an earlier release recorded under a member.
     members: &'a rbac::MemberGrantors,
+}
+
+/// The owners of a revoke's objects, read as last committed in one pass over the owner catalog the
+/// first time one is needed, and only then: only a grant an earlier release recorded under a
+/// member needs one.
+struct TargetOwners<'a> {
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+    targets: &'a [(ObjectKind, String)],
+    read: std::cell::RefCell<Option<std::collections::HashMap<(ObjectKind, String), String>>>,
+}
+
+impl TargetOwners<'_> {
+    /// The owner of `object`, one of the statement's objects.
+    fn of(&self, kind: ObjectKind, object: &str) -> Result<String, Error> {
+        let mut read = self.read.borrow_mut();
+        if read.is_none() {
+            *read = Some(rbac::latest_owners(self.engine, self.txn, self.targets)?);
+        }
+        read.as_ref()
+            .and_then(|owners| owners.get(&(kind, object.to_owned())))
+            .map_or_else(
+                || rbac::object_owner(self.engine, self.txn, kind, object),
+                |owner| Ok(owner.clone()),
+            )
+    }
 }
 
 /// Revoke one (grantee, object, privilege) triple, honouring `GRANT OPTION FOR` and the
@@ -385,17 +426,21 @@ fn revoke_one(
         kind,
         object,
         privilege,
-        owner,
+        owners,
         members,
     } = *target;
     let mut dependents = book.dependents(grantee, kind, object, privilege);
     // A grant an earlier release recorded under the member who made it through `grantee`'s
     // option depends on that option too.
-    dependents.extend(
-        book.member_dependents(grantee, kind, object, privilege, |g| {
-            members.may_have_used(g, grantee, owner)
-        }),
-    );
+    let candidates = book.member_candidates(grantee, kind, object, privilege);
+    if !candidates.is_empty() {
+        let owner = owners.of(kind, object)?;
+        dependents.extend(
+            candidates
+                .into_iter()
+                .filter(|g| members.may_have_used(&g.grantor, grantee, &owner)),
+        );
+    }
     if !dependents.is_empty() {
         if !plan.cascade {
             return Err(Error::DependentObjects(format!(
