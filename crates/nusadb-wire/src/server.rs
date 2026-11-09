@@ -2463,6 +2463,19 @@ async fn describe_portal(
         // report columns of tables the acting role cannot read.
         let (txn, owned) = match state {
             TxnState::Active { txn, .. } => (txn, false),
+            // A statement that ends the failed transaction, or rolls it back to a savepoint, is
+            // still allowed in it, and it returns no rows.
+            TxnState::Failed { .. }
+                if matches!(
+                    stmt,
+                    nusadb_sql::ast::Statement::Commit
+                        | nusadb_sql::ast::Statement::Rollback
+                        | nusadb_sql::ast::Statement::RollbackToSavepoint(_)
+                        | nusadb_sql::ast::Statement::PrepareTransaction(_)
+                ) =>
+            {
+                return Ok((Vec::new(), Vec::new()));
+            },
             TxnState::Failed { .. } => {
                 return Err(nusadb_sql::Error::TransactionAborted(
                     "current transaction is aborted, commands ignored until end of transaction \

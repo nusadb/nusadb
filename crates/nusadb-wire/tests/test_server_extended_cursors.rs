@@ -651,6 +651,58 @@ async fn a_describe_error_fails_the_transaction_block() {
     finish(conn, handle).await;
 }
 
+/// A driver describes every portal it runs, so `COMMIT`, `ROLLBACK` and `ROLLBACK TO SAVEPOINT`
+/// in a failed block must describe as returning no rows rather than fail: the `COMMIT` then ends
+/// the block as a rollback, the `ROLLBACK TO` recovers it, and any other statement is still refused.
+#[tokio::test]
+async fn statements_that_end_a_failed_block_describe_and_run_in_it() {
+    let (mut conn, handle) = seeded(0).await;
+    for (sql, tag, status) in [
+        ("COMMIT", "ROLLBACK", TxnStatus::Idle),
+        ("ROLLBACK", "ROLLBACK", TxnStatus::Idle),
+        (
+            "ROLLBACK TO SAVEPOINT s",
+            "ROLLBACK",
+            TxnStatus::InTransaction,
+        ),
+    ] {
+        simple(&mut conn, "BEGIN").await;
+        simple(&mut conn, "SAVEPOINT s").await;
+        send(
+            &mut conn,
+            FrontendMessage::Query {
+                sql: "SELECT 1 / 0".to_owned(),
+            },
+        )
+        .await;
+        let failed = until_ready(&mut conn).await;
+        assert_eq!(failed.last(), Some(&ready(TxnStatus::Failed)));
+        let msgs = Ext::new(sql).describe().run(&mut conn).await;
+        assert_eq!(
+            msgs,
+            vec![BackendMessage::NoData, cc(tag), ready(status)],
+            "{sql}"
+        );
+        if status == TxnStatus::InTransaction {
+            simple(&mut conn, "ROLLBACK").await;
+        }
+    }
+    simple(&mut conn, "BEGIN").await;
+    send(
+        &mut conn,
+        FrontendMessage::Query {
+            sql: "SELECT 1 / 0".to_owned(),
+        },
+    )
+    .await;
+    until_ready(&mut conn).await;
+    let msgs = Ext::new("SELECT 1").describe().run(&mut conn).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"));
+    assert_eq!(msgs.last(), Some(&ready(TxnStatus::Failed)));
+    simple(&mut conn, "ROLLBACK").await;
+    finish(conn, handle).await;
+}
+
 /// SQL-level `PREPARE` / `EXECUTE` / `DEALLOCATE` work on the buffered extended-query paths (a row
 /// limit, binary results), and a `Describe` of an `EXECUTE` portal reports the prepared
 /// statement's columns.

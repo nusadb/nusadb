@@ -511,7 +511,10 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
      transaction block it also fails the block (`ReadyForQuery` status `E`).
    - Inside a transaction block the portal is described in that block's transaction, so it sees
      what the block has done and not yet committed (a table it created, the owner and grants that
-     come with it), exactly as `Execute` will. In a failed block, `Describe` fails with `25P02`.
+     come with it), exactly as `Execute` will. In a failed block, `Describe` fails with `25P02`,
+     except for `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and `PREPARE TRANSACTION`, which
+     are still allowed there and describe as `NoData`. A driver that describes every statement can
+     therefore end a failed block over the extended protocol: its `COMMIT` answers `ROLLBACK`.
 4. `Execute` runs the portal (lazily, exactly once — caching the result) and streams up to
    `max_rows` `DataRow`s (`max_rows = 0` = all). If the cap is hit with rows remaining, the server
    sends `PortalSuspended`; a later `Execute` on the same portal resumes draining. When the
