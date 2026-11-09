@@ -61,6 +61,37 @@ async fn granting_again_without_the_option_keeps_it() {
     ok(&mut carol, "SELECT * FROM y1").await;
 }
 
+/// A plain grant of a privilege the grantee holds without the option replaces that grant, so it is
+/// recorded as given by the new grantor: revoking the earlier grantor's option no longer reaches it.
+#[tokio::test]
+async fn a_plain_grant_replaces_a_plain_one() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE erin LOGIN",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO erin",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut erin = open(&db.engine, "erin").await;
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE z (a INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON z TO team WITH GRANT OPTION").await;
+    ok(&mut erin, "GRANT SELECT ON z TO dave").await;
+    ok(&mut db.owner, "GRANT SELECT ON z TO dave").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT grantor FROM nusadb_privileges WHERE grantee = 'dave'"
+        )
+        .await,
+        "owner"
+    );
+    ok(&mut db.owner, "REVOKE SELECT ON z FROM team CASCADE").await;
+    ok(&mut dave, "SELECT * FROM z").await;
+}
+
 /// `PUBLIC` is not a role a grant could be passed on from, so a grant option for it is refused.
 #[tokio::test]
 async fn a_grant_option_for_public_is_refused() {

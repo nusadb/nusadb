@@ -305,6 +305,35 @@ async fn a_portal_under_a_released_savepoint_follows_the_enclosing_level() {
     run(&mut conn, &[Query("ROLLBACK")]).await;
 }
 
+/// Releasing the newer of two savepoints of one name leaves the older one, and a later
+/// `ROLLBACK TO` that name goes back to the older one: a portal made between the two is dropped.
+#[tokio::test]
+async fn rollback_to_after_releasing_the_newer_of_two_savepoints_of_one_name() {
+    let (_engine, mut conn) = seeded().await;
+    run(&mut conn, &[Query("BEGIN"), Query("SAVEPOINT s")]).await;
+    assert_eq!(
+        run(&mut conn, &portal("p0", SEL, 1, &[Sync])).await,
+        "1 2 D:1|100 s Z:T"
+    );
+    assert_eq!(
+        run(
+            &mut conn,
+            &[
+                Query("SAVEPOINT s"),
+                Query("RELEASE SAVEPOINT s"),
+                Query("ROLLBACK TO SAVEPOINT s"),
+            ]
+        )
+        .await,
+        "C:SAVEPOINT Z:T C:RELEASE Z:T C:ROLLBACK Z:T"
+    );
+    assert_eq!(
+        run(&mut conn, &[Execute("p0", 1), Sync]).await,
+        "E:34000 Z:E"
+    );
+    run(&mut conn, &[Query("ROLLBACK")]).await;
+}
+
 /// The savepoint statements count wherever they run: in a multi-statement simple query, or from a
 /// portal inside the same pipeline as the `Execute` that follows.
 #[tokio::test]

@@ -124,4 +124,12 @@ async fn grants_of_the_owner_and_of_non_members_are_not_dependents() {
     ok(&mut db.owner, "REVOKE SELECT ON g FROM team").await;
     ok(&mut db.alice, "SELECT * FROM g").await;
     ok(&mut dave, "SELECT * FROM g").await;
+
+    // erin joins a role holding the privilege without its option: a grant of hers cannot hang on
+    // an option that role never had.
+    ok(&mut db.root, "CREATE ROLE plain").await;
+    ok(&mut db.root, "GRANT plain TO erin").await;
+    ok(&mut db.owner, "GRANT SELECT ON g TO plain").await;
+    ok(&mut db.owner, "REVOKE SELECT ON g FROM plain").await;
+    ok(&mut dave, "SELECT * FROM g").await;
 }

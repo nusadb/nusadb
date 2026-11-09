@@ -176,6 +176,34 @@ async fn a_rename_and_a_grant_on_the_old_name_take_turns() {
     assert_eq!(grants_on_x(&mut db.root).await, "0");
 }
 
+/// A rename in a transaction whose snapshot predates a grant that has since committed moves that
+/// grant too, or is refused; the grant is never lost.
+#[tokio::test]
+async fn a_rename_moves_a_grant_committed_after_its_snapshot() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut db = Db::new().await;
+        ok(&mut db.root, "CREATE ROLE bob LOGIN").await;
+        let mut owner2 = open(&db.engine, "owner").await;
+        let mut bob = open(&db.engine, "bob").await;
+        ok(&mut db.owner, "CREATE TABLE x (a INT)").await;
+        ok(&mut owner2, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        ok(&mut owner2, "SELECT 1").await;
+        ok(&mut db.owner, "GRANT SELECT ON x TO bob").await;
+        let renamed = run(&mut owner2, "ALTER TABLE x RENAME TO y").await;
+        let committed = run(&mut owner2, "COMMIT").await;
+        match (renamed, committed) {
+            (Ok(_), Ok(_)) => {
+                ok(&mut bob, "SELECT * FROM y").await;
+                assert_eq!(grants_on_x(&mut db.root).await, "0", "{level}");
+            },
+            (Err(code), _) | (Ok(_), Err(code)) => {
+                assert_eq!(code, CONFLICT, "{level}");
+                ok(&mut bob, "SELECT * FROM x").await;
+            },
+        }
+    }
+}
+
 /// A grant row left under a name by an earlier release, whose object is gone, applies to nothing
 /// created under that name later, whether by `CREATE` or by a rename, even with an owner row left
 /// under the name as well.
