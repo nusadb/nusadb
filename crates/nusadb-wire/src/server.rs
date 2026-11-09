@@ -833,7 +833,7 @@ where
     // the next `Sync` (skip-until-Sync error semantics), tracked by `failed`.
     // Each prepared statement's SQL and the parameter type tags its `Parse` declared.
     let mut statements: HashMap<String, (String, Vec<u8>)> = HashMap::new();
-    let mut portals: HashMap<String, Portal> = HashMap::new();
+    let mut portals = PortalStore::default();
     let mut failed = false;
     // Per-connection `ON COMMIT` registry for temporary tables (`DELETE ROWS` / `DROP`). Populated
     // when such a table is created and consumed after each successful commit; the connection loop owns
@@ -941,6 +941,8 @@ where
         match FrontendMessage::decode(&frame).map_err(io::Error::other)? {
             FrontendMessage::Query { sql } => {
                 failed = false; // a simple query abandons any half-built extended pipeline
+                // A simple query runs in the unnamed portal, so the client's unnamed portal is gone.
+                portals.portals.remove("");
                 #[cfg(test)]
                 fault::in_task(&sql);
                 let pieces = nusadb_sql::split_statements(&sql);
@@ -967,8 +969,10 @@ where
                         plan_cache: &mut plan_cache,
                         on_commit: &mut on_commit,
                         pending_notify: &mut pending_notify,
+                        portals: &mut portals,
                     };
                     run_simple_batch(&mut batch, &pieces).await?;
+                    end_implicit_portals(&mut portals, *txn_state);
                     conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                         .await?;
                     idle = true;
@@ -1143,6 +1147,13 @@ where
                     *txn_state = new_state;
                     plan_cache = new_cache;
                     settle_cursors_after_stmt(&cursors, control.as_ref(), ok, old_state, new_state);
+                    settle_portals_after_stmt(
+                        &mut portals,
+                        control.as_ref(),
+                        ok,
+                        old_state,
+                        new_state,
+                    );
                     // Fire any temporary-table ON COMMIT actions this commit triggered, before the
                     // `ReadyForQuery` boundary so a following statement observes the effect.
                     let on_commit_fire = on_commit_after_stmt(
@@ -1187,6 +1198,7 @@ where
                         m.query(ok);
                     }
                 }
+                end_implicit_portals(&mut portals, *txn_state);
                 conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                     .await?;
                 idle = true;
@@ -1213,7 +1225,7 @@ where
                     continue;
                 }
                 if let Some((sql, types)) = statements.get(&statement) {
-                    portals.insert(
+                    portals.bind(
                         portal,
                         Portal {
                             sql: sql.clone(),
@@ -1223,6 +1235,7 @@ where
                             },
                             result_formats,
                             result: None,
+                            serial: 0,
                         },
                     );
                     conn.write_frame(&BackendMessage::BindComplete.encode()?)
@@ -1284,7 +1297,7 @@ where
                     // Execute).
                     DescribeTarget::Portal => match describe_portal(
                         &engine,
-                        &portals,
+                        &portals.portals,
                         &stores,
                         &name,
                         &effective_user(&user, &settings),
@@ -1335,11 +1348,12 @@ where
                 // binary result format we cannot stream text for) keeps the buffered
                 // materialize-then-drain path below unchanged.
                 let stream_job = (max_rows == 0)
-                    .then(|| portals.get(&portal))
+                    .then(|| portals.portals.get(&portal))
                     .flatten()
                     .filter(|p| p.result.is_none() && p.result_formats.iter().all(|&f| f == 0))
                     .map(|p| (p.sql.clone(), p.params.clone()));
                 if let Some((sql, params)) = stream_job {
+                    portals.note_first_run(&portal);
                     let old_state = *txn_state;
                     let on_commit_control = txn_control_kind(&sql);
                     let on_commit_create = detect_on_commit_create(&sql, &temp_schema_name);
@@ -1396,7 +1410,7 @@ where
                     if ok {
                         // Mark the portal drained so a re-`Execute` before `Sync` is a no-op
                         // rather than re-running the query against the (now advanced) transaction.
-                        if let Some(p) = portals.get_mut(&portal) {
+                        if let Some(p) = portals.portals.get_mut(&portal) {
                             p.result = Some(PortalResult {
                                 columns: Vec::new(),
                                 rows: VecDeque::new(),
@@ -1411,22 +1425,35 @@ where
                         // path). Leave `result` unset so a post-`Sync` re-`Execute` re-runs.
                         failed = true;
                     }
+                    settle_portals_after_stmt(
+                        &mut portals,
+                        on_commit_control.as_ref(),
+                        ok,
+                        old_state,
+                        new_state,
+                    );
                     continue;
                 }
                 // Count the query exactly once — on the execution itself, not on every `Execute` of
                 // the same portal (a re-`Execute` after the rows were drained must not re-count).
-                let already_executed = portals.get(&portal).is_some_and(|p| p.result.is_some());
+                let already_executed = portals
+                    .portals
+                    .get(&portal)
+                    .is_some_and(|p| p.result.is_some());
                 // The portal's SQL, captured only on the first (real) execution, drives the ON COMMIT
                 // temp-table hook after the commit.
                 let on_commit_sql = (!already_executed)
-                    .then(|| portals.get(&portal).map(|p| p.sql.clone()))
+                    .then(|| portals.portals.get(&portal).map(|p| p.sql.clone()))
                     .flatten();
+                if on_commit_sql.is_some() {
+                    portals.note_first_run(&portal);
+                }
                 let old_state = *txn_state;
                 let (executed, new_state, raised) = ensure_executed(
                     &engine,
                     &cluster,
                     &database,
-                    &mut portals,
+                    &mut portals.portals,
                     &portal,
                     &user,
                     Arc::clone(&cancel_token),
@@ -1443,9 +1470,10 @@ where
                 for notice in raised {
                     conn.write_frame(&notice.encode()?).await?;
                 }
+                let control = on_commit_sql.as_deref().and_then(txn_control_kind);
                 settle_cursors_after_stmt(
                     &cursors,
-                    on_commit_sql.as_deref().and_then(txn_control_kind).as_ref(),
+                    control.as_ref(),
                     executed.is_ok(),
                     old_state,
                     new_state,
@@ -1468,12 +1496,13 @@ where
                     )
                     .await;
                 }
+                let ok = executed.is_ok();
                 match executed {
                     Ok(_columns) => {
                         if !already_executed && let Some(m) = &metrics {
                             m.query(true);
                         }
-                        if let Some(p) = portals.get_mut(&portal) {
+                        if let Some(p) = portals.portals.get_mut(&portal) {
                             for msg in drain_portal(p, max_rows) {
                                 conn.write_frame(&msg.encode()?).await?;
                             }
@@ -1486,9 +1515,11 @@ where
                         fail_coded(&mut conn, &mut failed, &msg, &code).await?;
                     },
                 }
+                settle_portals_after_stmt(&mut portals, control.as_ref(), ok, old_state, new_state);
             },
             FrontendMessage::Sync => {
                 failed = false;
+                end_implicit_portals(&mut portals, *txn_state);
                 conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                     .await?;
                 idle = true;
@@ -1502,7 +1533,7 @@ where
                         statements.remove(&name);
                     },
                     DescribeTarget::Portal => {
-                        portals.remove(&name);
+                        portals.portals.remove(&name);
                     },
                 }
                 conn.write_frame(&BackendMessage::CloseComplete.encode()?)
@@ -2133,6 +2164,115 @@ struct Portal {
     result_formats: Vec<u16>,
     /// Filled on the first `Describe`/`Execute`; `Execute` drains its rows.
     result: Option<PortalResult>,
+    /// Where the portal stands among the transaction's savepoints: stamped by [`PortalStore`] when
+    /// the portal is bound and again when it first runs, since that is when its rows are read and
+    /// any row locks taken.
+    serial: u64,
+}
+
+/// The connection's bound portals, kept in step with its transaction.
+///
+/// A portal lives until the transaction it was made in ends: the open transaction block, or,
+/// outside one, the implicit transaction that a `Sync` or a simple query ends. A `ROLLBACK TO
+/// SAVEPOINT` drops every portal made since that savepoint, and a later `Execute` of one is
+/// refused with `34000`, as is one after the transaction ends. Prepared statements are not
+/// portals and outlive both.
+///
+/// A portal's result is computed in full by its first `Execute`, row locks included, so for
+/// savepoints a portal counts as made when it first runs: one bound before a savepoint but first
+/// executed after it is dropped by a `ROLLBACK TO` that savepoint, because the locks its rows were
+/// read under are gone.
+#[derive(Default)]
+struct PortalStore {
+    portals: HashMap<String, Portal>,
+    /// The serial the next stamp gets.
+    next_serial: u64,
+    /// The open transaction block's savepoints, oldest first, each with the first serial stamped
+    /// after it.
+    savepoints: Vec<(String, u64)>,
+}
+
+impl PortalStore {
+    const fn stamp(&mut self) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        serial
+    }
+
+    /// Bind `portal` under `name`, replacing any portal of that name.
+    fn bind(&mut self, name: String, mut portal: Portal) {
+        portal.serial = self.stamp();
+        self.portals.insert(name, portal);
+    }
+
+    /// The named portal is about to run for the first time.
+    fn note_first_run(&mut self, name: &str) {
+        let serial = self.stamp();
+        if let Some(portal) = self.portals.get_mut(name) {
+            portal.serial = serial;
+        }
+    }
+
+    fn note_savepoint(&mut self, name: &str) {
+        let since = self.next_serial;
+        self.savepoints.push((name.to_owned(), since));
+    }
+
+    /// The savepoint and every later one are gone; the portals made under them now belong to the
+    /// enclosing level.
+    fn note_release(&mut self, name: &str) {
+        if let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name) {
+            self.savepoints.truncate(at);
+        }
+    }
+
+    /// Every portal made since the newest savepoint of that name is dropped. The savepoint stays;
+    /// later ones are gone.
+    fn note_rollback_to(&mut self, name: &str) {
+        if let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name)
+            && let Some(&(_, since)) = self.savepoints.get(at)
+        {
+            self.portals.retain(|_, portal| portal.serial < since);
+            self.savepoints.truncate(at + 1);
+        }
+    }
+
+    /// The transaction the portals belong to has ended.
+    fn end_transaction(&mut self) {
+        self.portals.clear();
+        self.savepoints.clear();
+    }
+}
+
+/// Keep the portals in step with one statement, as [`settle_cursors_after_stmt`] does for cursors:
+/// a savepoint statement that succeeded in the block is noted, and leaving the block drops every
+/// portal. A caller running the statement from a portal settles after that portal's reply is sent.
+fn settle_portals_after_stmt(
+    portals: &mut PortalStore,
+    control: Option<&TxnControl>,
+    ok: bool,
+    old_state: TxnState,
+    new_state: TxnState,
+) {
+    if ok && in_transaction_block(&new_state) {
+        match control {
+            Some(TxnControl::Savepoint(name)) => return portals.note_savepoint(name),
+            Some(TxnControl::Release(name)) => return portals.note_release(name),
+            Some(TxnControl::RollbackTo(name)) => return portals.note_rollback_to(name),
+            _ => {},
+        }
+    }
+    if in_transaction_block(&old_state) && !in_transaction_block(&new_state) {
+        portals.end_transaction();
+    }
+}
+
+/// A `Sync` or a simple query ends the implicit transaction when no transaction block is open, and
+/// the portals made in it go with it.
+fn end_implicit_portals(portals: &mut PortalStore, state: TxnState) {
+    if !in_transaction_block(&state) {
+        portals.end_transaction();
+    }
 }
 
 /// A portal's executed result, ready to stream.
@@ -2299,7 +2439,7 @@ async fn describe_portal(
         // A protocol-level client mistake, not an engine fault — see `INVALID_CURSOR_NAME`.
         None => {
             return Err((
-                format!("unknown portal {name:?}"),
+                format!("portal \"{name}\" does not exist"),
                 INVALID_CURSOR_NAME.into(),
             ));
         },
@@ -2401,14 +2541,28 @@ async fn ensure_executed(
         Some(p) if p.result.is_none() => {
             Some((p.sql.clone(), p.params.clone(), p.result_formats.clone()))
         },
+        // A failed transaction block hands out nothing more, not even rows already computed.
+        Some(_) if matches!(state, TxnState::Failed { .. }) => {
+            return (
+                Err((
+                    "current transaction is aborted, commands ignored until end of transaction \
+                     block"
+                        .to_owned(),
+                    "25P02".into(),
+                )),
+                state,
+                Vec::new(),
+            );
+        },
         Some(_) => None, // already executed
+        // Like any failed statement, it fails an open block.
         None => {
             return (
                 Err((
-                    format!("unknown portal {name:?}"),
+                    format!("portal \"{name}\" does not exist"),
                     INVALID_CURSOR_NAME.into(),
                 )),
-                state,
+                state.aborted(),
                 Vec::new(),
             );
         },
@@ -6194,6 +6348,8 @@ struct SimpleBatch<'a, S> {
     plan_cache: &'a mut nusadb_sql::PlanCache,
     on_commit: &'a mut OnCommitRegistry,
     pending_notify: &'a mut PendingNotifications,
+    /// The connection's portals, which follow the statements' savepoints and transaction ends.
+    portals: &'a mut PortalStore,
 }
 
 /// Run a simple query that holds more than one statement.
@@ -6407,6 +6563,7 @@ where
         TxnControl::Rollback
     };
     settle_cursors_after_stmt(batch.cursors, Some(&control), true, old_state, new_state);
+    settle_portals_after_stmt(batch.portals, Some(&control), true, old_state, new_state);
     let fire = on_commit_after_stmt(
         batch.on_commit,
         None,
@@ -6490,6 +6647,7 @@ where
     *batch.txn_state = new_state;
     *batch.plan_cache = new_cache;
     settle_cursors_after_stmt(batch.cursors, control.as_ref(), ok, old_state, new_state);
+    settle_portals_after_stmt(batch.portals, control.as_ref(), ok, old_state, new_state);
     let fire = on_commit_after_stmt(
         batch.on_commit,
         on_commit_create,

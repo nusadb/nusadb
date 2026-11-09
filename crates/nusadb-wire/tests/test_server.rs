@@ -1088,7 +1088,21 @@ async fn describe_portal_does_not_execute_the_statement() {
         BackendMessage::ReadyForQuery(TxnStatus::Idle)
     );
 
-    // Execute actually performs the insert.
+    // Execute actually performs the insert. The portal ended with the implicit transaction at
+    // `Sync`, so it is bound again from the prepared statement, which outlives it.
+    conn.write_frame(
+        &FrontendMessage::Bind {
+            portal: "p".to_owned(),
+            statement: "s".to_owned(),
+            params: vec![],
+            result_formats: vec![],
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next(&mut conn).await, BackendMessage::BindComplete);
     conn.write_frame(
         &FrontendMessage::Execute {
             portal: "p".to_owned(),

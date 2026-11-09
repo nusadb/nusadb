@@ -524,6 +524,21 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
 5. `Sync` ends the pipeline; the server replies `ReadyForQuery`. `Sync` also clears the failed
    state (§10.2).
 6. `Close` frees a statement (`'S'`) or portal (`'P'`); the server replies `CloseComplete`.
+7. A portal lives until the transaction it was made in ends. Inside a transaction block that is
+   the block's `COMMIT` or `ROLLBACK` (or a `PREPARE TRANSACTION`), wherever it runs, even from a
+   portal earlier in the same pipeline. Outside a block it is the implicit transaction that the
+   next `Sync` or simple `Query` ends, so the portal can be executed again within its pipeline but
+   not after it. A `BEGIN` in the pipeline turns that transaction into a block, and the portal
+   lives on with the block. `ROLLBACK TO SAVEPOINT` drops every portal made since that savepoint;
+   a portal made under a savepoint that was released belongs to the enclosing level. Since a
+   portal's result is computed in full by its first `Execute`, together with any row locks it
+   takes, a portal counts as made when it first runs: one bound before a savepoint but first
+   executed after it is dropped by a `ROLLBACK TO` that savepoint. A simple `Query` runs in the
+   unnamed portal, so it also drops the client's unnamed portal. An `Execute` or `Describe` of a
+   portal that does not exist fails with `34000` and, inside a block, fails the block. In a failed
+   block an `Execute` of a suspended portal fails with `25P02` instead of returning rows it read
+   earlier. Prepared statements are not portals: they stay until `Close` or the end of the
+   connection.
 
 ### 10.2 Error semantics — skip-until-Sync
 If any extended-query message errors, the server sends an `Error`, then ignores all subsequent
