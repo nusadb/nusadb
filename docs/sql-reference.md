@@ -2980,7 +2980,9 @@ security policies are read with the statement's snapshot.
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
 unless the statement ends in `CASCADE`, which also revokes, entirely, what that role passed on and
-what was passed on from there.
+what was passed on from there. Granting a privilege again without `WITH GRANT OPTION` leaves a grant
+of it that carries the option as it is: only `REVOKE GRANT OPTION FOR` takes the option away. A
+grant option cannot be given to `PUBLIC` (`0LP01`).
 
 A grant is recorded (in the `grantor` column of `nusadb_privileges`) as given by the role its grant
 option comes from. That is the object's owner when the granting role is a superuser or holds the

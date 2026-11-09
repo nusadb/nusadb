@@ -762,6 +762,7 @@ Backend → `Error` (type `E`): `[ code : Str ][ message : Str ]`.
   | `01` | warning (notices, and an `Error` only from a `RAISE` that names a `01` code) | `01000` a `RAISE WARNING` notice |
   | `08` | connection exception | `08006` the connection failed while the statement was running |
   | `0A` | the server has not built this feature | `0A000` — see the note below on what this does and does not mean |
+  | `0L` | invalid grantor | `0LP01` a grant option given to `PUBLIC`, which only roles can hold |
   | `21` | cardinality violation | `21000` a subquery returned more than one row where one was required |
   | `22` | data exception — a value the type cannot represent | `22012` division by zero, `22P02` unparseable text, `22007` bad date/time, `22008` date/time out of range, `22023` an argument value the function does not accept, `22P04` malformed COPY data |
   | `23` | integrity constraint violation | `23502` NOT NULL, `23505` unique, `23503` foreign key |

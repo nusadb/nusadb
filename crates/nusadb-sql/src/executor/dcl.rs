@@ -134,6 +134,13 @@ pub(super) fn run_grant(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    // `PUBLIC` is no role a grant could be passed on from.
+    if plan.with_grant_option && plan.grantees.contains(&Grantee::Public) {
+        return Err(Error::Coded {
+            message: "grant options can only be granted to roles".to_owned(),
+            sqlstate: "0LP01",
+        });
+    }
     let actor = actor();
     let targets = expand_targets(&plan.targets, engine, txn)?;
     claim_grants(engine, txn, &targets)?;

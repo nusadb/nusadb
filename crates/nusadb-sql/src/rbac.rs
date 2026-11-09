@@ -1570,7 +1570,8 @@ pub fn insert_grants(
         fresh.insert(key(grant), grant);
     }
     let cat = ensure_privilege_catalog(engine, txn)?;
-    let mut victims = Vec::new();
+    // The stored rows each fresh grant replaces, and whether one of them carries the grant option.
+    let mut stored: HashMap<_, (Vec<nusadb_core::Tid>, bool)> = HashMap::new();
     let mut scan = engine.scan(txn, cat)?;
     while let Some((tid, bytes)) = scan.try_next()? {
         if let [
@@ -1578,16 +1579,30 @@ pub fn insert_grants(
             ast::Value::Text(k),
             ast::Value::Text(o),
             ast::Value::Text(p),
-            ..,
+            _,
+            ast::Value::Text(grantable),
         ] = row::decode(&bytes, &PRIVILEGE_SCHEMA)?.as_slice()
-            && fresh.contains_key(&(g.clone(), k.clone(), o.clone(), p.clone()))
         {
-            victims.push(tid);
+            let key = (g.clone(), k.clone(), o.clone(), p.clone());
+            if fresh.contains_key(&key) {
+                let entry = stored.entry(key).or_default();
+                entry.0.push(tid);
+                entry.1 |= *grantable == flag(true);
+            }
         }
     }
     drop(scan);
-    for tid in victims {
-        engine.delete(txn, cat, tid)?;
+    // Granting a privilege again without the grant option leaves a grant that has it as it is:
+    // the grantee keeps the option, as with the reference.
+    fresh.retain(|key, grant| {
+        grant.grantable || !stored.get(key).is_some_and(|(_, grantable)| *grantable)
+    });
+    for (key, (tids, _)) in stored {
+        if fresh.contains_key(&key) {
+            for tid in tids {
+                engine.delete(txn, cat, tid)?;
+            }
+        }
     }
     for grant in fresh.into_values() {
         let row = [
