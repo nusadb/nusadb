@@ -2458,7 +2458,8 @@ transaction. `SET TRANSACTION` configures the open transaction and must come bef
 statement (`25001` after it); outside a transaction it is refused (`25P01`).
 `SET SESSION CHARACTERISTICS AS TRANSACTION` sets the default for transactions begun later.
 After an error inside a transaction, every further statement is refused with `25P02` until
-`ROLLBACK` (or `ROLLBACK TO SAVEPOINT`). Two-phase commit, its error codes and the
+`ROLLBACK` (or `ROLLBACK TO SAVEPOINT`). `ROLLBACK TO SAVEPOINT` or `RELEASE SAVEPOINT` of a name the
+transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
 `nusadb_prepared_xacts` view are described in [transactions](transactions.md#two-phase-commit).
 
 Several statements sent as one simple query (`INSERT ...; UPDATE ...`) run as one transaction
@@ -3245,6 +3246,7 @@ on the message text.
 | `2BP01` | dependent objects exist | drop them, or use `CASCADE` |
 | `2F005` | function ended without `RETURN` | give every path through the body a `RETURN <value>` |
 | `34000` | unknown cursor | also a cursor its transaction's end has closed |
+| `3B001` | unknown savepoint | `ROLLBACK TO SAVEPOINT` or `RELEASE SAVEPOINT` of a name the transaction does not hold |
 | `3F000` | schema does not exist | |
 | `40001` | serialization failure | retry the whole transaction |
 | `40P01` | deadlock detected | retry the whole transaction |

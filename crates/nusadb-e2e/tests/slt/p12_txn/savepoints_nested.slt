@@ -150,16 +150,17 @@ SELECT v FROM same_name ORDER BY v
 statement ok
 RELEASE SAVEPOINT s
 
-statement error
+# both are gone now; rolling back to the name fails, and fails the block like any error
+statement error does not exist
 ROLLBACK TO SAVEPOINT s
 
 statement ok
-COMMIT
+ROLLBACK
 
 query I
-SELECT v FROM same_name ORDER BY v
+SELECT count(*) FROM same_name
 ----
-1
+0
 
 statement ok
 DROP TABLE same_name

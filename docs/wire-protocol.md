@@ -771,6 +771,7 @@ Backend → `Error` (type `E`): `[ code : Str ][ message : Str ]`.
   | `2B` | dependent objects still exist | `2BP01` — resolve with `CASCADE` |
   | `2F` | SQL routine exception | `2F005` a function body finished without returning a value |
   | `34` | invalid cursor name | `34000` no such portal, or no such open cursor |
+  | `3B` | savepoint exception | `3B001` no savepoint of that name in the transaction; like any error it fails an open block |
   | `3D` | invalid catalog (database) name | `3D000` |
   | `3F` | invalid schema name | `3F000` |
   | `40` | transaction rollback — **retryable** | `40001` serialization failure, `40P01` deadlock |

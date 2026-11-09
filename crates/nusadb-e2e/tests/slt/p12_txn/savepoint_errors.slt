@@ -1,7 +1,7 @@
 # p12_txn/savepoint_errors — error paths for savepoints (feature).
 # Savepoints require an active explicit transaction; rolling back to / releasing an unknown
-# savepoint is an honest error, not a silent no-op. A failed savepoint op leaves the
-# transaction usable so the client can still COMMIT or ROLLBACK.
+# savepoint is an honest error (3B001), not a silent no-op. Like any other error in a transaction
+# block, it fails the block, which the client then ends with ROLLBACK.
 
 statement ok
 CREATE TABLE t (v INT)
@@ -23,20 +23,26 @@ BEGIN
 statement ok
 INSERT INTO t VALUES (1)
 
-statement error
+statement error does not exist
 ROLLBACK TO SAVEPOINT nope
 
-statement error
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error does not exist
 RELEASE SAVEPOINT nope
 
-# the transaction survives the failed savepoint ops; the insert is committed
+# the insert went with the ROLLBACK that ended its block
 statement ok
-COMMIT
+ROLLBACK
 
 query I
-SELECT v FROM t
+SELECT count(*) FROM t
 ----
-1
+0
 
 # --- RELEASE drops the savepoint: releasing / rolling back to the same name then errors ---
 statement ok

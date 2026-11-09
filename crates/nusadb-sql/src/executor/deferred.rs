@@ -534,6 +534,23 @@ pub fn rollback_to(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> nusadb
     Ok(())
 }
 
+/// The error for a `ROLLBACK TO SAVEPOINT` or `RELEASE SAVEPOINT` of `name` the engine refused.
+///
+/// A savepoint the transaction does not hold is the client's mistake (`3B001`); anything else is
+/// the engine's own error.
+#[must_use]
+pub fn savepoint_error(error: nusadb_core::Error, name: &str) -> crate::Error {
+    match error {
+        nusadb_core::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::Error::Coded {
+                message: format!("savepoint \"{name}\" does not exist"),
+                sqlstate: "3B001",
+            }
+        },
+        other => other.into(),
+    }
+}
+
 /// `RELEASE SAVEPOINT name` in `txn`: the savepoint and every later one are forgotten; the
 /// entries stay.
 ///

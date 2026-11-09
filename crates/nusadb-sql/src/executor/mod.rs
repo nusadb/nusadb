@@ -2662,14 +2662,16 @@ impl<'engine> Session<'engine> {
 
     fn rollback_to_savepoint(&mut self, name: &str) -> Result<ExecutionResult, Error> {
         let txn = self.active_txn("ROLLBACK TO SAVEPOINT")?;
-        deferred::rollback_to(self.engine, txn, name)?;
+        deferred::rollback_to(self.engine, txn, name)
+            .map_err(|e| deferred::savepoint_error(e, name))?;
         self.cursors.note_rollback_to(name);
         Ok(ExecutionResult::RolledBackToSavepoint)
     }
 
     fn release_savepoint(&mut self, name: &str) -> Result<ExecutionResult, Error> {
         let txn = self.active_txn("RELEASE SAVEPOINT")?;
-        deferred::release_savepoint(self.engine, txn, name)?;
+        deferred::release_savepoint(self.engine, txn, name)
+            .map_err(|e| deferred::savepoint_error(e, name))?;
         self.cursors.note_release(name);
         Ok(ExecutionResult::SavepointReleased)
     }

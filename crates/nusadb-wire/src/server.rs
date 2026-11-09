@@ -5784,24 +5784,38 @@ fn savepoint_txn(
         } => {
             let result = match stmt {
                 Statement::Savepoint(name) => deferred::savepoint(engine, txn, name)
-                    .map(|()| ExecutionResult::SavepointCreated),
+                    .map(|()| ExecutionResult::SavepointCreated)
+                    .map_err(Into::into),
                 Statement::ReleaseSavepoint(name) => deferred::release_savepoint(engine, txn, name)
-                    .map(|()| ExecutionResult::SavepointReleased),
+                    .map(|()| ExecutionResult::SavepointReleased)
+                    .map_err(|e| deferred::savepoint_error(e, name)),
                 Statement::RollbackToSavepoint(name) => deferred::rollback_to(engine, txn, name)
-                    .map(|()| ExecutionResult::RolledBackToSavepoint),
+                    .map(|()| ExecutionResult::RolledBackToSavepoint)
+                    .map_err(|e| deferred::savepoint_error(e, name)),
                 _ => unreachable!("savepoint_txn called with a non-savepoint statement"),
             };
             // A savepoint pins transaction structure a re-begin could not reproduce, so the
-            // transaction no longer accepts `SET TRANSACTION` (dirty), whatever it was before.
-            (
-                result.map_err(Into::into),
-                TxnState::Active {
-                    txn,
-                    dirty: true,
-                    isolation,
-                    started,
-                },
-            )
+            // transaction no longer accepts `SET TRANSACTION` (dirty), whatever it was before. A
+            // refused one (an unknown savepoint name, say) fails the block like any other error.
+            match result {
+                Ok(result) => (
+                    Ok(result),
+                    TxnState::Active {
+                        txn,
+                        dirty: true,
+                        isolation,
+                        started,
+                    },
+                ),
+                Err(e) => (
+                    Err(e),
+                    TxnState::Failed {
+                        txn,
+                        isolation,
+                        started,
+                    },
+                ),
+            }
         },
         // A failed transaction can be recovered by rolling back to a savepoint taken before the error.
         TxnState::Failed {
@@ -5810,7 +5824,9 @@ fn savepoint_txn(
             started,
         } => match stmt {
             Statement::RollbackToSavepoint(name) => {
-                match deferred::rollback_to(engine, txn, name) {
+                match deferred::rollback_to(engine, txn, name)
+                    .map_err(|e| deferred::savepoint_error(e, name))
+                {
                     Ok(()) => (
                         Ok(ExecutionResult::RolledBackToSavepoint),
                         TxnState::Active {
@@ -5821,7 +5837,7 @@ fn savepoint_txn(
                         },
                     ),
                     Err(e) => (
-                        Err(e.into()),
+                        Err(e),
                         TxnState::Failed {
                             txn,
                             isolation,
