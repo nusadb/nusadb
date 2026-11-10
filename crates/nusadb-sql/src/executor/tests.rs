@@ -495,6 +495,48 @@ fn execute_in_txn_refreshes_the_statement_snapshot() {
     );
 }
 
+/// A `CREATE INDEX` whose table is dropped between planning and execution reports the table gone
+/// (`42P01`), not an internal error.
+#[test]
+fn create_index_on_a_table_dropped_after_planning_reports_it_gone() {
+    use nusadb_btree::BtreeEngine;
+
+    /// Answers table lookups from the engine, as a superuser.
+    struct OverEngine<'a>(&'a BtreeEngine);
+    impl Catalog for OverEngine<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            StorageEngine::lookup_table(self.0, name).map_err(Error::from)
+        }
+    }
+
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let def = TableDef {
+        schema: "public".to_owned(),
+        name: "t".to_owned(),
+        columns: vec![nusadb_core::engine::ColumnDef {
+            name: "a".to_owned(),
+            ty: ColumnType::Int,
+            nullable: true,
+        }],
+    };
+    let id = engine.create_table(txn, &def).unwrap();
+    engine.commit(txn).unwrap();
+    let planned = plan(
+        analyze(
+            parse("CREATE INDEX t_a ON t (a)").unwrap(),
+            &OverEngine(&engine),
+        )
+        .unwrap(),
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    engine.drop_table(txn, id).unwrap();
+    engine.commit(txn).unwrap();
+    let err = execute(planned, &engine).unwrap_err();
+    assert_eq!(err.sqlstate(), "42P01", "got {err}");
+}
+
 // --- Commit-failure rollback ---------------
 
 /// Drive one statement through an explicit `Session` (so `BEGIN`/`COMMIT`/`ROLLBACK` and the

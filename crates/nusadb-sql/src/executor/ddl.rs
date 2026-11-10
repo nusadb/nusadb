@@ -3021,22 +3021,31 @@ pub(super) fn run_create_index(
         return Ok(ExecutionResult::IndexCreated);
     }
     // An index takes its name in its table's schema, where a table, view or sequence may hold it.
-    if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
-        if plan.if_not_exists
-            && super::relation_name_held(engine, txn, &table.schema, &plan.def.name)?
-        {
-            crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
-            return Ok(ExecutionResult::IndexCreated);
-        }
-        super::require_relation_name_free(
-            engine,
-            txn,
-            &table.schema,
-            &plan.def.name,
-            super::Relation::Index,
-        )?;
+    // The table was found when the statement was planned; another transaction may have dropped it
+    // since, with its schema or on its own.
+    let gone = || Error::Coded {
+        message: format!("the table of index \"{}\" no longer exists", plan.def.name),
+        sqlstate: "42P01",
+    };
+    let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? else {
+        return Err(gone());
+    };
+    if plan.if_not_exists && super::relation_name_held(engine, txn, &table.schema, &plan.def.name)?
+    {
+        crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
+        return Ok(ExecutionResult::IndexCreated);
     }
-    build_index(&plan.def, engine, txn)?;
+    super::require_relation_name_free(
+        engine,
+        txn,
+        &table.schema,
+        &plan.def.name,
+        super::Relation::Index,
+    )?;
+    build_index(&plan.def, engine, txn).map_err(|e| match e {
+        Error::Core(nusadb_core::Error::TableNotFound { .. }) => gone(),
+        other => other,
+    })?;
     // An index on a partitioned table is built on each of its partitions too.
     if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
         super::partition_index::created_on(&table, &plan.def, engine, txn)?;
