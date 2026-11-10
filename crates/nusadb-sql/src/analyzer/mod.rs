@@ -1050,6 +1050,20 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             // the CREATEDB attribute (or superuser), so a plain login role cannot carve out schemas
             // at will. The creator owns what it makes and may drop it (see DROP SCHEMA above).
             dcl::require_createdb(catalog, "create a schema")?;
+            // Names under the reserved prefix belong to the system: sessions' temporary schemas
+            // live there, and a schema a user made under one of their names would catch another
+            // session's unqualified names and be dropped when that session ends.
+            if cs.name.starts_with(crate::RESERVED_SCHEMA_PREFIX) {
+                return Err(Error::Coded {
+                    message: format!(
+                        "unacceptable schema name \"{}\": the prefix \"{}\" is reserved for \
+                         system schemas",
+                        cs.name,
+                        crate::RESERVED_SCHEMA_PREFIX
+                    ),
+                    sqlstate: "42939",
+                });
+            }
             Ok(LogicalPlan::CreateSchema(CreateSchemaPlan {
                 name: cs.name,
                 if_not_exists: cs.if_not_exists,

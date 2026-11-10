@@ -1018,21 +1018,6 @@ more than the grantor's own role would have, never less. To see such rows, list 
 `nusadb_privileges` whose grantor is not the owner and holds no grantable row of its own for the
 same object and privilege.
 
-**Grant options held by `PUBLIC`.** Earlier releases accepted `GRANT ... TO PUBLIC WITH GRANT
-OPTION`; this release refuses it (`0LP01`) but keeps the rows such a grant left. Every role belongs
-to `PUBLIC`, so while such an option stands every role may grant the privilege on. When the owner (or
-a superuser) gave it, it rests on the owner's right, and a role whose own option is revoked keeps the
-grants it made through it. When another role gave it, it rests on that role's own option, like any
-grant that role made: revoking that option with `CASCADE` removes the option of `PUBLIC` and every
-grant that rested on it, and `RESTRICT` refuses while there is one. To see these rows and remove one
-that is not wanted:
-
-```sql
-SELECT object, privilege, grantor FROM nusadb_privileges
- WHERE grantee = 'public' AND grantable = 't';
-REVOKE GRANT OPTION FOR SELECT ON t FROM PUBLIC CASCADE;  -- PUBLIC keeps SELECT itself
-```
-
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
 this release opens a database it records which sequences those are, every sequence the database
@@ -1077,6 +1062,36 @@ it, or gives it an owner if it is:
 ```sql
 DROP SEQUENCE leftover_seq;
 ALTER SEQUENCE leftover_seq OWNER TO app;
+```
+
+**Grant options held by `PUBLIC`.** Earlier releases accepted `GRANT ... TO PUBLIC WITH GRANT
+OPTION`; this release refuses it (`0LP01`) but keeps the rows such a grant left. Every role belongs
+to `PUBLIC`, so while such an option stands every role may grant the privilege on. When the owner (or
+a superuser) gave it, it rests on the owner's right, and a role whose own option is revoked keeps the
+grants it made through it. When another role gave it, it rests on that role's own option, like any
+grant that role made: revoking that option with `CASCADE` removes the option of `PUBLIC` and every
+grant that rested on it, and `RESTRICT` refuses while there is one. To see these rows and remove one
+that is not wanted:
+
+```sql
+SELECT object, privilege, grantor FROM nusadb_privileges
+ WHERE grantee = 'public' AND grantable = 't';
+REVOKE GRANT OPTION FOR SELECT ON t FROM PUBLIC CASCADE;  -- PUBLIC keeps SELECT itself
+```
+
+**Schemas named under `nusadb_`.** Earlier releases let a role allowed to create schemas name one
+`nusadb_temp_<n>`, like the schema a session keeps its temporary tables in, or give it any other
+name starting with `nusadb_`. Such a name is now kept for the system (`42939`). An existing schema
+of that kind is left as it is, with its tables and rows, and the server names it in a `WARN` line
+each time the database opens. One named like a temporary schema is never used as a session's
+temporary schema (a session whose number would give it that name takes another), and no object can
+be created in it any more, though its tables stay readable and writable; move them to a schema of
+another name and drop it:
+
+```sql
+CREATE SCHEMA app_scratch;
+CREATE TABLE app_scratch.orders AS SELECT * FROM nusadb_temp_7.orders;
+DROP SCHEMA nusadb_temp_7 CASCADE;
 ```
 
 A database directory written by the removed `lsm` engine is refused the same way rather than

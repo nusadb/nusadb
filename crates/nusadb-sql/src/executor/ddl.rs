@@ -2499,6 +2499,47 @@ pub struct OrphanedSchemaObject {
     pub name: String,
 }
 
+/// The name of the temporary schema of the session numbered `id`.
+///
+/// It is `nusadb_temp_<id>`, unless a schema of that name exists. A session's temporary schema never outlives the server process, and
+/// live sessions are numbered apart, so such a schema is one an earlier release let a user create
+/// under the reserved prefix. The session then takes `nusadb_temp_<id>_<n>` with the first `n`
+/// that names no schema, so its temporary tables never land in that schema, its unqualified names
+/// never resolve there, and its end never drops it. A name the engine cannot look up counts as
+/// taken.
+#[must_use]
+pub fn session_temp_schema_name(engine: &dyn StorageEngine, id: impl std::fmt::Display) -> String {
+    let base = format!("{}{id}", crate::TEMP_SCHEMA_PREFIX);
+    let free = |name: &str| matches!(engine.lookup_schema(name), Ok(None));
+    if free(&base) {
+        return base;
+    }
+    (1..=1024)
+        .map(|n| format!("{base}_{n}"))
+        .find(|name| free(name))
+        .unwrap_or(base)
+}
+
+/// The schemas whose names start with the reserved prefix [`crate::RESERVED_SCHEMA_PREFIX`].
+///
+/// A session's temporary schema is one, but none outlives the server process, so as a database
+/// opens every schema listed is one an earlier release let a user create under the prefix. Its
+/// tables stay readable and writable, but one named like a temporary schema takes no new objects
+/// (only its session creates in a temporary schema), and none of them can be created again.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn reserved_prefix_schemas(engine: &dyn StorageEngine) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = engine
+        .list_schemas()?
+        .into_iter()
+        .map(|(_, name)| name)
+        .filter(|name| name.starts_with(crate::RESERVED_SCHEMA_PREFIX))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// The views and sequences filed under a schema that does not exist.
 ///
 /// An earlier release's `DROP SCHEMA ... CASCADE` dropped a schema's tables and left its views and

@@ -193,6 +193,7 @@ use agg::*;
 use ddl::*;
 pub use ddl::{
     OrphanedSchemaObject, drop_schema_cascade, drop_temp_schema, orphaned_schema_objects,
+    reserved_prefix_schemas, session_temp_schema_name,
 };
 use dml::*;
 use join::*;
@@ -1417,6 +1418,9 @@ pub struct Session<'engine> {
     /// This session's process-unique id, assigned at [`Session::new`]. It names the session's
     /// temporary schema (`nusadb_temp_<id>`), so two sessions on one engine never share temp tables.
     id: u64,
+    /// The name of this session's temporary schema, chosen at [`Session::new`] (see
+    /// [`session_temp_schema_name`]).
+    temp_schema: String,
     /// Whether this session has created its temporary schema (a `CREATE TEMP TABLE` succeeded), so
     /// [`drop_temp_schema`](Self::drop_temp_schema) knows there is one to drop on disconnect.
     temp_schema_created: bool,
@@ -1963,6 +1967,7 @@ impl<'engine> Session<'engine> {
         deferred::session_started();
         char_canon::ensure_snapshot(engine);
         seqcatalog::ensure_legacy_sequences(engine);
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             engine,
             current_txn: None,
@@ -1979,7 +1984,8 @@ impl<'engine> Session<'engine> {
             prepared: PreparedStore::new(),
             cursors: CursorStore::new(),
             result_cache: HashMap::new(),
-            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            temp_schema: ddl::session_temp_schema_name(engine, id),
             temp_schema_created: false,
             notices: crate::notice::NoticeBuffer::new(),
         }
@@ -2001,11 +2007,12 @@ impl<'engine> Session<'engine> {
         self.id
     }
 
-    /// The name of this session's temporary schema (`nusadb_temp_<id>`). A `CREATE TEMP TABLE`
-    /// creates the table here; an unqualified name resolves here before the search path.
+    /// The name of this session's temporary schema (`nusadb_temp_<id>`, see
+    /// [`session_temp_schema_name`]). A `CREATE TEMP TABLE` creates the table here; an unqualified
+    /// name resolves here before the search path.
     #[must_use]
     pub fn temp_schema_name(&self) -> String {
-        format!("nusadb_temp_{}", self.id)
+        self.temp_schema.clone()
     }
 
     /// Drop this session's temporary schema (and every table in it) on disconnect. Best-effort: any
@@ -6550,11 +6557,12 @@ fn lock_schema(
 /// transaction drops it, or in one still being created that may yet roll back. The schema is looked
 /// up once the claim is held, as last committed: one dropped by a transaction that committed after
 /// this one's snapshot is gone. A session's temporary schema is no exception: its first temporary
-/// table makes it before asking.
+/// table makes it before asking. Only its own session creates in a temporary schema; a statement
+/// run with no session (internal work) is not refused.
 ///
 /// # Errors
 /// `40001` while another transaction is creating or dropping the schema; `3F000` when it does not
-/// exist; propagates storage errors.
+/// exist; `42P16` when it is another session's temporary schema; propagates storage errors.
 pub(super) fn claim_schema(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -6569,6 +6577,16 @@ pub(super) fn claim_schema(
     if schema != nusadb_core::PUBLIC_SCHEMA && engine.lookup_schema(schema)?.is_none() {
         return Err(Error::SchemaNotFound {
             name: schema.to_owned(),
+        });
+    }
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+        && session_ctx::current_temp_schema().is_some_and(|own| own != schema)
+    {
+        return Err(Error::Coded {
+            message: format!(
+                "cannot create objects in the temporary schema \"{schema}\" of another session"
+            ),
+            sqlstate: "42P16",
         });
     }
     Ok(())

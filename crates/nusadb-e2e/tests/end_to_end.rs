@@ -11287,7 +11287,25 @@ fn run_temp(engine: &BtreeEngine, temp: &str, sql: &str) -> ExecutionResult {
         temp: temp.to_owned(),
     };
     let logical = analyze(stmt, &catalog).expect("analyze");
-    execute(plan(logical), engine).expect("execute")
+    // Executed as the session owning `temp`, as the wire runs a connection's statements: only its
+    // own session creates in a temporary schema.
+    let settings = std::collections::HashMap::from([(
+        nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING.to_owned(),
+        temp.to_owned(),
+    )]);
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .expect("begin");
+    let result = nusadb_sql::execute_in_txn_as_with_settings(
+        plan(logical),
+        engine,
+        txn,
+        nusadb_sql::BOOTSTRAP_SUPERUSER,
+        &settings,
+    )
+    .expect("execute");
+    engine.commit(txn).expect("commit");
+    result
 }
 
 #[test]

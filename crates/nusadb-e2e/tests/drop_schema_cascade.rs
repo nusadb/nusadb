@@ -486,27 +486,26 @@ async fn an_uncommitted_view_or_sequence_in_the_schema_refuses_the_drop() {
 }
 
 /// A transaction whose snapshot predates a committed `DROP SCHEMA` cannot create in the schema
-/// afterwards: the schema is read as last committed. A schema whose name looks like a session's
-/// temporary schema is no exception.
+/// afterwards: the schema is read as last committed, whatever its name.
 #[tokio::test]
 async fn a_create_after_the_drop_finds_the_schema_gone() {
-    for schema in ["s", "nusadb_temp_zz"] {
+    for schema in ["s", "Ab"] {
         for create in [
             "CREATE TABLE {s}.t2 (id INT)",
             "CREATE VIEW {s}.v AS SELECT 1 AS x",
             "CREATE OR REPLACE VIEW {s}.w AS SELECT 2 AS x",
             "CREATE SEQUENCE {s}.q",
         ] {
-            let create = create.replace("{s}", schema);
+            let create = create.replace("{s}", &format!("\"{schema}\""));
             let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
             let (mut a, _) = open(&engine).await;
             let (mut b, _) = open(&engine).await;
             ok(
                 &mut a,
                 &[
-                    &format!("CREATE SCHEMA {schema}"),
-                    &format!("CREATE TABLE {schema}.t (id INT)"),
-                    &format!("CREATE VIEW {schema}.w AS SELECT 1 AS x"),
+                    &format!("CREATE SCHEMA \"{schema}\""),
+                    &format!("CREATE TABLE \"{schema}\".t (id INT)"),
+                    &format!("CREATE VIEW \"{schema}\".w AS SELECT 1 AS x"),
                 ],
             )
             .await;
@@ -514,11 +513,11 @@ async fn a_create_after_the_drop_finds_the_schema_gone() {
                 &mut b,
                 &[
                     "BEGIN ISOLATION LEVEL REPEATABLE READ",
-                    &format!("SELECT 1 FROM {schema}.t"),
+                    &format!("SELECT 1 FROM \"{schema}\".t"),
                 ],
             )
             .await;
-            ok(&mut a, &[&format!("DROP SCHEMA {schema} CASCADE")]).await;
+            ok(&mut a, &[&format!("DROP SCHEMA \"{schema}\" CASCADE")]).await;
             assert_eq!(q(&mut b, &create).await, ["E:3F000"], "{create}");
             ok(&mut b, &["ROLLBACK"]).await;
             assert!(
@@ -768,4 +767,171 @@ async fn a_dotted_default_schema_name_is_not_reported_at_open() {
             .is_empty()
     );
     assert_eq!(q(&mut c, "SELECT x FROM \"gone.v\"").await, ["D:1"]);
+}
+
+/// The schema of the table `table` as `conn` sees it.
+async fn schema_of(conn: &mut Conn, table: &str) -> String {
+    let found = q(
+        conn,
+        &format!("SELECT table_schema FROM information_schema.tables WHERE table_name = '{table}'"),
+    )
+    .await;
+    found[0].strip_prefix("D:").unwrap().to_owned()
+}
+
+/// Schema names starting with `nusadb_` are kept for the system, the names of sessions' temporary
+/// schemas among them: `CREATE SCHEMA` refuses one with `42939`, for a superuser too and with `IF
+/// NOT EXISTS` as well. A create naming a temporary schema that does not exist finds no schema.
+#[tokio::test]
+async fn a_schema_name_with_the_reserved_prefix_is_refused() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    for sql in [
+        "CREATE SCHEMA nusadb_temp_9",
+        "CREATE SCHEMA IF NOT EXISTS nusadb_temp_9",
+        "CREATE SCHEMA nusadb_x",
+        "CREATE SCHEMA \"nusadb_\"",
+    ] {
+        assert_eq!(q(&mut a, sql).await, ["E:42939"], "{sql}");
+    }
+    ok(
+        &mut a,
+        &["CREATE SCHEMA nusadbx", "CREATE SCHEMA \"NUSADB_x\""],
+    )
+    .await;
+    assert_eq!(
+        q(&mut a, "CREATE TABLE nusadb_temp_zz.t (id INT)").await,
+        ["E:3F000"]
+    );
+    assert!(
+        nusadb_sql::reserved_prefix_schemas(&*engine)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A session creates nothing in another session's temporary schema (`42P16`); while that schema is
+/// still being made, the create is refused as in any schema being created (`40001`). The session
+/// that owns it creates there as before.
+#[tokio::test]
+async fn another_sessions_temporary_schema_takes_no_create() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    let (mut b, _) = open(&engine).await;
+    ok(&mut a, &["BEGIN", "CREATE TEMP TABLE t (id INT)"]).await;
+    let temp = schema_of(&mut a, "t").await;
+    assert_eq!(
+        q(&mut b, &format!("CREATE TABLE {temp}.x (id INT)")).await,
+        ["E:40001"]
+    );
+    ok(&mut a, &["COMMIT"]).await;
+    for create in [
+        format!("CREATE TABLE {temp}.x (id INT)"),
+        format!("CREATE TABLE {temp}.c AS SELECT 1 AS x"),
+        format!("CREATE VIEW {temp}.v AS SELECT 1 AS x"),
+        format!("CREATE SEQUENCE {temp}.q"),
+        format!("CREATE INDEX ti ON {temp}.t (id)"),
+    ] {
+        assert_eq!(q(&mut b, &create).await, ["E:42P16"], "{create}");
+    }
+    ok(
+        &mut a,
+        &[
+            &format!("CREATE TABLE {temp}.own (id INT)"),
+            "INSERT INTO own VALUES (1)",
+        ],
+    )
+    .await;
+    assert_eq!(
+        q(
+            &mut a,
+            &format!(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = '{temp}' \
+                 ORDER BY 1"
+            )
+        )
+        .await,
+        ["D:own", "D:t"]
+    );
+}
+
+/// An earlier release let a user create a schema named like a session's temporary schema. A
+/// session whose temporary schema would take that name uses another, so its unqualified names do
+/// not resolve into the user's schema, its temporary tables do not land there, and its end does not
+/// drop it.
+#[tokio::test]
+async fn a_users_schema_named_like_a_temporary_schema_is_left_alone() {
+    const AHEAD: u64 = 200;
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    ok(
+        &mut a,
+        &[
+            "CREATE TABLE orders (id INT)",
+            "CREATE TEMP TABLE probe (id INT)",
+        ],
+    )
+    .await;
+    let first: u64 = schema_of(&mut a, "probe")
+        .await
+        .strip_prefix("nusadb_temp_")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Schemas under the names the next sessions are given, each with a table of its own.
+    let names: Vec<String> = (first + 1..=first + AHEAD)
+        .map(|k| format!("nusadb_temp_{k}"))
+        .collect();
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    for name in &names {
+        engine.create_schema(txn, name).unwrap();
+        engine
+            .create_table(
+                txn,
+                &nusadb_core::engine::TableDef {
+                    schema: name.clone(),
+                    name: "orders".to_owned(),
+                    columns: vec![nusadb_core::engine::ColumnDef {
+                        name: "id".to_owned(),
+                        ty: nusadb_core::engine::ColumnType::Int,
+                        nullable: true,
+                    }],
+                },
+            )
+            .unwrap();
+    }
+    engine.commit(txn).unwrap();
+    for name in &names {
+        ok(&mut a, &[&format!("INSERT INTO {name}.orders VALUES (0)")]).await;
+    }
+    let (mut b, b_task) = open(&engine).await;
+    ok(
+        &mut b,
+        &[
+            "INSERT INTO orders VALUES (1)",
+            "CREATE TEMP TABLE scratch (id INT)",
+            "INSERT INTO orders VALUES (2)",
+            "INSERT INTO scratch VALUES (3)",
+        ],
+    )
+    .await;
+    let scratch = schema_of(&mut b, "scratch").await;
+    assert!(!names.contains(&scratch), "{scratch}");
+    drop(b);
+    b_task.await.unwrap().unwrap();
+    assert_eq!(
+        q(&mut a, "SELECT id FROM public.orders ORDER BY id").await,
+        ["D:1", "D:2"]
+    );
+    for name in &names {
+        assert_eq!(
+            q(&mut a, &format!("SELECT id FROM {name}.orders")).await,
+            ["D:0"],
+            "{name}"
+        );
+    }
+    let reserved = nusadb_sql::reserved_prefix_schemas(&*engine).unwrap();
+    assert!(names.iter().all(|name| reserved.contains(name)));
 }

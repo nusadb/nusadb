@@ -80,7 +80,7 @@ const TYPE: &str = "type";
 const DOMAIN: &str = "domain";
 
 /// Prefix of a session's temporary schema (`nusadb_temp_<id>`).
-pub(super) const TEMP_SCHEMA_PREFIX: &str = "nusadb_temp_";
+pub(super) const TEMP_SCHEMA_PREFIX: &str = crate::TEMP_SCHEMA_PREFIX;
 
 /// Whether a comment kind hangs off a table (its `object` column is the table's name).
 fn table_scoped(kind: &str) -> bool {

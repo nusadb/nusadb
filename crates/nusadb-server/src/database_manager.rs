@@ -427,6 +427,7 @@ impl DatabaseManager {
         if !self.is_standby() {
             repair_column_defaults(&engine, name);
             note_orphaned_schema_objects(&engine, name);
+            note_reserved_prefix_schemas(&engine, name);
             note_legacy_char_indexes(&engine, name);
             note_legacy_sequences(&engine, name);
         }
@@ -2307,6 +2308,41 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             db,
             error = %e,
             "could not settle the sequences that have no owner; they stay usable by superusers only"
+        ),
+    }
+}
+
+/// Name the schemas an earlier release let a user create under the reserved prefix (see
+/// [`reserved_prefix_schemas`](nusadb_sql::reserved_prefix_schemas)). Nothing is changed: their
+/// tables keep their rows. A failure is logged and the database still opens.
+fn note_reserved_prefix_schemas(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::reserved_prefix_schemas(engine) {
+        Ok(names) => {
+            for name in names {
+                if name.starts_with(nusadb_sql::TEMP_SCHEMA_PREFIX) {
+                    tracing::warn!(
+                        db,
+                        "schema {name} is named like a session's temporary schema, a name this \
+                         release keeps for the system; no session uses it as its temporary schema \
+                         and nothing new can be created in it, but its tables keep their rows and \
+                         stay readable and writable. Copy them to a schema of another name and drop \
+                         it when done"
+                    );
+                } else {
+                    tracing::warn!(
+                        db,
+                        "schema {name} starts with \"{prefix}\", a prefix this release keeps for \
+                         system schemas; it keeps working, but a schema of that name cannot be \
+                         created again. Consider moving its tables to a schema of another name",
+                        prefix = nusadb_sql::RESERVED_SCHEMA_PREFIX
+                    );
+                }
+            }
+        },
+        Err(e) => tracing::warn!(
+            db,
+            error = %e,
+            "could not look for schemas under the reserved prefix"
         ),
     }
 }

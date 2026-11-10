@@ -776,7 +776,10 @@ CREATE TABLE version (
   (`YES` / `NO`) and `enforced` (always `YES`).
 
 Temporary tables belong to the session that made them, are invisible to others, and disappear when
-the session ends. `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` are accepted.
+the session ends. `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` are accepted. They live in the
+session's temporary schema, `nusadb_temp_<n>`, which its first temporary table creates; an
+unqualified name is looked up there before the search path. Another session cannot create a table,
+view, sequence or index in it (`42P16`).
 
 ```sql
 CREATE TEMP TABLE scratch (id INT) ON COMMIT DROP;
@@ -1398,6 +1401,10 @@ DROP SCHEMA reporting CASCADE;          -- RESTRICT (the default) refuses a non-
 CREATE DATABASE app;                    -- a separate physical database; connect to it by name
 DROP DATABASE app;
 ```
+
+Schema names starting with `nusadb_` are kept for the system, sessions' temporary schemas among
+them: `CREATE SCHEMA` refuses such a name with `42939`, for a superuser too and with `IF NOT EXISTS`
+as well. The prefix is matched as written, so a quoted `"NUSADB_x"` is an ordinary name.
 
 `DROP SCHEMA` without `CASCADE` (or with `RESTRICT`) refuses a schema that still holds a table,
 view or sequence, with SQLSTATE `2BP01`. `DROP SCHEMA ... CASCADE` drops each object in the schema

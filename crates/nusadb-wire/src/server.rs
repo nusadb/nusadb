@@ -847,11 +847,11 @@ where
     let settings: Arc<std::sync::Mutex<HashMap<String, String>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     // This connection's temporary schema (non-durable, per-connection): named by the unique backend
-    // pid so no two live connections collide. Stamped into the GUC store under a reserved key so every
+    // pid so no two live connections collide, and never after a schema that already exists. Stamped into the GUC store under a reserved key so every
     // per-statement snapshot carries it — analysis (`EngineCatalog::temp_schema`) and execution (the
     // pinned session context read from the same snapshot) then agree which temp schema this connection
     // owns. A `CREATE TEMP TABLE` creates it on demand; the disconnect handler below drops it.
-    let temp_schema_name = format!("nusadb_temp_{}", key.pid);
+    let temp_schema_name = nusadb_sql::session_temp_schema_name(&*engine, key.pid);
     if let Ok(mut store) = settings.lock() {
         store.insert(
             nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING.to_owned(),

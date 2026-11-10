@@ -80,10 +80,11 @@ pub use executor::{
     note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem, partition_key_columns,
     partitions_to_prune, pin_statement_timezone, pin_transaction_start, purge_schema_catalogs,
     reindex_each_table, reindex_in_block, release_advisory_locks, repair_misfiled_column_defaults,
-    resolve_copy_table, rls_table_enabled, sequence_filed_in, set_maintenance_work_mem,
-    set_spill_config, set_spill_encryption, set_work_mem, settle_unowned_sequences,
-    show_session_variable, stamp_transaction_start, statement_tz_offset_secs, view_filed_in,
-    view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    reserved_prefix_schemas, resolve_copy_table, rls_table_enabled, sequence_filed_in,
+    session_temp_schema_name, set_maintenance_work_mem, set_spill_config, set_spill_encryption,
+    set_work_mem, settle_unowned_sequences, show_session_variable, stamp_transaction_start,
+    statement_tz_offset_secs, view_filed_in, view_has_instead_of_trigger, wall_clock_micros,
+    work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.
@@ -108,8 +109,18 @@ pub const CONNECTION_DATABASE_SETTING: &str = "\u{0}conn_database";
 /// client can neither `SET` nor read it.
 pub const CONNECTION_SESSION_USER_SETTING: &str = "\u{0}conn_session_user";
 
+/// The prefix of the schema names kept for the system.
+///
+/// `CREATE SCHEMA` refuses a name that starts with it (`42939`), so sessions' temporary schemas ([`TEMP_SCHEMA_PREFIX`]) and any schema a later
+/// release adds under it cannot be taken by a user.
+pub const RESERVED_SCHEMA_PREFIX: &str = "nusadb_";
+
+/// The prefix of a session's temporary schema (`nusadb_temp_<id>`, see
+/// [`session_temp_schema_name`]).
+pub const TEMP_SCHEMA_PREFIX: &str = "nusadb_temp_";
+
 /// The reserved settings-snapshot key the wire stamps with the connection's temporary schema name
-/// (`nusadb_temp_<backend-pid>`).
+/// (`nusadb_temp_<backend-pid>`, see [`session_temp_schema_name`]).
 ///
 /// A temporary table lives in a per-connection non-durable schema; an unqualified name resolves
 /// there before the `search_path`. The wire stamps this key into the connection's GUC store so both
