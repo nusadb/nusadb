@@ -337,3 +337,40 @@ async fn a_public_option_given_by_a_grantee_goes_with_its_grant() {
         refused(conn, "SELECT * FROM p5", DENIED).await;
     }
 }
+
+/// A role's member reaches the role's grant option with `SET ROLE` even when it does not inherit
+/// the role, so a grant an earlier release recorded under such a member may rest on that option
+/// too: revoking the option with `CASCADE` removes it, and `RESTRICT` refuses.
+#[tokio::test]
+async fn a_grant_recorded_under_a_member_that_does_not_inherit_is_reached() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE ned LOGIN NOINHERIT",
+        "CREATE ROLE dave LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO ned",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE gn (a INT)").await;
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON gn TO team WITH GRANT OPTION",
+    )
+    .await;
+    legacy_grant(&db, "gn", "dave", "ned", false);
+    refused(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON gn FROM team",
+        "2BP01",
+    )
+    .await;
+    ok(&mut dave, "SELECT * FROM gn").await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON gn FROM team CASCADE",
+    )
+    .await;
+    refused(&mut dave, "SELECT * FROM gn", DENIED).await;
+}
