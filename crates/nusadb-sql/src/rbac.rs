@@ -1842,29 +1842,47 @@ pub struct GrantBook {
     rows: HashMap<(ObjectKind, String), Vec<BookRow>>,
 }
 
-/// The roles a revoke reads to tell which grants an earlier release recorded under the member who
-/// made them (see [`GrantBook::member_candidates`]).
+/// The roles a revoke reads.
+///
+/// They tell which grants an earlier release recorded under the member who made them (see
+/// [`GrantBook::member_candidates`]), and whether a role whose grant was revoked still holds the
+/// grant option some other way (see [`GrantBook::still_holds_option`]).
 #[derive(Debug)]
 pub struct MemberGrantors {
     memberships: Vec<MembershipRecord>,
+    roles: Vec<RoleRecord>,
+    /// The roles that carry the superuser attribute themselves.
     superusers: HashSet<String>,
+    /// The roles each role asked about inherits, itself included, worked out once per role.
+    inherited: std::cell::RefCell<HashMap<String, Arc<BTreeSet<String>>>>,
 }
 
 impl MemberGrantors {
-    /// Read the memberships and the superusers.
+    /// Read the memberships and the roles.
     ///
     /// # Errors
     /// Propagates storage errors.
     pub fn load(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
         let _latest = LatestReads::begin(engine, txn)?;
+        let roles = all_roles(engine, txn)?;
         Ok(Self {
             memberships: all_memberships(engine, txn)?,
-            superusers: all_roles(engine, txn)?
-                .into_iter()
+            superusers: roles
+                .iter()
                 .filter(|r| r.superuser)
-                .map(|r| r.name)
+                .map(|r| r.name.clone())
                 .collect(),
+            roles,
+            inherited: std::cell::RefCell::default(),
         })
+    }
+
+    /// The roles whose privileges `role` wields: itself and the roles it inherits, transitively.
+    fn inherited(&self, role: &str) -> Arc<BTreeSet<String>> {
+        let mut cache = self.inherited.borrow_mut();
+        Arc::clone(cache.entry(role.to_owned()).or_insert_with(|| {
+            Arc::new(effective_roles_from(&self.memberships, &self.roles, role))
+        }))
     }
 
     /// Whether `grantor` could have passed a privilege on through `role`'s grant option on an
@@ -1982,6 +2000,44 @@ impl GrantBook {
             })
             .map(|r| r.grant.clone())
             .collect()
+    }
+
+    /// Whether `role` still holds the grant option for `privilege` on the object, as the statement
+    /// has left the grants so far: it owns the object, or holds the owner's rights through a role
+    /// it inherits; it carries the superuser attribute itself; or it, a role it inherits, or
+    /// `PUBLIC` holds a grant of the privilege with the option.
+    ///
+    /// A role that still holds the option keeps the grants it made: they rest on that option as
+    /// much as on the one a revoke took away. So a cascade stops there, and `RESTRICT` has nothing
+    /// to refuse over. Ownership never rests on a grant, so a cascade that reaches a grant made to
+    /// the owner removes that grant and stops. Being a member of a superuser role, or of a role the
+    /// role does not inherit, is no such source.
+    pub fn still_holds_option(
+        &mut self,
+        role: &Grantee,
+        kind: ObjectKind,
+        object: &str,
+        privilege: Privilege,
+        owner: &str,
+        roles: &MemberGrantors,
+    ) -> bool {
+        let Grantee::Role(name) = role else {
+            return false;
+        };
+        if name == crate::BOOTSTRAP_SUPERUSER || roles.superusers.contains(name) {
+            return true;
+        }
+        let inherited = roles.inherited(name);
+        if inherited.contains(owner) {
+            return true;
+        }
+        self.live(kind, object, privilege).any(|r| {
+            r.grant.grantable
+                && match &r.grant.grantee {
+                    Grantee::Public => true,
+                    Grantee::Role(holder) => inherited.contains(holder),
+                }
+        })
     }
 
     /// [`dependent_grants`], as the statement has left the grants so far.

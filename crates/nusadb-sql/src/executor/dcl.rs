@@ -369,13 +369,14 @@ struct RevokeTarget<'a> {
     privilege: Privilege,
     /// The owners of the statement's objects, whose right to grant comes with ownership.
     owners: &'a TargetOwners<'a>,
-    /// Who belongs to which role, for the grants an earlier release recorded under a member.
+    /// Who belongs to which role, for the grants an earlier release recorded under a member and
+    /// for whether a grantee still holds the option.
     members: &'a rbac::MemberGrantors,
 }
 
 /// The owners of a revoke's objects, read as last committed in one pass over the owner catalog the
-/// first time one is needed, and only then: only a grant an earlier release recorded under a
-/// member needs one.
+/// first time one is needed, and only then: only a revoke that reaches a grant passed on, or one an
+/// earlier release recorded under a member, needs one.
 struct TargetOwners<'a> {
     engine: &'a dyn StorageEngine,
     txn: TxnId,
@@ -404,7 +405,10 @@ impl TargetOwners<'_> {
 ///
 /// `GRANT OPTION FOR` takes only the option from the grantee it names (`option_only`); what that
 /// grantee passed on with the option goes entirely, as everything it passed on goes with a revoke
-/// of the privilege itself.
+/// of the privilege itself. What the grantee passed on depends on the grant revoked only when the
+/// grantee is left without the option: a grantee that still holds it some other way, the object's
+/// owner above all, keeps its grants (see [`rbac::GrantBook::still_holds_option`]), so the cascade
+/// stops there and `RESTRICT` does not refuse.
 ///
 /// `visited` guards the cascade against a cycle in the *grantor* graph. A grant is stored as one
 /// row per `(grantee, kind, object, privilege)`, so a re-grant re-parents the existing row to the
@@ -441,6 +445,24 @@ fn revoke_one(
                 .filter(|g| members.may_have_used(&g.grantor, grantee, &owner)),
         );
     }
+    if option_only {
+        book.downgrade(grantee, kind, object, privilege);
+    } else {
+        book.remove(grantee, kind, object, privilege);
+    }
+    // Asked once the grant is gone: a grantee still holding the option keeps what it passed on.
+    if !dependents.is_empty()
+        && book.still_holds_option(
+            grantee,
+            kind,
+            object,
+            privilege,
+            &owners.of(kind, object)?,
+            members,
+        )
+    {
+        dependents.clear();
+    }
     if !dependents.is_empty() {
         if !plan.cascade {
             return Err(Error::DependentObjects(format!(
@@ -456,11 +478,6 @@ fn revoke_one(
             // Recurse so a chain of grant-option handoffs is unwound to its end, not just one link.
             revoke_one(target, &dependent.grantee, visited, book, false)?;
         }
-    }
-    if option_only {
-        book.downgrade(grantee, kind, object, privilege);
-    } else {
-        book.remove(grantee, kind, object, privilege);
     }
     Ok(())
 }
