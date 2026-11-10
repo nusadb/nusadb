@@ -3014,6 +3014,15 @@ count either: when `a` gave its option to a role it belongs to, or to `b`, who p
 a role, revoking `a`'s own grant takes the whole loop with it, together with everything granted
 from it.
 
+Whether a role inherits the roles it belongs to is read from its `INHERIT` attribute when the
+question is asked, for privilege checks and grant options alike; it is not fixed for each membership
+when the membership is granted (`GRANT r TO a WITH INHERIT ...` is refused with `42601`). So after
+`ALTER ROLE a INHERIT`, `a` uses the privileges and grant options of every role it belongs to,
+including roles granted to it while it was `NOINHERIT`: revoking `a`'s own grant of a privilege then
+leaves the grants `a` made while one of those roles holds the option, and `RESTRICT` does not refuse.
+After `ALTER ROLE a NOINHERIT` it is the other way round: a cascade goes through `a` even where a role
+it belongs to holds the option, and `a` reaches those roles' privileges only with `SET ROLE`.
+
 Granting a privilege again without `WITH GRANT OPTION` leaves a grant of it that carries the option
 as it is: only `REVOKE GRANT OPTION FOR` takes the option away. A grant option cannot be given to
 `PUBLIC` (`0LP01`).
