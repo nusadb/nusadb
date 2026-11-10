@@ -189,3 +189,66 @@ async fn a_grant_made_through_the_option_of_public_is_a_dependent() {
     ok(&mut db.owner, "REVOKE SELECT ON gp FROM PUBLIC CASCADE").await;
     refused(&mut dave, "SELECT * FROM gp", DENIED).await;
 }
+
+/// An earlier release recorded a grant the bootstrap superuser made on another role's table under
+/// the superuser. A superuser always holds the grant option, so naming it in a revoke leaves that
+/// grant in place, with or without `CASCADE`.
+#[tokio::test]
+async fn a_grant_recorded_under_the_bootstrap_superuser_stays() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE dave LOGIN").await;
+    let mut dave = open(&db.engine, "dave").await;
+    ok(&mut db.owner, "CREATE TABLE gs (a INT)").await;
+    legacy_grant(&db, "gs", "dave", "nusadb-root", false);
+    ok(&mut db.owner, "REVOKE SELECT ON gs FROM \"nusadb-root\"").await;
+    ok(
+        &mut db.owner,
+        "REVOKE SELECT ON gs FROM \"nusadb-root\" CASCADE",
+    )
+    .await;
+    ok(&mut dave, "SELECT * FROM gs").await;
+}
+
+/// An earlier release let `PUBLIC` hold a grant option, and every role may grant through it. A role
+/// whose own option is revoked still holds that one, so the grants it made stay.
+#[tokio::test]
+async fn an_option_held_by_public_keeps_a_grantors_grants() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE dave LOGIN").await;
+    ok(&mut db.root, "CREATE ROLE xia LOGIN").await;
+    let mut dave = open(&db.engine, "dave").await;
+    let mut xia = open(&db.engine, "xia").await;
+    ok(&mut db.owner, "CREATE TABLE gq (a INT)").await;
+    legacy_grant_to(&db, "gq", Grantee::Public, "owner", true);
+    ok(
+        &mut db.owner,
+        "GRANT SELECT ON gq TO dave WITH GRANT OPTION",
+    )
+    .await;
+    ok(&mut dave, "GRANT SELECT ON gq TO xia").await;
+    ok(&mut db.owner, "REVOKE SELECT ON gq FROM dave").await;
+    ok(&mut db.owner, "REVOKE SELECT ON gq FROM dave CASCADE").await;
+    assert_eq!(
+        wire_session::one(
+            &mut db.root,
+            "SELECT grantor FROM nusadb_privileges WHERE grantee = 'xia'"
+        )
+        .await,
+        "dave"
+    );
+    ok(&mut xia, "SELECT * FROM gq").await;
+    // Taking the option from `PUBLIC` then reaches the grant (`PUBLIC` keeps the privilege).
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON gq FROM PUBLIC CASCADE",
+    )
+    .await;
+    assert_eq!(
+        wire_session::one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE grantee = 'xia'"
+        )
+        .await,
+        "0"
+    );
+}

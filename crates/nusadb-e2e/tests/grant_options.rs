@@ -303,3 +303,33 @@ async fn a_chain_back_to_the_owner_ends_at_the_owner() {
     refused(&mut b, "GRANT SELECT ON w TO x", "42501").await;
     ok(&mut a, "GRANT SELECT ON w TO x").await;
 }
+
+/// Two roles that passed a grant option back and forth are each recorded as the other's grantor.
+/// Taking the option from one of them removes what the other holds through it, and the cascade
+/// reaches each role once: the first keeps its privilege, without the option.
+#[tokio::test]
+async fn a_cascade_reaches_each_role_of_a_cycle_once() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE a LOGIN",
+        "CREATE ROLE b LOGIN",
+        "CREATE ROLE x LOGIN",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let [mut a, mut b, mut x] = sessions(&db, ["a", "b", "x"]).await;
+    ok(&mut db.owner, "CREATE TABLE c (a INT)").await;
+    ok(&mut db.owner, "GRANT SELECT ON c TO a WITH GRANT OPTION").await;
+    ok(&mut a, "GRANT SELECT ON c TO b WITH GRANT OPTION").await;
+    ok(&mut b, "GRANT SELECT ON c TO a WITH GRANT OPTION").await;
+    ok(&mut b, "GRANT SELECT ON c TO x").await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON c FROM a CASCADE",
+    )
+    .await;
+    ok(&mut a, "SELECT * FROM c").await;
+    refused(&mut a, "GRANT SELECT ON c TO x", "42501").await;
+    refused(&mut b, "SELECT * FROM c", "42501").await;
+    refused(&mut x, "SELECT * FROM c", "42501").await;
+}
