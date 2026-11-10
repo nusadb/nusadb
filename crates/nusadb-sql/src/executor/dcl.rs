@@ -295,14 +295,7 @@ pub(super) fn run_revoke(
                 members: &members,
             };
             for grantee in &plan.grantees {
-                let mut visited = std::collections::HashSet::new();
-                revoke_one(
-                    &target,
-                    grantee,
-                    &mut visited,
-                    &mut book,
-                    plan.grant_option_for,
-                )?;
+                revoke_one(&target, grantee, &mut book, plan.grant_option_for)?;
                 // A built-in `PUBLIC` privilege has no catalog row for the revoke to delete, so
                 // the revoke is recorded instead. Only the direct form counts: a cascade that
                 // happens to reach `PUBLIC` removes the rows it found and nothing more.
@@ -405,26 +398,20 @@ impl TargetOwners<'_> {
 ///
 /// `GRANT OPTION FOR` takes only the option from the grantee it names (`option_only`); what that
 /// grantee passed on with the option goes entirely, as everything it passed on goes with a revoke
-/// of the privilege itself. What the grantee passed on depends on the grant revoked only when the
-/// grantee is left without the option: a grantee that still holds it some other way, the object's
-/// owner above all, keeps its grants (see [`rbac::GrantBook::still_holds_option`]), so the cascade
-/// stops there and `RESTRICT` does not refuse.
+/// of the privilege itself. What goes is what the revoke leaves with nothing to rest on (see
+/// [`rbac::GrantBook::abandoned`]): a grantee that still holds the option through a grant that
+/// does not itself depend on the revoked one, or by right as the owner, keeps its grants, so
+/// `RESTRICT` does not refuse; an option passed back to it along a loop does not count.
 ///
-/// `visited` guards the cascade against a cycle in the *grantor* graph. A grant is stored as one
-/// row per `(grantee, kind, object, privilege)`, so a re-grant re-parents the existing row to the
-/// new grantor — two ordinary roles passing a grant option back and forth end up with `a`'s grantor
-/// being `b` while `b`'s is `a`. Without the guard the cascade walks that loop forever and
-/// overflows the stack, which aborts the process rather than raising a catchable error.
+/// A grant is stored as one row per `(grantee, kind, object, privilege)`, so a re-grant re-parents
+/// the existing row to the new grantor, and two roles passing a grant option back and forth end up
+/// each recorded as the other's grantor. The walk takes each grant once, so such a loop ends.
 fn revoke_one(
     target: &RevokeTarget,
     grantee: &Grantee,
-    visited: &mut std::collections::HashSet<String>,
     book: &mut rbac::GrantBook,
     option_only: bool,
 ) -> Result<(), Error> {
-    if !visited.insert(grantee.as_str().to_owned()) {
-        return Ok(());
-    }
     let RevokeTarget {
         plan,
         kind,
@@ -433,51 +420,34 @@ fn revoke_one(
         owners,
         members,
     } = *target;
-    let mut dependents = book.dependents(grantee, kind, object, privilege);
-    // A grant an earlier release recorded under the member who made it through `grantee`'s
-    // option depends on that option too.
-    let candidates = book.member_candidates(grantee, kind, object, privilege);
-    if !candidates.is_empty() {
-        let owner = owners.of(kind, object)?;
-        dependents.extend(
-            candidates
-                .into_iter()
-                .filter(|g| members.may_have_used(&g.grantor, grantee, &owner)),
-        );
-    }
+    let lost_option = book.holds_option(grantee, kind, object, privilege);
     if option_only {
         book.downgrade(grantee, kind, object, privilege);
     } else {
         book.remove(grantee, kind, object, privilege);
     }
-    // Asked once the grant is gone: a grantee still holding the option keeps what it passed on.
-    if !dependents.is_empty()
-        && book.still_holds_option(
-            grantee,
-            kind,
-            object,
-            privilege,
-            &owners.of(kind, object)?,
-            members,
-        )
-    {
-        dependents.clear();
+    let abandoned = book.abandoned(
+        grantee,
+        lost_option,
+        (kind, object, privilege),
+        || owners.of(kind, object),
+        members,
+    )?;
+    if abandoned.is_empty() {
+        return Ok(());
     }
-    if !dependents.is_empty() {
-        if !plan.cascade {
-            return Err(Error::DependentObjects(format!(
-                "cannot revoke {privilege} on {noun} `{object}` from `{who}`: it has granted that \
-                 privilege to {n} other role(s) — use CASCADE to revoke those too",
-                privilege = privilege.as_str(),
-                noun = kind.noun(),
-                who = grantee.as_str(),
-                n = dependents.len(),
-            )));
-        }
-        for dependent in dependents {
-            // Recurse so a chain of grant-option handoffs is unwound to its end, not just one link.
-            revoke_one(target, &dependent.grantee, visited, book, false)?;
-        }
+    if !plan.cascade {
+        return Err(Error::DependentObjects(format!(
+            "cannot revoke {privilege} on {noun} `{object}` from `{who}`: {n} other grant(s) of \
+             that privilege depend on it; use CASCADE to revoke those too",
+            privilege = privilege.as_str(),
+            noun = kind.noun(),
+            who = grantee.as_str(),
+            n = abandoned.len(),
+        )));
+    }
+    for grant in abandoned {
+        book.remove(&grant.grantee, kind, object, privilege);
     }
     Ok(())
 }

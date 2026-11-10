@@ -1844,9 +1844,9 @@ pub struct GrantBook {
 
 /// The roles a revoke reads.
 ///
-/// They tell which grants an earlier release recorded under the member who made them (see
-/// [`GrantBook::member_candidates`]), and whether a role whose grant was revoked still holds the
-/// grant option some other way (see [`GrantBook::still_holds_option`]).
+/// They tell which roles grant by right and which hold a grant option through a role they inherit,
+/// and which grants an earlier release recorded under the member who made them (see
+/// [`GrantBook::abandoned`]).
 #[derive(Debug)]
 pub struct MemberGrantors {
     memberships: Vec<MembershipRecord>,
@@ -1855,6 +1855,9 @@ pub struct MemberGrantors {
     superusers: HashSet<String>,
     /// The roles each role asked about inherits, itself included, worked out once per role.
     inherited: std::cell::RefCell<HashMap<String, Arc<BTreeSet<String>>>>,
+    /// The roles each role asked about belongs to, itself included, inherited or not, worked out
+    /// once per role.
+    belongs: std::cell::RefCell<HashMap<String, Arc<BTreeSet<String>>>>,
 }
 
 impl MemberGrantors {
@@ -1874,6 +1877,7 @@ impl MemberGrantors {
                 .collect(),
             roles,
             inherited: std::cell::RefCell::default(),
+            belongs: std::cell::RefCell::default(),
         })
     }
 
@@ -1885,19 +1889,25 @@ impl MemberGrantors {
         }))
     }
 
-    /// Whether `grantor` could have passed a privilege on through `role`'s grant option on an
-    /// object owned by `owner`: it is a member of `role` (every role is a member of `PUBLIC`), and
-    /// its right to grant did not come from being, or belonging to, the owner or a superuser.
-    #[must_use]
-    pub fn may_have_used(&self, grantor: &str, role: &Grantee, owner: &str) -> bool {
-        let held = membership_closure_from(&self.memberships, grantor);
-        if held.contains(owner) || held.iter().any(|r| self.superusers.contains(r)) {
-            return false;
-        }
-        match role {
-            Grantee::Public => true,
-            Grantee::Role(name) => name != grantor && held.contains(name),
-        }
+    /// The roles `role` belongs to, directly or through other roles, itself included, whether it
+    /// inherits them or not.
+    fn belongs_to(&self, role: &str) -> Arc<BTreeSet<String>> {
+        let mut cache = self.belongs.borrow_mut();
+        Arc::clone(
+            cache
+                .entry(role.to_owned())
+                .or_insert_with(|| Arc::new(membership_closure_from(&self.memberships, role))),
+        )
+    }
+
+    /// Whether `role` may grant on an object owned by `owner` by right, whatever grants it holds:
+    /// it is the bootstrap superuser, carries the superuser attribute itself, or holds the owner's
+    /// rights (it is the owner, or inherits it). Being a member of a superuser role, or of a role it
+    /// does not inherit, gives no such right.
+    fn grants_by_right(&self, role: &str, owner: &str) -> bool {
+        role == crate::BOOTSTRAP_SUPERUSER
+            || self.superusers.contains(role)
+            || self.inherited(role).contains(owner)
     }
 }
 
@@ -1964,95 +1974,175 @@ impl GrantBook {
             .filter(move |r| !r.removed && r.grant.privilege == privilege)
     }
 
-    /// The grants on the object recorded as given by a role that holds no grant option of its own
-    /// for `privilege` there, while `role` holds one: those that may have been made through
-    /// `role`'s option.
-    ///
-    /// Earlier releases recorded a grant made through a role's grant option as given by the member
-    /// who made it, where this release records the role. Such a row depends on the
-    /// role's option as much as one naming the role does, so revoking the role's option reaches it
-    /// as well. Of the rows returned, those whose grantor [`MemberGrantors::may_have_used`] the
-    /// option count. This only ever adds dependents: a revoke takes away more, or `RESTRICT`
-    /// refuses more, never less. Rows this release wrote name the role, so it returns none for
-    /// them, and the owner `may_have_used` asks about need not be read.
-    pub fn member_candidates(
+    /// Whether `grantee` holds a grant of `privilege` on the object with the grant option, as the
+    /// statement has left the grants so far.
+    pub fn holds_option(
         &mut self,
-        role: &Grantee,
+        grantee: &Grantee,
         kind: ObjectKind,
         object: &str,
         privilege: Privilege,
-    ) -> Vec<GrantRecord> {
-        let mut options = HashSet::new();
-        for row in self.live(kind, object, privilege) {
-            if row.grant.grantable {
-                options.insert(row.grant.grantee.as_str().to_owned());
+    ) -> bool {
+        self.live(kind, object, privilege)
+            .any(|r| &r.grant.grantee == grantee && r.grant.grantable)
+    }
+
+    /// The grants of `privilege` on the object that a revoke of `grantee`'s grant leaves with
+    /// nothing to rest on, once the statement has removed that grant or taken its option away.
+    /// `lost_option` tells whether the grant held the option until then.
+    ///
+    /// A grant rests on its grantor's right to grant. Some roles grant by right, whatever grants
+    /// they hold: the bootstrap superuser, a role carrying the superuser attribute, and one holding
+    /// the owner's rights. Any other grantor needs a grant of the privilege with the option, held
+    /// by itself, by a role it inherits or by `PUBLIC`, and that grant must rest on something in
+    /// turn. Which grants do is worked out from the rights outward, so grants that only rest on
+    /// one another (an option passed back to its giver, or to a role or to `PUBLIC` that the giver
+    /// belongs to, as every role belongs to `PUBLIC`) rest on nothing.
+    ///
+    /// Of the grants that rest on nothing, those the revoke reaches are returned: the grants
+    /// `grantee` made and, when it lost an option, those made by a role that belongs to it, which
+    /// an earlier release recorded under the member who made them; then, in the same way, the
+    /// grants each of these reaches. The revoked grant itself is not among them, and neither is a
+    /// grant the revoke does not reach. `CASCADE` removes what is returned, and `RESTRICT` refuses
+    /// when anything is.
+    ///
+    /// # Errors
+    /// Those of `owner`, which reads the object's owner. It is called at most once, and only when
+    /// the revoke reaches a grant.
+    pub fn abandoned(
+        &self,
+        grantee: &Grantee,
+        lost_option: bool,
+        (kind, object, privilege): (ObjectKind, &str, Privilege),
+        owner: impl FnOnce() -> Result<String, Error>,
+        roles: &MemberGrantors,
+    ) -> Result<Vec<GrantRecord>, Error> {
+        let Some(rows) = self.rows.get(&(kind, object.to_owned())) else {
+            return Ok(Vec::new());
+        };
+        let grants: Vec<&GrantRecord> = rows
+            .iter()
+            .filter(|r| !r.removed && r.grant.privilege == privilege)
+            .map(|r| &r.grant)
+            .collect();
+        let mut by_grantor: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, grant) in grants.iter().enumerate() {
+            by_grantor
+                .entry(grant.grantor.as_str())
+                .or_default()
+                .push(i);
+        }
+        // The grants made by the members of each role, built when an option lost first needs it.
+        let mut by_membership: Option<HashMap<String, Vec<usize>>> = None;
+        let mut owner = Some(owner);
+        let mut resting: Option<Vec<bool>> = None;
+        let mut reached: HashSet<usize> = HashSet::new();
+        let mut abandoned = Vec::new();
+        let mut frontier = vec![(grantee, lost_option)];
+        while let Some((holder, lost)) = frontier.pop() {
+            let mut candidates: Vec<usize> = Vec::new();
+            if let Grantee::Role(name) = holder {
+                candidates.extend(by_grantor.get(name.as_str()).into_iter().flatten());
+            }
+            if lost {
+                match holder {
+                    Grantee::Public => candidates.extend(0..grants.len()),
+                    Grantee::Role(name) => {
+                        let index = by_membership.get_or_insert_with(|| {
+                            let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+                            for (grantor, made) in &by_grantor {
+                                for role in roles.belongs_to(grantor).iter() {
+                                    index.entry(role.clone()).or_default().extend(made);
+                                }
+                            }
+                            index
+                        });
+                        candidates.extend(index.get(name).into_iter().flatten());
+                    },
+                }
+            }
+            for i in candidates {
+                let Some(&grant) = grants.get(i) else {
+                    continue;
+                };
+                if &grant.grantee == grantee || reached.contains(&i) {
+                    continue;
+                }
+                if resting.is_none() {
+                    let read = match owner.take() {
+                        Some(read) => read()?,
+                        None => String::new(),
+                    };
+                    resting = Some(Self::resting(&grants, &by_grantor, &read, roles));
+                }
+                if resting
+                    .as_ref()
+                    .is_some_and(|resting| resting.get(i).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                reached.insert(i);
+                abandoned.push(grant.clone());
+                frontier.push((&grant.grantee, grant.grantable));
             }
         }
-        if !options.contains(role.as_str()) {
-            return Vec::new();
-        }
-        self.live(kind, object, privilege)
-            .filter(|r| {
-                let grantor = r.grant.grantor.as_str();
-                grantor != role.as_str()
-                    && r.grant.grantee.as_str() != grantor
-                    && !options.contains(grantor)
-            })
-            .map(|r| r.grant.clone())
-            .collect()
+        Ok(abandoned)
     }
 
-    /// Whether `role` still holds the grant option for `privilege` on the object, as the statement
-    /// has left the grants so far: it owns the object, or holds the owner's rights through a role
-    /// it inherits; it carries the superuser attribute itself; or it, a role it inherits, or
-    /// `PUBLIC` holds a grant of the privilege with the option.
-    ///
-    /// A role that still holds the option keeps the grants it made: they rest on that option as
-    /// much as on the one a revoke took away. So a cascade stops there, and `RESTRICT` has nothing
-    /// to refuse over. Ownership never rests on a grant, so a cascade that reaches a grant made to
-    /// the owner removes that grant and stops. Being a member of a superuser role, or of a role the
-    /// role does not inherit, is no such source.
-    pub fn still_holds_option(
-        &mut self,
-        role: &Grantee,
-        kind: ObjectKind,
-        object: &str,
-        privilege: Privilege,
+    /// Which of `grants` rest on a right to grant (see [`GrantBook::abandoned`]), `by_grantor`
+    /// listing each grantor's grants among them. A grantor that grants by right holds the option,
+    /// as does one that inherits a role holding it through a grant that rests on a right, or any
+    /// grantor once `PUBLIC` holds it so. Each grantor is taken once, so the work grows with the
+    /// grants and memberships read, not with the length of a chain.
+    fn resting(
+        grants: &[&GrantRecord],
+        by_grantor: &HashMap<&str, Vec<usize>>,
         owner: &str,
         roles: &MemberGrantors,
-    ) -> bool {
-        let Grantee::Role(name) = role else {
-            return false;
-        };
-        if name == crate::BOOTSTRAP_SUPERUSER || roles.superusers.contains(name) {
-            return true;
+    ) -> Vec<bool> {
+        // The grantors that inherit each role, so an option a role comes to hold reaches them.
+        let mut inheritors: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut holding: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = Vec::new();
+        for &grantor in by_grantor.keys() {
+            for role in roles.inherited(grantor).iter() {
+                inheritors.entry(role.clone()).or_default().push(grantor);
+            }
+            if roles.grants_by_right(grantor, owner) {
+                holding.insert(grantor);
+                queue.push(grantor);
+            }
         }
-        let inherited = roles.inherited(name);
-        if inherited.contains(owner) {
-            return true;
-        }
-        self.live(kind, object, privilege).any(|r| {
-            r.grant.grantable
-                && match &r.grant.grantee {
-                    Grantee::Public => true,
-                    Grantee::Role(holder) => inherited.contains(holder),
+        let mut resting = vec![false; grants.len()];
+        let mut public_holds = false;
+        let mut option_holders: HashSet<&str> = HashSet::new();
+        while let Some(grantor) = queue.pop() {
+            for &i in by_grantor.get(grantor).into_iter().flatten() {
+                let (Some(rests), Some(&grant)) = (resting.get_mut(i), grants.get(i)) else {
+                    continue;
+                };
+                *rests = true;
+                if !grant.grantable {
+                    continue;
                 }
-        })
-    }
-
-    /// [`dependent_grants`], as the statement has left the grants so far.
-    pub fn dependents(
-        &mut self,
-        grantor: &Grantee,
-        kind: ObjectKind,
-        object: &str,
-        privilege: Privilege,
-    ) -> Vec<GrantRecord> {
-        let grantor = grantor.as_str();
-        self.live(kind, object, privilege)
-            .filter(|r| r.grant.grantor == grantor && r.grant.grantee.as_str() != grantor)
-            .map(|r| r.grant.clone())
-            .collect()
+                let gains: Vec<&str> = match &grant.grantee {
+                    Grantee::Public if !public_holds => {
+                        public_holds = true;
+                        by_grantor.keys().copied().collect()
+                    },
+                    Grantee::Role(name) if option_holders.insert(name) => {
+                        inheritors.get(name.as_str()).cloned().unwrap_or_default()
+                    },
+                    _ => Vec::new(),
+                };
+                for other in gains {
+                    if holding.insert(other) {
+                        queue.push(other);
+                    }
+                }
+            }
+        }
+        resting
     }
 
     /// [`delete_grant`] of one privilege, written back by [`GrantBook::apply`].

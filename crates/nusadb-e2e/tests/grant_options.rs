@@ -333,3 +333,92 @@ async fn a_cascade_reaches_each_role_of_a_cycle_once() {
     refused(&mut b, "SELECT * FROM c", "42501").await;
     refused(&mut x, "SELECT * FROM c", "42501").await;
 }
+
+/// A role that gave its grant option to a role it belongs to, directly or through another role,
+/// does not keep the option through that role once its own grant is revoked: the option it gave
+/// rests on the one taken away. The loop goes as a whole, with what was granted from it, and
+/// `RESTRICT` refuses since something depends on the grant.
+#[tokio::test]
+async fn an_option_that_comes_back_through_a_role_does_not_hold_it() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE a LOGIN",
+        "CREATE ROLE b LOGIN",
+        "CREATE ROLE x LOGIN",
+        "CREATE ROLE r",
+        "GRANT r TO a",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let [mut a, mut b, mut x] = sessions(&db, ["a", "b", "x"]).await;
+    for t in ["c1", "c2", "c3"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {t} (a INT)")).await;
+        ok(
+            &mut db.owner,
+            &format!("GRANT SELECT ON {t} TO a WITH GRANT OPTION"),
+        )
+        .await;
+    }
+    // a gives the option to r, which it belongs to.
+    for t in ["c1", "c3"] {
+        ok(
+            &mut a,
+            &format!("GRANT SELECT ON {t} TO r WITH GRANT OPTION"),
+        )
+        .await;
+        ok(&mut a, &format!("GRANT SELECT ON {t} TO x")).await;
+    }
+    // a gives it to b, and b to r.
+    ok(&mut a, "GRANT SELECT ON c2 TO b WITH GRANT OPTION").await;
+    ok(&mut b, "GRANT SELECT ON c2 TO r WITH GRANT OPTION").await;
+    ok(&mut a, "GRANT SELECT ON c2 TO x").await;
+    for t in ["c1", "c2"] {
+        refused(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {t} FROM a"),
+            "2BP01",
+        )
+        .await;
+        ok(&mut x, &format!("SELECT * FROM {t}")).await;
+        ok(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {t} FROM a CASCADE"),
+        )
+        .await;
+        for conn in [&mut a, &mut b, &mut x] {
+            refused(conn, &format!("SELECT * FROM {t}"), "42501").await;
+        }
+        assert_eq!(
+            one(
+                &mut db.root,
+                &format!("SELECT count(*) FROM nusadb_privileges WHERE object = 'public.{t}'")
+            )
+            .await,
+            "0",
+            "{t}"
+        );
+    }
+    // Taking only the option: a keeps the privilege, r and x lose what came from a.
+    refused(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON c3 FROM a",
+        "2BP01",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON c3 FROM a CASCADE",
+    )
+    .await;
+    ok(&mut a, "SELECT * FROM c3").await;
+    refused(&mut a, "GRANT SELECT ON c3 TO b", "42501").await;
+    refused(&mut x, "SELECT * FROM c3", "42501").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT grantee FROM nusadb_privileges WHERE object = 'public.c3'"
+        )
+        .await,
+        "a"
+    );
+}

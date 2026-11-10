@@ -252,3 +252,88 @@ async fn an_option_held_by_public_keeps_a_grantors_grants() {
         "0"
     );
 }
+
+/// An earlier release let a role holding a grant option pass the option on to `PUBLIC`. Every role
+/// belongs to `PUBLIC`, the role that gave it included, but that option rests on the giver's own:
+/// once the giver loses its option, the option of `PUBLIC` goes with it, and so does everything
+/// granted through either. It makes no difference whether the giver is the role named in the revoke
+/// or one it granted to, or in which order the grants were made.
+#[tokio::test]
+async fn a_public_option_given_by_a_grantee_goes_with_its_grant() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE a LOGIN",
+        "CREATE ROLE b LOGIN",
+        "CREATE ROLE x LOGIN",
+        "CREATE ROLE y LOGIN",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut a = open(&db.engine, "a").await;
+    let mut b = open(&db.engine, "b").await;
+    let mut x = open(&db.engine, "x").await;
+    let mut y = open(&db.engine, "y").await;
+    for t in ["p1", "p2", "p3", "p4", "p5"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {t} (a INT)")).await;
+        ok(
+            &mut db.owner,
+            &format!("GRANT SELECT ON {t} TO a WITH GRANT OPTION"),
+        )
+        .await;
+    }
+    // a passes the option on to b, then to PUBLIC; b grants x.
+    ok(&mut a, "GRANT SELECT ON p1 TO b WITH GRANT OPTION").await;
+    legacy_grant_to(&db, "p1", Grantee::Public, "a", true);
+    ok(&mut b, "GRANT SELECT ON p1 TO x").await;
+    // The same, PUBLIC first.
+    legacy_grant_to(&db, "p2", Grantee::Public, "a", true);
+    ok(&mut a, "GRANT SELECT ON p2 TO b WITH GRANT OPTION").await;
+    ok(&mut b, "GRANT SELECT ON p2 TO x").await;
+    // PUBLIC is all a passed the option on to.
+    legacy_grant_to(&db, "p3", Grantee::Public, "a", true);
+    // b, one step down from a, gave PUBLIC the option.
+    ok(&mut a, "GRANT SELECT ON p4 TO b WITH GRANT OPTION").await;
+    legacy_grant_to(&db, "p4", Grantee::Public, "b", true);
+    ok(&mut b, "GRANT SELECT ON p4 TO x").await;
+    for t in ["p1", "p2", "p3", "p4"] {
+        ok(&mut y, &format!("SELECT * FROM {t}")).await;
+        refused(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {t} FROM a"),
+            "2BP01",
+        )
+        .await;
+        ok(&mut y, &format!("SELECT * FROM {t}")).await;
+        ok(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {t} FROM a CASCADE"),
+        )
+        .await;
+        for conn in [&mut a, &mut b, &mut x, &mut y] {
+            refused(conn, &format!("SELECT * FROM {t}"), DENIED).await;
+        }
+        assert_eq!(
+            wire_session::one(
+                &mut db.root,
+                &format!("SELECT count(*) FROM nusadb_privileges WHERE object = 'public.{t}'")
+            )
+            .await,
+            "0",
+            "{t}"
+        );
+    }
+    // Taking only the option from a leaves a its privilege and nothing it passed on.
+    ok(&mut a, "GRANT SELECT ON p5 TO b WITH GRANT OPTION").await;
+    legacy_grant_to(&db, "p5", Grantee::Public, "a", true);
+    ok(&mut b, "GRANT SELECT ON p5 TO x").await;
+    ok(
+        &mut db.owner,
+        "REVOKE GRANT OPTION FOR SELECT ON p5 FROM a CASCADE",
+    )
+    .await;
+    ok(&mut a, "SELECT * FROM p5").await;
+    refused(&mut a, "GRANT SELECT ON p5 TO y", DENIED).await;
+    for conn in [&mut b, &mut x, &mut y] {
+        refused(conn, "SELECT * FROM p5", DENIED).await;
+    }
+}

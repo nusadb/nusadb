@@ -2991,14 +2991,21 @@ security policies are read with the statement's snapshot.
 
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
-unless the statement ends in `CASCADE`, which also revokes, entirely, the grants that role made,
-then the grants made by each role that loses its option this way, and so on down the chain. A role
-that still holds the option once the revoke is done keeps the grants it made, and the cascade goes
-no further through it. That is the object's owner, a role that inherits the owner's role, a role
-with the superuser attribute itself, and a role that still holds a grant of the privilege `WITH
-GRANT OPTION`, or inherits a role that does. So a cascade that reaches a grant made to the owner
-removes that grant and none of the grants the owner made, and `RESTRICT` refuses only when a grant
-would go. Belonging to a superuser role, or to a role it does not inherit, is no such source.
+unless the statement ends in `CASCADE`, which also revokes, entirely, every grant of that privilege
+on the object that the revoke leaves with nothing to rest on.
+
+A grant rests on its grantor's right to grant. The object's owner, a role that inherits the owner's
+role, a role with the superuser attribute itself and the bootstrap superuser have that right
+whatever grants they hold. Any other role has it only while it holds a grant of the privilege `WITH
+GRANT OPTION`, itself, through a role it inherits, or through `PUBLIC`, and that grant rests on a
+right in turn. So a role that still holds the option some other way once the revoke is done keeps
+the grants it made, and the cascade goes no further through it; a cascade that reaches a grant made
+to the owner removes that grant and none of the grants the owner made; and `RESTRICT` refuses only
+when a grant would go. Belonging to a superuser role, or to a role it does not inherit, gives no
+such right. An option that reaches a role only through grants resting on the one revoked does not
+count either: when `a` gave its option to a role it belongs to, or to `b`, who passed it on to such
+a role, revoking `a`'s own grant takes the whole loop with it, together with everything granted
+from it.
 
 Granting a privilege again without `WITH GRANT OPTION` leaves a grant of it that carries the option
 as it is: only `REVOKE GRANT OPTION FOR` takes the option away. A grant option cannot be given to

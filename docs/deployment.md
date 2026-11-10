@@ -1006,15 +1006,32 @@ owner cannot be changed (`0A000`). The grants under that key still reach both, s
 the role whose option was used, so revoking that role's option with `CASCADE` removes the grant and
 `RESTRICT` refuses while it exists. Earlier releases recorded the member who made the grant as its
 grantor instead. Those rows are kept as they are, and a `REVOKE` of a role's privilege or of its
-grant option (`GRANT OPTION FOR`) also counts as dependent every grant on the object whose recorded
-grantor belongs to that role (every role belongs to `PUBLIC`), holds no grant option of its own for
-the privilege on that object, and is neither the object's owner, a member of the owner, nor a
-superuser or a member of one. `CASCADE` then removes those grants and `RESTRICT` refuses, as for a
-grant this release recorded. A grantor that belongs to several roles holding the option counts as
-dependent on each of them, so revoking any one of those options with `CASCADE` removes its grant;
-this can only take away more than the grantor's own role would have, never less. To see such rows,
-list the grants in `nusadb_privileges` whose grantor is not the owner and holds no grantable row of
-its own for the same object and privilege.
+grant option (`GRANT OPTION FOR`) also reaches every grant on the object whose recorded grantor
+belongs to that role (every role belongs to `PUBLIC`) and is left with no right to grant: it is
+neither the object's owner, a role inheriting the owner's role nor a superuser, and holds no grant
+option for the privilege on that object that rests on anything but the revoked one (see
+[Privileges](sql-reference.md) for the rule). `CASCADE` then removes those grants and `RESTRICT`
+refuses, as for a grant this release recorded. A grantor that belongs to several roles holding the
+option counts as dependent on each of them, so revoking any one of those options with `CASCADE`
+removes its grant when the grantor has no other option left to rest on; this can only take away
+more than the grantor's own role would have, never less. To see such rows, list the grants in
+`nusadb_privileges` whose grantor is not the owner and holds no grantable row of its own for the
+same object and privilege.
+
+**Grant options held by `PUBLIC`.** Earlier releases accepted `GRANT ... TO PUBLIC WITH GRANT
+OPTION`; this release refuses it (`0LP01`) but keeps the rows such a grant left. Every role belongs
+to `PUBLIC`, so while such an option stands every role may grant the privilege on. When the owner (or
+a superuser) gave it, it rests on the owner's right, and a role whose own option is revoked keeps the
+grants it made through it. When another role gave it, it rests on that role's own option, like any
+grant that role made: revoking that option with `CASCADE` removes the option of `PUBLIC` and every
+grant that rested on it, and `RESTRICT` refuses while there is one. To see these rows and remove one
+that is not wanted:
+
+```sql
+SELECT object, privilege, grantor FROM nusadb_privileges
+ WHERE grantee = 'public' AND grantable = 't';
+REVOKE GRANT OPTION FOR SELECT ON t FROM PUBLIC CASCADE;  -- PUBLIC keeps SELECT itself
+```
 
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
