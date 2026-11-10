@@ -494,6 +494,7 @@ async fn a_create_after_the_drop_finds_the_schema_gone() {
         for create in [
             "CREATE TABLE {s}.t2 (id INT)",
             "CREATE VIEW {s}.v AS SELECT 1 AS x",
+            "CREATE OR REPLACE VIEW {s}.w AS SELECT 2 AS x",
             "CREATE SEQUENCE {s}.q",
         ] {
             let create = create.replace("{s}", schema);
@@ -505,6 +506,7 @@ async fn a_create_after_the_drop_finds_the_schema_gone() {
                 &[
                     &format!("CREATE SCHEMA {schema}"),
                     &format!("CREATE TABLE {schema}.t (id INT)"),
+                    &format!("CREATE VIEW {schema}.w AS SELECT 1 AS x"),
                 ],
             )
             .await;
@@ -629,26 +631,38 @@ async fn creators_in_one_schema_do_not_refuse_one_another() {
 }
 
 /// Nothing is created in a schema another transaction is still creating: it may yet roll back.
+/// The database has had a schema before, as one in use has, so the uncommitted `CREATE SCHEMA`
+/// writes nothing else a create would trip over; and it runs on an engine over a data directory,
+/// as the server's does, as well as on one in memory.
 #[tokio::test]
 async fn nothing_is_created_in_an_uncommitted_schema() {
-    for create in [
-        "CREATE TABLE n.t (id INT)",
-        "CREATE VIEW n.v AS SELECT 1 AS x",
-        "CREATE SEQUENCE n.q",
-    ] {
-        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-        let (mut a, _) = open(&engine).await;
-        let (mut b, _) = open(&engine).await;
-        ok(&mut a, &["BEGIN", "CREATE SCHEMA n"]).await;
-        assert_eq!(q(&mut b, create).await, ["E:40001"], "{create}");
-        ok(&mut a, &["ROLLBACK"]).await;
-        assert!(
-            nusadb_sql::orphaned_schema_objects(&*engine)
-                .unwrap()
-                .is_empty(),
-            "{create}"
-        );
-        assert_eq!(q(&mut b, create).await, ["E:3F000"], "{create}");
+    for durable in [false, true] {
+        for create in [
+            "CREATE TABLE n.t (id INT)",
+            "CREATE TABLE n.c AS SELECT 1 AS x",
+            "CREATE VIEW n.v AS SELECT 1 AS x",
+            "CREATE SEQUENCE n.q",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine: Arc<dyn StorageEngine> = if durable {
+                engine_at(&dir.path().join("btree.wal"))
+            } else {
+                Arc::new(BtreeEngine::new())
+            };
+            let (mut a, _) = open(&engine).await;
+            let (mut b, _) = open(&engine).await;
+            ok(&mut a, &["CREATE SCHEMA o", "DROP SCHEMA o"]).await;
+            ok(&mut a, &["BEGIN", "CREATE SCHEMA n"]).await;
+            assert_eq!(q(&mut b, create).await, ["E:40001"], "{create}");
+            ok(&mut a, &["ROLLBACK"]).await;
+            assert!(
+                nusadb_sql::orphaned_schema_objects(&*engine)
+                    .unwrap()
+                    .is_empty(),
+                "{create}"
+            );
+            assert_eq!(q(&mut b, create).await, ["E:3F000"], "{create}");
+        }
     }
 }
 
