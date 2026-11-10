@@ -126,6 +126,15 @@ pub(super) fn run_create_table(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.table));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
     }
+    // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
+    // created lazily on the first temp CREATE and reused by later ones. It is made before the name
+    // is checked, held as `CREATE SCHEMA` holds a schema it makes, so the check below finds it as it
+    // finds any other schema. Only mint it when absent: a second `CREATE TEMP TABLE` in the same
+    // session must not fail on "schema already exists".
+    if plan.temporary && engine.lookup_schema(&plan.schema)?.is_none() {
+        super::claim_schema_exclusively(engine, txn, &plan.schema)?;
+        engine.create_temp_schema(txn, &plan.schema)?;
+    }
     super::require_relation_name_free(
         engine,
         txn,
@@ -133,12 +142,6 @@ pub(super) fn run_create_table(
         &plan.table,
         super::Relation::Table,
     )?;
-    // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
-    // created lazily on the first temp CREATE and reused by later ones. Only mint it when absent — a
-    // second `CREATE TEMP TABLE` in the same session must not fail on "schema already exists".
-    if plan.temporary && engine.lookup_schema(&plan.schema)?.is_none() {
-        engine.create_temp_schema(txn, &plan.schema)?;
-    }
     // Resolve any deferred user-defined column type: it must name a registered ENUM, which
     // is stored as its `TEXT` placeholder. An unresolved name is a loud error (caught here, not at
     // parse time, because only the executor can read the type catalog). The enum's label set is

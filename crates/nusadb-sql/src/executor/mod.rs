@@ -6549,8 +6549,8 @@ fn lock_schema(
 /// `40001` (the engine does not wait), so no object is created in a schema while another
 /// transaction drops it, or in one still being created that may yet roll back. The schema is looked
 /// up once the claim is held, as last committed: one dropped by a transaction that committed after
-/// this one's snapshot is gone. A temporary schema is made with the session's first temporary
-/// table, after this, so it need not exist yet; only its own session creates in it.
+/// this one's snapshot is gone. A session's temporary schema is no exception: its first temporary
+/// table makes it before asking.
 ///
 /// # Errors
 /// `40001` while another transaction is creating or dropping the schema; `3F000` when it does not
@@ -6566,10 +6566,7 @@ pub(super) fn claim_schema(
         schema,
         nusadb_core::engine::RowLockMode::Shared,
     )?;
-    if schema != nusadb_core::PUBLIC_SCHEMA
-        && !schema.starts_with(comment::TEMP_SCHEMA_PREFIX)
-        && engine.lookup_schema(schema)?.is_none()
-    {
+    if schema != nusadb_core::PUBLIC_SCHEMA && engine.lookup_schema(schema)?.is_none() {
         return Err(Error::SchemaNotFound {
             name: schema.to_owned(),
         });

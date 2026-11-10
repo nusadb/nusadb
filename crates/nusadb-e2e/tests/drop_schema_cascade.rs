@@ -486,33 +486,82 @@ async fn an_uncommitted_view_or_sequence_in_the_schema_refuses_the_drop() {
 }
 
 /// A transaction whose snapshot predates a committed `DROP SCHEMA` cannot create in the schema
-/// afterwards: the schema is read as last committed.
+/// afterwards: the schema is read as last committed. A schema whose name looks like a session's
+/// temporary schema is no exception.
 #[tokio::test]
 async fn a_create_after_the_drop_finds_the_schema_gone() {
-    for create in [
-        "CREATE TABLE s.t2 (id INT)",
-        "CREATE VIEW s.v AS SELECT 1 AS x",
-        "CREATE SEQUENCE s.q",
-    ] {
-        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-        let (mut a, _) = open(&engine).await;
-        let (mut b, _) = open(&engine).await;
-        ok(&mut a, &["CREATE SCHEMA s", "CREATE TABLE s.t (id INT)"]).await;
-        ok(
-            &mut b,
-            &["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT 1 FROM s.t"],
-        )
-        .await;
-        ok(&mut a, &["DROP SCHEMA s CASCADE"]).await;
-        assert_eq!(q(&mut b, create).await, ["E:3F000"], "{create}");
-        ok(&mut b, &["ROLLBACK"]).await;
-        assert!(
-            nusadb_sql::orphaned_schema_objects(&*engine)
-                .unwrap()
-                .is_empty(),
-            "{create}"
-        );
+    for schema in ["s", "nusadb_temp_zz"] {
+        for create in [
+            "CREATE TABLE {s}.t2 (id INT)",
+            "CREATE VIEW {s}.v AS SELECT 1 AS x",
+            "CREATE SEQUENCE {s}.q",
+        ] {
+            let create = create.replace("{s}", schema);
+            let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+            let (mut a, _) = open(&engine).await;
+            let (mut b, _) = open(&engine).await;
+            ok(
+                &mut a,
+                &[
+                    &format!("CREATE SCHEMA {schema}"),
+                    &format!("CREATE TABLE {schema}.t (id INT)"),
+                ],
+            )
+            .await;
+            ok(
+                &mut b,
+                &[
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                    &format!("SELECT 1 FROM {schema}.t"),
+                ],
+            )
+            .await;
+            ok(&mut a, &[&format!("DROP SCHEMA {schema} CASCADE")]).await;
+            assert_eq!(q(&mut b, &create).await, ["E:3F000"], "{create}");
+            ok(&mut b, &["ROLLBACK"]).await;
+            assert!(
+                nusadb_sql::orphaned_schema_objects(&*engine)
+                    .unwrap()
+                    .is_empty(),
+                "{create}"
+            );
+        }
     }
+}
+
+/// A session's temporary schema is made by its first temporary table. Once another session has
+/// dropped it, nothing is created there by naming it, and the next temporary table makes it again.
+#[tokio::test]
+async fn a_dropped_temporary_schema_is_made_again_before_use() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    let (mut b, _) = open(&engine).await;
+    ok(&mut a, &["CREATE TEMP TABLE t (id INT)"]).await;
+    let found = q(
+        &mut a,
+        "SELECT table_schema FROM information_schema.tables WHERE table_name = 't'",
+    )
+    .await;
+    let temp = found[0].strip_prefix("D:").unwrap().to_owned();
+    ok(&mut b, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
+    for create in [
+        format!("CREATE TABLE {temp}.x (id INT)"),
+        format!("CREATE VIEW {temp}.v AS SELECT 1 AS x"),
+        format!("CREATE SEQUENCE {temp}.q"),
+    ] {
+        assert_eq!(q(&mut a, &create).await, ["E:3F000"], "{create}");
+    }
+    assert!(
+        nusadb_sql::orphaned_schema_objects(&*engine)
+            .unwrap()
+            .is_empty()
+    );
+    ok(
+        &mut a,
+        &["CREATE TEMP TABLE t2 (id INT)", "INSERT INTO t2 VALUES (1)"],
+    )
+    .await;
+    assert_eq!(q(&mut a, "SELECT id FROM t2").await, ["D:1"]);
 }
 
 /// A drop whose snapshot predates a view or sequence another transaction committed into the
