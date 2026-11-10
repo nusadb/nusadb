@@ -42,6 +42,8 @@ enum Point {
     Lock,
     /// Inside a `create_index` call on the table, before the engine takes its lock.
     CreateIndex,
+    /// Inside a `create_index` call on the table: the writer drops the table, then commits.
+    DropAtCreateIndex,
 }
 
 /// A [`BtreeEngine`] that commits the armed writer when the statement reaches the armed point.
@@ -66,6 +68,9 @@ impl Interleave {
             .take_if(|(at, target, _)| *at == point && *target == table)
             .map(|(_, _, writer)| writer);
         if let Some(writer) = writer {
+            if point == Point::DropAtCreateIndex {
+                self.inner.drop_table(writer, table).unwrap();
+            }
             self.inner.commit(writer).unwrap();
         }
     }
@@ -252,6 +257,7 @@ impl StorageEngine for Interleave {
 
     fn create_index(&self, txn: TxnId, def: &IndexDef) -> Result<IndexId> {
         self.fire(Point::CreateIndex, def.table);
+        self.fire(Point::DropAtCreateIndex, def.table);
         self.inner.create_index(txn, def)
     }
 
@@ -672,6 +678,34 @@ fn create_index_backfills_a_row_committed_before_its_lock() {
     engine.commit(txn).unwrap();
     assert_eq!(entries, 3, "the index covers every committed row");
     drop(w);
+}
+
+/// A table another transaction drops and commits as the index build takes the table, after the
+/// statement found it, is reported as gone (`42P01`), not as an internal error, and leaves no
+/// index behind.
+#[test]
+fn create_index_on_a_table_dropped_as_the_build_starts_reports_it_gone() {
+    for ddl in [
+        "CREATE INDEX p_v ON p (v)",
+        "CREATE UNIQUE INDEX p_v ON p (v)",
+    ] {
+        let engine = Interleave::new();
+        let mut s = Session::new(&engine);
+        for sql in PLAIN {
+            ok(&mut s, &engine, sql);
+        }
+        ok(&mut s, &engine, "SET max_autocommit_retries = 0");
+        let p = engine.lookup_table("p").unwrap().unwrap().id;
+        let w = engine.begin(IsolationLevel::default()).unwrap();
+        *engine.armed.lock().unwrap() = Some((Point::DropAtCreateIndex, p, w));
+        let err = run(&mut s, &engine, ddl).expect_err(ddl);
+        assert!(
+            engine.armed.lock().unwrap().is_none(),
+            "{ddl}: the drop committed inside the build ({err})"
+        );
+        assert_eq!(err.sqlstate(), "42P01", "{ddl}: {err}");
+        assert!(engine.lookup_index("p_v").unwrap().is_none(), "{ddl}");
+    }
 }
 
 /// A table rewrite (a column added with a default, a column's type changed) takes in a row a
