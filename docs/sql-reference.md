@@ -1425,10 +1425,16 @@ transaction that is writing to a table outside the schema that a member table re
 A transaction that creates a table, view, sequence or index in a schema, or renames a table there,
 holds the schema until it ends. `DROP SCHEMA` fails with `40001` meanwhile, and so does such a
 statement while another transaction is dropping the schema, or is creating it and has not
-committed. Once the schema is gone, creating an object in it fails with `3F000`, whatever the
-transaction's snapshot. A `DROP SCHEMA` in a transaction whose snapshot predates a view or sequence
-another session has since committed into the schema fails with `40001`; retried, it drops that
-object with the rest.
+committed. Once the schema is gone, creating a table, view or sequence in it fails with `3F000`,
+whatever the transaction's snapshot and whatever the schema is called. A statement on a table that
+went with the schema (`CREATE INDEX`, renaming the table, `ALTER TABLE ... ADD PRIMARY KEY`, or
+`CREATE TABLE ... PARTITION OF` it) fails with `42P01` instead, as the table no longer exists. A
+`DROP SCHEMA` in a transaction whose snapshot predates a view or sequence another session has since
+committed into the schema fails with `40001`; retried in a new transaction, it drops that object
+with the rest. Under `REPEATABLE READ` or `SERIALIZABLE`, the retries can keep failing that way for
+as long as other sessions go on creating in the schema, since each new snapshot can again predate
+a create. Run such a `DROP SCHEMA` under `READ COMMITTED` (the default), or retry it once the
+creates stop.
 
 A data directory written by an earlier release may still hold foreign keys, constraints and
 indexes of tables dropped through `DROP SCHEMA ... CASCADE`. The server removes them when it opens
