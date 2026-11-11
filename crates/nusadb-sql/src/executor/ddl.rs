@@ -3007,6 +3007,21 @@ pub(super) fn run_drop_sequence(
 ) -> Result<ExecutionResult, Error> {
     match sequence_named(engine, txn, &plan.name, plan.schema.as_deref())? {
         Some(id) => {
+            // A `SERIAL` or identity column draws from it: dropping it would leave the column
+            // nothing to draw from. (A drop that follows a dependency, with no schema, comes after
+            // that column is gone.)
+            if plan.schema.is_some()
+                && let Some(table) =
+                    super::coldefault::tables_drawing_from(&plan.name, engine, txn)?
+                        .into_iter()
+                        .next()
+            {
+                return Err(Error::DependentObjects(format!(
+                    "cannot drop sequence \"{}\" because column default of table \"{table}\" \
+                     depends on it",
+                    plan.name
+                )));
+            }
             engine.drop_sequence(txn, id)?;
             super::seqcatalog::remove(engine, txn, &plan.name)?;
             super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;

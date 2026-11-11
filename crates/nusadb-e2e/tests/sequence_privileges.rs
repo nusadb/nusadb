@@ -693,3 +693,28 @@ async fn a_schema_wide_grant_replaces_the_grants_it_repeats() {
     ok(&mut db.owner, "SELECT nextval('c')").await;
     refused(&mut db.alice, "GRANT SELECT ON a TO owner", DENIED).await;
 }
+
+/// The sequence a `SERIAL` or identity column draws from cannot be dropped on its own (`2BP01`):
+/// the column would have nothing to draw from. It goes with its table.
+#[tokio::test]
+async fn a_sequence_a_column_draws_from_is_dropped_only_with_its_table() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    for (table, sequence) in [("p", "p_id_seq"), ("app.q", "app.q_id_seq")] {
+        ok(
+            &mut db.root,
+            &format!("CREATE TABLE {table} (id SERIAL, a INT)"),
+        )
+        .await;
+        refused(&mut db.root, &format!("DROP SEQUENCE {sequence}"), "2BP01").await;
+        ok(&mut db.root, &format!("INSERT INTO {table} (a) VALUES (1)")).await;
+        assert_eq!(
+            one(&mut db.root, &format!("SELECT max(id) FROM {table}")).await,
+            "1"
+        );
+        ok(&mut db.root, &format!("DROP TABLE {table}")).await;
+        refused(&mut db.root, &format!("DROP SEQUENCE {sequence}"), "42704").await;
+    }
+    ok(&mut db.root, "CREATE SEQUENCE free").await;
+    ok(&mut db.root, "DROP SEQUENCE free").await;
+}
