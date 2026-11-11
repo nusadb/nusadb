@@ -3236,7 +3236,10 @@ fn dispatch(
     );
     // The keys the statement writes under a unique key enforced across partitions are checked
     // when it finishes (`global_unique`).
-    let outcome = global_unique::statement(engine, txn, || dispatch_plan(plan, engine, txn));
+    let access = temp_schemas::plan_access(&plan);
+    let outcome = global_unique::statement(engine, txn, || {
+        temp_schemas::with_access(access, || dispatch_plan(plan, engine, txn))
+    });
     if changes_definitions {
         global_unique::invalidate();
     }
@@ -6715,6 +6718,38 @@ pub(super) fn require_relation_name_free(
     kind: Relation,
 ) -> Result<(), Error> {
     claim_schema(engine, txn, schema)?;
+    require_claimed_name_free(engine, txn, schema, name, kind)
+}
+
+/// [`require_relation_name_free`] for the new name of a table that is renamed in `schema`, where
+/// it already is: nothing new is made there, so the schema is held as a creator holds it but not
+/// refused as another session's temporary schema (a superuser may rename a table there).
+///
+/// # Errors
+/// As [`require_relation_name_free`].
+pub(super) fn require_renamed_name_free(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    lock_schema(
+        engine,
+        txn,
+        schema,
+        nusadb_core::engine::RowLockMode::Shared,
+    )?;
+    require_claimed_name_free(engine, txn, schema, name, Relation::Table)
+}
+
+/// [`require_relation_name_free`], once `schema` is held.
+fn require_claimed_name_free(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    kind: Relation,
+) -> Result<(), Error> {
     let key = crate::analyzer::qualified_display(schema, name);
     claim_name(engine, txn, "relation", "", &key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;

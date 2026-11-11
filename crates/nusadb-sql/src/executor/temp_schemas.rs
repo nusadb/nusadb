@@ -1,11 +1,15 @@
 //! Keeping a session's temporary schema to that session.
 //!
 //! A session's first temporary table makes its temporary schema (`nusadb_temp_<n>`), and the end
-//! of the session drops it. Nothing in it belongs to anyone else: another session that reaches a
+//! of the session drops it. Its rows belong to no one else: another session that reaches a
 //! relation there, whether by a qualified name, through its `search_path`, or through the body of
 //! a view or routine it runs, is refused. A non-superuser has no access to the schema (`42501`), as
-//! if it held no `USAGE` on it, and its `search_path` passes over it; a superuser is told that the
-//! temporary tables of other sessions cannot be reached (`0A000`).
+//! if it held no `USAGE` on it, and its `search_path` passes over it. A superuser is told that the
+//! temporary tables of other sessions cannot be reached (`0A000`) by a statement that reads or
+//! writes their rows or changes how they are stored, but may do what touches only their catalog
+//! entries, as it may with any object: drop or rename them, grant or revoke on them, comment on
+//! them, lock them, or define a view over them (which is then refused when it is read). What a
+//! statement does is its [`Access`], set for each statement as it is analyzed and run.
 //!
 //! The engine does not say which schemas are temporary, so the schemas live sessions made are
 //! recorded here, per engine, as they are made and dropped. A schema with the temporary prefix that
@@ -21,18 +25,123 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{PoisonError, RwLock};
 
-use nusadb_core::StorageEngine;
+use nusadb_core::{StorageEngine, TxnId};
 
+use crate::ast;
 use crate::error::Error;
+use crate::planner::{AlterColumnOp, AlterTablePlan, PhysicalPlan};
 
 /// The temporary schemas live sessions made, as `(engine, schema name)`. The engine is told apart
 /// by its address, which is stable while sessions on it run.
+///
+/// A name stays recorded while its session lives, even when a superuser drops the schema: only that
+/// session can make a schema of the name again (`CREATE SCHEMA` refuses the prefix), and its next
+/// temporary table does. The record goes when the session ends.
 static LIVE: RwLock<BTreeSet<(usize, String)>> = RwLock::new(BTreeSet::new());
 
 thread_local! {
     /// Set while this thread does the server's own work on a temporary schema (dropping it when its
     /// session ends), which may run on a thread a different session's statement last ran on.
     static SERVER_WORK: Cell<bool> = const { Cell::new(false) };
+
+    /// What the statement running on this thread does with the relations it names.
+    static STATEMENT_ACCESS: Cell<Access> = const { Cell::new(Access::Data) };
+}
+
+/// What a statement does with a relation or a schema it reaches in another session's temporary
+/// schema, which decides whether a superuser is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// It reads or writes rows, or changes how they are stored: refused to every role. Any
+    /// statement not listed under [`Definition`](Self::Definition) is this.
+    Data,
+    /// It touches only catalog entries: a drop, a rename, a grant or revoke, a comment, a lock, a
+    /// plain view's definition, the owner of the schema, or `ANALYZE` and `REINDEX SCHEMA`, which
+    /// pass over another session's tables. A superuser may, as with any object.
+    Definition,
+}
+
+/// What `stmt` does with what it names. A list of statements is not classified: each statement of
+/// it is analyzed and run as itself.
+#[must_use]
+pub fn statement_access(stmt: &ast::Statement) -> Access {
+    use ast::Statement as S;
+    match stmt {
+        S::DropTable(_)
+        | S::DropIndex(_)
+        | S::DropView(_)
+        | S::DropSequence(_)
+        | S::DropSchema(_)
+        | S::Grant(_)
+        | S::Revoke(_)
+        | S::CommentOn(_)
+        | S::LockTable { .. }
+        | S::Analyze(_) => Access::Definition,
+        S::Reindex(target) => reindex_access(target),
+        S::AlterTable(at) => match at.action {
+            ast::AlterTableAction::RenameColumn { .. }
+            | ast::AlterTableAction::RenameTable { .. } => Access::Definition,
+            _ => Access::Data,
+        },
+        S::AlterOwner(ao) if ao.kind == ast::OwnedKind::Schema => Access::Definition,
+        S::CreateView(cv) if !cv.materialized => Access::Definition,
+        _ => Access::Data,
+    }
+}
+
+/// What `plan` does with what it names: [`statement_access`] of the statement it was planned from.
+#[must_use]
+pub fn plan_access(plan: &PhysicalPlan) -> Access {
+    use PhysicalPlan as P;
+    match plan {
+        P::DropTable(_)
+        | P::DropIndex(_)
+        | P::DropView(_)
+        | P::DropSequence(_)
+        | P::DropSchema(_)
+        | P::Grant(_)
+        | P::Revoke(_)
+        | P::Comment(_)
+        | P::LockTable { .. }
+        | P::Analyze(_)
+        | P::AnalyzeAll
+        | P::CreateView(_)
+        | P::AlterTable(
+            AlterTablePlan::RenameTable { .. }
+            | AlterTablePlan::Apply {
+                op: AlterColumnOp::RenameColumn { .. },
+                ..
+            },
+        ) => Access::Definition,
+        P::Reindex(target) => reindex_access(target),
+        P::AlterOwner(plan) if plan.kind == ast::OwnedKind::Schema => Access::Definition,
+        _ => Access::Data,
+    }
+}
+
+/// What `REINDEX` of `target` does.
+///
+/// A schema-wide rebuild passes over another session's temporary tables, so naming that session's
+/// schema touches none of its rows; naming one of its tables or indexes would rebuild it.
+#[must_use]
+pub const fn reindex_access(target: &ast::ReindexTarget) -> Access {
+    match target {
+        ast::ReindexTarget::Schema(_) => Access::Definition,
+        _ => Access::Data,
+    }
+}
+
+/// Run `work` as a statement that does `access`; the statement around it (if any) gets its own
+/// back afterwards.
+pub fn with_access<R>(access: Access, work: impl FnOnce() -> R) -> R {
+    struct Reset(Access);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STATEMENT_ACCESS.set(self.0);
+        }
+    }
+    let _reset = Reset(STATEMENT_ACCESS.replace(access));
+    work()
 }
 
 /// Run `work` as the server's own work: no temporary schema is kept out of it.
@@ -101,7 +210,7 @@ pub fn check(
     if !is_other_sessions(engine, schema, own) {
         return Ok(());
     }
-    Err(refusal(schema, superuser()))
+    refusal(schema, superuser(), STATEMENT_ACCESS.get()).map_or(Ok(()), Err)
 }
 
 /// [`check`] for a catalog key: `schema.name`, or a bare name of the default schema.
@@ -142,18 +251,22 @@ pub fn as_create_refusal(error: Error) -> Error {
     }
 }
 
-/// The error another session's temporary schema `schema` is refused with.
-fn refusal(schema: &str, superuser: bool) -> Error {
-    if superuser {
-        Error::Coded {
-            message: SUPERUSER_REFUSAL.to_owned(),
-            sqlstate: "0A000",
-        }
-    } else {
-        Error::Coded {
+/// The error a statement that does `access` is refused with when it reaches another session's
+/// temporary schema `schema`, or `None` when it may go on.
+///
+/// A role that is not a superuser has no access to the schema at all. A superuser may touch the
+/// catalog entries there, but not the rows.
+fn refusal(schema: &str, superuser: bool, access: Access) -> Option<Error> {
+    match (superuser, access) {
+        (false, _) => Some(Error::Coded {
             message: format!("permission denied for schema {schema}"),
             sqlstate: "42501",
-        }
+        }),
+        (true, Access::Data) => Some(Error::Coded {
+            message: SUPERUSER_REFUSAL.to_owned(),
+            sqlstate: "0A000",
+        }),
+        (true, Access::Definition) => None,
     }
 }
 
@@ -195,9 +308,45 @@ pub(super) fn check_pinned(
     if !is_other_sessions(engine, schema, own.as_deref()) {
         return Ok(());
     }
+    refusal(
+        schema,
+        pinned_superuser(engine, txn)?,
+        STATEMENT_ACCESS.get(),
+    )
+    .map_or(Ok(()), Err)
+}
+
+/// Whether the role the statement on this thread runs as is a superuser.
+fn pinned_superuser(engine: &dyn StorageEngine, txn: TxnId) -> Result<bool, Error> {
     let user = super::session_ctx::current_user();
-    let superuser = crate::rbac::principal(engine, txn, &user)?.superuser;
-    Err(refusal(schema, superuser))
+    Ok(crate::rbac::principal(engine, txn, &user)?.superuser)
+}
+
+/// Whether a bare name the statement on this thread looked up in a catalog every schema shares
+/// (an index's) reaches a relation of `schema`.
+///
+/// A name of another session's temporary schema is found as through the `search_path`: a superuser
+/// reaches it when its path names the schema, and is told it does not exist otherwise; any other
+/// role is refused by [`check_pinned`] either way.
+///
+/// # Errors
+/// As [`check_pinned`].
+pub(super) fn reached_by_bare_name(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<bool, Error> {
+    if !is_other_sessions_pinned(engine, schema) {
+        return Ok(true);
+    }
+    if !pinned_superuser(engine, txn)? {
+        check_pinned(engine, txn, schema)?;
+    }
+    Ok(
+        crate::search_path_schemas(super::session_ctx::setting("search_path").as_deref())
+            .iter()
+            .any(|on_path| on_path == schema),
+    )
 }
 
 /// [`check_pinned`] for a catalog key: `schema.name`, or a bare name of the default schema.
@@ -300,6 +449,33 @@ pub(super) fn require_reference_like_table(
     }
 }
 
+/// A foreign key from a table of `table_schema` may not reference a table of another session's
+/// temporary schema `referenced_schema`: a superuser is told why, as for a key that joins a
+/// temporary table to a permanent one; any other role has no access to that schema.
+///
+/// # Errors
+/// `42P16` for a superuser, `42501` for any other role, when `referenced_schema` is another
+/// session's temporary schema; propagates a failed read of the role.
+pub(super) fn check_reference_target(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table_schema: &str,
+    referenced_schema: &str,
+) -> Result<(), Error> {
+    if !is_other_sessions_pinned(engine, referenced_schema) || !pinned_superuser(engine, txn)? {
+        return check_pinned(engine, txn, referenced_schema);
+    }
+    let message = if is_temporary(engine, table_schema) {
+        "constraints on temporary tables may reference only temporary tables of the same session"
+    } else {
+        "constraints on permanent tables may reference only permanent tables"
+    };
+    Err(Error::Coded {
+        message: message.to_owned(),
+        sqlstate: "42P16",
+    })
+}
+
 /// The inheritance descendants (catalog keys) that a statement of a session reaches.
 ///
 /// `own` is the session's own temporary schema. Another session's temporary tables are passed over,
@@ -357,14 +533,26 @@ pub fn catalog_lookup_table_in(
 #[cfg(test)]
 mod tests {
     use nusadb_btree::BtreeEngine;
+    use nusadb_core::engine::{ColumnDef, ColumnType};
+    use nusadb_core::{TableId, TableSchema};
 
     use super::*;
+    use crate::planner::{CommentObject, CommentPlan, DropIndexPlan, DropSchemaPlan};
+
+    /// Record `name` as a live session's temporary schema.
+    fn made(engine: &dyn StorageEngine, name: &str) {
+        note_made(engine, name);
+    }
+
+    fn code(r: Result<(), Error>) -> Option<String> {
+        r.err().map(|e| e.sqlstate().to_owned())
+    }
 
     #[test]
     fn only_a_live_schema_of_another_session_is_kept_out() {
         let engine = BtreeEngine::new();
         let elsewhere = BtreeEngine::new();
-        note_made(&engine, "nusadb_temp_9001");
+        made(&engine, "nusadb_temp_9001");
         let other = Some("nusadb_temp_9002");
         assert!(is_other_sessions(&engine, "nusadb_temp_9001", other));
         // The session's own schema, a statement with no session, a schema no session made (one an
@@ -395,9 +583,8 @@ mod tests {
     #[test]
     fn a_superuser_and_any_other_role_are_refused_with_their_own_codes() {
         let engine = BtreeEngine::new();
-        note_made(&engine, "nusadb_temp_9101");
+        made(&engine, "nusadb_temp_9101");
         let other = Some("nusadb_temp_9102");
-        let code = |r: Result<(), Error>| r.err().map(|e| e.sqlstate().to_owned());
         assert_eq!(
             code(check(&engine, "nusadb_temp_9101", other, || true)).as_deref(),
             Some("0A000")
@@ -427,7 +614,7 @@ mod tests {
     #[test]
     fn a_search_path_and_a_parents_descendants_pass_over_another_sessions_schema() {
         let engine = BtreeEngine::new();
-        note_made(&engine, "nusadb_temp_9201");
+        made(&engine, "nusadb_temp_9201");
         let other = Some("nusadb_temp_9202");
         let path = vec!["nusadb_temp_9201".to_owned(), "public".to_owned()];
         assert_eq!(
@@ -457,8 +644,7 @@ mod tests {
     #[test]
     fn partitions_and_keys_join_tables_of_one_persistence() {
         let engine = BtreeEngine::new();
-        note_made(&engine, "nusadb_temp_9301");
-        let code = |r: Result<(), Error>| r.err().map(|e| e.sqlstate().to_owned());
+        made(&engine, "nusadb_temp_9301");
         let temp = "nusadb_temp_9301";
         assert_eq!(
             code(require_partition_like_parent(&engine, temp, "public", "p")).as_deref(),
@@ -481,5 +667,156 @@ mod tests {
         assert!(require_reference_like_table(&engine, temp, temp).is_ok());
         // A schema no session made is permanent, whatever its name.
         assert!(require_reference_like_table(&engine, "nusadb_temp_9399", "public").is_ok());
+    }
+
+    #[test]
+    fn a_superuser_may_touch_the_catalog_entries_there_but_never_the_rows() {
+        let engine = BtreeEngine::new();
+        made(&engine, "nusadb_temp_9401");
+        let other = Some("nusadb_temp_9402");
+        let schema = "nusadb_temp_9401";
+        // A statement that is not classified reads or writes rows.
+        assert_eq!(
+            code(check(&engine, schema, other, || true)).as_deref(),
+            Some("0A000")
+        );
+        with_access(Access::Definition, || {
+            assert!(check(&engine, schema, other, || true).is_ok());
+            assert!(check_key(&engine, "nusadb_temp_9401.t", other, || true).is_ok());
+            // Any other role has no access to the schema at all.
+            assert_eq!(
+                code(check(&engine, schema, other, || false)).as_deref(),
+                Some("42501")
+            );
+            // A statement nested in it does what it does itself.
+            with_access(Access::Data, || {
+                assert_eq!(
+                    code(check(&engine, schema, other, || true)).as_deref(),
+                    Some("0A000")
+                );
+            });
+            assert!(check(&engine, schema, other, || true).is_ok());
+        });
+        assert_eq!(
+            code(check(&engine, schema, other, || true)).as_deref(),
+            Some("0A000")
+        );
+        // A failure inside does not leave the access behind.
+        let caught = std::panic::catch_unwind(|| with_access(Access::Definition, || panic!("x")));
+        assert!(caught.is_err());
+        assert_eq!(STATEMENT_ACCESS.get(), Access::Data);
+    }
+
+    #[test]
+    fn statements_are_classified_by_what_they_do_with_what_they_name() {
+        let of = |sql: &str| statement_access(&crate::parse(sql).unwrap());
+        for sql in [
+            "DROP TABLE s.t",
+            "DROP INDEX i",
+            "DROP VIEW s.v",
+            "DROP SEQUENCE s.q",
+            "DROP SCHEMA s CASCADE",
+            "ALTER TABLE s.t RENAME TO u",
+            "ALTER TABLE s.t RENAME COLUMN a TO b",
+            "ALTER SCHEMA s OWNER TO r",
+            "GRANT SELECT ON s.t TO r",
+            "REVOKE ALL ON ALL TABLES IN SCHEMA s FROM r",
+            "COMMENT ON TABLE s.t IS 'x'",
+            "LOCK TABLE s.t",
+            "ANALYZE s.t",
+            "REINDEX SCHEMA s",
+            "CREATE VIEW v AS SELECT a FROM s.t",
+        ] {
+            assert_eq!(of(sql), Access::Definition, "{sql}");
+        }
+        // A list is analyzed and run statement by statement, each as what it is.
+        let ast::Statement::Batch(list) = crate::parse("DROP TABLE IF EXISTS s.t, u").unwrap()
+        else {
+            panic!("a list of tables to drop is a list of statements");
+        };
+        assert!(
+            list.iter()
+                .all(|stmt| statement_access(stmt) == Access::Definition)
+        );
+        for sql in [
+            "SELECT a FROM s.t",
+            "INSERT INTO s.t VALUES (1)",
+            "TRUNCATE s.t",
+            "ALTER TABLE s.t ADD COLUMN b INT",
+            "ALTER TABLE s.t OWNER TO r",
+            "ALTER SEQUENCE s.q RESTART WITH 5",
+            "REINDEX TABLE s.t",
+            "REINDEX INDEX s.i",
+            "CREATE TABLE u AS SELECT a FROM s.t",
+            "CREATE MATERIALIZED VIEW m AS SELECT a FROM s.t",
+            "CREATE TABLE u (a INT REFERENCES s.t (a))",
+            "CREATE INDEX i ON s.t (a)",
+            "COPY s.t TO STDOUT",
+            "EXPLAIN SELECT a FROM s.t",
+        ] {
+            assert_eq!(of(sql), Access::Data, "{sql}");
+        }
+    }
+
+    #[test]
+    fn plans_are_classified_as_the_statements_they_came_from() {
+        let table = TableSchema {
+            id: TableId(1),
+            schema: "s".to_owned(),
+            name: "t".to_owned(),
+            columns: vec![ColumnDef {
+                name: "a".to_owned(),
+                ty: ColumnType::Int,
+                nullable: true,
+            }],
+        };
+        let definition = [
+            PhysicalPlan::DropIndex(DropIndexPlan {
+                name: "i".to_owned(),
+                if_exists: false,
+            }),
+            PhysicalPlan::DropSchema(DropSchemaPlan {
+                name: "s".to_owned(),
+                if_exists: false,
+                cascade: true,
+            }),
+            PhysicalPlan::Comment(CommentPlan {
+                target: CommentObject::Schema {
+                    name: "s".to_owned(),
+                },
+                comment: None,
+            }),
+            PhysicalPlan::LockTable {
+                tables: vec![table.clone()],
+                mode: ast::LockMode::AccessExclusive,
+            },
+            PhysicalPlan::Reindex(ast::ReindexTarget::Schema("s".to_owned())),
+            PhysicalPlan::AlterTable(AlterTablePlan::Apply {
+                table: table.clone(),
+                op: AlterColumnOp::RenameColumn {
+                    index: 0,
+                    to: "b".to_owned(),
+                },
+            }),
+            PhysicalPlan::AnalyzeAll,
+        ];
+        for plan in &definition {
+            assert_eq!(plan_access(plan), Access::Definition, "{plan:?}");
+        }
+        let data = [
+            PhysicalPlan::Reindex(ast::ReindexTarget::Table {
+                schema: Some("s".to_owned()),
+                name: "t".to_owned(),
+            }),
+            PhysicalPlan::AlterTable(AlterTablePlan::Apply {
+                table,
+                op: AlterColumnOp::SetNotNull { index: 0 },
+            }),
+            PhysicalPlan::Commit,
+            PhysicalPlan::ShowTables,
+        ];
+        for plan in &data {
+            assert_eq!(plan_access(plan), Access::Data, "{plan:?}");
+        }
     }
 }

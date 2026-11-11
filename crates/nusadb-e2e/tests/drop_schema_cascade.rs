@@ -542,8 +542,8 @@ async fn a_create_after_the_drop_finds_the_schema_gone() {
     }
 }
 
-/// A session's temporary schema is made by its first temporary table. Once it is dropped (another
-/// session may not drop it, but the session itself may), nothing is created there by naming it,
+/// A session's temporary schema is made by its first temporary table. Once it is dropped (by the
+/// session itself, or by a superuser in another session), nothing is created there by naming it,
 /// and the next temporary table makes it again.
 #[tokio::test]
 async fn a_dropped_temporary_schema_is_made_again_before_use() {
@@ -557,11 +557,7 @@ async fn a_dropped_temporary_schema_is_made_again_before_use() {
     )
     .await;
     let temp = found[0].strip_prefix("D:").unwrap().to_owned();
-    assert_eq!(
-        q(&mut b, &format!("DROP SCHEMA {temp} CASCADE")).await,
-        ["E:0A000"]
-    );
-    ok(&mut a, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
+    ok(&mut b, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
     for create in [
         format!("CREATE TABLE {temp}.x (id INT)"),
         format!("CREATE VIEW {temp}.v AS SELECT 1 AS x"),
@@ -580,6 +576,16 @@ async fn a_dropped_temporary_schema_is_made_again_before_use() {
     )
     .await;
     assert_eq!(q(&mut a, "SELECT id FROM t2").await, ["D:1"]);
+    // Made again, it is the session's own once more, and it drops it itself this time.
+    assert_eq!(
+        q(&mut b, &format!("SELECT id FROM {temp}.t2")).await,
+        ["E:0A000"]
+    );
+    ok(&mut a, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
+    assert_eq!(
+        q(&mut a, &format!("CREATE TABLE {temp}.x (id INT)")).await,
+        ["E:3F000"]
+    );
 }
 
 /// A drop whose snapshot predates a view or sequence another transaction committed into the

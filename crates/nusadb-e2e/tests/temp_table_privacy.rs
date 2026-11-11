@@ -1,10 +1,13 @@
 //! A temporary table belongs to the session that made it.
 //!
-//! Another session reaches nothing in a session's temporary schema, whatever its role: a role that
-//! is not a superuser is refused as for a schema it has no access to (`42501`), and passes over it
-//! in its `search_path`; a superuser is refused with `0A000`. That holds for every statement, over
-//! both protocols, by a qualified name, through `search_path`, through a view, and through a
-//! permanent table that a temporary table inherits from. The session's own use is unchanged.
+//! Another session reaches nothing in a session's temporary schema unless it is a superuser: a role
+//! that is not one is refused as for a schema it has no access to (`42501`), and passes over it in
+//! its `search_path`. A superuser is refused (`0A000`) every statement that reads or writes the
+//! rows there or changes how they are stored, but may drop, rename, grant, comment on, lock or
+//! analyze what is there, or define a view over it, as with any object. That holds over both
+//! protocols, by a qualified name, through `search_path`, through a view, and through a permanent
+//! table that a temporary table inherits from. The session's own use is unchanged, and it goes on
+//! after a superuser dropped or renamed its tables.
 
 #![allow(
     clippy::unwrap_used,
@@ -50,8 +53,9 @@ async fn own_view(conn: &mut Conn) -> (String, String) {
     (rows, columns)
 }
 
-/// The statements another session tries on the temporary table `{t}`.
-const STATEMENTS: &[&str] = &[
+/// The statements another session tries on the temporary table `{t}` that read or write its rows
+/// or change how they are stored: refused to every role.
+const ROW_STATEMENTS: &[&str] = &[
     "SELECT a FROM {t}",
     "SELECT a FROM {t} FOR UPDATE",
     "EXPLAIN SELECT a FROM {t}",
@@ -62,37 +66,42 @@ const STATEMENTS: &[&str] = &[
     "UPDATE {t} SET a = 3",
     "DELETE FROM {t}",
     "TRUNCATE {t}",
-    "DROP TABLE {t}",
     "ALTER TABLE {t} ADD COLUMN b INT",
-    "ALTER TABLE {t} RENAME COLUMN a TO c",
     "ALTER TABLE {t} ADD PRIMARY KEY (a)",
     "ALTER TABLE {t} ADD CONSTRAINT u UNIQUE (a)",
     "ALTER TABLE {t} ALTER COLUMN a TYPE BIGINT",
-    "ALTER TABLE {t} RENAME TO tz",
     "ALTER TABLE {t} OWNER TO alice",
     "CREATE INDEX i ON {t} (a)",
     "COPY {t} TO STDOUT",
     "COPY (SELECT a FROM {t}) TO STDOUT",
+    "REINDEX TABLE {t}",
+    "CREATE TABLE copied AS SELECT a FROM {t}",
+    "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY",
+];
+
+/// The statements another session tries on the temporary table `{t}` that touch only its catalog
+/// entries: refused to a role that is not a superuser, which has no access to the schema at all.
+const DEFINITION_STATEMENTS: &[&str] = &[
+    "DROP TABLE {t}",
+    "ALTER TABLE {t} RENAME COLUMN a TO c",
+    "ALTER TABLE {t} RENAME TO tz",
     "COMMENT ON TABLE {t} IS 'x'",
+    "COMMENT ON COLUMN {t}.a IS 'x'",
     "GRANT SELECT ON {t} TO alice",
     "REVOKE SELECT ON {t} FROM alice",
     "ANALYZE {t}",
-    "REINDEX TABLE {t}",
     "CREATE VIEW v AS SELECT a FROM {t}",
-    "CREATE TABLE copied AS SELECT a FROM {t}",
     "CREATE TABLE refers (a INT REFERENCES {t} (a))",
-    "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY",
-    "COMMENT ON COLUMN {t}.a IS 'x'",
 ];
 
-/// Every statement of [`STATEMENTS`], run by `other` on the table `ta` of the session `own`, over
+/// Every statement of `statements`, run by `other` on the table `ta` of the session `own`, over
 /// the simple and the extended protocol, is refused with `code`, and `own` still sees its table as
 /// it was.
-async fn refused_everywhere(own: &mut Conn, other: &mut Conn, code: &str) {
+async fn refused_everywhere(own: &mut Conn, other: &mut Conn, statements: &[&str], code: &str) {
     let schema = temp_schema(own).await;
     let before = own_view(own).await;
     for extended in [false, true] {
-        for statement in STATEMENTS {
+        for statement in statements {
             // `COPY` takes the simple protocol only.
             if extended && statement.starts_with("COPY") {
                 continue;
@@ -103,14 +112,13 @@ async fn refused_everywhere(own: &mut Conn, other: &mut Conn, code: &str) {
                 Ok(rows) => panic!("`{sql}` (extended: {extended}) was let through: {rows:?}"),
             }
         }
-        refused(other, &format!("BEGIN; LOCK TABLE {schema}.ta"), code).await;
-        let _ = run(other, "ROLLBACK").await;
     }
     assert_eq!(own_view(own).await, before);
 }
 
 /// A second session of the same role, another role holding every privilege on the table, and a
-/// superuser are all kept out of a session's temporary table.
+/// superuser are all kept out of the rows of a session's temporary table; only the superuser may
+/// touch its catalog entries.
 #[tokio::test]
 async fn no_other_session_reaches_a_temporary_table() {
     let mut db = Db::new().await;
@@ -126,28 +134,37 @@ async fn no_other_session_reaches_a_temporary_table() {
     let schema = temp_schema(&mut db.owner).await;
     ok(&mut db.owner, &format!("GRANT ALL ON {schema}.ta TO alice")).await;
     let mut second = open(&db.engine, "owner").await;
-    refused_everywhere(&mut db.owner, &mut second, DENIED).await;
     let mut alice = open(&db.engine, "alice").await;
-    refused_everywhere(&mut db.owner, &mut alice, DENIED).await;
     let mut root = open(&db.engine, ROOT).await;
-    refused_everywhere(&mut db.owner, &mut root, OTHER_SESSION).await;
+    for conn in [&mut second, &mut alice] {
+        refused_everywhere(&mut db.owner, conn, ROW_STATEMENTS, DENIED).await;
+        refused_everywhere(&mut db.owner, conn, DEFINITION_STATEMENTS, DENIED).await;
+        refused(conn, &format!("BEGIN; LOCK TABLE {schema}.ta"), DENIED).await;
+        let _ = run(conn, "ROLLBACK").await;
+    }
+    refused_everywhere(&mut db.owner, &mut root, ROW_STATEMENTS, OTHER_SESSION).await;
     // A sequence of the temporary schema, the schema itself, and the grants on its tables.
     ok(&mut db.owner, "CREATE TEMP TABLE ts (id SERIAL, a INT)").await;
-    for (conn, code) in [(&mut second, DENIED), (&mut root, OTHER_SESSION)] {
-        for sql in [
-            format!("SELECT nextval('{schema}.ts_id_seq')"),
-            format!("ALTER SEQUENCE {schema}.ts_id_seq RESTART WITH 50"),
-            format!("DROP SEQUENCE {schema}.ts_id_seq"),
-            format!("GRANT USAGE ON SEQUENCE {schema}.ts_id_seq TO alice"),
-            format!("DROP SCHEMA {schema} CASCADE"),
-            format!("GRANT USAGE ON SCHEMA {schema} TO alice"),
-            format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO alice"),
-            format!("COMMENT ON SCHEMA {schema} IS 'x'"),
-            format!("REINDEX SCHEMA {schema}"),
-            format!("ALTER SCHEMA {schema} OWNER TO alice"),
-        ] {
-            refused(conn, &sql, code).await;
-        }
+    for sql in [
+        format!("SELECT nextval('{schema}.ts_id_seq')"),
+        format!("ALTER SEQUENCE {schema}.ts_id_seq RESTART WITH 50"),
+        format!("DROP SEQUENCE {schema}.ts_id_seq"),
+        format!("GRANT USAGE ON SEQUENCE {schema}.ts_id_seq TO alice"),
+        format!("DROP SCHEMA {schema} CASCADE"),
+        format!("GRANT USAGE ON SCHEMA {schema} TO alice"),
+        format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO alice"),
+        format!("COMMENT ON SCHEMA {schema} IS 'x'"),
+        format!("REINDEX SCHEMA {schema}"),
+        format!("ALTER SCHEMA {schema} OWNER TO alice"),
+    ] {
+        refused(&mut second, &sql, DENIED).await;
+    }
+    // The sequence's values are the session's: a superuser may not draw or reset them.
+    for sql in [
+        format!("SELECT nextval('{schema}.ts_id_seq')"),
+        format!("ALTER SEQUENCE {schema}.ts_id_seq RESTART WITH 50"),
+    ] {
+        refused(&mut root, &sql, OTHER_SESSION).await;
     }
     // A create there: the non-superuser is refused as for any use of the schema, the superuser
     // for creating in another session's temporary schema.
@@ -170,7 +187,7 @@ async fn no_other_session_reaches_a_temporary_table() {
 }
 
 /// Through `search_path`, a role that is not a superuser passes over another session's temporary
-/// schema and does not find the name; a superuser finds it and is refused.
+/// schema and does not find the name; a superuser finds it, is refused its rows, and may drop it.
 #[tokio::test]
 async fn search_path_passes_over_another_sessions_temporary_schema() {
     let mut db = Db::new().await;
@@ -186,11 +203,7 @@ async fn search_path_passes_over_another_sessions_temporary_schema() {
     ] {
         ok(conn, &format!("SET search_path = {schema}, public")).await;
         for extended in [false, true] {
-            for sql in [
-                "SELECT a FROM ta",
-                "INSERT INTO ta VALUES (1)",
-                "DROP TABLE ta",
-            ] {
+            for sql in ["SELECT a FROM ta", "INSERT INTO ta VALUES (1)"] {
                 assert_eq!(
                     run_as(conn, sql, extended).await.unwrap_err(),
                     code,
@@ -201,7 +214,17 @@ async fn search_path_passes_over_another_sessions_temporary_schema() {
         refused(conn, "COPY ta TO STDOUT", copy).await;
         refused(conn, "REINDEX TABLE ta", "42P01").await;
     }
+    for extended in [false, true] {
+        assert_eq!(
+            run_as(&mut second, "DROP TABLE ta", extended)
+                .await
+                .unwrap_err(),
+            "42P01"
+        );
+    }
     assert_eq!(one(&mut db.owner, "SELECT count(*) FROM ta").await, "0");
+    ok(&mut root, "DROP TABLE ta").await;
+    refused(&mut db.owner, "SELECT count(*) FROM ta", "42P01").await;
 }
 
 /// A permanent view another session made over its temporary table reads nothing for anyone else.
@@ -501,15 +524,17 @@ async fn views_sequences_and_indexes_of_a_temporary_schema_stay_with_it() {
     let mut other = open(&db.engine, ROOT).await;
     for sql in [
         format!("SELECT a FROM {schema}.tv"),
-        format!("DROP VIEW {schema}.tv"),
         format!("SELECT nextval('{schema}.tq')"),
         format!("ALTER SEQUENCE {schema}.tq RESTART WITH 50"),
-        format!("DROP SEQUENCE {schema}.tq"),
-        "DROP INDEX tai".to_owned(),
         format!("REINDEX INDEX {schema}.tai"),
     ] {
         refused(&mut other, &sql, OTHER_SESSION).await;
     }
+    // An index name is looked up as through the search path: one of another session's temporary
+    // tables is not found by its bare name unless the path names that schema.
+    refused(&mut other, "DROP INDEX tai", "42704").await;
+    refused(&mut other, "COMMENT ON INDEX tai IS 'x'", "42704").await;
+    ok(&mut other, "DROP INDEX IF EXISTS tai").await;
     assert_eq!(
         one(&mut own, &format!("SELECT a FROM {schema}.tv")).await,
         "1"
@@ -518,9 +543,15 @@ async fn views_sequences_and_indexes_of_a_temporary_schema_stay_with_it() {
         one(&mut own, &format!("SELECT nextval('{schema}.tq')")).await,
         "1"
     );
-    ok(&mut own, "DROP INDEX tai").await;
-    ok(&mut own, &format!("DROP VIEW {schema}.tv")).await;
-    ok(&mut own, &format!("DROP SEQUENCE {schema}.tq")).await;
+    // The superuser may drop them, as it may drop any object.
+    ok(&mut other, &format!("SET search_path = {schema}, public")).await;
+    ok(&mut other, "COMMENT ON INDEX tai IS 'x'").await;
+    ok(&mut other, "DROP INDEX tai").await;
+    ok(&mut other, &format!("DROP VIEW {schema}.tv")).await;
+    ok(&mut other, &format!("DROP SEQUENCE {schema}.tq")).await;
+    refused(&mut own, &format!("SELECT a FROM {schema}.tv"), "42P01").await;
+    refused(&mut own, &format!("SELECT nextval('{schema}.tq')"), "42704").await;
+    refused(&mut own, "DROP INDEX tai", "42704").await;
 }
 
 /// A routine body or a `DO` block another session runs reaches nothing in a session's temporary
@@ -555,4 +586,285 @@ async fn a_routine_body_does_not_reach_another_sessions_temporary_table() {
         }
     }
     assert_eq!(one(&mut own, "SELECT count(*) FROM ta").await, "1");
+}
+
+/// What the session on `conn` reads from its table `ta`: its rows, or the code it is refused with.
+async fn rows_of_ta(conn: &mut Conn) -> Result<Vec<Vec<Option<String>>>, String> {
+    run(conn, "SELECT a FROM ta").await
+}
+
+/// Wait until the session that owned `schema` has ended and its schema is gone.
+async fn schema_dropped(root: &mut Conn, schema: &str) {
+    let sql =
+        format!("SELECT count(*) FROM information_schema.schemata WHERE schema_name = '{schema}'");
+    for _ in 0..200 {
+        if one(root, &sql).await == "0" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the temporary schema {schema} outlived its session");
+}
+
+/// A superuser may drop, rename, grant, revoke, comment on, lock and analyze another session's
+/// temporary objects, and define a view over them, over either protocol; the owning session sees
+/// the change, and the rows stay its own. A role that is not a superuser may do none of it.
+#[tokio::test]
+async fn a_superuser_may_change_the_catalog_entries_of_another_sessions_temporary_objects() {
+    let db = Db::new().await;
+    // (statement, then what the owner reads from `ta`: its row, or the code it is refused with)
+    let cases: &[(&str, Result<&str, &str>)] = &[
+        ("DROP TABLE {t}", Err("42P01")),
+        ("DROP TABLE IF EXISTS {t}", Err("42P01")),
+        ("DROP TABLE {t} CASCADE", Err("42P01")),
+        ("ALTER TABLE {t} RENAME TO tz", Err("42P01")),
+        ("ALTER TABLE IF EXISTS {t} RENAME TO tz", Err("42P01")),
+        ("ALTER TABLE {t} RENAME COLUMN a TO c", Err("42703")),
+        ("DROP SCHEMA {s} CASCADE", Err("42P01")),
+        ("COMMENT ON TABLE {t} IS 'x'", Ok("1")),
+        ("COMMENT ON COLUMN {t}.a IS 'x'", Ok("1")),
+        ("COMMENT ON SCHEMA {s} IS 'x'", Ok("1")),
+        ("GRANT SELECT ON {t} TO alice", Ok("1")),
+        ("REVOKE ALL ON {t} FROM alice", Ok("1")),
+        ("GRANT USAGE ON SCHEMA {s} TO alice", Ok("1")),
+        ("GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO alice", Ok("1")),
+        ("REVOKE ALL ON ALL TABLES IN SCHEMA {s} FROM alice", Ok("1")),
+        ("ALTER SCHEMA {s} OWNER TO alice", Ok("1")),
+        ("ANALYZE {t}", Ok("1")),
+        ("ANALYZE {t} (a)", Ok("1")),
+        ("REINDEX SCHEMA {s}", Ok("1")),
+        ("CREATE VIEW peek AS SELECT a FROM {t}", Ok("1")),
+    ];
+    for extended in [false, true] {
+        for (statement, after) in cases {
+            let mut own = open(&db.engine, "owner").await;
+            ok(&mut own, "CREATE TEMP TABLE ta (a INT)").await;
+            ok(&mut own, "INSERT INTO ta VALUES (1)").await;
+            let schema = temp_schema(&mut own).await;
+            let sql = statement
+                .replace("{t}", &format!("{schema}.ta"))
+                .replace("{s}", &schema);
+            for user in ["owner", "alice"] {
+                let mut other = open(&db.engine, user).await;
+                assert_eq!(
+                    run_as(&mut other, &sql, extended).await.unwrap_err(),
+                    DENIED,
+                    "{sql} as {user}"
+                );
+            }
+            let mut root = open(&db.engine, ROOT).await;
+            if let Err(code) = run_as(&mut root, &sql, extended).await {
+                panic!("`{sql}` (extended: {extended}) was refused with {code}");
+            }
+            let seen = rows_of_ta(&mut own).await;
+            match after {
+                Ok(row) => {
+                    assert_eq!(seen, Ok(vec![vec![Some((*row).to_owned())]]), "{sql}");
+                    // Whatever the superuser changed, the rows stay out of its reach, and out of
+                    // the reach of a role it granted something there.
+                    refused(
+                        &mut root,
+                        &format!("SELECT a FROM {schema}.ta"),
+                        OTHER_SESSION,
+                    )
+                    .await;
+                    let mut alice = open(&db.engine, "alice").await;
+                    refused(&mut alice, &format!("SELECT a FROM {schema}.ta"), DENIED).await;
+                },
+                Err(code) => assert_eq!(seen, Err((*code).to_owned()), "{sql}"),
+            }
+            if statement.starts_with("CREATE VIEW") {
+                refused(&mut root, "SELECT a FROM peek", OTHER_SESSION).await;
+                ok(&mut root, "DROP VIEW peek").await;
+            }
+        }
+    }
+}
+
+/// A superuser's lock on another session's temporary table holds until its transaction ends, and
+/// the rows, the sequence values, a key into the table, a sequence a column draws from and a
+/// relation made in that schema stay refused to it.
+#[tokio::test]
+async fn a_superusers_lock_holds_and_the_rows_stay_refused() {
+    let db = Db::new().await;
+    let mut own = open(&db.engine, "owner").await;
+    ok(&mut own, "CREATE TEMP TABLE ta (a INT)").await;
+    let schema = temp_schema(&mut own).await;
+    let mut root = open(&db.engine, ROOT).await;
+    ok(&mut root, "BEGIN").await;
+    ok(
+        &mut root,
+        &format!("LOCK TABLE {schema}.ta IN ACCESS EXCLUSIVE MODE"),
+    )
+    .await;
+    refused(&mut own, "INSERT INTO ta VALUES (2)", "40001").await;
+    ok(&mut root, "COMMIT").await;
+    ok(&mut own, "INSERT INTO ta VALUES (2)").await;
+    ok(&mut own, "CREATE TEMP TABLE tk (id SERIAL PRIMARY KEY)").await;
+    for (sql, code) in [
+        (
+            format!("ALTER TABLE {schema}.ta ADD COLUMN b INT"),
+            OTHER_SESSION,
+        ),
+        (
+            format!("ALTER TABLE {schema}.ta OWNER TO alice"),
+            OTHER_SESSION,
+        ),
+        (
+            format!("SELECT nextval('{schema}.tk_id_seq')"),
+            OTHER_SESSION,
+        ),
+        (
+            format!("ALTER SEQUENCE {schema}.tk_id_seq RESTART WITH 9"),
+            OTHER_SESSION,
+        ),
+        (format!("REINDEX TABLE {schema}.ta"), OTHER_SESSION),
+        (
+            format!("CREATE TABLE refers (id INT REFERENCES {schema}.tk (id))"),
+            "42P16",
+        ),
+        (
+            format!("CREATE TEMP TABLE refers (id INT REFERENCES {schema}.tk (id))"),
+            "42P16",
+        ),
+        (format!("DROP SEQUENCE {schema}.tk_id_seq"), "2BP01"),
+        (format!("DROP SCHEMA {schema}"), "2BP01"),
+        (format!("CREATE VIEW {schema}.v AS SELECT 1 AS a"), "42P16"),
+    ] {
+        refused(&mut root, &sql, code).await;
+    }
+    ok(&mut own, "INSERT INTO tk DEFAULT VALUES").await;
+    assert_eq!(one(&mut own, "SELECT max(id) FROM tk").await, "1");
+}
+
+/// The session whose table a superuser dropped or renamed goes on: its next statements find the
+/// table gone (`42P01`) or under its new name, whether planned before or not, and it may make a
+/// table of the name again. After a superuser drops its whole temporary schema, its next
+/// temporary table makes the schema again, and its end drops that schema and nothing else.
+#[tokio::test]
+async fn the_owning_session_goes_on_after_a_superuser_drops_or_renames_its_objects() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE TABLE kept (a INT)").await;
+    ok(&mut db.root, "INSERT INTO kept VALUES (42)").await;
+    let mut own = open(&db.engine, "owner").await;
+    ok(&mut own, "CREATE TEMP TABLE ta (id SERIAL, a INT)").await;
+    ok(&mut own, "INSERT INTO ta (a) VALUES (1)").await;
+    let schema = temp_schema(&mut own).await;
+    for extended in [false, true] {
+        assert!(run_as(&mut own, "SELECT a FROM ta", extended).await.is_ok());
+        assert!(run_as(&mut own, "SELECT a FROM ta", extended).await.is_ok());
+    }
+    ok(&mut db.root, &format!("DROP TABLE {schema}.ta")).await;
+    for extended in [false, true] {
+        for sql in [
+            "SELECT a FROM ta",
+            "INSERT INTO ta (a) VALUES (2)",
+            "DELETE FROM ta",
+        ] {
+            assert_eq!(
+                run_as(&mut own, sql, extended).await.unwrap_err(),
+                "42P01",
+                "{sql}"
+            );
+        }
+    }
+    refused(
+        &mut own,
+        &format!("SELECT nextval('{schema}.ta_id_seq')"),
+        "42704",
+    )
+    .await;
+    ok(&mut own, "CREATE TEMP TABLE ta (a INT)").await;
+    ok(&mut own, "INSERT INTO ta VALUES (7)").await;
+    assert_eq!(
+        rows_of_ta(&mut own).await,
+        Ok(vec![vec![Some("7".to_owned())]])
+    );
+    // Renamed: found under the new name only.
+    ok(
+        &mut db.root,
+        &format!("ALTER TABLE {schema}.ta RENAME TO tz"),
+    )
+    .await;
+    ok(
+        &mut db.root,
+        &format!("ALTER TABLE {schema}.tz RENAME COLUMN a TO b"),
+    )
+    .await;
+    refused(&mut own, "SELECT a FROM ta", "42P01").await;
+    ok(&mut own, "INSERT INTO tz VALUES (8)").await;
+    assert_eq!(one(&mut own, "SELECT sum(b) FROM tz").await, "15");
+    // The whole schema.
+    ok(&mut db.root, &format!("DROP SCHEMA {schema} CASCADE")).await;
+    refused(&mut own, "SELECT b FROM tz", "42P01").await;
+    ok(&mut own, "CREATE TEMP TABLE tn (a INT)").await;
+    ok(&mut own, "INSERT INTO tn VALUES (5)").await;
+    assert_eq!(one(&mut own, "SELECT a FROM tn").await, "5");
+    assert_eq!(temp_schema(&mut own).await, schema);
+    refused(
+        &mut db.root,
+        &format!("SELECT a FROM {schema}.tn"),
+        OTHER_SESSION,
+    )
+    .await;
+    // Dropped again, and never made again: the end of the session leaves everything else.
+    ok(&mut db.root, &format!("DROP SCHEMA {schema} CASCADE")).await;
+    drop(own);
+    schema_dropped(&mut db.root, &schema).await;
+    assert_eq!(one(&mut db.root, "SELECT a FROM kept").await, "42");
+}
+
+/// A superuser's drop of a table another session is writing in an open transaction is refused
+/// with `40001`, to be retried; the writer's transaction commits whole.
+#[tokio::test]
+async fn a_superusers_drop_waits_for_no_one_and_breaks_nothing() {
+    let mut db = Db::new().await;
+    let mut own = open(&db.engine, "owner").await;
+    ok(&mut own, "CREATE TEMP TABLE ta (a INT)").await;
+    ok(&mut own, "INSERT INTO ta VALUES (1)").await;
+    let schema = temp_schema(&mut own).await;
+    ok(&mut own, "BEGIN").await;
+    ok(&mut own, "INSERT INTO ta VALUES (2)").await;
+    for sql in [
+        format!("DROP TABLE {schema}.ta"),
+        format!("ALTER TABLE {schema}.ta RENAME TO tz"),
+        format!("DROP SCHEMA {schema} CASCADE"),
+    ] {
+        refused(&mut db.root, &sql, "40001").await;
+    }
+    ok(&mut own, "COMMIT").await;
+    assert_eq!(one(&mut own, "SELECT count(*) FROM ta").await, "2");
+    ok(&mut db.root, &format!("DROP TABLE {schema}.ta")).await;
+    refused(&mut own, "SELECT count(*) FROM ta", "42P01").await;
+}
+
+/// A role whose session holds temporary tables cannot be dropped while it owns them; once a
+/// superuser has dropped them, or their schema, it can, and the session goes on.
+#[tokio::test]
+async fn a_role_with_a_live_session_can_be_dropped_once_its_temporary_objects_are_gone() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE gone LOGIN").await;
+    ok(&mut db.root, "CREATE ROLE gone2 LOGIN").await;
+    let mut gone = open(&db.engine, "gone").await;
+    ok(&mut gone, "CREATE TEMP TABLE xa (a INT)").await;
+    ok(&mut gone, "CREATE TEMP TABLE xb (id SERIAL)").await;
+    let schema = temp_schema(&mut gone).await;
+    refused(&mut db.root, "DROP ROLE gone", "2BP01").await;
+    ok(
+        &mut db.root,
+        &format!("DROP TABLE {schema}.xa, {schema}.xb, {schema}.probe"),
+    )
+    .await;
+    ok(&mut db.root, "DROP ROLE gone").await;
+    assert_eq!(one(&mut gone, "SELECT 1").await, "1");
+    let mut gone2 = open(&db.engine, "gone2").await;
+    ok(&mut gone2, "CREATE TEMP TABLE xa (a INT)").await;
+    let schema2 = temp_schema(&mut gone2).await;
+    refused(&mut db.root, "DROP ROLE gone2", "2BP01").await;
+    ok(&mut db.root, &format!("DROP SCHEMA {schema2} CASCADE")).await;
+    ok(&mut db.root, "DROP ROLE gone2").await;
+    assert_eq!(one(&mut gone2, "SELECT 1").await, "1");
+    drop((gone, gone2));
+    schema_dropped(&mut db.root, &schema).await;
+    schema_dropped(&mut db.root, &schema2).await;
 }

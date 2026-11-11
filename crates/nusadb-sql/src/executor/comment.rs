@@ -502,7 +502,10 @@ fn resolve(
                 || name.clone(),
                 |s| crate::analyzer::qualified_display(s, name),
             );
-            let mut owners = index_owners(engine, txn, schema.as_deref(), name)?;
+            let mut owners = match schema {
+                Some(schema) => index_owners(engine, txn, Some(schema), name)?,
+                None => index_owners_by_bare_name(engine, txn, name)?.unwrap_or_default(),
+            };
             if owners.len() > 1 {
                 return Err(Error::InvalidStatement(format!(
                     "index name \"{name}\" is ambiguous; qualify it with its schema"
@@ -774,6 +777,31 @@ pub(super) fn index_owners(
         }
     }
     Ok(owners)
+}
+
+/// [`index_owners`] of the index a statement names by the bare `name`, or `None` when the name
+/// reaches no index there. Index names are kept in one list for every schema, but a bare name finds
+/// one of another session's temporary tables only as through the `search_path` (see
+/// [`reached_by_bare_name`](super::temp_schemas::reached_by_bare_name)).
+///
+/// # Errors
+/// As [`index_owners`], and as [`check_pinned`](super::temp_schemas::check_pinned).
+pub(super) fn index_owners_by_bare_name(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Option<Vec<(String, String)>>, Error> {
+    let found = index_owners(engine, txn, None, name)?;
+    let mut owners = Vec::with_capacity(found.len());
+    let mut passed_over = false;
+    for (schema, table) in found {
+        if super::temp_schemas::reached_by_bare_name(engine, txn, &schema)? {
+            owners.push((schema, table));
+        } else {
+            passed_over = true;
+        }
+    }
+    Ok((!owners.is_empty() || !passed_over).then_some(owners))
 }
 
 /// The drop of an object: remove its comment, under the same key lock a comment on it takes, so

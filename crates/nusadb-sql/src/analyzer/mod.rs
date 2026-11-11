@@ -741,16 +741,24 @@ fn pad_fixed_char_output(plan: &mut SelectPlan) {
 }
 
 /// Analyze a parsed [`ast::Statement`] into a typed [`LogicalPlan`].
-#[allow(
-    clippy::too_many_lines,
-    reason = "flat one-arm-per-statement dispatch; length tracks the statement set, not complexity"
-)]
 pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     // Pin the session time zone before any expression is analyzed: constant evaluation during
     // analysis/planning (and the executor after it, which re-pins the same value) must interpret
     // and render zone-dependent temporal values in the SAME zone, or a folded constant would
     // disagree with its per-row evaluation.
     crate::executor::pin_statement_timezone(catalog.session_timezone().as_deref());
+    // What the statement does with another session's temporary objects decides what a superuser is
+    // refused there, while it is analyzed and while it runs.
+    let access = crate::executor::temp_schemas::statement_access(&stmt);
+    crate::executor::temp_schemas::with_access(access, || analyze_statement(stmt, catalog))
+}
+
+/// [`analyze`], once the statement's access is set.
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat one-arm-per-statement dispatch; length tracks the statement set, not complexity"
+)]
+fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     let mut stmt = stmt;
     // The prepared-transaction view is the engine's live state, read into the query here.
     crate::two_phase::rewrite_view(&mut stmt, catalog)?;

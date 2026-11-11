@@ -2038,7 +2038,7 @@ fn resolve_parent_table(
     txn: TxnId,
 ) -> Result<TableSchema, Error> {
     let parent = resolve_parent_table_named(child_schema, parent, engine, txn)?;
-    super::temp_schemas::check_pinned(engine, txn, &parent.schema)?;
+    super::temp_schemas::check_reference_target(engine, txn, child_schema, &parent.schema)?;
     Ok(parent)
 }
 
@@ -3198,7 +3198,16 @@ pub(super) fn run_drop_index(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     // The table the index is on, whose comments are re-checked once the index is gone.
-    let owners = super::comment::index_owners(engine, txn, None, &plan.name)?;
+    let owners = super::comment::index_owners_by_bare_name(engine, txn, &plan.name)?;
+    let Some(owners) = owners else {
+        if plan.if_exists {
+            crate::notice::skipped_missing(&format!("index \"{}\"", plan.name));
+            return Ok(ExecutionResult::IndexDropped);
+        }
+        return Err(Error::IndexNotFound {
+            name: plan.name.clone(),
+        });
+    };
     for (schema, name) in &owners {
         super::temp_schemas::check_pinned(engine, txn, schema)?;
         super::ownership::require_relation(engine, txn, schema, name, "drop an index on")?;
@@ -3470,7 +3479,7 @@ pub(super) fn run_alter_table(
             old,
         } => {
             let to = format!("{schema}.{name}");
-            super::require_relation_name_free(engine, txn, &schema, &name, super::Relation::Table)?;
+            super::require_renamed_name_free(engine, txn, &schema, &name)?;
             refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             // Ownership and grants (table- and column-level): without this the renamed table
@@ -4690,6 +4699,14 @@ pub(super) fn run_analyze(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    // Another session's temporary table is its own to analyze: a superuser who names one is not
+    // refused, and its rows are not read.
+    if super::temp_schemas::is_other_sessions_pinned(engine, &plan.table.schema) {
+        return Ok(ExecutionResult::Analyzed {
+            table: plan.table.name,
+            columns: 0,
+        });
+    }
     let rows = scan_table(&plan.table, engine, txn)?;
     let mut columns = Vec::with_capacity(plan.columns.len());
     for &index in &plan.columns {

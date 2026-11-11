@@ -451,14 +451,17 @@ pub fn reindex_each_table(
         session_ctx::set_session_user_with_settings(user, settings);
     }
     let txn = engine.begin(IsolationLevel::default())?;
-    let listed = reindex_tables(target, engine, txn).and_then(|tables| {
-        let mut owned = Vec::with_capacity(tables.len());
-        for (table, _) in tables {
-            if owns(engine, txn, &table)? {
-                owned.push(table);
+    let access = super::temp_schemas::reindex_access(target);
+    let listed = super::temp_schemas::with_access(access, || {
+        reindex_tables(target, engine, txn).and_then(|tables| {
+            let mut owned = Vec::with_capacity(tables.len());
+            for (table, _) in tables {
+                if owns(engine, txn, &table)? {
+                    owned.push(table);
+                }
             }
-        }
-        Ok(owned)
+            Ok(owned)
+        })
     });
     let _ = super::deferred::rollback(engine, txn);
     for table in listed? {
