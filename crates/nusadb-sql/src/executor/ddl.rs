@@ -16,14 +16,24 @@ pub(super) fn run_show_tables(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    let rows = engine
-        .list_tables_as_of(txn)?
+    let own = super::session_ctx::current_temp_schema();
+    let mut names: Vec<String> = engine
+        .list_tables_qualified_as_of(txn)?
         .into_iter()
         // Hide the engine's own catalogs, matching `information_schema.tables`. This listing had no
         // such filter, so any feature whose catalog had been created — a policy, a view, a trigger —
         // already leaked its `nusadb_*` table here; the ownership catalog, which exists as soon as
-        // any table does, only made it unconditional.
-        .filter(|name| !name.starts_with(crate::SYSTEM_TABLE_PREFIX))
+        // any table does, only made it unconditional. Another session's temporary tables are
+        // hidden too, as `information_schema` hides them.
+        .filter(|(schema, name)| {
+            !name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+                && !super::temp_schemas::is_other_sessions(engine, schema, own.as_deref())
+        })
+        .map(|(_, name)| name)
+        .collect();
+    names.sort();
+    let rows = names
+        .into_iter()
         .map(|name| vec![ast::Value::Text(name)])
         .collect();
     Ok(ExecutionResult::Rows {

@@ -936,3 +936,62 @@ async fn a_role_with_a_live_session_can_be_dropped_once_its_temporary_objects_ar
     schema_dropped(&mut db.root, &schema).await;
     schema_dropped(&mut db.root, &schema2).await;
 }
+
+/// `information_schema.sequences` and `information_schema.views` report the schema each object
+/// was made in, so another session's temporary sequences and views are hidden like its tables;
+/// `SHOW TABLES` hides them too. `current_schema()` names the first schema of the path the session
+/// may use.
+#[tokio::test]
+async fn listings_and_current_schema_leave_out_another_sessions_temporary_schema() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "CREATE SEQUENCE app.counter").await;
+    ok(&mut db.root, "CREATE VIEW app.shown AS SELECT 1 AS a").await;
+    let mut own = open(&db.engine, ROOT).await;
+    ok(&mut own, "CREATE TEMP TABLE tsr (id SERIAL, b INT)").await;
+    let schema = temp_schema(&mut own).await;
+    ok(
+        &mut own,
+        &format!("CREATE VIEW {schema}.tv AS SELECT 1 AS a"),
+    )
+    .await;
+    let sequences = "SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences \
+                     ORDER BY 1";
+    let views = "SELECT table_schema || '.' || table_name FROM information_schema.views ORDER BY 1";
+    let rows = |rows: Vec<Vec<Option<String>>>| -> Vec<String> {
+        rows.into_iter()
+            .map(|row| row[0].clone().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        rows(ok(&mut own, sequences).await),
+        vec!["app.counter".to_owned(), format!("{schema}.tsr_id_seq")]
+    );
+    assert_eq!(
+        rows(ok(&mut own, views).await),
+        vec!["app.shown".to_owned(), format!("{schema}.tv")]
+    );
+    let mut second = open(&db.engine, "owner").await;
+    let mut root = open(&db.engine, ROOT).await;
+    ok(&mut root, "GRANT USAGE ON SEQUENCE app.counter TO owner").await;
+    for conn in [&mut second, &mut root] {
+        assert_eq!(
+            rows(ok(conn, sequences).await),
+            vec!["app.counter".to_owned()]
+        );
+        assert!(!rows(ok(conn, views).await).contains(&format!("{schema}.tv")));
+        for path in ["public", &format!("{schema}, public")] {
+            ok(conn, &format!("SET search_path = {path}")).await;
+            assert!(!rows(ok(conn, "SHOW TABLES").await).contains(&"tsr".to_owned()));
+        }
+    }
+    assert!(rows(ok(&mut own, "SHOW TABLES").await).contains(&"tsr".to_owned()));
+    // The path a role that is not a superuser may use passes over the other session's schema; a
+    // superuser's does not.
+    assert_eq!(one(&mut second, "SELECT current_schema()").await, "public");
+    assert_eq!(one(&mut root, "SELECT current_schema()").await, schema);
+    ok(&mut second, &format!("SET search_path = {schema}")).await;
+    assert_eq!(one(&mut second, "SELECT current_schema()").await, "public");
+    ok(&mut own, &format!("SET search_path = {schema}, app")).await;
+    assert_eq!(one(&mut own, "SELECT current_schema()").await, schema);
+}

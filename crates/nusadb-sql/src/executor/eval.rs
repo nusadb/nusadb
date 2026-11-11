@@ -98,6 +98,17 @@ pub(crate) fn exec_txn() -> Option<TxnId> {
     EXEC_CONTEXT.with(Cell::get).map(|ctx| ctx.txn)
 }
 
+/// Run `work` with the engine + transaction of the statement executing on this thread, as pinned
+/// by [`bind_exec_context`], or return `None` outside statement execution.
+pub(crate) fn with_exec_context<R>(work: impl FnOnce(&dyn StorageEngine, TxnId) -> R) -> Option<R> {
+    let ctx = EXEC_CONTEXT.with(Cell::get)?;
+    // SAFETY: the pointer was stashed by `bind_exec_context`, whose guard is still alive while the
+    // context is pinned (it restores the previous one on drop), so the engine it points to is
+    // borrowed and alive for this call, which ends before that guard does.
+    let engine = unsafe { &*ctx.engine };
+    Some(work(engine, ctx.txn))
+}
+
 /// Restores the execution context pinned by [`bind_exec_context`] on drop.
 pub(crate) struct ExecContextGuard(Option<ExecContext>);
 
@@ -656,7 +667,7 @@ fn eval_scalar_function(
             return Ok(Text(super::session_ctx::current_database()));
         },
         F::CurrentSchema => {
-            return Ok(Text(super::session_ctx::current_schema()));
+            return Ok(Text(super::temp_schemas::current_schema_pinned()));
         },
         // UUID generator: a fresh random v4 UUID per call. Entropy comes from the OS
         // CSPRNG (`getrandom`), deliberately *not* the seedable `RANDOM()` PRNG (`super::rng`), so

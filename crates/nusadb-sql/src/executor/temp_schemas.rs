@@ -409,6 +409,31 @@ pub(super) fn reached_by_bare_name(
     )
 }
 
+/// What `CURRENT_SCHEMA()` reports for the statement on this thread: the first schema of its path
+/// it may use. A role that is not a superuser passes over another session's temporary schema, as
+/// its `search_path` does.
+pub(super) fn current_schema_pinned() -> String {
+    let schema = super::session_ctx::current_schema();
+    if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return schema;
+    }
+    super::eval::with_exec_context(|engine, txn| {
+        if !is_other_sessions_pinned(engine, &schema)
+            || pinned_superuser(engine, txn).unwrap_or(false)
+        {
+            return schema.clone();
+        }
+        let path =
+            crate::search_path_schemas(super::session_ctx::setting("search_path").as_deref());
+        let own = super::session_ctx::current_temp_schema();
+        visible_search_path(engine, path, own.as_deref(), || false)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
+    })
+    .unwrap_or(schema)
+}
+
 /// [`check_pinned`] for a catalog key: `schema.name`, or a bare name of the default schema.
 ///
 /// # Errors

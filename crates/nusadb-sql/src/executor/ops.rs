@@ -3803,6 +3803,9 @@ fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
     let kind = crate::ast::ObjectKind::Sequence;
     let privileges = crate::ast::Privilege::all_for(kind);
+    // A sequence of a schema other than the default one is keyed `schema.name`: the view reports
+    // the schema it was made in and the name within it.
+    let attributed = super::object_schema::load(engine, txn)?;
     for def in super::seqcatalog::list(engine, txn)? {
         // A sequence is listed for a role with some privilege on it.
         let mut visible = false;
@@ -3812,10 +3815,12 @@ fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
         if !visible {
             continue;
         }
+        let (schema, name) =
+            split_object_key(&attributed, super::object_schema::SEQUENCE, &def.name);
         rows.push(vec![
             ast::Value::Text("nusadb".to_owned()),
-            ast::Value::Text("public".to_owned()),
-            ast::Value::Text(def.name),
+            ast::Value::Text(schema),
+            ast::Value::Text(name),
             ast::Value::Text("bigint".to_owned()),
             ast::Value::Int(64),
             ast::Value::Int(2),
@@ -4231,21 +4236,46 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
     let mut rows = Vec::new();
     // Non-materialized views are stored in the `nusadb_views` catalog table; scan it directly.
     if let Some(cat) = engine.lookup_table(super::VIEW_CATALOG)? {
+        let attributed = super::object_schema::load(engine, txn)?;
         let schema = [nusadb_core::ColumnType::Text, nusadb_core::ColumnType::Text];
         let mut scan = engine.scan(txn, cat.id)?;
         while let Some((_, bytes)) = scan.try_next()? {
             let row = super::row::decode(&bytes, &schema)?;
             if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice() {
+                let (view_schema, name) =
+                    split_object_key(&attributed, super::object_schema::VIEW, n);
                 rows.push(vec![
                     ast::Value::Text("nusadb".to_owned()),
-                    ast::Value::Text("public".to_owned()),
-                    ast::Value::Text(n.clone()),
+                    ast::Value::Text(view_schema),
+                    ast::Value::Text(name),
                     ast::Value::Text(def.clone()),
                 ]);
             }
         }
     }
     Ok(rows)
+}
+
+/// The schema and the name within it of the view or sequence (`kind`) keyed `key`.
+///
+/// A key without a dot is the default schema's. A dotted key names its schema before the first
+/// dot, when that is the schema it was recorded in; a dotted key of the default schema (a name
+/// that holds a dot), or one an earlier release filed without a record, is reported whole under
+/// the default schema, as before.
+fn split_object_key(
+    attributed: &std::collections::HashMap<(String, String), String>,
+    kind: &str,
+    key: &str,
+) -> (String, String) {
+    match (
+        super::object_schema::schema_of(attributed, kind, key),
+        key.split_once('.'),
+    ) {
+        (Some(schema), Some((prefix, name))) if schema == prefix => {
+            (schema.to_owned(), name.to_owned())
+        },
+        _ => (nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned()),
+    }
 }
 
 /// A last-resort backstop on recursive-CTE rounds, for the case where the work-memory budget is
