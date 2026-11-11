@@ -333,7 +333,7 @@ fn ensure_function_catalog(
         name: FUNCTION_CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Remove the named function's row, returning whether one was deleted.

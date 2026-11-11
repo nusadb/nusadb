@@ -5445,3 +5445,27 @@ fn a_sequence_no_catalog_names_is_recorded_from_the_engines_list() {
     assert!(!crate::rbac::is_legacy_sequence(&engine, txn, "later_s").unwrap());
     engine.commit(txn).unwrap();
 }
+
+/// A catalog another transaction made after this one looked for it is a conflict the statement can
+/// retry (`40001`), not an internal error: two first statements of a fresh database both make the
+/// catalogs they need.
+#[test]
+fn a_catalog_made_meanwhile_by_another_transaction_is_a_retryable_conflict() {
+    let engine = nusadb_btree::BtreeEngine::new();
+    let def = nusadb_core::engine::TableDef {
+        schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+        name: "nusadb_probe_catalog".to_owned(),
+        columns: vec![nusadb_core::engine::ColumnDef {
+            name: "a".to_owned(),
+            ty: nusadb_core::engine::ColumnType::Text,
+            nullable: false,
+        }],
+    };
+    let first = engine.begin(IsolationLevel::default()).unwrap();
+    super::create_catalog_table(&engine, first, &def).unwrap();
+    engine.commit(first).unwrap();
+    let second = engine.begin(IsolationLevel::default()).unwrap();
+    let err = super::create_catalog_table(&engine, second, &def).unwrap_err();
+    assert_eq!(err.sqlstate(), "40001", "{err}");
+    engine.rollback(second).unwrap();
+}

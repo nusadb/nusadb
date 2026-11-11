@@ -238,7 +238,7 @@ fn ensure_procedure_catalog(
         name: PROCEDURE_CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// A decoded procedure-catalog row.

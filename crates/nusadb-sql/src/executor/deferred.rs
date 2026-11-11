@@ -891,7 +891,7 @@ fn ensure_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<TableId, Err
         name: DEFERRAL_CATALOG.to_owned(),
         columns,
     };
-    let id = engine.create_table(txn, &def)?;
+    let id = crate::executor::create_catalog_table(engine, txn, &def)?;
     let index = nusadb_core::engine::IndexDef {
         name: TABLE_INDEX.to_owned(),
         table: id,

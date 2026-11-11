@@ -273,7 +273,7 @@ impl Catalog {
             name: COMMENT_CATALOG.to_owned(),
             columns,
         };
-        let table = engine.create_table(txn, &def)?;
+        let table = crate::executor::create_catalog_table(engine, txn, &def)?;
         let index_def = nusadb_core::engine::IndexDef {
             name: OWNER_INDEX.to_owned(),
             table,

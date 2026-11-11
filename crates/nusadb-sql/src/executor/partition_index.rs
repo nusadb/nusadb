@@ -93,7 +93,7 @@ fn ensure_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core:
             })
             .collect(),
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Every link row as `(address, index, parent index)`.

@@ -151,7 +151,7 @@ fn ensure_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core:
         name: CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Record the `ON DELETE SET` column list of the foreign key `name` at its creation: a key with a

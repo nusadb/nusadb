@@ -326,7 +326,7 @@ fn ensure_default_catalog(
         name: DEFAULT_CATALOG.to_owned(),
         columns,
     };
-    let id = engine.create_table(txn, &def)?;
+    let id = crate::executor::create_catalog_table(engine, txn, &def)?;
     // A catalog this build creates never holds a misfiled default, so mark it as already repaired.
     engine.insert(txn, id, &marker_row()?)?;
     Ok(id)

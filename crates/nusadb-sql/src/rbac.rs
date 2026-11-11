@@ -244,7 +244,7 @@ fn ensure_catalog(
             })
             .collect(),
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Create the role catalog if absent.

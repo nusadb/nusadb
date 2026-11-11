@@ -44,7 +44,7 @@ fn ensure_ivm_catalog(
         name: IVM_CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Record that materialized view `name` is incrementally maintainable over `base_table`.

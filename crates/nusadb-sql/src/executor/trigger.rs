@@ -392,7 +392,7 @@ fn ensure_trigger_catalog(
         name: TRIGGER_CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Upgrade a legacy seven-column trigger catalog: rewrite every row at the eight-column width

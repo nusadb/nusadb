@@ -228,7 +228,8 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
                     nullable: false,
                 })
                 .collect();
-            engine.create_table(
+            crate::executor::create_catalog_table(
+                engine,
                 txn,
                 &TableDef {
                     schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),

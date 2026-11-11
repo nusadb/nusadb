@@ -4374,7 +4374,7 @@ fn ensure_view_catalog(
             },
         ],
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Persist (or replace) a view's defining SQL in `catalog`.
@@ -5320,7 +5320,7 @@ fn ensure_rls_catalog(
             },
         ],
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Remove `schema.table`'s RLS marker, returning whether one was present.
@@ -5521,7 +5521,7 @@ fn ensure_policy_catalog(
         name: POLICY_CATALOG.to_owned(),
         columns,
     };
-    Ok(engine.create_table(txn, &def)?)
+    crate::executor::create_catalog_table(engine, txn, &def)
 }
 
 /// Remove the `(schema, table, name)` policy row, returning whether one was present.
@@ -6546,6 +6546,31 @@ fn lock_schema(
     schema.hash(&mut hasher);
     engine.lock_key(txn, SCHEMA_LOCK_SPACE, hasher.finish(), mode)?;
     Ok(())
+}
+
+/// Create a catalog table the SQL layer keeps (made the first time it is needed).
+///
+/// Two transactions that both find it missing may both try to make it; the one that comes second
+/// finds it made and is refused with `40001`, so it can be retried and then sees the catalog,
+/// rather than failing with an internal error.
+///
+/// # Errors
+/// `40001` when another transaction made the catalog first; propagates storage errors.
+pub(crate) fn create_catalog_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    def: &nusadb_core::engine::TableDef,
+) -> Result<nusadb_core::TableId, Error> {
+    match engine.create_table(txn, def) {
+        Err(nusadb_core::Error::TableExists { .. }) => Err(Error::Coded {
+            message: format!(
+                "catalog \"{}\" was created by a concurrent transaction",
+                def.name
+            ),
+            sqlstate: "40001",
+        }),
+        other => Ok(other?),
+    }
 }
 
 /// Hold `schema` for an object `txn` creates in it, until `txn` ends, and require the schema to
