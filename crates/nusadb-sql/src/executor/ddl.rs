@@ -2429,6 +2429,16 @@ pub(super) fn run_create_schema(
     // `IF NOT EXISTS` makes a pre-existing schema a no-op; otherwise a duplicate is refused. The
     // default schema always exists.
     if plan.name == nusadb_core::PUBLIC_SCHEMA || engine.lookup_schema(&plan.name)?.is_some() {
+        // A schema another transaction is still creating or dropping holds its name exclusively,
+        // and may yet roll back: that is a conflict to retry (`40001`), not a schema that exists.
+        if plan.name != nusadb_core::PUBLIC_SCHEMA {
+            super::lock_schema(
+                engine,
+                txn,
+                &plan.name,
+                nusadb_core::engine::RowLockMode::Shared,
+            )?;
+        }
         if plan.if_not_exists {
             crate::notice::skipped_existing("42P06", &format!("schema \"{}\"", plan.name));
             return Ok(ExecutionResult::SchemaCreated);

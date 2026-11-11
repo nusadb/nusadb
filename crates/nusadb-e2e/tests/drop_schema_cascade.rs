@@ -978,3 +978,25 @@ async fn a_users_schema_named_like_a_temporary_schema_is_left_alone() {
     let reserved = nusadb_sql::reserved_prefix_schemas(&*engine).unwrap();
     assert!(names.iter().all(|name| reserved.contains(name)));
 }
+
+/// A `CREATE SCHEMA` while another transaction is still creating the schema is a conflict to retry
+/// (`40001`), not a schema that exists: the first may yet roll back, and then the name is free.
+#[tokio::test]
+async fn create_schema_while_another_creates_it_is_a_conflict() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _ha) = open(&engine).await;
+    let (mut b, _hb) = open(&engine).await;
+    ok(&mut a, &["BEGIN", "CREATE SCHEMA s"]).await;
+    assert_eq!(q(&mut b, "CREATE SCHEMA s").await, ["E:40001"]);
+    assert_eq!(
+        q(&mut b, "CREATE SCHEMA IF NOT EXISTS s").await,
+        ["E:40001"]
+    );
+    ok(&mut a, &["ROLLBACK"]).await;
+    ok(&mut b, &["CREATE SCHEMA s"]).await;
+    ok(&mut a, &["BEGIN", "CREATE SCHEMA t"]).await;
+    assert_eq!(q(&mut b, "CREATE SCHEMA t").await, ["E:40001"]);
+    ok(&mut a, &["COMMIT"]).await;
+    assert_eq!(q(&mut b, "CREATE SCHEMA t").await, ["E:42P06"]);
+    ok(&mut b, &["CREATE SCHEMA IF NOT EXISTS t"]).await;
+}
