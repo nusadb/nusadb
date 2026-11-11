@@ -81,6 +81,8 @@ const STATEMENTS: &[&str] = &[
     "CREATE VIEW v AS SELECT a FROM {t}",
     "CREATE TABLE copied AS SELECT a FROM {t}",
     "CREATE TABLE refers (a INT REFERENCES {t} (a))",
+    "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY",
+    "COMMENT ON COLUMN {t}.a IS 'x'",
 ];
 
 /// Every statement of [`STATEMENTS`], run by `other` on the table `ta` of the session `own`, over
@@ -142,12 +144,29 @@ async fn no_other_session_reaches_a_temporary_table() {
             format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO alice"),
             format!("COMMENT ON SCHEMA {schema} IS 'x'"),
             format!("REINDEX SCHEMA {schema}"),
+            format!("ALTER SCHEMA {schema} OWNER TO alice"),
         ] {
             refused(conn, &sql, code).await;
         }
     }
+    // A create there: the non-superuser is refused as for any use of the schema, the superuser
+    // for creating in another session's temporary schema.
+    for (conn, code) in [(&mut second, DENIED), (&mut root, "42P16")] {
+        refused(
+            conn,
+            &format!("CREATE TABLE IF NOT EXISTS {schema}.made (a INT)"),
+            code,
+        )
+        .await;
+    }
     ok(&mut db.owner, "INSERT INTO ts (a) VALUES (1)").await;
     assert_eq!(one(&mut db.owner, "SELECT max(id) FROM ts").await, "1");
+    // A rebuild of every table passes over the session's temporary table, so the lock its open
+    // write holds does not refuse it.
+    ok(&mut db.owner, "BEGIN").await;
+    ok(&mut db.owner, "INSERT INTO ts (a) VALUES (0)").await;
+    ok(&mut root, "REINDEX DATABASE").await;
+    ok(&mut db.owner, "ROLLBACK").await;
 }
 
 /// Through `search_path`, a role that is not a superuser passes over another session's temporary
@@ -180,6 +199,7 @@ async fn search_path_passes_over_another_sessions_temporary_schema() {
             }
         }
         refused(conn, "COPY ta TO STDOUT", copy).await;
+        refused(conn, "REINDEX TABLE ta", "42P01").await;
     }
     assert_eq!(one(&mut db.owner, "SELECT count(*) FROM ta").await, "0");
 }
