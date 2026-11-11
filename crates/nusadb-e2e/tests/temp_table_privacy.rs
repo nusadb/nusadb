@@ -700,6 +700,17 @@ async fn a_superusers_lock_holds_and_the_rows_stay_refused() {
     refused(&mut own, "INSERT INTO ta VALUES (2)", "40001").await;
     ok(&mut root, "COMMIT").await;
     ok(&mut own, "INSERT INTO ta VALUES (2)").await;
+    // `ANALYZE` passes over the rows: it takes no statistics of the table, its owner does.
+    ok(&mut root, &format!("ANALYZE {schema}.ta")).await;
+    let id = db
+        .engine
+        .lookup_table_in(&schema, "ta")
+        .unwrap()
+        .unwrap()
+        .id;
+    assert!(db.engine.table_stats(id).unwrap().is_none());
+    ok(&mut own, "ANALYZE ta").await;
+    assert!(db.engine.table_stats(id).unwrap().is_some());
     ok(&mut own, "CREATE TEMP TABLE tk (id SERIAL PRIMARY KEY)").await;
     for (sql, code) in [
         (
