@@ -502,3 +502,37 @@ async fn views_sequences_and_indexes_of_a_temporary_schema_stay_with_it() {
     ok(&mut own, &format!("DROP VIEW {schema}.tv")).await;
     ok(&mut own, &format!("DROP SEQUENCE {schema}.tq")).await;
 }
+
+/// A routine body or a `DO` block another session runs reaches nothing in a session's temporary
+/// schema either: the body is resolved as the session running it.
+#[tokio::test]
+async fn a_routine_body_does_not_reach_another_sessions_temporary_table() {
+    let db = Db::new().await;
+    let mut own = open(&db.engine, ROOT).await;
+    ok(&mut own, "CREATE TEMP TABLE ta (a INT)").await;
+    ok(&mut own, "INSERT INTO ta VALUES (1)").await;
+    let schema = temp_schema(&mut own).await;
+    ok(
+        &mut own,
+        &format!(
+            "CREATE FUNCTION peek() RETURNS BIGINT AS $$ BEGIN RETURN (SELECT count(*) FROM \
+             {schema}.ta); END $$ LANGUAGE nusascript"
+        ),
+    )
+    .await;
+    assert_eq!(one(&mut own, "SELECT peek()").await, "1");
+    let mut other = open(&db.engine, ROOT).await;
+    for extended in [false, true] {
+        for sql in [
+            "SELECT peek()".to_owned(),
+            format!("DO $$ BEGIN DELETE FROM {schema}.ta; END $$"),
+        ] {
+            assert_eq!(
+                run_as(&mut other, &sql, extended).await.unwrap_err(),
+                OTHER_SESSION,
+                "{sql}"
+            );
+        }
+    }
+    assert_eq!(one(&mut own, "SELECT count(*) FROM ta").await, "1");
+}
