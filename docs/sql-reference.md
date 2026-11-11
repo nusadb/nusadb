@@ -777,28 +777,52 @@ CREATE TABLE version (
 
 Temporary tables belong to the session that made them and disappear when the session ends.
 `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` are accepted. They live in the session's temporary
-schema, `nusadb_temp_<n>`, which its first temporary table creates; an unqualified name is looked up
-there before the search path.
+schema, `nusadb_temp_<n>`, which its first temporary table creates; an unqualified name (of a
+table in any statement, including `GRANT`, or of a sequence in `nextval`, `currval` and `setval`)
+is looked up there before the search path. A table the session creates by naming that schema, as
+in `CREATE TABLE nusadb_temp_<n>.t (...)`, is one of its temporary tables too.
 
 ```sql
 CREATE TEMP TABLE scratch (id INT) ON COMMIT DROP;
 ```
 
-No other session can use anything in that schema, whatever its role, and that includes a second
-session of the same role, as a connection pool opens. It is refused whether the statement names the
-schema, reaches it through `search_path`, or runs a view or routine that names it:
+The rows in that schema are the session's alone, whatever the role of another session, and that
+includes a second session of the same role, as a connection pool opens. That holds whether the
+statement names the schema, reaches it through `search_path`, or runs a view or routine that names
+it:
 
-- A role that is not a superuser is refused as for a schema it has no access to (`42501`), and its
-  `search_path` passes over the schema, so a name that is only there is not found (`42P01`; a
-  table-form `COPY` reports a table it does not find to such a role with `42501`, as it does any
-  missing table). A table-form `COPY` passes over the schema for a superuser as well.
-- A superuser is refused with `0A000` (`cannot access temporary tables of other sessions`), for
-  every statement: reads and writes, `COPY`, `ALTER`, `DROP`, `TRUNCATE`, `CREATE INDEX`, `LOCK`,
-  `COMMENT`, `GRANT`, `ANALYZE` and `REINDEX`, and the same for the schema itself (`DROP SCHEMA`,
-  `GRANT ... ON SCHEMA`, `... ALL TABLES IN SCHEMA`). Creating a table, view or sequence there is
-  refused with `42P16`.
-- `information_schema` lists a session's own temporary tables and schema, and nothing of another
-  session's.
+- A role that is not a superuser is refused as for a schema it has no access to (`42501`), for
+  every statement, and its `search_path` passes over the schema, so a name that is only there is
+  not found (`42P01`; a table-form `COPY` reports a table it does not find to such a role with
+  `42501`, as it does any missing table). A table-form `COPY` passes over the schema for a
+  superuser as well. `current_schema()` passes over it the same way, naming the first schema of the
+  path the role may use.
+- A superuser is refused with `0A000` (`cannot access temporary tables of other sessions`) by
+  every statement that reads or writes the rows there or changes how they are stored: queries,
+  `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY`, `EXPLAIN`, `CREATE TABLE ... AS`,
+  `CREATE MATERIALIZED VIEW`, `CREATE INDEX`, `REINDEX TABLE` / `INDEX`, any `ALTER TABLE` other
+  than a rename (`ALTER TABLE ... OWNER TO` included), and `nextval`, `currval`, `setval` and
+  `ALTER SEQUENCE` on a sequence there.
+- A superuser may change what is there in the catalog, as it may for any object: `DROP TABLE`,
+  `DROP VIEW`, `DROP SEQUENCE`, `DROP INDEX`, `DROP SCHEMA ... CASCADE`,
+  `ALTER TABLE ... RENAME [COLUMN]`, `ALTER SCHEMA ... OWNER TO`, `GRANT` and `REVOKE` on the
+  objects, the schema and `ALL TABLES IN SCHEMA`, `COMMENT ON`, `LOCK TABLE`, `ANALYZE` (which
+  leaves another session's tables alone), `REINDEX SCHEMA` (which passes over them), and a view
+  over a table there, which is refused with `0A000` when it is read. An index name is looked up
+  in its schema as through the search path: a superuser finds an index of another session's
+  temporary table by its bare name only when its `search_path` names that schema (`42704`
+  otherwise). Creating a table, view or sequence in the schema is refused with `42P16`, as is a
+  foreign key into one of its tables.
+- The owning session sees such a change at its next statement: a dropped table is not found
+  (`42P01`), a renamed one is found under its new name, and its `ON COMMIT` actions follow the
+  table they were declared for, under whatever name it has, and never act on a later table that
+  takes the old name. After a superuser drops the whole schema, the session's next temporary table
+  makes it again. A role whose live session holds temporary tables cannot be dropped (`2BP01`)
+  until those tables are dropped.
+- A superuser's `DROP`, `ALTER` or `LOCK` of a table another session is using in an open
+  transaction does not wait: it fails with `40001` and can be retried.
+- `information_schema` and `SHOW TABLES` list a session's own temporary tables, views, sequences
+  and schema, and nothing of another session's, for a superuser too.
 
 A temporary table may inherit from a permanent one. Another session's query, `UPDATE`, `DELETE` or
 `TRUNCATE` on the permanent table passes over it and its rows; an `ALTER TABLE` there that would
@@ -1425,7 +1449,10 @@ DROP DATABASE app;
 
 Schema names starting with `nusadb_` are kept for the system, sessions' temporary schemas among
 them: `CREATE SCHEMA` refuses such a name with `42939`, for a superuser too and with `IF NOT EXISTS`
-as well. The prefix is matched as written, so a quoted `"NUSADB_x"` is an ordinary name.
+as well. The prefix is matched as written, so a quoted `"NUSADB_x"` is an ordinary name. A `CREATE
+SCHEMA` (with or without `IF NOT EXISTS`) of a schema another transaction is still creating or
+dropping fails with `40001` and can be retried: until that transaction ends, the schema may yet not
+exist.
 
 `DROP SCHEMA` without `CASCADE` (or with `RESTRICT`) refuses a schema that still holds a table,
 view or sequence, with SQLSTATE `2BP01`. `DROP SCHEMA ... CASCADE` drops each object in the schema
@@ -1503,8 +1530,10 @@ incrementally is refused rather than silently downgraded.
 `NO MAXVALUE`, `START [WITH]`, `RESTART [[WITH] n]`, `CACHE n` (accepted, no effect) and
 `CYCLE` / `NO CYCLE`, validates the merged definition, and `IF EXISTS` makes a missing sequence a
 no-op. The change takes effect at once and a rollback of its transaction does not undo it, although
-`information_schema.sequences` goes back to showing the old definition. `information_schema.sequences` lists every sequence with its bounds (a sequence created on
-an older release appears there after its first `ALTER SEQUENCE`). Sequence functions take the sequence name as a text literal and may only appear where they
+`information_schema.sequences` goes back to showing the old definition. `information_schema.sequences` lists every sequence with its bounds, under the schema
+it was created in and its name there (a sequence created on an older release appears there after
+its first `ALTER SEQUENCE`). The sequence of a `SERIAL` or identity column is dropped with its table;
+`DROP SEQUENCE` on it alone is refused with `2BP01`. Sequence functions take the sequence name as a text literal and may only appear where they
 are evaluated exactly once: a `SELECT` without `FROM` or a `VALUES` row. A column `DEFAULT
 nextval('s')` is accepted when the table is created, but a row that takes that default is refused
 with `0A000`; use a `SERIAL` or identity column instead.
@@ -1553,8 +1582,8 @@ trigger, sequence, type or domain, `42883` for a function or procedure and `3F00
 has one comment: `COMMENT ON TABLE` and `COMMENT ON MATERIALIZED VIEW` write the same one.
 
 Commenting on an object needs its owner or a superuser, the same rule as dropping it (see
-[Access control](#access-control)). A column, constraint, index or trigger follows its table. Nobody
-comments on another session's temporary objects.
+[Access control](#access-control)). A column, constraint, index or trigger follows its table. Only a
+superuser comments on another session's temporary objects.
 
 Function and procedure names are unique, so the name alone identifies one. An argument list, when
 given, must have as many entries as the routine has parameters (a procedure may be named by its
@@ -2647,7 +2676,7 @@ the connection that issues it; see [deployment](deployment.md#checkpoints-backup
 ## Introspection
 
 ```sql
-SHOW TABLES;                          -- tables visible through search_path
+SHOW TABLES;                          -- table names, without other sessions' temporary tables
 SHOW COLUMNS FROM customers;          -- column, type
 DESCRIBE customers;                   -- same as SHOW COLUMNS
 

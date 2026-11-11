@@ -1101,11 +1101,20 @@ the tables out first, as above, if the directory may ever go back to an earlier 
 
 **Temporary tables of other sessions.** Earlier releases let a second session of the same role, or a
 superuser, read and change another session's temporary tables by naming its `nusadb_temp_<n>`
-schema. This release refuses that (see the temporary tables part of the SQL reference). It also
+schema. This release refuses that; a superuser may still drop or rename them, grant or comment on
+them, as on any object (see the temporary tables part of the SQL reference). It also
 refuses two things earlier releases accepted: a foreign key from a temporary table to a permanent
 one (`42P16`), and a temporary partition of a permanent table (`42809`). Temporary tables do not
 outlive their session, so nothing on disk changes; an application that made either of these must
 use a permanent table, or temporary tables on both sides.
+
+**Sequences and schemas.** `information_schema.sequences` and `information_schema.views` report
+each object under the schema it was created in and its name there; earlier releases reported every
+one under `public`, with a sequence of another schema named `schema.name`. `DROP SEQUENCE` of the
+sequence a `SERIAL` or identity column draws from is refused with `2BP01`, where earlier releases
+dropped it and left the column failing every insert; the sequence goes with its table. A
+`CREATE SCHEMA` of a schema another transaction has not finished creating fails with `40001`
+instead of `42P06`.
 
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
