@@ -6076,7 +6076,12 @@ impl Catalog for EngineCatalog<'_> {
     }
 
     fn search_path(&self) -> Vec<String> {
-        self.search_path.clone()
+        nusadb_sql::executor::temp_schemas::visible_search_path(
+            self.engine,
+            self.search_path.clone(),
+            self.temp_schema.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn temp_schema(&self) -> Option<String> {
@@ -6088,9 +6093,13 @@ impl Catalog for EngineCatalog<'_> {
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, nusadb_sql::Error> {
-        self.engine
-            .lookup_table_as_of(self.txn, name)
-            .map_err(Into::into)
+        nusadb_sql::executor::temp_schemas::catalog_lookup_table(
+            self.engine,
+            self.txn,
+            name,
+            self.temp_schema.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn lookup_table_in(
@@ -6098,9 +6107,14 @@ impl Catalog for EngineCatalog<'_> {
         schema: &str,
         name: &str,
     ) -> Result<Option<TableSchema>, nusadb_sql::Error> {
-        self.engine
-            .lookup_table_as_of_in(self.txn, schema, name)
-            .map_err(Into::into)
+        nusadb_sql::executor::temp_schemas::catalog_lookup_table_in(
+            self.engine,
+            self.txn,
+            schema,
+            name,
+            self.temp_schema.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn list_indexes(&self, name: &str) -> Result<Vec<IndexInfo>, nusadb_sql::Error> {
@@ -6185,7 +6199,12 @@ impl Catalog for EngineCatalog<'_> {
 
     fn inheritance_descendants(&self, table: &str) -> Result<Vec<String>, nusadb_sql::Error> {
         // A query on a parent expands to a union over it and these descendants.
-        nusadb_sql::inheritance_descendants(self.engine, self.txn, table)
+        nusadb_sql::session_inheritance_descendants(
+            self.engine,
+            self.txn,
+            table,
+            self.temp_schema.as_deref(),
+        )
     }
 
     fn partition_key_columns(&self, table: &str) -> Result<Option<Vec<String>>, nusadb_sql::Error> {
@@ -7582,12 +7601,16 @@ mod teardown_tests {
         );
         hold_row_lock(&mut a, &mut b).await;
         assert!(run(&mut a, "INSERT INTO scratch VALUES (1)").await.is_ok());
-        let temp_schemas = "SELECT count(*) FROM information_schema.schemata \
-                            WHERE schema_name LIKE 'nusadb_temp_%'";
-        assert_eq!(
-            run(&mut b, temp_schemas).await,
-            Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
-        );
+        // Another session does not see the temporary schema, so it is looked for in the engine.
+        let temp_schemas = || {
+            engine
+                .list_schemas()
+                .unwrap()
+                .into_iter()
+                .filter(|(_, name)| name.starts_with("nusadb_temp_"))
+                .count()
+        };
+        assert_eq!(temp_schemas(), 1);
 
         let task_panic = format!("SELECT 1 AS {}", fault::PANIC_IN_TASK);
         assert_eq!(run(&mut a, &task_panic).await, Reply::Closed);
@@ -7608,11 +7631,15 @@ mod teardown_tests {
             lock_taken,
             "the advisory lock outlived the session"
         );
-        let no_temp_schema =
-            Reply::Done("SELECT 1".to_owned(), vec!["0".to_owned()], TxnStatus::Idle);
+        for _ in 0..500 {
+            if temp_schemas() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
-            eventually_eq(&mut b, temp_schemas, &no_temp_schema).await,
-            no_temp_schema,
+            temp_schemas(),
+            0,
             "the temporary schema outlived the session"
         );
     }

@@ -194,6 +194,7 @@ pub(super) fn require_use(
     if super::session_ctx::sequence_checked(txn, name, using.bit()) {
         return Ok(());
     }
+    super::temp_schemas::check_key_pinned(engine, txn, name)?;
     let user = super::session_ctx::current_user();
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
     let (first, second) = using.privileges();

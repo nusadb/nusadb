@@ -121,19 +121,20 @@ pub(super) fn run_create_table(
             name: crate::analyzer::qualified_display(&plan.schema, &plan.table),
         });
     }
+    // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
+    // created lazily on the first temp CREATE and reused by later ones. It is made before the name
+    // is checked (by `IF NOT EXISTS` too), held as `CREATE SCHEMA` holds a schema it makes, so the
+    // checks below find it as they find any other schema. Only mint it when absent: a second
+    // `CREATE TEMP TABLE` in the same session must not fail on "schema already exists".
+    if plan.temporary && engine.lookup_schema(&plan.schema)?.is_none() {
+        super::claim_schema_exclusively(engine, txn, &plan.schema)?;
+        engine.create_temp_schema(txn, &plan.schema)?;
+        super::temp_schemas::note_made(engine, &plan.schema);
+    }
     // A view, a sequence or an index of the name holds it as surely as a table does.
     if plan.if_not_exists && super::relation_name_held(engine, txn, &plan.schema, &plan.table)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.table));
         return Ok(ExecutionResult::Created(nusadb_core::TableId(0)));
-    }
-    // A temporary table lives in the session's non-durable temp schema (`nusadb_temp_<id>`), which is
-    // created lazily on the first temp CREATE and reused by later ones. It is made before the name
-    // is checked, held as `CREATE SCHEMA` holds a schema it makes, so the check below finds it as it
-    // finds any other schema. Only mint it when absent: a second `CREATE TEMP TABLE` in the same
-    // session must not fail on "schema already exists".
-    if plan.temporary && engine.lookup_schema(&plan.schema)?.is_none() {
-        super::claim_schema_exclusively(engine, txn, &plan.schema)?;
-        engine.create_temp_schema(txn, &plan.schema)?;
     }
     super::require_relation_name_free(
         engine,
@@ -1248,6 +1249,12 @@ fn register_partition(
     use super::partition::{self, PartitionBound};
     // Partition metadata is keyed by the schema-qualified name (bare = `public`) so same-named
     // tables across schemas keep separate partition sets.
+    super::temp_schemas::require_partition_like_parent(
+        engine,
+        &def.schema,
+        &part.parent_schema,
+        &part.parent,
+    )?;
     let parent_key = crate::analyzer::qualified_display(&part.parent_schema, &part.parent);
     let key_parts = partition::parent_key_parts(engine, txn, &parent_key)?.ok_or_else(|| {
         Error::InvalidStatement(format!(
@@ -2030,6 +2037,18 @@ fn resolve_parent_table(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<TableSchema, Error> {
+    let parent = resolve_parent_table_named(child_schema, parent, engine, txn)?;
+    super::temp_schemas::check_pinned(engine, txn, &parent.schema)?;
+    Ok(parent)
+}
+
+/// [`resolve_parent_table`], before the parent's schema is checked.
+fn resolve_parent_table_named(
+    child_schema: &str,
+    parent: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<TableSchema, Error> {
     if let Some(t) = engine.lookup_table_as_of(txn, parent)? {
         return Ok(t);
     }
@@ -2059,6 +2078,7 @@ pub(super) fn register_foreign_key(
     txn: TxnId,
 ) -> Result<(), Error> {
     let parent = resolve_parent_table(child_schema, &fk.parent_table, engine, txn)?;
+    super::temp_schemas::require_reference_like_table(engine, child_schema, &parent.schema)?;
     // A partitioned table holds no rows of its own (they live in its partitions), and the key's
     // checks read the referenced table itself: refuse rather than reject every reference.
     if super::partition::has_any(engine, txn)?
@@ -2465,11 +2485,17 @@ pub fn drop_schema_cascade(
 /// # Errors
 /// The last attempt's error; its transaction is rolled back, so nothing changed.
 pub fn drop_temp_schema(engine: &dyn StorageEngine, name: &str) -> Result<(), Error> {
+    super::temp_schemas::as_server_work(|| drop_temp_schema_now(engine, name))
+}
+
+/// [`drop_temp_schema`], run as the server's own work.
+fn drop_temp_schema_now(engine: &dyn StorageEngine, name: &str) -> Result<(), Error> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 0;
     loop {
         attempt += 1;
         if engine.lookup_schema(name)?.is_none() {
+            super::temp_schemas::note_gone(engine, name);
             return Ok(());
         }
         let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
@@ -2484,6 +2510,10 @@ pub fn drop_temp_schema(engine: &dyn StorageEngine, name: &str) -> Result<(), Er
             Err(e) if e.sqlstate() == "40001" && attempt < ATTEMPTS => {
                 let pause = (25 * u64::from(attempt)).min(250);
                 std::thread::sleep(std::time::Duration::from_millis(pause));
+            },
+            Ok(()) => {
+                super::temp_schemas::note_gone(engine, name);
+                return Ok(());
             },
             other => return other,
         }
@@ -2798,6 +2828,7 @@ fn drop_schema_with(
     id: nusadb_core::SchemaId,
     cascade: bool,
 ) -> Result<(), Error> {
+    super::temp_schemas::check_pinned(engine, txn, name)?;
     // No object is created in the schema while this holds it, nor is one being created now.
     super::claim_schema_exclusively(engine, txn, name)?;
     let members = schema_members(engine, txn, name)?;
@@ -2950,6 +2981,10 @@ pub(super) fn sequence_named(
     key: &str,
     schema: Option<&str>,
 ) -> Result<Option<nusadb_core::SequenceId>, Error> {
+    match schema {
+        Some(schema) => super::temp_schemas::check_pinned(engine, txn, schema)?,
+        None => super::temp_schemas::check_key_pinned(engine, txn, key)?,
+    }
     if let Some(schema) = schema
         && !super::filed_key_is(engine, txn, super::object_schema::SEQUENCE, key, schema)?
     {
@@ -3143,6 +3178,7 @@ pub(super) fn run_drop_index(
     // The table the index is on, whose comments are re-checked once the index is gone.
     let owners = super::comment::index_owners(engine, txn, None, &plan.name)?;
     for (schema, name) in &owners {
+        super::temp_schemas::check_pinned(engine, txn, schema)?;
         super::ownership::require_relation(engine, txn, schema, name, "drop an index on")?;
     }
     if let Some(id) = engine.lookup_index(&plan.name)? {
@@ -4053,6 +4089,7 @@ fn copy_type_check_below(
     }
     let key = crate::analyzer::qualified_display(&table.schema, &table.name);
     for child_key in super::inheritance::descendants(engine, txn, &key)? {
+        super::temp_schemas::check_key_pinned(engine, txn, &child_key)?;
         let (schema, child_name) = crate::analyzer::split_qualified(&child_key);
         let Some(child) = engine.lookup_table_as_of_in(
             txn,
@@ -4199,6 +4236,10 @@ fn column_change_descendants(
     let below = super::inheritance::descendants(engine, txn, &key)?;
     if below.is_empty() {
         return Ok(Vec::new());
+    }
+    // The change would reach another session's temporary table below this one.
+    for child_key in &below {
+        super::temp_schemas::check_key_pinned(engine, txn, child_key)?;
     }
     if reshapes && let Some(name) = &name {
         for partitioned in &below {

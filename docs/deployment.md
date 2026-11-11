@@ -1094,6 +1094,14 @@ CREATE TABLE app_scratch.orders AS SELECT * FROM nusadb_temp_7.orders;
 DROP SCHEMA nusadb_temp_7 CASCADE;
 ```
 
+**Temporary tables of other sessions.** Earlier releases let a second session of the same role, or a
+superuser, read and change another session's temporary tables by naming its `nusadb_temp_<n>`
+schema. This release refuses that (see the temporary tables part of the SQL reference). It also
+refuses two things earlier releases accepted: a foreign key from a temporary table to a permanent
+one (`42P16`), and a temporary partition of a permanent table (`42809`). Temporary tables do not
+outlive their session, so nothing on disk changes; an application that made either of these must
+use a permanent table, or temporary tables on both sides.
+
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
 a fresh `--data-dir`.

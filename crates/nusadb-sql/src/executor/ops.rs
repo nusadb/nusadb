@@ -3548,7 +3548,7 @@ pub(super) fn run_info_schema(
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     use crate::planner::InfoSchemaView as V;
-    match view {
+    let mut rows = match view {
         V::Tables => info_schema_tables(engine, txn),
         V::Columns => info_schema_columns(engine, txn),
         V::Schemata => info_schema_schemata(engine),
@@ -3566,7 +3566,34 @@ pub(super) fn run_info_schema(
         V::UserDefinedTypes => info_schema_user_defined_types(engine, txn),
         V::Attributes => info_schema_attributes(engine, txn),
         V::NusadbComments => super::comment::info_schema_rows(engine, txn),
-    }
+    }?;
+    hide_other_sessions_temp_schemas(view, engine, &mut rows);
+    Ok(rows)
+}
+
+/// Drop the rows of `view` that are about another session's temporary schema: a session lists only
+/// its own temporary objects. A row is about a schema through any of its schema columns
+/// (`table_schema`, `constraint_schema`, `schema_name`, ...), so a view added later is covered too.
+fn hide_other_sessions_temp_schemas(
+    view: crate::planner::InfoSchemaView,
+    engine: &dyn StorageEngine,
+    rows: &mut Vec<Row>,
+) {
+    let own = super::session_ctx::current_temp_schema();
+    let schema_columns: Vec<usize> = view
+        .table_schema()
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.name.ends_with("_schema") || column.name == "schema_name")
+        .map(|(at, _)| at)
+        .collect();
+    rows.retain(|row| {
+        !schema_columns.iter().any(|&at| {
+            matches!(row.get(at), Some(ast::Value::Text(schema))
+                if super::temp_schemas::is_other_sessions(engine, schema, own.as_deref()))
+        })
+    });
 }
 
 /// `information_schema.user_defined_types`: one row per composite type. Types carry no privileges

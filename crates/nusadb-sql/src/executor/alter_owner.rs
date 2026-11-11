@@ -227,6 +227,7 @@ fn find(
             }
         },
         OwnedKind::Schema => {
+            super::temp_schemas::check_pinned(engine, txn, name)?;
             if name != nusadb_core::PUBLIC_SCHEMA && engine.lookup_schema(name)?.is_none() {
                 return Ok(None);
             }
@@ -248,6 +249,7 @@ fn find_relation(
     txn: TxnId,
 ) -> Result<Option<Target>, Error> {
     let (schema, name) = (plan.schema.as_str(), plan.name.as_str());
+    super::temp_schemas::check_pinned(engine, txn, schema)?;
     let display = crate::analyzer::qualified_display(schema, name);
     // The catalogs the engine keeps in the reserved namespace have no owner to change, whoever asks.
     if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {

@@ -81,10 +81,10 @@ pub use executor::{
     partitions_to_prune, pin_statement_timezone, pin_transaction_start, purge_schema_catalogs,
     reindex_each_table, reindex_in_block, release_advisory_locks, repair_misfiled_column_defaults,
     reserved_prefix_schemas, resolve_copy_table, rls_table_enabled, sequence_filed_in,
-    session_temp_schema_name, set_maintenance_work_mem, set_spill_config, set_spill_encryption,
-    set_work_mem, settle_unowned_sequences, show_session_variable, stamp_transaction_start,
-    statement_tz_offset_secs, view_filed_in, view_has_instead_of_trigger, wall_clock_micros,
-    work_mem,
+    session_inheritance_descendants, session_temp_schema_name, set_maintenance_work_mem,
+    set_spill_config, set_spill_encryption, set_work_mem, settle_unowned_sequences,
+    show_session_variable, stamp_transaction_start, statement_tz_offset_secs, view_filed_in,
+    view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.

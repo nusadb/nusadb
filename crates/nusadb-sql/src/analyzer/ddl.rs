@@ -112,7 +112,12 @@ pub(super) fn analyze_create_table(
         super::dcl::require_schema_create(catalog, &schema)?;
         schema
     };
-    if !ct.if_not_exists && catalog.lookup_table_in(&target_schema, &ct.name)?.is_some() {
+    if !ct.if_not_exists
+        && catalog
+            .lookup_table_in(&target_schema, &ct.name)
+            .map_err(crate::executor::temp_schemas::as_create_refusal)?
+            .is_some()
+    {
         return Err(Error::TableExists {
             name: super::qualified_display(&target_schema, &ct.name),
         });

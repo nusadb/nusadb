@@ -1281,7 +1281,10 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
             // ownership or a write privilege on each before the executor acquires it.
             let tables = tables
                 .iter()
-                .map(|name| resolve_table(None, name, catalog))
+                .map(|name| {
+                    let (schema, bare) = split_qualified(name);
+                    resolve_table(schema, bare, catalog)
+                })
                 .collect::<Result<Vec<_>, Error>>()?;
             for table in &tables {
                 dcl::require_table_lock(catalog, table)?;
@@ -1419,7 +1422,10 @@ fn analyze_create_table_as(
     // current schema. Without this the statement created in `public` whatever it was told.
     let target_schema = ct.schema.unwrap_or_else(|| catalog.current_schema());
     dcl::require_schema_create(catalog, &target_schema)?;
-    let exists = catalog.lookup_table_in(&target_schema, &ct.name)?.is_some()
+    let exists = catalog
+        .lookup_table_in(&target_schema, &ct.name)
+        .map_err(crate::executor::temp_schemas::as_create_refusal)?
+        .is_some()
         || catalog.lookup_view(&ct.name)?.is_some();
     if exists && !ct.if_not_exists {
         return Err(Error::TableExists {
@@ -1471,7 +1477,11 @@ fn analyze_create_materialized_view(
     // IF NOT EXISTS (the executor re-checks under its own snapshot and no-ops on a clash).
     if !cv.or_replace
         && !cv.if_not_exists
-        && (catalog.lookup_table(&cv.name)?.is_some() || catalog.lookup_view(&cv.name)?.is_some())
+        && (catalog
+            .lookup_table(&cv.name)
+            .map_err(crate::executor::temp_schemas::as_create_refusal)?
+            .is_some()
+            || catalog.lookup_view(&cv.name)?.is_some())
     {
         return Err(Error::TableExists { name: cv.name });
     }

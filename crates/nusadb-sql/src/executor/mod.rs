@@ -39,6 +39,7 @@ pub mod eval;
 mod rng;
 pub mod row;
 mod session_ctx;
+pub mod temp_schemas;
 mod uuid;
 
 /// The pinned session's temporary schema (`nusadb_temp_<id>`), or `None` if no session identity is
@@ -613,7 +614,7 @@ pub fn copy_from_bytes_with_settings_in(
 /// Resolve the table an unqualified table-form `COPY` names under a connection's session.
 ///
 /// It resolves as in any other statement: the session's temporary table first, then the
-/// `search_path` in order. The schema is written into `copy`, so the access check and the transfer
+/// `search_path` in order, passing over another session's temporary schema. The schema is written into `copy`, so the access check and the transfer
 /// that follow it are about the same table. A name found nowhere, or a `copy` already qualified,
 /// stays as it is.
 ///
@@ -634,6 +635,12 @@ pub fn resolve_copy_table(
     }
     let temp = settings.get(crate::CONNECTION_TEMP_SCHEMA_SETTING).cloned();
     let path = crate::search_path_schemas(settings.get("search_path").map(String::as_str));
+    // The path passes over another session's temporary schema, as it does for a role with no
+    // access to it.
+    let own = temp.clone();
+    let path = path
+        .into_iter()
+        .filter(|schema| !temp_schemas::is_other_sessions(engine, schema, own.as_deref()));
     for schema in temp.into_iter().chain(path) {
         if engine
             .lookup_table_as_of_in(txn, &schema, &copy.table)?
@@ -3519,6 +3526,10 @@ fn analyze_every_user_table(engine: &dyn StorageEngine, txn: TxnId) -> Result<us
             continue;
         }
         if let Some(table) = engine.lookup_table_as_of(txn, &name)? {
+            // Another session's temporary tables are its own to analyze.
+            if temp_schemas::is_other_sessions_pinned(engine, &table.schema) {
+                continue;
+            }
             let columns: Vec<usize> = (0..table.columns.len()).collect();
             run_analyze(AnalyzePlan { table, columns }, engine, txn)?;
             analyzed += 1;
@@ -4832,14 +4843,34 @@ pub fn inheritance_any(engine: &dyn StorageEngine, txn: TxnId) -> Result<bool, E
     inheritance::has_any(engine, txn)
 }
 
-/// Production adapter: the transitive inheritance descendants of `table`. Used by the wire server's
-/// catalog for [`Catalog::inheritance_descendants`](crate::Catalog::inheritance_descendants).
+/// Production adapter: the transitive inheritance descendants of `table`.
+///
+/// # Errors
+/// Propagates storage errors.
 pub fn inheritance_descendants(
     engine: &dyn StorageEngine,
     txn: TxnId,
     table: &str,
 ) -> Result<Vec<String>, Error> {
     inheritance::descendants(engine, txn, table)
+}
+
+/// The transitive inheritance descendants of `table` that a statement of a session reaches.
+///
+/// `own` is the session's own temporary schema; another session's temporary tables are passed
+/// over. Used by the production catalogs for
+/// [`Catalog::inheritance_descendants`](crate::Catalog::inheritance_descendants).
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn session_inheritance_descendants(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &str,
+    own: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let below = inheritance::descendants(engine, txn, table)?;
+    Ok(temp_schemas::visible_descendants(engine, below, own))
 }
 
 /// Production adapter: a stable, order-independent fingerprint of the inheritance + partition
@@ -5783,15 +5814,22 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
-        self.engine
-            .lookup_table_as_of(self.txn, name)
-            .map_err(Into::into)
+        let own = session_ctx::current_temp_schema();
+        temp_schemas::catalog_lookup_table(self.engine, self.txn, name, own.as_deref(), || {
+            self.is_superuser()
+        })
     }
 
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
-        self.engine
-            .lookup_table_as_of_in(self.txn, schema, name)
-            .map_err(Into::into)
+        let own = session_ctx::current_temp_schema();
+        temp_schemas::catalog_lookup_table_in(
+            self.engine,
+            self.txn,
+            schema,
+            name,
+            own.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn list_indexes(&self, table: &str) -> Result<Vec<crate::IndexInfo>, Error> {
@@ -5859,7 +5897,8 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn inheritance_descendants(&self, table: &str) -> Result<Vec<String>, Error> {
-        inheritance::descendants(self.engine, self.txn, table)
+        let own = self.temp_schema();
+        session_inheritance_descendants(self.engine, self.txn, table, own.as_deref())
     }
 
     fn partition_key_columns(&self, table: &str) -> Result<Option<Vec<String>>, Error> {
@@ -6068,19 +6107,32 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
-        self.engine
-            .lookup_table_as_of(self.txn, name)
-            .map_err(Into::into)
+        let own = self.temp_schema();
+        temp_schemas::catalog_lookup_table(self.engine, self.txn, name, own.as_deref(), || {
+            self.is_superuser()
+        })
     }
 
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
-        self.engine
-            .lookup_table_as_of_in(self.txn, schema, name)
-            .map_err(Into::into)
+        let own = self.temp_schema();
+        temp_schemas::catalog_lookup_table_in(
+            self.engine,
+            self.txn,
+            schema,
+            name,
+            own.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn search_path(&self) -> Vec<String> {
-        self.search_path.clone()
+        let own = self.temp_schema();
+        temp_schemas::visible_search_path(
+            self.engine,
+            self.search_path.clone(),
+            own.as_deref(),
+            || self.is_superuser(),
+        )
     }
 
     fn session_timezone(&self) -> Option<String> {
@@ -6152,7 +6204,8 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn inheritance_descendants(&self, table: &str) -> Result<Vec<String>, Error> {
-        inheritance::descendants(self.engine, self.txn, table)
+        let own = self.temp_schema();
+        session_inheritance_descendants(self.engine, self.txn, table, own.as_deref())
     }
 
     fn partition_key_columns(&self, table: &str) -> Result<Option<Vec<String>>, Error> {
@@ -6607,6 +6660,9 @@ pub(super) fn claim_schema(
     if schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
         && session_ctx::current_temp_schema().is_some_and(|own| own != schema)
     {
+        // A live session's schema is refused as any use of it is; one no session made (an earlier
+        // release let a user name a schema so) takes no new objects either.
+        temp_schemas::check_pinned(engine, txn, schema).map_err(temp_schemas::as_create_refusal)?;
         return Err(Error::Coded {
             message: format!(
                 "cannot create objects in the temporary schema \"{schema}\" of another session"
@@ -7162,6 +7218,10 @@ fn run_drop_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    match &p.schema {
+        Some(schema) => temp_schemas::check_pinned(engine, txn, schema)?,
+        None => temp_schemas::check_key_pinned(engine, txn, &p.name)?,
+    }
     // A statement naming a schema reaches neither a materialized view of another schema (one is
     // always the default schema's) nor a view filed in another schema under the same key.
     let view_here = match &p.schema {

@@ -775,15 +775,36 @@ CREATE TABLE version (
 - `information_schema.table_constraints` reports `is_deferrable` and `initially_deferred`
   (`YES` / `NO`) and `enforced` (always `YES`).
 
-Temporary tables belong to the session that made them, are invisible to others, and disappear when
-the session ends. `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` are accepted. They live in the
-session's temporary schema, `nusadb_temp_<n>`, which its first temporary table creates; an
-unqualified name is looked up there before the search path. Another session cannot create a table,
-view, sequence or index in it (`42P16`).
+Temporary tables belong to the session that made them and disappear when the session ends.
+`ON COMMIT DELETE ROWS` and `ON COMMIT DROP` are accepted. They live in the session's temporary
+schema, `nusadb_temp_<n>`, which its first temporary table creates; an unqualified name is looked up
+there before the search path.
 
 ```sql
 CREATE TEMP TABLE scratch (id INT) ON COMMIT DROP;
 ```
+
+No other session can use anything in that schema, whatever its role, and that includes a second
+session of the same role, as a connection pool opens. It is refused whether the statement names the
+schema, reaches it through `search_path`, or runs a view or routine that names it:
+
+- A role that is not a superuser is refused as for a schema it has no access to (`42501`), and its
+  `search_path` passes over the schema, so a name that is only there is not found (`42P01`; a
+  table-form `COPY` reports a table it does not find to such a role with `42501`, as it does any
+  missing table). A table-form `COPY` passes over the schema for a superuser as well.
+- A superuser is refused with `0A000` (`cannot access temporary tables of other sessions`), for
+  every statement: reads and writes, `COPY`, `ALTER`, `DROP`, `TRUNCATE`, `CREATE INDEX`, `LOCK`,
+  `COMMENT`, `GRANT`, `ANALYZE` and `REINDEX`, and the same for the schema itself (`DROP SCHEMA`,
+  `GRANT ... ON SCHEMA`, `... ALL TABLES IN SCHEMA`). Creating a table, view or sequence there is
+  refused with `42P16`.
+- `information_schema` lists a session's own temporary tables and schema, and nothing of another
+  session's.
+
+A temporary table may inherit from a permanent one. Another session's query, `UPDATE`, `DELETE` or
+`TRUNCATE` on the permanent table passes over it and its rows; an `ALTER TABLE` there that would
+change it too is refused like any use of it. A temporary table can be a partition only of a
+temporary table, and a permanent one only of a permanent table (`42809`). A foreign key joins two
+temporary tables or two permanent ones (`42P16`).
 
 ### Partitioned tables
 

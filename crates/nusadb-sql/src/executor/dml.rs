@@ -2527,13 +2527,17 @@ fn resolve_arbiter(
 ///
 /// The wire layer's access check keys the privilege catalog by the same rule, and must keep doing
 /// so: a check that drops the qualifier is asking about a different table than the one loaded.
+/// Another session's temporary table is refused, as in any other statement.
 fn lookup_copy_table(
     copy: &ast::Copy,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<TableSchema, Error> {
     let found = match &copy.schema {
-        Some(schema) => engine.lookup_table_as_of_in(txn, schema, &copy.table)?,
+        Some(schema) => {
+            super::temp_schemas::check_pinned(engine, txn, schema)?;
+            engine.lookup_table_as_of_in(txn, schema, &copy.table)?
+        },
         None => engine.lookup_table_as_of(txn, &copy.table)?,
     };
     found.ok_or_else(|| Error::TableNotFound {
@@ -6975,11 +6979,13 @@ pub(super) fn run_truncate(
     // `ONLY` names the parent's own rows.
     let mut roots = vec![root.id];
     if !plan.only && super::inheritance::has_any(engine, txn)? {
-        for key in super::inheritance::descendants(
+        let below = super::inheritance::descendants(
             engine,
             txn,
             &crate::analyzer::qualified_display(&root.schema, &root.name),
-        )? {
+        )?;
+        let own = super::session_ctx::current_temp_schema();
+        for key in super::temp_schemas::visible_descendants(engine, below, own.as_deref()) {
             let (schema, name) = crate::analyzer::split_qualified(&key);
             let table = engine
                 .lookup_table_as_of_in(txn, schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA), name)?

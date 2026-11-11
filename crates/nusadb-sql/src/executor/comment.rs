@@ -79,18 +79,18 @@ const SEQUENCE: &str = "sequence";
 const TYPE: &str = "type";
 const DOMAIN: &str = "domain";
 
-/// Prefix of a session's temporary schema (`nusadb_temp_<id>`).
-pub(super) const TEMP_SCHEMA_PREFIX: &str = crate::TEMP_SCHEMA_PREFIX;
-
 /// Whether a comment kind hangs off a table (its `object` column is the table's name).
 fn table_scoped(kind: &str) -> bool {
     matches!(kind, TABLE | COLUMN | CONSTRAINT | INDEX | TRIGGER)
 }
 
 /// Whether `schema` is another session's temporary schema.
-fn foreign_temp_schema(schema: &str) -> bool {
-    schema.starts_with(TEMP_SCHEMA_PREFIX)
-        && session_ctx::current_temp_schema().as_deref() != Some(schema)
+fn foreign_temp_schema(engine: &dyn StorageEngine, schema: &str) -> bool {
+    super::temp_schemas::is_other_sessions(
+        engine,
+        schema,
+        session_ctx::current_temp_schema().as_deref(),
+    )
 }
 
 /// The identity of one commented object, as stored.
@@ -420,11 +420,7 @@ fn resolve(
                     table: &str,
                     key: CommentKey|
      -> Result<(TableSchema, FreshReads<'_>), Error> {
-        if foreign_temp_schema(schema) {
-            return Err(Error::PermissionDenied(format!(
-                "cannot comment on \"{table}\": it belongs to another session's temporary schema"
-            )));
-        }
+        super::temp_schemas::check_pinned(engine, txn, schema)?;
         let resolved = require_table(engine, txn, schema, table)?;
         engine.lock_table(
             txn,
@@ -612,11 +608,7 @@ fn resolve(
         CommentObject::Schema { name } => {
             let key = schema_key(name);
             key.lock(engine, txn)?;
-            if foreign_temp_schema(name) {
-                return Err(Error::PermissionDenied(format!(
-                    "cannot comment on schema \"{name}\": it is another session's temporary schema"
-                )));
-            }
+            super::temp_schemas::check_pinned(engine, txn, name)?;
             // `public` always exists, whether or not the engine lists it as a namespace.
             if name != nusadb_core::PUBLIC_SCHEMA && engine.lookup_schema(name)?.is_none() {
                 return Err(Error::SchemaNotFound { name: name.clone() });
@@ -1009,7 +1001,7 @@ pub(super) fn info_schema_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result
         return Ok(Vec::new());
     };
     let mut rows = catalog.rows(engine, txn, None)?;
-    rows.retain(|r| !foreign_temp_schema(&r.schema));
+    rows.retain(|r| !foreign_temp_schema(engine, &r.schema));
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &session_ctx::current_user())?;
     if !session.is_superuser() {
         let grants = crate::rbac::all_grants(engine, txn)?;

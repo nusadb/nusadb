@@ -35,6 +35,24 @@ fn expand_targets(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(ObjectKind, String)>, Error> {
+    // Nothing in another session's temporary schema is granted or revoked, nor the schema itself.
+    match targets {
+        GrantTargetsPlan::Objects(objects) => {
+            for object in objects {
+                if object.kind == ObjectKind::Schema {
+                    super::temp_schemas::check_pinned(engine, txn, &object.name)?;
+                } else {
+                    super::temp_schemas::check_key_pinned(engine, txn, &object.name)?;
+                }
+            }
+        },
+        GrantTargetsPlan::AllTablesInSchemas(schemas)
+        | GrantTargetsPlan::AllSequencesInSchemas(schemas) => {
+            for schema in schemas {
+                super::temp_schemas::check_pinned(engine, txn, schema)?;
+            }
+        },
+    }
     Ok(match targets {
         GrantTargetsPlan::Objects(objects) => {
             objects.iter().map(|o| (o.kind, o.name.clone())).collect()

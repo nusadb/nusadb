@@ -208,8 +208,11 @@ async fn a_writer_on_the_referenced_table_refuses_the_drop_and_rollback_restores
     assert_eq!(q(&mut a, "SELECT COUNT(*) FROM par").await, ["D:1"]);
 }
 
+/// A temporary table's rows never hold another session's permanent table: a foreign key from a
+/// temporary table to a permanent one is refused, so a session's end leaves nothing behind and
+/// another session's delete is never refused for a row it cannot see.
 #[tokio::test]
-async fn a_temporary_tables_foreign_key_goes_with_the_session() {
+async fn a_temporary_table_takes_no_foreign_key_to_a_permanent_table() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut a, _) = open(&engine).await;
     ok(
@@ -221,14 +224,23 @@ async fn a_temporary_tables_foreign_key_goes_with_the_session() {
     )
     .await;
     let (mut t, handle) = open(&engine).await;
-    ok(
-        &mut t,
-        &[
-            "CREATE TEMP TABLE tch (id INT, pid INT REFERENCES par ON DELETE CASCADE)",
-            "INSERT INTO tch VALUES (1, 1)",
-        ],
-    )
-    .await;
+    assert_eq!(
+        q(
+            &mut t,
+            "CREATE TEMP TABLE tch (id INT, pid INT REFERENCES par ON DELETE CASCADE)"
+        )
+        .await,
+        ["E:42P16"]
+    );
+    ok(&mut t, &["CREATE TEMP TABLE tch (id INT, pid INT)"]).await;
+    assert_eq!(
+        q(
+            &mut t,
+            "ALTER TABLE tch ADD FOREIGN KEY (pid) REFERENCES par (id)"
+        )
+        .await,
+        ["E:42P16"]
+    );
     drop(t);
     handle.await.unwrap().unwrap();
     ok(&mut a, &["DELETE FROM par WHERE id = 1"]).await;
@@ -530,8 +542,9 @@ async fn a_create_after_the_drop_finds_the_schema_gone() {
     }
 }
 
-/// A session's temporary schema is made by its first temporary table. Once another session has
-/// dropped it, nothing is created there by naming it, and the next temporary table makes it again.
+/// A session's temporary schema is made by its first temporary table. Once it is dropped (another
+/// session may not drop it, but the session itself may), nothing is created there by naming it,
+/// and the next temporary table makes it again.
 #[tokio::test]
 async fn a_dropped_temporary_schema_is_made_again_before_use() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
@@ -544,7 +557,11 @@ async fn a_dropped_temporary_schema_is_made_again_before_use() {
     )
     .await;
     let temp = found[0].strip_prefix("D:").unwrap().to_owned();
-    ok(&mut b, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
+    assert_eq!(
+        q(&mut b, &format!("DROP SCHEMA {temp} CASCADE")).await,
+        ["E:0A000"]
+    );
+    ok(&mut a, &[&format!("DROP SCHEMA {temp} CASCADE")]).await;
     for create in [
         format!("CREATE TABLE {temp}.x (id INT)"),
         format!("CREATE VIEW {temp}.v AS SELECT 1 AS x"),
@@ -810,9 +827,9 @@ async fn a_schema_name_with_the_reserved_prefix_is_refused() {
     );
 }
 
-/// A session creates nothing in another session's temporary schema (`42P16`); while that schema is
-/// still being made, the create is refused as in any schema being created (`40001`). The session
-/// that owns it creates there as before.
+/// A superuser creates nothing in another session's temporary schema (`42P16`), even while that
+/// schema is still being made, and builds no index on a table there (`0A000`). The session that
+/// owns it creates there as before.
 #[tokio::test]
 async fn another_sessions_temporary_schema_takes_no_create() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
@@ -822,7 +839,7 @@ async fn another_sessions_temporary_schema_takes_no_create() {
     let temp = schema_of(&mut a, "t").await;
     assert_eq!(
         q(&mut b, &format!("CREATE TABLE {temp}.x (id INT)")).await,
-        ["E:40001"]
+        ["E:42P16"]
     );
     ok(&mut a, &["COMMIT"]).await;
     for create in [
@@ -830,10 +847,13 @@ async fn another_sessions_temporary_schema_takes_no_create() {
         format!("CREATE TABLE {temp}.c AS SELECT 1 AS x"),
         format!("CREATE VIEW {temp}.v AS SELECT 1 AS x"),
         format!("CREATE SEQUENCE {temp}.q"),
-        format!("CREATE INDEX ti ON {temp}.t (id)"),
     ] {
         assert_eq!(q(&mut b, &create).await, ["E:42P16"], "{create}");
     }
+    assert_eq!(
+        q(&mut b, &format!("CREATE INDEX ti ON {temp}.t (id)")).await,
+        ["E:0A000"]
+    );
     ok(
         &mut a,
         &[

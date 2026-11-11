@@ -496,25 +496,54 @@ pub fn reindex_each_table(
 }
 
 /// The tables a `REINDEX` target covers, each with the one index it names (for `REINDEX INDEX`).
+/// Another session's temporary schema is never rebuilt: naming it is refused, and a schema-wide or
+/// database-wide rebuild passes over it.
+///
+/// # Errors
+/// As [`check_pinned`](super::temp_schemas::check_pinned).
+fn refuse_other_sessions_schema(
+    target: &ast::ReindexTarget,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    match target {
+        ast::ReindexTarget::Index {
+            schema: Some(schema),
+            ..
+        }
+        | ast::ReindexTarget::Table {
+            schema: Some(schema),
+            ..
+        }
+        | ast::ReindexTarget::Schema(schema) => {
+            super::temp_schemas::check_pinned(engine, txn, schema)
+        },
+        _ => Ok(()),
+    }
+}
+
 fn reindex_tables(
     target: &ast::ReindexTarget,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(TableSchema, Option<String>)>, Error> {
+    // The session's own temporary schema, then its path without another session's.
     let search_path = || {
-        let mut schemas = Vec::new();
-        if let Some(temp) = session_ctx::current_temp_schema() {
-            schemas.push(temp);
-        }
-        schemas.extend(crate::search_path_schemas(
-            session_ctx::setting("search_path").as_deref(),
-        ));
-        schemas
+        let path = crate::search_path_schemas(session_ctx::setting("search_path").as_deref());
+        session_ctx::current_temp_schema()
+            .into_iter()
+            .chain(path)
+            .filter(|schema| !super::temp_schemas::is_other_sessions_pinned(engine, schema))
+            .collect::<Vec<_>>()
     };
+    refuse_other_sessions_schema(target, engine, txn)?;
     let user_tables = |schema: Option<&str>| -> Result<Vec<TableSchema>, Error> {
         let mut out = Vec::new();
         for (s, name) in engine.list_tables_qualified_as_of(txn)? {
-            if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || schema.is_some_and(|w| w != s) {
+            if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+                || schema.is_some_and(|w| w != s)
+                || super::temp_schemas::is_other_sessions_pinned(engine, &s)
+            {
                 continue;
             }
             if let Some(t) = engine.lookup_table_as_of_in(txn, &s, &name)? {
