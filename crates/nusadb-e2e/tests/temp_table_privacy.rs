@@ -995,3 +995,39 @@ async fn listings_and_current_schema_leave_out_another_sessions_temporary_schema
     ok(&mut own, &format!("SET search_path = {schema}, app")).await;
     assert_eq!(one(&mut own, "SELECT current_schema()").await, schema);
 }
+
+/// A session's own temporary table and serial sequence are found by their bare names in `GRANT`
+/// and `nextval`, and a table made in the session's own temporary schema by naming it is a
+/// temporary table.
+#[tokio::test]
+async fn a_session_names_its_own_temporary_objects_without_their_schema() {
+    let mut db = Db::new().await;
+    let mut own = open(&db.engine, "owner").await;
+    ok(&mut own, "CREATE TEMP TABLE tsr (id SERIAL, b INT)").await;
+    let schema = temp_schema(&mut own).await;
+    ok(&mut own, "GRANT SELECT ON tsr TO alice").await;
+    ok(&mut own, "REVOKE SELECT ON tsr FROM alice").await;
+    assert_eq!(one(&mut own, "SELECT nextval('tsr_id_seq')").await, "1");
+    assert_eq!(one(&mut own, "SELECT currval('tsr_id_seq')").await, "1");
+    ok(&mut own, "INSERT INTO tsr (b) VALUES (1)").await;
+    assert_eq!(one(&mut own, "SELECT id FROM tsr").await, "2");
+    ok(&mut own, &format!("CREATE TABLE {schema}.made (a INT)")).await;
+    ok(&mut own, "INSERT INTO made VALUES (1)").await;
+    assert_eq!(
+        one(
+            &mut own,
+            "SELECT table_schema FROM information_schema.tables WHERE table_name = 'made'"
+        )
+        .await,
+        schema
+    );
+    refused(
+        &mut db.alice,
+        &format!("SELECT a FROM {schema}.made"),
+        DENIED,
+    )
+    .await;
+    drop(own);
+    schema_dropped(&mut db.root, &schema).await;
+    refused(&mut db.root, "SELECT a FROM made", "42P01").await;
+}

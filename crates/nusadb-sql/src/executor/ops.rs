@@ -1029,6 +1029,14 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         return Ok(quoted.to_owned());
     }
     let Some((schema, _)) = text.split_once('.') else {
+        // A bare name finds the session's own temporary sequence (a temporary `SERIAL` column's)
+        // first, as a bare table name finds its temporary table.
+        if let Some(temp) = super::session_ctx::current_temp_schema() {
+            let key = crate::analyzer::qualified_display(&temp, text);
+            if engine.lookup_sequence(&key)?.is_some() {
+                return Ok(key);
+            }
+        }
         return Ok(text.to_owned());
     };
     let Some(txn) = super::eval::exec_txn() else {

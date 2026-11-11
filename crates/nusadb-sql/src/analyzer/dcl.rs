@@ -270,11 +270,9 @@ fn canonical_object(
     schema: Option<&str>,
     name: &str,
 ) -> Result<String, Error> {
-    let table = match schema {
-        Some(schema) => catalog.lookup_table_in(schema, name)?,
-        None => catalog.lookup_table(name)?,
-    };
-    if let Some(table) = table {
+    // An unqualified name resolves as in any other statement: the session's own temporary table
+    // first, then the search path.
+    if let Some(table) = super::lookup_table_ref(schema, name, catalog)? {
         return Ok(format!("{}.{}", table.schema, table.name));
     }
     if let Some(key) = super::select::view_lookup_key(schema, name, catalog)? {
