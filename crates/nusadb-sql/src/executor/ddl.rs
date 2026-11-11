@@ -129,7 +129,7 @@ pub(super) fn run_create_table(
     if plan.temporary && engine.lookup_schema(&plan.schema)?.is_none() {
         super::claim_schema_exclusively(engine, txn, &plan.schema)?;
         engine.create_temp_schema(txn, &plan.schema)?;
-        super::temp_schemas::note_made(engine, &plan.schema);
+        super::temp_schemas::note_made(engine, txn, &plan.schema);
     }
     // A view, a sequence or an index of the name holds it as surely as a table does.
     if plan.if_not_exists && super::relation_name_held(engine, txn, &plan.schema, &plan.table)? {

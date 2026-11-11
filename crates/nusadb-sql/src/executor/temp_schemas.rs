@@ -22,8 +22,9 @@
 //! other schema.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
-use std::sync::{PoisonError, RwLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use nusadb_core::{StorageEngine, TxnId};
 
@@ -36,8 +37,15 @@ use crate::planner::{AlterColumnOp, AlterTablePlan, PhysicalPlan};
 ///
 /// A name stays recorded while its session lives, even when a superuser drops the schema: only that
 /// session can make a schema of the name again (`CREATE SCHEMA` refuses the prefix), and its next
-/// temporary table does. The record goes when the session ends.
+/// temporary table does. The record goes when the session ends, or when the transaction that made
+/// the schema ends without it (see [`transaction_ended`]).
 static LIVE: RwLock<BTreeSet<(usize, String)>> = RwLock::new(BTreeSet::new());
+
+/// The temporary schemas made by transactions that have not ended yet, per `(engine, transaction)`.
+static MADE_BY: Mutex<BTreeMap<(usize, TxnId), Vec<String>>> = Mutex::new(BTreeMap::new());
+
+/// How many transactions [`MADE_BY`] holds, so the end of every other transaction costs one load.
+static MAKING: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Set while this thread does the server's own work on a temporary schema (dropping it when its
@@ -161,11 +169,63 @@ fn engine_key(engine: &dyn StorageEngine) -> usize {
     std::ptr::from_ref(engine).cast::<()>().addr()
 }
 
-/// Record that a session made its temporary schema `name` on `engine`.
-pub(super) fn note_made(engine: &dyn StorageEngine, name: &str) {
+/// Record that a session's transaction `txn` made its temporary schema `name` on `engine`.
+///
+/// The schema is recorded at once, before the transaction commits, so no other session reaches it
+/// once it does; when the transaction ends without the schema, the record goes with it
+/// ([`transaction_ended`]).
+pub(super) fn note_made(engine: &dyn StorageEngine, txn: TxnId, name: &str) {
     LIVE.write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert((engine_key(engine), name.to_owned()));
+    MADE_BY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((engine_key(engine), txn))
+        .or_insert_with(|| {
+            MAKING.fetch_add(1, Ordering::AcqRel);
+            Vec::new()
+        })
+        .push(name.to_owned());
+}
+
+/// Transaction `txn` on `engine` committed or rolled back: a temporary schema it made that does
+/// not exist now (the transaction rolled back, or rolled the creating statement back) is no
+/// session's.
+pub(super) fn transaction_ended(engine: &dyn StorageEngine, txn: TxnId) {
+    if MAKING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(names) = MADE_BY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(engine_key(engine), txn))
+    else {
+        return;
+    };
+    MAKING.fetch_sub(1, Ordering::AcqRel);
+    for name in names {
+        // A schema the engine cannot look up is kept recorded: refusing access to it is safe.
+        if matches!(engine.lookup_schema(&name), Ok(None)) {
+            note_gone(engine, &name);
+        }
+    }
+}
+
+/// Transaction `txn` on `engine` was prepared: it ends later, outside the session, so a schema it
+/// made stays recorded until its session ends.
+pub(super) fn transaction_prepared(engine: &dyn StorageEngine, txn: TxnId) {
+    if MAKING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if MADE_BY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(engine_key(engine), txn))
+        .is_some()
+    {
+        MAKING.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Record that the temporary schema `name` on `engine` is gone (its session ended).
@@ -534,14 +594,16 @@ pub fn catalog_lookup_table_in(
 mod tests {
     use nusadb_btree::BtreeEngine;
     use nusadb_core::engine::{ColumnDef, ColumnType};
-    use nusadb_core::{TableId, TableSchema};
+    use nusadb_core::{IsolationLevel, TableId, TableSchema};
 
     use super::*;
     use crate::planner::{CommentObject, CommentPlan, DropIndexPlan, DropSchemaPlan};
 
-    /// Record `name` as a live session's temporary schema.
+    /// Record `name` as a live session's temporary schema, as a committed create leaves it.
     fn made(engine: &dyn StorageEngine, name: &str) {
-        note_made(engine, name);
+        let txn = TxnId(u64::MAX);
+        note_made(engine, txn, name);
+        transaction_prepared(engine, txn);
     }
 
     fn code(r: Result<(), Error>) -> Option<String> {
@@ -818,5 +880,36 @@ mod tests {
         for plan in &data {
             assert_eq!(plan_access(plan), Access::Data, "{plan:?}");
         }
+    }
+
+    #[test]
+    fn a_schema_is_recorded_only_while_the_transaction_that_made_it_may_still_keep_it() {
+        let engine = BtreeEngine::new();
+        // Rolled back: the schema never existed for anyone, and its name is no session's.
+        let txn = engine.begin(IsolationLevel::default()).unwrap();
+        engine.create_temp_schema(txn, "nusadb_temp_9501").unwrap();
+        note_made(&engine, txn, "nusadb_temp_9501");
+        assert!(is_temporary(&engine, "nusadb_temp_9501"));
+        super::super::deferred::rollback(&engine, txn).unwrap();
+        assert!(!is_temporary(&engine, "nusadb_temp_9501"));
+        // Committed: recorded until its session ends.
+        let txn = engine.begin(IsolationLevel::default()).unwrap();
+        engine.create_temp_schema(txn, "nusadb_temp_9502").unwrap();
+        note_made(&engine, txn, "nusadb_temp_9502");
+        super::super::deferred::commit(&engine, txn).unwrap();
+        assert!(is_temporary(&engine, "nusadb_temp_9502"));
+        // A transaction that made nothing touches nothing.
+        let txn = engine.begin(IsolationLevel::default()).unwrap();
+        super::super::deferred::rollback(&engine, txn).unwrap();
+        assert!(is_temporary(&engine, "nusadb_temp_9502"));
+        note_gone(&engine, "nusadb_temp_9502");
+        assert!(!is_temporary(&engine, "nusadb_temp_9502"));
+        assert!(
+            MADE_BY
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(key, _)| *key != engine_key(&engine))
+        );
     }
 }

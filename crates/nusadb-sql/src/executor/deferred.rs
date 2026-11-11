@@ -405,6 +405,17 @@ pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId) {
 
 // === Transaction boundaries ==============================================================
 
+/// Settles what a transaction made once it has ended (see
+/// [`transaction_ended`](super::temp_schemas::transaction_ended)), however [`commit`] or
+/// [`rollback`] returns.
+struct Ending<'a>(&'a dyn StorageEngine, TxnId);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        super::temp_schemas::transaction_ended(self.0, self.1);
+    }
+}
+
 /// Commit `txn`: run its deferred checks, then commit it. A failed check rolls the transaction
 /// back and returns the violation. Every commit of a transaction that ran SQL goes through here.
 ///
@@ -412,6 +423,7 @@ pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId) {
 /// The first deferred violation (`23505` / `23503` / `23P01`), a serialization conflict met while
 /// checking, or the engine's commit failure.
 pub fn commit(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    let _ended = Ending(engine, txn);
     if let Some(state) = take(engine, txn)
         && !state.entries.is_empty()
         && let Err(e) = check_entries(engine, txn, &state.entries)
@@ -429,6 +441,7 @@ pub fn commit(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
 /// The engine's rollback failure.
 pub fn rollback(engine: &dyn StorageEngine, txn: TxnId) -> nusadb_core::Result<()> {
     forget(engine, txn);
+    let _ended = Ending(engine, txn);
     super::global_unique::around_end(engine, txn, || engine.rollback(txn))
 }
 
@@ -440,6 +453,7 @@ pub fn rollback(engine: &dyn StorageEngine, txn: TxnId) -> nusadb_core::Result<(
 /// # Errors
 /// As [`commit`].
 pub fn prepare(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    super::temp_schemas::transaction_prepared(engine, txn);
     if let Some(state) = take(engine, txn)
         && !state.entries.is_empty()
         && let Err(e) = check_entries(engine, txn, &state.entries)
