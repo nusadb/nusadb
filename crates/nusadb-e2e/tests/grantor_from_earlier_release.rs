@@ -374,3 +374,76 @@ async fn a_grant_recorded_under_a_member_that_does_not_inherit_is_reached() {
     .await;
     refused(&mut dave, "SELECT * FROM gn", DENIED).await;
 }
+
+/// A role can hold its grant option only through the revoked grantee, and a grant an earlier release
+/// recorded under a member of that role rests on it too. The cascade takes the role's option with
+/// the grantee's grant, and goes on to the grants recorded under the role's members, one level
+/// below another as well.
+#[tokio::test]
+async fn a_grant_recorded_under_a_member_below_the_revoked_grantee_is_reached() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE ava LOGIN",
+        "CREATE ROLE mia LOGIN",
+        "CREATE ROLE xen LOGIN",
+        "CREATE ROLE bo LOGIN",
+        "CREATE ROLE crew",
+        "CREATE ROLE deck",
+        "GRANT crew TO mia",
+        "GRANT deck TO bo",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut ava = open(&db.engine, "ava").await;
+    let mut mia = open(&db.engine, "mia").await;
+    let mut xen = open(&db.engine, "xen").await;
+    let mut bo = open(&db.engine, "bo").await;
+    for table in ["gm", "gd"] {
+        ok(&mut db.owner, &format!("CREATE TABLE {table} (a INT)")).await;
+        ok(
+            &mut db.owner,
+            &format!("GRANT SELECT ON {table} TO ava WITH GRANT OPTION"),
+        )
+        .await;
+        ok(
+            &mut ava,
+            &format!("GRANT SELECT ON {table} TO crew WITH GRANT OPTION"),
+        )
+        .await;
+    }
+    // On gm mia passed SELECT on through crew's option; the rows name mia.
+    legacy_grant(&db, "gm", "xen", "mia", false);
+    legacy_grant(&db, "gm", "bo", "mia", true);
+    // On gd mia gave deck the option, and bo used it through deck; the rows name mia and bo.
+    legacy_grant(&db, "gd", "deck", "mia", true);
+    legacy_grant(&db, "gd", "xen", "bo", false);
+    for table in ["gm", "gd"] {
+        for conn in [&mut mia, &mut xen, &mut bo] {
+            ok(conn, &format!("SELECT * FROM {table}")).await;
+        }
+        refused(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {table} FROM ava"),
+            "2BP01",
+        )
+        .await;
+        ok(&mut xen, &format!("SELECT * FROM {table}")).await;
+        ok(
+            &mut db.owner,
+            &format!("REVOKE SELECT ON {table} FROM ava CASCADE"),
+        )
+        .await;
+        for conn in [&mut ava, &mut mia, &mut xen, &mut bo] {
+            refused(conn, &format!("SELECT * FROM {table}"), DENIED).await;
+        }
+        let left = ok(
+            &mut db.root,
+            &format!(
+                "SELECT grantee FROM nusadb_privileges WHERE object = 'public.{table}' AND \
+                 grantee <> 'owner'"
+            ),
+        )
+        .await;
+        assert!(left.is_empty(), "{table}: {left:?}");
+    }
+}
