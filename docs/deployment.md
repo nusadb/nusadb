@@ -1094,6 +1094,11 @@ CREATE TABLE app_scratch.orders AS SELECT * FROM nusadb_temp_7.orders;
 DROP SCHEMA nusadb_temp_7 CASCADE;
 ```
 
+Do not open a directory that still holds such a schema with 0.1.0-beta.17 or an earlier release
+again. When a session of those releases ends, it drops the schema named `nusadb_temp_<n>` after its
+own session number, with everything in it, whether a session made that schema or a user did. Move
+the tables out first, as above, if the directory may ever go back to an earlier release.
+
 **Temporary tables of other sessions.** Earlier releases let a second session of the same role, or a
 superuser, read and change another session's temporary tables by naming its `nusadb_temp_<n>`
 schema. This release refuses that (see the temporary tables part of the SQL reference). It also
