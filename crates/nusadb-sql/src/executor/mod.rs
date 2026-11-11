@@ -40,6 +40,7 @@ mod rng;
 pub mod row;
 mod session_ctx;
 pub mod temp_schemas;
+pub mod tracked_tables;
 mod uuid;
 
 /// The pinned session's temporary schema (`nusadb_temp_<id>`), or `None` if no session identity is

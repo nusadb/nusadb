@@ -814,6 +814,74 @@ async fn the_owning_session_goes_on_after_a_superuser_drops_or_renames_its_objec
     assert_eq!(one(&mut db.root, "SELECT a FROM kept").await, "42");
 }
 
+/// `ON COMMIT DELETE ROWS` follows its table: under a new name a superuser gave it, through a
+/// `TRUNCATE`, and not onto another table that takes its name after it was dropped.
+#[tokio::test]
+async fn an_on_commit_action_follows_its_table_and_only_it() {
+    let mut db = Db::new().await;
+    let mut own = open(&db.engine, "owner").await;
+    ok(
+        &mut own,
+        "CREATE TEMP TABLE td (a INT) ON COMMIT DELETE ROWS",
+    )
+    .await;
+    let schema = temp_schema(&mut own).await;
+    ok(
+        &mut db.root,
+        &format!("ALTER TABLE {schema}.td RENAME TO te"),
+    )
+    .await;
+    for sql in ["BEGIN", "INSERT INTO te VALUES (1)", "COMMIT"] {
+        ok(&mut own, sql).await;
+    }
+    assert_eq!(one(&mut own, "SELECT count(*) FROM te").await, "0");
+    // A table that takes the old name is not it.
+    ok(&mut own, "CREATE TEMP TABLE td (a INT)").await;
+    ok(&mut own, "INSERT INTO td VALUES (1)").await;
+    assert_eq!(one(&mut own, "SELECT count(*) FROM td").await, "1");
+    // Through a truncation, which gives the table a new id, and its rollback.
+    for sql in [
+        "BEGIN",
+        "TRUNCATE te",
+        "ROLLBACK",
+        "TRUNCATE te",
+        "BEGIN",
+        "INSERT INTO te VALUES (1)",
+        "COMMIT",
+    ] {
+        ok(&mut own, sql).await;
+    }
+    assert_eq!(one(&mut own, "SELECT count(*) FROM te").await, "0");
+    // Dropped by a superuser; a new table of the name keeps its rows.
+    ok(&mut db.root, &format!("DROP TABLE {schema}.te")).await;
+    ok(&mut own, "CREATE TEMP TABLE te (a INT)").await;
+    for sql in [
+        "BEGIN",
+        "INSERT INTO te VALUES (1)",
+        "COMMIT",
+        "INSERT INTO te VALUES (2)",
+    ] {
+        ok(&mut own, sql).await;
+    }
+    assert_eq!(one(&mut own, "SELECT count(*) FROM te").await, "2");
+    // The session's own drop and rename are followed the same way.
+    for sql in [
+        "CREATE TEMP TABLE tf (a INT) ON COMMIT DELETE ROWS",
+        "DROP TABLE tf",
+        "CREATE TEMP TABLE tf (a INT)",
+        "INSERT INTO tf VALUES (1)",
+        "CREATE TEMP TABLE tg (a INT) ON COMMIT DELETE ROWS",
+        "ALTER TABLE tg RENAME TO th",
+        "BEGIN",
+        "INSERT INTO th VALUES (1)",
+        "COMMIT",
+    ] {
+        ok(&mut own, sql).await;
+    }
+    assert_eq!(one(&mut own, "SELECT count(*) FROM tf").await, "1");
+    assert_eq!(one(&mut own, "SELECT count(*) FROM th").await, "0");
+}
+
 /// A superuser's drop of a table another session is writing in an open transaction is refused
 /// with `40001`, to be retried; the writer's transaction commits whole.
 #[tokio::test]

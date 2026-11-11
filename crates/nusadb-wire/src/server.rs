@@ -1158,6 +1158,7 @@ where
                     // `ReadyForQuery` boundary so a following statement observes the effect.
                     let on_commit_fire = on_commit_after_stmt(
                         &mut on_commit,
+                        engine.as_ref(),
                         on_commit_create,
                         control.as_ref(),
                         ok,
@@ -1170,6 +1171,7 @@ where
                         &effective_user(&user, &settings),
                         &settings,
                         on_commit_fire,
+                        &mut on_commit,
                     )
                     .await;
                     // Apply the queued-NOTIFY effect of a transaction-control statement that ran ok.
@@ -1390,6 +1392,7 @@ where
                     );
                     let on_commit_fire = on_commit_after_stmt(
                         &mut on_commit,
+                        engine.as_ref(),
                         on_commit_create,
                         on_commit_control.as_ref(),
                         ok,
@@ -1402,6 +1405,7 @@ where
                         &effective_user(&user, &settings),
                         &settings,
                         on_commit_fire,
+                        &mut on_commit,
                     )
                     .await;
                     if let Some(m) = &metrics {
@@ -1481,6 +1485,7 @@ where
                 if let Some(sql) = on_commit_sql {
                     let on_commit_fire = on_commit_after_stmt(
                         &mut on_commit,
+                        engine.as_ref(),
                         detect_on_commit_create(&sql, &temp_schema_name),
                         txn_control_kind(&sql).as_ref(),
                         executed.is_ok(),
@@ -1493,6 +1498,7 @@ where
                         &effective_user(&user, &settings),
                         &settings,
                         on_commit_fire,
+                        &mut on_commit,
                     )
                     .await;
                 }
@@ -4471,6 +4477,11 @@ struct OnCommitEntry {
     schema: String,
     /// The (case-folded) table name.
     table: String,
+    /// The table the statement created, tracked once it is known (see
+    /// [`nusadb_sql::executor::tracked_tables`]). The action follows that table under whatever
+    /// name it has by then, and goes with it when it is dropped, so a later table that takes the
+    /// name is never touched.
+    tracked: Option<u64>,
     /// The action to apply at commit — [`DeleteRows`](nusadb_sql::ast::OnCommit::DeleteRows) or
     /// [`Drop`](nusadb_sql::ast::OnCommit::Drop) (never `PreserveRows`).
     action: nusadb_sql::ast::OnCommit,
@@ -4490,6 +4501,23 @@ struct OnCommitRegistry {
     /// Registrations made by `CREATE TEMP ... ON COMMIT` inside the *current* explicit transaction —
     /// promoted to `committed` on its `COMMIT`, discarded on `ROLLBACK` (the table never existed).
     pending: Vec<OnCommitEntry>,
+}
+
+impl OnCommitRegistry {
+    /// Forget `entries`, and the tables they track.
+    fn release(entries: impl IntoIterator<Item = OnCommitEntry>) {
+        for entry in entries {
+            if let Some(token) = entry.tracked {
+                nusadb_sql::executor::tracked_tables::untrack(token);
+            }
+        }
+    }
+}
+
+impl Drop for OnCommitRegistry {
+    fn drop(&mut self) {
+        Self::release(self.committed.drain(..).chain(self.pending.drain(..)));
+    }
 }
 
 /// If `sql` is a `CREATE TEMPORARY TABLE ... ON COMMIT {DELETE ROWS | DROP}`, return the registration
@@ -4520,6 +4548,7 @@ fn detect_on_commit_create(sql: &str, temp_schema: &str) -> Option<OnCommitEntry
             Some(OnCommitEntry {
                 schema: temp_schema.to_owned(),
                 table: ct.name,
+                tracked: None,
                 action: ct.on_commit,
             })
         },
@@ -4586,8 +4615,13 @@ fn end_cursor_transaction(
 /// `create` is the registration this statement produced (from [`detect_on_commit_create`], `None`
 /// otherwise); `control` classifies a transaction-control statement; `ok` is whether the statement
 /// succeeded; `old_state`/`new_state` bracket the connection's transaction state across it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the registry, the engine that resolves a new entry's table, and the statement's outcome"
+)]
 fn on_commit_after_stmt(
     reg: &mut OnCommitRegistry,
+    engine: &dyn StorageEngine,
     create: Option<OnCommitEntry>,
     control: Option<&TxnControl>,
     ok: bool,
@@ -4599,7 +4633,16 @@ fn on_commit_after_stmt(
     let now_auto = matches!(new_state, TxnState::Auto);
     // 1) Register a just-created ON COMMIT temp table: inside an explicit transaction it is pending
     //    (takes effect only if that transaction commits); in autocommit its own commit fires it below.
-    if ok && let Some(entry) = create {
+    //    The table is told by its id from here on (seen by the transaction that created it).
+    if ok && let Some(mut entry) = create {
+        let found = match new_state.open_txn() {
+            Some(txn) => engine.lookup_table_as_of_in(txn, &entry.schema, &entry.table),
+            None => engine.lookup_table_in(&entry.schema, &entry.table),
+        };
+        entry.tracked = found
+            .ok()
+            .flatten()
+            .map(|table| nusadb_sql::executor::tracked_tables::track(engine, table.id));
         if old_active {
             reg.pending.push(entry);
         } else {
@@ -4614,7 +4657,7 @@ fn on_commit_after_stmt(
     if explicit_commit {
         reg.committed.append(&mut reg.pending);
     } else if explicit_abort {
-        reg.pending.clear();
+        OnCommitRegistry::release(reg.pending.drain(..));
     }
     // 3) Fire on any real commit: an explicit COMMIT, or an autocommit statement's own commit (a
     //    BEGIN opens a transaction rather than committing, so it never fires).
@@ -4624,7 +4667,8 @@ fn on_commit_after_stmt(
         && !matches!(control, Some(TxnControl::Begin));
     if (explicit_commit || autocommit_commit) && !reg.committed.is_empty() {
         let to_fire = reg.committed.clone();
-        // DELETE ROWS entries persist across commits; a DROP fires exactly once, then is removed.
+        // DELETE ROWS entries persist across commits; a DROP fires exactly once, then is removed
+        // (its table, still tracked by the copy being fired, is released once the action ran).
         reg.committed
             .retain(|e| matches!(e.action, nusadb_sql::ast::OnCommit::DeleteRows));
         to_fire
@@ -4636,37 +4680,54 @@ fn on_commit_after_stmt(
 /// Apply one temporary-table `ON COMMIT` action in a fresh autocommit transaction, run *after* the
 /// user's own commit. `DELETE ROWS` empties the table; `DROP` removes it (`IF EXISTS`, so a redundant
 /// fire is harmless). Reuses the ordinary execute path so index / catalog upkeep is identical.
+///
+/// The action applies to the table the entry was made for, under the name it has now (it may have
+/// been renamed since). `Ok(false)` when that table is gone, so the entry is spent.
 fn fire_on_commit_action(
     engine: &dyn StorageEngine,
     database: &str,
     user: &str,
     settings: &std::sync::Mutex<HashMap<String, String>>,
     entry: &OnCommitEntry,
-) -> Result<(), nusadb_sql::Error> {
-    let schema = entry.schema.replace('"', "\"\"");
-    let table = entry.table.replace('"', "\"\"");
+) -> Result<bool, nusadb_sql::Error> {
+    let (schema, table) = match entry.tracked {
+        Some(token) => {
+            let txn = engine.begin(IsolationLevel::default())?;
+            let found = nusadb_sql::executor::tracked_tables::resolve(engine, txn, token);
+            let _ = deferred::rollback(engine, txn);
+            match found? {
+                Some(table) => (table.schema, table.name),
+                None => return Ok(false),
+            }
+        },
+        None => (entry.schema.clone(), entry.table.clone()),
+    };
+    let schema = schema.replace('"', "\"\"");
+    let table = table.replace('"', "\"\"");
     let qname = format!("\"{schema}\".\"{table}\"");
     let sql = match entry.action {
         nusadb_sql::ast::OnCommit::DeleteRows => format!("TRUNCATE TABLE {qname}"),
         nusadb_sql::ast::OnCommit::Drop => format!("DROP TABLE IF EXISTS {qname}"),
-        nusadb_sql::ast::OnCommit::PreserveRows => return Ok(()),
+        nusadb_sql::ast::OnCommit::PreserveRows => return Ok(true),
     };
     let stmt = parse(&sql)?;
     let (result, _state) =
         run_stmt_in_state(engine, database, stmt, user, TxnState::Auto, settings);
-    result.map(|_| ())
+    result.map(|_| true)
 }
 
 /// Fire every queued temporary-table `ON COMMIT` action on a blocking thread (the actions run engine
 /// transactions). A failure is logged rather than surfaced, since the user's own statement has already
 /// committed and its `CommandComplete` has been sent — but a non-durable temp table left with stale
-/// rows is never silently accepted as correct.
+/// rows is never silently accepted as correct. The entries of tables that are gone (dropped by the
+/// session, or by a superuser in another session) leave the registry.
 async fn fire_on_commit_actions(
     engine: &Arc<dyn StorageEngine>,
     database: &str,
     user: &str,
     settings: &Arc<std::sync::Mutex<HashMap<String, String>>>,
     to_fire: Vec<OnCommitEntry>,
+    reg: &mut OnCommitRegistry,
 ) {
     if to_fire.is_empty() {
         return;
@@ -4675,22 +4736,33 @@ async fn fire_on_commit_actions(
     let database = database.to_owned();
     let user = user.to_owned();
     let settings = Arc::clone(settings);
-    let _ = tokio::task::spawn_blocking(move || {
+    let fired = to_fire.clone();
+    let gone = tokio::task::spawn_blocking(move || {
+        let mut gone = Vec::new();
         for entry in to_fire {
-            if let Err(e) =
-                fire_on_commit_action(engine.as_ref(), &database, &user, &settings, &entry)
-            {
-                tracing::warn!(
+            match fire_on_commit_action(engine.as_ref(), &database, &user, &settings, &entry) {
+                Ok(true) => {},
+                Ok(false) => gone.extend(entry.tracked),
+                Err(e) => tracing::warn!(
                     schema = %entry.schema,
                     table = %entry.table,
                     action = ?entry.action,
                     error = %e,
                     "failed to apply ON COMMIT action for a temporary table"
-                );
+                ),
             }
         }
+        gone
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    // A table that is gone takes its entry with it; a `DROP` entry has done its one action.
+    let spent = |entry: &OnCommitEntry| {
+        matches!(entry.action, nusadb_sql::ast::OnCommit::Drop)
+            || entry.tracked.is_some_and(|token| gone.contains(&token))
+    };
+    reg.committed.retain(|entry| !spent(entry));
+    OnCommitRegistry::release(fired.into_iter().filter(spent));
 }
 
 /// A connection's queue of `NOTIFY`s issued inside the current explicit transaction (transactional
@@ -6614,6 +6686,7 @@ where
     settle_portals_after_stmt(batch.portals, Some(&control), true, old_state, new_state);
     let fire = on_commit_after_stmt(
         batch.on_commit,
+        batch.engine.as_ref(),
         None,
         Some(&control),
         true,
@@ -6626,6 +6699,7 @@ where
         &effective_user(batch.user, batch.settings),
         batch.settings,
         fire,
+        batch.on_commit,
     )
     .await;
     if committed {
@@ -6698,6 +6772,7 @@ where
     settle_portals_after_stmt(batch.portals, control.as_ref(), ok, old_state, new_state);
     let fire = on_commit_after_stmt(
         batch.on_commit,
+        batch.engine.as_ref(),
         on_commit_create,
         control.as_ref(),
         ok,
@@ -6710,6 +6785,7 @@ where
         &effective_user(batch.user, batch.settings),
         batch.settings,
         fire,
+        batch.on_commit,
     )
     .await;
     if ok {

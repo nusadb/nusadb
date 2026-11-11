@@ -7148,6 +7148,8 @@ fn truncate_rebuild(
         let new_id = engine.create_table(txn, &s.def)?;
         new_ids.insert(s.old_id, new_id);
         created.push(new_id);
+        // Whoever follows the table (an `ON COMMIT DELETE ROWS` registration) follows it here.
+        super::tracked_tables::renumbered(engine, s.old_id, new_id);
         // The constraints keep their timing.
         super::deferred::retarget_table(engine, txn, s.old_id, new_id)?;
     }
