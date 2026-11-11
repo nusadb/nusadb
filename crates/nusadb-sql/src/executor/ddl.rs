@@ -2416,10 +2416,17 @@ pub(super) fn run_create_schema(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    // `IF NOT EXISTS` makes a pre-existing schema a no-op; otherwise the engine rejects a duplicate.
-    if plan.if_not_exists && engine.lookup_schema(&plan.name)?.is_some() {
-        crate::notice::skipped_existing("42P06", &format!("schema \"{}\"", plan.name));
-        return Ok(ExecutionResult::SchemaCreated);
+    // `IF NOT EXISTS` makes a pre-existing schema a no-op; otherwise a duplicate is refused. The
+    // default schema always exists.
+    if plan.name == nusadb_core::PUBLIC_SCHEMA || engine.lookup_schema(&plan.name)?.is_some() {
+        if plan.if_not_exists {
+            crate::notice::skipped_existing("42P06", &format!("schema \"{}\"", plan.name));
+            return Ok(ExecutionResult::SchemaCreated);
+        }
+        return Err(Error::Coded {
+            message: format!("schema \"{}\" already exists", plan.name),
+            sqlstate: "42P06",
+        });
     }
     // Held until the schema commits, so nothing is created in it by a transaction that would
     // outlive a rollback of this one. A name already taken is left for the engine to refuse.

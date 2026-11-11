@@ -827,6 +827,23 @@ async fn a_schema_name_with_the_reserved_prefix_is_refused() {
     );
 }
 
+/// Creating a schema that exists, the default schema included, is refused with `42P06`; with `IF
+/// NOT EXISTS` it does nothing.
+#[tokio::test]
+async fn creating_a_schema_that_exists_is_refused() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut a, _) = open(&engine).await;
+    ok(&mut a, &["CREATE SCHEMA app"]).await;
+    for name in ["app", "public"] {
+        assert_eq!(
+            q(&mut a, &format!("CREATE SCHEMA {name}")).await,
+            ["E:42P06"],
+            "{name}"
+        );
+        ok(&mut a, &[&format!("CREATE SCHEMA IF NOT EXISTS {name}")]).await;
+    }
+}
+
 /// A superuser creates nothing in another session's temporary schema (`42P16`), even while that
 /// schema is still being made, and builds no index on a table there (`0A000`). The session that
 /// owns it creates there as before.
