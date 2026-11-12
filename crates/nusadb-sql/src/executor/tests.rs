@@ -4024,19 +4024,51 @@ fn substring_regex_and_null_type_infer() {
 fn a_vector_index_def_written_before_metrics_reads_as_cosine() {
     assert_eq!(
         super::parse_vector_index_def("items\t1\t3"),
-        Some(("items".to_owned(), 1, 3, crate::hnsw::Metric::Cosine))
+        Some((
+            "public".to_owned(),
+            "items".to_owned(),
+            1,
+            3,
+            crate::hnsw::Metric::Cosine
+        ))
     );
     // A def that names a metric round-trips it.
     assert_eq!(
         super::parse_vector_index_def("items\t1\t3\tvector_l2_ops"),
-        Some(("items".to_owned(), 1, 3, crate::hnsw::Metric::L2))
+        Some((
+            "public".to_owned(),
+            "items".to_owned(),
+            1,
+            3,
+            crate::hnsw::Metric::L2
+        ))
     );
     // An unrecognized class is not quietly treated as the default.
     assert_eq!(super::parse_vector_index_def("items\t1\t3\tnope"), None);
+    // A fifth field names the schema of a table outside the default one, and the encoder writes it
+    // only then, so a def an earlier release reads back is unchanged for the default schema.
+    assert_eq!(
+        super::parse_vector_index_def("items\t1\t3\tvector_l2_ops\tapp"),
+        Some((
+            "app".to_owned(),
+            "items".to_owned(),
+            1,
+            3,
+            crate::hnsw::Metric::L2
+        ))
+    );
+    assert_eq!(
+        super::encode_vector_index_def("public", "items", 1, 3, crate::hnsw::Metric::L2),
+        "items\t1\t3\tvector_l2_ops"
+    );
+    assert_eq!(
+        super::encode_vector_index_def("app", "items", 1, 3, crate::hnsw::Metric::L2),
+        "items\t1\t3\tvector_l2_ops\tapp"
+    );
     // Nor is a def carrying a field this build does not know about: reading it as if the field were
     // absent would silently drop whatever a later build meant by it.
     assert_eq!(
-        super::parse_vector_index_def("items\t1\t3\tvector_l2_ops\textra"),
+        super::parse_vector_index_def("items\t1\t3\tvector_l2_ops\tapp\textra"),
         None
     );
 }

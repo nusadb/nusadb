@@ -2555,8 +2555,8 @@ pub(super) fn warm_vector_index(
     let built = build_vector_index(table, column_ordinal, dim, metric, signature, engine, txn)?;
     // Persist the graph so a restart loads it instead of paying the build cost again. This runs in
     // the `CREATE INDEX` write txn, so the blob commits (or rolls back) atomically with the index
-    // declaration — a query never sees a declaration without its persisted graph.
-    persist_vector_graph(engine, txn, name, &built)?;
+    // declaration: a query never sees a declaration without its persisted graph.
+    persist_vector_graph(engine, txn, name, table, &built)?;
     let slot = hnsw_slot((engine_identity(engine), table.id, column_ordinal, metric));
     *slot
         .write()
@@ -2661,8 +2661,12 @@ fn decode_graph_blob(blob: &[u8]) -> Option<(u64, &[u8], Vec<Tid>)> {
     Some((signature, graph, tids))
 }
 
-/// Persist (or replace) the built graph for index `name`. Runs in the caller's txn, so the blob is
-/// written transactionally with whatever DDL/DML triggered it.
+/// Persist (or replace) the built graph for index `name` on `table`. Runs in the caller's txn, so
+/// the blob is written transactionally with whatever DDL/DML triggered it.
+///
+/// The graph of an index on a temporary table is not written: it holds the table's vectors, and a
+/// temporary table's rows never reach the durable catalogs. Such a graph lives in memory only and
+/// is built again when the process has none.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -2672,8 +2676,12 @@ fn persist_vector_graph(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
+    table: &TableSchema,
     cached: &CachedVectorIndex,
 ) -> Result<(), Error> {
+    if super::temp_schemas::is_temporary(engine, &table.schema) {
+        return Ok(());
+    }
     let cat = ensure_graph_catalog(engine, txn)?;
     delete_vector_graph(engine, txn, name)?;
     let blob = encode_graph_blob(cached);
@@ -2893,7 +2901,7 @@ fn maintain_vector_index(
     })
 }
 
-/// Refresh and re-persist every `USING hnsw` vector index on `base_table` after a statement changed
+/// Refresh and re-persist every `USING hnsw` vector index on `table` after a statement changed
 /// its rows, so the persisted graph stays current and a restart still loads (rather than rebuilds)
 /// it. Called from the post-write hook in the statement's *write* txn, so the refreshed blob commits
 /// atomically with the data. The in-memory graph is updated incrementally where possible — a pure
@@ -2909,18 +2917,19 @@ fn maintain_vector_index(
 /// incremental, page-level persistence (which would avoid the whole-blob rewrite and the shared-row
 /// contention) is a later optimization.
 pub(super) fn maintain_vector_indexes_on_change(
-    base_table: &str,
+    table: &TableSchema,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
     let listings: Vec<_> = super::list_vector_indexes(engine, txn)?
         .into_iter()
-        .filter(|listing| listing.table == base_table)
+        .filter(|listing| (&listing.schema, &listing.table) == (&table.schema, &table.name))
         .collect();
     if listings.is_empty() {
         return Ok(());
     }
-    let Some(table) = engine.lookup_table_as_of(txn, base_table)? else {
+    // The table as this transaction sees it now: the statement may have changed its columns.
+    let Some(table) = engine.lookup_table_as_of_in(txn, &table.schema, &table.name)? else {
         return Ok(());
     };
     let signature = scan_signature(&table, engine, txn)?;
@@ -2960,7 +2969,7 @@ pub(super) fn maintain_vector_indexes_on_change(
                 txn,
             )?,
         };
-        persist_vector_graph(engine, txn, &listing.name, &refreshed)?;
+        persist_vector_graph(engine, txn, &listing.name, &table, &refreshed)?;
         *guard = Some(refreshed);
     }
     Ok(())
@@ -3095,7 +3104,7 @@ fn run_vector_knn(
     let Some(entry) = super::vector_index_for_column(
         engine,
         txn,
-        &target.table.name,
+        target.table,
         target.column_ordinal,
         target.metric,
     )?
@@ -4042,18 +4051,15 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
         }
     }
     // `USING hnsw` vector indexes live in their own catalog (their graph is rebuilt on demand), so
-    // enumerate them too — otherwise a vector index is invisible to catalog introspection, only
-    // showing up in `EXPLAIN`. A vector index is never unique. Its catalog records only the bare
-    // table name (vector indexes are created on the default namespace today), so its schema is
-    // reported as the default `public`; a schema-qualified vector index would need the catalog to
-    // persist the schema first.
+    // enumerate them too; otherwise a vector index is invisible to catalog introspection, only
+    // showing up in `EXPLAIN`. A vector index is never unique.
     for vidx in crate::executor::list_vector_indexes(engine, txn)? {
-        let Some(schema) = engine.lookup_table_as_of(txn, &vidx.table)? else {
+        let Some(schema) = engine.lookup_table_as_of_in(txn, &vidx.schema, &vidx.table)? else {
             continue;
         };
         if let Some(col) = schema.columns.get(vidx.column_ordinal) {
             rows.push(stat_row(
-                nusadb_core::PUBLIC_SCHEMA,
+                &vidx.schema,
                 &vidx.table,
                 1,
                 &vidx.name,

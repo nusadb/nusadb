@@ -741,15 +741,12 @@ fn index_names(
         .into_iter()
         .map(|i| i.name)
         .collect();
-    // The vector-index catalog records the bare table name of a table in the default namespace.
-    if table.schema == nusadb_core::PUBLIC_SCHEMA {
-        names.extend(
-            vector
-                .iter()
-                .filter(|v| v.table == table.name)
-                .map(|v| v.name.clone()),
-        );
-    }
+    names.extend(
+        vector
+            .iter()
+            .filter(|v| (&v.schema, &v.table) == (&table.schema, &table.name))
+            .map(|v| v.name.clone()),
+    );
     Ok(names)
 }
 

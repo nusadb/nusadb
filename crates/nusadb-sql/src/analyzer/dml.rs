@@ -614,6 +614,7 @@ fn analyze_hnsw_index(
     };
     Ok(VectorIndexSpec {
         name: ci.name.clone(),
+        schema: table.schema.clone(),
         table: table.name.clone(),
         column: column.clone(),
         column_ordinal,

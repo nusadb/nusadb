@@ -421,7 +421,10 @@ FROM   items ORDER BY distance LIMIT 5;
 Operators: `<->` L2, `<=>` cosine, `<#>` negative inner product, `<+>` L1. Operator classes:
 `vector_l2_ops`, `vector_cosine_ops`, `vector_ip_ops`, `vector_l1_ops`. An index answers only the
 metric its operator class declared, so build one index per metric you query; `EXPLAIN` says
-whether a query used the index or fell back to an exact scan.
+whether a query used the index or fell back to an exact scan. An index belongs to the table it was
+created on, in its schema: a table of the same name elsewhere, a temporary one included, does not
+use it, and dropping that table leaves it in place. The graph of an index on a permanent table is
+saved so a restart loads it; on a temporary table it stays in memory only, like the table's rows.
 
 ### Enumerated and composite types
 
@@ -1191,8 +1194,7 @@ reads it. A view that reads the table through `*`, `t.*` or a `NATURAL` join cou
 every column of it. With `CASCADE` those are dropped too; the referencing table itself and its rows
 stay. A function or procedure whose body reads the column refuses the drop even with `CASCADE`:
 replace or drop it first. Dropping the last column of a table, counting the generated columns that
-would go with it, is refused (`42P16`). A `USING hnsw` index on a later column of a table whose name
-also exists in another schema refuses the drop (`0A000`); drop that index first.
+would go with it, is refused (`42P16`).
 
 `ALTER COLUMN ... DROP DEFAULT` on a `SERIAL` or identity column also drops the sequence it drew
 from, unless another column's default still uses it (a table made with `LIKE ... INCLUDING

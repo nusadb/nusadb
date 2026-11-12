@@ -4102,7 +4102,7 @@ fn format_op(
             // and a user cannot verify the feature most worth verifying in the product.
             let index = list_vector_indexes(engine, txn).ok().and_then(|indexes| {
                 indexes.into_iter().find(|v| {
-                    v.table == table.name
+                    (&v.schema, &v.table) == (&table.schema, &table.name)
                         && v.column_ordinal == *column_ordinal
                         && v.metric == *metric
                 })
@@ -4960,9 +4960,10 @@ pub fn partitions_to_prune(
 }
 
 /// Engine-scoped system catalog of `USING hnsw` vector-index declarations. Same `(name, def)`
-/// two-text-column shape as the view catalog; `def` is tab-separated `table`, column ordinal, and
-/// dimension. Only the *declaration* is persisted here — the HNSW graph is rebuilt in memory on
-/// demand — so a vector index survives a restart even though its graph does not.
+/// two-text-column shape as the view catalog; `def` is tab-separated `table`, column ordinal,
+/// dimension, metric and, for a table outside the default schema, the table's schema. Only the
+/// *declaration* is persisted here; the HNSW graph is rebuilt in memory on demand (and persisted
+/// separately for a permanent table), so a vector index survives a restart.
 const VECTOR_INDEX_CATALOG: &str = "nusadb_vector_indexes";
 
 /// A vector-index declaration read back from [`VECTOR_INDEX_CATALOG`], for the table column
@@ -4974,25 +4975,38 @@ pub(super) struct VectorIndexEntry {
     pub dim: usize,
 }
 
-/// Encode a vector index's `def` column: tab-separated `table`, column ordinal, dimension, and the
-/// operator-class name of the distance metric.
-fn encode_vector_index_def(spec: &crate::planner::VectorIndexSpec) -> String {
-    format!(
-        "{}\t{}\t{}\t{}",
-        spec.table,
-        spec.column_ordinal,
-        spec.dim,
-        spec.metric.operator_class()
-    )
+/// Encode a vector index's `def` column: tab-separated `table`, column ordinal, dimension, the
+/// operator-class name of the distance metric, and the table's schema unless it is the default one.
+///
+/// A def without the schema field means the default schema, which keeps a def written before the
+/// field existed, and one an earlier release reads back, meaning what it meant. An earlier release
+/// refuses a def with the extra field, so it leaves an index on another schema's table unused
+/// rather than taking it for an index on a table of the same name.
+fn encode_vector_index_def(
+    schema: &str,
+    table: &str,
+    ordinal: usize,
+    dim: usize,
+    metric: crate::hnsw::Metric,
+) -> String {
+    let base = format!("{table}\t{ordinal}\t{dim}\t{}", metric.operator_class());
+    if schema == nusadb_core::PUBLIC_SCHEMA {
+        base
+    } else {
+        format!("{base}\t{schema}")
+    }
 }
 
-/// Parse a `def` string written by [`encode_vector_index_def`] into its
-/// `(table, ordinal, dim, metric)`.
+/// A vector-index declaration parsed from its `def`: `(schema, table, ordinal, dim, metric)`.
+type VectorIndexDef = (String, String, usize, usize, crate::hnsw::Metric);
+
+/// Parse a `def` string written by [`encode_vector_index_def`].
 ///
-/// The metric field was added after the first indexes shipped, so a three-field def — everything
-/// written before it existed — reads back as cosine, which is the only metric those indexes were
+/// The metric field was added after the first indexes shipped, so a three-field def (everything
+/// written before it existed) reads back as cosine, which is the only metric those indexes were
 /// ever built under. That keeps an already-persisted index loadable instead of silently rejected.
-fn parse_vector_index_def(def: &str) -> Option<(String, usize, usize, crate::hnsw::Metric)> {
+/// A def with no schema field is on a table of the default schema.
+fn parse_vector_index_def(def: &str) -> Option<VectorIndexDef> {
     let mut parts = def.split('\t');
     let table = parts.next()?.to_owned();
     let ordinal = parts.next()?.parse().ok()?;
@@ -5001,6 +5015,10 @@ fn parse_vector_index_def(def: &str) -> Option<(String, usize, usize, crate::hns
         None => crate::hnsw::Metric::Cosine,
         Some(name) => crate::hnsw::Metric::from_operator_class(name)?,
     };
+    let schema = parts
+        .next()
+        .map_or(nusadb_core::PUBLIC_SCHEMA, |schema| schema)
+        .to_owned();
     // Refuse a def with fields beyond the ones understood here. One written by a later build that
     // added something would otherwise be read as if that field did not exist — a downgrade would
     // silently drop whatever it meant. `None` hides the index from queries (they scan exactly, which
@@ -5008,7 +5026,7 @@ fn parse_vector_index_def(def: &str) -> Option<(String, usize, usize, crate::hns
     if parts.next().is_some() {
         return None;
     }
-    Some((table, ordinal, dim, metric))
+    Some((schema, table, ordinal, dim, metric))
 }
 
 /// A vector index enumerated from the catalog: its name and its `(table, column ordinal, dimension)`
@@ -5019,6 +5037,8 @@ pub(super) struct VectorIndexListing {
     pub name: String,
     /// The distance metric the graph is built under.
     pub metric: crate::hnsw::Metric,
+    /// The schema of the table the index is on.
+    pub schema: String,
     /// The table the index is on.
     pub table: String,
     /// The indexed column's 0-based ordinal in the table.
@@ -5040,10 +5060,11 @@ pub(super) fn list_vector_indexes(
     while let Some((_, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if let [ast::Value::Text(name), ast::Value::Text(def)] = row.as_slice()
-            && let Some((table, column_ordinal, dim, metric)) = parse_vector_index_def(def)
+            && let Some((schema, table, column_ordinal, dim, metric)) = parse_vector_index_def(def)
         {
             out.push(VectorIndexListing {
                 name: name.clone(),
+                schema,
                 table,
                 column_ordinal,
                 dim,
@@ -5065,7 +5086,13 @@ pub(super) fn store_vector_index(
         txn,
         VECTOR_INDEX_CATALOG,
         &spec.name,
-        &encode_vector_index_def(spec),
+        &encode_vector_index_def(
+            &spec.schema,
+            &spec.table,
+            spec.column_ordinal,
+            spec.dim,
+            spec.metric,
+        ),
     )
 }
 
@@ -5090,13 +5117,14 @@ pub(super) fn delete_vector_index(
     delete_view_def(engine, txn, VECTOR_INDEX_CATALOG, name)
 }
 
-/// Remove every `USING hnsw` vector index declared on `table_name`, so a
+/// Remove every `USING hnsw` vector index declared on the table `table_name` of `schema`, so a
 /// `DROP TABLE` does not leave an orphaned vector-index declaration behind (a later same-named table
-/// would otherwise inherit a stale index). Names are collected before deleting so the catalog scan is
-/// not mutated mid-iteration.
+/// would otherwise inherit a stale index). An index on a table of the same name in another schema is
+/// not touched. Names are collected before deleting so the catalog scan is not mutated mid-iteration.
 pub(super) fn delete_vector_indexes_for_table(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    schema: &str,
     table_name: &str,
 ) -> Result<(), Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, VECTOR_INDEX_CATALOG)? else {
@@ -5107,7 +5135,8 @@ pub(super) fn delete_vector_indexes_for_table(
     while let Some((_, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if let [ast::Value::Text(name), ast::Value::Text(def)] = row.as_slice()
-            && parse_vector_index_def(def).is_some_and(|(table, ..)| table == table_name)
+            && parse_vector_index_def(def)
+                .is_some_and(|(on, table, ..)| on == schema && table == table_name)
         {
             names.push(name.clone());
         }
@@ -5119,7 +5148,7 @@ pub(super) fn delete_vector_indexes_for_table(
     Ok(())
 }
 
-/// Find an hnsw vector index declared on `table_name`'s column `ordinal` **and built under `metric`**,
+/// Find an hnsw vector index declared on `table`'s column `ordinal` **and built under `metric`**,
 /// if any. Used by the executor to decide whether a k-NN query can use an HNSW search.
 ///
 /// The metric is part of the search, not a property checked afterwards: a column may carry several
@@ -5128,7 +5157,7 @@ pub(super) fn delete_vector_indexes_for_table(
 pub(super) fn vector_index_for_column(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    table_name: &str,
+    table: &TableSchema,
     ordinal: usize,
     metric: crate::hnsw::Metric,
 ) -> Result<Option<VectorIndexEntry>, Error> {
@@ -5139,8 +5168,9 @@ pub(super) fn vector_index_for_column(
     while let Some((_, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if let [ast::Value::Text(name), ast::Value::Text(def)] = row.as_slice()
-            && let Some((table, column_ordinal, dim, declared)) = parse_vector_index_def(def)
-            && table == table_name
+            && let Some((schema, on, column_ordinal, dim, declared)) = parse_vector_index_def(def)
+            && schema == table.schema
+            && on == table.name
             && column_ordinal == ordinal
             && declared == metric
         {
@@ -7857,47 +7887,32 @@ pub(super) fn move_column_type_tags(
 /// at `dropped` (an ordinal) goes: an index on that column is dropped, and one on a later column
 /// follows it down one position, since the catalog records the column by ordinal.
 ///
-/// The catalog records the table by its bare name. When tables of that name exist in more than one
-/// schema, an index recorded under it cannot be told apart, so the drop is refused rather than
-/// moving another schema's index.
+/// Only the indexes on the table `table` of `schema` move; one on a table of the same name in
+/// another schema is not touched.
 pub(super) fn shift_vector_indexes_for_drop(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    schema: &str,
     table: &str,
     dropped: usize,
 ) -> Result<(), Error> {
     let affected: Vec<VectorIndexListing> = list_vector_indexes(engine, txn)?
         .into_iter()
-        .filter(|index| index.table == table && index.column_ordinal >= dropped)
+        .filter(|index| {
+            index.schema == schema && index.table == table && index.column_ordinal >= dropped
+        })
         .collect();
-    if affected.is_empty() {
-        return Ok(());
-    }
-    let namesakes = engine
-        .list_tables_qualified_as_of(txn)?
-        .into_iter()
-        .filter(|(_, name)| name == table)
-        .count();
-    if namesakes > 1
-        && let Some(index) = affected.first()
-    {
-        return Err(Error::Unsupported(format!(
-            "vector index \"{}\" is recorded under the table name \"{table}\", which more than \
-             one schema has, so it cannot follow this column change; drop the vector index first",
-            index.name
-        )));
-    }
     for index in affected {
         if index.column_ordinal == dropped {
             delete_vector_index(engine, txn, &index.name)?;
             continue;
         }
-        let def = format!(
-            "{}\t{}\t{}\t{}",
-            index.table,
+        let def = encode_vector_index_def(
+            &index.schema,
+            &index.table,
             index.column_ordinal - 1,
             index.dim,
-            index.metric.operator_class()
+            index.metric,
         );
         store_view_def(engine, txn, VECTOR_INDEX_CATALOG, &index.name, &def)?;
     }

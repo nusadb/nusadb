@@ -7102,11 +7102,14 @@ fn truncate_fast_path_applies(
             return Ok(false);
         }
     }
-    let vector_indexed: HashSet<String> = super::list_vector_indexes(engine, txn)?
+    let vector_indexed: HashSet<(String, String)> = super::list_vector_indexes(engine, txn)?
         .into_iter()
-        .map(|v| v.table)
+        .map(|v| (v.schema, v.table))
         .collect();
-    if members.iter().any(|t| vector_indexed.contains(&t.name)) {
+    if members
+        .iter()
+        .any(|t| vector_indexed.contains(&(t.schema.clone(), t.name.clone())))
+    {
         return Ok(false);
     }
     Ok(true)

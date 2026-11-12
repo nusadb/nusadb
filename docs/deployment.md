@@ -1029,6 +1029,13 @@ by tables in several schemas, or whose table is gone, is no longer maintained: t
 being maintained there as that release maintains it, except one this release created over a table
 outside the default schema and one this release stopped maintaining, which wait for `REFRESH`.
 
+**Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
+bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
+records the schema too. An index recorded by an earlier release is read as an index on the table of
+that name in the default schema. Opened again with the earlier release, an
+index this release made on a table of another schema is not used there (searches scan exactly, with
+the same results) and is not dropped with its table; drop it by name with `DROP INDEX`.
+
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
 this release opens a database it records which sequences those are, every sequence the database

@@ -218,3 +218,149 @@ async fn a_materialized_view_over_a_temporary_table_is_refused() {
     )
     .await;
 }
+
+/// What `EXPLAIN` says serves a nearest-neighbour search over `table`.
+async fn knn_plan(conn: &mut Conn, table: &str) -> String {
+    let rows = ok(
+        conn,
+        &format!("EXPLAIN SELECT id FROM {table} ORDER BY emb <-> '[1,0,0]' LIMIT 1"),
+    )
+    .await;
+    rows.iter()
+        .filter_map(|row| row[0].clone())
+        .find(|line| line.contains("VectorKnn"))
+        .unwrap_or_default()
+}
+
+/// A vector index belongs to the table it was created on: a table of the same name in another
+/// schema, or a session's temporary one, neither uses it nor takes it away when dropped.
+#[tokio::test]
+async fn a_vector_index_belongs_to_the_table_it_was_created_on() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(
+        root,
+        "INSERT INTO docs VALUES (1, '[1,0,0]'), (2, '[0,1,0]')",
+    )
+    .await;
+    ok(
+        root,
+        "CREATE INDEX docs_emb ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    ok(root, "CREATE TABLE app.docs (id INT, emb VECTOR(3))").await;
+    ok(root, "INSERT INTO app.docs VALUES (10, '[1,0,0]')").await;
+    ok(
+        root,
+        "CREATE INDEX app_docs_emb ON app.docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    assert!(knn_plan(root, "docs").await.contains("index docs_emb"));
+    assert!(
+        knn_plan(root, "app.docs")
+            .await
+            .contains("index app_docs_emb")
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT string_agg(table_schema || '.' || index_name, ',' ORDER BY index_name) \
+             FROM information_schema.statistics WHERE index_name LIKE '%docs_emb'",
+        )
+        .await,
+        "app.app_docs_emb,public.docs_emb"
+    );
+
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TEMP TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(alice, "INSERT INTO docs VALUES (5, '[0,0,1]')").await;
+    assert!(knn_plan(alice, "docs").await.contains("exact scan"));
+    ok(alice, "DROP TABLE docs").await;
+    let root = &mut db.root;
+    ok(root, "DROP TABLE app.docs").await;
+    assert!(knn_plan(root, "docs").await.contains("index docs_emb"));
+    assert_eq!(
+        one(
+            root,
+            "SELECT string_agg(name, ',' ORDER BY name) FROM nusadb_vector_indexes"
+        )
+        .await,
+        "docs_emb"
+    );
+}
+
+/// The graph of a vector index on a temporary table holds that table's vectors, so it stays in
+/// memory and never reaches the durable catalogs; the index still serves the session's searches.
+#[tokio::test]
+async fn a_temporary_tables_vector_graph_is_not_persisted() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(root, "INSERT INTO docs VALUES (1, '[1,0,0]')").await;
+    ok(
+        root,
+        "CREATE INDEX docs_emb ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TEMP TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(
+        alice,
+        "INSERT INTO docs VALUES (1, '[1,0,0]'), (2, '[0,1,0]')",
+    )
+    .await;
+    ok(
+        alice,
+        "CREATE INDEX tmp_emb ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    ok(alice, "INSERT INTO docs VALUES (3, '[0,0,1]')").await;
+    assert!(knn_plan(alice, "docs").await.contains("index tmp_emb"));
+    assert_eq!(
+        one(
+            alice,
+            "SELECT CAST(id AS TEXT) FROM docs ORDER BY emb <-> '[0,0,1]' LIMIT 1"
+        )
+        .await,
+        "3"
+    );
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_vector_index_graph_chunks WHERE name = 'tmp_emb'",
+        )
+        .await,
+        "0"
+    );
+}
+
+/// Writing a session's temporary table does not touch the vector index of a table of the same
+/// name, so it does not hold up another session writing that table.
+#[tokio::test]
+async fn writing_a_namesake_leaves_a_vector_index_alone() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(root, "INSERT INTO docs VALUES (1, '[1,0,0]')").await;
+    ok(
+        root,
+        "CREATE INDEX docs_emb ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    ok(root, "GRANT INSERT ON docs TO alice").await;
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TEMP TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(alice, "BEGIN").await;
+    ok(alice, "INSERT INTO docs VALUES (5, '[0,0,1]')").await;
+    let root = &mut db.root;
+    ok(root, "BEGIN").await;
+    ok(root, "INSERT INTO docs VALUES (2, '[0,1,0]')").await;
+    ok(root, "COMMIT").await;
+    ok(&mut db.alice, "COMMIT").await;
+    assert_eq!(
+        one(&mut db.root, "SELECT count(*) FROM public.docs").await,
+        "2"
+    );
+}

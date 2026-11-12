@@ -688,17 +688,33 @@ fn a_pending_sequence_drop_holds_the_name() {
     assert_eq!(Conn::new(&engine).int("SELECT nextval('rs')"), 3);
 }
 
-/// A vector index is recorded under its table's bare name, so a column change on one of two
-/// same-named tables in different schemas refuses rather than move the other's index.
+/// A vector index is recorded with its table's schema, so a column change on one of two
+/// same-named tables in different schemas moves that table's index and leaves the other's alone.
 #[test]
-fn an_ambiguous_vector_index_refuses_the_drop() {
+fn a_column_drop_moves_only_its_own_tables_vector_index() {
     let engine = BtreeEngine::new();
     let mut c = Conn::new(&engine);
     c.run("CREATE TABLE vt (id INT, emb VECTOR(3))");
     c.run("CREATE INDEX vt_h ON vt USING hnsw (emb vector_l2_ops)");
     c.run("CREATE SCHEMA app");
-    c.run("CREATE TABLE app.vt (id INT, other INT, more INT)");
-    c.fails("ALTER TABLE app.vt DROP COLUMN id", "0A000");
-    // A drop that cannot move it (a later column) is fine.
-    c.run("ALTER TABLE app.vt DROP COLUMN more");
+    c.run("CREATE TABLE app.vt (id INT, other INT, emb VECTOR(3))");
+    c.run("CREATE INDEX app_vt_h ON app.vt USING hnsw (emb vector_l2_ops)");
+    c.run("ALTER TABLE app.vt DROP COLUMN id");
+    c.run("ALTER TABLE app.vt DROP COLUMN other");
+    let indexed = c.rows(
+        "SELECT table_schema, index_name, column_name FROM information_schema.statistics \
+         WHERE index_name LIKE '%vt_h' ORDER BY index_name",
+    );
+    let text = |v: &Value| match v {
+        Value::Text(s) => s.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let indexed: Vec<Vec<String>> = indexed
+        .iter()
+        .map(|r| r.iter().map(text).collect())
+        .collect();
+    assert_eq!(
+        indexed,
+        [["app", "app_vt_h", "emb"], ["public", "vt_h", "emb"]]
+    );
 }

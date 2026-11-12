@@ -260,7 +260,7 @@ pub(super) fn maintain_on_change(
         maintain_one(&view, inserted, deleted, engine, txn)?;
     }
     // Keep each vector index's graph (and its persisted blob) current with the same row change.
-    super::ops::maintain_vector_indexes_on_change(&base.name, engine, txn)?;
+    super::ops::maintain_vector_indexes_on_change(base, engine, txn)?;
     Ok(())
 }
 

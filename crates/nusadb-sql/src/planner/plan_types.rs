@@ -613,7 +613,9 @@ pub struct CreateIndexPlan {
 pub struct VectorIndexSpec {
     /// Index name (the catalog key).
     pub name: String,
-    /// Target table name (the catalog stores it by name for read-path lookup).
+    /// The schema of the target table.
+    pub schema: String,
+    /// Target table name (the catalog stores it by schema and name for read-path lookup).
     pub table: String,
     /// The single indexed `VECTOR(n)` column's name.
     pub column: String,

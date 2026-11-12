@@ -334,7 +334,7 @@ pub(super) fn drop_column_dependents(
             }
         }
     }
-    super::shift_vector_indexes_for_drop(engine, txn, &table.name, index)?;
+    super::shift_vector_indexes_for_drop(engine, txn, &table.schema, &table.name, index)?;
     crate::rbac::move_column_grants(
         engine,
         txn,

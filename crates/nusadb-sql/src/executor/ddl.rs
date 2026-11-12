@@ -1755,7 +1755,7 @@ fn refuse_table_rename_with_dependents(
         }
     }
     for index in super::list_vector_indexes(engine, txn)? {
-        if index.table == old {
+        if index.schema == schema && index.table == old {
             return Err(refuse("vector index", &index.name));
         }
     }
@@ -2303,7 +2303,7 @@ fn drop_table_with(
             super::coldefault::drop_defaults_and_sequences(&default_key, engine, txn)?;
             // Drop any `USING hnsw` vector index declared on the table, which
             // lives in the SQL-layer catalog rather than the engine's index namespace.
-            super::delete_vector_indexes_for_table(engine, txn, &plan.table)?;
+            super::delete_vector_indexes_for_table(engine, txn, &plan.schema, &plan.table)?;
             // A materialized view maintained from the table stops following it; it keeps its rows,
             // and a later table of the same name never feeds it.
             super::ivm::forget_base(engine, txn, schema.id)?;
@@ -3126,7 +3126,7 @@ pub(super) fn run_create_index(
         // (like a B-tree backfill) rather than on the first query, and a failed/cancelled build
         // fails this statement instead of leaving a half-built graph for a query to hit. The graph
         // is cached in-process; a fresh process still rebuilds on first use (persistence is separate).
-        if let Some(table) = engine.lookup_table_as_of(txn, &spec.table)? {
+        if let Some(table) = engine.lookup_table_as_of_in(txn, &spec.schema, &spec.table)? {
             ops::warm_vector_index(
                 &spec.name,
                 &table,
