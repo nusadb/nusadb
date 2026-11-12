@@ -33,11 +33,12 @@ use crate::planner::{
     CreateSequencePlan, CreateTableAsPlan, CreateTablePlan, CreateTriggerPlan, CryptoOp,
     DeletePlan, DropDatabasePlan, DropFunctionPlan, DropIndexPlan, DropPolicyPlan,
     DropProcedurePlan, DropSchemaPlan, DropSequencePlan, DropTablePlan, DropTriggerPlan,
-    DropViewPlan, ForeignKeySpec, FrameBound, IndexMeta, InsertPlan, InsertSource, JoinPlan,
-    LogicalPlan, MaterializedViewPlan, MergeMatchedAction, MergePlan, MergeWhen, ModifyingCteDef,
-    OnConflictPlan, OrderByKey, OrderedSetKey, Projection, RecursiveCteDef, SelectPlan, SetOpPlan,
-    SetOpTree, TruncateCascadePlan, TxnCharacteristics, TypedCaseBranch, TypedExpr, TypedExprKind,
-    UniqueConstraintSpec, UpdatePlan, VectorIndexSpec, WindowExpr, WindowFrame,
+    DropViewPlan, ForeignKeySpec, FrameBound, IndexMeta, InsertPlan, InsertSource, IvmBase,
+    JoinPlan, LogicalPlan, MaterializedViewPlan, MergeMatchedAction, MergePlan, MergeWhen,
+    ModifyingCteDef, OnConflictPlan, OrderByKey, OrderedSetKey, Projection, RecursiveCteDef,
+    SelectPlan, SetOpPlan, SetOpTree, TruncateCascadePlan, TxnCharacteristics, TypedCaseBranch,
+    TypedExpr, TypedExprKind, UniqueConstraintSpec, UpdatePlan, VectorIndexSpec, WindowExpr,
+    WindowFrame,
 };
 
 mod dcl;
@@ -1493,7 +1494,11 @@ fn analyze_create_materialized_view(
     {
         return Err(Error::TableExists { name: cv.name });
     }
-    let body = analyze_select((*cv.query).clone(), catalog)?;
+    let (body, resolved) = resolving_tables(|| analyze_select((*cv.query).clone(), catalog));
+    let body = body?;
+    if cv.materialized {
+        refuse_temporary_in_materialized_view(&resolved, catalog.temp_schema().as_deref())?;
+    }
     if !cv.materialized {
         // A plain view re-evaluates on read: validate the body now (done above) and store its SQL
         // plus any explicit column-name list; querying it inlines the parsed body and renames its
@@ -1561,6 +1566,7 @@ fn analyze_create_materialized_view(
         body: Box::new(body),
         definition_sql: cv.definition_sql,
         ivm_base,
+        search_path: catalog.search_path(),
     }))
 }
 
@@ -1573,7 +1579,7 @@ fn analyze_create_materialized_view(
 /// non-volatile). Under these conditions each base row contributes exactly one view row (bag
 /// semantics), so an insert appends one row and a delete removes one — keeping the view byte-for-byte
 /// what a full `REFRESH` would produce.
-fn ivm_base_table(body: &SelectPlan) -> Option<String> {
+fn ivm_base_table(body: &SelectPlan) -> Option<IvmBase> {
     let table = body.table.as_ref()?;
     let structurally_simple = body.from_cte.is_none()
         && body.joins.is_empty()
@@ -1596,7 +1602,11 @@ fn ivm_base_table(body: &SelectPlan) -> Option<String> {
     if !body.projection.iter().all(|p| expr_is_ivm_stable(&p.expr)) {
         return None;
     }
-    Some(table.name.clone())
+    Some(IvmBase {
+        id: table.id,
+        schema: table.schema.clone(),
+        name: table.name.clone(),
+    })
 }
 
 /// Whether a typed expression is stable enough to maintain incrementally: it always yields
@@ -2097,6 +2107,23 @@ fn lookup_table_ref(
              read here (reference the CTE's RETURNING rows instead)"
         )));
     }
+    let found = lookup_table_ref_unrecorded(schema, name, catalog)?;
+    if let Some(table) = &found {
+        RESOLVED_TABLES.with(|cell| {
+            if let Some(tables) = cell.borrow_mut().as_mut() {
+                tables.push((table.schema.clone(), table.name.clone()));
+            }
+        });
+    }
+    Ok(found)
+}
+
+/// [`lookup_table_ref`] without noting the table for [`resolving_tables`].
+fn lookup_table_ref_unrecorded(
+    schema: Option<&str>,
+    name: &str,
+    catalog: &dyn Catalog,
+) -> Result<Option<TableSchema>, Error> {
     if let Some(s) = schema {
         return catalog.lookup_table_in(s, name);
     }
@@ -2114,6 +2141,60 @@ fn lookup_table_ref(
         }
     }
     Ok(None)
+}
+
+thread_local! {
+    /// The tables `lookup_table_ref` resolved while [`resolving_tables`] runs on this thread, as
+    /// `(schema, name)`, or `None` when nothing asks.
+    static RESOLVED_TABLES: std::cell::RefCell<Option<Vec<(String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work`, returning with its result every table a table reference resolved to while it ran,
+/// as `(schema, name)`: those named in a query, in a subquery, and in the body of a view it reads.
+pub(crate) fn resolving_tables<R>(work: impl FnOnce() -> R) -> (R, Vec<(String, String)>) {
+    /// Puts back what an enclosing call was collecting, with this call's tables added to it, also
+    /// when `work` unwinds.
+    struct Restore(Option<Vec<(String, String)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESOLVED_TABLES.with(|cell| {
+                let inner = cell.replace(self.0.take());
+                if let (Some(inner), Some(outer)) = (inner, cell.borrow_mut().as_mut()) {
+                    outer.extend(inner);
+                }
+            });
+        }
+    }
+    let restore = Restore(RESOLVED_TABLES.with(|cell| cell.replace(Some(Vec::new()))));
+    let result = work();
+    let tables = RESOLVED_TABLES.with(|cell| cell.borrow().clone().unwrap_or_default());
+    drop(restore);
+    (result, tables)
+}
+
+/// Refuse a materialized view whose body reads one of the session's temporary tables.
+///
+/// The view is permanent and readable by every role granted it, so rows it took from a temporary
+/// table would outlive the session and reach other sessions; and an incrementally maintained one
+/// would keep following a table no other session can see.
+///
+/// # Errors
+/// `0A000` when one of `tables` lies in the session's temporary schema `temp`.
+pub(crate) fn refuse_temporary_in_materialized_view(
+    tables: &[(String, String)],
+    temp: Option<&str>,
+) -> Result<(), Error> {
+    let Some(temp) = temp else {
+        return Ok(());
+    };
+    if tables.iter().any(|(schema, _)| schema == temp) {
+        return Err(Error::Coded {
+            message: "materialized views must not use temporary tables or views".to_owned(),
+            sqlstate: "0A000",
+        });
+    }
+    Ok(())
 }
 
 // A data-modifying CTE's target table, while it is forbidden, is keyed by folded name to a positive

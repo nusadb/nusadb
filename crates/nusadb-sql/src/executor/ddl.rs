@@ -1759,7 +1759,9 @@ fn refuse_table_rename_with_dependents(
             return Err(refuse("vector index", &index.name));
         }
     }
-    if super::ivm::has_views_for_base(engine, txn, old)? {
+    if let Some(table) = engine.lookup_table_as_of_in(txn, schema, old)?
+        && super::ivm::has_views_for_base(engine, txn, &table)?
+    {
         return Err(Error::DependentObjects(format!(
             "cannot rename table \"{old}\": a materialized view is incrementally maintained from \
              it and would stop following it — drop the view, rename the table, then declare it again"
@@ -2302,6 +2304,9 @@ fn drop_table_with(
             // Drop any `USING hnsw` vector index declared on the table, which
             // lives in the SQL-layer catalog rather than the engine's index namespace.
             super::delete_vector_indexes_for_table(engine, txn, &plan.table)?;
+            // A materialized view maintained from the table stops following it; it keeps its rows,
+            // and a later table of the same name never feeds it.
+            super::ivm::forget_base(engine, txn, schema.id)?;
             // Scrub the table's per-column composite-type rows so a later same-named table cannot
             // inherit them (a non-composite column would otherwise be mis-tagged as composite).
             super::delete_composite_columns_for_table(engine, txn, &plan.schema, &plan.table)?;

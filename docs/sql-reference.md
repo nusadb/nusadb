@@ -1526,6 +1526,15 @@ A materialized view holds the result of its last `REFRESH`. Incremental maintena
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
 
+A materialized view reads the tables its body named when it was created. `REFRESH` resolves the body
+on behalf of the view's owner through the `search_path` in effect at `CREATE`, whichever session
+runs it, and never through that session's temporary tables. An incrementally maintained view follows
+its base table itself: writes to another table of the same name, in another schema or a session's
+temporary one, leave it alone, and dropping the base table ends the maintenance (the view keeps its
+rows, and a later table of the same name does not feed it). A body that reads a temporary table,
+directly or through a view, is refused (`0A000`), since the view would hand that table's rows to
+other sessions.
+
 `ALTER SEQUENCE` takes any mix of `INCREMENT [BY]`, `MINVALUE` / `NO MINVALUE`, `MAXVALUE` /
 `NO MAXVALUE`, `START [WITH]`, `RESTART [[WITH] n]`, `CACHE n` (accepted, no effect) and
 `CYCLE` / `NO CYCLE`, validates the merged definition, and `IF EXISTS` makes a missing sequence a

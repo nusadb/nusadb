@@ -167,6 +167,7 @@ mod index_key;
 mod inheritance;
 mod instrument;
 mod ivm;
+pub use ivm::{SettledViews, settle_incremental_views};
 pub mod join;
 mod lock_skip;
 mod move_skip;
@@ -5782,6 +5783,9 @@ struct ExecCatalog<'a> {
     user: String,
     /// The role resolved for this statement's column checks.
     session: OnceCell<crate::rbac::ResolvedSession>,
+    /// The `search_path` a stored definition is resolved through, for a catalog made by
+    /// [`for_stored_definition`](Self::for_stored_definition); `None` for a statement's own text.
+    stored_path: Option<Vec<String>>,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -5792,6 +5796,27 @@ impl<'a> ExecCatalog<'a> {
             txn,
             user: session_ctx::current_user(),
             session: OnceCell::new(),
+            stored_path: None,
+        }
+    }
+
+    /// A catalog to resolve the stored definition of a materialized view under, on behalf of its
+    /// `owner`: an unqualified name goes through `search_path` alone, never to a temporary table of
+    /// the session that happens to run the statement, so the definition reads the tables it was
+    /// written over whoever refreshes or maintains it. Another session's temporary schema stays as
+    /// out of reach as it is for any statement.
+    fn for_stored_definition(
+        engine: &'a dyn StorageEngine,
+        txn: TxnId,
+        owner: String,
+        search_path: Vec<String>,
+    ) -> Self {
+        Self {
+            engine,
+            txn,
+            user: owner,
+            session: OnceCell::new(),
+            stored_path: Some(search_path),
         }
     }
 }
@@ -5815,6 +5840,19 @@ fn statement_session<'c>(
 impl crate::Catalog for ExecCatalog<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
+    }
+
+    fn search_path(&self) -> Vec<String> {
+        self.stored_path
+            .clone()
+            .unwrap_or_else(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()])
+    }
+
+    fn temp_schema(&self) -> Option<String> {
+        if self.stored_path.is_some() {
+            return None;
+        }
+        session_ctx::current_temp_schema()
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
@@ -5901,7 +5939,9 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn inheritance_descendants(&self, table: &str) -> Result<Vec<String>, Error> {
-        let own = self.temp_schema();
+        // The session's own temporary schema even for a stored definition: it is what keeps other
+        // sessions' temporary children out.
+        let own = session_ctx::current_temp_schema();
         session_inheritance_descendants(self.engine, self.txn, table, own.as_deref())
     }
 
@@ -6942,15 +6982,61 @@ fn run_create_materialized_view(
         engine.insert(txn, table_id, &row::encode(&row, &schema)?)?;
     }
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
+    store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
     // Register for incremental maintenance when the body is IVM-eligible; otherwise the view
     // is full-refresh-only. `OR REPLACE` re-registers (or, for a now-ineligible body, clears any prior
     // registration).
     if let Some(base) = &p.ivm_base {
-        ivm::register_ivm_view(engine, txn, &p.name, base)?;
+        ivm::register_ivm_view(engine, txn, &p.name, table_id, base)?;
     } else {
         ivm::unregister_ivm_view(engine, txn, &p.name)?;
     }
     Ok(ExecutionResult::MaterializedViewCreated)
+}
+
+/// Engine-scoped catalog of the `search_path` each materialized view's body was resolved through,
+/// when it was not the default one: `(view name, schemas joined by commas)`, in the shape of
+/// [`MATVIEW_CATALOG`]. A view with no row resolves through the default schema.
+const MATVIEW_PATH_CATALOG: &str = "nusadb_matview_search_paths";
+
+/// Record the `search_path` materialized view `name` was created under, or forget it when it is
+/// the default one.
+fn store_matview_search_path(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    search_path: &[String],
+) -> Result<(), Error> {
+    let schemas: Vec<&str> = search_path
+        .iter()
+        .map(String::as_str)
+        .filter(|schema| !temp_schemas::is_temporary(engine, schema))
+        .collect();
+    if schemas.is_empty() || schemas == [nusadb_core::PUBLIC_SCHEMA] {
+        delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
+        return Ok(());
+    }
+    // A schema name may hold a comma; quote each one as an identifier.
+    let joined = schemas
+        .iter()
+        .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    store_view_def(engine, txn, MATVIEW_PATH_CATALOG, name, &joined)
+}
+
+/// The `search_path` materialized view `name` was created under.
+fn matview_search_path(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Vec<String>, Error> {
+    Ok(
+        load_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?.map_or_else(
+            || vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+            |joined| crate::search_path_schemas(Some(&joined)),
+        ),
+    )
 }
 
 /// `DROP DATABASE name [FORCE]` (or the `FIX DROP DATABASE name` alias): drop every user table in the
@@ -7180,8 +7266,31 @@ fn run_refresh_materialized_view(
             name: name.to_owned(),
         })?;
     ownership::require_relation(engine, txn, &table.schema, &table.name, "refresh")?;
-    // Re-analyze and re-plan the stored SELECT against the current catalog, then run it.
-    let logical = crate::analyze(crate::parse(&def_sql)?, &ExecCatalog::new(engine, txn))?;
+    // Re-analyze and re-plan the stored SELECT on behalf of the view's owner, resolving it as it
+    // was when the view was created: never through a temporary table of the session refreshing
+    // it, and through the creator's `search_path` (an incrementally maintained view, through the
+    // schema of the table it follows).
+    let logical = if let Some(view) = ivm::registration_of(engine, txn, name)? {
+        crate::planner::LogicalPlan::Select(Box::new(ivm::analyze_maintained(
+            engine, txn, &view, &def_sql,
+        )?))
+    } else {
+        let owner = crate::rbac::object_owner(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &format!("{}.{}", table.schema, table.name),
+        )?;
+        let path = matview_search_path(engine, txn, name)?;
+        let catalog = ExecCatalog::for_stored_definition(engine, txn, owner, path);
+        let (logical, resolved) =
+            crate::analyzer::resolving_tables(|| crate::analyze(crate::parse(&def_sql)?, &catalog));
+        crate::analyzer::refuse_temporary_in_materialized_view(
+            &resolved,
+            session_ctx::current_temp_schema().as_deref(),
+        )?;
+        logical?
+    };
     let PhysicalPlan::Select(op, _) = crate::plan(logical) else {
         return Err(Error::Internal(
             "materialized view definition is not a SELECT".to_owned(),
@@ -7279,6 +7388,7 @@ fn run_drop_view(
         // and stop maintaining it incrementally.
         drop_backing_table(&schema, engine, txn)?;
         delete_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?;
+        delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, &p.name)?;
         ivm::unregister_ivm_view(engine, txn, &p.name)?;
         comment::forget(engine, txn, &comment::matview_key(&p.name))?;
         comment::forget_table(engine, txn, &schema.schema, &schema.name)?;

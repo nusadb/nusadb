@@ -1037,12 +1037,29 @@ pub struct MaterializedViewPlan {
     pub body: Box<SelectPlan>,
     /// The view body as canonical SQL, persisted so `REFRESH` can re-execute it.
     pub definition_sql: String,
-    /// `Some(base_table)` when the body is eligible for incremental view maintenance: a
-    /// single base table, projection + filter only (no join/aggregate/distinct/group/window/limit),
-    /// and stable (subquery- and volatile-free) expressions. The executor then maintains the view
-    /// incrementally on writes to `base_table` instead of requiring a full `REFRESH`. `None` =
+    /// `Some(base)` when the body is eligible for incremental view maintenance: a single base
+    /// table, projection + filter only (no join/aggregate/distinct/group/window/limit), and stable
+    /// (subquery- and volatile-free) expressions. The executor then maintains the view
+    /// incrementally on writes to that table instead of requiring a full `REFRESH`. `None` =
     /// full-refresh-only.
-    pub ivm_base: Option<String>,
+    pub ivm_base: Option<IvmBase>,
+    /// The `search_path` the body was resolved through, so a `REFRESH` from another session
+    /// resolves it the same way.
+    pub search_path: Vec<String>,
+}
+
+/// The table an incrementally maintained materialized view follows.
+///
+/// It is recorded as the view's body resolved it when the view was created, by identity, so another
+/// table of the same name, in another schema or a session's temporary one, is never taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvmBase {
+    /// The table's catalog id.
+    pub id: nusadb_core::TableId,
+    /// The schema the table lives in.
+    pub schema: String,
+    /// The table's name.
+    pub name: String,
 }
 
 /// `CREATE MATERIALIZED VIEW` lowered for execution: the body is an executable operator tree.
@@ -1060,9 +1077,11 @@ pub struct PhysicalMaterializedView {
     pub body: Box<PhysicalOperator>,
     /// The view body as canonical SQL, persisted so `REFRESH` can re-execute it.
     pub definition_sql: String,
-    /// `Some(base_table)` when the view is incrementally maintainable; see
+    /// `Some(base)` when the view is incrementally maintainable; see
     /// [`MaterializedViewPlan::ivm_base`].
-    pub ivm_base: Option<String>,
+    pub ivm_base: Option<IvmBase>,
+    /// See [`MaterializedViewPlan::search_path`].
+    pub search_path: Vec<String>,
 }
 
 /// `CREATE TABLE ... AS <select>`: an analyzed source query plus the derived table schema.

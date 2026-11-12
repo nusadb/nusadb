@@ -1263,7 +1263,7 @@ fn insert_select_can_stream(
     if !triggers.is_empty() {
         return Ok(false);
     }
-    if super::ivm::has_views_for_base(engine, txn, &table.name)? {
+    if super::ivm::has_views_for_base(engine, txn, table)? {
         return Ok(false);
     }
     Ok(true)
@@ -1939,7 +1939,7 @@ fn insert_rows_with_unique(
     triggers.fire_stmt_after(table, engine, txn)?;
     // Incremental view maintenance: append the projected rows to any IVM view over this
     // table.
-    super::ivm::maintain_on_change(&table.name, &full_rows, &[], engine, txn)?;
+    super::ivm::maintain_on_change(table, &full_rows, &[], engine, txn)?;
     Ok((full_rows, tids))
 }
 
@@ -2416,7 +2416,7 @@ fn upsert_rows(
         .chain(inserts.iter().cloned())
         .collect();
     let old_rows: Vec<Row> = updates.iter().map(|(_, old, _)| old.clone()).collect();
-    super::ivm::maintain_on_change(&table.name, &new_rows, &old_rows, engine, txn)?;
+    super::ivm::maintain_on_change(table, &new_rows, &old_rows, engine, txn)?;
     Ok(affected)
 }
 
@@ -4320,7 +4320,7 @@ fn cascade_delete_children(
     // Incremental view maintenance: remove the cascade-deleted rows from any view over
     // the child. The child's secondary-index entries are left in place — the per-tid
     // visibility filter hides them, and VACUUM reclaims them — exactly as `run_delete` does.
-    super::ivm::maintain_on_change(&child.name, &[], &deleted, engine, txn)?;
+    super::ivm::maintain_on_change(child, &[], &deleted, engine, txn)?;
     Ok(())
 }
 
@@ -4446,7 +4446,7 @@ fn cascade_update_children(
     // the child, so a materialized view does not go stale after a cascade.
     let olds: Vec<Row> = written.iter().map(|(_, old, _)| old.clone()).collect();
     let news: Vec<Row> = written.iter().map(|(_, _, new)| new.clone()).collect();
-    super::ivm::maintain_on_change(&child.name, &news, &olds, engine, txn)?;
+    super::ivm::maintain_on_change(child, &news, &olds, engine, txn)?;
     // The caller carries on with these: the rewrite may change a key other rows reference.
     Ok(written)
 }
@@ -6131,7 +6131,7 @@ fn run_update_single(
     // Track each matched row's pre-update value when a changed PRIMARY KEY must propagate to FK
     // children, its old secondary-index entries must be removed, a row trigger binds
     // `OLD`, or an IVM view over this table needs the delete side of the delta.
-    let has_ivm = super::ivm::has_views_for_base(engine, txn, &plan.table.name)?;
+    let has_ivm = super::ivm::has_views_for_base(engine, txn, &plan.table)?;
     // An update through a partitioned parent may move a row, which fires the source partition's
     // DELETE row triggers with the old row.
     // An exclusion constraint compares the old images too (an unchanged row is not re-checked).
@@ -6475,7 +6475,7 @@ fn run_update_single(
             .filter(|(tid, _, _)| !unmoved.contains(tid))
             .filter_map(|(_, old, _)| old.clone())
             .collect();
-        super::ivm::maintain_on_change(&plan.table.name, &new_rows, &old_rows, engine, txn)?;
+        super::ivm::maintain_on_change(&plan.table, &new_rows, &old_rows, engine, txn)?;
     }
     let updated = to_update.len() - unmoved.len();
     if plan.returning.is_empty() {
@@ -6903,7 +6903,7 @@ fn run_delete_single(
     triggers.fire_stmt_after(&plan.table, engine, txn)?;
     // Incremental view maintenance: remove the projected rows from any IVM view over this
     // table.
-    super::ivm::maintain_on_change(&plan.table.name, &[], &deleted_rows, engine, txn)?;
+    super::ivm::maintain_on_change(&plan.table, &[], &deleted_rows, engine, txn)?;
     let deleted = to_delete.len();
     if plan.returning.is_empty() {
         Ok(ExecutionResult::Deleted(deleted))
@@ -7057,7 +7057,7 @@ pub(super) fn run_truncate(
                 engine.delete(txn, table.id, tid)?;
                 removed.push(row);
             }
-            super::ivm::maintain_on_change(&table.name, &[], &removed, engine, txn)?;
+            super::ivm::maintain_on_change(table, &[], &removed, engine, txn)?;
         }
     }
     if plan.restart_identity {
@@ -7098,7 +7098,7 @@ fn truncate_fast_path_applies(
     txn: TxnId,
 ) -> Result<bool, Error> {
     for table in members {
-        if super::ivm::has_views_for_base(engine, txn, &table.name)? {
+        if super::ivm::has_views_for_base(engine, txn, table)? {
             return Ok(false);
         }
     }
@@ -7676,7 +7676,7 @@ fn commit_merge_deletes(
         }
     }
     triggers.fire_stmt_after(table, engine, txn)?;
-    super::ivm::maintain_on_change(&table.name, &[], &deleted_rows, engine, txn)?;
+    super::ivm::maintain_on_change(table, &[], &deleted_rows, engine, txn)?;
     Ok(staged - deletes.len())
 }
 
@@ -7784,9 +7784,9 @@ fn commit_merge_updates(
         }
     }
     triggers.fire_stmt_after(table, engine, txn)?;
-    if super::ivm::has_views_for_base(engine, txn, &table.name)? {
+    if super::ivm::has_views_for_base(engine, txn, table)? {
         let olds: Vec<Row> = updates.iter().map(|(_, o, _)| o.clone()).collect();
-        super::ivm::maintain_on_change(&table.name, &new_rows, &olds, engine, txn)?;
+        super::ivm::maintain_on_change(table, &new_rows, &olds, engine, txn)?;
     }
     Ok(staged - updates.len())
 }

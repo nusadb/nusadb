@@ -51,6 +51,7 @@ pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
                 body: Box::new(plan_select(*p.body)),
                 definition_sql: p.definition_sql,
                 ivm_base: p.ivm_base,
+                search_path: p.search_path,
             })
         },
         LogicalPlan::CreateView(p) => PhysicalPlan::CreateView(p),

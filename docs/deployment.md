@@ -1018,6 +1018,17 @@ more than the grantor's own role would have, never less. To see such rows, list 
 `nusadb_privileges` whose grantor is not the owner and holds no grantable row of its own for the
 same object and privilege.
 
+**Incrementally maintained materialized views.** Earlier releases recorded the table such a view
+follows by its bare name, so a write to any table of that name, in another schema or a session's
+temporary one, changed the view. This release records the table itself. The first time it opens a
+database it records each view the earlier release made, when its definition names the table with
+its schema or a single table carries the name, and logs each at `INFO`. A view whose name is carried
+by tables in several schemas, or whose table is gone, is no longer maintained: the log names it at
+`WARN`, it keeps its rows, `REFRESH MATERIALIZED VIEW` brings it up to date, and creating it again
+`WITH (incremental = true)` maintains it again. Opened again with the earlier release, a view keeps
+being maintained there as that release maintains it, except one this release created over a table
+outside the default schema and one this release stopped maintaining, which wait for `REFRESH`.
+
 A sequence from such a release stays usable by every role, so tables drawing from it keep
 accepting rows: `USAGE`, `SELECT` and `UPDATE` are granted to `PUBLIC` until revoked. The first time
 this release opens a database it records which sequences those are, every sequence the database

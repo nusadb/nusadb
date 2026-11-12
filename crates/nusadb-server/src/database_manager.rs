@@ -430,6 +430,7 @@ impl DatabaseManager {
             note_reserved_prefix_schemas(&engine, name);
             note_legacy_char_indexes(&engine, name);
             note_legacy_sequences(&engine, name);
+            settle_incremental_views(&engine, name);
         }
         spawn_purge_scheduler(&engine, name);
         // Keep this database's planner statistics fresh in the background (no-op if disabled).
@@ -2308,6 +2309,38 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             db,
             error = %e,
             "could not settle the sequences that have no owner; they stay usable by superusers only"
+        ),
+    }
+}
+
+/// Check the incrementally maintained materialized views before any session writes (see
+/// [`settle_incremental_views`](nusadb_sql::settle_incremental_views)), and name each view that is
+/// no longer maintained. A failure is logged and the database still opens; a view an earlier
+/// release recorded is then not maintained until a later open settles it.
+fn settle_incremental_views(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::settle_incremental_views(engine) {
+        Ok(settled) => {
+            for (view, base) in &settled.recorded {
+                tracing::info!(
+                    db,
+                    "materialized view {view} is maintained from table {base}, recorded now by its \
+                     identity rather than by name"
+                );
+            }
+            for (view, reason) in &settled.stopped {
+                tracing::warn!(
+                    db,
+                    "materialized view {view} is no longer maintained incrementally: {reason}. It \
+                     keeps its rows; REFRESH MATERIALIZED VIEW {view} brings it up to date, and \
+                     creating it again WITH (incremental = true) maintains it again"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not check the incrementally maintained materialized views; a view an earlier \
+             release recorded is not maintained until the database opens again"
         ),
     }
 }
