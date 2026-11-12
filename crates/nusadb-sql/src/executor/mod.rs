@@ -4503,7 +4503,7 @@ pub fn catalog_list_indexes_in(
 
 /// The indexes of `schema` the planner may scan through. An index another transaction created
 /// and has not committed is left out: its entries are visible only to that transaction.
-fn scannable_indexes_of(
+pub(super) fn scannable_indexes_of(
     engine: &dyn StorageEngine,
     txn: TxnId,
     schema: &TableSchema,

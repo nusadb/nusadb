@@ -5844,7 +5844,7 @@ fn join_source(
 /// qualifying row is missed and no extra row is affected. Restricting to a unique *point* lookup
 /// also bounds the result to ≤1 row, so there is no scan-order difference to reason about versus a
 /// sequential scan. Only the complete, plain-column indexes are offered as a path
-/// ([`catalog_list_indexes`] already drops still-building indexes; one keyed on expressions has no
+/// ([`scannable_indexes_of`] already drops still-building indexes; one keyed on expressions has no
 /// key columns and is skipped here). A partial unique index is a path only when the `WHERE`
 /// implies its predicate, exactly as for a `SELECT`; its predicate is resolved only when no index
 /// over every row already gives the point lookup.
@@ -5861,7 +5861,9 @@ pub(super) fn try_point_get_rows(
     // the analyzer's `resolve_table_indexes`, but from the executor's live catalog view).
     let mut metas: Vec<crate::planner::IndexMeta> = Vec::new();
     let mut partial: Vec<(crate::IndexInfo, Vec<usize>)> = Vec::new();
-    for info in super::catalog_list_indexes(engine, txn, &table.name)? {
+    // The indexes of this very table: another schema's table of the same name, or a temporary one,
+    // has indexes of its own, and a row address read through them belongs to that other table.
+    for info in super::scannable_indexes_of(engine, txn, table)? {
         let mut columns = Vec::with_capacity(info.columns.len());
         let mut ok = true;
         for col in &info.columns {
