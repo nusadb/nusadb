@@ -1235,6 +1235,9 @@ refused, naming the object, while a view, materialized view, function, procedure
 or trigger body spells the table's name, while an incrementally maintained view or a vector index
 is built on it, or while it is a partition, a partitioned parent, or part of an inheritance chain:
 those find the table by name and would stop resolving. Drop that object, rename, and recreate it.
+A definition that names the table with its schema holds up only that table; one that names it
+without a schema holds up a permanent table of that name in any schema, but not a session's
+temporary table, which only a policy or trigger on that temporary schema's tables can name so.
 
 `ADD COLUMN ... GENERATED ALWAYS AS (expr) STORED` computes the column for every existing row as
 part of the statement, and every later insert or update recomputes it; an explicit value for it is

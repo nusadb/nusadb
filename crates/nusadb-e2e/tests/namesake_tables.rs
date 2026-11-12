@@ -395,3 +395,48 @@ async fn a_quoted_sequence_name_finds_the_sessions_own_first() {
         );
     }
 }
+
+/// A stored definition holds up the rename of the table it can name: one it names with that
+/// table's schema, or a permanent one it names without a schema. A table of the same name in
+/// another schema, or a session's temporary one, can be renamed.
+#[tokio::test]
+async fn a_rename_is_held_up_only_by_definitions_that_can_name_the_table() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE TABLE ta (a INT)").await;
+    ok(root, "CREATE TABLE app.ta (a INT)").await;
+    ok(root, "CREATE TABLE tq (a INT)").await;
+    ok(root, "CREATE VIEW v AS SELECT a FROM public.ta").await;
+    ok(root, "GRANT SELECT ON v TO alice").await;
+    refused(root, "ALTER TABLE ta RENAME TO tb", "2BP01").await;
+    ok(root, "ALTER TABLE app.ta RENAME TO tb").await;
+    ok(root, "ALTER TABLE app.tb RENAME TO ta").await;
+    // A definition that names it without a schema may mean any permanent table of the name.
+    ok(root, "CREATE VIEW w AS SELECT a FROM ta").await;
+    refused(root, "ALTER TABLE app.ta RENAME TO tb", "2BP01").await;
+
+    // A session's temporary table of the name is never what those definitions were written over.
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TEMP TABLE ta (a INT)").await;
+    ok(alice, "ALTER TABLE ta RENAME TO tz").await;
+    ok(alice, "CREATE TEMP TABLE tq (a INT)").await;
+    let schema = one(
+        alice,
+        "SELECT table_schema FROM information_schema.tables WHERE table_name = 'tq' \
+         AND table_schema <> 'public'",
+    )
+    .await;
+    // A definition that names the temporary table with its schema holds up its rename, and only
+    // its rename.
+    let root = &mut db.root;
+    ok(
+        root,
+        &format!("CREATE VIEW sv AS SELECT a FROM {schema}.tq"),
+    )
+    .await;
+    refused(&mut db.alice, "ALTER TABLE tq RENAME TO tr", "2BP01").await;
+    let root = &mut db.root;
+    ok(root, "DROP VIEW w").await;
+    ok(root, "ALTER TABLE tq RENAME TO tr").await;
+}

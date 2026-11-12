@@ -4073,6 +4073,31 @@ fn a_vector_index_def_written_before_metrics_reads_as_cosine() {
     );
 }
 
+/// The rename guard's table matcher tells a name qualified with the table's schema from one
+/// qualified with another and from a bare one, whatever the quoting and case.
+#[test]
+fn sql_mentions_table_tells_the_schema_of_each_mention() {
+    use super::ddl::sql_mentions_table as m;
+    assert_eq!(m("SELECT a FROM app.ta", "app", "ta"), (true, false));
+    assert_eq!(m("SELECT a FROM APP.\"TA\"", "app", "ta"), (true, false));
+    assert_eq!(
+        m("SELECT a FROM \"my app\".ta", "my app", "ta"),
+        (true, false)
+    );
+    assert_eq!(m("SELECT a FROM public.ta", "app", "ta"), (false, false));
+    assert_eq!(m("SELECT a FROM ta", "app", "ta"), (false, true));
+    assert_eq!(
+        m("SELECT a FROM public.ta JOIN app.ta USING (a)", "app", "ta"),
+        (true, false)
+    );
+    assert_eq!(
+        m("SELECT a FROM tab, x.ta_old", "app", "ta"),
+        (false, false)
+    );
+    // A string literal counts, as for a column.
+    assert_eq!(m("SELECT 'ta'", "app", "ta"), (false, true));
+}
+
 /// The rename guard's whole-identifier matcher: it errs toward matching (a string literal counts),
 /// never matches inside a longer name, and folds the full character set — a predicate is stored as
 /// written while a column name is folded, so `CHECK (B > 0)` and a non-ASCII `CAFÉ` both refer to

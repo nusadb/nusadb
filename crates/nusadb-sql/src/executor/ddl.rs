@@ -1698,6 +1698,14 @@ fn copy_like_metadata(
 /// vector index declared on it, partition or inheritance metadata naming it, and a row-security
 /// marker recorded before namespaces were, which covers every schema's table of this name and so
 /// cannot be moved for one of them.
+///
+/// A text names the table when it qualifies the name with the table's schema, or spells the name
+/// without a schema and could resolve it to this table: any table of a permanent schema, but a
+/// session's temporary table only from a policy or trigger of that same schema. No other stored
+/// definition is written over a temporary table (a materialized view over one is refused, and a
+/// view or routine reads whatever its reader's names resolve to), so a view over `public.t` does not
+/// hold up the rename of a session's own temporary `t`, nor one that names `app.t` the rename of
+/// `public.t`.
 fn refuse_table_rename_with_dependents(
     schema: &str,
     old: &str,
@@ -1710,10 +1718,15 @@ fn refuse_table_rename_with_dependents(
              resolving — drop it, rename the table, then declare it again"
         ))
     };
-    let qualified = format!("{schema}.{old}");
     let display = crate::analyzer::qualified_display(schema, old);
-    let mentions =
-        |sql: &str| sql_mentions_column(sql, old) || sql_mentions_column(sql, &qualified);
+    let temporary = super::temp_schemas::is_temporary(engine, schema);
+    // `home`: the schema the definition belongs to, when it lives with a table (a policy or a
+    // trigger); an unqualified name in it may mean a temporary table of that schema.
+    let names = |sql: &str, home: Option<&str>| {
+        let (qualified_here, unqualified) = sql_mentions_table(sql, schema, old);
+        qualified_here || (unqualified && (!temporary || home == Some(schema)))
+    };
+    let mentions = |sql: &str| names(sql, None);
     if super::covered_by_unrecorded_namespace(engine, txn, old)? {
         return Err(Error::DependentObjects(format!(
             "cannot rename table \"{old}\": its row-security marker was recorded without a \
@@ -1741,17 +1754,19 @@ fn refuse_table_rename_with_dependents(
     // A predicate or body that spells the table's name breaks whether the policy or trigger is on
     // this table (its row moves, its text does not) or on another.
     for row in scan_text_catalog(engine, txn, POLICY_CATALOG, &[8, 7])? {
-        if let [_, name, _, _, using, check, ..] = row.as_slice()
-            && (mentions(using) || mentions(check))
-        {
-            return Err(refuse("policy", name));
+        if let [_, name, _, _, using, check, rest @ ..] = row.as_slice() {
+            let home = rest.get(1).map(String::as_str);
+            if names(using, home) || names(check, home) {
+                return Err(refuse("policy", name));
+            }
         }
     }
     for row in scan_text_catalog(engine, txn, super::trigger::TRIGGER_CATALOG, &[9, 8, 7])? {
-        if let [name, _, _, _, _, when, action, ..] = row.as_slice()
-            && (mentions(when) || mentions(action))
-        {
-            return Err(refuse("trigger", name));
+        if let [name, _, _, _, _, when, action, rest @ ..] = row.as_slice() {
+            let home = rest.get(1).map(String::as_str);
+            if names(when, home) || names(action, home) {
+                return Err(refuse("trigger", name));
+            }
         }
     }
     for index in super::list_vector_indexes(engine, txn)? {
@@ -2034,6 +2049,48 @@ pub(super) fn sql_mentions_column(sql: &str, column: &str) -> bool {
         from = end + sql[end..].find(|c| !is_part(c)).unwrap_or(sql.len() - end);
     }
     false
+}
+
+/// How `sql` spells the table `table` of `schema`: whether it qualifies the name with that schema
+/// (`schema.table`, either part quoted or not), and whether it spells the name without a schema.
+/// Matched on whole identifiers, folded, and erring toward a match as [`sql_mentions_column`] does.
+pub(super) fn sql_mentions_table(sql: &str, schema: &str, table: &str) -> (bool, bool) {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let (sql, schema, table) = (
+        sql.to_lowercase(),
+        schema.to_lowercase(),
+        table.to_lowercase(),
+    );
+    let (mut qualified, mut unqualified) = (false, false);
+    let mut from = 0;
+    while let Some(offset) = sql[from..].find(&table) {
+        let at = from + offset;
+        let end = at + table.len();
+        let before = sql[..at].chars().next_back();
+        let after = sql[end..].chars().next();
+        if !before.is_some_and(is_part) && !after.is_some_and(is_part) {
+            // Step back over a closing quote of this name, then look for the dot of a qualifier.
+            let head = sql[..at].strip_suffix('"').unwrap_or(&sql[..at]);
+            let head = head.trim_end();
+            match head.strip_suffix('.') {
+                Some(rest) => {
+                    let rest = rest.trim_end();
+                    let rest = rest.strip_suffix('"').unwrap_or(rest);
+                    let start = rest
+                        .char_indices()
+                        .rev()
+                        .find(|&(_, c)| !is_part(c))
+                        .map_or(0, |(i, c)| i + c.len_utf8());
+                    if rest[start..] == schema || rest.ends_with(&format!("\"{schema}")) {
+                        qualified = true;
+                    }
+                },
+                None => unqualified = true,
+            }
+        }
+        from = end + sql[end..].find(|c| !is_part(c)).unwrap_or(sql.len() - end);
+    }
+    (qualified, unqualified)
 }
 
 /// Resolve the table a foreign key points at.
