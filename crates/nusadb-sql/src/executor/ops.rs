@@ -1006,12 +1006,27 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
 /// The sequence key a `nextval`/`currval`/`setval` argument names. `'"app.q"'` names the sequence
 /// whose own name is `app.q`, filed in the default schema under that key; `'app.q'` names sequence
 /// `q` of schema `app`, so a default-schema sequence whose name merely holds that dot is not it.
+/// An unqualified name, quoted or not, finds the session's own temporary sequence first.
 fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
+    // The session's own temporary sequence of `name` (a temporary `SERIAL` column's), as a bare
+    // table name finds its temporary table.
+    let own_temporary = |name: &str| -> Result<Option<String>, Error> {
+        if let Some(temp) = super::session_ctx::current_temp_schema() {
+            let key = crate::analyzer::qualified_display(&temp, name);
+            if engine.lookup_sequence(&key)?.is_some() {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    };
     if let Some(quoted) = text
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
         && !quoted.contains('"')
     {
+        if let Some(key) = own_temporary(quoted)? {
+            return Ok(key);
+        }
         // The default schema's sequence of that whole name, never another schema's of that key.
         if let Some(txn) = super::eval::exec_txn()
             && !super::filed_key_is(
@@ -1029,15 +1044,7 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         return Ok(quoted.to_owned());
     }
     let Some((schema, _)) = text.split_once('.') else {
-        // A bare name finds the session's own temporary sequence (a temporary `SERIAL` column's)
-        // first, as a bare table name finds its temporary table.
-        if let Some(temp) = super::session_ctx::current_temp_schema() {
-            let key = crate::analyzer::qualified_display(&temp, text);
-            if engine.lookup_sequence(&key)?.is_some() {
-                return Ok(key);
-            }
-        }
-        return Ok(text.to_owned());
+        return Ok(own_temporary(text)?.unwrap_or_else(|| text.to_owned()));
     };
     let Some(txn) = super::eval::exec_txn() else {
         return Ok(text.to_owned());

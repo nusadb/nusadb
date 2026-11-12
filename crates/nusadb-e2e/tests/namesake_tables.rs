@@ -364,3 +364,34 @@ async fn writing_a_namesake_leaves_a_vector_index_alone() {
         "2"
     );
 }
+
+/// An unqualified sequence name finds the session's own temporary sequence first, quoted or not,
+/// as an unqualified table name finds its temporary table.
+#[tokio::test]
+async fn a_quoted_sequence_name_finds_the_sessions_own_first() {
+    for extended in [false, true] {
+        let mut db = Db::new().await;
+        let root = &mut db.root;
+        ok(root, "CREATE TABLE pub (id SERIAL, v INT)").await;
+        ok(root, "INSERT INTO pub (v) VALUES (1), (2), (3)").await;
+        let alice = &mut db.alice;
+        ok(alice, "CREATE TEMP TABLE pub (id SERIAL, v INT)").await;
+        let value = |rows: wire_session::Rows| rows[0][0].clone().unwrap();
+        for (sql, expected) in [
+            ("SELECT nextval('pub_id_seq')", "1"),
+            ("SELECT nextval('\"pub_id_seq\"')", "2"),
+            ("SELECT currval('\"pub_id_seq\"')", "2"),
+            ("SELECT setval('\"pub_id_seq\"', 10)", "10"),
+            ("SELECT nextval('pub_id_seq')", "11"),
+        ] {
+            let rows = run_as(alice, sql, extended)
+                .await
+                .unwrap_or_else(|code| panic!("`{sql}` (extended: {extended}) refused: {code}"));
+            assert_eq!(value(rows), expected, "`{sql}` (extended: {extended})");
+        }
+        assert_eq!(
+            one(&mut db.root, "SELECT nextval('\"pub_id_seq\"')").await,
+            "4"
+        );
+    }
+}
