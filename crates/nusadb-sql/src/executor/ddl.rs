@@ -3505,6 +3505,7 @@ pub(super) fn run_alter_table(
         } => {
             let to = format!("{schema}.{name}");
             super::require_renamed_name_free(engine, txn, &schema, &name)?;
+            super::hold_renamed_table(engine, txn, table, &schema, &old)?;
             refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             // Ownership and grants (table- and column-level): without this the renamed table

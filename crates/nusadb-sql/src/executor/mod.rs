@@ -6810,7 +6810,44 @@ pub(super) fn require_renamed_name_free(
         schema,
         nusadb_core::engine::RowLockMode::Shared,
     )?;
+    // The schema may have been dropped since the statement was analyzed; once it is held, it is
+    // looked up as last committed, as `claim_schema` does.
+    if schema != nusadb_core::PUBLIC_SCHEMA && engine.lookup_schema(schema)?.is_none() {
+        return Err(Error::SchemaNotFound {
+            name: schema.to_owned(),
+        });
+    }
     require_claimed_name_free(engine, txn, schema, name, Relation::Table)
+}
+
+/// Hold the table `table`, which a rename names as `old` in `schema`, and require that it still
+/// exists as last committed.
+///
+/// The statement found the table when it was analyzed, but another transaction may have dropped
+/// it since. While that drop is in flight the table cannot be taken (`40001`, the engine does not
+/// wait); once it has committed the table is gone (`42P01`).
+///
+/// # Errors
+/// `40001` while another transaction holds the table; `42P01` when it no longer exists.
+pub(super) fn hold_renamed_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+    schema: &str,
+    old: &str,
+) -> Result<(), Error> {
+    engine.lock_table(
+        txn,
+        table,
+        nusadb_core::engine::TableLockMode::AccessExclusive,
+    )?;
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    match engine.lookup_table_as_of_in(txn, schema, old)? {
+        Some(found) if found.id == table => Ok(()),
+        _ => Err(Error::TableNotFound {
+            name: crate::analyzer::qualified_display(schema, old),
+        }),
+    }
 }
 
 /// [`require_relation_name_free`], once `schema` is held.
