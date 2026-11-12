@@ -1135,7 +1135,11 @@ counter; a directory such a release left that way is cleared the same way on its
 
 **Sequences and schemas.** `information_schema.sequences` and `information_schema.views` report
 each object under the schema it was created in and its name there; earlier releases reported every
-one under `public`, with a sequence of another schema named `schema.name`. `DROP SEQUENCE` of the
+one under `public`, with a sequence of another schema named `schema.name`. The sequence of a
+`SERIAL` or identity column that an earlier release made for a table outside the default schema is
+the exception: that release recorded no schema for it, so it is still listed under `public` with
+its key as its name (`public | app.t_id_seq` for `app.t`), even after `ALTER SEQUENCE`. It works as
+before; only the listing differs. `DROP SEQUENCE` of the
 sequence a `SERIAL` or identity column draws from is refused with `2BP01`, where earlier releases
 dropped it and left the column failing every insert; the sequence goes with its table. A
 `CREATE SCHEMA` of a schema another transaction has not finished creating fails with `40001`

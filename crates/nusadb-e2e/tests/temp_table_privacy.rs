@@ -951,7 +951,7 @@ async fn a_role_with_a_live_session_can_be_dropped_once_its_temporary_objects_ar
 /// `information_schema.sequences` and `information_schema.views` report the schema each object
 /// was made in, so another session's temporary sequences and views are hidden like its tables;
 /// `SHOW TABLES` hides them too. `current_schema()` names the first schema of the path the session
-/// may use.
+/// may use, and is `NULL` when the path names none.
 #[tokio::test]
 async fn listings_and_current_schema_leave_out_another_sessions_temporary_schema() {
     let mut db = Db::new().await;
@@ -1001,8 +1001,15 @@ async fn listings_and_current_schema_leave_out_another_sessions_temporary_schema
     // superuser's does not.
     assert_eq!(one(&mut second, "SELECT current_schema()").await, "public");
     assert_eq!(one(&mut root, "SELECT current_schema()").await, schema);
+    // With no other schema named on the path, it has no current schema; the default schema an
+    // unqualified name falls back to is not one the path names.
     ok(&mut second, &format!("SET search_path = {schema}")).await;
-    assert_eq!(one(&mut second, "SELECT current_schema()").await, "public");
+    assert_eq!(
+        ok(&mut second, "SELECT current_schema()").await,
+        vec![vec![None]]
+    );
+    ok(&mut second, &format!("SET search_path = {schema}, app")).await;
+    assert_eq!(one(&mut second, "SELECT current_schema()").await, "app");
     ok(&mut own, &format!("SET search_path = {schema}, app")).await;
     assert_eq!(one(&mut own, "SELECT current_schema()").await, schema);
 }

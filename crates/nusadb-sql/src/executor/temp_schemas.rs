@@ -411,27 +411,33 @@ pub(super) fn reached_by_bare_name(
 
 /// What `CURRENT_SCHEMA()` reports for the statement on this thread: the first schema of its path
 /// it may use. A role that is not a superuser passes over another session's temporary schema, as
-/// its `search_path` does.
-pub(super) fn current_schema_pinned() -> String {
+/// its `search_path` does; when no schema the path names is left, there is none (`NULL`). The
+/// default schema a bare name falls back to is not one the path names.
+pub(super) fn current_schema_pinned() -> Option<String> {
     let schema = super::session_ctx::current_schema();
     if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
-        return schema;
+        return Some(schema);
     }
     super::eval::with_exec_context(|engine, txn| {
         if !is_other_sessions_pinned(engine, &schema)
             || pinned_superuser(engine, txn).unwrap_or(false)
         {
-            return schema.clone();
+            return Some(schema.clone());
         }
-        let path =
-            crate::search_path_schemas(super::session_ctx::setting("search_path").as_deref());
+        let setting = super::session_ctx::setting("search_path");
+        let named: Vec<String> = setting
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(|part| part.trim().trim_matches(['"', '\'']).trim().to_owned())
+            .filter(|part| !part.is_empty() && part != "$user")
+            .collect();
         let own = super::session_ctx::current_temp_schema();
-        visible_search_path(engine, path, own.as_deref(), || false)
+        visible_search_path(engine, named, own.as_deref(), || false)
             .into_iter()
             .next()
-            .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
     })
-    .unwrap_or(schema)
+    .unwrap_or(Some(schema))
 }
 
 /// [`check_pinned`] for a catalog key: `schema.name`, or a bare name of the default schema.

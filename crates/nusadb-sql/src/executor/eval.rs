@@ -667,7 +667,9 @@ fn eval_scalar_function(
             return Ok(Text(super::session_ctx::current_database()));
         },
         F::CurrentSchema => {
-            return Ok(Text(super::temp_schemas::current_schema_pinned()));
+            return Ok(
+                super::temp_schemas::current_schema_pinned().map_or(crate::ast::Value::Null, Text)
+            );
         },
         // UUID generator: a fresh random v4 UUID per call. Entropy comes from the OS
         // CSPRNG (`getrandom`), deliberately *not* the seedable `RANDOM()` PRNG (`super::rng`), so

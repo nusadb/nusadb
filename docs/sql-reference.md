@@ -792,14 +792,18 @@ CREATE TEMP TABLE scratch (id INT) ON COMMIT DROP;
 The rows in that schema are the session's alone, whatever the role of another session, and that
 includes a second session of the same role, as a connection pool opens. That holds whether the
 statement names the schema, reaches it through `search_path`, or runs a view or routine that names
-it:
+it, and nothing derived from a permanent table takes them for its own: a materialized view may not
+read a temporary table, an incrementally maintained one and a vector index follow their own table
+and no other of the same name, and the graph of a vector index on a temporary table is kept in
+memory only:
 
 - A role that is not a superuser is refused as for a schema it has no access to (`42501`), for
   every statement, and its `search_path` passes over the schema, so a name that is only there is
   not found (`42P01`; a table-form `COPY` reports a table it does not find to such a role with
   `42501`, as it does any missing table). A table-form `COPY` passes over the schema for a
   superuser as well. `current_schema()` passes over it the same way, naming the first schema of the
-  path the role may use.
+  path the role may use, or `NULL` when the path names no other schema (the default schema an
+  unqualified name falls back to does not count).
 - A superuser is refused with `0A000` (`cannot access temporary tables of other sessions`) by
   every statement that reads or writes the rows there or changes how they are stored: queries,
   `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY`, `EXPLAIN`, `CREATE TABLE ... AS`,
@@ -807,7 +811,7 @@ it:
   than a rename (`ALTER TABLE ... OWNER TO` included), and `nextval`, `currval`, `setval` and
   `ALTER SEQUENCE` on a sequence there.
 - A superuser may change what is there in the catalog, as it may for any object: `DROP TABLE`,
-  `DROP VIEW`, `DROP SEQUENCE`, `DROP INDEX`, `DROP SCHEMA ... CASCADE`,
+  `DROP INDEX`, `DROP SCHEMA ... CASCADE`,
   `ALTER TABLE ... RENAME [COLUMN]`, `ALTER SCHEMA ... OWNER TO`, `GRANT` and `REVOKE` on the
   objects, the schema and `ALL TABLES IN SCHEMA`, `COMMENT ON`, `LOCK TABLE`, `ANALYZE` (which
   leaves another session's tables alone), `REINDEX SCHEMA` (which passes over them), and a view
@@ -822,8 +826,10 @@ it:
   takes the old name. After a superuser drops the whole schema, the session's next temporary table
   makes it again. A role whose live session holds temporary tables cannot be dropped (`2BP01`)
   until those tables are dropped.
-- A superuser's `DROP`, `ALTER` or `LOCK` of a table another session is using in an open
-  transaction does not wait: it fails with `40001` and can be retried.
+- A superuser's `DROP`, `ALTER` or `LOCK` of a table another session has written in its open
+  transaction does not wait: it fails with `40001` and can be retried. When that transaction has
+  only read the table, or holds a cursor on it, a `DROP TABLE` or a rename goes through, and the
+  owning session gets `42P01` the next time it names the table.
 - `information_schema` and `SHOW TABLES` list a session's own temporary tables, views, sequences
   and schema, and nothing of another session's, for a superuser too.
 
