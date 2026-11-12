@@ -2274,7 +2274,9 @@ impl Drop for AllowGuard {
 
 /// The namespace a policy statement's table resolves into.
 ///
-/// Deliberately the same lookup `analyze_create_policy` uses, so the two cannot answer differently.
+/// Deliberately the same lookup `analyze_create_policy` uses, so the two cannot answer differently:
+/// the session's temporary table of the name first, then the `search_path`, as any reference to a
+/// table is resolved.
 /// `absent_is_ok` keeps `DROP POLICY IF EXISTS` a no-op on a table that does not exist, which is
 /// what it did before the table was consulted at all.
 fn policy_target_schema(
@@ -2282,7 +2284,7 @@ fn policy_target_schema(
     absent_is_ok: bool,
     catalog: &dyn Catalog,
 ) -> Result<String, Error> {
-    match catalog.lookup_table(table)? {
+    match lookup_table_ref(None, table, catalog)? {
         Some(found) => Ok(found.schema),
         None if absent_is_ok => Ok(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
         None => Err(Error::TableNotFound {
@@ -2375,9 +2377,8 @@ fn analyze_create_policy(
     catalog: &dyn Catalog,
 ) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "create a row-level-security policy")?;
-    let table = catalog
-        .lookup_table(&cp.table)?
-        .ok_or_else(|| Error::TableNotFound {
+    let table =
+        lookup_table_ref(None, &cp.table, catalog)?.ok_or_else(|| Error::TableNotFound {
             name: cp.table.clone(),
         })?;
     let scope = single_table_scope(&table);
@@ -2410,9 +2411,8 @@ fn analyze_create_policy(
 /// over the table's columns. Lowered to a row replacement so it reuses the `CreatePolicy` path.
 fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "alter a row-level-security policy")?;
-    let table = catalog
-        .lookup_table(&ap.table)?
-        .ok_or_else(|| Error::TableNotFound {
+    let table =
+        lookup_table_ref(None, &ap.table, catalog)?.ok_or_else(|| Error::TableNotFound {
             name: ap.table.clone(),
         })?;
     let existing = catalog

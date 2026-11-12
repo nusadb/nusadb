@@ -440,3 +440,47 @@ async fn a_rename_is_held_up_only_by_definitions_that_can_name_the_table() {
     ok(root, "DROP VIEW w").await;
     ok(root, "ALTER TABLE tq RENAME TO tr").await;
 }
+
+/// `CREATE`/`ALTER`/`DROP POLICY` and `ALTER TABLE ... OWNER TO` reach the table an unqualified
+/// reference would: the session's temporary table of the name first, then the `search_path`.
+#[tokio::test]
+async fn policies_and_owner_changes_reach_the_table_a_reference_would() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE TABLE st (a INT)").await;
+    ok(root, "CREATE TABLE app.st (a INT)").await;
+    ok(root, "CREATE TEMP TABLE st (a INT)").await;
+    let temp = one(
+        root,
+        "SELECT table_schema FROM information_schema.tables WHERE table_name = 'st' \
+         AND table_schema NOT IN ('public', 'app')",
+    )
+    .await;
+    let policies = "SELECT coalesce(string_agg(schema || '.' || name, ',' ORDER BY name), '') \
+                    FROM nusadb_policies";
+    let owners = "SELECT string_agg(object || '=' || owner, ',' ORDER BY object) \
+                  FROM nusadb_owners WHERE object LIKE '%.st'";
+    ok(root, "CREATE POLICY p ON st USING (a > 0)").await;
+    assert_eq!(one(root, policies).await, format!("{temp}.p"));
+    ok(root, "ALTER POLICY p ON st USING (a > 1)").await;
+    ok(root, "ALTER TABLE st OWNER TO alice").await;
+    assert_eq!(
+        one(root, owners).await,
+        format!("app.st=nusadb-root,{temp}.st=alice,public.st=nusadb-root")
+    );
+    ok(root, "DROP POLICY p ON st").await;
+    assert_eq!(one(root, policies).await, "");
+
+    ok(root, "DROP TABLE st").await;
+    ok(root, "SET search_path = app, public").await;
+    ok(root, "CREATE POLICY q ON st USING (a > 0)").await;
+    assert_eq!(one(root, policies).await, "app.q");
+    ok(root, "ALTER TABLE st OWNER TO alice").await;
+    assert_eq!(
+        one(root, owners).await,
+        "app.st=alice,public.st=nusadb-root"
+    );
+    ok(root, "DROP POLICY q ON st").await;
+    assert_eq!(one(root, policies).await, "");
+}

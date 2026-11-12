@@ -743,7 +743,7 @@ pub(super) fn analyze_alter_owner(
         (_, Some(schema)) => schema,
         (ast::OwnedKind::Sequence, None) => catalog.current_schema(),
         (ast::OwnedKind::Table | ast::OwnedKind::View | ast::OwnedKind::MaterializedView, None) => {
-            if let Some(table) = catalog.lookup_table(&ao.name)? {
+            if let Some(table) = super::lookup_table_ref(None, &ao.name, catalog)? {
                 table.schema
             } else if let Some(key) = super::select::view_lookup_key(None, &ao.name, catalog)? {
                 // A key that is the name itself is a default-schema view's, whatever dot the
