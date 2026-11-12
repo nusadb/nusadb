@@ -1126,6 +1126,13 @@ one (`42P16`), and a temporary partition of a permanent table (`42809`). Tempora
 outlive their session, so nothing on disk changes; an application that made either of these must
 use a permanent table, or temporary tables on both sides.
 
+When the server stops without ending its sessions (a crash, `SIGKILL`), the catalog entries kept
+for their temporary tables (owners and grants, comments, column defaults and the sequences of their
+`SERIAL` columns, vector index declarations, triggers and the like) are cleared the next time the
+database opens, and each temporary schema cleared is logged at `INFO`. Earlier releases kept them, so a
+later session given the same temporary schema name could continue a dead session's `SERIAL`
+counter; a directory such a release left that way is cleared the same way on its first open.
+
 **Sequences and schemas.** `information_schema.sequences` and `information_schema.views` report
 each object under the schema it was created in and its name there; earlier releases reported every
 one under `public`, with a sequence of another schema named `schema.name`. `DROP SEQUENCE` of the

@@ -426,6 +426,7 @@ impl DatabaseManager {
         // table name. A standby gets the primary's repair through the log.
         if !self.is_standby() {
             repair_column_defaults(&engine, name);
+            purge_dead_temporary_schemas(&engine, name);
             note_orphaned_schema_objects(&engine, name);
             note_reserved_prefix_schemas(&engine, name);
             note_legacy_char_indexes(&engine, name);
@@ -2309,6 +2310,41 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             db,
             error = %e,
             "could not settle the sequences that have no owner; they stay usable by superusers only"
+        ),
+    }
+}
+
+/// Clear what the temporary schemas of sessions that ended with the previous process left in the
+/// catalogs (see [`purge_dead_temporary_schemas`](nusadb_sql::purge_dead_temporary_schemas)), before
+/// any session can be handed one of their names. A failure is logged as an error and the database
+/// still opens.
+fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) {
+    let sequences = match engine.sequence_names() {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::error!(
+                db,
+                error = %e,
+                "could not list the sequences of the database to clear what ended sessions left"
+            );
+            return;
+        },
+    };
+    match nusadb_sql::purge_dead_temporary_schemas(engine, &sequences) {
+        Ok(cleared) => {
+            for schema in cleared {
+                tracing::info!(
+                    db,
+                    "cleared the catalog entries the temporary schema {schema} of a session that \
+                     ended with the previous server process left behind"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not clear the catalog entries left by the temporary schemas of sessions that \
+             ended with the previous server process"
         ),
     }
 }

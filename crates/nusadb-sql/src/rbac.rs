@@ -1424,6 +1424,49 @@ pub fn objects_owned_by(
     Ok(owned)
 }
 
+/// Every `kind` object with a recorded owner whose name satisfies `pick`.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn owned_objects_where(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    pick: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
+        return Ok(out);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &OWNER_SCHEMA)?;
+        if let [ast::Value::Text(k), ast::Value::Text(o), ..] = row.as_slice()
+            && k == kind.as_str()
+            && pick(o)
+        {
+            out.push(o.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Remove every grant on a `kind` object whose name satisfies `pick`.
+///
+/// For a table its column grants go too, in one pass over each privilege catalog. For work no
+/// statement races, such as clearing what a dead session left as a database opens.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn delete_grants_where(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    pick: impl Fn(&str) -> bool,
+) -> Result<(), Error> {
+    delete_grants_matching(engine, txn, kind, None, pick)
+}
+
 /// Rename an object's ownership record, keeping the owner. Called from `ALTER ... RENAME` so a
 /// renamed object does not silently revert to the unowned (superuser-only) default.
 ///

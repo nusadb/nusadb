@@ -534,6 +534,37 @@ pub(super) fn drop_defaults_and_sequences(
     Ok(())
 }
 
+/// Drop the defaults of every table of `schema`, and the sequences they own (see
+/// [`drop_defaults_and_sequences`]), for a schema whose tables are gone.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn drop_defaults_in_schema(
+    schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(());
+    };
+    let prefix = format!("{schema}.");
+    let mut tables = std::collections::BTreeSet::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let Some(ast::Value::Text(table)) = row.first()
+            && table.starts_with(&prefix)
+        {
+            tables.insert(table.clone());
+        }
+    }
+    drop(scan);
+    for table in tables {
+        drop_defaults_and_sequences(&table, engine, txn)?;
+    }
+    Ok(())
+}
+
 /// Load `table`'s defaults as `(column, default SQL)` pairs. The fast path (no catalog, or no default
 /// for `table`) costs a single catalog lookup.
 /// The sequence of every `SERIAL` or identity column in the catalog.

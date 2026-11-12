@@ -196,7 +196,7 @@ use agg::*;
 use ddl::*;
 pub use ddl::{
     OrphanedSchemaObject, drop_schema_cascade, drop_temp_schema, orphaned_schema_objects,
-    reserved_prefix_schemas, session_temp_schema_name,
+    purge_dead_temporary_schemas, reserved_prefix_schemas, session_temp_schema_name,
 };
 use dml::*;
 use join::*;
@@ -7981,6 +7981,36 @@ fn delete_enum_columns_for_table(
     let removed = victims.len();
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
+    }
+    Ok(removed)
+}
+
+/// Remove the enum and composite rows of every column of every table of `schema`, for a schema
+/// whose tables are gone. Returns the number removed.
+pub(super) fn delete_column_types_in_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<usize, Error> {
+    let prefix = format!("{schema}{ENUM_LABEL_SEP}");
+    let mut removed = 0;
+    for catalog in [ENUM_COLUMN_CATALOG, COMPOSITE_COLUMN_CATALOG] {
+        let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+            continue;
+        };
+        let mut victims = Vec::new();
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((tid, bytes)) = scan.try_next()? {
+            let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+            if matches!(row.first(), Some(ast::Value::Text(key)) if key.starts_with(&prefix)) {
+                victims.push(tid);
+            }
+        }
+        drop(scan);
+        removed += victims.len();
+        for tid in victims {
+            engine.delete(txn, cat.id, tid)?;
+        }
     }
     Ok(removed)
 }
