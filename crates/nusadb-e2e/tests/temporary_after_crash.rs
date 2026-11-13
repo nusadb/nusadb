@@ -220,3 +220,44 @@ fn a_crash_leaves_nothing_of_a_sessions_temporary_objects() {
             .is_empty()
     );
 }
+
+/// A schema that exists keeps everything filed under it, even when it is named like a session's
+/// temporary schema: an earlier release let users create such schemas, and their tables are theirs.
+#[test]
+fn an_existing_schema_named_like_a_temporary_one_is_left_alone() {
+    let engine = BtreeEngine::new();
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    engine.create_schema(txn, "nusadb_temp_77").unwrap();
+    engine
+        .create_table(
+            txn,
+            &nusadb_core::engine::TableDef {
+                schema: "nusadb_temp_77".to_owned(),
+                name: "kept".to_owned(),
+                columns: vec![nusadb_core::engine::ColumnDef {
+                    name: "a".to_owned(),
+                    ty: nusadb_core::engine::ColumnType::Int,
+                    nullable: true,
+                }],
+            },
+        )
+        .unwrap();
+    nusadb_sql::rbac::set_owner(
+        &engine,
+        txn,
+        nusadb_sql::ast::ObjectKind::Table,
+        "nusadb_temp_77.kept",
+        "nusadb-root",
+    )
+    .unwrap();
+    engine.commit(txn).unwrap();
+    let cleared = nusadb_sql::purge_dead_temporary_schemas(&engine, &[]).unwrap();
+    assert!(cleared.is_empty(), "{cleared:?}");
+    let mut c = Conn::new(&engine);
+    assert_eq!(
+        c.int("SELECT count(*) FROM nusadb_owners WHERE object = 'nusadb_temp_77.kept'"),
+        1
+    );
+}

@@ -182,6 +182,16 @@ async fn a_new_table_of_a_dropped_base_name_does_not_feed_the_view() {
     )
     .await;
     ok(root, "DROP TABLE b").await;
+    // The registration goes with the table: a table id is reused after a restart, and a table of
+    // the same name taking the dropped one's id must not find the view waiting for it.
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM nusadb_ivm_bases WHERE name = 'mb'"
+        )
+        .await,
+        "0"
+    );
     ok(root, "CREATE TABLE b (id INT, amount INT)").await;
     ok(root, "INSERT INTO b VALUES (2, 2)").await;
     assert_eq!(view_rows(root, "mb").await, "1:1");

@@ -721,6 +721,50 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_that_no_longer_reads_the_recorded_table_is_not_maintained() {
+        let engine = BtreeEngine::new();
+        ok(&engine, "CREATE SCHEMA app");
+        ok(&engine, "CREATE TABLE t (x INT)");
+        ok(&engine, "CREATE TABLE app.t (x INT)");
+        ok(
+            &engine,
+            "CREATE MATERIALIZED VIEW mv WITH (incremental = true) AS SELECT x FROM public.t",
+        );
+        // Record the view as following `app.t`, which its definition does not read.
+        let app_t = engine.lookup_table_in("app", "t").unwrap().unwrap();
+        let txn = engine
+            .begin(nusadb_core::IsolationLevel::default())
+            .unwrap();
+        let mut view = registration_of(&engine, txn, "mv").unwrap().unwrap();
+        view.base = IvmBase {
+            id: app_t.id,
+            schema: "app".to_owned(),
+            name: "t".to_owned(),
+        };
+        delete_named(&engine, txn, IVM_BASES, &IVM_BASES_SCHEMA, "mv").unwrap();
+        let cat = ensure_bases_catalog(&engine, txn).unwrap();
+        let row = [
+            ast::Value::Text(view.name.clone()),
+            id_value(view.view_id).unwrap(),
+            id_value(view.base.id).unwrap(),
+            ast::Value::Text(view.base.schema),
+            ast::Value::Text(view.base.name),
+        ];
+        engine
+            .insert(txn, cat, &row::encode(&row, &IVM_BASES_SCHEMA).unwrap())
+            .unwrap();
+        super::super::deferred::commit(&engine, txn).unwrap();
+        let logical = analyze(
+            parse("INSERT INTO app.t VALUES (1)").unwrap(),
+            &Cat(&engine),
+        )
+        .unwrap();
+        let refused = crate::execute(plan(logical), &engine).unwrap_err();
+        assert_eq!(refused.sqlstate(), "55000");
+        assert!(values(&engine, "mv").is_empty());
+    }
+
+    #[test]
     fn a_registration_whose_tables_changed_is_let_go() {
         let engine = BtreeEngine::new();
         ok(&engine, "CREATE TABLE t (x INT)");
