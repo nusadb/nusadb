@@ -346,6 +346,68 @@ async fn a_temporary_tables_vector_graph_is_not_persisted() {
     );
 }
 
+/// The ids of the two rows of `table` nearest to `[1,0.2,0]`, as a nearest-neighbour search returns
+/// them.
+async fn nearest(conn: &mut Conn, table: &str) -> String {
+    ok(
+        conn,
+        &format!("SELECT id FROM {table} ORDER BY emb <-> '[1,0.2,0]' LIMIT 2"),
+    )
+    .await
+    .into_iter()
+    .map(|row| row[0].clone().unwrap_or_default())
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+/// A vector index on a table of another schema is not used for a table of the same name: the table
+/// scans its own rows while it has no index, and searches its own index once it has one.
+#[tokio::test]
+async fn a_table_without_a_vector_index_does_not_use_its_namesakes() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE TABLE docs (id INT, emb VECTOR(3))").await;
+    ok(root, "CREATE TABLE app.docs (id INT, emb VECTOR(3))").await;
+    ok(
+        root,
+        "INSERT INTO docs VALUES (1, '[1,0,0]'), (2, '[0,1,0]'), (3, '[0,0,1]')",
+    )
+    .await;
+    ok(
+        root,
+        "INSERT INTO app.docs VALUES (11, '[0,0,1]'), (12, '[0,1,0]'), (13, '[1,0,0]')",
+    )
+    .await;
+    ok(
+        root,
+        "CREATE INDEX app_docs_emb ON app.docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    assert!(knn_plan(root, "docs").await.contains("exact scan"));
+    assert!(
+        knn_plan(root, "app.docs")
+            .await
+            .contains("index app_docs_emb")
+    );
+    assert_eq!(nearest(root, "docs").await, "1,2");
+    // A row written to the table without an index is found, and the other table's index does
+    // not take it.
+    ok(root, "INSERT INTO docs VALUES (4, '[0.9,0.1,0]')").await;
+    assert_eq!(nearest(root, "docs").await, "4,1");
+    assert_eq!(nearest(root, "app.docs").await, "13,12");
+    // Once each table has an index on the column, each search uses its own.
+    ok(
+        root,
+        "CREATE INDEX docs_emb ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    ok(root, "INSERT INTO app.docs VALUES (14, '[0,0.9,0.1]')").await;
+    assert!(knn_plan(root, "docs").await.contains("index docs_emb"));
+    assert_eq!(nearest(root, "docs").await, "4,1");
+    assert_eq!(nearest(root, "app.docs").await, "13,14");
+}
+
 /// Writing a session's temporary table does not touch the vector index of a table of the same
 /// name, so it does not hold up another session writing that table.
 #[tokio::test]

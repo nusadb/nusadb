@@ -4073,6 +4073,45 @@ fn a_vector_index_def_written_before_metrics_reads_as_cosine() {
     );
 }
 
+/// A vector index serves the table it was declared on and no other: a table of the same name in
+/// another schema, with the same column and distance, finds none.
+#[test]
+fn a_vector_index_is_found_for_its_own_table_only() {
+    struct Cat<'a>(&'a nusadb_btree::BtreeEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            StorageEngine::lookup_table(self.0, name).map_err(Error::from)
+        }
+        fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
+            StorageEngine::lookup_table_in(self.0, schema, name).map_err(Error::from)
+        }
+    }
+    let engine = nusadb_btree::BtreeEngine::new();
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE docs (id INT, emb VECTOR(3))",
+        "CREATE TABLE app.docs (id INT, emb VECTOR(3))",
+        "CREATE INDEX app_docs_emb ON app.docs USING hnsw (emb vector_l2_ops)",
+    ] {
+        let logical = analyze(parse(sql).unwrap(), &Cat(&engine)).unwrap();
+        execute(plan(logical), &engine).unwrap();
+    }
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let found = |schema: &str| {
+        let table = engine
+            .lookup_table_as_of_in(txn, schema, "docs")
+            .unwrap()
+            .unwrap();
+        super::vector_index_for_column(&engine, txn, &table, 1, crate::hnsw::Metric::L2)
+            .unwrap()
+            .map(|entry| entry.name)
+    };
+    assert_eq!(found("public"), None);
+    assert_eq!(found("app").as_deref(), Some("app_docs_emb"));
+    engine.commit(txn).unwrap();
+}
+
 /// The rename guard's table matcher tells a name qualified with the table's schema from one
 /// qualified with another and from a bare one, whatever the quoting and case.
 #[test]
