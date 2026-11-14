@@ -452,10 +452,26 @@ pub fn settle_materialized_views(engine: &dyn StorageEngine) -> Result<SettledMa
 fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, Error> {
     let mut settled = SettledMatviews::default();
     let views = super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?;
-    let recorded: std::collections::HashSet<nusadb_core::TableId> = rows(engine, txn)?
-        .into_iter()
-        .map(|(_, view, _)| view)
-        .collect();
+    let mut recorded = std::collections::HashSet::new();
+    let mut stale = std::collections::HashSet::new();
+    for (_, view, entry) in rows(engine, txn)? {
+        recorded.insert(view);
+        // What was recorded for a view an earlier release dropped stays behind, and the view's
+        // table id can be given to another table: such rows name a view that is not the one of
+        // that id any more.
+        if let Recorded::Table(table) = entry
+            && table.id == view
+            && engine
+                .lookup_table_as_of(txn, &table.name)?
+                .is_none_or(|found| found.id != view)
+        {
+            stale.insert(view);
+        }
+    }
+    for view in &stale {
+        forget(engine, txn, *view)?;
+        recorded.remove(view);
+    }
     let mut pending = Vec::new();
     for row in views {
         let [name, definition] = row.as_slice() else {

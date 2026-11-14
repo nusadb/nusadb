@@ -621,6 +621,12 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     ok(root, "RESET search_path").await;
     let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW mt").await;
     assert_eq!(code, "55000", "{message}");
+    // What is recorded for a view whose table is gone is forgotten: its id may be given to another
+    // table.
+    ok(root, "CREATE MATERIALIZED VIEW mx AS SELECT n FROM app.t").await;
+    ok(root, "DROP TABLE mx").await;
+    let recorded = "SELECT count(*) FROM nusadb_matview_tables WHERE name = 'mx'";
+    assert_eq!(one(root, recorded).await, "1");
 
     // As the database opens.
     let settled = nusadb_sql::settle_materialized_views(&*db.engine).unwrap();
@@ -638,6 +644,7 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     );
 
     let root = &mut db.root;
+    assert_eq!(one(root, recorded).await, "0");
     for name in ["t", "app.v"] {
         ok(root, &format!("CREATE TABLE {name} (n TEXT)")).await;
         ok(root, &format!("INSERT INTO {name} VALUES ('other')")).await;
