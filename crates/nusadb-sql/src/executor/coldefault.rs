@@ -534,35 +534,70 @@ pub(super) fn drop_defaults_and_sequences(
     Ok(())
 }
 
-/// Drop the defaults of every table of `schema`, and the sequences they own (see
-/// [`drop_defaults_and_sequences`]), for a schema whose tables are gone.
+/// Drop the defaults of every table whose catalog key `pick` accepts, and the sequences of their
+/// `SERIAL` and identity columns that `pick` accepts too (see [`drop_owned_sequence`]), for tables
+/// that are gone. A key is matched whole, never by a prefix it shares with another schema's tables.
 ///
 /// # Errors
 /// Propagates storage errors.
-pub(super) fn drop_defaults_in_schema(
-    schema: &str,
+pub(super) fn drop_defaults_where(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    pick: impl Fn(&str) -> bool,
 ) -> Result<(), Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
         return Ok(());
     };
-    let prefix = format!("{schema}.");
     let mut tables = std::collections::BTreeSet::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
         if let Some(ast::Value::Text(table)) = row.first()
-            && table.starts_with(&prefix)
+            && pick(table)
         {
             tables.insert(table.clone());
         }
     }
     drop(scan);
     for table in tables {
-        drop_defaults_and_sequences(&table, engine, txn)?;
+        let owned: Vec<String> = load_defaults(&table, engine, txn)?
+            .into_iter()
+            .filter_map(|(_, sql)| serial_sequence(&sql).map(str::to_owned))
+            .collect();
+        delete_defaults_for_table(&table, engine, txn)?;
+        for seq in owned.iter().filter(|seq| pick(seq)) {
+            drop_owned_sequence(seq, engine, txn)?;
+        }
     }
     Ok(())
+}
+
+/// The sequences among `candidates` that a column default draws from, as a `SERIAL` or identity
+/// column or by naming it (see [`drop_owned_sequence`]).
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn sequences_drawn_from(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    candidates: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, Error> {
+    let mut drawn = std::collections::BTreeSet::new();
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(drawn);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let Some(ast::Value::Text(sql)) = row.get(2) {
+            for seq in candidates {
+                if serial_sequence(sql) == Some(seq.as_str()) || names_sequence(sql, seq) {
+                    drawn.insert(seq.clone());
+                }
+            }
+        }
+    }
+    Ok(drawn)
 }
 
 /// Load `table`'s defaults as `(column, default SQL)` pairs. The fast path (no catalog, or no default

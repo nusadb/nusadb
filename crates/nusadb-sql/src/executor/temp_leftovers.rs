@@ -15,11 +15,20 @@
 //!
 //! Catalog keys spell an object of the default schema by its bare name and any other object as
 //! `schema.name`, so an object of the default schema named `"nusadb_temp_5.s"` has the key of `s`
-//! in the temporary schema `nusadb_temp_5`. Nothing is cleared for a recorded schema while a table,
-//! view or sequence of the default schema (or one whose schema was never recorded) is named under
-//! it: its entries are kept and logged instead. Entries an earlier release left for its sessions'
+//! in the temporary schema `nusadb_temp_5`, and a table `t` of a schema named `nusadb_temp_5.x`
+//! (which an earlier release let users create) has the key `nusadb_temp_5.x.t`, which starts like
+//! the keys of `nusadb_temp_5`. So what is cleared is told apart by the relations that exist, never
+//! by a prefix alone: an entry under a key that names a table, view or sequence of another schema
+//! that exists is left to it. Nothing is cleared for a recorded schema while a table, view or
+//! sequence of the default schema (or one whose schema was never recorded) is named under it: its
+//! entries are kept and logged instead. Entries an earlier release left for its sessions'
 //! temporary schemas carry no record and are kept too. In both cases no session is given the name
 //! for its temporary schema afterwards, so none finds what is left there.
+//!
+//! The engine logs a sequence's creation outside the creating transaction, so a process that stops
+//! while a session creates a `SERIAL` column leaves the sequence behind with none of the catalog
+//! rows the transaction wrote. Such a sequence under a dead schema's prefix is the schema's own and
+//! is dropped with it (see [`uncommitted_sequences`]).
 //!
 //! The catalog sits in the reserved `nusadb_*` namespace. A table of its name without its shape is
 //! never read or written: nothing is recorded, and nothing is cleared at the next open.
@@ -226,7 +235,20 @@ fn purge_in(
     let views = view_keys(engine, txn)?;
     let mut found = DeadTemporarySchemas::default();
     let mut recorded = BTreeSet::new();
-    for (tid, schema) in rows(engine, txn)? {
+    let rows = rows(engine, txn)?;
+    let relations = if rows.is_empty() {
+        None
+    } else {
+        Some(Relations::read(
+            engine,
+            txn,
+            sequences,
+            &views,
+            &attributed,
+            rows.iter().map(|(_, schema)| schema.as_str()),
+        )?)
+    };
+    for (tid, schema) in rows {
         recorded.insert(schema.clone());
         // A schema of the name that exists is not a session's: no session's temporary schema
         // outlives the process, and none is given the name of a schema that exists.
@@ -236,13 +258,15 @@ fn purge_in(
             }
             continue;
         }
-        let named_under =
-            default_schema_objects_under(engine, txn, &schema, sequences, &views, &attributed)?;
-        if !named_under.is_empty() {
-            found.kept.push((schema, named_under));
+        let Some(relations) = &relations else {
+            continue;
+        };
+        let under = relations.under(&schema);
+        if !under.namesakes.is_empty() {
+            found.kept.push((schema, under.namesakes));
             continue;
         }
-        purge_dead_temporary_schema(engine, txn, &schema, sequences, &attributed)?;
+        purge_dead_temporary_schema(engine, txn, &schema, &under)?;
         if let Some(catalog) = catalog {
             engine.delete(txn, catalog, tid)?;
         }
@@ -269,37 +293,185 @@ fn view_keys(engine: &dyn StorageEngine, txn: TxnId) -> Result<BTreeSet<String>,
     Ok(keys)
 }
 
-/// The tables, views and sequences whose key starts with `schema.` and that are not recorded as
-/// filed in `schema`: objects of the default schema named with that prefix, and objects whose
-/// schema an earlier release did not record.
-fn default_schema_objects_under(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    sequences: &[String],
-    views: &BTreeSet<String>,
-    attributed: &HashMap<(String, String), String>,
-) -> Result<Vec<String>, Error> {
-    let prefix = format!("{schema}.");
-    let mut out = BTreeSet::new();
-    for (table_schema, name) in engine.list_tables_qualified_as_of(txn)? {
-        if table_schema == nusadb_core::PUBLIC_SCHEMA && name.starts_with(&prefix) {
-            out.insert(name);
-        }
+/// The relations that exist as a database opens, read once for every recorded schema.
+struct Relations<'a> {
+    /// Every table as `(schema, catalog key)`.
+    tables: Vec<(String, String)>,
+    /// The keys of every view and materialized view.
+    views: &'a BTreeSet<String>,
+    /// The keys of every sequence.
+    sequences: &'a [String],
+    /// The recorded schemas of dotted view and sequence keys.
+    attributed: &'a HashMap<(String, String), String>,
+    /// The schemas that exist.
+    live: BTreeSet<String>,
+    /// Sequences that no catalog knows (see [`uncommitted_sequences`]).
+    uncommitted: BTreeSet<String>,
+}
+
+/// How the relations whose keys start with a dead temporary schema's prefix stand.
+#[derive(Debug, Default)]
+struct NamedUnder {
+    /// Relations of the default schema, or of a schema no record names, filed under the prefix:
+    /// their entries cannot be told apart from the dead schema's, so the schema's entries are all
+    /// kept.
+    namesakes: Vec<String>,
+    /// The keys of relations of other schemas that exist (a schema named `nusadb_temp_<n>.x`, which
+    /// an earlier release let users create): their entries are never cleared.
+    others: HashSet<String>,
+    /// The dead schema's own sequences: those recorded as filed in it, and those left by a
+    /// creation in it that never committed.
+    sequences: Vec<String>,
+}
+
+impl<'a> Relations<'a> {
+    fn read<'s>(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        sequences: &'a [String],
+        views: &'a BTreeSet<String>,
+        attributed: &'a HashMap<(String, String), String>,
+        recorded: impl Iterator<Item = &'s str>,
+    ) -> Result<Self, Error> {
+        let tables = engine
+            .list_tables_qualified_as_of(txn)?
+            .into_iter()
+            .map(|(schema, name)| {
+                let key = super::coldefault::catalog_key(&schema, &name);
+                (schema, key)
+            })
+            .collect();
+        let live = engine
+            .list_schemas()?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        // Only an unfiled sequence under a recorded schema's prefix can be a creation's leftover.
+        let prefixes: Vec<String> = recorded.map(|schema| format!("{schema}.")).collect();
+        let candidates: BTreeSet<String> = sequences
+            .iter()
+            .filter(|key| {
+                prefixes
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix.as_str()))
+            })
+            .filter(|key| {
+                super::object_schema::schema_of(attributed, super::object_schema::SEQUENCE, key)
+                    .is_none()
+            })
+            .cloned()
+            .collect();
+        let uncommitted = uncommitted_sequences(engine, txn, candidates)?;
+        Ok(Self {
+            tables,
+            views,
+            sequences,
+            attributed,
+            live,
+            uncommitted,
+        })
     }
-    for (kind, keys) in [
-        (super::object_schema::VIEW, views.iter().collect::<Vec<_>>()),
-        (super::object_schema::SEQUENCE, sequences.iter().collect()),
-    ] {
-        for key in keys {
-            if key.starts_with(&prefix)
-                && super::object_schema::schema_of(attributed, kind, key) != Some(schema)
-            {
-                out.insert(key.clone());
+
+    /// Whether `key` is filed under the prefix of a schema that exists other than `schema`.
+    fn under_live(&self, schema: &str, key: &str) -> bool {
+        self.live.iter().any(|live| {
+            live != schema
+                && key
+                    .strip_prefix(live.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    /// How the relations named under the dead schema `schema` stand.
+    fn under(&self, schema: &str) -> NamedUnder {
+        let prefix = format!("{schema}.");
+        let mut under = NamedUnder::default();
+        let mut namesakes = BTreeSet::new();
+        for (table_schema, key) in &self.tables {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            if table_schema == nusadb_core::PUBLIC_SCHEMA {
+                namesakes.insert(key.clone());
+            } else {
+                under.others.insert(key.clone());
             }
         }
+        let kinds = [
+            (
+                super::object_schema::VIEW,
+                self.views.iter().collect::<Vec<_>>(),
+            ),
+            (
+                super::object_schema::SEQUENCE,
+                self.sequences.iter().collect(),
+            ),
+        ];
+        for (kind, keys) in kinds {
+            for key in keys.into_iter().filter(|key| key.starts_with(&prefix)) {
+                match super::object_schema::schema_of(self.attributed, kind, key) {
+                    Some(filed) if filed == schema => {
+                        if kind == super::object_schema::SEQUENCE {
+                            under.sequences.push(key.clone());
+                        }
+                    },
+                    Some(nusadb_core::PUBLIC_SCHEMA) => {
+                        namesakes.insert(key.clone());
+                    },
+                    Some(_) => {
+                        under.others.insert(key.clone());
+                    },
+                    None if self.under_live(schema, key) => {
+                        under.others.insert(key.clone());
+                    },
+                    None if kind == super::object_schema::SEQUENCE
+                        && self.uncommitted.contains(key) =>
+                    {
+                        under.sequences.push(key.clone());
+                    },
+                    None => {
+                        namesakes.insert(key.clone());
+                    },
+                }
+            }
+        }
+        under.namesakes = namesakes.into_iter().collect();
+        under
     }
-    Ok(out.into_iter().collect())
+}
+
+/// The sequences among `candidates` that no catalog knows: none owns them, the record of the
+/// sequences earlier releases made does not hold them, and neither the sequence catalog nor a
+/// column default names them.
+///
+/// The engine logs a sequence's creation outside the creating transaction, so a server process
+/// that stops before that transaction commits leaves the sequence with none of the catalog rows
+/// the transaction wrote. Every sequence created and committed by this release has an owner, and
+/// every one an earlier release made is in the record or in the sequence catalog; so a sequence
+/// with none of them was left by a creation that never committed. Nothing is reported until the
+/// record of earlier releases' sequences exists.
+///
+/// # Errors
+/// Propagates storage errors.
+fn uncommitted_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    mut candidates: BTreeSet<String>,
+) -> Result<BTreeSet<String>, Error> {
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let Some(legacy) = crate::rbac::legacy_sequence_names(engine, txn)? else {
+        return Ok(BTreeSet::new());
+    };
+    let owned = crate::rbac::owned_sequences(engine, txn)?;
+    candidates.retain(|key| !legacy.contains(key) && !owned.contains(key));
+    for def in super::seqcatalog::list(engine, txn)? {
+        candidates.remove(&def.name);
+    }
+    let drawn = super::coldefault::sequences_drawn_from(engine, txn, &candidates)?;
+    candidates.retain(|key| !drawn.contains(key));
+    Ok(candidates)
 }
 
 /// Schemas that do not exist, that no row of `nusadb_temp_schemas` names (`recorded`), and that
@@ -352,19 +524,20 @@ fn unrecorded_schemas(
 }
 
 /// Clear what the dead temporary schema `schema` left in the catalogs, as the teardown of its
-/// session (`DROP SCHEMA ... CASCADE`) would have. Only called when no object of the default
-/// schema is named under `schema`, so every key under it is the schema's own.
+/// session (`DROP SCHEMA ... CASCADE`) would have. Only called when no relation of the default
+/// schema is named under `schema`. An entry is cleared when its key is under the schema's prefix
+/// and names no relation of another schema that exists (`under.others`), or when the catalog files
+/// it by the schema's own name; nothing is cleared by a prefix another schema's keys share.
 fn purge_dead_temporary_schema(
     engine: &dyn StorageEngine,
     txn: TxnId,
     schema: &str,
-    sequences: &[String],
-    attributed: &HashMap<(String, String), String>,
+    under: &NamedUnder,
 ) -> Result<(), Error> {
     use crate::ast::ObjectKind;
     let prefix = format!("{schema}.");
-    let in_schema = |object: &str| object.starts_with(&prefix);
-    let tables = crate::rbac::owned_objects_where(engine, txn, ObjectKind::Table, in_schema)?;
+    let own = |object: &str| object.starts_with(&prefix) && !under.others.contains(object);
+    let tables = crate::rbac::owned_objects_where(engine, txn, ObjectKind::Table, own)?;
     for key in &tables {
         let name = &key[prefix.len()..];
         super::delete_vector_indexes_for_table(engine, txn, schema, name)?;
@@ -378,21 +551,17 @@ fn purge_dead_temporary_schema(
         }
     }
     // Column defaults, and the sequences of `SERIAL` and identity columns with them.
-    super::coldefault::drop_defaults_in_schema(schema, engine, txn)?;
-    // Only a sequence recorded as filed in the schema is its own.
-    let filed_here = |key: &String| {
-        super::object_schema::schema_of(attributed, super::object_schema::SEQUENCE, key)
-            == Some(schema)
-    };
-    for key in sequences.iter().filter(|key| filed_here(key)) {
+    super::coldefault::drop_defaults_where(engine, txn, own)?;
+    for key in &under.sequences {
         super::coldefault::drop_owned_sequence(key, engine, txn)?;
     }
     super::delete_column_types_in_schema(engine, txn, schema)?;
     for kind in [ObjectKind::Table, ObjectKind::Sequence] {
-        crate::rbac::clear_owners_where(engine, txn, kind, in_schema)?;
-        crate::rbac::delete_grants_where(engine, txn, kind, in_schema)?;
+        crate::rbac::clear_owners_where(engine, txn, kind, own)?;
+        crate::rbac::delete_grants_where(engine, txn, kind, own)?;
     }
-    // Policies, row-level security markers, triggers, constraint timings and comments.
+    // Policies, row-level security markers, triggers, constraint timings and comments, each filed
+    // by schema name.
     super::purge_schema_catalogs(engine, txn, schema)?;
     crate::rbac::clear_owner(engine, txn, ObjectKind::Schema, schema)?;
     crate::rbac::delete_grants_where(engine, txn, ObjectKind::Schema, |o| o == schema)?;

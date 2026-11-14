@@ -1152,13 +1152,18 @@ use a permanent table, or temporary tables on both sides.
 When the server stops without ending its sessions (a crash, `SIGKILL`), the catalog entries kept
 for their temporary tables (owners and grants, comments, column defaults and the sequences of their
 `SERIAL` columns, vector index declarations, triggers and the like) are cleared the next time the
-database opens, and each temporary schema cleared is logged at `INFO`. A session records its
-temporary schema when it makes it, and only what is filed under a recorded schema is cleared; a
-restart never removes a user's object, whatever its name. Two cases are left as they are, and no
-later session is given the schema's name, so none finds what is left there:
+database opens, and each temporary schema cleared is logged at `INFO`. The sequence of a `SERIAL`
+column whose temporary table was still being created when the server stopped goes with them. A
+session records its temporary schema when it makes it, and only the entries of that schema's own
+objects are cleared. Those of a table, view or sequence that exists in another schema stay, even
+when its schema's name starts like the temporary one (earlier releases accepted a schema named
+`nusadb_temp_<n>.x`). A restart never removes a user's object, whatever its name, nor its
+owner, grants, column defaults, or inheritance and partition links. Two cases are left as they are,
+and no later session is given the schema's name, so none finds what is left there:
 
 - A table, view or sequence of the default schema is named like an object of that temporary schema
-  (`"nusadb_temp_5.s"`). The server logs a `WARN` naming the schema and those objects.
+  (`"nusadb_temp_5.s"`), or a view or sequence that an earlier release made, with no record of its
+  schema, is. The server logs a `WARN` naming the schema and those objects.
 - The entries carry no record of their schema being a session's temporary one, because a build
   before this one, which recorded none, left them. The server logs an `INFO` line naming the schema
   each time the database opens.

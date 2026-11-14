@@ -468,3 +468,188 @@ fn a_session_that_ends_leaves_nothing_to_clear() {
     let engine = BtreeEngine::open(&path).unwrap();
     assert_eq!(purge(&engine), nusadb_sql::DeadTemporarySchemas::default());
 }
+
+/// Run `sql` as an earlier release did, with no session and so no temporary schema of its own: the
+/// way a schema named under the reserved prefix got its tables. On a thread of its own, so no
+/// session's pinned context is in force.
+fn run_without_session(engine: &BtreeEngine, sql: &str) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let txn = engine
+                    .begin(nusadb_core::IsolationLevel::default())
+                    .unwrap();
+                let catalog = TxnCatalog {
+                    engine,
+                    txn: Some(txn),
+                };
+                let logical = analyze(
+                    parse(sql).unwrap_or_else(|e| panic!("`{sql}`: {e}")),
+                    &catalog,
+                )
+                .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+                nusadb_sql::execute_in_txn(plan(logical), engine, txn)
+                    .unwrap_or_else(|e| panic!("`{sql}` failed: {e} ({})", e.sqlstate()));
+                engine.commit(txn).unwrap();
+            })
+            .join()
+            .unwrap();
+    });
+}
+
+/// The rows of [`left_in_catalogs`] for `schema` that do not belong to the schema `user`, whose
+/// name starts with `schema.`.
+fn left_beside(c: &mut Conn<'_>, schema: &str, user: &str) -> Vec<String> {
+    left_in_catalogs(c, schema)
+        .into_iter()
+        .filter(|row| !row.contains(user))
+        .collect()
+}
+
+/// A schema whose name starts with a dead session's temporary schema and a dot (an earlier release
+/// let a user create one) keeps every entry of its tables when the dead schema is cleared: owners,
+/// grants, comments, defaults and the sequences of `SERIAL` columns, inheritance and partition
+/// links and row-level security.
+#[test]
+fn a_schema_named_under_a_dead_temporary_schema_keeps_its_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    let (schema, user, before) = {
+        let engine = BtreeEngine::open(&path).unwrap();
+        let mut c = Conn::new(&engine);
+        c.run("CREATE ROLE ub LOGIN");
+        c.run("CREATE TYPE mood AS ENUM ('a', 'b')");
+        c.run("CREATE TEMP TABLE secret (id SERIAL, v TEXT DEFAULT 'x', m mood)");
+        c.run("GRANT SELECT (v) ON secret TO ub");
+        c.run("GRANT SELECT ON secret TO ub");
+        c.run("COMMENT ON TABLE secret IS 'secret'");
+        let schema = c.session.temp_schema_name();
+        let user = format!("{schema}.x");
+        let txn = engine
+            .begin(nusadb_core::IsolationLevel::default())
+            .unwrap();
+        engine.create_schema(txn, &user).unwrap();
+        engine.commit(txn).unwrap();
+        let q = format!("\"{user}\"");
+        for sql in [
+            format!("CREATE TABLE {q}.t (id SERIAL, d INT DEFAULT 7, m mood, v TEXT)"),
+            format!("INSERT INTO {q}.t (v) VALUES ('a')"),
+            format!("GRANT USAGE ON SCHEMA {q} TO ub"),
+            format!("GRANT SELECT, INSERT ON {q}.t TO ub"),
+            format!("COMMENT ON TABLE {q}.t IS 'kept'"),
+            format!("CREATE TABLE {q}.par (k INT, v INT DEFAULT 3) PARTITION BY RANGE (k)"),
+            format!("CREATE TABLE {q}.p1 PARTITION OF {q}.par FOR VALUES FROM (0) TO (100)"),
+            "CREATE TABLE base (a INT)".to_owned(),
+            format!("CREATE TABLE {q}.kid (b INT) INHERITS (base)"),
+            format!("INSERT INTO {q}.kid VALUES (1, 2)"),
+            format!("ALTER TABLE {q}.kid ENABLE ROW LEVEL SECURITY"),
+        ] {
+            run_without_session(&engine, &sql);
+        }
+        let before = left_in_catalogs(&mut c, &user);
+        for catalog in [
+            "nusadb_owners",
+            "nusadb_privileges",
+            "nusadb_comments",
+            "nusadb_column_defaults",
+            "nusadb_inheritance",
+            "nusadb_partitions",
+            "nusadb_rls",
+        ] {
+            assert!(
+                before.iter().any(|row| row.starts_with(catalog)),
+                "{catalog}: {before:?}"
+            );
+        }
+        assert!(!left_beside(&mut c, &schema, &user).is_empty());
+        (schema, user, before)
+    }; // crash: the session never ends.
+    let engine = BtreeEngine::open(&path).unwrap();
+    let found = purge(&engine);
+    assert_eq!(found.cleared, std::slice::from_ref(&schema));
+    assert!(
+        found.kept.is_empty() && found.unrecorded.is_empty(),
+        "{found:?}"
+    );
+    let mut c = Conn::new(&engine);
+    assert_eq!(left_in_catalogs(&mut c, &user), before);
+    assert_eq!(left_beside(&mut c, &schema, &user), Vec::<String>::new());
+    let q = format!("\"{user}\"");
+    c.run(&format!("INSERT INTO {q}.t (v) VALUES ('b')"));
+    assert_eq!(
+        c.int(&format!("SELECT sum(id * 10 + d) FROM {q}.t")),
+        17 + 27
+    );
+    assert_eq!(c.int(&format!("SELECT count(*) FROM {q}.kid")), 1);
+    // The partitioned table still has its partition: a key outside every bound has none.
+    let refused = c
+        .try_run(&format!("INSERT INTO {q}.par (k) VALUES (500)"))
+        .unwrap_err();
+    assert_eq!(refused.sqlstate(), "23514", "{refused}");
+    // The schema's name is free again for a session.
+    assert_eq!(
+        nusadb_sql::session_temp_schema_name(&engine, temp_number(&schema)),
+        schema
+    );
+}
+
+/// A process that stops while a session creates a temporary `SERIAL` column leaves the column's
+/// sequence behind with no catalog row; it goes with the rest of the dead schema, and a sequence
+/// left the same way outside the schema stays where it is.
+#[test]
+fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    let schema = {
+        let engine = BtreeEngine::open(&path).unwrap();
+        let mut c = Conn::new(&engine);
+        // The session pins its context, its temporary schema among it, with a first statement.
+        c.run("SELECT 1");
+        c.run("CREATE TEMP TABLE keep1 (id SERIAL, w TEXT)");
+        c.run("INSERT INTO keep1 (w) VALUES ('dead')");
+        c.run("GRANT SELECT ON keep1 TO PUBLIC");
+        c.run("BEGIN");
+        c.run("CREATE TEMP TABLE x (id SERIAL)");
+        let mut other = Conn::new(&engine);
+        other.run("BEGIN");
+        other.run("CREATE TABLE p (id SERIAL)");
+        let schema = c.session.temp_schema_name();
+        for seq in [format!("{schema}.x_id_seq"), "p_id_seq".to_owned()] {
+            assert!(engine.lookup_sequence(&seq).unwrap().is_some(), "{seq}");
+        }
+        std::mem::forget(other);
+        std::mem::forget(c);
+        schema
+    }; // crash: neither transaction ends.
+    let engine = BtreeEngine::open(&path).unwrap();
+    assert!(
+        engine
+            .lookup_sequence(&format!("{schema}.x_id_seq"))
+            .unwrap()
+            .is_some(),
+        "the creation of the sequence is logged outside its transaction"
+    );
+    let found = purge(&engine);
+    assert_eq!(found.cleared, std::slice::from_ref(&schema));
+    assert!(
+        found.kept.is_empty() && found.unrecorded.is_empty(),
+        "{found:?}"
+    );
+    for seq in ["x_id_seq", "keep1_id_seq"] {
+        assert!(
+            engine
+                .lookup_sequence(&format!("{schema}.{seq}"))
+                .unwrap()
+                .is_none(),
+            "{seq}"
+        );
+    }
+    let mut c = Conn::new(&engine);
+    assert_eq!(left_in_catalogs(&mut c, &schema), Vec::<String>::new());
+    // Outside the dead schema nothing is dropped, whatever it looks like.
+    assert!(engine.lookup_sequence("p_id_seq").unwrap().is_some());
+    assert_eq!(
+        nusadb_sql::session_temp_schema_name(&engine, temp_number(&schema)),
+        schema
+    );
+}
