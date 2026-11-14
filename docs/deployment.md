@@ -1029,6 +1029,14 @@ by tables in several schemas, or whose table is gone, is no longer maintained: t
 being maintained there as that release maintains it, except one this release created over a table
 outside the default schema and one this release stopped maintaining, which wait for `REFRESH`.
 
+**Refreshing materialized views.** `REFRESH MATERIALIZED VIEW` now runs the view's body on behalf
+of its owner: `CURRENT_USER` in the body, and in the policies of a table with row-level security
+the body reads, is the owner, where earlier releases used the role that ran `REFRESH`. A view this
+release creates records the tables its body named, and its `REFRESH` reads those tables only; once
+one of them is dropped, `REFRESH` is refused (`42P01`) where earlier releases read whatever table
+then carried the name. A view an earlier release created keeps resolving its body by name at each
+`REFRESH` until it is created again.
+
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
 bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
 records the schema too. An index recorded by an earlier release is read as an index on the table of

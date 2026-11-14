@@ -1537,9 +1537,18 @@ A materialized view holds the result of its last `REFRESH`. Incremental maintena
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
 
-A materialized view reads the tables its body named when it was created. `REFRESH` resolves the body
-on behalf of the view's owner through the `search_path` in effect at `CREATE`, whichever session
-runs it, and never through that session's temporary tables. An incrementally maintained view follows
+A materialized view reads the tables its body named when it was created, which are recorded with
+the view. `REFRESH` runs the body on behalf of the view's owner, whichever session runs it:
+`CURRENT_USER` is the owner (`SESSION_USER` stays the role that logged in), and the row-level
+security of a table the body reads is applied as it is for the owner. A name that one of the
+recorded tables carries resolves to that table alone, so a table of the same name created later in
+a schema earlier on the creator's `search_path`, or created again under the name after the original
+was dropped, is never read in its place. Other names resolve through the `search_path` in effect at
+`CREATE`, and never through the refreshing session's temporary tables. Dropping a table a view
+reads is not held up by the view, but `REFRESH` is then refused (`42P01`) and the view keeps its
+rows; drop the view and create it again. A view an earlier release created has no such record and
+resolves its body by name at each `REFRESH`, as before, until it is created again. An
+incrementally maintained view follows
 its base table itself: writes to another table of the same name, in another schema or a session's
 temporary one, leave it alone, and dropping the base table ends the maintenance (the view keeps its
 rows, and a later table of the same name does not feed it). A body that reads a temporary table,

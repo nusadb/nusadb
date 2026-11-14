@@ -170,6 +170,7 @@ mod ivm;
 pub use ivm::{SettledViews, settle_incremental_views};
 pub mod join;
 mod lock_skip;
+mod matview_tables;
 mod move_skip;
 mod object_schema;
 pub mod ops;
@@ -5818,6 +5819,9 @@ struct ExecCatalog<'a> {
     /// The `search_path` a stored definition is resolved through, for a catalog made by
     /// [`for_stored_definition`](Self::for_stored_definition); `None` for a statement's own text.
     stored_path: Option<Vec<String>>,
+    /// The tables a materialized view's definition reads (see [`Self::reading`]); `None` resolves
+    /// every name through the search path.
+    bound: Option<Vec<crate::planner::BoundTable>>,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -5829,6 +5833,7 @@ impl<'a> ExecCatalog<'a> {
             user: session_ctx::current_user(),
             session: OnceCell::new(),
             stored_path: None,
+            bound: None,
         }
     }
 
@@ -5849,7 +5854,17 @@ impl<'a> ExecCatalog<'a> {
             user: owner,
             session: OnceCell::new(),
             stored_path: Some(search_path),
+            bound: None,
         }
+    }
+
+    /// Resolve a name that one of `tables` carries to that table alone: a table of the name in
+    /// another schema is passed over, and one that is not the recorded table (it was dropped and
+    /// made again) is not found. Descendants an inheritance parent is expanded into, and names no
+    /// recorded table carries, resolve as usual.
+    fn reading(mut self, tables: Vec<crate::planner::BoundTable>) -> Self {
+        self.bound = Some(tables);
+        self
     }
 }
 
@@ -5895,15 +5910,31 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
+        let bound_id = match &self.bound {
+            Some(bound)
+                if !crate::analyzer::resolving_through_parent()
+                    && bound.iter().any(|table| table.name == name) =>
+            {
+                let Some(table) = bound
+                    .iter()
+                    .find(|table| table.schema == schema && table.name == name)
+                else {
+                    return Ok(None);
+                };
+                Some(table.id)
+            },
+            _ => None,
+        };
         let own = session_ctx::current_temp_schema();
-        temp_schemas::catalog_lookup_table_in(
+        let found = temp_schemas::catalog_lookup_table_in(
             self.engine,
             self.txn,
             schema,
             name,
             own.as_deref(),
             || self.is_superuser(),
-        )
+        )?;
+        Ok(found.filter(|table| bound_id.is_none_or(|id| table.id == id)))
     }
 
     fn list_indexes(&self, table: &str) -> Result<Vec<crate::IndexInfo>, Error> {
@@ -6486,7 +6517,8 @@ fn drop_backing_table(
         }
     }
     engine.drop_table(txn, table.id)?;
-    Ok(())
+    // The tables the view was created over go with it: a table id is used again after a restart.
+    matview_tables::forget(engine, txn, table.id)
 }
 
 /// A kind of relation. Tables, views, materialized views, sequences and indexes share one
@@ -7052,6 +7084,7 @@ fn run_create_materialized_view(
     }
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
     store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
+    matview_tables::record(engine, txn, table_id, &p.tables)?;
     // Register for incremental maintenance when the body is IVM-eligible; otherwise the view
     // is full-refresh-only. `OR REPLACE` re-registers (or, for a now-ineligible body, clears any prior
     // registration).
@@ -7335,37 +7368,55 @@ fn run_refresh_materialized_view(
             name: name.to_owned(),
         })?;
     ownership::require_relation(engine, txn, &table.schema, &table.name, "refresh")?;
-    // Re-analyze and re-plan the stored SELECT on behalf of the view's owner, resolving it as it
-    // was when the view was created: never through a temporary table of the session refreshing
-    // it, and through the creator's `search_path` (an incrementally maintained view, through the
-    // schema of the table it follows).
-    let logical = if let Some(view) = ivm::registration_of(engine, txn, name)? {
-        crate::planner::LogicalPlan::Select(Box::new(ivm::analyze_maintained(
-            engine, txn, &view, &def_sql,
-        )?))
-    } else {
-        let owner = crate::rbac::object_owner(
-            engine,
-            txn,
-            ast::ObjectKind::Table,
-            &format!("{}.{}", table.schema, table.name),
-        )?;
-        let path = matview_search_path(engine, txn, name)?;
-        let catalog = ExecCatalog::for_stored_definition(engine, txn, owner, path);
+    let owner = crate::rbac::object_owner(
+        engine,
+        txn,
+        ast::ObjectKind::Table,
+        &format!("{}.{}", table.schema, table.name),
+    )?;
+    let registration = ivm::registration_of(engine, txn, name)?;
+    // The tables the body was created over, by identity; for an incrementally maintained view no
+    // such record was made for, the table it follows. A view an earlier release made with neither
+    // resolves its body by name, through the creator's `search_path`.
+    let bound = matview_tables::load(engine, txn, table.id)?
+        .or_else(|| registration.as_ref().map(|view| vec![view.base.bound()]));
+    if let Some(bound) = &bound {
+        matview_tables::require_present(engine, txn, name, bound)?;
+    }
+    let path = matview_search_path(engine, txn, name)?;
+    // Re-analyze, re-plan and run the stored SELECT on behalf of the view's owner (`CURRENT_USER`
+    // and the policies of a table it reads are the owner's), never through a temporary table of
+    // the session refreshing it.
+    let count = session_ctx::acting_as(&owner, || {
+        let mut catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path);
+        if let Some(bound) = bound {
+            catalog = catalog.reading(bound);
+        }
         let (logical, resolved) =
             crate::analyzer::resolving_tables(|| crate::analyze(crate::parse(&def_sql)?, &catalog));
         crate::analyzer::refuse_temporary_in_materialized_view(
             &resolved,
             session_ctx::current_temp_schema().as_deref(),
         )?;
-        logical?
-    };
+        refresh_rows(logical?, &table, engine, txn)
+    })?;
+    Ok(ExecutionResult::MaterializedViewRefreshed(count))
+}
+
+/// Replace the rows of materialized view `table` with what its analyzed body `logical` returns,
+/// and return how many there are.
+fn refresh_rows(
+    logical: crate::planner::LogicalPlan,
+    table: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<usize, Error> {
     let PhysicalPlan::Select(op, _) = crate::plan(logical) else {
         return Err(Error::Internal(
             "materialized view definition is not a SELECT".to_owned(),
         ));
     };
-    let schema = column_types(&table);
+    let schema = column_types(table);
     // The new rows are complete before any old one is deleted: the query may read the view's own
     // table. With spill configured they wait in a spill file rather than in memory.
     let mut source = stream::stream_op(&op, engine, txn)?;
@@ -7395,7 +7446,7 @@ fn run_refresh_materialized_view(
         let mut rows = rows.into_iter();
         replace_rows(engine, txn, table.id, &schema, &mut || Ok(rows.next()))?;
     }
-    Ok(ExecutionResult::MaterializedViewRefreshed(count))
+    Ok(count)
 }
 
 /// Whether the session may drop what the name in `p` holds: a view for `DROP VIEW`, a materialized

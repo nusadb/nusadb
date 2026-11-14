@@ -269,15 +269,17 @@ fn expand_inheritance(
     // (per column, against the columns it really reads). The generated branches name their own
     // table and nothing else, so the name-keyed answers of `ViaParent` reach no other reference.
     let via_parent = super::via_parent::ViaParent::new(catalog, parent, descendants);
-    let mut plan = analyze_set_op_table(
-        ast::SetOperation {
-            with: Vec::new(),
-            body,
-            order_by: Vec::new(),
-            limit: None,
-        },
-        &via_parent,
-    )?;
+    let mut plan = super::through_parent(|| {
+        analyze_set_op_table(
+            ast::SetOperation {
+                with: Vec::new(),
+                body,
+                order_by: Vec::new(),
+                limit: None,
+            },
+            &via_parent,
+        )
+    })?;
     // The parent's row-level security covers every branch's rows. Its policies are analyzed under
     // the plain catalog, so a table a policy reads is checked and filtered as itself.
     if !catalog.is_superuser() && catalog.rls_enabled(&parent.schema, &parent.name)? {

@@ -1048,6 +1048,21 @@ pub struct MaterializedViewPlan {
     /// The `search_path` the body was resolved through, so a `REFRESH` from another session
     /// resolves it the same way.
     pub search_path: Vec<String>,
+    /// The tables the body named, as it resolved them, so a `REFRESH` reads these and no other
+    /// table of the same names.
+    pub tables: Vec<BoundTable>,
+}
+
+/// A table a materialized view's body named, as the view's creation resolved it: by identity, so a
+/// table of the same name in another schema, or one made again under the name, is not taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTable {
+    /// The table's catalog id.
+    pub id: nusadb_core::TableId,
+    /// Its schema.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
 }
 
 /// The table an incrementally maintained materialized view follows.
@@ -1084,6 +1099,8 @@ pub struct PhysicalMaterializedView {
     pub ivm_base: Option<IvmBase>,
     /// See [`MaterializedViewPlan::search_path`].
     pub search_path: Vec<String>,
+    /// See [`MaterializedViewPlan::tables`].
+    pub tables: Vec<BoundTable>,
 }
 
 /// `CREATE TABLE ... AS <select>`: an analyzed source query plus the derived table schema.

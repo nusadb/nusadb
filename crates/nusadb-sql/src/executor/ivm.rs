@@ -13,9 +13,9 @@
 //! with the table it wrote after writing base rows; views over other shapes (joins, aggregates, …)
 //! are simply not registered and stay full-refresh-only. Maintenance writes the view's backing
 //! table directly (not through the DML path), so it never re-fires triggers or cascades into other
-//! views. It resolves the view's stored definition on behalf of the view's owner, with an
-//! unqualified name looked up only in the base table's schema, and checks that it still reads that
-//! table.
+//! views. It resolves the view's stored definition, and projects each row, on behalf of the view's
+//! owner, with an unqualified name looked up only in the base table's schema, and checks that it
+//! still reads that table.
 //!
 //! An earlier release recorded the base by bare name in `nusadb_ivm_views`. Rows are still written
 //! there for a base in the default schema, so that release keeps maintaining the view after a
@@ -290,6 +290,17 @@ fn views_for_base(
         .collect())
 }
 
+impl IvmBase {
+    /// The base as a table the view's body reads.
+    pub(super) fn bound(&self) -> crate::planner::BoundTable {
+        crate::planner::BoundTable {
+            id: self.id,
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
 /// Resolve the stored definition `def_sql` of the incrementally maintained view `view` on behalf
 /// of the view's owner, with an unqualified name looked up in the base table's schema alone, and
 /// check that it reads that very table.
@@ -302,21 +313,26 @@ pub(super) fn analyze_maintained(
     txn: TxnId,
     view: &Registration,
     def_sql: &str,
-) -> Result<SelectPlan, Error> {
+) -> Result<(SelectPlan, String), Error> {
     let owner = crate::rbac::object_owner(
         engine,
         txn,
         ast::ObjectKind::Table,
         &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, view.name),
     )?;
-    let catalog =
-        ExecCatalog::for_stored_definition(engine, txn, owner, vec![view.base.schema.clone()]);
-    let analyzed = crate::analyze(crate::parse(def_sql)?, &catalog)?;
+    let catalog = ExecCatalog::for_stored_definition(
+        engine,
+        txn,
+        owner.clone(),
+        vec![view.base.schema.clone()],
+    );
+    let analyzed =
+        session_ctx::acting_as(&owner, || crate::analyze(crate::parse(def_sql)?, &catalog))?;
     match analyzed {
         LogicalPlan::Select(select)
             if select.table.as_ref().map(|t| t.id) == Some(view.base.id) =>
         {
-            Ok(*select)
+            Ok((*select, owner))
         },
         _ => Err(Error::Coded {
             message: format!(
@@ -342,7 +358,7 @@ fn maintain_one(
     else {
         return Ok(()); // The view was dropped; nothing to maintain.
     };
-    let select = analyze_maintained(engine, txn, view, &def_sql)?;
+    let (select, owner) = analyze_maintained(engine, txn, view, &def_sql)?;
     let Some(backing) = engine.lookup_table_as_of(txn, &view.name)? else {
         return Ok(());
     };
@@ -351,23 +367,26 @@ fn maintain_one(
     }
     let schema = column_types(&backing);
 
-    // Deletes first, so a delete + re-insert of an identical projected row in the same statement does
-    // not remove the freshly-inserted copy.
-    for base_row in deleted {
-        if let Some(view_row) = project_if_match(&select, base_row)? {
-            delete_one_matching(engine, txn, backing.id, &schema, &view_row)?;
+    // The rows are projected on behalf of the owner, as its refresh would project them.
+    session_ctx::acting_as(&owner, || -> Result<(), Error> {
+        // Deletes first, so a delete + re-insert of an identical projected row in the same
+        // statement does not remove the freshly-inserted copy.
+        for base_row in deleted {
+            if let Some(view_row) = project_if_match(&select, base_row)? {
+                delete_one_matching(engine, txn, backing.id, &schema, &view_row)?;
+            }
         }
-    }
-    // Maintain the backing table's indexes for appended rows: a matview can carry explicit
-    // indexes, and an index scan must not miss incrementally-added rows.
-    let index_targets = super::dml::secondary_index_targets(&backing, engine)?;
-    for base_row in inserted {
-        if let Some(view_row) = project_if_match(&select, base_row)? {
-            let tid = engine.insert(txn, backing.id, &row::encode(&view_row, &schema)?)?;
-            super::dml::insert_into_indexes(&index_targets, &view_row, tid, engine, txn)?;
+        // Maintain the backing table's indexes for appended rows: a matview can carry explicit
+        // indexes, and an index scan must not miss incrementally-added rows.
+        let index_targets = super::dml::secondary_index_targets(&backing, engine)?;
+        for base_row in inserted {
+            if let Some(view_row) = project_if_match(&select, base_row)? {
+                let tid = engine.insert(txn, backing.id, &row::encode(&view_row, &schema)?)?;
+                super::dml::insert_into_indexes(&index_targets, &view_row, tid, engine, txn)?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Project a base row to its view row if it passes the view's filter; `None` if the filter rejects it.

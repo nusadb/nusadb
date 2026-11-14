@@ -226,6 +226,55 @@ pub(super) fn current_user() -> String {
     })
 }
 
+/// Run `work` acting as `user`: `CURRENT_USER` reads `user`, and a sequence's privileges are checked
+/// for it, as when a materialized view is refreshed or maintained on behalf of its owner.
+/// `SESSION_USER` still reads the role the session logged in as. The statement's own user is back
+/// afterwards, also when `work` unwinds.
+pub(super) fn acting_as<R>(user: &str, work: impl FnOnce() -> R) -> R {
+    /// What to put back: the statement's user (or no context at all), and the sequence checks the
+    /// statement had passed as that user.
+    struct Restore {
+        user: Option<String>,
+        checked: CheckedSequences,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let user = self.user.take();
+            SESSION_CONTEXT.with(|cell| {
+                let mut context = cell.borrow_mut();
+                match (context.as_mut(), user) {
+                    (Some(ctx), Some(user)) => ctx.user = user,
+                    (_, None) => *context = None,
+                    (None, Some(_)) => {},
+                }
+            });
+            let checked = std::mem::take(&mut self.checked);
+            CHECKED_SEQUENCES.with(|cell| *cell.borrow_mut() = checked);
+        }
+    }
+    let user_before = SESSION_CONTEXT.with(|cell| {
+        let mut context = cell.borrow_mut();
+        if let Some(ctx) = context.as_mut() {
+            Some(std::mem::replace(&mut ctx.user, user.to_owned()))
+        } else {
+            *context = Some(Context {
+                user: user.to_owned(),
+                settings: HashMap::new(),
+                database: DEFAULT_DATABASE.to_owned(),
+                schema: DEFAULT_SCHEMA.to_owned(),
+                temp_schema: None,
+            });
+            None
+        }
+    });
+    let checked = CHECKED_SEQUENCES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let _restore = Restore {
+        user: user_before,
+        checked,
+    };
+    work()
+}
+
 /// The role the session logged in as: the one the wire stamped, else the pinned user (an execution
 /// path with no login of its own runs as the user it was given).
 pub(super) fn session_user() -> String {
