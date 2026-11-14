@@ -420,10 +420,11 @@ pub struct SettledMatviews {
 /// materialized view an earlier release made reads (see the module documentation).
 ///
 /// The earlier release recorded neither those relations nor the `search_path` the body was
-/// written under, and resolved the body again through the `search_path` of whoever refreshed it. A
-/// name in it is taken for the relation it names when a single relation of the database carries
-/// that name, or when the body names its schema: any refresh that release ran read that one. A
-/// view whose body names one that several relations carry, or none, is recorded as unresolved.
+/// written under: the creation read the relations the creator's `search_path` reached, and every
+/// `REFRESH` resolved the body again through the default schema. A name in it is taken for the
+/// relation it names when a single relation of the database carries that name, or when the body
+/// names its schema: whatever that release read under the name was that one. A view whose body
+/// names one that several relations carry, or none, is recorded as unresolved.
 ///
 /// # Errors
 /// Propagates storage errors; the transaction is rolled back, so nothing changed and such a
