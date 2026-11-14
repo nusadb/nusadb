@@ -444,3 +444,27 @@ fn unrecorded_entries_of_a_gone_schema_are_kept() {
         schema
     );
 }
+
+/// A session that ends, or a transaction that rolls its temporary schema back, leaves no record of
+/// the schema, so the next open has nothing to clear.
+#[test]
+fn a_session_that_ends_leaves_nothing_to_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    {
+        let engine = BtreeEngine::open(&path).unwrap();
+        purge(&engine);
+        let mut c = Conn::new(&engine);
+        c.run("SELECT 1");
+        c.run("BEGIN");
+        c.run("CREATE TEMP TABLE t (id SERIAL)");
+        c.run("ROLLBACK");
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 0);
+        c.run("CREATE TEMP TABLE t (id SERIAL)");
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 1);
+        c.session.drop_temp_schema();
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 0);
+    }
+    let engine = BtreeEngine::open(&path).unwrap();
+    assert_eq!(purge(&engine), nusadb_sql::DeadTemporarySchemas::default());
+}

@@ -325,6 +325,12 @@ async fn a_child_of_the_base_ends_maintenance_and_writes_go_on() {
         "0A000",
     )
     .await;
+    // A view over the parent reads whatever children it has when refreshed: one dropped since the
+    // view was created is not missed.
+    ok(root, "CREATE MATERIALIZED VIEW mall AS SELECT x FROM par").await;
+    ok(root, "DROP TABLE kid").await;
+    ok(root, "REFRESH MATERIALIZED VIEW mall").await;
+    assert_eq!(list(root, "SELECT x FROM mall ORDER BY x").await, "3,11");
     // A grandchild ends the maintenance of a view over its grandparent too.
     ok(root, "CREATE TABLE top (x INT)").await;
     ok(root, "CREATE TABLE mid (y INT) INHERITS (top)").await;
@@ -352,4 +358,81 @@ async fn a_child_of_the_base_ends_maintenance_and_writes_go_on() {
     ok(root, "INSERT INTO pp VALUES (5)").await;
     ok(root, "REFRESH MATERIALIZED VIEW mp").await;
     assert_eq!(list(root, "SELECT x FROM mp").await, "5");
+}
+
+/// Connect as the bootstrap superuser at protocol minor 3, which receives the notices a statement
+/// raises.
+async fn open_with_notices(db: &Db) -> Conn {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(nusadb_wire::handle_client(
+        server,
+        std::sync::Arc::clone(&db.engine),
+    ));
+    let mut conn = nusadb_wire::Connection::new(client);
+    wire_session::send(
+        &mut conn,
+        nusadb_wire::FrontendMessage::Startup {
+            major: 1,
+            minor: 3,
+            user: wire_session::ROOT.to_owned(),
+            database: "d".to_owned(),
+        },
+    )
+    .await;
+    while !matches!(
+        wire_session::next(&mut conn).await,
+        nusadb_wire::BackendMessage::ReadyForQuery(_)
+    ) {}
+    conn
+}
+
+/// The `(severity, code, message)` of every notice `sql` raises.
+async fn notices(conn: &mut Conn, sql: &str) -> Vec<(String, String, String)> {
+    wire_session::send(
+        conn,
+        nusadb_wire::FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut out = Vec::new();
+    loop {
+        match wire_session::next(conn).await {
+            nusadb_wire::BackendMessage::NoticeResponse {
+                severity,
+                code,
+                message,
+            } => out.push((severity, code, message)),
+            nusadb_wire::BackendMessage::Error { code, message } => {
+                panic!("`{sql}` was refused with {code}: {message}")
+            },
+            nusadb_wire::BackendMessage::ReadyForQuery(_) => return out,
+            _ => {},
+        }
+    }
+}
+
+/// The session whose statement ends a view's maintenance is told so with a warning naming it.
+#[tokio::test]
+async fn ending_maintenance_raises_a_warning() {
+    let db = Db::new().await;
+    let mut conn = open_with_notices(&db).await;
+    notices(&mut conn, "CREATE TABLE par (x INT)").await;
+    notices(
+        &mut conn,
+        "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT x FROM par",
+    )
+    .await;
+    let raised = notices(&mut conn, "CREATE TABLE kid (y INT) INHERITS (par)").await;
+    assert!(
+        matches!(raised.as_slice(), [(severity, code, message)]
+            if severity == "WARNING" && code == "01000"
+                && message.contains("\"m\" is no longer maintained incrementally")),
+        "{raised:?}"
+    );
+    assert!(
+        notices(&mut conn, "INSERT INTO par VALUES (1)")
+            .await
+            .is_empty()
+    );
 }

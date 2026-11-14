@@ -1546,8 +1546,9 @@ a schema earlier on the creator's `search_path`, or created again under the name
 was dropped, is never read in its place. Other names resolve through the `search_path` in effect at
 `CREATE`, and never through the refreshing session's temporary tables. Dropping a table a view
 reads is not held up by the view, but `REFRESH` is then refused (`42P01`) and the view keeps its
-rows; drop the view and create it again. A view an earlier release created has no such record and
-resolves its body by name at each `REFRESH`, as before, until it is created again. An
+rows; drop the view and create it again. A view an earlier release created has no such record: at
+each `REFRESH` the names in its body resolve through the default schema, until it is created again.
+An
 incrementally maintained view follows
 its base table itself: writes to another table of the same name, in another schema or a session's
 temporary one, leave it alone, and dropping the base table ends the maintenance (the view keeps its

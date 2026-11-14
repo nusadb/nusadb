@@ -1034,18 +1034,19 @@ of its owner: `CURRENT_USER` in the body, and in the policies of a table with ro
 the body reads, is the owner, where earlier releases used the role that ran `REFRESH`. A view this
 release creates records the tables its body named, and its `REFRESH` reads those tables only; once
 one of them is dropped, `REFRESH` is refused (`42P01`) where earlier releases read whatever table
-then carried the name. A view an earlier release created keeps resolving its body by name at each
-`REFRESH` until it is created again.
+then carried the name. A view an earlier release created has no such record: at each `REFRESH` the
+names in its body resolve through the default schema, until it is created again.
 
 **Incremental maintenance that is no longer exact.** Earlier releases kept maintaining an
 incrementally maintained view after row-level security was enabled on its base table, without
-applying the policies, and failed every write to the base table (`55000`) once another table
-inherited from it. Now the view is no longer maintained in either case: it keeps its rows, a
-`WARNING` names it, writes go on, and `REFRESH MATERIALIZED VIEW` brings it up to date. A view an
-earlier release left in that state stops at the first write to its base table. `CREATE MATERIALIZED
-VIEW ... WITH (incremental = true)` over a table whose row-level security applies to the creator is
-now refused (`0A000`) even when every policy reads only the row; create it without `incremental`
-and refresh it.
+applying the policies, and after another table came to inherit from its base table, without the
+rows written to that table. Now the view is no longer maintained in either case: it keeps its rows,
+a `WARNING` names it, writes go on, and `REFRESH MATERIALIZED VIEW` brings it up to date. A view an
+earlier release left in that state is no longer maintained either: one whose base table has a child
+from the first open (named in a `WARN` line), one under row-level security from the first write to
+its base table. `CREATE MATERIALIZED VIEW ... WITH (incremental = true)` over a table whose
+row-level security applies to the creator is now refused (`0A000`), also when every policy reads
+only the row; create it without `incremental` and refresh it.
 
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
 bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
@@ -1158,11 +1159,9 @@ later session is given the schema's name, so none finds what is left there:
 
 - A table, view or sequence of the default schema is named like an object of that temporary schema
   (`"nusadb_temp_5.s"`). The server logs a `WARN` naming the schema and those objects.
-- The entries were left by an earlier release, which recorded no temporary schema. The server logs
-  an `INFO` line naming the schema each time the database opens.
-
-Earlier releases cleared nothing, so a later session given the same temporary schema name could
-continue a dead session's `SERIAL` counter or find its triggers.
+- The entries carry no record of their schema being a session's temporary one, because a build
+  before this one, which recorded none, left them. The server logs an `INFO` line naming the schema
+  each time the database opens.
 
 **Sequences and schemas.** `information_schema.sequences` and `information_schema.views` report
 each object under the schema it was created in and its name there; earlier releases reported every
