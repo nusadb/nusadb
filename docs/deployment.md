@@ -1159,8 +1159,7 @@ later session is given the schema's name, so none finds what is left there:
 - A table, view or sequence of the default schema is named like an object of that temporary schema
   (`"nusadb_temp_5.s"`). The server logs a `WARN` naming the schema and those objects.
 - The entries were left by an earlier release, which recorded no temporary schema. The server logs
-  an `INFO` line naming the schema each time the database opens. A sequence among them is also
-  named in a `WARN` line, with the `DROP SEQUENCE` that removes it.
+  an `INFO` line naming the schema each time the database opens.
 
 Earlier releases cleared nothing, so a later session given the same temporary schema name could
 continue a dead session's `SERIAL` counter or find its triggers.

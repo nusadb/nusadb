@@ -426,8 +426,8 @@ impl DatabaseManager {
         // table name. A standby gets the primary's repair through the log.
         if !self.is_standby() {
             repair_column_defaults(&engine, name);
-            purge_dead_temporary_schemas(&engine, name);
-            note_orphaned_schema_objects(&engine, name);
+            let left = purge_dead_temporary_schemas(&engine, name);
+            note_orphaned_schema_objects(&engine, name, &left);
             note_reserved_prefix_schemas(&engine, name);
             note_legacy_char_indexes(&engine, name);
             note_legacy_sequences(&engine, name);
@@ -2317,8 +2317,8 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
 /// Clear what the temporary schemas of sessions that ended with the previous process left in the
 /// catalogs (see [`purge_dead_temporary_schemas`](nusadb_sql::purge_dead_temporary_schemas)), before
 /// any session can be handed one of their names. A failure is logged as an error and the database
-/// still opens.
-fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) {
+/// still opens. Returns the schemas whose entries were kept, each named in its own log line.
+fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) -> Vec<String> {
     let sequences = match engine.sequence_names() {
         Ok(names) => names,
         Err(e) => {
@@ -2327,7 +2327,7 @@ fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) {
                 error = %e,
                 "could not list the sequences of the database to clear what ended sessions left"
             );
-            return;
+            return Vec::new();
         },
     };
     match nusadb_sql::purge_dead_temporary_schemas(engine, &sequences) {
@@ -2359,13 +2359,22 @@ fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) {
                      its temporary schema"
                 );
             }
+            found
+                .kept
+                .into_iter()
+                .map(|(schema, _)| schema)
+                .chain(found.unrecorded)
+                .collect()
         },
-        Err(e) => tracing::error!(
-            db,
-            error = %e,
-            "could not clear the catalog entries left by the temporary schemas of sessions that \
-             ended with the previous server process"
-        ),
+        Err(e) => {
+            tracing::error!(
+                db,
+                error = %e,
+                "could not clear the catalog entries left by the temporary schemas of sessions \
+                 that ended with the previous server process"
+            );
+            Vec::new()
+        },
     }
 }
 
@@ -2438,12 +2447,20 @@ fn note_reserved_prefix_schemas(engine: &BtreeEngine, db: &str) {
 
 /// Name the views and sequences an earlier release left filed under a dropped schema (see
 /// [`orphaned_schema_objects`](nusadb_sql::orphaned_schema_objects)), each with the statement that
-/// removes it. Only the view and sequence catalogs are read; a failure is logged and the database
-/// still opens.
-fn note_orphaned_schema_objects(engine: &BtreeEngine, db: &str) {
+/// removes it. One filed under a schema in `kept`, whose entries a dead session left and that was
+/// already named as kept, is not named again: what its table left holds it. Only the view and
+/// sequence catalogs are read; a failure is logged and the database still opens.
+fn note_orphaned_schema_objects(engine: &BtreeEngine, db: &str, kept: &[String]) {
     match nusadb_sql::orphaned_schema_objects(engine) {
         Ok(objects) => {
             for object in objects {
+                if object
+                    .name
+                    .split_once('.')
+                    .is_some_and(|(schema, _)| kept.iter().any(|k| k == schema))
+                {
+                    continue;
+                }
                 let (kind, name) = (object.kind, &object.name);
                 tracing::warn!(
                     db,
