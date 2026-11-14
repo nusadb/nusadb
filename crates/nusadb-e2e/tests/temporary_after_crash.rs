@@ -671,3 +671,46 @@ fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
         schema
     );
 }
+
+/// The sequence of a `SERIAL` column in a schema whose own name holds a dot, which an earlier
+/// release recorded no schema for, is that schema's: it is not reported as left behind by a
+/// dropped schema, while one whose schema is gone still is.
+#[test]
+fn an_unfiled_sequence_of_a_schema_named_with_a_dot_is_not_reported() {
+    let engine = BtreeEngine::new();
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    engine.create_schema(txn, "nusadb_temp_1.x").unwrap();
+    engine.create_schema(txn, "gone").unwrap();
+    engine.commit(txn).unwrap();
+    for sql in [
+        "CREATE TABLE \"nusadb_temp_1.x\".t (id SERIAL)",
+        "CREATE SEQUENCE gone.s",
+        // An earlier release recorded no schema for its sequences.
+        "DELETE FROM nusadb_object_schemas WHERE name IN ('nusadb_temp_1.x.t_id_seq', 'gone.s')",
+    ] {
+        run_without_session(&engine, sql);
+    }
+    assert!(
+        engine
+            .lookup_sequence("nusadb_temp_1.x.t_id_seq")
+            .unwrap()
+            .is_some()
+    );
+    let orphans = || -> Vec<(&str, String)> {
+        nusadb_sql::orphaned_schema_objects(&engine)
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.kind, o.name))
+            .collect()
+    };
+    assert_eq!(orphans(), Vec::<(&str, String)>::new());
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    let gone = engine.lookup_schema("gone").unwrap().unwrap();
+    engine.drop_schema(txn, gone, false).unwrap();
+    engine.commit(txn).unwrap();
+    assert_eq!(orphans(), [("SEQUENCE", "gone.s".to_owned())]);
+}

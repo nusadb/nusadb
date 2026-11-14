@@ -2692,12 +2692,17 @@ pub fn orphaned_schema_objects(
             .collect();
         let attributed = super::object_schema::load(engine, txn)?;
         // A recorded schema is the object's own; a dotted key with none (an earlier release's)
-        // is reported when the schema its prefix names is gone.
+        // is reported when no schema that exists is spelled before one of its dots. A schema's
+        // name may hold a dot itself (an earlier release accepted `nusadb_temp_1.x`), so the key
+        // `nusadb_temp_1.x.t_id_seq` is that schema's, whether or not `nusadb_temp_1` exists.
         let orphaned = |kind: &str, key: &str| {
             super::object_schema::schema_of(&attributed, kind, key).map_or_else(
-                || match crate::analyzer::split_qualified(key) {
-                    (Some(schema), _) => !live.contains(schema),
-                    (None, _) => false,
+                || {
+                    key.contains('.')
+                        && !live.iter().any(|schema| {
+                            key.strip_prefix(schema.as_str())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                        })
                 },
                 |schema| schema != nusadb_core::PUBLIC_SCHEMA && !live.contains(schema),
             )
