@@ -1189,11 +1189,11 @@ column, say), it notes the schema and the sequence in the catalog `nusadb_temp_s
 transaction of its own that commits first. When the server stopped before the creation committed,
 the next open drops the sequence a note names, provided no catalog shows that anything committed
 it since: an owner, a schema it is filed in, a row in `nusadb_sequences`, a column default drawing
-from it. Each one dropped this way, without a
-schema it went with, is logged at `INFO`. A sequence no session noted is never dropped as the
-database opens, whatever its name. Apart from these, a restart removes no object, nor its owner,
-grants, column defaults, or inheritance and partition links. Two cases are left as they are, and no
-later session is given the schema's name, so none finds what is left there:
+from it. It is dropped also when the rest of its schema's entries are kept (see below), and each
+one dropped without a schema it went with is logged at `INFO`. A sequence no session noted is never
+dropped as the database opens, whatever its name. Apart from these, a restart removes no object,
+nor its owner, grants, column defaults, or inheritance and partition links. Two cases are left as
+they are, and no later session is given the schema's name, so none finds what is left there:
 
 - A table, view or sequence of the default schema is named like an object of that temporary schema
   (`"nusadb_temp_5.s"`), or a view or sequence with no record of its schema, which no session

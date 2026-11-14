@@ -349,9 +349,10 @@ pub struct DeadTemporarySchemas {
     /// session's temporary schema: what an earlier release's sessions left when its server process
     /// stopped. Their entries are kept.
     pub unrecorded: Vec<String>,
-    /// Sequences dropped because a session noted creating them in its temporary schema, which no
-    /// record names, and nothing committed them: the transaction that made the schema made the
-    /// sequence too, and the process stopped before either committed.
+    /// Sequences a session noted creating in its temporary schema that nothing committed, dropped
+    /// on their own rather than with a cleared schema: the schema's entries were kept, or no record
+    /// names the schema (the transaction that made it made the sequence too, and the process
+    /// stopped before either committed).
     pub uncommitted: Vec<String>,
 }
 
@@ -438,6 +439,17 @@ fn purge_in(
         };
         let under = relations.under(&schema);
         if !under.namesakes.is_empty() {
+            // A sequence a session noted creating there that nothing committed is that creation's
+            // whatever else is named under the schema: its key is its own. It goes; the rest of
+            // the schema's entries are kept. Its note goes below, so it is dropped now or never.
+            for key in under
+                .sequences
+                .iter()
+                .filter(|key| relations.uncommitted.contains(*key))
+            {
+                super::coldefault::drop_owned_sequence(key, engine, txn)?;
+                found.uncommitted.push(key.clone());
+            }
             found.kept.push((schema, under.namesakes));
             continue;
         }
@@ -452,7 +464,7 @@ fn purge_in(
     found.kept.sort();
     found.kept.dedup();
     found.unrecorded = unrecorded_schemas(engine, txn, &attributed, &views, &recorded)?;
-    found.uncommitted = drop_unrecorded_uncommitted(
+    let unrecorded = drop_unrecorded_uncommitted(
         engine,
         txn,
         sequences,
@@ -461,6 +473,8 @@ fn purge_in(
         &found,
         &noted,
     )?;
+    found.uncommitted.extend(unrecorded);
+    found.uncommitted.sort();
     // Every creation they name has ended: committed, rolled back, or stopped with the process.
     if let Some(noted_catalog) = noted_catalog {
         for row in &noted {

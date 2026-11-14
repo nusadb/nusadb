@@ -5631,7 +5631,7 @@ fn only_a_noted_sequence_that_nothing_committed_is_dropped_as_a_database_opens()
 /// Under the prefix of a recorded temporary schema, a sequence a session noted creating that nothing
 /// committed goes with the schema's entries. A sequence no session noted there (a release before
 /// 0.1.0-beta.11 made it after the process stopped), or a noted one something committed since,
-/// keeps the schema's entries, and itself, as they are.
+/// keeps the schema's entries, and itself, as they are; a noted one nothing committed still goes.
 #[test]
 fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
     use nusadb_btree::BtreeEngine;
@@ -5648,6 +5648,7 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
     for key in [
         "nusadb_temp_1.left",
         "nusadb_temp_2.invoice_no",
+        "nusadb_temp_2.left",
         "nusadb_temp_3.s",
     ] {
         engine.create_sequence(txn, &plain_sequence(key)).unwrap();
@@ -5656,6 +5657,7 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
     engine.commit(txn).unwrap();
     let creating = engine.begin(IsolationLevel::default()).unwrap();
     super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_1", "nusadb_temp_1.left");
+    super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_2", "nusadb_temp_2.left");
     super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_3", "nusadb_temp_3.s");
     engine.commit(creating).unwrap();
 
@@ -5675,16 +5677,19 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
             ),
         ]
     );
-    assert!(found.uncommitted.is_empty(), "{found:?}");
-    assert!(
-        engine
-            .lookup_sequence("nusadb_temp_1.left")
-            .unwrap()
-            .is_none()
-    );
+    // The noted sequence nothing committed goes even where the schema's entries are kept.
+    assert_eq!(found.uncommitted, ["nusadb_temp_2.left"]);
+    for key in ["nusadb_temp_1.left", "nusadb_temp_2.left"] {
+        assert!(engine.lookup_sequence(key).unwrap().is_none(), "{key}");
+    }
     for key in ["nusadb_temp_2.invoice_no", "nusadb_temp_3.s"] {
         assert!(engine.lookup_sequence(key).unwrap().is_some(), "{key}");
     }
+    // Nothing is left for a later open to take for a namesake.
+    let again =
+        super::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap()).unwrap();
+    assert!(again.uncommitted.is_empty(), "{again:?}");
+    assert_eq!(again.kept, found.kept);
 }
 
 /// A note lasts while its creation may still be open: a later transaction of the session drops the
