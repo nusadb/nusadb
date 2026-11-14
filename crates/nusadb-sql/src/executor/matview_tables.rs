@@ -1,20 +1,41 @@
-//! The tables a materialized view's body named, as its creation resolved them.
+//! The relations a materialized view's body named, as its creation resolved them.
 //!
 //! A materialized view is refreshed from its stored definition, and a name in the definition could
-//! resolve to another table later: one created since in a schema earlier on the creator's
-//! `search_path`, or one made again under the name after the original was dropped. So the tables the
-//! body named are recorded by identity when the view is created, in the engine-scoped catalog
+//! resolve to another relation later: one created since in a schema earlier on the creator's
+//! `search_path`, or one made again under the name after the original was dropped. So the
+//! relations the body named are recorded when the view is created, in the engine-scoped catalog
 //! `nusadb_matview_tables` (`view id, schema, name, table id`), keyed by the id of the view's backing
-//! table, which a rename keeps. `REFRESH` reads those tables and no other table of their names, and
-//! refuses while one of them is gone. A view an earlier release created has no rows here and still
-//! resolves its definition by name.
+//! table, which a rename keeps:
+//!
+//! - a table by its identity (its id);
+//! - a plain view by its schema and name ([`VIEW`] in place of an id), as a view has no other
+//!   identity: `CREATE OR REPLACE VIEW` keeps it;
+//! - the view itself, under its own backing table's id, so a view whose body names nothing is still
+//!   told apart from one an earlier release made.
+//!
+//! `REFRESH` resolves a recorded name to the recorded relation alone and refuses while one of them is
+//! gone. `CREATE OR REPLACE MATERIALIZED VIEW` gives a view a new backing table; the views recorded
+//! over the old one are moved to it.
+//!
+//! A view an earlier release made has no rows. As a database opens, each one is recorded from its
+//! body: a name that a single relation carries is that relation's, and a view whose body names one
+//! that several schemas hold (or none) is recorded as unresolved ([`UNRESOLVED`]), and its `REFRESH`
+//! is refused until it is created again. So no relation created afterwards is ever read in place of
+//! the one the view was made over.
 //!
 //! The catalog sits in the reserved `nusadb_*` namespace. A table of its name without its shape is
-//! never read or written: nothing is recorded, and every view resolves its definition by name.
+//! never read or written: nothing is recorded, and every `REFRESH` of a view is refused.
 #![allow(clippy::wildcard_imports)]
 
 use super::*;
-use crate::planner::BoundTable;
+use crate::planner::{BoundTable, BoundView};
+
+/// The table id a row carries for a plain view, bound by its schema and name.
+const VIEW: i64 = -1;
+
+/// The table id of the row that records an earlier release's view as unresolved: its name column
+/// holds why the relations its body reads could not be told.
+const UNRESOLVED: i64 = -2;
 
 /// Engine-scoped catalog of the tables materialized views were created over.
 const CATALOG: &str = "nusadb_matview_tables";
@@ -65,55 +86,65 @@ fn id_value(id: nusadb_core::TableId) -> Result<ast::Value, Error> {
         .map_err(|_| Error::Internal(format!("table id {} out of range", id.0)))
 }
 
-/// Every row: `(address, view id, table)`.
+/// What one row records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recorded {
+    Table(BoundTable),
+    View(BoundView),
+    Unresolved(String),
+}
+
+/// Every row: `(address, view id, what it records)`.
 fn rows(
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<Vec<(nusadb_core::Tid, nusadb_core::TableId, BoundTable)>, Error> {
+) -> Result<Vec<(nusadb_core::Tid, nusadb_core::TableId, Recorded)>, Error> {
     let Found::Catalog(catalog) = find(engine, txn)? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     let mut scan = engine.scan(txn, catalog)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        if let [
+        let decoded = row::decode(&bytes, &CATALOG_SCHEMA)?;
+        let [
             ast::Value::Int(view),
             ast::Value::Text(schema),
             ast::Value::Text(name),
             ast::Value::Int(table),
-        ] = row::decode(&bytes, &CATALOG_SCHEMA)?.as_slice()
-            && let (Ok(view), Ok(table)) = (u64::try_from(*view), u64::try_from(*table))
-        {
-            out.push((
-                tid,
-                nusadb_core::TableId(view),
-                BoundTable {
-                    id: nusadb_core::TableId(table),
+        ] = decoded.as_slice()
+        else {
+            continue;
+        };
+        let Ok(view) = u64::try_from(*view) else {
+            continue;
+        };
+        let recorded = match *table {
+            VIEW => Recorded::View(BoundView {
+                schema: schema.clone(),
+                name: name.clone(),
+            }),
+            UNRESOLVED => Recorded::Unresolved(name.clone()),
+            table => match u64::try_from(table) {
+                Ok(id) => Recorded::Table(BoundTable {
+                    id: nusadb_core::TableId(id),
                     schema: schema.clone(),
                     name: name.clone(),
-                },
-            ));
-        }
+                }),
+                Err(_) => continue,
+            },
+        };
+        out.push((tid, nusadb_core::TableId(view), recorded));
     }
     Ok(out)
 }
 
-/// Record that the materialized view whose backing table is `view` was created over `tables`,
-/// replacing what was recorded for it.
-///
-/// # Errors
-/// Storage errors; `40001` when another transaction creates the catalog at the same moment.
-pub(super) fn record(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    view: nusadb_core::TableId,
-    tables: &[BoundTable],
-) -> Result<(), Error> {
-    forget(engine, txn, view)?;
-    let catalog = match find(engine, txn)? {
-        Found::Catalog(id) => id,
-        Found::Foreign => return Ok(()),
-        Found::Missing => crate::executor::create_catalog_table(
+/// The catalog, created when it is missing; `None` when a table that is not the catalog holds its
+/// name.
+fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<nusadb_core::TableId>, Error> {
+    Ok(match find(engine, txn)? {
+        Found::Catalog(id) => Some(id),
+        Found::Foreign => None,
+        Found::Missing => Some(crate::executor::create_catalog_table(
             engine,
             txn,
             &TableDef {
@@ -128,16 +159,99 @@ pub(super) fn record(
                     })
                     .collect(),
             },
-        )?,
-    };
-    for table in tables {
+        )?),
+    })
+}
+
+/// Insert the rows `recorded` for the view whose backing table is `view`.
+fn insert(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: nusadb_core::TableId,
+    view: nusadb_core::TableId,
+    recorded: &[Recorded],
+) -> Result<(), Error> {
+    for entry in recorded {
+        let (schema, name, table) = match entry {
+            Recorded::Table(table) => (
+                table.schema.as_str(),
+                table.name.as_str(),
+                id_value(table.id)?,
+            ),
+            Recorded::View(bound) => (
+                bound.schema.as_str(),
+                bound.name.as_str(),
+                ast::Value::Int(VIEW),
+            ),
+            Recorded::Unresolved(name) => ("", name.as_str(), ast::Value::Int(UNRESOLVED)),
+        };
         let row = [
             id_value(view)?,
-            ast::Value::Text(table.schema.clone()),
-            ast::Value::Text(table.name.clone()),
-            id_value(table.id)?,
+            ast::Value::Text(schema.to_owned()),
+            ast::Value::Text(name.to_owned()),
+            table,
         ];
         engine.insert(txn, catalog, &row::encode(&row, &CATALOG_SCHEMA)?)?;
+    }
+    Ok(())
+}
+
+/// The row that marks the materialized view `name`, whose backing table is `view`, as recorded.
+fn itself(view: nusadb_core::TableId, name: &str) -> Recorded {
+    Recorded::Table(BoundTable {
+        id: view,
+        schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// Record that the materialized view `name`, whose backing table is `view`, was created over
+/// `tables` and `views`, replacing what was recorded for it.
+///
+/// # Errors
+/// Storage errors; `40001` when another transaction creates the catalog at the same moment.
+pub(super) fn record(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    view: nusadb_core::TableId,
+    name: &str,
+    tables: &[BoundTable],
+    views: &[BoundView],
+) -> Result<(), Error> {
+    forget(engine, txn, view)?;
+    let Some(catalog) = ensure(engine, txn)? else {
+        return Ok(());
+    };
+    let recorded: Vec<Recorded> = std::iter::once(itself(view, name))
+        .chain(tables.iter().cloned().map(Recorded::Table))
+        .chain(views.iter().cloned().map(Recorded::View))
+        .collect();
+    insert(engine, txn, catalog, view, &recorded)
+}
+
+/// Move what views were recorded over the backing table `old` to `new`, as `CREATE OR REPLACE
+/// MATERIALIZED VIEW` gives a view a new backing table: the view of the name stays the one they
+/// read.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rebind(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: nusadb_core::TableId,
+    new: nusadb_core::TableId,
+) -> Result<(), Error> {
+    let Found::Catalog(catalog) = find(engine, txn)? else {
+        return Ok(());
+    };
+    for (tid, view, recorded) in rows(engine, txn)? {
+        if let Recorded::Table(mut table) = recorded
+            && table.id == old
+        {
+            table.id = new;
+            engine.delete(txn, catalog, tid)?;
+            insert(engine, txn, catalog, view, &[Recorded::Table(table)])?;
+        }
     }
     Ok(())
 }
@@ -163,8 +277,48 @@ pub(super) fn forget(
     Ok(())
 }
 
-/// The tables the materialized view whose backing table is `view` was created over, or `None`
-/// when nothing is recorded for it (an earlier release created it).
+/// The relations a materialized view was created over.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Bindings {
+    /// The tables, the view's own backing table among them.
+    pub tables: Vec<BoundTable>,
+    /// The plain views.
+    pub views: Vec<BoundView>,
+    /// For a view an earlier release made, why the relations its body reads could not be told
+    /// when it was recorded.
+    pub unresolved: Option<String>,
+}
+
+impl Bindings {
+    /// Whether a recorded table or view carries the name `name`.
+    pub(super) fn carries(&self, name: &str) -> bool {
+        self.tables.iter().any(|table| table.name == name)
+            || self.views.iter().any(|view| view.name == name)
+    }
+
+    /// Whether the view filed under the catalog key `key` may be read: a recorded view may, and a
+    /// view whose key spells a recorded name in some schema may not (it is not the relation the
+    /// body was created over). Any other view may, as any other name resolves as usual.
+    pub(super) fn allows_view(&self, key: &str) -> bool {
+        if self.views.iter().any(|view| view.key() == key) {
+            return true;
+        }
+        let mut names = self
+            .tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .chain(self.views.iter().map(|view| view.name.as_str()));
+        !names.any(|name| {
+            key == name
+                || key
+                    .strip_suffix(name)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
+    }
+}
+
+/// What was recorded for the materialized view whose backing table is `view`, or `None` when
+/// nothing is (an earlier release created it, and no open has recorded it yet).
 ///
 /// # Errors
 /// Storage errors.
@@ -172,41 +326,272 @@ pub(super) fn load(
     engine: &dyn StorageEngine,
     txn: TxnId,
     view: nusadb_core::TableId,
-) -> Result<Option<Vec<BoundTable>>, Error> {
-    let tables: Vec<BoundTable> = rows(engine, txn)?
-        .into_iter()
-        .filter(|(_, recorded, _)| *recorded == view)
-        .map(|(_, _, table)| table)
-        .collect();
-    Ok((!tables.is_empty()).then_some(tables))
+) -> Result<Option<Bindings>, Error> {
+    let mut bindings = Bindings::default();
+    let mut any = false;
+    for (_, recorded, entry) in rows(engine, txn)? {
+        if recorded != view {
+            continue;
+        }
+        any = true;
+        match entry {
+            Recorded::Table(table) => bindings.tables.push(table),
+            Recorded::View(bound) => bindings.views.push(bound),
+            Recorded::Unresolved(name) => bindings.unresolved = Some(name),
+        }
+    }
+    Ok(any.then_some(bindings))
 }
 
-/// Refuse to refresh the materialized view `view_name` while one of the tables it was created over
-/// is gone: dropped, or dropped and made again under its name, which is another table.
+/// Refuse to refresh the materialized view `view_name`, whose backing table is `view`, while one of
+/// the relations it was created over is gone: dropped, or for a table dropped and made again under
+/// its name, which is another table. A view an earlier release made whose body names a relation
+/// that could not be told apart is refused too.
 ///
 /// # Errors
-/// `42P01` naming the first such table; storage errors.
+/// `42P01` naming the first such relation, `55000` for an unresolved view; storage errors.
 pub(super) fn require_present(
     engine: &dyn StorageEngine,
     txn: TxnId,
     view_name: &str,
-    tables: &[BoundTable],
+    view: nusadb_core::TableId,
+    bindings: &Bindings,
 ) -> Result<(), Error> {
-    for table in tables {
+    if let Some(name) = &bindings.unresolved {
+        return Err(Error::Coded {
+            message: format!(
+                "materialized view \"{view_name}\" was created by an earlier release, which did not \
+                 record the relations its body reads, and which ones they are cannot be told: \
+                 {name}; drop the view and create it again"
+            ),
+            sqlstate: "55000",
+        });
+    }
+    // The view's own table may have been renamed with it.
+    for table in bindings.tables.iter().filter(|table| table.id != view) {
         let present = engine
             .lookup_table_as_of_in(txn, &table.schema, &table.name)?
             .is_some_and(|found| found.id == table.id);
         if !present {
-            return Err(Error::Coded {
-                message: format!(
-                    "materialized view \"{view_name}\" was created over table \"{}\", which has \
-                     been dropped (a table of that name created since is another table); drop the \
-                     view and create it again",
-                    crate::analyzer::qualified_display(&table.schema, &table.name)
-                ),
-                sqlstate: "42P01",
-            });
+            return Err(gone(view_name, "table", &table.schema, &table.name));
+        }
+    }
+    for bound in &bindings.views {
+        let key = bound.key();
+        let present = super::lookup_view_definition(engine, txn, &key)?.is_some()
+            && (!key.contains('.')
+                || super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, &key)?
+                    .is_none_or(|filed| filed == bound.schema));
+        if !present {
+            return Err(gone(view_name, "view", &bound.schema, &bound.name));
         }
     }
     Ok(())
+}
+
+/// `42P01` for a materialized view whose `kind` relation `schema.name` is gone.
+fn gone(view_name: &str, kind: &str, schema: &str, name: &str) -> Error {
+    let made_again = if kind == "table" {
+        " (a table of that name created since is another table)"
+    } else {
+        ""
+    };
+    Error::Coded {
+        message: format!(
+            "materialized view \"{view_name}\" was created over {kind} \"{}\", which has been \
+             dropped{made_again}; drop the view and create it again",
+            crate::analyzer::qualified_display(schema, name)
+        ),
+        sqlstate: "42P01",
+    }
+}
+
+/// What [`settle_materialized_views`] did as a database opened.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SettledMatviews {
+    /// Views an earlier release made, now recorded with the relations their bodies read.
+    pub recorded: Vec<String>,
+    /// Views an earlier release made whose bodies name a relation that could not be told apart,
+    /// with why: each keeps its rows, and its `REFRESH` is refused until it is created again.
+    pub unresolved: Vec<(String, String)>,
+}
+
+/// Record, as a database opens and before any session reaches it, the relations the body of every
+/// materialized view an earlier release made reads (see the module documentation).
+///
+/// The earlier release recorded neither those relations nor the `search_path` the body was
+/// written under, and resolved the body again through the `search_path` of whoever refreshed it. A
+/// name in it is taken for the relation it names when a single relation of the database carries
+/// that name, or when the body names its schema: any refresh that release ran read that one. A
+/// view whose body names one that several relations carry, or none, is recorded as unresolved.
+///
+/// # Errors
+/// Propagates storage errors; the transaction is rolled back, so nothing changed and such a
+/// view's `REFRESH` stays refused until a later open records it.
+pub fn settle_materialized_views(engine: &dyn StorageEngine) -> Result<SettledMatviews, Error> {
+    if engine
+        .lookup_table_in(nusadb_core::PUBLIC_SCHEMA, MATVIEW_CATALOG)?
+        .is_none()
+    {
+        return Ok(SettledMatviews::default());
+    }
+    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    match settle_in(engine, txn) {
+        Ok(settled) => {
+            super::deferred::commit(engine, txn)?;
+            Ok(settled)
+        },
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
+/// [`settle_materialized_views`] inside `txn`.
+fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, Error> {
+    let mut settled = SettledMatviews::default();
+    let views = super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?;
+    let recorded: std::collections::HashSet<nusadb_core::TableId> = rows(engine, txn)?
+        .into_iter()
+        .map(|(_, view, _)| view)
+        .collect();
+    let mut pending = Vec::new();
+    for row in views {
+        let [name, definition] = row.as_slice() else {
+            continue;
+        };
+        if let Some(table) = engine.lookup_table_as_of(txn, name)?
+            && !recorded.contains(&table.id)
+        {
+            pending.push((name.clone(), definition.clone(), table.id));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(settled);
+    }
+    let Some(catalog) = ensure(engine, txn)? else {
+        return Ok(settled);
+    };
+    let relations = Relations::read(engine, txn)?;
+    // Every schema, the default one first: the body resolves whatever name a schema holds, and
+    // whether only one relation carries it is checked as it is resolved. A `REFRESH` resolves it
+    // the same way, through the relations recorded.
+    let mut path: Vec<String> = engine
+        .list_schemas()?
+        .into_iter()
+        .map(|(_, schema)| schema)
+        .filter(|schema| schema != nusadb_core::PUBLIC_SCHEMA)
+        .collect();
+    path.sort();
+    path.insert(0, nusadb_core::PUBLIC_SCHEMA.to_owned());
+    for (name, definition, view) in pending {
+        let mut entries = vec![itself(view, &name)];
+        super::store_matview_search_path(engine, txn, &name, &path)?;
+        match resolve_earlier(engine, txn, &name, &definition, &path, &relations)? {
+            Ok((tables, views)) => {
+                entries.extend(tables.into_iter().map(Recorded::Table));
+                entries.extend(views.into_iter().map(Recorded::View));
+                settled.recorded.push(name);
+            },
+            Err(reason) => {
+                entries.push(Recorded::Unresolved(reason.clone()));
+                settled.unresolved.push((name, reason));
+            },
+        }
+        insert(engine, txn, catalog, view, &entries)?;
+    }
+    Ok(settled)
+}
+
+/// The relation names of the database: of every table, every schema included, and the key of
+/// every plain view.
+struct Relations {
+    tables: Vec<String>,
+    views: Vec<String>,
+}
+
+impl Relations {
+    fn read(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        let tables = engine
+            .list_tables_qualified_as_of(txn)?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let views = super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect();
+        Ok(Self { tables, views })
+    }
+
+    /// How many relations carry the name `name`. A view key is counted when it spells the name
+    /// in any schema, so a default-schema view whose own name holds a dot counts too.
+    fn carrying(&self, name: &str) -> usize {
+        let tables = self.tables.iter().filter(|table| *table == name).count();
+        let views = self
+            .views
+            .iter()
+            .filter(|key| {
+                *key == name
+                    || key
+                        .strip_suffix(name)
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+            .count();
+        tables + views
+    }
+}
+
+/// The tables and views a body reads.
+type BodyRelations = (Vec<BoundTable>, Vec<BoundView>);
+
+/// The relations the body `definition` of the materialized view `name`, made by an earlier
+/// release, reads, or why they cannot be told (see [`settle_materialized_views`]).
+fn resolve_earlier(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    definition: &str,
+    path: &[String],
+    relations: &Relations,
+) -> Result<Result<BodyRelations, String>, Error> {
+    let path = path.to_vec();
+    let superuser = crate::BOOTSTRAP_SUPERUSER.to_owned();
+    let (analyzed, resolved) = session_ctx::acting_as(&superuser, || {
+        let catalog = ExecCatalog::for_stored_definition(engine, txn, superuser.clone(), path);
+        crate::analyzer::resolving_tables(|| crate::analyze(crate::parse(definition)?, &catalog))
+    });
+    match analyzed {
+        Ok(_) => {},
+        Err(Error::TableNotFound { name: missing }) => {
+            return Ok(Err(format!("no relation \"{missing}\" exists")));
+        },
+        Err(e @ Error::Core(_)) => return Err(e),
+        Err(e) if e.sqlstate() == "XX000" => return Err(e),
+        Err(e) => return Ok(Err(format!("its body no longer analyzes: {e}"))),
+    }
+    let mut ambiguous = resolved
+        .tables
+        .iter()
+        .filter(|table| !table.through_parent && !table.qualified)
+        .map(|table| table.table.name.as_str())
+        .chain(
+            resolved
+                .views
+                .iter()
+                .filter(|(_, qualified)| !qualified)
+                .map(|(view, _)| view.name.as_str()),
+        )
+        .filter(|carried| *carried != name && relations.carrying(carried) != 1);
+    if let Some(carried) = ambiguous.next() {
+        return Ok(Err(format!(
+            "\"{carried}\" is carried by {} relations",
+            relations.carrying(carried)
+        )));
+    }
+    Ok(Ok((
+        crate::analyzer::named_tables(resolved.tables),
+        crate::analyzer::named_views(resolved.views),
+    )))
 }

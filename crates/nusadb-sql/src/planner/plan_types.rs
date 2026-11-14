@@ -1055,6 +1055,9 @@ pub struct MaterializedViewPlan {
     /// The tables the body named, as it resolved them, so a `REFRESH` reads these and no other
     /// table of the same names.
     pub tables: Vec<BoundTable>,
+    /// The views the body named, as it resolved them, so a `REFRESH` reads these and no other
+    /// relation of the same names.
+    pub views: Vec<BoundView>,
 }
 
 /// A table a materialized view's body named, as the view's creation resolved it: by identity, so a
@@ -1067,6 +1070,31 @@ pub struct BoundTable {
     pub schema: String,
     /// Its name.
     pub name: String,
+}
+
+/// A view a materialized view's body named, as the view's creation resolved it.
+///
+/// A view has no identity beyond its schema and name, so it is bound by those: `CREATE OR REPLACE
+/// VIEW` keeps it, and a view of the name in another schema is not taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundView {
+    /// Its schema.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+}
+
+impl BoundView {
+    /// The key the view catalog files it under: its bare name in the default schema, else
+    /// `schema.name`.
+    #[must_use]
+    pub fn key(&self) -> String {
+        if self.schema == nusadb_core::PUBLIC_SCHEMA {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
+    }
 }
 
 /// The table an incrementally maintained materialized view follows.
@@ -1105,6 +1133,8 @@ pub struct PhysicalMaterializedView {
     pub search_path: Vec<String>,
     /// See [`MaterializedViewPlan::tables`].
     pub tables: Vec<BoundTable>,
+    /// See [`MaterializedViewPlan::views`].
+    pub views: Vec<BoundView>,
 }
 
 /// `CREATE TABLE ... AS <select>`: an analyzed source query plus the derived table schema.

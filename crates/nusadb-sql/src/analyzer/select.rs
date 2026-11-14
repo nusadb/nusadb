@@ -1799,12 +1799,17 @@ pub(super) fn view_lookup_key(
     name: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<String>, Error> {
+    let qualified = schema.is_some();
+    let found = |schema: &str, key: String| {
+        super::note_resolved_view(schema, name, qualified);
+        Some(key)
+    };
     if let Some(schema) = schema {
         let key = qualified_display(schema, name);
-        if !view_filed_here(catalog, &key, schema)? {
+        if !view_filed_here(catalog, &key, schema)? || catalog.lookup_view(&key)?.is_none() {
             return Ok(None);
         }
-        return Ok(catalog.lookup_view(&key)?.map(|_| key));
+        return Ok(found(schema, key));
     }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
     let schema = catalog.current_schema();
@@ -1813,12 +1818,14 @@ pub(super) fn view_lookup_key(
         && view_filed_here(catalog, &current, &schema)?
         && catalog.lookup_view(&current)?.is_some()
     {
-        return Ok(Some(current));
+        return Ok(found(&schema, current));
     }
-    if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)? {
+    if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)?
+        || catalog.lookup_view(name)?.is_none()
+    {
         return Ok(None);
     }
-    Ok(catalog.lookup_view(name)?.map(|_| name.to_owned()))
+    Ok(found(nusadb_core::PUBLIC_SCHEMA, name.to_owned()))
 }
 
 /// Whether the view catalog key `key`, made from a name in `schema`, is that schema's view. A

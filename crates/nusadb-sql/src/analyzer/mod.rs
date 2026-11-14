@@ -1508,7 +1508,7 @@ fn analyze_create_materialized_view(
     let (body, resolved) = resolving_tables(|| analyze_select((*cv.query).clone(), catalog));
     let body = body?;
     if cv.materialized {
-        refuse_temporary_in_materialized_view(&resolved, catalog.temp_schema().as_deref())?;
+        refuse_temporary_in_materialized_view(&resolved.tables, catalog.temp_schema().as_deref())?;
     }
     if !cv.materialized {
         // A plain view re-evaluates on read: validate the body now (done above) and store its SQL
@@ -1588,8 +1588,22 @@ fn analyze_create_materialized_view(
         definition_sql: cv.definition_sql,
         ivm_base,
         search_path: catalog.search_path(),
-        tables: named_tables(resolved),
+        tables: named_tables(resolved.tables),
+        views: named_views(resolved.views),
     }))
+}
+
+/// The views of `resolved`, each once.
+pub(crate) fn named_views(
+    resolved: Vec<(crate::planner::BoundView, bool)>,
+) -> Vec<crate::planner::BoundView> {
+    let mut out: Vec<crate::planner::BoundView> = Vec::new();
+    for (view, _) in resolved {
+        if !out.contains(&view) {
+            out.push(view);
+        }
+    }
+    out
 }
 
 /// The tables of `resolved` a query named, each once, leaving out the descendants it reached
@@ -2144,14 +2158,15 @@ fn lookup_table_ref(
     let found = lookup_table_ref_unrecorded(schema, name, catalog)?;
     if let Some(table) = &found {
         RESOLVED_TABLES.with(|cell| {
-            if let Some(tables) = cell.borrow_mut().as_mut() {
-                tables.push(ResolvedTable {
+            if let Some(resolved) = cell.borrow_mut().as_mut() {
+                resolved.tables.push(ResolvedTable {
                     table: crate::planner::BoundTable {
                         id: table.id,
                         schema: table.schema.clone(),
                         name: table.name.clone(),
                     },
                     through_parent: resolving_through_parent(),
+                    qualified: schema.is_some(),
                 });
             }
         });
@@ -2192,12 +2207,44 @@ pub(crate) struct ResolvedTable {
     /// Whether it was reached as an inheritance descendant of a table the query read, rather
     /// than named.
     pub through_parent: bool,
+    /// Whether the reference named the table's schema.
+    pub qualified: bool,
+}
+
+/// What the relation references of a query resolved to while [`resolving_tables`] ran.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Resolved {
+    /// The tables, in the order resolved.
+    pub tables: Vec<ResolvedTable>,
+    /// The plain views, in the order resolved, each with whether its reference named its schema.
+    pub views: Vec<(crate::planner::BoundView, bool)>,
+}
+
+impl Resolved {
+    fn extend(&mut self, other: Self) {
+        self.tables.extend(other.tables);
+        self.views.extend(other.views);
+    }
+}
+
+/// Note that a relation reference resolved to the plain view `name` of `schema`, for
+/// [`resolving_tables`]; `qualified` when the reference named the schema.
+pub(super) fn note_resolved_view(schema: &str, name: &str, qualified: bool) {
+    RESOLVED_TABLES.with(|cell| {
+        if let Some(resolved) = cell.borrow_mut().as_mut() {
+            let view = crate::planner::BoundView {
+                schema: schema.to_owned(),
+                name: name.to_owned(),
+            };
+            resolved.views.push((view, qualified));
+        }
+    });
 }
 
 thread_local! {
-    /// The tables `lookup_table_ref` resolved while [`resolving_tables`] runs on this thread, or
-    /// `None` when nothing asks.
-    static RESOLVED_TABLES: std::cell::RefCell<Option<Vec<ResolvedTable>>> =
+    /// The relations table references resolved to while [`resolving_tables`] runs on this thread,
+    /// or `None` when nothing asks.
+    static RESOLVED_TABLES: std::cell::RefCell<Option<Resolved>> =
         const { std::cell::RefCell::new(None) };
 
     /// How many inheritance expansions are being analyzed on this thread.
@@ -2225,13 +2272,13 @@ pub(super) fn through_parent<R>(work: impl FnOnce() -> R) -> R {
     work()
 }
 
-/// Run `work`, returning with its result every table a table reference resolved to while it ran:
-/// those named in a query, in a subquery, and in the body of a view it reads, and the descendants
-/// an inheritance parent among them was expanded into.
-pub(crate) fn resolving_tables<R>(work: impl FnOnce() -> R) -> (R, Vec<ResolvedTable>) {
-    /// Puts back what an enclosing call was collecting, with this call's tables added to it, also
-    /// when `work` unwinds.
-    struct Restore(Option<Vec<ResolvedTable>>);
+/// Run `work`, returning with its result every relation a table reference resolved to while it
+/// ran: the tables named in a query, in a subquery, and in the body of a view it reads, the
+/// descendants an inheritance parent among them was expanded into, and the plain views read.
+pub(crate) fn resolving_tables<R>(work: impl FnOnce() -> R) -> (R, Resolved) {
+    /// Puts back what an enclosing call was collecting, with this call's relations added to it,
+    /// also when `work` unwinds.
+    struct Restore(Option<Resolved>);
     impl Drop for Restore {
         fn drop(&mut self) {
             RESOLVED_TABLES.with(|cell| {
@@ -2242,11 +2289,11 @@ pub(crate) fn resolving_tables<R>(work: impl FnOnce() -> R) -> (R, Vec<ResolvedT
             });
         }
     }
-    let restore = Restore(RESOLVED_TABLES.with(|cell| cell.replace(Some(Vec::new()))));
+    let restore = Restore(RESOLVED_TABLES.with(|cell| cell.replace(Some(Resolved::default()))));
     let result = work();
-    let tables = RESOLVED_TABLES.with(|cell| cell.borrow().clone().unwrap_or_default());
+    let resolved = RESOLVED_TABLES.with(|cell| cell.borrow().clone().unwrap_or_default());
     drop(restore);
-    (result, tables)
+    (result, resolved)
 }
 
 /// Refuse a materialized view whose body reads one of the session's temporary tables.

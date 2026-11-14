@@ -1032,10 +1032,18 @@ outside the default schema and one this release stopped maintaining, which wait 
 **Refreshing materialized views.** `REFRESH MATERIALIZED VIEW` now runs the view's body on behalf
 of its owner: `CURRENT_USER` in the body, and in the policies of a table with row-level security
 the body reads, is the owner, where earlier releases used the role that ran `REFRESH`. A view this
-release creates records the tables its body named, and its `REFRESH` reads those tables only; once
-one of them is dropped, `REFRESH` is refused (`42P01`) where earlier releases read whatever table
-then carried the name. A view an earlier release created has no such record: at each `REFRESH` the
-names in its body resolve through the default schema, until it is created again.
+release creates records the tables and views its body named, and its `REFRESH` reads those only;
+once one of them is dropped, `REFRESH` is refused (`42P01`) where earlier releases read whatever
+relation then carried the name. Earlier releases recorded neither these relations nor the
+`search_path` a view was created under, and resolved the body again through the `search_path` of
+the session that ran `REFRESH`. As this release opens a database, before any session, it records
+the relations of each view an earlier release made that has no record yet: a name in its body that
+carries its schema, or that a single table or view of the database carries, is that relation's,
+and each such view is logged at `INFO`. From then on its `REFRESH` reads those relations and no other, whatever is
+created later. A view whose body names a relation that several schemas hold, or one that no longer
+exists, keeps its rows but is not refreshed (`55000`); the log names it at `WARN` with the name in
+question. Drop it and create it again, with the `search_path` it was meant to read through, to
+refresh it.
 
 **Incremental maintenance that is no longer exact.** Earlier releases kept maintaining an
 incrementally maintained view after row-level security was enabled on its base table, without

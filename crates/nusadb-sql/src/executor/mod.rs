@@ -168,6 +168,7 @@ mod inheritance;
 mod instrument;
 mod ivm;
 pub use ivm::{SettledViews, settle_incremental_views};
+pub use matview_tables::{SettledMatviews, settle_materialized_views};
 pub mod join;
 mod lock_skip;
 mod matview_tables;
@@ -5819,9 +5820,9 @@ struct ExecCatalog<'a> {
     /// The `search_path` a stored definition is resolved through, for a catalog made by
     /// [`for_stored_definition`](Self::for_stored_definition); `None` for a statement's own text.
     stored_path: Option<Vec<String>>,
-    /// The tables a materialized view's definition reads (see [`Self::reading`]); `None` resolves
-    /// every name through the search path.
-    bound: Option<Vec<crate::planner::BoundTable>>,
+    /// The relations a materialized view's definition reads (see [`Self::reading`]); `None`
+    /// resolves every name through the search path.
+    bound: Option<matview_tables::Bindings>,
     /// Whether inheritance descendants that are temporary tables are passed over, every session's
     /// own too (see [`Self::passing_over_temporary_descendants`]).
     skip_temporary_descendants: bool,
@@ -5863,12 +5864,12 @@ impl<'a> ExecCatalog<'a> {
         }
     }
 
-    /// Resolve a name that one of `tables` carries to that table alone: a table of the name in
-    /// another schema is passed over, and one that is not the recorded table (it was dropped and
-    /// made again) is not found. Descendants an inheritance parent is expanded into, and names no
-    /// recorded table carries, resolve as usual.
-    fn reading(mut self, tables: Vec<crate::planner::BoundTable>) -> Self {
-        self.bound = Some(tables);
+    /// Resolve a name that one of the relations `bound` records carries to that relation alone: a
+    /// table or view of the name in another schema is passed over, and a table that is not the
+    /// recorded one (it was dropped and made again) is not found. Descendants an inheritance parent
+    /// is expanded into, and names no recorded relation carries, resolve as usual.
+    fn reading(mut self, bound: matview_tables::Bindings) -> Self {
+        self.bound = Some(bound);
         self
     }
 
@@ -5924,11 +5925,9 @@ impl crate::Catalog for ExecCatalog<'_> {
 
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
         let bound_id = match &self.bound {
-            Some(bound)
-                if !crate::analyzer::resolving_through_parent()
-                    && bound.iter().any(|table| table.name == name) =>
-            {
+            Some(bound) if !crate::analyzer::resolving_through_parent() && bound.carries(name) => {
                 let Some(table) = bound
+                    .tables
                     .iter()
                     .find(|table| table.schema == schema && table.name == name)
                 else {
@@ -5979,6 +5978,13 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
+        if self
+            .bound
+            .as_ref()
+            .is_some_and(|bound| !bound.allows_view(name))
+        {
+            return Ok(None);
+        }
         lookup_view_definition(self.engine, self.txn, name)
     }
 
@@ -7057,8 +7063,12 @@ fn run_create_materialized_view(
     } else {
         None
     };
+    let mut replaced = None;
     match engine.lookup_table_as_of(txn, &p.name)? {
-        Some(existing) if p.or_replace => drop_backing_table(&existing, engine, txn)?,
+        Some(existing) if p.or_replace => {
+            drop_backing_table(&existing, engine, txn)?;
+            replaced = Some(existing.id);
+        },
         Some(_) if p.if_not_exists => {
             crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
             return Ok(ExecutionResult::MaterializedViewCreated);
@@ -7105,7 +7115,11 @@ fn run_create_materialized_view(
     }
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
     store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
-    matview_tables::record(engine, txn, table_id, &p.tables)?;
+    matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
+    // The views created over the one replaced read this one now, as they read it by its name.
+    if let Some(old) = replaced {
+        matview_tables::rebind(engine, txn, old, table_id)?;
+    }
     // Register for incremental maintenance when the body is IVM-eligible; otherwise the view
     // is full-refresh-only. `OR REPLACE` re-registers (or, for a now-ineligible body, clears any prior
     // registration).
@@ -7396,27 +7410,41 @@ fn run_refresh_materialized_view(
         &format!("{}.{}", table.schema, table.name),
     )?;
     let registration = ivm::registration_of(engine, txn, name)?;
-    // The tables the body was created over, by identity; for an incrementally maintained view no
-    // such record was made for, the table it follows. A view an earlier release made with neither
-    // resolves its body by name, through the creator's `search_path`.
-    let bound = matview_tables::load(engine, txn, table.id)?
-        .or_else(|| registration.as_ref().map(|view| vec![view.base.bound()]));
-    if let Some(bound) = &bound {
-        matview_tables::require_present(engine, txn, name, bound)?;
-    }
+    // The relations the body was created over; for an incrementally maintained view no such record
+    // was made for, the table it follows. A view an earlier release made is recorded as the
+    // database opens, and is not refreshed by name before that.
+    let bound = match matview_tables::load(engine, txn, table.id)? {
+        Some(bound) => bound,
+        None => match &registration {
+            Some(view) => matview_tables::Bindings {
+                tables: vec![view.base.bound()],
+                ..matview_tables::Bindings::default()
+            },
+            None => {
+                return Err(Error::Coded {
+                    message: format!(
+                        "materialized view \"{name}\" was created by an earlier release, which did \
+                         not record the relations its body reads, and they have not been recorded \
+                         since; they are recorded as the database opens, or drop the view and \
+                         create it again"
+                    ),
+                    sqlstate: "55000",
+                });
+            },
+        },
+    };
+    matview_tables::require_present(engine, txn, name, table.id, &bound)?;
     let path = matview_search_path(engine, txn, name)?;
     // Re-analyze, re-plan and run the stored SELECT on behalf of the view's owner (`CURRENT_USER`
     // and the policies of a table it reads are the owner's), never through a temporary table of
     // the session refreshing it.
     let count = session_ctx::acting_as(&owner, || {
-        let mut catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path);
-        if let Some(bound) = bound {
-            catalog = catalog.reading(bound);
-        }
+        let catalog =
+            ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path).reading(bound);
         let (logical, resolved) =
             crate::analyzer::resolving_tables(|| crate::analyze(crate::parse(&def_sql)?, &catalog));
         crate::analyzer::refuse_temporary_in_materialized_view(
-            &resolved,
+            &resolved.tables,
             session_ctx::current_temp_schema().as_deref(),
         )?;
         refresh_rows(logical?, &table, engine, txn)

@@ -436,3 +436,222 @@ async fn ending_maintenance_raises_a_warning() {
             .is_empty()
     );
 }
+
+/// The SQLSTATE and message `sql` is refused with.
+async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
+    wire_session::send(
+        conn,
+        nusadb_wire::FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match wire_session::next(conn).await {
+            nusadb_wire::BackendMessage::Error { code, message } => {
+                refused = Some((code, message));
+            },
+            nusadb_wire::BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` was not refused"))
+}
+
+/// A refresh reads the views the body named when it was created, as it reads its tables: a view or
+/// a table of the same name created later in a schema earlier on the creator's `search_path` is not
+/// read in its place. A view replaced with `CREATE OR REPLACE VIEW` is the same view; a dropped one
+/// is gone.
+#[tokio::test]
+async fn a_refresh_reads_the_views_the_view_was_created_over() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA early").await;
+    ok(root, "GRANT USAGE, CREATE ON SCHEMA early TO alice").await;
+    ok(root, "GRANT USAGE ON SCHEMA early TO owner").await;
+    ok(root, "GRANT CREATE ON SCHEMA public TO owner").await;
+    ok(root, "CREATE TABLE acct (n TEXT)").await;
+    ok(root, "INSERT INTO acct VALUES ('real')").await;
+    ok(root, "GRANT SELECT ON acct TO owner").await;
+    for view in ["va", "vb"] {
+        ok(root, &format!("CREATE VIEW {view} AS SELECT n FROM acct")).await;
+        ok(root, &format!("GRANT SELECT ON {view} TO owner")).await;
+    }
+
+    let owner = &mut db.owner;
+    ok(owner, "SET search_path = early, public").await;
+    ok(owner, "CREATE MATERIALIZED VIEW m2 AS SELECT n FROM va").await;
+    ok(
+        owner,
+        "CREATE MATERIALIZED VIEW m4 AS SELECT n FROM acct WHERE n IN (SELECT n FROM va)",
+    )
+    .await;
+    ok(owner, "CREATE MATERIALIZED VIEW m5 AS SELECT n FROM vb").await;
+    ok(owner, "RESET search_path").await;
+
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TABLE early.junk (n TEXT)").await;
+    ok(alice, "INSERT INTO early.junk VALUES ('other')").await;
+    ok(alice, "GRANT SELECT ON early.junk TO owner").await;
+    ok(alice, "CREATE VIEW early.va AS SELECT n FROM early.junk").await;
+    ok(alice, "GRANT SELECT ON early.va TO owner").await;
+    ok(alice, "CREATE TABLE early.vb (n TEXT)").await;
+    ok(alice, "INSERT INTO early.vb VALUES ('other')").await;
+    ok(alice, "GRANT SELECT ON early.vb TO owner").await;
+
+    for view in ["m2", "m4", "m5"] {
+        ok(&mut db.owner, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(
+            list(&mut db.owner, &format!("SELECT n FROM {view}")).await,
+            "real",
+            "{view}"
+        );
+        ok(&mut db.root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(
+            list(&mut db.owner, &format!("SELECT n FROM {view}")).await,
+            "real",
+            "{view}"
+        );
+    }
+
+    // Replaced, the view is the one the materialized view reads.
+    ok(
+        &mut db.root,
+        "CREATE OR REPLACE VIEW va AS SELECT n || '!' AS n FROM acct",
+    )
+    .await;
+    ok(&mut db.owner, "REFRESH MATERIALIZED VIEW m2").await;
+    assert_eq!(list(&mut db.owner, "SELECT n FROM m2").await, "real!");
+
+    // Dropped, it is gone, even with another of its name on the path.
+    ok(&mut db.root, "DROP VIEW vb").await;
+    let (code, message) = refusal(&mut db.owner, "REFRESH MATERIALIZED VIEW m5").await;
+    assert_eq!(code, "42P01", "{message}");
+    assert!(
+        message.contains("was created over view \"vb\", which has been dropped"),
+        "{message}"
+    );
+    assert_eq!(list(&mut db.owner, "SELECT n FROM m5").await, "real");
+}
+
+/// A materialized view over another one keeps refreshing after the other is replaced with `CREATE
+/// OR REPLACE`, which keeps it the same view. One dropped and created again is another.
+#[tokio::test]
+async fn a_view_over_a_replaced_materialized_view_refreshes() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (x INT)").await;
+    ok(root, "INSERT INTO t VALUES (1)").await;
+    ok(root, "CREATE MATERIALIZED VIEW m0 AS SELECT x FROM t").await;
+    ok(root, "CREATE MATERIALIZED VIEW mm AS SELECT x FROM m0").await;
+    ok(
+        root,
+        "CREATE OR REPLACE MATERIALIZED VIEW m0 AS SELECT x + 10 AS x FROM t",
+    )
+    .await;
+    ok(root, "REFRESH MATERIALIZED VIEW mm").await;
+    assert_eq!(list(root, "SELECT x FROM mm").await, "11");
+    ok(
+        root,
+        "CREATE OR REPLACE MATERIALIZED VIEW m0 AS SELECT x + 20 AS x FROM t",
+    )
+    .await;
+    ok(root, "REFRESH MATERIALIZED VIEW mm").await;
+    assert_eq!(list(root, "SELECT x FROM mm").await, "21");
+
+    ok(root, "DROP MATERIALIZED VIEW m0").await;
+    ok(root, "CREATE MATERIALIZED VIEW m0 AS SELECT x FROM t").await;
+    let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW mm").await;
+    assert_eq!(code, "42P01", "{message}");
+    assert!(
+        message.contains("was created over table \"m0\", which has been dropped"),
+        "{message}"
+    );
+    assert_eq!(list(root, "SELECT x FROM mm").await, "21");
+}
+
+/// Forget what was recorded for the materialized view `view`, as for one an earlier release made.
+async fn as_made_earlier(root: &mut Conn, view: &str) {
+    let id = one(
+        root,
+        &format!("SELECT DISTINCT view_id FROM nusadb_matview_tables WHERE name = '{view}'"),
+    )
+    .await;
+    ok(
+        root,
+        &format!("DELETE FROM nusadb_matview_tables WHERE view_id = {id}"),
+    )
+    .await;
+    ok(
+        root,
+        &format!("DELETE FROM nusadb_matview_search_paths WHERE name = '{view}'"),
+    )
+    .await;
+}
+
+/// A materialized view an earlier release made recorded neither the relations its body reads nor
+/// the `search_path` it was written under. It is not refreshed before the database records them as
+/// it opens. A name a single relation carries is that relation's from then on, so a relation of the
+/// name created later is never read in its place; a view whose body names one that several schemas
+/// hold keeps its rows and is not refreshed until it is created again.
+#[tokio::test]
+async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE TABLE app.t (n TEXT)").await;
+    ok(root, "INSERT INTO app.t VALUES ('app')").await;
+    ok(root, "CREATE TABLE app.dup (n TEXT)").await;
+    ok(root, "INSERT INTO app.dup VALUES ('app')").await;
+    ok(root, "CREATE TABLE dup (n TEXT)").await;
+    ok(root, "INSERT INTO dup VALUES ('public')").await;
+    ok(root, "CREATE VIEW v AS SELECT n FROM app.t").await;
+    ok(root, "SET search_path = app, public").await;
+    for (view, body) in [
+        ("mt", "SELECT n FROM t"),
+        ("mq", "SELECT n FROM app.dup"),
+        ("mv", "SELECT n FROM v"),
+        ("md", "SELECT n FROM dup"),
+        ("mg", "SELECT 1 AS n"),
+    ] {
+        ok(root, &format!("CREATE MATERIALIZED VIEW {view} AS {body}")).await;
+        as_made_earlier(root, view).await;
+    }
+    ok(root, "RESET search_path").await;
+    let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW mt").await;
+    assert_eq!(code, "55000", "{message}");
+
+    // As the database opens.
+    let settled = nusadb_sql::settle_materialized_views(&*db.engine).unwrap();
+    assert_eq!(settled.recorded, ["mt", "mq", "mv", "mg"]);
+    assert_eq!(
+        settled.unresolved,
+        [(
+            "md".to_owned(),
+            "\"dup\" is carried by 2 relations".to_owned()
+        )]
+    );
+    assert_eq!(
+        nusadb_sql::settle_materialized_views(&*db.engine).unwrap(),
+        nusadb_sql::SettledMatviews::default()
+    );
+
+    let root = &mut db.root;
+    for name in ["t", "app.v"] {
+        ok(root, &format!("CREATE TABLE {name} (n TEXT)")).await;
+        ok(root, &format!("INSERT INTO {name} VALUES ('other')")).await;
+    }
+    for view in ["mt", "mq", "mv"] {
+        ok(root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(list(root, &format!("SELECT n FROM {view}")).await, "app");
+    }
+    ok(root, "REFRESH MATERIALIZED VIEW mg").await;
+    let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW md").await;
+    assert_eq!(code, "55000", "{message}");
+    assert!(
+        message.contains("\"dup\" is carried by 2 relations"),
+        "{message}"
+    );
+    assert_eq!(list(root, "SELECT n FROM md").await, "app");
+}

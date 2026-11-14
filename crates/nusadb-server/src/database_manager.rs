@@ -432,6 +432,7 @@ impl DatabaseManager {
             note_legacy_char_indexes(&engine, name);
             note_legacy_sequences(&engine, name);
             settle_incremental_views(&engine, name);
+            settle_materialized_views(&engine, name);
         }
         spawn_purge_scheduler(&engine, name);
         // Keep this database's planner statistics fresh in the background (no-op if disabled).
@@ -2406,6 +2407,39 @@ fn settle_incremental_views(engine: &BtreeEngine, db: &str) {
             error = %e,
             "could not check the incrementally maintained materialized views; a view an earlier \
              release recorded is not maintained until the database opens again"
+        ),
+    }
+}
+
+/// Record the relations the materialized views an earlier release made read, before any session
+/// refreshes one (see [`settle_materialized_views`](nusadb_sql::settle_materialized_views)), and
+/// name each view whose `REFRESH` stays refused. A failure is logged and the database still opens;
+/// such a view's `REFRESH` is refused until a later open records it.
+fn settle_materialized_views(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::settle_materialized_views(engine) {
+        Ok(settled) => {
+            for view in &settled.recorded {
+                tracing::info!(
+                    db,
+                    "materialized view {view}, made by an earlier release, is recorded with the \
+                     relations its body reads; REFRESH reads those and no other relation of their \
+                     names"
+                );
+            }
+            for (view, reason) in &settled.unresolved {
+                tracing::warn!(
+                    db,
+                    "materialized view {view}, made by an earlier release, keeps its rows but cannot \
+                     be refreshed: the relations its body reads cannot be told ({reason}). Drop it \
+                     and create it again to refresh it"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not record the relations the materialized views an earlier release made read; \
+             their REFRESH is refused until the database opens again"
         ),
     }
 }

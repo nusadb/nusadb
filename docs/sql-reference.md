@@ -1537,17 +1537,21 @@ A materialized view holds the result of its last `REFRESH`. Incremental maintena
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
 
-A materialized view reads the tables its body named when it was created, which are recorded with
-the view. `REFRESH` runs the body on behalf of the view's owner, whichever session runs it:
-`CURRENT_USER` is the owner (`SESSION_USER` stays the role that logged in), and the row-level
-security of a table the body reads is applied as it is for the owner. A name that one of the
-recorded tables carries resolves to that table alone, so a table of the same name created later in
-a schema earlier on the creator's `search_path`, or created again under the name after the original
-was dropped, is never read in its place. Other names resolve through the `search_path` in effect at
-`CREATE`, and never through the refreshing session's temporary tables. Dropping a table a view
-reads is not held up by the view, but `REFRESH` is then refused (`42P01`) and the view keeps its
-rows; drop the view and create it again. A view an earlier release created has no such record: at
-each `REFRESH` the names in its body resolve through the default schema, until it is created again.
+A materialized view reads the tables and views its body named when it was created, directly or
+through a view, which are recorded with the view: a table (another materialized view included) by
+its identity, a view by its schema and name. `REFRESH` runs the body on behalf of the view's owner,
+whichever session runs it: `CURRENT_USER` is the owner (`SESSION_USER` stays the role that logged
+in), and the row-level security of a table the body reads is applied as it is for the owner. A name
+that one of the recorded relations carries resolves to that relation alone, so a table or view of
+the same name created later in a schema earlier on the creator's `search_path`, or a table created
+again under the name after the original was dropped, is never read in its place. A view replaced
+with `CREATE OR REPLACE VIEW` is still the one read, with its new body, and so is a materialized
+view replaced with `CREATE OR REPLACE MATERIALIZED VIEW`. Other names resolve through the
+`search_path` in effect at `CREATE`, and never through the refreshing session's temporary tables.
+Dropping a table or view a materialized view reads is not held up by it, but `REFRESH` is then
+refused (`42P01`) and the view keeps its rows; drop the view and create it again. For a view an
+earlier release created, the relations are recorded as the database opens (see the deployment
+guide); one whose relations could not be told is not refreshed (`55000`) until it is created again.
 An
 incrementally maintained view follows
 its base table itself: writes to another table of the same name, in another schema or a session's
