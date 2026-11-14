@@ -546,6 +546,10 @@ fn a_schema_named_under_a_dead_temporary_schema_keeps_its_entries() {
         ] {
             run_without_session(&engine, &sql);
         }
+        // An earlier release recorded no schema for the sequence of a `SERIAL` column.
+        c.run(&format!(
+            "DELETE FROM nusadb_object_schemas WHERE name = '{user}.t_id_seq'"
+        ));
         let before = left_in_catalogs(&mut c, &user);
         for catalog in [
             "nusadb_owners",
