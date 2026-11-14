@@ -655,3 +655,42 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     );
     assert_eq!(list(root, "SELECT n FROM md").await, "app");
 }
+
+/// A body whose rows depend on the role that computes them is never maintained row by row: the
+/// rows maintenance projects would then depend on which role writes the base table. Such a view is
+/// refreshed, on behalf of its owner.
+#[tokio::test]
+async fn a_body_that_reads_the_acting_role_is_not_maintained_row_by_row() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (x INT)").await;
+    ok(root, "CREATE SEQUENCE s").await;
+    for projection in [
+        "current_user",
+        "current_role",
+        "user",
+        "session_user",
+        "current_setting('search_path')",
+        "nextval('s')",
+        "currval('s')",
+    ] {
+        refused(
+            root,
+            &format!(
+                "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT x, {projection} \
+                 AS who FROM t"
+            ),
+            "0A000",
+        )
+        .await;
+        refused(
+            root,
+            &format!(
+                "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT x FROM t WHERE \
+                 {projection} IS NOT NULL"
+            ),
+            "0A000",
+        )
+        .await;
+    }
+}
