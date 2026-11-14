@@ -1551,7 +1551,15 @@ resolves its body by name at each `REFRESH`, as before, until it is created agai
 incrementally maintained view follows
 its base table itself: writes to another table of the same name, in another schema or a session's
 temporary one, leave it alone, and dropping the base table ends the maintenance (the view keeps its
-rows, and a later table of the same name does not feed it). A body that reads a temporary table,
+rows, and a later table of the same name does not feed it). It is kept up to date row by row only while
+that gives what its owner's `REFRESH` would. When row-level security on the base table comes to
+apply to the owner (it is enabled and the owner is not a superuser), or a permanent table comes to
+inherit from the base or becomes a partition of it, the view is no longer maintained: it keeps its
+rows, a `WARNING` says so to the session that caused it, writes to the base table go on, and
+`REFRESH` brings the view up to date. Creating a view `WITH (incremental = true)` over a table whose
+row-level security applies to its owner is refused (`0A000`). A session's temporary child of the
+base table is that session's alone and changes nothing for the view, but that session may not
+`REFRESH` it while the child exists (`0A000`). A body that reads a temporary table,
 directly or through a view, is refused (`0A000`), since the view would hand that table's rows to
 other sessions.
 

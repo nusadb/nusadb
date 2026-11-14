@@ -1558,6 +1558,16 @@ fn analyze_create_materialized_view(
                     .to_owned(),
             )
         })?;
+        // A view is maintained on behalf of its owner, row by row as the base is written. Policies
+        // decide per session and may read other tables, so maintenance never applies them: a view
+        // over a table whose row-level security applies to its owner is refreshed instead.
+        if !catalog.is_superuser() && catalog.rls_enabled(&base.schema, &base.name)? {
+            return Err(Error::Unsupported(format!(
+                "WITH (incremental = true) is not available over \"{}\", whose row-level \
+                 security applies to the view's owner; create the view without it and refresh it",
+                qualified_display(&base.schema, &base.name)
+            )));
+        }
         Some(base)
     } else {
         None
@@ -1596,7 +1606,7 @@ pub(crate) fn named_tables(resolved: Vec<ResolvedTable>) -> Vec<crate::planner::
 /// non-volatile). Under these conditions each base row contributes exactly one view row (bag
 /// semantics), so an insert appends one row and a delete removes one — keeping the view byte-for-byte
 /// what a full `REFRESH` would produce.
-fn ivm_base_table(body: &SelectPlan) -> Option<IvmBase> {
+pub(crate) fn ivm_base_table(body: &SelectPlan) -> Option<IvmBase> {
     let table = body.table.as_ref()?;
     let structurally_simple = body.from_cte.is_none()
         && body.joins.is_empty()

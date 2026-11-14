@@ -1,7 +1,9 @@
-//! A materialized view is refreshed on behalf of its owner and from the tables it was created over.
-//! `CURRENT_USER` and the row-level security of a table it reads are the owner's, whoever runs the
-//! statement; a table of the same name created later elsewhere, or made again after the original
-//! was dropped, is never read in its place.
+//! A materialized view is refreshed, and kept up to date as its base table is written, on behalf of
+//! its owner and from the tables it was created over. `CURRENT_USER` and the row-level security of
+//! a table it reads are the owner's, whoever runs the statement; a table of the same name created
+//! later elsewhere, or made again after the original was dropped, is never read in its place. A
+//! view that can no longer be maintained row by row (row-level security now applies to its owner,
+//! or a table inherits from its base) is refreshed instead, and writes to the base go on.
 
 #![allow(
     clippy::unwrap_used,
@@ -13,7 +15,7 @@
 
 mod wire_session;
 
-use wire_session::{Conn, Db, ok, refused};
+use wire_session::{Conn, Db, ok, one, refused};
 
 /// The first column of every row `sql` returns, joined with `,` in the order returned.
 async fn list(conn: &mut Conn, sql: &str) -> String {
@@ -23,6 +25,16 @@ async fn list(conn: &mut Conn, sql: &str) -> String {
         .map(|row| row[0].clone().unwrap_or_default())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Whether `view` is maintained incrementally.
+async fn maintained(root: &mut Conn, view: &str) -> bool {
+    one(
+        root,
+        &format!("SELECT count(*) FROM nusadb_ivm_bases WHERE name = '{view}'"),
+    )
+    .await
+        == "1"
 }
 
 /// A refresh reads the tables the view's body named when it was created: not a table of the same
@@ -163,4 +175,181 @@ async fn a_refresh_acts_as_the_views_owner() {
         list(&mut db.alice, "SELECT body FROM mv ORDER BY body").await,
         "o1,p1"
     );
+}
+
+/// Row-level security that applies to the owner of an incrementally maintained view ends its
+/// maintenance: from then on a write to the base never reaches the view, and a refresh brings it
+/// to what the owner may read. A view a superuser owns, whom no policy applies to, stays
+/// maintained.
+#[tokio::test]
+async fn row_level_security_ends_maintenance_for_an_owner_it_applies_to() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "GRANT CREATE ON SCHEMA public TO owner").await;
+    ok(root, "CREATE TABLE docs (who TEXT, body TEXT, n INT)").await;
+    ok(
+        root,
+        "INSERT INTO docs VALUES ('owner', 'o1', 1), ('alice', 'a1', 1)",
+    )
+    .await;
+    ok(
+        root,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO owner, alice",
+    )
+    .await;
+    ok(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mo WITH (incremental = true) AS SELECT who, body FROM docs \
+         WHERE n > 0",
+    )
+    .await;
+    ok(&mut db.owner, "GRANT SELECT ON mo TO PUBLIC").await;
+    ok(
+        &mut db.root,
+        "CREATE MATERIALIZED VIEW mr WITH (incremental = true) AS SELECT who, body FROM docs \
+         WHERE n > 0",
+    )
+    .await;
+    let root = &mut db.root;
+    ok(root, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY").await;
+    assert!(!maintained(root, "mo").await);
+    assert!(maintained(root, "mr").await);
+    ok(
+        root,
+        "CREATE POLICY mine ON docs USING (who = current_user) WITH CHECK (who = current_user)",
+    )
+    .await;
+    ok(root, "CREATE POLICY wide ON docs USING (n > 100)").await;
+
+    ok(&mut db.alice, "INSERT INTO docs VALUES ('alice', 'a2', 1)").await;
+    ok(
+        &mut db.alice,
+        "INSERT INTO docs VALUES ('alice', 'big', 200)",
+    )
+    .await;
+    // Neither the owner's view nor anyone reading it sees what the write added.
+    assert_eq!(
+        list(&mut db.alice, "SELECT body FROM mo ORDER BY body").await,
+        "a1,o1"
+    );
+    // The superuser's view follows every write.
+    assert_eq!(
+        list(&mut db.root, "SELECT body FROM mr ORDER BY body").await,
+        "a1,a2,big,o1"
+    );
+    // A refresh, by the owner or by a superuser, reads what the owner may read.
+    ok(&mut db.owner, "REFRESH MATERIALIZED VIEW mo").await;
+    assert_eq!(
+        list(&mut db.alice, "SELECT body FROM mo ORDER BY body").await,
+        "big,o1"
+    );
+    ok(&mut db.root, "REFRESH MATERIALIZED VIEW mo").await;
+    assert_eq!(
+        list(&mut db.alice, "SELECT body FROM mo ORDER BY body").await,
+        "big,o1"
+    );
+    ok(&mut db.alice, "INSERT INTO docs VALUES ('alice', 'a3', 1)").await;
+    assert_eq!(
+        list(&mut db.alice, "SELECT body FROM mo ORDER BY body").await,
+        "big,o1"
+    );
+
+    // Nor can it be made incremental again while the policies apply to its owner, even under a
+    // policy that reads nothing but the row.
+    refused(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mo2 WITH (incremental = true) AS SELECT who FROM docs",
+        "0A000",
+    )
+    .await;
+    ok(&mut db.root, "DROP POLICY mine ON docs").await;
+    refused(
+        &mut db.owner,
+        "CREATE MATERIALIZED VIEW mo2 WITH (incremental = true) AS SELECT who FROM docs",
+        "0A000",
+    )
+    .await;
+
+    // A superuser's view handed to a role the policies apply to stops at the next write.
+    let root = &mut db.root;
+    ok(root, "ALTER MATERIALIZED VIEW mr OWNER TO owner").await;
+    ok(root, "INSERT INTO docs VALUES ('alice', 'a4', 1)").await;
+    assert!(!maintained(root, "mr").await);
+    assert_eq!(
+        list(root, "SELECT body FROM mr ORDER BY body").await,
+        "a1,a2,a3,big,o1"
+    );
+}
+
+/// When a table comes to inherit from the base of an incrementally maintained view, or becomes a
+/// partition of it, the view is refreshed instead from then on, and writes to the base go on. A
+/// session's temporary child is that session's alone and changes nothing for the view, but the
+/// session may not refresh the view while it has one.
+#[tokio::test]
+async fn a_child_of_the_base_ends_maintenance_and_writes_go_on() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE par (x INT)").await;
+    ok(root, "INSERT INTO par VALUES (1)").await;
+    ok(
+        root,
+        "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT x FROM par",
+    )
+    .await;
+    ok(root, "GRANT SELECT ON m TO PUBLIC").await;
+
+    // A temporary child, in the view owner's own session.
+    ok(root, "CREATE TEMP TABLE tkid (y INT) INHERITS (par)").await;
+    ok(root, "INSERT INTO tkid VALUES (70, 0)").await;
+    assert!(maintained(root, "m").await);
+    ok(root, "INSERT INTO par VALUES (2)").await;
+    assert_eq!(list(root, "SELECT x FROM m ORDER BY x").await, "1,2");
+    refused(root, "REFRESH MATERIALIZED VIEW m", "0A000").await;
+    ok(&mut db.alice, "SELECT x FROM m").await;
+    ok(&mut db.root, "DROP TABLE tkid").await;
+
+    // A permanent child.
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE kid (y INT) INHERITS (par)").await;
+    assert!(!maintained(root, "m").await);
+    ok(root, "INSERT INTO par VALUES (3)").await;
+    ok(root, "INSERT INTO kid VALUES (4, 0)").await;
+    ok(root, "UPDATE par SET x = x + 10 WHERE x = 1").await;
+    ok(root, "DELETE FROM par WHERE x = 2").await;
+    assert_eq!(list(root, "SELECT x FROM m ORDER BY x").await, "1,2");
+    ok(root, "REFRESH MATERIALIZED VIEW m").await;
+    assert_eq!(list(root, "SELECT x FROM m ORDER BY x").await, "3,4,11");
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m2 WITH (incremental = true) AS SELECT x FROM par",
+        "0A000",
+    )
+    .await;
+    // A grandchild ends the maintenance of a view over its grandparent too.
+    ok(root, "CREATE TABLE top (x INT)").await;
+    ok(root, "CREATE TABLE mid (y INT) INHERITS (top)").await;
+    ok(
+        root,
+        "CREATE MATERIALIZED VIEW mm WITH (incremental = true) AS SELECT x FROM mid",
+    )
+    .await;
+    ok(root, "CREATE TABLE low (z INT) INHERITS (mid)").await;
+    assert!(!maintained(root, "mm").await);
+
+    // A partition of a partitioned table.
+    ok(root, "CREATE TABLE pp (x INT) PARTITION BY RANGE (x)").await;
+    ok(
+        root,
+        "CREATE MATERIALIZED VIEW mp WITH (incremental = true) AS SELECT x FROM pp",
+    )
+    .await;
+    ok(
+        root,
+        "CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10)",
+    )
+    .await;
+    assert!(!maintained(root, "mp").await);
+    ok(root, "INSERT INTO pp VALUES (5)").await;
+    ok(root, "REFRESH MATERIALIZED VIEW mp").await;
+    assert_eq!(list(root, "SELECT x FROM mp").await, "5");
 }

@@ -39,7 +39,34 @@ pub(super) fn record_inheritance(
         ];
         engine.insert(txn, cat, &row::encode(&row, &INHERITANCE_CATALOG_SCHEMA)?)?;
     }
+    // A query on each ancestor now reads the child's rows too. A view maintained as one of them is
+    // written does not follow the child, so it is refreshed instead from here on. A session's
+    // temporary child is read only by that session and never by such a view.
+    let temporary = child
+        .split_once('.')
+        .is_some_and(|(schema, _)| super::temp_schemas::is_temporary(engine, schema));
+    if !temporary {
+        super::ivm::stop_over_ancestors(engine, txn, &ancestors(engine, txn, parents)?)?;
+    }
     Ok(())
+}
+
+/// `parents` and every table they descend from, each once.
+fn ancestors(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    parents: &[String],
+) -> Result<Vec<String>, Error> {
+    let mut out: Vec<String> = Vec::new();
+    let mut frontier = parents.to_vec();
+    while let Some(table) = frontier.pop() {
+        if out.contains(&table) {
+            continue;
+        }
+        frontier.extend(direct_parents(engine, txn, &table)?);
+        out.push(table);
+    }
+    Ok(out)
 }
 
 /// The direct children of `parent` (tables that name it in an `INHERITS` clause), each paired with

@@ -5822,6 +5822,9 @@ struct ExecCatalog<'a> {
     /// The tables a materialized view's definition reads (see [`Self::reading`]); `None` resolves
     /// every name through the search path.
     bound: Option<Vec<crate::planner::BoundTable>>,
+    /// Whether inheritance descendants that are temporary tables are passed over, every session's
+    /// own too (see [`Self::passing_over_temporary_descendants`]).
+    skip_temporary_descendants: bool,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -5834,6 +5837,7 @@ impl<'a> ExecCatalog<'a> {
             session: OnceCell::new(),
             stored_path: None,
             bound: None,
+            skip_temporary_descendants: false,
         }
     }
 
@@ -5855,6 +5859,7 @@ impl<'a> ExecCatalog<'a> {
             session: OnceCell::new(),
             stored_path: Some(search_path),
             bound: None,
+            skip_temporary_descendants: false,
         }
     }
 
@@ -5864,6 +5869,14 @@ impl<'a> ExecCatalog<'a> {
     /// recorded table carries, resolve as usual.
     fn reading(mut self, tables: Vec<crate::planner::BoundTable>) -> Self {
         self.bound = Some(tables);
+        self
+    }
+
+    /// Pass over every inheritance descendant that is a temporary table: a view maintained as its
+    /// base table is written never follows a session's temporary child, which only that session
+    /// sees.
+    const fn passing_over_temporary_descendants(mut self) -> Self {
+        self.skip_temporary_descendants = true;
         self
     }
 }
@@ -6002,6 +6015,14 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn inheritance_descendants(&self, table: &str) -> Result<Vec<String>, Error> {
+        if self.skip_temporary_descendants {
+            let mut below = inheritance::descendants(self.engine, self.txn, table)?;
+            below.retain(|key| {
+                !key.split_once('.')
+                    .is_some_and(|(schema, _)| temp_schemas::is_temporary(self.engine, schema))
+            });
+            return Ok(below);
+        }
         // The session's own temporary schema even for a stored definition: it is what keeps other
         // sessions' temporary children out.
         let own = session_ctx::current_temp_schema();
@@ -7400,6 +7421,10 @@ fn run_refresh_materialized_view(
         )?;
         refresh_rows(logical?, &table, engine, txn)
     })?;
+    // An incrementally maintained view keeps being maintained only while that still holds.
+    if let Some(view) = registration {
+        ivm::keep_or_stop(engine, txn, &view, &def_sql)?;
+    }
     Ok(ExecutionResult::MaterializedViewRefreshed(count))
 }
 

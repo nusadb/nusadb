@@ -1037,6 +1037,16 @@ one of them is dropped, `REFRESH` is refused (`42P01`) where earlier releases re
 then carried the name. A view an earlier release created keeps resolving its body by name at each
 `REFRESH` until it is created again.
 
+**Incremental maintenance that is no longer exact.** Earlier releases kept maintaining an
+incrementally maintained view after row-level security was enabled on its base table, without
+applying the policies, and failed every write to the base table (`55000`) once another table
+inherited from it. Now the view is no longer maintained in either case: it keeps its rows, a
+`WARNING` names it, writes go on, and `REFRESH MATERIALIZED VIEW` brings it up to date. A view an
+earlier release left in that state stops at the first write to its base table. `CREATE MATERIALIZED
+VIEW ... WITH (incremental = true)` over a table whose row-level security applies to the creator is
+now refused (`0A000`) even when every policy reads only the row; create it without `incremental`
+and refresh it.
+
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
 bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
 records the schema too. An index recorded by an earlier release is read as an index on the table of

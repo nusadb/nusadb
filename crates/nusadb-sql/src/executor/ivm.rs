@@ -14,8 +14,11 @@
 //! are simply not registered and stay full-refresh-only. Maintenance writes the view's backing
 //! table directly (not through the DML path), so it never re-fires triggers or cascades into other
 //! views. It resolves the view's stored definition, and projects each row, on behalf of the view's
-//! owner, with an unqualified name looked up only in the base table's schema, and checks that it
-//! still reads that table.
+//! owner, with an unqualified name looked up only in the base table's schema. A view that can no
+//! longer be maintained row by row is let go instead, and the write goes ahead: when row-level
+//! security on the base applies to the owner, or when the definition no longer reads the base table
+//! alone (a permanent table inherits from it or is a partition of it). It is then refreshed like any
+//! other materialized view.
 //!
 //! An earlier release recorded the base by bare name in `nusadb_ivm_views`. Rows are still written
 //! there for a base in the default schema, so that release keeps maintaining the view after a
@@ -290,6 +293,21 @@ fn views_for_base(
         .collect())
 }
 
+/// How an incrementally maintained view is kept up to date as its base table is written.
+pub(super) enum Upkeep {
+    /// Apply each written row through `select`, the view's definition as its `owner` resolves it,
+    /// acting as the owner.
+    Maintain {
+        /// The analyzed definition.
+        select: Box<SelectPlan>,
+        /// The view's owner.
+        owner: String,
+    },
+    /// The view can no longer be maintained row by row, for the reason given: it is refreshed
+    /// instead.
+    Stop(String),
+}
+
 impl IvmBase {
     /// The base as a table the view's body reads.
     pub(super) fn bound(&self) -> crate::planner::BoundTable {
@@ -303,50 +321,162 @@ impl IvmBase {
 
 /// Resolve the stored definition `def_sql` of the incrementally maintained view `view` on behalf
 /// of the view's owner, with an unqualified name looked up in the base table's schema alone, and
-/// check that it reads that very table.
+/// decide whether the view can still be maintained.
+///
+/// It cannot when row-level security on the base applies to the owner: a policy decides per
+/// session and may read other tables, so no row-by-row upkeep reproduces what the owner's refresh
+/// would read. Nor when the definition no longer reads the base table alone, as when a permanent
+/// table inherits from it or is a partition of it: a query on the base reads that table's rows too,
+/// and writing it does not reach the view. A session's temporary child is read by that session
+/// alone, and is passed over.
 ///
 /// # Errors
-/// `55000` when the definition no longer reads the table the view follows; what analyzing it as
-/// the owner raises (`42501` when the owner has lost access to the table).
-pub(super) fn analyze_maintained(
+/// What analyzing the definition as the owner raises (`42501` when the owner has lost access to the
+/// table); storage errors.
+pub(super) fn upkeep(
     engine: &dyn StorageEngine,
     txn: TxnId,
     view: &Registration,
     def_sql: &str,
-) -> Result<(SelectPlan, String), Error> {
+) -> Result<Upkeep, Error> {
     let owner = crate::rbac::object_owner(
         engine,
         txn,
         ast::ObjectKind::Table,
         &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, view.name),
     )?;
+    let base = crate::analyzer::qualified_display(&view.base.schema, &view.base.name);
+    if super::rls_table_enabled(engine, txn, &view.base.schema, &view.base.name)?
+        && !crate::rbac::ResolvedSession::resolve(engine, txn, &owner)?.is_superuser()
+    {
+        return Ok(Upkeep::Stop(format!(
+            "row-level security on \"{base}\" applies to its owner \"{owner}\""
+        )));
+    }
     let catalog = ExecCatalog::for_stored_definition(
         engine,
         txn,
         owner.clone(),
         vec![view.base.schema.clone()],
-    );
+    )
+    .passing_over_temporary_descendants();
     let analyzed =
         session_ctx::acting_as(&owner, || crate::analyze(crate::parse(def_sql)?, &catalog))?;
     match analyzed {
         LogicalPlan::Select(select)
-            if select.table.as_ref().map(|t| t.id) == Some(view.base.id) =>
+            if crate::analyzer::ivm_base_table(&select).is_some_and(|b| b.id == view.base.id) =>
         {
-            Ok((*select, owner))
+            Ok(Upkeep::Maintain { select, owner })
         },
-        _ => Err(Error::Coded {
-            message: format!(
-                "materialized view \"{}\" no longer reads the table it is maintained from; drop \
-                 and create it again",
-                view.name
-            ),
-            sqlstate: "55000",
-        }),
+        _ => Ok(Upkeep::Stop(format!(
+            "its definition no longer reads \"{base}\" alone (a table inherits from it, or is a \
+             partition of it)"
+        ))),
     }
 }
 
+/// Stop maintaining `view` row by row, for `reason`, and say so to the statement's session. The
+/// view keeps its rows; `REFRESH` brings it up to date, and creating it again `WITH (incremental =
+/// true)` maintains it again where that is possible.
+fn stop(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    view: &Registration,
+    reason: &str,
+) -> Result<(), Error> {
+    unregister_ivm_view(engine, txn, &view.name)?;
+    crate::notice::raise(
+        crate::notice::Severity::Warning,
+        "01000",
+        format!(
+            "materialized view \"{0}\" is no longer maintained incrementally: {reason}; REFRESH \
+             MATERIALIZED VIEW {0} brings it up to date",
+            view.name
+        ),
+    );
+    Ok(())
+}
+
+/// After a `REFRESH` of the incrementally maintained `view`, stop maintaining it when it no longer
+/// can be (see [`upkeep`]).
+///
+/// # Errors
+/// As [`upkeep`].
+pub(super) fn keep_or_stop(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    view: &Registration,
+    def_sql: &str,
+) -> Result<(), Error> {
+    match upkeep(engine, txn, view, def_sql)? {
+        Upkeep::Maintain { .. } => Ok(()),
+        Upkeep::Stop(reason) => stop(engine, txn, view, &reason),
+    }
+}
+
+/// Stop maintaining every view over `schema.table` whose owner its row-level security applies to,
+/// as it is enabled.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn stop_where_policies_apply(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+) -> Result<(), Error> {
+    let Some(base) = engine.lookup_table_as_of_in(txn, schema, table)? else {
+        return Ok(());
+    };
+    for view in registrations(engine, txn)? {
+        if view.base.id != base.id {
+            continue;
+        }
+        let owner = crate::rbac::object_owner(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, view.name),
+        )?;
+        if !crate::rbac::ResolvedSession::resolve(engine, txn, &owner)?.is_superuser() {
+            let reason = format!(
+                "row-level security on \"{}\" applies to its owner \"{owner}\"",
+                crate::analyzer::qualified_display(schema, table)
+            );
+            stop(engine, txn, &view, &reason)?;
+        }
+    }
+    Ok(())
+}
+
+/// As a table comes to inherit from `ancestors` (catalog keys), stop maintaining every view over
+/// one of them whose definition now reads more than its base (see [`upkeep`]); one that reads its
+/// base with `ONLY` stays maintained.
+///
+/// # Errors
+/// As [`upkeep`].
+pub(super) fn stop_over_ancestors(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    ancestors: &[String],
+) -> Result<(), Error> {
+    for view in registrations(engine, txn)? {
+        let base = crate::analyzer::qualified_display(&view.base.schema, &view.base.name);
+        if !ancestors.contains(&base) {
+            continue;
+        }
+        if let Some(def_sql) =
+            super::load_view_def(engine, txn, super::MATVIEW_CATALOG, &view.name)?
+        {
+            keep_or_stop(engine, txn, &view, &def_sql)?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply the base-row delta to one view: re-derive its filter + projection from the stored definition,
-/// then append projected inserts and remove one matching projected row per delete.
+/// then append projected inserts and remove one matching projected row per delete. A view that can
+/// no longer be maintained (see [`upkeep`]) is let go instead, and the write goes ahead.
 fn maintain_one(
     view: &Registration,
     inserted: &[Row],
@@ -358,7 +488,10 @@ fn maintain_one(
     else {
         return Ok(()); // The view was dropped; nothing to maintain.
     };
-    let (select, owner) = analyze_maintained(engine, txn, view, &def_sql)?;
+    let (select, owner) = match upkeep(engine, txn, view, &def_sql)? {
+        Upkeep::Maintain { select, owner } => (select, owner),
+        Upkeep::Stop(reason) => return stop(engine, txn, view, &reason),
+    };
     let Some(backing) = engine.lookup_table_as_of(txn, &view.name)? else {
         return Ok(());
     };
@@ -778,9 +911,14 @@ mod tests {
             &Cat(&engine),
         )
         .unwrap();
-        let refused = crate::execute(plan(logical), &engine).unwrap_err();
-        assert_eq!(refused.sqlstate(), "55000");
+        // The write goes ahead, and the view is no longer maintained.
+        crate::execute(plan(logical), &engine).unwrap();
         assert!(values(&engine, "mv").is_empty());
+        let txn = engine
+            .begin(nusadb_core::IsolationLevel::default())
+            .unwrap();
+        assert!(registration_of(&engine, txn, "mv").unwrap().is_none());
+        super::super::deferred::commit(&engine, txn).unwrap();
     }
 
     #[test]

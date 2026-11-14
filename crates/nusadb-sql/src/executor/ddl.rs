@@ -3414,6 +3414,11 @@ pub(super) fn run_alter_table(
                 )));
             }
             super::set_table_rls(engine, txn, &schema, &table, enabled)?;
+            if enabled {
+                // A view maintained from the table on behalf of an owner the policies now apply to
+                // is refreshed instead from here on.
+                super::ivm::stop_where_policies_apply(engine, txn, &schema, &table)?;
+            }
             return Ok(ExecutionResult::Altered);
         },
         // Trigger toggle: a SQL-layer trigger-catalog change, not a row rewrite.
