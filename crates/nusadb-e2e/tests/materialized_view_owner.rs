@@ -718,6 +718,10 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     ok(root, "INSERT INTO late VALUES ('other')").await;
     ok(root, "CREATE TABLE other.t (n TEXT)").await;
     ok(root, "INSERT INTO other.t VALUES ('other')").await;
+    // A table created after the view was made cannot have been read by it: a namesake of `pub` in
+    // another schema leaves `mp` bound.
+    ok(root, "CREATE TABLE other.pub (n TEXT)").await;
+    ok(root, "INSERT INTO other.pub VALUES ('other')").await;
     // What is recorded for a view whose table is gone is forgotten: its id may be given to another
     // table.
     ok(root, "CREATE MATERIALIZED VIEW mx AS SELECT n FROM app.t").await;
@@ -752,7 +756,7 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
 
     let root = &mut db.root;
     assert_eq!(one(root, recorded).await, "0");
-    for name in ["t", "app.v", "app.pub", "other.pub"] {
+    for name in ["t", "app.v", "app.pub"] {
         ok(root, &format!("CREATE TABLE {name} (n TEXT)")).await;
         ok(root, &format!("INSERT INTO {name} VALUES ('other')")).await;
     }
@@ -835,6 +839,8 @@ async fn a_renamed_materialized_view_keeps_what_it_reads() {
         ok(root, sql).await;
     }
     refused(root, "ALTER MATERIALIZED VIEW app.t RENAME TO x", "42809").await;
+    let recorded = "SELECT name FROM nusadb_matview_tables WHERE view_id = table_id ORDER BY 1";
+    assert_eq!(list(root, recorded).await, "mv2,mw2");
     refused(root, "REFRESH MATERIALIZED VIEW mv", "42P01").await;
     ok(
         root,
@@ -848,6 +854,7 @@ async fn a_renamed_materialized_view_keeps_what_it_reads() {
         nusadb_sql::SettledMatviews::default()
     );
     let root = &mut db.root;
+    assert_eq!(list(root, recorded).await, "mv2,mw2");
     ok(root, "CREATE TABLE t (n TEXT)").await;
     ok(root, "INSERT INTO t VALUES ('other')").await;
     ok(root, "REFRESH MATERIALIZED VIEW mv2").await;
