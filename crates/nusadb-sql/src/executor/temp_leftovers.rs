@@ -27,12 +27,19 @@
 //!
 //! The engine logs a sequence's creation outside the creating transaction, so a process that stops
 //! while a session creates a `SERIAL` column leaves the sequence behind with none of the catalog
-//! rows the transaction wrote. Such a sequence under a dead schema's prefix is the schema's own and
-//! is dropped with it (see [`uncommitted_sequences`]). So is one in a temporary schema that no
-//! record names because the same transaction made the schema: a session's first temporary table.
+//! rows the transaction wrote. So before a session creates a sequence in its temporary schema, a
+//! transaction of its own commits a row naming the schema and the sequence to the engine-scoped
+//! catalog `nusadb_temp_sequences`. A sequence such a row names, that exists as the database opens
+//! and that nothing committed (see [`uncommitted_sequences`]), was left by that creation: it is
+//! dropped, with its dead schema or, when the same transaction was making the schema (a session's
+//! first temporary table), on its own. A sequence no row names is never dropped as a database
+//! opens, whatever its name and whatever catalogs miss it: a release before 0.1.0-beta.11 records
+//! none of its sequences, so one it committed under a temporary schema's name looks the same. Its
+//! dead schema's entries are kept instead, and the sequence stays, with its value.
 //!
-//! The catalog sits in the reserved `nusadb_*` namespace. A table of its name without its shape is
-//! never read or written: nothing is recorded, and nothing is cleared at the next open.
+//! Both catalogs sit in the reserved `nusadb_*` namespace. A table of either name without its shape
+//! is never read or written: nothing is recorded in it, and nothing it would name is cleared at the
+//! next open.
 #![allow(clippy::wildcard_imports)]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -48,6 +55,20 @@ const CATALOG_COLUMN: &str = "name";
 
 /// `(name)`, text.
 const CATALOG_SCHEMA: [ColumnType; 1] = [ColumnType::Text];
+
+/// Engine-scoped catalog of the sequences sessions are creating in their temporary schemas:
+/// `(schema, sequence key, creating transaction)`. A row is committed before the sequence exists.
+const SEQUENCES: &str = "nusadb_temp_sequences";
+
+/// The columns of [`SEQUENCES`], in order.
+const SEQUENCES_COLUMNS: [(&str, ColumnType); 3] = [
+    ("schema", ColumnType::Text),
+    ("name", ColumnType::Text),
+    ("txn", ColumnType::Int),
+];
+
+/// `(schema, sequence key, transaction)`.
+const SEQUENCES_SCHEMA: [ColumnType; 3] = [ColumnType::Text, ColumnType::Text, ColumnType::Int];
 
 /// What the catalog's name resolves to.
 enum Found {
@@ -89,6 +110,151 @@ fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<nusadb_core::
             },
         )?),
     })
+}
+
+/// What the name of [`SEQUENCES`] resolves to.
+fn find_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Found, Error> {
+    Ok(match engine.lookup_table_as_of(txn, SEQUENCES)? {
+        None => Found::Missing,
+        Some(t)
+            if t.columns.len() == SEQUENCES_COLUMNS.len()
+                && t.columns
+                    .iter()
+                    .zip(SEQUENCES_COLUMNS)
+                    .all(|(c, (name, ty))| c.name == name && c.ty == ty && !c.nullable) =>
+        {
+            Found::Catalog(t.id)
+        },
+        Some(_) => Found::Foreign,
+    })
+}
+
+/// [`SEQUENCES`], created when it is missing; `None` when a table that is not it holds its name.
+fn ensure_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<nusadb_core::TableId>, Error> {
+    Ok(match find_sequences(engine, txn)? {
+        Found::Catalog(id) => Some(id),
+        Found::Foreign => None,
+        Found::Missing => Some(crate::executor::create_catalog_table(
+            engine,
+            txn,
+            &TableDef {
+                schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+                name: SEQUENCES.to_owned(),
+                columns: SEQUENCES_COLUMNS
+                    .into_iter()
+                    .map(|(name, ty)| ColumnDef {
+                        name: name.to_owned(),
+                        ty,
+                        nullable: false,
+                    })
+                    .collect(),
+            },
+        )?),
+    })
+}
+
+/// A noted sequence: the row of [`SEQUENCES`] that names it.
+struct Noted {
+    tid: nusadb_core::Tid,
+    schema: String,
+    name: String,
+    txn: i64,
+}
+
+/// Every row of [`SEQUENCES`].
+fn noted_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Noted>, Error> {
+    let Found::Catalog(catalog) = find_sequences(engine, txn)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, catalog)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [
+            ast::Value::Text(schema),
+            ast::Value::Text(name),
+            ast::Value::Int(by),
+        ] = row::decode(&bytes, &SEQUENCES_SCHEMA)?.as_slice()
+        {
+            out.push(Noted {
+                tid,
+                schema: schema.clone(),
+                name: name.clone(),
+                txn: *by,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Note, before the engine logs the creation of the sequence `name` in the temporary schema
+/// `schema` by the transaction `txn`, that `txn` is creating it: in a transaction of its own that
+/// commits first, so the row is on disk whatever becomes of `txn`. If the process stops before
+/// `txn` commits, the next open finds the sequence named here with nothing that committed it, and
+/// drops it. Rows that earlier transactions of the session left for the schema go: each of those
+/// committed or rolled back, and only a creation by `txn` can still be open. The row is a help to
+/// that clean up only, so a failure to write it is not the statement's: the sequence is then kept
+/// at the next open, as any sequence no row names is.
+pub(super) fn note_sequence(engine: &dyn StorageEngine, txn: TxnId, schema: &str, name: &str) {
+    let Ok(by) = i64::try_from(txn.0) else {
+        return;
+    };
+    let own = match engine.begin(nusadb_core::IsolationLevel::default()) {
+        Ok(own) => own,
+        Err(e) => {
+            tracing::debug!(error = %e, "could not note a temporary sequence before creating it");
+            return;
+        },
+    };
+    let written = (|| -> Result<(), Error> {
+        let Some(catalog) = ensure_sequences(engine, own)? else {
+            return Ok(());
+        };
+        for noted in noted_rows(engine, own)? {
+            if noted.schema == schema && noted.txn != by {
+                engine.delete(own, catalog, noted.tid)?;
+            }
+        }
+        let row = [
+            ast::Value::Text(schema.to_owned()),
+            ast::Value::Text(name.to_owned()),
+            ast::Value::Int(by),
+        ];
+        engine.insert(own, catalog, &row::encode(&row, &SEQUENCES_SCHEMA)?)?;
+        Ok(())
+    })();
+    let ended = match written {
+        Ok(()) => super::deferred::commit(engine, own),
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, own);
+            Err(e)
+        },
+    };
+    if let Err(e) = ended {
+        tracing::debug!(error = %e, "could not note a temporary sequence before creating it");
+    }
+}
+
+/// Forget the sequences noted for the temporary schema `name`, as its session ends and drops it.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn forget_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<(), Error> {
+    let Found::Catalog(catalog) = find_sequences(engine, txn)? else {
+        return Ok(());
+    };
+    for noted in noted_rows(engine, txn)? {
+        if noted.schema == name {
+            engine.delete(txn, catalog, noted.tid)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every row: `(address, name)`.
@@ -175,16 +341,17 @@ fn hold(engine: &dyn StorageEngine, names: HashSet<String>) {
 pub struct DeadTemporarySchemas {
     /// The recorded temporary schemas whose entries were cleared.
     pub cleared: Vec<String>,
-    /// The recorded temporary schemas whose entries were kept, each with the objects of the
-    /// default schema (or of an unrecorded schema) named under it that keep it from being cleared.
+    /// The recorded temporary schemas whose entries were kept, each with the objects named under
+    /// it that keep it from being cleared: objects of the default schema, and views and sequences
+    /// with no record of their schema that no session noted creating there.
     pub kept: Vec<(String, Vec<String>)>,
     /// Schemas that do not exist and that the catalogs keep entries for, with no record of being a
     /// session's temporary schema: what an earlier release's sessions left when its server process
     /// stopped. Their entries are kept.
     pub unrecorded: Vec<String>,
-    /// Sequences dropped because a creation that never committed left them in a temporary schema
-    /// no record names: the transaction that made the schema made the sequence too, and the
-    /// process stopped before either committed.
+    /// Sequences dropped because a session noted creating them in its temporary schema, which no
+    /// record names, and nothing committed them: the transaction that made the schema made the
+    /// sequence too, and the process stopped before either committed.
     pub uncommitted: Vec<String>,
 }
 
@@ -236,6 +403,8 @@ fn purge_in(
     // Made here, before any session, so that sessions making their temporary schemas at once do
     // not race to create it.
     let catalog = ensure(engine, txn)?;
+    let noted_catalog = ensure_sequences(engine, txn)?;
+    let noted = noted_rows(engine, txn)?;
     let attributed = super::object_schema::load(engine, txn)?;
     let views = view_keys(engine, txn)?;
     let mut found = DeadTemporarySchemas::default();
@@ -251,6 +420,7 @@ fn purge_in(
             &views,
             &attributed,
             rows.iter().map(|(_, schema)| schema.as_str()),
+            &noted,
         )?)
     };
     for (tid, schema) in rows {
@@ -282,27 +452,29 @@ fn purge_in(
     found.kept.sort();
     found.kept.dedup();
     found.unrecorded = unrecorded_schemas(engine, txn, &attributed, &views, &recorded)?;
-    found.uncommitted =
-        drop_unrecorded_uncommitted(engine, txn, sequences, &attributed, &recorded, &found)?;
+    found.uncommitted = drop_unrecorded_uncommitted(
+        engine,
+        txn,
+        sequences,
+        &attributed,
+        &recorded,
+        &found,
+        &noted,
+    )?;
+    // Every creation they name has ended: committed, rolled back, or stopped with the process.
+    if let Some(noted_catalog) = noted_catalog {
+        for row in &noted {
+            engine.delete(txn, noted_catalog, row.tid)?;
+        }
+    }
     Ok(found)
 }
 
-/// Whether `schema` is named as the system names a session's temporary schema:
-/// `nusadb_temp_<n>` or `nusadb_temp_<n>_<m>`.
-fn named_like_temporary(schema: &str) -> bool {
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    schema
-        .strip_prefix(crate::TEMP_SCHEMA_PREFIX)
-        .is_some_and(|rest| match rest.split_once('_') {
-            Some((n, m)) => digits(n) && digits(m),
-            None => digits(rest),
-        })
-}
-
-/// Drop the sequences a creation that never committed left in a temporary schema that no record
-/// names (see [`uncommitted_sequences`]): a session's first temporary table makes its schema, and
-/// the process stopped before that transaction committed, so neither the schema nor its record
-/// survived. A schema that exists, that a record names, or whose entries are kept is left alone.
+/// Drop the sequences a session noted creating in its temporary schema when no record names that
+/// schema, and that nothing committed (see [`uncommitted_sequences`]): a session's first temporary
+/// table makes its schema, and the process stopped before that transaction committed, so neither
+/// the schema nor its record survived. A schema that exists, that a record names, or whose entries
+/// are kept is left alone, and so is a sequence filed in a schema.
 fn drop_unrecorded_uncommitted(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -310,13 +482,16 @@ fn drop_unrecorded_uncommitted(
     attributed: &HashMap<(String, String), String>,
     recorded: &BTreeSet<String>,
     found: &DeadTemporarySchemas,
+    noted: &[Noted],
 ) -> Result<Vec<String>, Error> {
+    let existing: HashSet<&str> = sequences.iter().map(String::as_str).collect();
     let mut candidates = BTreeSet::new();
-    for key in sequences {
-        let Some((schema, _)) = key.split_once('.') else {
-            continue;
-        };
-        if !named_like_temporary(schema)
+    for row in noted {
+        let (schema, key) = (row.schema.as_str(), row.name.as_str());
+        if !existing.contains(key)
+            || !key
+                .strip_prefix(schema)
+                .is_some_and(|rest| rest.starts_with('.'))
             || recorded.contains(schema)
             || found.unrecorded.iter().any(|kept| kept == schema)
             || found.kept.iter().any(|(kept, _)| kept == schema)
@@ -326,7 +501,7 @@ fn drop_unrecorded_uncommitted(
         {
             continue;
         }
-        candidates.insert(key.clone());
+        candidates.insert(key.to_owned());
     }
     let left = uncommitted_sequences(engine, txn, candidates)?;
     for key in &left {
@@ -360,7 +535,7 @@ struct Relations<'a> {
     attributed: &'a HashMap<(String, String), String>,
     /// The schemas that exist.
     live: BTreeSet<String>,
-    /// Sequences that no catalog knows (see [`uncommitted_sequences`]).
+    /// Sequences a session noted creating that nothing committed (see [`uncommitted_sequences`]).
     uncommitted: BTreeSet<String>,
 }
 
@@ -387,6 +562,7 @@ impl<'a> Relations<'a> {
         views: &'a BTreeSet<String>,
         attributed: &'a HashMap<(String, String), String>,
         recorded: impl Iterator<Item = &'s str>,
+        noted: &[Noted],
     ) -> Result<Self, Error> {
         let tables = engine
             .list_tables_qualified_as_of(txn)?
@@ -401,10 +577,13 @@ impl<'a> Relations<'a> {
             .into_iter()
             .map(|(_, name)| name)
             .collect();
-        // Only an unfiled sequence under a recorded schema's prefix can be a creation's leftover.
+        // Only an unfiled sequence a session noted creating under a recorded schema's prefix can be
+        // a creation's leftover.
         let prefixes: Vec<String> = recorded.map(|schema| format!("{schema}.")).collect();
+        let noted: HashSet<&str> = noted.iter().map(|row| row.name.as_str()).collect();
         let candidates: BTreeSet<String> = sequences
             .iter()
+            .filter(|key| noted.contains(key.as_str()))
             .filter(|key| {
                 prefixes
                     .iter()
@@ -495,16 +674,15 @@ impl<'a> Relations<'a> {
     }
 }
 
-/// The sequences among `candidates` that no catalog knows: none owns them, the record of the
-/// sequences earlier releases made does not hold them, and neither the sequence catalog nor a
-/// column default names them.
+/// The sequences among `candidates`, each one a session noted creating in its temporary schema,
+/// that nothing committed: none owns them, the record of the sequences earlier releases made does
+/// not hold them, and neither the sequence catalog nor a column default names them.
 ///
 /// The engine logs a sequence's creation outside the creating transaction, so a server process
 /// that stops before that transaction commits leaves the sequence with none of the catalog rows
-/// the transaction wrote. Every sequence created and committed by this release has an owner, and
-/// every one an earlier release made is in the record or in the sequence catalog; so a sequence
-/// with none of them was left by a creation that never committed. Nothing is reported until the
-/// record of earlier releases' sequences exists.
+/// the transaction wrote. The note says which creation made it; the catalogs say whether anything
+/// committed it since, this release or an earlier one run on the database in between. Nothing is
+/// reported until the record of earlier releases' sequences exists.
 ///
 /// # Errors
 /// Propagates storage errors.

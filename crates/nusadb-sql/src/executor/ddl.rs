@@ -2591,7 +2591,9 @@ fn drop_temp_schema_now(engine: &dyn StorageEngine, name: &str) -> Result<(), Er
             return Ok(());
         }
         let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
-        let result = match drop_schema_cascade(engine, txn, name) {
+        let dropped = drop_schema_cascade(engine, txn, name)
+            .and_then(|()| super::temp_leftovers::forget_sequences(engine, txn, name));
+        let result = match dropped {
             Ok(()) => super::deferred::commit(engine, txn),
             Err(e) => {
                 let _ = super::deferred::rollback(engine, txn);
@@ -3044,8 +3046,13 @@ fn create_sequence_named(
     }
     // The key alone cannot tell a sequence of another schema from a default-schema one whose name
     // holds a dot.
-    let (schema, name) = super::ownership::relation_in(schema, &def.name);
-    super::require_relation_name_free(engine, txn, schema, name, super::Relation::Sequence)?;
+    let (home, name) = super::ownership::relation_in(schema, &def.name);
+    super::require_relation_name_free(engine, txn, home, name, super::Relation::Sequence)?;
+    // The engine logs the creation at once, outside `txn`: a sequence made in a temporary schema
+    // is noted first, so that the next open knows it for this creation's if `txn` never commits.
+    if super::temp_schemas::is_temporary(engine, schema) {
+        super::temp_leftovers::note_sequence(engine, txn, schema, &def.name);
+    }
     engine.create_sequence(txn, def)?;
     super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
 }

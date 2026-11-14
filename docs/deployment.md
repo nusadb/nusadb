@@ -1084,9 +1084,9 @@ A sequence created on that release under a new name has no owner either. When th
 the database again it records it with the earlier release's sequences and logs it at `WARN`, so
 every role keeps using it as it could there, provided that release lists its sequences in the
 sequence catalog (0.1.0-beta.11 and later) or a `SERIAL` or identity column draws from it. A
-standalone sequence created by a release before 0.1.0-beta.11 is not in any catalog, so this release
-cannot tell it from one whose creating transaction never committed (see below): it keeps it with
-its value, usable by superusers only, and names it at `WARN` each time the database opens. A view,
+standalone sequence created by a release before 0.1.0-beta.11 is not in any catalog. This release
+keeps it with its value, usable by superusers only, and names it at `WARN` each time the database
+opens, whatever its name, also one that starts like a temporary schema's (`"nusadb_temp_5.s"`). A view,
 function, procedure, type or domain created there reads as the bootstrap superuser's. A superuser
 gives each its owner, which for a sequence is also how its creator gets it back:
 
@@ -1097,9 +1097,11 @@ REVOKE USAGE, SELECT, UPDATE ON SEQUENCE made_on_old FROM PUBLIC;   -- then gran
 
 A sequence whose `CREATE SEQUENCE` (or `CREATE TABLE` with a `SERIAL` or identity column) had not
 committed when the server stopped can come back after the restart, because the engine logs a
-sequence's creation outside its transaction. It has no owner and no catalog lists it, so it is
-handled like the standalone sequences above: it is never dropped automatically, it is usable by
-superusers only, the log names it at `WARN` each time the database opens, and its name stays taken.
+sequence's creation outside its transaction. One a session was creating in its temporary schema is
+dropped as the database opens (see the temporary tables below). Any other has no owner and no
+catalog lists it, so it is handled like the standalone sequences above: it is never dropped
+automatically, it is usable by superusers only, the log names it at `WARN` each time the database
+opens, and its name stays taken.
 A `SERIAL` or identity column created later picks a free name of its own, while `CREATE SEQUENCE`
 under that name reports that it exists. A superuser who knows the sequence is not wanted removes
 it, or gives it an owner if it is:
@@ -1161,18 +1163,28 @@ use a permanent table, or temporary tables on both sides.
 When the server stops without ending its sessions (a crash, `SIGKILL`), the catalog entries kept
 for their temporary tables (owners and grants, comments, column defaults and the sequences of their
 `SERIAL` columns, vector index declarations, triggers and the like) are cleared the next time the
-database opens, and each temporary schema cleared is logged at `INFO`. The sequence of a `SERIAL`
-column whose temporary table was still being created when the server stopped goes with them. A
-session records its temporary schema when it makes it, and only the entries of that schema's own
-objects are cleared. Those of a table, view or sequence that exists in another schema stay, even
-when its schema's name starts like the temporary one (earlier releases accepted a schema named
-`nusadb_temp_<n>.x`). A restart never removes a user's object, whatever its name, nor its
-owner, grants, column defaults, or inheritance and partition links. Two cases are left as they are,
-and no later session is given the schema's name, so none finds what is left there:
+database opens, and each temporary schema cleared is logged at `INFO`. A session records its
+temporary schema when it makes it, and only the entries of that schema's own objects are cleared.
+Those of a table, view or sequence that exists in another schema stay, even when its schema's name
+starts like the temporary one (earlier releases accepted a schema named `nusadb_temp_<n>.x`).
+
+Before a session creates a sequence in its temporary schema (the sequence of a `SERIAL` or identity
+column, say), it notes the schema and the sequence in the catalog `nusadb_temp_sequences`, in a
+transaction of its own that commits first. When the server stopped before the creation committed,
+the next open drops the sequence a note names, provided no catalog shows that anything committed
+it since: an owner, a schema it is filed in, a row in `nusadb_sequences`, a column default drawing
+from it. Each one dropped this way, without a
+schema it went with, is logged at `INFO`. A sequence no session noted is never dropped as the
+database opens, whatever its name. Apart from these, a restart removes no object, nor its owner,
+grants, column defaults, or inheritance and partition links. Two cases are left as they are, and no
+later session is given the schema's name, so none finds what is left there:
 
 - A table, view or sequence of the default schema is named like an object of that temporary schema
-  (`"nusadb_temp_5.s"`), or a view or sequence that an earlier release made, with no record of its
-  schema, is. The server logs a `WARN` naming the schema and those objects.
+  (`"nusadb_temp_5.s"`), or a view or sequence with no record of its schema, which no session
+  noted creating there, is: one that an earlier release made (a release before 0.1.0-beta.11
+  records no sequence anywhere, so one it creates under that name after the server stopped is
+  such a sequence). The server logs a `WARN` naming the schema and those objects, and they keep
+  working as before.
 - The entries carry no record of their schema being a session's temporary one, because a build
   before this one, which recorded none, left them. The server logs an `INFO` line naming the schema
   each time the database opens.

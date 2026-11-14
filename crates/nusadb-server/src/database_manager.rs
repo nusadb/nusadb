@@ -2345,16 +2345,18 @@ fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) -> Vec<String> {
                     db,
                     "kept the catalog entries the temporary schema {schema} of a session that \
                      ended with the previous server process left behind, because objects of the \
-                     default schema are named under it: {}; no session is given this name for its \
-                     temporary schema",
+                     default schema, or views and sequences with no record of their schema that no \
+                     session noted creating there, are named under it: {}; no session is given this \
+                     name for its temporary schema",
                     objects.join(", ")
                 );
             }
             for sequence in &found.uncommitted {
                 tracing::info!(
                     db,
-                    "dropped sequence {sequence}, which the creation of a temporary table left \
-                     behind when the previous server process stopped before it committed"
+                    "dropped sequence {sequence}, which a session noted creating in its \
+                     temporary schema and which nothing committed: the previous server process \
+                     stopped before that creation did"
                 );
             }
             for schema in &found.unrecorded {

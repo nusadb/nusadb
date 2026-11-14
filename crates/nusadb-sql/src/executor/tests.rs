@@ -5509,6 +5509,207 @@ fn sequences_of_a_release_without_the_sequence_catalog_are_kept() {
     engine.commit(txn).unwrap();
 }
 
+/// A sequence of `name` that starts at 1 and counts up by 1.
+fn plain_sequence(name: &str) -> nusadb_core::engine::SequenceDef {
+    nusadb_core::engine::SequenceDef {
+        name: name.to_owned(),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+    }
+}
+
+/// The rows of the catalog of sequences sessions noted creating in their temporary schemas.
+fn noted_sequence_rows(engine: &nusadb_btree::BtreeEngine) -> usize {
+    let Some(catalog) = engine.lookup_table("nusadb_temp_sequences").unwrap() else {
+        return 0;
+    };
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let mut scan = engine.scan(txn, catalog.id).unwrap();
+    let mut rows = 0;
+    while scan.try_next().unwrap().is_some() {
+        rows += 1;
+    }
+    drop(scan);
+    engine.commit(txn).unwrap();
+    rows
+}
+
+/// As a database opens, a sequence in a temporary schema that no record names is dropped only when
+/// a session noted creating it there and nothing committed it since: no owner, no record of the
+/// sequences of earlier releases, no row of the sequence catalog, no column default, no schema it
+/// is filed in (here the default one, as for a sequence named `"nusadb_temp_9.filed"`). One that no
+/// session noted is kept with its value whatever catalogs miss it, as a
+/// release before 0.1.0-beta.11 leaves every sequence it commits.
+#[test]
+fn only_a_noted_sequence_that_nothing_committed_is_dropped_as_a_database_opens() {
+    use nusadb_btree::BtreeEngine;
+
+    let engine = BtreeEngine::new();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        Some(0)
+    );
+    let schema = "nusadb_temp_9";
+    let key = |name: &str| format!("{schema}.{name}");
+    let names = [
+        "legacy",
+        "catalogued",
+        "drawn",
+        "owned",
+        "filed",
+        "left",
+        "unnoted",
+    ];
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for name in names {
+        engine
+            .create_sequence(txn, &plain_sequence(&key(name)))
+            .unwrap();
+    }
+    crate::rbac::add_legacy_sequences(&engine, txn, &[key("legacy")]).unwrap();
+    super::seqcatalog::record(&engine, txn, &plain_sequence(&key("catalogued"))).unwrap();
+    super::coldefault::store_defaults(
+        "t",
+        &[(
+            "id".to_owned(),
+            super::coldefault::serial_default_sql(&key("drawn")),
+        )],
+        &engine,
+        txn,
+    )
+    .unwrap();
+    crate::rbac::set_owner(
+        &engine,
+        txn,
+        crate::ast::ObjectKind::Sequence,
+        &key("owned"),
+        "alice",
+    )
+    .unwrap();
+    super::object_schema::record(
+        &engine,
+        txn,
+        super::object_schema::SEQUENCE,
+        &key("filed"),
+        nusadb_core::PUBLIC_SCHEMA,
+    )
+    .unwrap();
+    engine.commit(txn).unwrap();
+    let unnoted = engine.lookup_sequence(&key("unnoted")).unwrap().unwrap();
+    engine.sequence_set(unnoted, 41).unwrap();
+    let creating = engine.begin(IsolationLevel::default()).unwrap();
+    for name in names.iter().filter(|name| **name != "unnoted") {
+        super::temp_leftovers::note_sequence(&engine, creating, schema, &key(name));
+    }
+    engine.commit(creating).unwrap();
+    assert_eq!(noted_sequence_rows(&engine), names.len() - 1);
+
+    let found =
+        super::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap()).unwrap();
+    assert_eq!(found.uncommitted, [key("left")]);
+    assert!(engine.lookup_sequence(&key("left")).unwrap().is_none());
+    for name in names.iter().filter(|name| **name != "left") {
+        assert!(
+            engine.lookup_sequence(&key(name)).unwrap().is_some(),
+            "{name}"
+        );
+    }
+    assert_eq!(engine.sequence_next(unnoted).unwrap(), 42);
+    // Every creation the notes name has ended, so they are gone once read.
+    assert_eq!(noted_sequence_rows(&engine), 0);
+    assert_eq!(
+        super::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap())
+            .unwrap()
+            .uncommitted,
+        Vec::<String>::new()
+    );
+}
+
+/// Under the prefix of a recorded temporary schema, a sequence a session noted creating that nothing
+/// committed goes with the schema's entries. A sequence no session noted there (a release before
+/// 0.1.0-beta.11 made it after the process stopped), or a noted one something committed since,
+/// keeps the schema's entries, and itself, as they are.
+#[test]
+fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
+    use nusadb_btree::BtreeEngine;
+
+    let engine = BtreeEngine::new();
+    assert_eq!(
+        super::seqcatalog::note_legacy_sequences(&engine).unwrap(),
+        Some(0)
+    );
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for schema in ["nusadb_temp_1", "nusadb_temp_2", "nusadb_temp_3"] {
+        super::temp_leftovers::record(&engine, txn, schema).unwrap();
+    }
+    for key in [
+        "nusadb_temp_1.left",
+        "nusadb_temp_2.invoice_no",
+        "nusadb_temp_3.s",
+    ] {
+        engine.create_sequence(txn, &plain_sequence(key)).unwrap();
+    }
+    super::seqcatalog::record(&engine, txn, &plain_sequence("nusadb_temp_3.s")).unwrap();
+    engine.commit(txn).unwrap();
+    let creating = engine.begin(IsolationLevel::default()).unwrap();
+    super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_1", "nusadb_temp_1.left");
+    super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_3", "nusadb_temp_3.s");
+    engine.commit(creating).unwrap();
+
+    let found =
+        super::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap()).unwrap();
+    assert_eq!(found.cleared, ["nusadb_temp_1"]);
+    assert_eq!(
+        found.kept,
+        [
+            (
+                "nusadb_temp_2".to_owned(),
+                vec!["nusadb_temp_2.invoice_no".to_owned()]
+            ),
+            (
+                "nusadb_temp_3".to_owned(),
+                vec!["nusadb_temp_3.s".to_owned()]
+            ),
+        ]
+    );
+    assert!(found.uncommitted.is_empty(), "{found:?}");
+    assert!(
+        engine
+            .lookup_sequence("nusadb_temp_1.left")
+            .unwrap()
+            .is_none()
+    );
+    for key in ["nusadb_temp_2.invoice_no", "nusadb_temp_3.s"] {
+        assert!(engine.lookup_sequence(key).unwrap().is_some(), "{key}");
+    }
+}
+
+/// A note lasts while its creation may still be open: a later transaction of the session drops the
+/// notes of the earlier ones for the schema, and the end of the session drops the rest.
+#[test]
+fn the_notes_of_ended_creations_are_dropped() {
+    use nusadb_btree::BtreeEngine;
+
+    let engine = BtreeEngine::new();
+    let first = engine.begin(IsolationLevel::default()).unwrap();
+    super::temp_leftovers::note_sequence(&engine, first, "nusadb_temp_1", "nusadb_temp_1.a");
+    super::temp_leftovers::note_sequence(&engine, first, "nusadb_temp_1", "nusadb_temp_1.b");
+    super::temp_leftovers::note_sequence(&engine, first, "nusadb_temp_2", "nusadb_temp_2.a");
+    engine.commit(first).unwrap();
+    assert_eq!(noted_sequence_rows(&engine), 3);
+    let second = engine.begin(IsolationLevel::default()).unwrap();
+    super::temp_leftovers::note_sequence(&engine, second, "nusadb_temp_1", "nusadb_temp_1.c");
+    engine.commit(second).unwrap();
+    assert_eq!(noted_sequence_rows(&engine), 2);
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    super::temp_leftovers::forget_sequences(&engine, txn, "nusadb_temp_2").unwrap();
+    engine.commit(txn).unwrap();
+    assert_eq!(noted_sequence_rows(&engine), 1);
+}
+
 /// A sequence an earlier release created without recording it in any catalog the SQL layer reads
 /// is found through the engine's own list, and kept open like the others.
 #[test]

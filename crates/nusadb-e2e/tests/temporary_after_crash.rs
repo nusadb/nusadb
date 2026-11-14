@@ -460,10 +460,14 @@ fn a_session_that_ends_leaves_nothing_to_clear() {
         c.run("CREATE TEMP TABLE t (id SERIAL)");
         c.run("ROLLBACK");
         assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 0);
+        // The note of the rolled-back creation stays until a later one, or the session's end.
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_sequences"), 1);
         c.run("CREATE TEMP TABLE t (id SERIAL)");
         assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 1);
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_sequences"), 1);
         c.session.drop_temp_schema();
         assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_schemas"), 0);
+        assert_eq!(c.int("SELECT count(*) FROM nusadb_temp_sequences"), 0);
     }
     let engine = BtreeEngine::open(&path).unwrap();
     assert_eq!(purge(&engine), nusadb_sql::DeadTemporarySchemas::default());
