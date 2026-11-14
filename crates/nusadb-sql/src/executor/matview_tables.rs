@@ -18,10 +18,13 @@
 //! over the old one are moved to it.
 //!
 //! A view an earlier release made has no rows. As a database opens, each one is recorded from its
-//! body: a name that a single relation carries is that relation's, and a view whose body names one
-//! that several schemas hold (or none) is recorded as unresolved ([`UNRESOLVED`]), and its `REFRESH`
-//! is refused until it is created again. So no relation created afterwards is ever read in place of
-//! the one the view was made over.
+//! body, resolved as that release's `REFRESH` resolved it: through the default schema alone. A
+//! name is bound to the relation that resolution finds, provided it is a table older than the view
+//! (or a view) and no other relation that existed when the view was made carries the name in
+//! another schema. Otherwise the view is recorded as unresolved ([`UNRESOLVED`]), and its `REFRESH`
+//! is refused until it is created again. So no relation created after the view, and none in a
+//! schema that release's `REFRESH` never looked in, is ever read in place of the one the view was
+//! made over.
 //!
 //! The catalog sits in the reserved `nusadb_*` namespace. A table of its name without its shape is
 //! never read or written: nothing is recorded, and every `REFRESH` of a view is refused.
@@ -421,10 +424,13 @@ pub struct SettledMatviews {
 ///
 /// The earlier release recorded neither those relations nor the `search_path` the body was
 /// written under: the creation read the relations the creator's `search_path` reached, and every
-/// `REFRESH` resolved the body again through the default schema. A name in it is taken for the
-/// relation it names when a single relation of the database carries that name, or when the body
-/// names its schema: whatever that release read under the name was that one. A view whose body
-/// names one that several relations carry, or none, is recorded as unresolved.
+/// `REFRESH` resolved the body again through the default schema. The body is resolved here the way
+/// that `REFRESH` resolved it, and a relation it finds is bound only when the view could have been
+/// made over it: a table created before the view (its id is lower than the view's own table, as
+/// ids only grow while a table lives), carried under an unqualified name by no other relation that
+/// existed then. A view whose body names a relation that is missing from the default schema, that
+/// is newer than the view, or whose name another schema's relation carries, is recorded as
+/// unresolved.
 ///
 /// # Errors
 /// Propagates storage errors; the transaction is rolled back, so nothing changed and such a
@@ -491,21 +497,13 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
         return Ok(settled);
     };
     let relations = Relations::read(engine, txn)?;
-    // Every schema, the default one first: the body resolves whatever name a schema holds, and
-    // whether only one relation carries it is checked as it is resolved. A `REFRESH` resolves it
-    // the same way, through the relations recorded.
-    let mut path: Vec<String> = engine
-        .list_schemas()?
-        .into_iter()
-        .map(|(_, schema)| schema)
-        .filter(|schema| schema != nusadb_core::PUBLIC_SCHEMA)
-        .collect();
-    path.sort();
-    path.insert(0, nusadb_core::PUBLIC_SCHEMA.to_owned());
+    // The default schema alone, as the earlier release's `REFRESH` resolved the body. A `REFRESH`
+    // from now on resolves it the same way, through the relations recorded.
+    let path = vec![nusadb_core::PUBLIC_SCHEMA.to_owned()];
     for (name, definition, view) in pending {
         let mut entries = vec![itself(view, &name)];
         super::store_matview_search_path(engine, txn, &name, &path)?;
-        match resolve_earlier(engine, txn, &name, &definition, &path, &relations)? {
+        match resolve_earlier(engine, txn, &name, &definition, view, &path, &relations)? {
             Ok((tables, views)) => {
                 entries.extend(tables.into_iter().map(Recorded::Table));
                 entries.extend(views.into_iter().map(Recorded::View));
@@ -521,20 +519,16 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
     Ok(settled)
 }
 
-/// The relation names of the database: of every table, every schema included, and the key of
-/// every plain view.
+/// The relation names of the database: of every table as `(schema, name)`, every schema included,
+/// and the key of every plain view.
 struct Relations {
-    tables: Vec<String>,
+    tables: Vec<(String, String)>,
     views: Vec<String>,
 }
 
 impl Relations {
     fn read(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
-        let tables = engine
-            .list_tables_qualified_as_of(txn)?
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
+        let tables = engine.list_tables_qualified_as_of(txn)?;
         let views = super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])?
             .into_iter()
             .filter_map(|row| row.into_iter().next())
@@ -542,10 +536,26 @@ impl Relations {
         Ok(Self { tables, views })
     }
 
-    /// How many relations carry the name `name`. A view key is counted when it spells the name
-    /// in any schema, so a default-schema view whose own name holds a dot counts too.
-    fn carrying(&self, name: &str) -> usize {
-        let tables = self.tables.iter().filter(|table| *table == name).count();
+    /// How many relations that existed when the view whose table is `view` was made carry the name
+    /// `name`: tables older than that table, and views (which carry no age). A view key is counted
+    /// when it spells the name in any schema, so a default-schema view whose own name holds a dot
+    /// counts too.
+    fn carrying(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        name: &str,
+        view: nusadb_core::TableId,
+    ) -> Result<usize, Error> {
+        let mut tables = 0;
+        for (schema, table) in self.tables.iter().filter(|(_, table)| table == name) {
+            if engine
+                .lookup_table_as_of_in(txn, schema, table)?
+                .is_some_and(|found| found.id < view)
+            {
+                tables += 1;
+            }
+        }
         let views = self
             .views
             .iter()
@@ -556,7 +566,7 @@ impl Relations {
                         .is_some_and(|rest| rest.ends_with('.'))
             })
             .count();
-        tables + views
+        Ok(tables + views)
     }
 }
 
@@ -570,6 +580,7 @@ fn resolve_earlier(
     txn: TxnId,
     name: &str,
     definition: &str,
+    view: nusadb_core::TableId,
     path: &[String],
     relations: &Relations,
 ) -> Result<Result<BodyRelations, String>, Error> {
@@ -582,13 +593,27 @@ fn resolve_earlier(
     match analyzed {
         Ok(_) => {},
         Err(Error::TableNotFound { name: missing }) => {
-            return Ok(Err(format!("no relation \"{missing}\" exists")));
+            return Ok(Err(format!(
+                "no relation \"{missing}\" exists in the default schema"
+            )));
         },
         Err(e @ Error::Core(_)) => return Err(e),
         Err(e) if e.sqlstate() == "XX000" => return Err(e),
         Err(e) => return Ok(Err(format!("its body no longer analyzes: {e}"))),
     }
-    let mut ambiguous = resolved
+    // A table created after the view is not one the view was made over: a table id only grows
+    // while the view's own table lives. A descendant reached through a parent may be newer.
+    if let Some(newer) = resolved
+        .tables
+        .iter()
+        .find(|table| !table.through_parent && table.table.id >= view)
+    {
+        return Ok(Err(format!(
+            "\"{}\" was created after the view",
+            crate::analyzer::qualified_display(&newer.table.schema, &newer.table.name)
+        )));
+    }
+    let unqualified = resolved
         .tables
         .iter()
         .filter(|table| !table.through_parent && !table.qualified)
@@ -600,12 +625,14 @@ fn resolve_earlier(
                 .filter(|(_, qualified)| !qualified)
                 .map(|(view, _)| view.name.as_str()),
         )
-        .filter(|carried| *carried != name && relations.carrying(carried) != 1);
-    if let Some(carried) = ambiguous.next() {
-        return Ok(Err(format!(
-            "\"{carried}\" is carried by {} relations",
-            relations.carrying(carried)
-        )));
+        .filter(|carried| *carried != name);
+    for carried in unqualified {
+        let carriers = relations.carrying(engine, txn, carried, view)?;
+        if carriers != 1 {
+            return Ok(Err(format!(
+                "\"{carried}\" is carried by {carriers} relations"
+            )));
+        }
     }
     Ok(Ok((
         crate::analyzer::named_tables(resolved.tables),

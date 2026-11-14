@@ -591,21 +591,30 @@ async fn as_made_earlier(root: &mut Conn, view: &str) {
 }
 
 /// A materialized view an earlier release made recorded neither the relations its body reads nor
-/// the `search_path` it was written under. It is not refreshed before the database records them as
-/// it opens. A name a single relation carries is that relation's from then on, so a relation of the
-/// name created later is never read in its place; a view whose body names one that several schemas
-/// hold keeps its rows and is not refreshed until it is created again.
+/// the `search_path` it was written under, and that release's `REFRESH` resolved the body through
+/// the default schema. It is not refreshed before the database records its relations as it opens,
+/// resolved the same way: a relation found there or named with its schema is bound when it is a
+/// view, or a table older than the view, and no other relation that existed then carries the name
+/// in another schema. From then on a relation of the name created later is never read in its
+/// place. A view whose body names a relation the default schema does not hold, a table newer than
+/// the view, or a name several schemas carry keeps its rows and is not refreshed until it is
+/// created again.
 #[tokio::test]
 async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     let mut db = Db::new().await;
     let root = &mut db.root;
     ok(root, "CREATE SCHEMA app").await;
+    ok(root, "CREATE SCHEMA other").await;
     ok(root, "CREATE TABLE app.t (n TEXT)").await;
     ok(root, "INSERT INTO app.t VALUES ('app')").await;
     ok(root, "CREATE TABLE app.dup (n TEXT)").await;
     ok(root, "INSERT INTO app.dup VALUES ('app')").await;
     ok(root, "CREATE TABLE dup (n TEXT)").await;
     ok(root, "INSERT INTO dup VALUES ('public')").await;
+    ok(root, "CREATE TABLE pub (n TEXT)").await;
+    ok(root, "INSERT INTO pub VALUES ('app')").await;
+    ok(root, "CREATE TABLE late (n TEXT)").await;
+    ok(root, "INSERT INTO late VALUES ('app')").await;
     ok(root, "CREATE VIEW v AS SELECT n FROM app.t").await;
     ok(root, "SET search_path = app, public").await;
     for (view, body) in [
@@ -614,6 +623,8 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
         ("mv", "SELECT n FROM v"),
         ("md", "SELECT n FROM dup"),
         ("mg", "SELECT 1 AS n"),
+        ("mp", "SELECT n FROM pub"),
+        ("ml", "SELECT n FROM late"),
     ] {
         ok(root, &format!("CREATE MATERIALIZED VIEW {view} AS {body}")).await;
         as_made_earlier(root, view).await;
@@ -621,6 +632,13 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     ok(root, "RESET search_path").await;
     let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW mt").await;
     assert_eq!(code, "55000", "{message}");
+    // The table `ml` was made over is dropped, and a table of its name made again; the table `mt`
+    // was made over gets a namesake in a schema the earlier release's `REFRESH` never looked in.
+    ok(root, "DROP TABLE late").await;
+    ok(root, "CREATE TABLE late (n TEXT)").await;
+    ok(root, "INSERT INTO late VALUES ('other')").await;
+    ok(root, "CREATE TABLE other.t (n TEXT)").await;
+    ok(root, "INSERT INTO other.t VALUES ('other')").await;
     // What is recorded for a view whose table is gone is forgotten: its id may be given to another
     // table.
     ok(root, "CREATE MATERIALIZED VIEW mx AS SELECT n FROM app.t").await;
@@ -630,13 +648,23 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
 
     // As the database opens.
     let settled = nusadb_sql::settle_materialized_views(&*db.engine).unwrap();
-    assert_eq!(settled.recorded, ["mt", "mq", "mv", "mg"]);
+    assert_eq!(settled.recorded, ["mq", "mv", "mg", "mp"]);
     assert_eq!(
         settled.unresolved,
-        [(
-            "md".to_owned(),
-            "\"dup\" is carried by 2 relations".to_owned()
-        )]
+        [
+            (
+                "mt".to_owned(),
+                "no relation \"t\" exists in the default schema".to_owned()
+            ),
+            (
+                "md".to_owned(),
+                "\"dup\" is carried by 2 relations".to_owned()
+            ),
+            (
+                "ml".to_owned(),
+                "\"late\" was created after the view".to_owned()
+            ),
+        ]
     );
     assert_eq!(
         nusadb_sql::settle_materialized_views(&*db.engine).unwrap(),
@@ -645,22 +673,26 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
 
     let root = &mut db.root;
     assert_eq!(one(root, recorded).await, "0");
-    for name in ["t", "app.v"] {
+    for name in ["t", "app.v", "app.pub", "other.pub"] {
         ok(root, &format!("CREATE TABLE {name} (n TEXT)")).await;
         ok(root, &format!("INSERT INTO {name} VALUES ('other')")).await;
     }
-    for view in ["mt", "mq", "mv"] {
+    ok(root, "SET search_path = app, other, public").await;
+    for view in ["mq", "mv", "mp"] {
         ok(root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
         assert_eq!(list(root, &format!("SELECT n FROM {view}")).await, "app");
     }
     ok(root, "REFRESH MATERIALIZED VIEW mg").await;
-    let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW md").await;
-    assert_eq!(code, "55000", "{message}");
-    assert!(
-        message.contains("\"dup\" is carried by 2 relations"),
-        "{message}"
-    );
-    assert_eq!(list(root, "SELECT n FROM md").await, "app");
+    for (view, why) in [
+        ("mt", "no relation \"t\" exists in the default schema"),
+        ("md", "\"dup\" is carried by 2 relations"),
+        ("ml", "\"late\" was created after the view"),
+    ] {
+        let (code, message) = refusal(root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(code, "55000", "{message}");
+        assert!(message.contains(why), "{message}");
+        assert_eq!(list(root, &format!("SELECT n FROM {view}")).await, "app");
+    }
 }
 
 /// A body whose rows depend on the role that computes them is never maintained row by row: the

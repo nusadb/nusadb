@@ -1551,7 +1551,9 @@ view replaced with `CREATE OR REPLACE MATERIALIZED VIEW`. Other names resolve th
 Dropping a table or view a materialized view reads is not held up by it, but `REFRESH` is then
 refused (`42P01`) and the view keeps its rows; drop the view and create it again. For a view an
 earlier release created, the relations are recorded as the database opens (see the deployment
-guide); one whose relations could not be told is not refreshed (`55000`) until it is created again.
+guide), resolved through the default schema as that release's `REFRESH` resolved them, and never a
+table created after the view; one whose relations could not be told is not refreshed (`55000`)
+until it is created again.
 An
 incrementally maintained view follows
 its base table itself: writes to another table of the same name, in another schema or a session's
