@@ -1127,8 +1127,13 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             // resolves through the session's current schema.
             // Names under the reserved prefix are the system's, as for a table: a sequence of the
             // default schema is filed under its bare name, which a catalog or a temporary schema's
-            // key could share. One that exists stays usable; only creating one is refused.
-            enforce_system_catalog(&cs.name, catalog)?;
+            // key could share. One that exists stays usable; only creating one is refused, once
+            // the name is found free, so `IF NOT EXISTS` still skips one that exists.
+            let reserved_name = match enforce_system_catalog(&cs.name, catalog) {
+                Ok(()) => None,
+                Err(Error::PermissionDenied(reason)) => Some(reason),
+                Err(e) => return Err(e),
+            };
             let schema = cs
                 .schema
                 .clone()
@@ -1136,7 +1141,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             dcl::require_schema_create(catalog, &schema)?;
             cs.name = qualified_display(&schema, &cs.name);
             cs.schema = Some(schema);
-            analyze_create_sequence(cs).map(LogicalPlan::CreateSequence)
+            let mut plan = analyze_create_sequence(cs)?;
+            plan.reserved_name = reserved_name;
+            Ok(LogicalPlan::CreateSequence(plan))
         },
         ast::Statement::AlterSequence(mut a) => {
             // Qualify the name exactly as CREATE/DROP SEQUENCE do, so ALTER reaches a sequence in a

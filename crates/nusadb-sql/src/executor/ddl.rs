@@ -3051,9 +3051,15 @@ pub(super) fn run_create_sequence(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let (schema, name) = super::ownership::relation_in(&plan.schema, &plan.def.name);
-    if plan.if_not_exists && super::relation_name_held(engine, txn, schema, name)? {
-        crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
-        return Ok(ExecutionResult::SequenceCreated);
+    if (plan.if_not_exists || plan.reserved_name.is_some())
+        && super::relation_name_held(engine, txn, schema, name)?
+    {
+        if plan.if_not_exists {
+            crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
+            return Ok(ExecutionResult::SequenceCreated);
+        }
+    } else if let Some(reason) = &plan.reserved_name {
+        return Err(Error::PermissionDenied(reason.clone()));
     }
     create_sequence_named(engine, txn, &plan.schema, &plan.def)?;
     // Mirror the definition so `information_schema.sequences` can enumerate it.

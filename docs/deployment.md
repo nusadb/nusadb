@@ -1138,7 +1138,8 @@ the tables out first, as above, if the directory may ever go back to an earlier 
 
 **Sequences named under `nusadb_`.** Earlier releases let any role allowed to create in a schema
 create a sequence named `nusadb_...`. Only a superuser may now (`42501` for any other role), as for
-a table or a view. A sequence that exists keeps working for every role granted it.
+a table or a view. A sequence that exists keeps working for every role granted it, and
+`CREATE SEQUENCE IF NOT EXISTS` of its name is skipped with a notice, as for any existing name.
 
 **Temporary tables of other sessions.** Earlier releases let a second session of the same role, or a
 superuser, read and change another session's temporary tables by naming its `nusadb_temp_<n>`

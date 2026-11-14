@@ -647,6 +647,10 @@ pub struct CreateSequencePlan {
     pub schema: String,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// Why the name may not be created, for a name under the reserved prefix and a role that is
+    /// not a superuser. Checked after the name is found free, so an existing relation of the name
+    /// answers as for any other name.
+    pub reserved_name: Option<String>,
 }
 
 /// `DROP SEQUENCE [IF EXISTS] name`.

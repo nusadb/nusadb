@@ -675,6 +675,7 @@ pub(super) fn analyze_create_sequence(
             cycle,
         },
         if_not_exists: cs.if_not_exists,
+        reserved_name: None,
     })
 }
 

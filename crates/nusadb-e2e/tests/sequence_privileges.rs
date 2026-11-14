@@ -720,7 +720,8 @@ async fn a_sequence_a_column_draws_from_is_dropped_only_with_its_table() {
 }
 
 /// Names starting with `nusadb_` are kept for the system: only a superuser may create a sequence so
-/// named, as with a table. One that exists stays usable by the roles granted it.
+/// named, as with a table. One that exists stays usable by the roles granted it, and a create of
+/// its name answers as for any other existing name.
 #[tokio::test]
 async fn only_a_superuser_creates_a_sequence_under_the_reserved_prefix() {
     let mut db = Db::new().await;
@@ -740,6 +741,40 @@ async fn only_a_superuser_creates_a_sequence_under_the_reserved_prefix() {
     .await;
     assert_eq!(
         one(&mut db.owner, "SELECT nextval('\"nusadb_temp_5.s\"')").await,
+        "1"
+    );
+    // A name that is taken answers as any other name does: `IF NOT EXISTS` skips it, a plain
+    // create is told it exists. The right to create in the schema is checked first.
+    ok(
+        &mut db.owner,
+        "CREATE SEQUENCE IF NOT EXISTS \"nusadb_temp_5.s\"",
+    )
+    .await;
+    refused(
+        &mut db.owner,
+        "CREATE SEQUENCE \"nusadb_temp_5.s\"",
+        "42P07",
+    )
+    .await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "CREATE SEQUENCE app.nusadb_q").await;
+    ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO owner, alice").await;
+    ok(&mut db.root, "GRANT CREATE ON SCHEMA app TO owner").await;
+    refused(
+        &mut db.alice,
+        "CREATE SEQUENCE IF NOT EXISTS app.nusadb_q",
+        DENIED,
+    )
+    .await;
+    ok(&mut db.owner, "CREATE SEQUENCE IF NOT EXISTS app.nusadb_q").await;
+    refused(
+        &mut db.owner,
+        "CREATE SEQUENCE IF NOT EXISTS app.nusadb_r",
+        DENIED,
+    )
+    .await;
+    assert_eq!(
+        one(&mut db.root, "SELECT nextval('app.nusadb_q')").await,
         "1"
     );
 }
