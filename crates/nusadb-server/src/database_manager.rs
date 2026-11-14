@@ -2350,6 +2350,13 @@ fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) -> Vec<String> {
                     objects.join(", ")
                 );
             }
+            for sequence in &found.uncommitted {
+                tracing::info!(
+                    db,
+                    "dropped sequence {sequence}, which the creation of a temporary table left \
+                     behind when the previous server process stopped before it committed"
+                );
+            }
             for schema in &found.unrecorded {
                 tracing::info!(
                     db,

@@ -28,7 +28,8 @@
 //! The engine logs a sequence's creation outside the creating transaction, so a process that stops
 //! while a session creates a `SERIAL` column leaves the sequence behind with none of the catalog
 //! rows the transaction wrote. Such a sequence under a dead schema's prefix is the schema's own and
-//! is dropped with it (see [`uncommitted_sequences`]).
+//! is dropped with it (see [`uncommitted_sequences`]). So is one in a temporary schema that no
+//! record names because the same transaction made the schema: a session's first temporary table.
 //!
 //! The catalog sits in the reserved `nusadb_*` namespace. A table of its name without its shape is
 //! never read or written: nothing is recorded, and nothing is cleared at the next open.
@@ -181,6 +182,10 @@ pub struct DeadTemporarySchemas {
     /// session's temporary schema: what an earlier release's sessions left when its server process
     /// stopped. Their entries are kept.
     pub unrecorded: Vec<String>,
+    /// Sequences dropped because a creation that never committed left them in a temporary schema
+    /// no record names: the transaction that made the schema made the sequence too, and the
+    /// process stopped before either committed.
+    pub uncommitted: Vec<String>,
 }
 
 /// Clear what the temporary schemas of sessions that ended with an earlier server process left in
@@ -277,7 +282,57 @@ fn purge_in(
     found.kept.sort();
     found.kept.dedup();
     found.unrecorded = unrecorded_schemas(engine, txn, &attributed, &views, &recorded)?;
+    found.uncommitted =
+        drop_unrecorded_uncommitted(engine, txn, sequences, &attributed, &recorded, &found)?;
     Ok(found)
+}
+
+/// Whether `schema` is named as the system names a session's temporary schema:
+/// `nusadb_temp_<n>` or `nusadb_temp_<n>_<m>`.
+fn named_like_temporary(schema: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    schema
+        .strip_prefix(crate::TEMP_SCHEMA_PREFIX)
+        .is_some_and(|rest| match rest.split_once('_') {
+            Some((n, m)) => digits(n) && digits(m),
+            None => digits(rest),
+        })
+}
+
+/// Drop the sequences a creation that never committed left in a temporary schema that no record
+/// names (see [`uncommitted_sequences`]): a session's first temporary table makes its schema, and
+/// the process stopped before that transaction committed, so neither the schema nor its record
+/// survived. A schema that exists, that a record names, or whose entries are kept is left alone.
+fn drop_unrecorded_uncommitted(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    sequences: &[String],
+    attributed: &HashMap<(String, String), String>,
+    recorded: &BTreeSet<String>,
+    found: &DeadTemporarySchemas,
+) -> Result<Vec<String>, Error> {
+    let mut candidates = BTreeSet::new();
+    for key in sequences {
+        let Some((schema, _)) = key.split_once('.') else {
+            continue;
+        };
+        if !named_like_temporary(schema)
+            || recorded.contains(schema)
+            || found.unrecorded.iter().any(|kept| kept == schema)
+            || found.kept.iter().any(|(kept, _)| kept == schema)
+            || super::object_schema::schema_of(attributed, super::object_schema::SEQUENCE, key)
+                .is_some()
+            || engine.lookup_schema(schema)?.is_some()
+        {
+            continue;
+        }
+        candidates.insert(key.clone());
+    }
+    let left = uncommitted_sequences(engine, txn, candidates)?;
+    for key in &left {
+        super::coldefault::drop_owned_sequence(key, engine, txn)?;
+    }
+    Ok(left.into_iter().collect())
 }
 
 /// The keys of every view and materialized view.

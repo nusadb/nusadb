@@ -598,13 +598,14 @@ fn a_schema_named_under_a_dead_temporary_schema_keeps_its_entries() {
 }
 
 /// A process that stops while a session creates a temporary `SERIAL` column leaves the column's
-/// sequence behind with no catalog row; it goes with the rest of the dead schema, and a sequence
-/// left the same way outside the schema stays where it is.
+/// sequence behind with no catalog row; it goes with the rest of the dead schema, also when the
+/// schema itself was being made by that transaction and so has no record. A sequence left the same
+/// way outside a temporary schema stays where it is.
 #[test]
 fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("btree.wal");
-    let schema = {
+    let (schema, unrecorded) = {
         let engine = BtreeEngine::open(&path).unwrap();
         let mut c = Conn::new(&engine);
         // The session pins its context, its temporary schema among it, with a first statement.
@@ -617,14 +618,25 @@ fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
         let mut other = Conn::new(&engine);
         other.run("BEGIN");
         other.run("CREATE TABLE p (id SERIAL)");
+        // A session whose first temporary table is not committed: its schema has no record.
+        let mut third = Conn::new(&engine);
+        third.run("SELECT 1");
+        third.run("BEGIN");
+        third.run("CREATE TEMP TABLE y (id SERIAL)");
         let schema = c.session.temp_schema_name();
-        for seq in [format!("{schema}.x_id_seq"), "p_id_seq".to_owned()] {
+        let unrecorded = format!("{}.y_id_seq", third.session.temp_schema_name());
+        for seq in [
+            format!("{schema}.x_id_seq"),
+            "p_id_seq".to_owned(),
+            unrecorded.clone(),
+        ] {
             assert!(engine.lookup_sequence(&seq).unwrap().is_some(), "{seq}");
         }
+        std::mem::forget(third);
         std::mem::forget(other);
         std::mem::forget(c);
-        schema
-    }; // crash: neither transaction ends.
+        (schema, unrecorded)
+    }; // crash: no transaction ends.
     let engine = BtreeEngine::open(&path).unwrap();
     assert!(
         engine
@@ -635,10 +647,12 @@ fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
     );
     let found = purge(&engine);
     assert_eq!(found.cleared, std::slice::from_ref(&schema));
+    assert_eq!(found.uncommitted, std::slice::from_ref(&unrecorded));
     assert!(
         found.kept.is_empty() && found.unrecorded.is_empty(),
         "{found:?}"
     );
+    assert!(engine.lookup_sequence(&unrecorded).unwrap().is_none());
     for seq in ["x_id_seq", "keep1_id_seq"] {
         assert!(
             engine
