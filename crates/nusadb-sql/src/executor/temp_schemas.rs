@@ -238,6 +238,16 @@ pub(super) fn note_gone(engine: &dyn StorageEngine, name: &str) {
         .remove(&(engine_key(engine), name.to_owned()));
 }
 
+/// Forget every temporary schema recorded on `engine`, as a database opens: no session on it
+/// lives yet, and an engine opened where a dropped one was found by its address must not inherit
+/// the schemas of that one's sessions.
+pub(super) fn forget_engine(engine: &dyn StorageEngine) {
+    let key = engine_key(engine);
+    LIVE.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(engine, _)| *engine != key);
+}
+
 /// Whether `schema` is the temporary schema of a session other than the one whose own temporary
 /// schema is `own`. `own` is `None` for a statement with no session, which is never kept out.
 #[must_use]

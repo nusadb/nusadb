@@ -140,6 +140,9 @@ pub(super) fn run_create_table(
         super::claim_schema_exclusively(engine, txn, &plan.schema)?;
         engine.create_temp_schema(txn, &plan.schema)?;
         super::temp_schemas::note_made(engine, txn, &plan.schema);
+        // Recorded on disk with the schema, so that what its tables leave in the catalogs when the
+        // process stops without ending the session is known to be theirs at the next open.
+        super::temp_leftovers::record(engine, txn, &plan.schema)?;
     }
     // A view, a sequence or an index of the name holds it as surely as a table does.
     if plan.if_not_exists && super::relation_name_held(engine, txn, &plan.schema, &plan.table)? {
@@ -2609,150 +2612,6 @@ fn drop_temp_schema_now(engine: &dyn StorageEngine, name: &str) -> Result<(), Er
     }
 }
 
-/// Remove what the temporary schemas of sessions that ended with an earlier server process left in
-/// the catalogs, and return their names.
-///
-/// A session's temporary tables and schema never outlive the process, but rows other catalogs keep
-/// for them do when the process stops without ending the session (a crash): owners and grants,
-/// comments, column defaults and the sequences of `SERIAL` columns, enum and composite column
-/// types, vector index declarations, policies, triggers. Temporary schema names are numbered again
-/// from the start by a new process, so a later session handed the same name would find them. Run as
-/// a database opens, before any session: every temporary schema named in a catalog or in
-/// `sequences` (the engine's sequence keys) that no longer exists is cleared as its session's
-/// teardown would have cleared it. A schema of that name that exists (one an earlier release let a
-/// user create) is left alone.
-///
-/// # Errors
-/// Propagates storage errors; the transaction is rolled back, so nothing changed.
-pub fn purge_dead_temporary_schemas(
-    engine: &dyn StorageEngine,
-    sequences: &[String],
-) -> Result<Vec<String>, Error> {
-    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
-    let result = (|| -> Result<Vec<String>, Error> {
-        let dead = dead_temporary_schemas(engine, txn, sequences)?;
-        for schema in &dead {
-            purge_dead_temporary_schema(engine, txn, schema, sequences)?;
-        }
-        Ok(dead.into_iter().collect())
-    })();
-    match result {
-        Ok(dead) => {
-            super::deferred::commit(engine, txn)?;
-            Ok(dead)
-        },
-        Err(e) => {
-            let _ = super::deferred::rollback(engine, txn);
-            Err(e)
-        },
-    }
-}
-
-/// Every temporary schema name a system catalog row or a key of `sequences` holds and that does
-/// not exist as a schema.
-fn dead_temporary_schemas(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    sequences: &[String],
-) -> Result<std::collections::BTreeSet<String>, Error> {
-    let mut found = std::collections::BTreeSet::new();
-    let mut note = |bytes: &[u8]| {
-        let prefix = crate::TEMP_SCHEMA_PREFIX.as_bytes();
-        let mut from = 0;
-        while let Some(at) = bytes
-            .get(from..)
-            .and_then(|rest| rest.windows(prefix.len()).position(|w| w == prefix))
-        {
-            let start = from + at;
-            let digits = |i: usize| {
-                bytes.get(i..).map_or(0, |rest| {
-                    rest.iter().take_while(|b| b.is_ascii_digit()).count()
-                })
-            };
-            let mut end = start + prefix.len();
-            let first = digits(end);
-            if first > 0 {
-                end += first;
-                if bytes.get(end) == Some(&b'_') && digits(end + 1) > 0 {
-                    end += 1 + digits(end + 1);
-                }
-                let follows_name = bytes
-                    .get(end)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-                if !follows_name && let Some(name) = bytes.get(start..end) {
-                    found.insert(String::from_utf8_lossy(name).into_owned());
-                }
-            }
-            from = start + prefix.len();
-        }
-    };
-    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
-        if schema != nusadb_core::PUBLIC_SCHEMA || !name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
-            continue;
-        }
-        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
-            continue;
-        };
-        let mut scan = engine.scan(txn, table.id)?;
-        while let Some((_, bytes)) = scan.try_next()? {
-            note(&bytes);
-        }
-    }
-    for key in sequences {
-        note(key.as_bytes());
-    }
-    let mut dead = std::collections::BTreeSet::new();
-    for name in found {
-        // A session's temporary schema exists in the engine while the session lives; as the
-        // database opens there is no session, so a name with no schema is a dead session's.
-        if engine.lookup_schema(&name)?.is_none() {
-            dead.insert(name);
-        }
-    }
-    Ok(dead)
-}
-
-/// Clear what the dead temporary schema `schema` left in the catalogs, as the teardown of its
-/// session (`DROP SCHEMA ... CASCADE`) would have.
-fn purge_dead_temporary_schema(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    sequences: &[String],
-) -> Result<(), Error> {
-    use crate::ast::ObjectKind;
-    let prefix = format!("{schema}.");
-    let in_schema = |object: &str| object.starts_with(&prefix);
-    let tables = crate::rbac::owned_objects_where(engine, txn, ObjectKind::Table, in_schema)?;
-    for key in &tables {
-        let name = &key[prefix.len()..];
-        super::delete_vector_indexes_for_table(engine, txn, schema, name)?;
-        let edge_key = crate::analyzer::qualified_display(schema, name);
-        super::inheritance::remove_edges_for(engine, txn, &edge_key)?;
-        super::partition::remove_for(engine, txn, &edge_key)?;
-    }
-    for index in super::list_vector_indexes(engine, txn)? {
-        if index.schema == schema {
-            super::delete_vector_index(engine, txn, &index.name)?;
-        }
-    }
-    // Column defaults, and the sequences of `SERIAL` and identity columns with them.
-    super::coldefault::drop_defaults_in_schema(schema, engine, txn)?;
-    for key in sequences.iter().filter(|key| in_schema(key)) {
-        super::coldefault::drop_owned_sequence(key, engine, txn)?;
-    }
-    super::delete_column_types_in_schema(engine, txn, schema)?;
-    for kind in [ObjectKind::Table, ObjectKind::Sequence] {
-        crate::rbac::clear_owners_where(engine, txn, kind, in_schema)?;
-        crate::rbac::delete_grants_where(engine, txn, kind, in_schema)?;
-    }
-    // Policies, row-level security markers, triggers, constraint timings and comments.
-    super::purge_schema_catalogs(engine, txn, schema)?;
-    crate::rbac::clear_owner(engine, txn, ObjectKind::Schema, schema)?;
-    crate::rbac::delete_grants_where(engine, txn, ObjectKind::Schema, |o| o == schema)?;
-    Ok(())
-}
-
 /// A view or sequence filed under a schema that does not exist (see [`orphaned_schema_objects`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanedSchemaObject {
@@ -2764,16 +2623,22 @@ pub struct OrphanedSchemaObject {
 
 /// The name of the temporary schema of the session numbered `id`.
 ///
-/// It is `nusadb_temp_<id>`, unless a schema of that name exists. A session's temporary schema never outlives the server process, and
-/// live sessions are numbered apart, so such a schema is one an earlier release let a user create
-/// under the reserved prefix. The session then takes `nusadb_temp_<id>_<n>` with the first `n`
-/// that names no schema, so its temporary tables never land in that schema, its unqualified names
-/// never resolve there, and its end never drops it. A name the engine cannot look up counts as
-/// taken.
+/// It is `nusadb_temp_<id>`, unless a schema of that name exists. A session's temporary schema
+/// never outlives the server process, and live sessions are numbered apart, so such a schema is one
+/// an earlier release let a user create under the reserved prefix. The session then takes
+/// `nusadb_temp_<id>_<n>` with the first `n` that names no schema, so its temporary tables never
+/// land in that schema, its unqualified names never resolve there, and its end never drops it. A
+/// name the catalogs still keep entries under, which the database's open left in place (see
+/// [`purge_dead_temporary_schemas`](super::purge_dead_temporary_schemas)), is passed over the same
+/// way, so a session never finds what another left there. A name the engine cannot look up counts
+/// as taken.
 #[must_use]
 pub fn session_temp_schema_name(engine: &dyn StorageEngine, id: impl std::fmt::Display) -> String {
     let base = format!("{}{id}", crate::TEMP_SCHEMA_PREFIX);
-    let free = |name: &str| matches!(engine.lookup_schema(name), Ok(None));
+    let free = |name: &str| {
+        matches!(engine.lookup_schema(name), Ok(None))
+            && !super::temp_leftovers::is_held(engine, name)
+    };
     if free(&base) {
         return base;
     }
@@ -3123,7 +2988,8 @@ fn drop_schema_with(
     super::purge_schema_catalogs(engine, txn, name)?;
     crate::rbac::clear_owner(engine, txn, crate::ast::ObjectKind::Schema, name)?;
     crate::rbac::delete_grants_on(engine, txn, crate::ast::ObjectKind::Schema, name)?;
-    Ok(())
+    // A temporary schema dropped with its session leaves nothing to clear at the next open.
+    super::temp_leftovers::forget(engine, txn, name)
 }
 
 /// The name a sequence created for a column takes: `wanted` (a sequence key) when no relation holds

@@ -199,10 +199,14 @@ fn a_crash_leaves_nothing_of_a_sessions_temporary_objects() {
         schema
     }; // crash: the session never ends, nothing shuts down.
     let engine = BtreeEngine::open(&path).unwrap();
-    let cleared =
+    let found =
         nusadb_sql::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap())
             .unwrap();
-    assert_eq!(cleared, std::slice::from_ref(&schema));
+    assert_eq!(found.cleared, std::slice::from_ref(&schema));
+    assert!(
+        found.kept.is_empty() && found.unrecorded.is_empty(),
+        "{found:?}"
+    );
     let mut c = Conn::new(&engine);
     assert_eq!(left_in_catalogs(&mut c, &schema), Vec::<String>::new());
     assert!(
@@ -214,10 +218,10 @@ fn a_crash_leaves_nothing_of_a_sessions_temporary_objects() {
     // What is not temporary is untouched, and a second open has nothing to clear.
     assert_eq!(c.int("SELECT count(*) FROM keep"), 1);
     assert_eq!(c.int("SELECT nextval('keep_id_seq')"), 2);
-    assert!(
+    assert_eq!(
         nusadb_sql::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap())
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        nusadb_sql::DeadTemporarySchemas::default()
     );
 }
 
@@ -253,11 +257,190 @@ fn an_existing_schema_named_like_a_temporary_one_is_left_alone() {
     )
     .unwrap();
     engine.commit(txn).unwrap();
-    let cleared = nusadb_sql::purge_dead_temporary_schemas(&engine, &[]).unwrap();
-    assert!(cleared.is_empty(), "{cleared:?}");
+    let found = nusadb_sql::purge_dead_temporary_schemas(&engine, &[]).unwrap();
+    assert_eq!(found, nusadb_sql::DeadTemporarySchemas::default());
+    // Even a record naming it, which no session leaves for a schema that exists.
     let mut c = Conn::new(&engine);
+    c.run("INSERT INTO nusadb_temp_schemas VALUES ('nusadb_temp_77')");
+    let found = nusadb_sql::purge_dead_temporary_schemas(&engine, &[]).unwrap();
+    assert_eq!(found, nusadb_sql::DeadTemporarySchemas::default());
     assert_eq!(
         c.int("SELECT count(*) FROM nusadb_owners WHERE object = 'nusadb_temp_77.kept'"),
         1
+    );
+}
+
+/// Clear what ended sessions left, as the server does when it opens a database. The engine stays
+/// where it is afterwards: what the open keeps is known by its address.
+fn purge(engine: &BtreeEngine) -> nusadb_sql::DeadTemporarySchemas {
+    nusadb_sql::purge_dead_temporary_schemas(engine, &engine.sequence_names().unwrap()).unwrap()
+}
+
+/// User objects whose names start like a temporary schema's: a sequence and a table with a
+/// `SERIAL` column of the default schema, the same in another schema, their grants and comments,
+/// and a comment that mentions such a name.
+fn make_lookalikes(c: &mut Conn<'_>) {
+    c.run("CREATE ROLE ub LOGIN");
+    c.run("CREATE SCHEMA app");
+    c.run("CREATE SEQUENCE \"nusadb_temp_5.s\"");
+    assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 1);
+    assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 2);
+    c.run("GRANT USAGE ON SEQUENCE \"nusadb_temp_5.s\" TO ub");
+    c.run("COMMENT ON SEQUENCE \"nusadb_temp_5.s\" IS 'mine'");
+    c.run("CREATE TABLE \"nusadb_temp_2.t\" (id SERIAL, d INT DEFAULT 7)");
+    c.run("INSERT INTO \"nusadb_temp_2.t\" DEFAULT VALUES");
+    c.run("GRANT SELECT ON \"nusadb_temp_2.t\" TO ub");
+    c.run("COMMENT ON TABLE \"nusadb_temp_2.t\" IS 'see nusadb_temp_7.plain'");
+    c.run("CREATE SEQUENCE app.\"nusadb_temp_6.s\"");
+    assert_eq!(c.int("SELECT nextval('app.nusadb_temp_6.s')"), 1);
+    c.run("CREATE TABLE app.\"nusadb_temp_3.x\" (id SERIAL, v INT DEFAULT 4)");
+    c.run("INSERT INTO app.\"nusadb_temp_3.x\" DEFAULT VALUES");
+}
+
+/// Every user object [`make_lookalikes`] made is there and works as before.
+fn check_lookalikes(c: &mut Conn<'_>) {
+    assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 3);
+    assert_eq!(c.int("SELECT nextval('app.nusadb_temp_6.s')"), 2);
+    c.run("INSERT INTO \"nusadb_temp_2.t\" DEFAULT VALUES");
+    assert_eq!(
+        c.int("SELECT sum(id * 10 + d) FROM \"nusadb_temp_2.t\""),
+        17 + 27
+    );
+    c.run("INSERT INTO app.\"nusadb_temp_3.x\" DEFAULT VALUES");
+    assert_eq!(
+        c.int("SELECT sum(id * 10 + v) FROM app.\"nusadb_temp_3.x\""),
+        14 + 24
+    );
+    assert_eq!(
+        c.int(
+            "SELECT count(*) FROM nusadb_owners WHERE object IN ('nusadb_temp_5.s', \
+             'public.nusadb_temp_2.t', 'nusadb_temp_2.t_id_seq', 'app.nusadb_temp_6.s', \
+             'app.nusadb_temp_3.x', 'app.nusadb_temp_3.x_id_seq')"
+        ),
+        6
+    );
+    assert_eq!(
+        c.int("SELECT count(*) FROM nusadb_privileges WHERE grantee = 'ub'"),
+        2
+    );
+    assert_eq!(c.int("SELECT count(*) FROM nusadb_comments"), 2);
+}
+
+/// A restart, after a clean stop or a crash, never removes a user object, whatever its name: the
+/// entries cleared at open are only those of temporary schemas recorded as sessions' own.
+#[test]
+fn objects_named_like_a_temporary_schema_survive_a_restart() {
+    for checkpoint in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("btree.wal");
+        {
+            let engine = BtreeEngine::open(&path).unwrap();
+            let mut c = Conn::new(&engine);
+            make_lookalikes(&mut c);
+            if checkpoint {
+                engine.checkpoint().unwrap();
+            }
+        }
+        let engine = BtreeEngine::open(&path).unwrap();
+        purge(&engine);
+        let mut c = Conn::new(&engine);
+        check_lookalikes(&mut c);
+        drop(c);
+        drop(engine);
+        // A second open finds the same.
+        let engine = BtreeEngine::open(&path).unwrap();
+        purge(&engine);
+        let mut c = Conn::new(&engine);
+        assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 4);
+    }
+}
+
+/// The number a session's temporary schema `nusadb_temp_<n>` is named after.
+fn temp_number(schema: &str) -> u64 {
+    schema
+        .strip_prefix(nusadb_sql::TEMP_SCHEMA_PREFIX)
+        .and_then(|n| n.parse().ok())
+        .unwrap()
+}
+
+/// When an object of the default schema is named under a dead session's temporary schema, what the
+/// session left is kept rather than told apart from it by name, and no later session is given the
+/// schema's name.
+#[test]
+fn a_dead_sessions_entries_beside_a_default_schema_namesake_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    let schema = {
+        let engine = BtreeEngine::open(&path).unwrap();
+        let mut c = Conn::new(&engine);
+        // The session pins its context, its temporary schema among it, with a first statement.
+        c.run("SELECT 1");
+        c.run("CREATE TEMP TABLE secret (id SERIAL, v TEXT DEFAULT 'x')");
+        c.run("INSERT INTO secret DEFAULT VALUES");
+        let schema = c.session.temp_schema_name();
+        c.run(&format!("CREATE SEQUENCE \"{schema}.s\""));
+        assert_eq!(c.int(&format!("SELECT nextval('\"{schema}.s\"')")), 1);
+        schema
+    };
+    let engine = BtreeEngine::open(&path).unwrap();
+    let found = purge(&engine);
+    assert_eq!(
+        found.kept,
+        vec![(schema.clone(), vec![format!("{schema}.s")])]
+    );
+    assert!(
+        found.cleared.is_empty() && found.unrecorded.is_empty(),
+        "{found:?}"
+    );
+    let mut c = Conn::new(&engine);
+    assert_eq!(c.int(&format!("SELECT nextval('\"{schema}.s\"')")), 2);
+    assert!(!left_in_catalogs(&mut c, &schema).is_empty());
+    assert_ne!(
+        nusadb_sql::session_temp_schema_name(&engine, temp_number(&schema)),
+        schema
+    );
+}
+
+/// Entries for a schema that is gone, with no record that it was a session's temporary schema
+/// (what an earlier release's sessions left when its process stopped), are kept, and no later
+/// session is given the schema's name.
+#[test]
+fn unrecorded_entries_of_a_gone_schema_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    let schema = {
+        let engine = BtreeEngine::open(&path).unwrap();
+        let mut c = Conn::new(&engine);
+        // The session pins its context, its temporary schema among it, with a first statement.
+        c.run("SELECT 1");
+        c.run("CREATE TEMP TABLE secret (id SERIAL, v INT)");
+        c.run("INSERT INTO secret (v) VALUES (1)");
+        c.run("COMMENT ON TABLE secret IS 'left'");
+        // As an earlier release, which recorded no temporary schema.
+        c.run("DELETE FROM nusadb_temp_schemas");
+        c.session.temp_schema_name()
+    };
+    let engine = BtreeEngine::open(&path).unwrap();
+    let found = purge(&engine);
+    assert_eq!(found.unrecorded, std::slice::from_ref(&schema));
+    assert!(
+        found.cleared.is_empty() && found.kept.is_empty(),
+        "{found:?}"
+    );
+    let mut c = Conn::new(&engine);
+    let left = left_in_catalogs(&mut c, &schema);
+    assert!(
+        left.iter().any(|row| row.starts_with("nusadb_owners")),
+        "{left:?}"
+    );
+    assert!(
+        engine
+            .lookup_sequence(&format!("{schema}.secret_id_seq"))
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        nusadb_sql::session_temp_schema_name(&engine, temp_number(&schema)),
+        schema
     );
 }

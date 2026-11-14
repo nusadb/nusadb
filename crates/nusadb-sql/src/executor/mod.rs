@@ -185,6 +185,7 @@ mod spill_grouping;
 mod spill_setop;
 mod spill_sort;
 mod spill_window;
+mod temp_leftovers;
 mod trigger;
 mod unique_index;
 // Spill-to-disk subsystem: a bounded memory budget, then temp-file runs for the operators that
@@ -196,12 +197,13 @@ use agg::*;
 use ddl::*;
 pub use ddl::{
     OrphanedSchemaObject, drop_schema_cascade, drop_temp_schema, orphaned_schema_objects,
-    purge_dead_temporary_schemas, reserved_prefix_schemas, session_temp_schema_name,
+    reserved_prefix_schemas, session_temp_schema_name,
 };
 use dml::*;
 use join::*;
 use ops::*;
 use scan::*;
+pub use temp_leftovers::{DeadTemporarySchemas, purge_dead_temporary_schemas};
 
 pub use function::lookup_function_definition;
 pub use ops::{

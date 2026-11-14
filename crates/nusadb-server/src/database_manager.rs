@@ -2331,12 +2331,32 @@ fn purge_dead_temporary_schemas(engine: &BtreeEngine, db: &str) {
         },
     };
     match nusadb_sql::purge_dead_temporary_schemas(engine, &sequences) {
-        Ok(cleared) => {
-            for schema in cleared {
+        Ok(found) => {
+            for schema in &found.cleared {
                 tracing::info!(
                     db,
                     "cleared the catalog entries the temporary schema {schema} of a session that \
                      ended with the previous server process left behind"
+                );
+            }
+            for (schema, objects) in &found.kept {
+                tracing::warn!(
+                    db,
+                    "kept the catalog entries the temporary schema {schema} of a session that \
+                     ended with the previous server process left behind, because objects of the \
+                     default schema are named under it: {}; no session is given this name for its \
+                     temporary schema",
+                    objects.join(", ")
+                );
+            }
+            for schema in &found.unrecorded {
+                tracing::info!(
+                    db,
+                    "the catalogs keep entries for objects of {schema}, a schema that does not \
+                     exist and that this release did not record as a session's temporary schema \
+                     (an earlier release's session that ended when its server process stopped \
+                     leaves such entries); they are kept, and no session is given this name for \
+                     its temporary schema"
                 );
             }
         },
@@ -2428,8 +2448,9 @@ fn note_orphaned_schema_objects(engine: &BtreeEngine, db: &str) {
                 tracing::warn!(
                     db,
                     "{kind} {name} is filed under a schema that no longer exists (left by DROP \
-                     SCHEMA ... CASCADE in an earlier release); unless it is a {kind} named \
-                     \"{name}\" on purpose, remove it with DROP {kind} {name}"
+                     SCHEMA ... CASCADE, or by a session's temporary table when the server process \
+                     stopped, in an earlier release); unless it is a {kind} named \"{name}\" on \
+                     purpose, remove it with DROP {kind} {name}"
                 );
             }
         },

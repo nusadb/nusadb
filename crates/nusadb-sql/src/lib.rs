@@ -61,9 +61,9 @@ pub use batch::{
 };
 pub use error::{Error, INTERNAL_ERROR};
 pub use executor::{
-    AmbiguousDefault, ColumnShape, CursorStore, DefaultRepair, ExecutionResult,
-    OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session, SettledSequences,
-    SettledViews, SpillConfig, StreamOutcome, auto_analyze_stale_tables,
+    AmbiguousDefault, ColumnShape, CursorStore, DeadTemporarySchemas, DefaultRepair,
+    ExecutionResult, OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session,
+    SettledSequences, SettledViews, SpillConfig, StreamOutcome, auto_analyze_stale_tables,
     canonicalize_client_min_messages, canonicalize_timezone_setting, catalog_approx_row_count,
     catalog_approx_row_count_in, catalog_list_indexes, catalog_list_indexes_in,
     catalog_table_stats, catalog_table_stats_in, check_settable_parameter, copy_column_count_in,

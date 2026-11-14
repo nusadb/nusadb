@@ -1129,9 +1129,19 @@ use a permanent table, or temporary tables on both sides.
 When the server stops without ending its sessions (a crash, `SIGKILL`), the catalog entries kept
 for their temporary tables (owners and grants, comments, column defaults and the sequences of their
 `SERIAL` columns, vector index declarations, triggers and the like) are cleared the next time the
-database opens, and each temporary schema cleared is logged at `INFO`. Earlier releases kept them, so a
-later session given the same temporary schema name could continue a dead session's `SERIAL`
-counter; a directory such a release left that way is cleared the same way on its first open.
+database opens, and each temporary schema cleared is logged at `INFO`. A session records its
+temporary schema when it makes it, and only what is filed under a recorded schema is cleared; a
+restart never removes a user's object, whatever its name. Two cases are left as they are, and no
+later session is given the schema's name, so none finds what is left there:
+
+- A table, view or sequence of the default schema is named like an object of that temporary schema
+  (`"nusadb_temp_5.s"`). The server logs a `WARN` naming the schema and those objects.
+- The entries were left by an earlier release, which recorded no temporary schema. The server logs
+  an `INFO` line naming the schema each time the database opens. A sequence among them is also
+  named in a `WARN` line, with the `DROP SEQUENCE` that removes it.
+
+Earlier releases cleared nothing, so a later session given the same temporary schema name could
+continue a dead session's `SERIAL` counter or find its triggers.
 
 **Sequences and schemas.** `information_schema.sequences` and `information_schema.views` report
 each object under the schema it was created in and its name there; earlier releases reported every
