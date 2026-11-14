@@ -718,3 +718,28 @@ async fn a_sequence_a_column_draws_from_is_dropped_only_with_its_table() {
     ok(&mut db.root, "CREATE SEQUENCE free").await;
     ok(&mut db.root, "DROP SEQUENCE free").await;
 }
+
+/// Names starting with `nusadb_` are kept for the system: only a superuser may create a sequence so
+/// named, as with a table. One that exists stays usable by the roles granted it.
+#[tokio::test]
+async fn only_a_superuser_creates_a_sequence_under_the_reserved_prefix() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SEQUENCE nusadb_s",
+        "CREATE SEQUENCE \"nusadb_temp_5.s\"",
+        "CREATE SEQUENCE IF NOT EXISTS nusadb_s",
+    ] {
+        refused(&mut db.owner, sql, DENIED).await;
+    }
+    ok(&mut db.owner, "CREATE SEQUENCE plain_s").await;
+    ok(&mut db.root, "CREATE SEQUENCE \"nusadb_temp_5.s\"").await;
+    ok(
+        &mut db.root,
+        "GRANT USAGE ON SEQUENCE \"nusadb_temp_5.s\" TO owner",
+    )
+    .await;
+    assert_eq!(
+        one(&mut db.owner, "SELECT nextval('\"nusadb_temp_5.s\"')").await,
+        "1"
+    );
+}

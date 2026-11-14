@@ -2742,8 +2742,8 @@ param_names, body, language, return_type)`, `nusadb_matviews (name, def)`,
 `nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
 `nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
 `information_schema`. The `nusadb_` prefix is reserved for any other role in the names of tables,
-views and indexes too, including the index of a primary key, unique or exclusion constraint: such a
-name is refused with `42501`. Two are views every role may read: `nusadb_databases`, and
+views, sequences and indexes too, including the index of a primary key, unique or exclusion
+constraint: creating one so named is refused with `42501`. Two are views every role may read: `nusadb_databases`, and
 `nusadb_prepared_xacts`, which shows a superuser every prepared transaction of the database and
 any other role its own. A catalog that has never been written to may not exist yet, in which case
 selecting from it reports `42P01`.

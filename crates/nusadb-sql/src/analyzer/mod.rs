@@ -1125,6 +1125,10 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             // key (`dev.s`) — the same scheme a SERIAL column's auto-sequence in a non-public schema
             // already uses. A `public` sequence keeps its bare name (unchanged). An unqualified name
             // resolves through the session's current schema.
+            // Names under the reserved prefix are the system's, as for a table: a sequence of the
+            // default schema is filed under its bare name, which a catalog or a temporary schema's
+            // key could share. One that exists stays usable; only creating one is refused.
+            enforce_system_catalog(&cs.name, catalog)?;
             let schema = cs
                 .schema
                 .clone()

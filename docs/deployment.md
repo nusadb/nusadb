@@ -1117,6 +1117,10 @@ again. When a session of those releases ends, it drops the schema named `nusadb_
 own session number, with everything in it, whether a session made that schema or a user did. Move
 the tables out first, as above, if the directory may ever go back to an earlier release.
 
+**Sequences named under `nusadb_`.** Earlier releases let any role allowed to create in a schema
+create a sequence named `nusadb_...`. Only a superuser may now (`42501` for any other role), as for
+a table or a view. A sequence that exists keeps working for every role granted it.
+
 **Temporary tables of other sessions.** Earlier releases let a second session of the same role, or a
 superuser, read and change another session's temporary tables by naming its `nusadb_temp_<n>`
 schema. This release refuses that; a superuser may still drop or rename them, grant or comment on
