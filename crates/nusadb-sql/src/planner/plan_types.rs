@@ -1196,6 +1196,9 @@ pub struct DropViewPlan {
     /// The kind the statement names: `Some(true)` for `DROP MATERIALIZED VIEW`, `Some(false)` for
     /// `DROP VIEW`, `None` for a drop that follows a dependency and takes either.
     pub materialized: Option<bool>,
+    /// `CASCADE`: the materialized views that read the view are dropped with it; without it they
+    /// refuse the drop.
+    pub cascade: bool,
 }
 
 /// `CREATE [OR REPLACE] TRIGGER ...` — a validated trigger ready to persist.
@@ -1724,6 +1727,8 @@ pub enum AlterTablePlan {
         /// The table's bare name before the rename, for the catalogs keyed by `(schema, name)`
         /// whose rows travel with the table.
         old: String,
+        /// Written `ALTER MATERIALIZED VIEW`: the relation must be a materialized view.
+        materialized: bool,
     },
 }
 

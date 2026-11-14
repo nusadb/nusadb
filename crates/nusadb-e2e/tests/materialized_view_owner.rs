@@ -80,9 +80,11 @@ async fn a_refresh_reads_the_tables_the_view_was_created_over() {
         );
     }
 
-    // Dropped and made again under its name, the table is another table.
+    // Dropped (by an earlier release, as the views hold up a drop here) and made again under its
+    // name, the table is another table.
     let root = &mut db.root;
-    ok(root, "DROP TABLE acct").await;
+    refused(root, "DROP TABLE acct", "2BP01").await;
+    drop_as_an_earlier_release(root, "DROP TABLE acct", "acct").await;
     ok(root, "CREATE TABLE acct (n TEXT)").await;
     ok(root, "INSERT INTO acct VALUES ('new')").await;
     ok(root, "GRANT SELECT ON acct TO owner").await;
@@ -109,17 +111,75 @@ async fn a_refresh_reads_the_tables_the_view_was_created_over() {
     assert_eq!(list(&mut db.owner, "SELECT n FROM m").await, "new");
 }
 
-/// Dropping a table a view reads is not held up, for a materialized view as for a plain one.
+/// A table, view or materialized view that a materialized view reads is not dropped while it does
+/// (`2BP01`), so no relation of its name made afterwards is read by the next `REFRESH` in its
+/// place. `CASCADE` drops the materialized views that read it, and those that read them in turn;
+/// so does `DROP SCHEMA ... CASCADE` for the relations of the schema, and the drop of a partitioned
+/// table for its partitions. A plain view reads by name, and does not hold up a drop.
 #[tokio::test]
-async fn dropping_a_table_a_view_reads_is_not_held_up() {
+async fn a_relation_a_materialized_view_reads_is_dropped_only_with_it() {
     let mut db = Db::new().await;
     let root = &mut db.root;
-    ok(root, "CREATE TABLE t (x INT)").await;
-    ok(root, "CREATE VIEW v AS SELECT x FROM t").await;
-    ok(root, "CREATE MATERIALIZED VIEW m AS SELECT x FROM t").await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE app.s (x INT)",
+        "CREATE VIEW v AS SELECT x FROM t",
+        "CREATE VIEW pv AS SELECT x FROM t",
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM v",
+        "CREATE MATERIALIZED VIEW mm AS SELECT x FROM m",
+        "CREATE MATERIALIZED VIEW ms AS SELECT x FROM app.s",
+        "CREATE TABLE p (k INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE MATERIALIZED VIEW mp AS SELECT k FROM p1",
+    ] {
+        ok(root, sql).await;
+    }
+    for sql in [
+        "DROP TABLE t",
+        "DROP VIEW v",
+        "DROP MATERIALIZED VIEW m",
+        "DROP TABLE app.s",
+        "DROP TABLE p1",
+        "DROP TABLE p",
+    ] {
+        refused(root, sql, "2BP01").await;
+    }
+    ok(root, "REFRESH MATERIALIZED VIEW mm").await;
+    assert_eq!(list(root, "SELECT x FROM mm").await, "1");
+
+    ok(root, "DROP MATERIALIZED VIEW m CASCADE").await;
+    for gone in ["m", "mm"] {
+        refused(root, &format!("SELECT * FROM {gone}"), "42P01").await;
+    }
+    // Nothing reads them now but a plain view.
+    ok(root, "DROP VIEW v").await;
     ok(root, "DROP TABLE t").await;
-    refused(root, "SELECT * FROM v", "42P01").await;
-    ok(root, "SELECT * FROM m").await;
+    refused(root, "SELECT * FROM pv", "42P01").await;
+    ok(root, "DROP SCHEMA app CASCADE").await;
+    refused(root, "SELECT * FROM ms", "42P01").await;
+    ok(root, "DROP TABLE p CASCADE").await;
+    refused(root, "SELECT * FROM mp", "42P01").await;
+
+    for sql in [
+        "CREATE TABLE t2 (x INT)",
+        "CREATE VIEW w AS SELECT x FROM t2",
+        "CREATE MATERIALIZED VIEW mw AS SELECT x FROM w",
+        "CREATE MATERIALIZED VIEW mt AS SELECT x FROM t2",
+        "DROP VIEW w CASCADE",
+    ] {
+        ok(root, sql).await;
+    }
+    refused(root, "SELECT * FROM mw", "42P01").await;
+    ok(root, "SELECT * FROM mt").await;
+    refused(root, "DROP TABLE t2 RESTRICT", "2BP01").await;
+    ok(root, "DROP TABLE t2 CASCADE").await;
+    refused(root, "SELECT * FROM mt", "42P01").await;
+    assert_eq!(
+        one(root, "SELECT count(*) FROM nusadb_matview_tables").await,
+        "0"
+    );
 }
 
 /// A refresh runs on behalf of the view's owner: `CURRENT_USER` is the owner, and so are the
@@ -461,8 +521,8 @@ async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
 
 /// A refresh reads the views the body named when it was created, as it reads its tables: a view or
 /// a table of the same name created later in a schema earlier on the creator's `search_path` is not
-/// read in its place. A view replaced with `CREATE OR REPLACE VIEW` is the same view; a dropped one
-/// is gone.
+/// read in its place. A view replaced with `CREATE OR REPLACE VIEW` is the same view; one an earlier
+/// release dropped is gone.
 #[tokio::test]
 async fn a_refresh_reads_the_views_the_view_was_created_over() {
     let mut db = Db::new().await;
@@ -524,8 +584,10 @@ async fn a_refresh_reads_the_views_the_view_was_created_over() {
     ok(&mut db.owner, "REFRESH MATERIALIZED VIEW m2").await;
     assert_eq!(list(&mut db.owner, "SELECT n FROM m2").await, "real!");
 
-    // Dropped, it is gone, even with another of its name on the path.
-    ok(&mut db.root, "DROP VIEW vb").await;
+    // Dropped (by an earlier release, as the view holds up a drop here), it is gone, even with
+    // another of its name on the path.
+    refused(&mut db.root, "DROP VIEW vb", "2BP01").await;
+    drop_as_an_earlier_release(&mut db.root, "DROP VIEW vb", "vb").await;
     let (code, message) = refusal(&mut db.owner, "REFRESH MATERIALIZED VIEW m5").await;
     assert_eq!(code, "42P01", "{message}");
     assert!(
@@ -536,7 +598,8 @@ async fn a_refresh_reads_the_views_the_view_was_created_over() {
 }
 
 /// A materialized view over another one keeps refreshing after the other is replaced with `CREATE
-/// OR REPLACE`, which keeps it the same view. One dropped and created again is another.
+/// OR REPLACE`, which keeps it the same view. One an earlier release dropped and this one created
+/// again is another.
 #[tokio::test]
 async fn a_view_over_a_replaced_materialized_view_refreshes() {
     let mut db = Db::new().await;
@@ -560,7 +623,8 @@ async fn a_view_over_a_replaced_materialized_view_refreshes() {
     ok(root, "REFRESH MATERIALIZED VIEW mm").await;
     assert_eq!(list(root, "SELECT x FROM mm").await, "21");
 
-    ok(root, "DROP MATERIALIZED VIEW m0").await;
+    refused(root, "DROP MATERIALIZED VIEW m0", "2BP01").await;
+    drop_as_an_earlier_release(root, "DROP MATERIALIZED VIEW m0", "m0").await;
     ok(root, "CREATE MATERIALIZED VIEW m0 AS SELECT x FROM t").await;
     let (code, message) = refusal(root, "REFRESH MATERIALIZED VIEW mm").await;
     assert_eq!(code, "42P01", "{message}");
@@ -569,6 +633,21 @@ async fn a_view_over_a_replaced_materialized_view_refreshes() {
         "{message}"
     );
     assert_eq!(list(root, "SELECT x FROM mm").await, "21");
+}
+
+/// Run `drop` as an earlier release did, which knew nothing of what materialized views read: the
+/// rows that record views as reading `name` are left in place, and nothing holds up the drop.
+async fn drop_as_an_earlier_release(root: &mut Conn, drop: &str, name: &str) {
+    let rows = format!("FROM nusadb_matview_tables WHERE name = '{name}' AND view_id <> table_id");
+    ok(root, &format!("CREATE TABLE kept_rows AS SELECT * {rows}")).await;
+    ok(root, &format!("DELETE {rows}")).await;
+    ok(root, drop).await;
+    ok(
+        root,
+        "INSERT INTO nusadb_matview_tables SELECT * FROM kept_rows",
+    )
+    .await;
+    ok(root, "DROP TABLE kept_rows").await;
 }
 
 /// Forget what was recorded for the materialized view `view`, as for one an earlier release made.
@@ -732,4 +811,56 @@ async fn a_body_that_reads_the_acting_role_is_not_maintained_row_by_row() {
         )
         .await;
     }
+}
+
+/// A materialized view renamed with `ALTER MATERIALIZED VIEW ... RENAME TO`, or with `ALTER TABLE`,
+/// keeps its definition, its incremental maintenance and the record of what it reads: it refreshes
+/// under its new name from the same tables, also once the database has opened again.
+/// `ALTER MATERIALIZED VIEW` refuses a name that is not a materialized view's.
+#[tokio::test]
+async fn a_renamed_materialized_view_keeps_what_it_reads() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (n TEXT)",
+        "INSERT INTO app.t VALUES ('real')",
+        "SET search_path = app, public",
+        "CREATE MATERIALIZED VIEW mv AS SELECT n FROM t",
+        "CREATE MATERIALIZED VIEW mw WITH (incremental = true) AS SELECT n FROM t",
+        "RESET search_path",
+        "ALTER MATERIALIZED VIEW mv RENAME TO mv2",
+        "ALTER TABLE mw RENAME TO mw2",
+    ] {
+        ok(root, sql).await;
+    }
+    refused(root, "ALTER MATERIALIZED VIEW app.t RENAME TO x", "42809").await;
+    refused(root, "REFRESH MATERIALIZED VIEW mv", "42P01").await;
+    ok(
+        root,
+        "ALTER MATERIALIZED VIEW IF EXISTS nothing RENAME TO x",
+    )
+    .await;
+
+    // As the database opens.
+    assert_eq!(
+        nusadb_sql::settle_materialized_views(&*db.engine).unwrap(),
+        nusadb_sql::SettledMatviews::default()
+    );
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (n TEXT)").await;
+    ok(root, "INSERT INTO t VALUES ('other')").await;
+    ok(root, "REFRESH MATERIALIZED VIEW mv2").await;
+    assert_eq!(list(root, "SELECT n FROM mv2").await, "real");
+    ok(root, "INSERT INTO app.t VALUES ('more')").await;
+    assert_eq!(
+        list(root, "SELECT n FROM mw2 ORDER BY n").await,
+        "more,real"
+    );
+    ok(root, "REFRESH MATERIALIZED VIEW mw2").await;
+    assert_eq!(
+        list(root, "SELECT n FROM mw2 ORDER BY n").await,
+        "more,real"
+    );
+    refused(root, "DROP TABLE app.t", "2BP01").await;
 }

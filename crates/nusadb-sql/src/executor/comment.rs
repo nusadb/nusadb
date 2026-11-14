@@ -954,6 +954,22 @@ fn known_kind(kind: &str) -> Option<&'static str> {
     .find(|k| *k == kind)
 }
 
+/// The comment on the materialized view `old` travels with it to its new name `new`.
+pub(super) fn rename_matview(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    refile(
+        engine,
+        txn,
+        (nusadb_core::PUBLIC_SCHEMA, old),
+        |row| row.kind == MATERIALIZED_VIEW,
+        |key| new.clone_into(&mut key.object),
+    )
+}
+
 /// `ALTER TABLE schema.old RENAME TO new`: the table's comment and those on its columns,
 /// constraints, indexes and triggers travel with it.
 pub(super) fn rename_table(

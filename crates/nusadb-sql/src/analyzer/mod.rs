@@ -863,6 +863,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 schema: Some(schema),
                 if_exists: dv.if_exists,
                 materialized: Some(dv.materialized),
+                cascade: dv.cascade,
             }))
         },
         // CREATE TYPE ... AS ENUM: validate the labels (at least one, distinct) and persist.

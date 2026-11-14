@@ -2262,6 +2262,32 @@ fn drop_table_with(
             // independent tables that would be orphaned); `CASCADE` drops them, transitively.
             let table_key = crate::analyzer::qualified_display(&plan.schema, &plan.table);
             let children = super::inheritance::direct_children(engine, txn, &table_key)?;
+            // A materialized view reading the table, or without CASCADE one of the children the
+            // drop takes with it, refuses the drop; CASCADE drops the view first.
+            if !plan.cascade {
+                for child in &children {
+                    let (child_schema, child_name) = crate::analyzer::split_qualified(child);
+                    let child_schema = child_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+                    if let Some(found) =
+                        engine.lookup_table_as_of_in(txn, child_schema, child_name)?
+                    {
+                        super::drop_dependent_materialized_views(
+                            engine,
+                            txn,
+                            super::matview_tables::Read::Table(found.id),
+                            &format!("table \"{}\" with its table \"{child_name}\"", plan.table),
+                            false,
+                        )?;
+                    }
+                }
+            }
+            super::drop_dependent_materialized_views(
+                engine,
+                txn,
+                super::matview_tables::Read::Table(schema.id),
+                &format!("table \"{}\"", plan.table),
+                plan.cascade,
+            )?;
             if !children.is_empty() {
                 let is_partitioned_parent =
                     super::partition::parent_key_columns(engine, txn, &table_key)?.is_some();
@@ -2899,6 +2925,7 @@ fn drop_members(
                 schema: None,
                 if_exists: true,
                 materialized: None,
+                cascade: true,
             },
             engine,
             txn,
@@ -3592,12 +3619,24 @@ pub(super) fn run_alter_table(
             from,
             schema,
             old,
+            materialized,
         } => {
             let to = format!("{schema}.{name}");
+            // A materialized view's table is always the default schema's, and its definition and
+            // the records kept for it travel with it.
+            let matview = super::is_materialized_view(engine, txn, &schema, &old)?;
+            if materialized && !matview {
+                return Err(Error::WrongObjectType(format!(
+                    "\"{old}\" is not a materialized view"
+                )));
+            }
             super::require_renamed_name_free(engine, txn, &schema, &name)?;
             super::hold_renamed_table(engine, txn, table, &schema, &old)?;
             refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
+            if matview {
+                super::rename_materialized_view(engine, txn, table, &old, &name)?;
+            }
             // Ownership and grants (table- and column-level): without this the renamed table
             // reads as unowned — which resolves to the bootstrap superuser — locking its owner
             // out, and the stale rows would be inherited by whatever next takes the old name.

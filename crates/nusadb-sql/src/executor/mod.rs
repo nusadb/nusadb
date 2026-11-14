@@ -7131,6 +7131,48 @@ fn run_create_materialized_view(
     Ok(ExecutionResult::MaterializedViewCreated)
 }
 
+/// Whether the table `schema.name` is the backing table of a materialized view.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn is_materialized_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    Ok(schema == nusadb_core::PUBLIC_SCHEMA
+        && load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some())
+}
+
+/// Move what the materialized view `old`, whose backing table `table` was just renamed to `new`,
+/// keeps under its name: its definition, the `search_path` of its body, its incremental
+/// maintenance, its comment, and the record of what it reads. Its `REFRESH` then works under the
+/// new name, and the record still names the view as the database opens.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_materialized_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    for catalog in [MATVIEW_CATALOG, MATVIEW_PATH_CATALOG] {
+        if let Some(def) = load_view_def(engine, txn, catalog, old)? {
+            delete_view_def(engine, txn, catalog, old)?;
+            store_view_def(engine, txn, catalog, new, &def)?;
+        }
+    }
+    if let Some(view) = ivm::registration_of(engine, txn, old)? {
+        ivm::unregister_ivm_view(engine, txn, old)?;
+        ivm::register_ivm_view(engine, txn, new, table, &view.base)?;
+    }
+    comment::rename_matview(engine, txn, old, new)?;
+    matview_tables::rename(engine, txn, table, new)
+}
+
 /// Engine-scoped catalog of the `search_path` each materialized view's body was resolved through,
 /// when it was not the default one: `(view name, schemas joined by commas)`, in the shape of
 /// [`MATVIEW_CATALOG`]. A view with no row resolves through the default schema.
@@ -7529,8 +7571,60 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
     }
 }
 
+/// Refuse to drop `what` while a materialized view reads `relation`, as recorded when the view was
+/// created (or, for one an earlier release made, as the database opened); with `cascade`, drop
+/// those views first, each with what reads it in turn. Another relation of the name could otherwise
+/// be created and read by the next `REFRESH` in its place.
+///
+/// # Errors
+/// `2BP01` naming the views without `cascade`; what dropping them fails with.
+fn drop_dependent_materialized_views(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    relation: matview_tables::Read<'_>,
+    what: &str,
+    cascade: bool,
+) -> Result<(), Error> {
+    let dependents = matview_tables::dependents(engine, txn, relation)?;
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    if !cascade {
+        let names = dependents
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let readers = if dependents.len() == 1 {
+            format!("materialized view {names} reads it")
+        } else {
+            format!("materialized views {names} read it")
+        };
+        return Err(Error::DependentObjects(format!(
+            "cannot drop {what} because other objects depend on it: {readers}; use DROP ... \
+             CASCADE to drop them too"
+        )));
+    }
+    for name in dependents {
+        crate::notice::notice(format!("drop cascades to materialized view \"{name}\""));
+        run_drop_view(
+            &DropViewPlan {
+                name,
+                schema: None,
+                if_exists: true,
+                materialized: Some(true),
+                cascade: true,
+            },
+            engine,
+            txn,
+        )?;
+    }
+    Ok(())
+}
+
 /// `DROP [MATERIALIZED] VIEW` — drop the view's backing table and forget its definition (sqlparser
-/// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement).
+/// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement). A materialized view
+/// that reads the view refuses the drop, unless `CASCADE` drops it too.
 fn run_drop_view(
     p: &DropViewPlan,
     engine: &dyn StorageEngine,
@@ -7557,6 +7651,13 @@ fn run_drop_view(
         && p.materialized != Some(false)
         && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
     {
+        drop_dependent_materialized_views(
+            engine,
+            txn,
+            matview_tables::Read::Table(schema.id),
+            &format!("materialized view \"{}\"", p.name),
+            p.cascade,
+        )?;
         // A materialized view's backing table: drop it with its indexes, forget its definition,
         // and stop maintaining it incrementally.
         drop_backing_table(&schema, engine, txn)?;
@@ -7590,6 +7691,15 @@ fn run_drop_view(
     } else {
         None
     };
+    if view_here && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some() {
+        drop_dependent_materialized_views(
+            engine,
+            txn,
+            matview_tables::Read::View(&p.name),
+            &format!("view \"{}\"", p.name),
+            p.cascade,
+        )?;
+    }
     // No backing table — it may be a non-materialized view (catalog entry only).
     let removed = view_here && delete_view_def(engine, txn, VIEW_CATALOG, &p.name)?;
     if view_here {

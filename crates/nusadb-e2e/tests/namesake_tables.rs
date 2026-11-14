@@ -168,8 +168,10 @@ async fn a_materialized_view_keeps_the_tables_its_search_path_named() {
     assert_eq!(view_rows(root, "mvp").await, "1:1,2:2,3:3");
 }
 
-/// Dropping the base table of an incrementally maintained view stops the maintenance: the view
-/// keeps its rows, and a new table of the same name does not feed it.
+/// The view holds up the drop of its base table. Dropped where nothing records the view as
+/// reading it (a view an earlier release made, before the database recorded it), the base table
+/// takes the maintenance with it: the view keeps its rows, and a new table of the same name does
+/// not feed it.
 #[tokio::test]
 async fn a_new_table_of_a_dropped_base_name_does_not_feed_the_view() {
     let mut db = Db::new().await;
@@ -181,6 +183,8 @@ async fn a_new_table_of_a_dropped_base_name_does_not_feed_the_view() {
         "CREATE MATERIALIZED VIEW mb WITH (incremental = true) AS SELECT id, amount FROM b",
     )
     .await;
+    refused(root, "DROP TABLE b", "2BP01").await;
+    ok(root, "DELETE FROM nusadb_matview_tables").await;
     ok(root, "DROP TABLE b").await;
     // The registration goes with the table: a table id is reused after a restart, and a table of
     // the same name taking the dropped one's id must not find the view waiting for it.

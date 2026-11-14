@@ -292,6 +292,7 @@ pub(super) fn drop_column_dependents(
                         schema: None,
                         if_exists: true,
                         materialized: None,
+                        cascade: true,
                     },
                     engine,
                     txn,

@@ -1049,6 +1049,18 @@ created after the view, or a name that relations of several schemas carry, keeps
 refreshed (`55000`); the log names it at `WARN` with the name in question. Drop it and create it
 again, with the `search_path` it was meant to read through, to refresh it.
 
+**Dropping what a materialized view reads.** Earlier releases let a table, view or materialized
+view be dropped while a materialized view read it; the next `REFRESH` then failed, or read whatever
+relation took the name later. Now such a drop is refused (`2BP01`, naming the materialized views)
+unless it says `CASCADE`, which drops those materialized views too, and the ones that read them in
+turn. `DROP SCHEMA ... CASCADE` drops the materialized views that read the schema's relations. This
+holds for the views an earlier release made once the database has recorded what they read as it
+opens. An application that drops and creates again a table under a materialized view (a reload,
+say) drops the view first, or uses `CASCADE` and creates the view again afterwards.
+`ALTER MATERIALIZED VIEW ... RENAME TO` is new; a materialized view renamed with `ALTER TABLE ...
+RENAME TO`, which earlier releases accepted but left unable to refresh, now keeps refreshing under
+its new name.
+
 **Incremental maintenance that is no longer exact.** Earlier releases kept maintaining an
 incrementally maintained view after row-level security was enabled on its base table, without
 applying the policies, and after another table came to inherit from its base table, without the

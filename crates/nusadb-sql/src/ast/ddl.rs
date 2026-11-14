@@ -351,6 +351,9 @@ pub struct DropView {
     pub if_exists: bool,
     /// `DROP MATERIALIZED VIEW` rather than `DROP VIEW`.
     pub materialized: bool,
+    /// `CASCADE`: the materialized views that read the view are dropped with it. Without it
+    /// (`RESTRICT`) such a view refuses the drop.
+    pub cascade: bool,
 }
 
 /// `CREATE TYPE name AS ENUM ('a', 'b', ...)`: a user-defined enumerated type. Stored as a
@@ -936,6 +939,8 @@ pub enum AlterTableAction {
     RenameTable {
         /// The new table name.
         name: String,
+        /// Written `ALTER MATERIALIZED VIEW`: the relation must be a materialized view.
+        materialized: bool,
     },
     /// `ADD [CONSTRAINT name] <table_constraint>`.
     AddConstraint(TableConstraint),

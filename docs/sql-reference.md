@@ -1233,6 +1233,12 @@ column, its data and everything the change dropped or moved, sequences included.
 `DROP CONSTRAINT` of a constraint the table does not have is an error (`42704`); with `IF EXISTS`
 it does nothing.
 
+`ALTER MATERIALIZED VIEW [IF EXISTS] name RENAME TO new` (or `ALTER TABLE` naming the materialized
+view) renames a materialized view: its definition, incremental maintenance, comment and the record
+of the relations it reads go with it, so it refreshes under the new name from the same relations.
+`ALTER MATERIALIZED VIEW` on a name that is not a materialized view is refused (`42809`); it takes no
+other action than `RENAME TO`.
+
 `RENAME TO` keeps the table's schema and takes everything filed under the table's name with it:
 ownership and grants (table- and column-level), row-level security and its policies, triggers,
 column defaults (`DEFAULT`, `SERIAL`, `IDENTITY`, `GENERATED`) and the enum or composite type of
@@ -1438,6 +1444,8 @@ DROP VIEW big_orders;
 CREATE MATERIALIZED VIEW daily AS
   SELECT date_trunc('day', placed) AS d, count(*) AS n FROM orders GROUP BY 1;
 REFRESH MATERIALIZED VIEW daily;
+ALTER MATERIALIZED VIEW daily RENAME TO daily_orders;
+-- DROP TABLE orders is now refused (2BP01); DROP TABLE orders CASCADE drops daily_orders too
 
 CREATE SEQUENCE invoice_no START 1000 INCREMENT BY 5;
 SELECT nextval('invoice_no'), currval('invoice_no');
@@ -1548,8 +1556,14 @@ again under the name after the original was dropped, is never read in its place.
 with `CREATE OR REPLACE VIEW` is still the one read, with its new body, and so is a materialized
 view replaced with `CREATE OR REPLACE MATERIALIZED VIEW`. Other names resolve through the
 `search_path` in effect at `CREATE`, and never through the refreshing session's temporary tables.
-Dropping a table or view a materialized view reads is not held up by it, but `REFRESH` is then
-refused (`42P01`) and the view keeps its rows; drop the view and create it again. For a view an
+A table, view or materialized view that a materialized view reads, directly or through a view,
+cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
+later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
+and the ones that read them in turn (a `NOTICE` names each). So does `DROP SCHEMA ... CASCADE` for
+the relations of the schema, and `DROP TABLE` of a partitioned table, whose partitions go with it,
+only with `CASCADE` when a materialized view reads one of them. A plain view reads its relations by
+name and does not hold up their drop. A relation an earlier release dropped is not refreshed from
+(`42P01`), and the view keeps its rows; drop the view and create it again. For a view an
 earlier release created, the relations are recorded as the database opens (see the deployment
 guide), resolved through the default schema as that release's `REFRESH` resolved them, and never a
 table created after the view; one whose relations could not be told is not refreshed (`55000`)

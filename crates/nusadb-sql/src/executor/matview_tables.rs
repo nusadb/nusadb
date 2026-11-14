@@ -259,6 +259,32 @@ pub(super) fn rebind(
     Ok(())
 }
 
+/// Name the materialized view whose backing table is `view` by its new name `name` in what is
+/// recorded for it, as it is renamed.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    view: nusadb_core::TableId,
+    name: &str,
+) -> Result<(), Error> {
+    let Found::Catalog(catalog) = find(engine, txn)? else {
+        return Ok(());
+    };
+    for (tid, recorded, entry) in rows(engine, txn)? {
+        if recorded == view
+            && let Recorded::Table(table) = entry
+            && table.id == view
+        {
+            engine.delete(txn, catalog, tid)?;
+            insert(engine, txn, catalog, view, &[itself(view, name)])?;
+        }
+    }
+    Ok(())
+}
+
 /// Forget what was recorded for the materialized view whose backing table is `view`, as it is
 /// dropped.
 ///
@@ -278,6 +304,48 @@ pub(super) fn forget(
         }
     }
     Ok(())
+}
+
+/// A relation a materialized view may be recorded over.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Read<'a> {
+    /// A table, or the backing table of a materialized view, by its id.
+    Table(nusadb_core::TableId),
+    /// A plain view, by its catalog key.
+    View(&'a str),
+}
+
+/// The materialized views recorded as reading `relation`, by name, each once. A row left for a
+/// view that is gone, or whose backing table is another materialized view's now, names none.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn dependents(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    relation: Read<'_>,
+) -> Result<Vec<String>, Error> {
+    let mut views = Vec::new();
+    for (_, view, recorded) in rows(engine, txn)? {
+        let reads = match (relation, &recorded) {
+            (Read::Table(id), Recorded::Table(table)) => table.id == id && view != id,
+            (Read::View(key), Recorded::View(bound)) => bound.key() == key,
+            _ => false,
+        };
+        if reads && !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    let mut names = Vec::new();
+    for view in views {
+        if let Some(table) = engine.lookup_table_by_id_as_of(txn, view)?
+            && super::load_view_def(engine, txn, MATVIEW_CATALOG, &table.name)?.is_some()
+            && !names.contains(&table.name)
+        {
+            names.push(table.name);
+        }
+    }
+    Ok(names)
 }
 
 /// The relations a materialized view was created over.
@@ -465,14 +533,20 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
         recorded.insert(view);
         // What was recorded for a view an earlier release dropped stays behind, and the view's
         // table id can be given to another table: such rows name a view that is not the one of
-        // that id any more.
+        // that id any more. The view is found by its table's id, which a rename keeps.
         if let Recorded::Table(table) = entry
             && table.id == view
-            && engine
-                .lookup_table_as_of(txn, &table.name)?
-                .is_none_or(|found| found.id != view)
+            && !stale.contains(&view)
         {
-            stale.insert(view);
+            let live = match engine.lookup_table_by_id_as_of(txn, view)? {
+                Some(found) => {
+                    super::is_materialized_view(engine, txn, &found.schema, &found.name)?
+                },
+                None => false,
+            };
+            if !live {
+                stale.insert(view);
+            }
         }
     }
     for view in &stale {

@@ -1220,8 +1220,15 @@ pub(super) fn analyze_alter_table(
                 if_exists,
             });
         },
-        ast::AlterTableAction::RenameTable { name } => {
-            return analyze_rename_table(table.id, &table.schema, &table.name, name, catalog);
+        ast::AlterTableAction::RenameTable { name, materialized } => {
+            return analyze_rename_table(
+                table.id,
+                &table.schema,
+                &table.name,
+                name,
+                materialized,
+                catalog,
+            );
         },
         ast::AlterTableAction::AttachPartition {
             partition_schema,
@@ -1343,6 +1350,7 @@ fn analyze_rename_table(
     schema: &str,
     current_name: &str,
     name: String,
+    materialized: bool,
     catalog: &dyn Catalog,
 ) -> Result<AlterTablePlan, Error> {
     enforce_system_catalog(&name, catalog)?;
@@ -1357,6 +1365,7 @@ fn analyze_rename_table(
         schema: schema.to_owned(),
         name,
         old: current_name.to_owned(),
+        materialized,
     })
 }
 

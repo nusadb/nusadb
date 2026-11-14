@@ -1470,6 +1470,7 @@ pub(super) fn convert_alter_op(
                 table_name;
             Ok(ast::AlterTableAction::RenameTable {
                 name: object_name(&new_name)?,
+                materialized: false,
             })
         },
         Op::AddConstraint {
@@ -1796,6 +1797,7 @@ pub(super) fn convert_drop(
                     name,
                     if_exists,
                     materialized: false,
+                    cascade,
                 }))
             },
             sql::ObjectType::Schema => Ok(ast::Statement::DropSchema(ast::DropSchema {

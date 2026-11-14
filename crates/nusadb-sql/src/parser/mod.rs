@@ -687,6 +687,9 @@ pub fn parse(sql: &str) -> Result<ast::Statement, Error> {
     }
     // `DROP MATERIALIZED VIEW name` — sqlparser 0.51 rejects the MATERIALIZED keyword after DROP, so
     // recognize it ourselves (plain `DROP VIEW` still goes through the generic parser).
+    if let Some(result) = recognize_rename_matview(sql) {
+        return result;
+    }
     if let Some(result) = recognize_drop_matview(sql) {
         return result;
     }
@@ -2951,6 +2954,46 @@ fn recognize_refresh(sql: &str) -> Option<Result<ast::Statement, Error>> {
     Some(Ok(ast::Statement::RefreshMaterializedView(name)))
 }
 
+/// Recognize `ALTER MATERIALIZED VIEW [IF EXISTS] <name> RENAME TO <new>`, which the generic parser
+/// does not take. A materialized view's backing store is a table of the default schema, so this is
+/// the table rename of [`ast::AlterTableAction::RenameTable`], marked as naming a materialized view.
+/// Any other `ALTER MATERIALIZED VIEW` action is refused as unsupported; any other statement falls
+/// through (`None`).
+fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
+    let trimmed = sql.trim();
+    if !starts_with_three(trimmed, "alter", "materialized", "view") {
+        return None;
+    }
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let parsed = (|| {
+        let mut parser = Parser::new(&dialect)
+            .try_with_sql(trimmed)
+            .map_err(syntax)?;
+        parser
+            .expect_keywords(&[Keyword::ALTER, Keyword::MATERIALIZED, Keyword::VIEW])
+            .map_err(syntax)?;
+        let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        let object = parser.parse_object_name(false).map_err(syntax)?;
+        if !parser.parse_keywords(&[Keyword::RENAME, Keyword::TO]) {
+            return unsupported("ALTER MATERIALIZED VIEW supports only RENAME TO");
+        }
+        let new_name = parser.parse_object_name(false).map_err(syntax)?;
+        expect_statement_end(&mut parser)?;
+        let (schema, name) = table_ref_name(&object)?;
+        Ok(ast::Statement::AlterTable(ast::AlterTable {
+            schema,
+            name,
+            if_exists,
+            action: ast::AlterTableAction::RenameTable {
+                name: object_name(&new_name)?,
+                materialized: true,
+            },
+        }))
+    })();
+    Some(parsed)
+}
+
 /// Recognize `DROP MATERIALIZED VIEW [IF EXISTS] <name>` — sqlparser 0.51 has no `MATERIALIZED`
 /// object kind, so it rejects this spelling after `DROP`. A materialized view's backing store is an
 /// ordinary table, so this routes to the same [`ast::DropView`] the generic `DROP VIEW` produces.
@@ -2989,6 +3032,10 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
         if parser.consume_token(&Token::Comma) {
             return unsupported("DROP MATERIALIZED VIEW requires a single view name");
         }
+        let cascade = parser.parse_keyword(Keyword::CASCADE);
+        if !cascade {
+            let _ = parser.parse_keyword(Keyword::RESTRICT);
+        }
         expect_statement_end(&mut parser)?;
         let (schema, name) = table_ref_name(&object)?;
         Ok(ast::Statement::DropView(ast::DropView {
@@ -2996,6 +3043,7 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
             name,
             if_exists,
             materialized: true,
+            cascade,
         }))
     })();
     Some(parsed)
@@ -6145,17 +6193,18 @@ pub(super) fn convert_statement(stmt: sql::Statement) -> Result<ast::Statement, 
             // temporary tables), so honor them honestly by rejecting rather than silently running a
             // plain DROP. RESTRICT is the default no-cascade behavior, accepted as-is.
             // CASCADE drops a schema's member tables or, on a table, the FOREIGN KEYs on
-            // other tables that reference it; other object kinds track no
-            // dependencies, so CASCADE stays rejected there.
+            // other tables that reference it; on a table or a view, the materialized views that
+            // read it. Other object kinds track no dependencies, so CASCADE stays rejected there.
             if cascade
                 && !matches!(
                     object_type,
-                    sql::ObjectType::Schema | sql::ObjectType::Table
+                    sql::ObjectType::Schema | sql::ObjectType::Table | sql::ObjectType::View
                 )
             {
                 return unsupported(
                     "DROP ... CASCADE is not supported for this object kind (NusaDB tracks no \
-                     object dependencies; CASCADE applies to DROP SCHEMA and DROP TABLE)",
+                     object dependencies; CASCADE applies to DROP SCHEMA, DROP TABLE and DROP \
+                     VIEW)",
                 );
             }
             if purge {
