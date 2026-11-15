@@ -1149,3 +1149,64 @@ async fn a_creation_and_a_drop_of_what_it_reads_never_both_commit() {
     ok(root, "CREATE MATERIALIZED VIEW m AS SELECT x FROM v").await;
     assert_eq!(list(root, "SELECT x FROM m").await, "666");
 }
+
+/// `ALTER MATERIALIZED VIEW` refuses a name that holds another kind of relation with `42809`, as
+/// it does a table's, whether or not `IF EXISTS` is written; a name that holds nothing is `42P01`,
+/// or with `IF EXISTS` a notice.
+#[tokio::test]
+async fn altering_a_materialized_view_refuses_another_kind_of_relation() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE t (a INT)",
+        "CREATE VIEW pv AS SELECT a FROM t",
+        "CREATE VIEW app.av AS SELECT a FROM t",
+        "CREATE SEQUENCE sq",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+    ] {
+        ok(root, sql).await;
+    }
+    for name in ["pv", "app.av", "sq", "t", "app.t2"] {
+        if name == "app.t2" {
+            ok(root, "CREATE TABLE app.t2 (a INT)").await;
+        }
+        for form in [
+            format!("ALTER MATERIALIZED VIEW {name} RENAME TO x"),
+            format!("ALTER MATERIALIZED VIEW IF EXISTS {name} RENAME TO x"),
+            format!("ALTER MATERIALIZED VIEW {name} OWNER TO alice"),
+            format!("ALTER MATERIALIZED VIEW IF EXISTS {name} OWNER TO alice"),
+        ] {
+            refused(root, &form, "42809").await;
+        }
+    }
+    refused(root, "ALTER MATERIALIZED VIEW nothing RENAME TO x", "42P01").await;
+    refused(
+        root,
+        "ALTER MATERIALIZED VIEW nothing OWNER TO alice",
+        "42P01",
+    )
+    .await;
+    ok(
+        root,
+        "ALTER MATERIALIZED VIEW IF EXISTS nothing RENAME TO x",
+    )
+    .await;
+    ok(
+        root,
+        "ALTER MATERIALIZED VIEW IF EXISTS nothing OWNER TO alice",
+    )
+    .await;
+    ok(root, "ALTER MATERIALIZED VIEW mv OWNER TO alice").await;
+    ok(root, "ALTER MATERIALIZED VIEW mv RENAME TO mv2").await;
+    ok(root, "SELECT * FROM pv").await;
+    ok(root, "SELECT nextval('sq')").await;
+    assert_eq!(
+        list(
+            root,
+            "SELECT name FROM nusadb_matview_tables WHERE view_id = table_id"
+        )
+        .await,
+        "mv2"
+    );
+}

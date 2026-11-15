@@ -3441,6 +3441,26 @@ pub(super) fn run_alter_table(
             crate::notice::raise(crate::notice::Severity::Notice, code, message);
             return Ok(ExecutionResult::Altered);
         },
+        AlterTablePlan::RenameMissingMaterializedView {
+            schema,
+            name,
+            if_exists,
+        } => {
+            // A materialized view is always the default schema's; any other relation of the name
+            // is the wrong kind of object, whether or not `IF EXISTS` was written.
+            let (schema, bare) = super::ownership::relation_in(&schema, &name);
+            if super::relation_named(engine, txn, schema, bare)?.is_some() {
+                return Err(Error::WrongObjectType(format!(
+                    "\"{name}\" is not a materialized view"
+                )));
+            }
+            skip_missing(if_exists, &format!("relation \"{name}\""), || {
+                Error::TableNotFound {
+                    name: crate::analyzer::qualified_display(schema, bare),
+                }
+            })?;
+            return Ok(ExecutionResult::Altered);
+        },
         // The column first, then its constraints, each validating the rows (with the column's
         // DEFAULT backfilled). An error leaves nothing of the statement: the column goes with it.
         AlterTablePlan::AddColumnWithConstraints { add, constraints } => {

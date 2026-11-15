@@ -997,6 +997,21 @@ pub(super) fn analyze_alter_table(
     // used in error messages and as the auto-name base for generated constraints.
     let display = super::qualified_display_opt(at.schema.as_deref(), &at.name);
     let Some(table) = super::lookup_table_ref(at.schema.as_deref(), &at.name, catalog)? else {
+        if matches!(
+            at.action,
+            ast::AlterTableAction::RenameTable {
+                materialized: true,
+                ..
+            }
+        ) {
+            return Ok(AlterTablePlan::RenameMissingMaterializedView {
+                schema: at
+                    .schema
+                    .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned()),
+                name: at.name,
+                if_exists: at.if_exists,
+            });
+        }
         if at.if_exists {
             return Ok(AlterTablePlan::Noop {
                 code: crate::notice::SUCCESSFUL_COMPLETION,

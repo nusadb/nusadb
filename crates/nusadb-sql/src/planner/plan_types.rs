@@ -1586,6 +1586,17 @@ pub enum AlterTablePlan {
         /// The notice's text.
         message: String,
     },
+    /// `ALTER MATERIALIZED VIEW name RENAME TO ...` where no table holds `name`: the name may still
+    /// hold another relation (a view or a sequence), which the executor refuses with `42809`, `IF
+    /// EXISTS` or not. Otherwise the name holds nothing: `42P01`, or with `if_exists` a notice.
+    RenameMissingMaterializedView {
+        /// The schema the name was resolved in.
+        schema: String,
+        /// The name, as the statement wrote it.
+        name: String,
+        /// `IF EXISTS`.
+        if_exists: bool,
+    },
     /// `ADD COLUMN` with constraints of its own: the column is added (`add`), then each constraint
     /// (`AddCheck` / `AddForeignKey` / `AddUniqueConstraint`, analyzed against the table with the
     /// new column), all in the same statement, so a constraint the existing rows break leaves no
