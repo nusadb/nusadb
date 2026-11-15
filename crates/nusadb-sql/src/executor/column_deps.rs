@@ -233,6 +233,51 @@ pub(super) fn generated_dependents(
         .collect())
 }
 
+/// Drop `dep`, which needs a column being dropped with `CASCADE`, with a notice naming it. A view the
+/// drop of another one took with it (a materialized view reading it) is gone already, and was named
+/// then.
+fn drop_text_dependent(
+    dep: &SqlDependent,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    if let ("policy" | "trigger", Some((schema, on))) = (dep.kind, &dep.on) {
+        crate::notice::notice(format!(
+            "drop cascades to {} \"{}\" on table \"{}\"",
+            dep.kind,
+            dep.name,
+            crate::analyzer::qualified_display(schema, on)
+        ));
+        if dep.kind == "policy" {
+            super::delete_policy_row(engine, txn, schema, on, &dep.name)?;
+        } else {
+            super::trigger::delete_trigger_row(engine, txn, schema, on, &dep.name)?;
+        }
+        return Ok(());
+    }
+    let catalog = if dep.kind == "view" {
+        VIEW_CATALOG
+    } else {
+        MATVIEW_CATALOG
+    };
+    if super::load_view_def(engine, txn, catalog, &dep.name)?.is_none() {
+        return Ok(());
+    }
+    crate::notice::notice(format!("drop cascades to {} \"{}\"", dep.kind, dep.name));
+    super::run_drop_view(
+        &crate::planner::DropViewPlan {
+            name: dep.name.clone(),
+            schema: None,
+            if_exists: true,
+            materialized: None,
+            cascade: true,
+        },
+        engine,
+        txn,
+    )?;
+    Ok(())
+}
+
 /// Before the column at `index` is dropped from `table`: refuse (without `cascade`) or drop (with
 /// it) what depends on the column from outside the table, then drop the table's own objects that
 /// involve the column, whether they involve it alone or with other columns: its indexes, its
@@ -278,27 +323,7 @@ pub(super) fn drop_column_dependents(
         super::fk_set_columns::forget(engine, txn, &fk.name)?;
     }
     for dep in &text {
-        match (dep.kind, &dep.on) {
-            ("policy", Some((schema, on))) => {
-                super::delete_policy_row(engine, txn, schema, on, &dep.name)?;
-            },
-            ("trigger", Some((schema, on))) => {
-                super::trigger::delete_trigger_row(engine, txn, schema, on, &dep.name)?;
-            },
-            _ => {
-                super::run_drop_view(
-                    &crate::planner::DropViewPlan {
-                        name: dep.name.clone(),
-                        schema: None,
-                        if_exists: true,
-                        materialized: None,
-                        cascade: true,
-                    },
-                    engine,
-                    txn,
-                )?;
-            },
-        }
+        drop_text_dependent(dep, engine, txn)?;
     }
     for fk in fks.iter().filter(|fk| own_fk(fk)) {
         engine.drop_constraint(txn, table.id, &fk.name)?;

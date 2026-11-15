@@ -1210,3 +1210,48 @@ async fn altering_a_materialized_view_refuses_another_kind_of_relation() {
         "mv2"
     );
 }
+
+/// `ALTER TABLE ... DROP COLUMN ... CASCADE` raises one notice for each object it drops with the
+/// column, also for the ones it reaches through another, and none for an object it does not drop.
+#[tokio::test]
+async fn a_column_dropped_with_cascade_names_each_object_it_takes() {
+    let db = Db::new().await;
+    let mut conn = open_with_notices(&db).await;
+    for sql in [
+        "CREATE TABLE tc (a INT, b INT)",
+        "CREATE MATERIALIZED VIEW mc AS SELECT a, b FROM tc",
+        "CREATE MATERIALIZED VIEW mc2 AS SELECT a FROM tc",
+        "CREATE MATERIALIZED VIEW mc3 AS SELECT b FROM mc",
+        "CREATE VIEW vc AS SELECT b FROM tc",
+        "CREATE VIEW vc2 AS SELECT b FROM vc",
+        "CREATE POLICY p ON tc USING (b > 0)",
+    ] {
+        notices(&mut conn, sql).await;
+    }
+    let mut raised: Vec<String> = notices(&mut conn, "ALTER TABLE tc DROP COLUMN b CASCADE")
+        .await
+        .into_iter()
+        .map(|(severity, code, message)| {
+            assert_eq!((severity.as_str(), code.as_str()), ("NOTICE", "00000"));
+            message
+        })
+        .collect();
+    raised.sort();
+    assert_eq!(
+        raised,
+        [
+            "drop cascades to materialized view \"mc\"",
+            "drop cascades to materialized view \"mc3\"",
+            "drop cascades to policy \"p\" on table \"tc\"",
+            "drop cascades to view \"vc\"",
+            "drop cascades to view \"vc2\"",
+        ]
+    );
+    for gone in ["mc", "mc3", "vc", "vc2"] {
+        assert_eq!(
+            refusal(&mut conn, &format!("SELECT * FROM {gone}")).await.0,
+            "42P01"
+        );
+    }
+    assert_eq!(list(&mut conn, "SELECT count(*) FROM mc2").await, "0");
+}
