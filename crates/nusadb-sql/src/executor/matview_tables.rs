@@ -467,6 +467,10 @@ pub(super) fn record(
 /// (`40001`, the engine does not wait), is refused while it runs, or once it committed is seen
 /// here; it then reads what this view was created over, and is held up by it.
 ///
+/// A plain view has no identity but its key: the one the body was analyzed over is the one that
+/// still has the definition `view_bodies` gives for its key, as the analysis read it. Another
+/// view made under the key since, even before this statement's snapshot was taken, is not.
+///
 /// # Errors
 /// `40001` while another transaction holds one of them exclusively, or when one was dropped and a
 /// relation of its name made since; `42P01` when one was dropped; storage errors.
@@ -475,6 +479,7 @@ pub(super) fn hold_read(
     txn: TxnId,
     tables: &[BoundTable],
     views: &[BoundView],
+    view_bodies: &[(String, String)],
 ) -> Result<(), Error> {
     let below = super::inheritance::has_any(engine, txn)?;
     for table in tables {
@@ -501,13 +506,13 @@ pub(super) fn hold_read(
             }
         }
     }
-    // A view has no identity but its key: the one the body was analyzed over is the one whose
-    // definition and owner are still the same.
-    let mut analyzed = Vec::new();
     for view in views {
-        let key = view.key();
-        super::lock_view(engine, txn, &key, nusadb_core::engine::RowLockMode::Shared)?;
-        analyzed.push(view_identity(engine, txn, &key)?);
+        super::lock_view(
+            engine,
+            txn,
+            &view.key(),
+            nusadb_core::engine::RowLockMode::Shared,
+        )?;
     }
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
     for table in tables {
@@ -518,31 +523,22 @@ pub(super) fn hold_read(
             return Err(changed(&table.schema, &table.name, made_again));
         }
     }
-    for (view, analyzed) in views.iter().zip(analyzed) {
-        let latest = view_identity(engine, txn, &view.key())?;
-        if latest != analyzed {
+    for view in views {
+        let key = view.key();
+        let latest = super::lookup_view_definition(engine, txn, &key)?;
+        let analyzed = view_bodies
+            .iter()
+            .filter(|(body_key, _)| *body_key == key)
+            .map(|(_, definition)| definition);
+        let same = latest.as_ref().is_some_and(|latest| {
+            let mut analyzed = analyzed.peekable();
+            analyzed.peek().is_some() && analyzed.all(|definition| definition == latest)
+        });
+        if !same {
             return Err(changed(&view.schema, &view.name, latest.is_some()));
         }
     }
     Ok(())
-}
-
-/// The definition and owner of the plain view filed under `key`, or `None` when there is none.
-fn view_identity(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    key: &str,
-) -> Result<Option<(String, String)>, Error> {
-    let Some(definition) = super::lookup_view_definition(engine, txn, key)? else {
-        return Ok(None);
-    };
-    let owner = crate::rbac::object_owner(
-        engine,
-        txn,
-        ast::ObjectKind::Table,
-        &super::ownership::view_object(key),
-    )?;
-    Ok(Some((definition, owner)))
 }
 
 /// What [`hold_read`] refuses a creation with when the relation `schema.name` its body was analyzed

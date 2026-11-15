@@ -1800,32 +1800,34 @@ pub(super) fn view_lookup_key(
     catalog: &dyn Catalog,
 ) -> Result<Option<String>, Error> {
     let qualified = schema.is_some();
-    let found = |schema: &str, key: String| {
-        super::note_resolved_view(schema, name, qualified);
+    let found = |schema: &str, key: String, definition: &str| {
+        super::note_resolved_view(schema, name, qualified, definition);
         Some(key)
     };
     if let Some(schema) = schema {
         let key = qualified_display(schema, name);
-        if !view_filed_here(catalog, &key, schema)? || catalog.lookup_view(&key)?.is_none() {
+        if !view_filed_here(catalog, &key, schema)? {
             return Ok(None);
         }
-        return Ok(found(schema, key));
+        return Ok(catalog
+            .lookup_view(&key)?
+            .and_then(|definition| found(schema, key, &definition)));
     }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
     let schema = catalog.current_schema();
     let current = qualified_display(&schema, name);
     if current != name
         && view_filed_here(catalog, &current, &schema)?
-        && catalog.lookup_view(&current)?.is_some()
+        && let Some(definition) = catalog.lookup_view(&current)?
     {
-        return Ok(found(&schema, current));
+        return Ok(found(&schema, current, &definition));
     }
-    if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)?
-        || catalog.lookup_view(name)?.is_none()
-    {
+    if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)? {
         return Ok(None);
     }
-    Ok(found(nusadb_core::PUBLIC_SCHEMA, name.to_owned()))
+    Ok(catalog
+        .lookup_view(name)?
+        .and_then(|definition| found(nusadb_core::PUBLIC_SCHEMA, name.to_owned(), &definition)))
 }
 
 /// Whether the view catalog key `key`, made from a name in `schema`, is that schema's view. A

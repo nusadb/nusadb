@@ -7088,7 +7088,7 @@ fn run_create_materialized_view(
         None
     };
     // What the body reads stays what it was analyzed over until this transaction ends.
-    matview_tables::hold_read(engine, txn, &p.tables, &p.views)?;
+    matview_tables::hold_read(engine, txn, &p.tables, &p.views, &p.view_bodies)?;
     let mut replaced = None;
     match engine.lookup_table_as_of(txn, &p.name)? {
         Some(existing) if p.or_replace => {

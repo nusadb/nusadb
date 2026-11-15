@@ -54,6 +54,7 @@ pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
                 search_path: p.search_path,
                 tables: p.tables,
                 views: p.views,
+                view_bodies: p.view_bodies,
             })
         },
         LogicalPlan::CreateView(p) => PhysicalPlan::CreateView(p),

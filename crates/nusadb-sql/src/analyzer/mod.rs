@@ -1591,6 +1591,7 @@ fn analyze_create_materialized_view(
         search_path: catalog.search_path(),
         tables: named_tables(resolved.tables),
         views: named_views(resolved.views),
+        view_bodies: resolved.view_bodies,
     }))
 }
 
@@ -2219,24 +2220,30 @@ pub(crate) struct Resolved {
     pub tables: Vec<ResolvedTable>,
     /// The plain views, in the order resolved, each with whether its reference named its schema.
     pub views: Vec<(crate::planner::BoundView, bool)>,
+    /// The definition of each plain view as it was read to resolve the reference, by catalog key.
+    pub view_bodies: Vec<(String, String)>,
 }
 
 impl Resolved {
     fn extend(&mut self, other: Self) {
         self.tables.extend(other.tables);
         self.views.extend(other.views);
+        self.view_bodies.extend(other.view_bodies);
     }
 }
 
-/// Note that a relation reference resolved to the plain view `name` of `schema`, for
-/// [`resolving_tables`]; `qualified` when the reference named the schema.
-pub(super) fn note_resolved_view(schema: &str, name: &str, qualified: bool) {
+/// Note that a relation reference resolved to the plain view `name` of `schema`, whose definition
+/// read `definition`, for [`resolving_tables`]; `qualified` when the reference named the schema.
+pub(super) fn note_resolved_view(schema: &str, name: &str, qualified: bool, definition: &str) {
     RESOLVED_TABLES.with(|cell| {
         if let Some(resolved) = cell.borrow_mut().as_mut() {
             let view = crate::planner::BoundView {
                 schema: schema.to_owned(),
                 name: name.to_owned(),
             };
+            resolved
+                .view_bodies
+                .push((view.key(), definition.to_owned()));
             resolved.views.push((view, qualified));
         }
     });

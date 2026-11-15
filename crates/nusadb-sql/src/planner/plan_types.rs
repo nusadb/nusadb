@@ -1058,6 +1058,9 @@ pub struct MaterializedViewPlan {
     /// The views the body named, as it resolved them, so a `REFRESH` reads these and no other
     /// relation of the same names.
     pub views: Vec<BoundView>,
+    /// The definition each of those views had as the body was analyzed, by catalog key: the
+    /// creation goes ahead only over views that still have it.
+    pub view_bodies: Vec<(String, String)>,
 }
 
 /// A table a materialized view's body named, as the view's creation resolved it: by identity, so a
@@ -1135,6 +1138,8 @@ pub struct PhysicalMaterializedView {
     pub tables: Vec<BoundTable>,
     /// See [`MaterializedViewPlan::views`].
     pub views: Vec<BoundView>,
+    /// See [`MaterializedViewPlan::view_bodies`].
+    pub view_bodies: Vec<(String, String)>,
 }
 
 /// `CREATE TABLE ... AS <select>`: an analyzed source query plus the derived table schema.

@@ -6008,3 +6008,43 @@ fn a_materialized_view_is_dropped_only_as_one_and_a_name_left_behind_is_freed() 
     // The renamed backing table is a table of its own now.
     sql("DROP TABLE renamed2").unwrap();
 }
+
+/// A materialized view's creation goes ahead only over the plain views its body was analyzed over:
+/// one dropped after the analysis is gone (`42P01`), and one dropped and made again under its name
+/// after the analysis, even before the statement's snapshot was taken, is another view (`40001`).
+#[test]
+fn a_materialized_view_is_created_only_over_the_views_its_body_was_analyzed_over() {
+    use nusadb_btree::BtreeEngine;
+
+    let engine = BtreeEngine::new();
+    let analyzed = |sql: &str| {
+        let txn = engine.begin(IsolationLevel::default()).unwrap();
+        let planned =
+            plan(analyze(parse(sql).unwrap(), &super::ExecCatalog::new(&engine, txn)).unwrap());
+        engine.commit(txn).unwrap();
+        planned
+    };
+    let run = |sql: &str| execute(analyzed(sql), &engine);
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE VIEW v AS SELECT x FROM t",
+        "CREATE VIEW w AS SELECT x FROM v",
+    ] {
+        run(sql).unwrap();
+    }
+    let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM w");
+    run("CREATE OR REPLACE VIEW v AS SELECT 666 AS x").unwrap();
+    let err = execute(create, &engine).unwrap_err();
+    assert_eq!(err.sqlstate(), "40001", "{err}");
+    let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM v");
+    run("DROP VIEW w").unwrap();
+    run("DROP VIEW v").unwrap();
+    let err = execute(create, &engine).unwrap_err();
+    assert_eq!(err.sqlstate(), "42P01", "{err}");
+    assert!(engine.lookup_table("m").unwrap().is_none());
+    run("CREATE VIEW v AS SELECT x FROM t").unwrap();
+    run("CREATE MATERIALIZED VIEW m AS SELECT x FROM v").unwrap();
+    let (_, rows) = rows_of(run("SELECT x FROM m").unwrap());
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+}
