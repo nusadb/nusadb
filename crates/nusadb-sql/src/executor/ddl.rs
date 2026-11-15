@@ -2857,9 +2857,37 @@ fn drop_members(
         crate::rbac::clear_owners_where(engine, txn, kind, |o| owned.contains(o))?;
         crate::rbac::delete_grants_on_each(engine, txn, kind, &owned)?;
     }
-    for table in &members.tables {
-        // `if_exists`: a member may already be gone, dropped with a partitioned or inherited
-        // parent listed before it.
+    // A partition or child of another member goes with its parent, which is dropped first and
+    // named alone, as the reference engine names it; a child whose parent is outside the schema
+    // is a member on its own.
+    let mut with_parent: std::collections::HashSet<&String> = std::collections::HashSet::new();
+    if super::inheritance::has_any(engine, txn)? {
+        for table in &members.tables {
+            let key = crate::analyzer::qualified_display(schema, table);
+            for child in super::inheritance::direct_children(engine, txn, &key)? {
+                let (child_schema, child_name) = crate::analyzer::split_qualified(&child);
+                if child_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA) == schema
+                    && let Some(member) = members.tables.iter().find(|t| *t == child_name)
+                {
+                    with_parent.insert(member);
+                }
+            }
+        }
+    }
+    let parents_first = members
+        .tables
+        .iter()
+        .filter(|t| !with_parent.contains(t))
+        .chain(members.tables.iter().filter(|t| with_parent.contains(t)));
+    for table in parents_first {
+        // A member may already be gone, dropped with a partitioned or inherited parent before it.
+        if engine.lookup_table_as_of_in(txn, schema, table)?.is_none() {
+            continue;
+        }
+        crate::notice::notice(format!(
+            "drop cascades to table \"{}\"",
+            crate::analyzer::qualified_display(schema, table)
+        ));
         drop_table_with(
             &DropTablePlan {
                 schema: schema.to_owned(),
@@ -2873,6 +2901,7 @@ fn drop_members(
         )?;
     }
     for view in &members.views {
+        crate::notice::notice(format!("drop cascades to view \"{view}\""));
         super::run_drop_view(
             &DropViewPlan {
                 name: view.clone(),
@@ -2888,6 +2917,7 @@ fn drop_members(
     for sequence in &members.sequences {
         // A SERIAL or identity column's sequence went with its table above.
         if engine.lookup_sequence(sequence)?.is_some() {
+            crate::notice::notice(format!("drop cascades to sequence \"{sequence}\""));
             run_drop_sequence(
                 &DropSequencePlan {
                     name: sequence.clone(),
