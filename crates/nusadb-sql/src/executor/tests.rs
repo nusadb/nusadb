@@ -6009,9 +6009,10 @@ fn a_materialized_view_is_dropped_only_as_one_and_a_name_left_behind_is_freed() 
     sql("DROP TABLE renamed2").unwrap();
 }
 
-/// A materialized view's creation goes ahead only over the plain views its body was analyzed over:
-/// one dropped after the analysis is gone (`42P01`), and one dropped and made again under its name
-/// after the analysis, even before the statement's snapshot was taken, is another view (`40001`).
+/// A materialized view's creation goes ahead only over the tables and plain views its body was
+/// analyzed over: one dropped after the analysis is gone (`42P01`), and one dropped and made again
+/// under its name after the analysis, even before the statement's snapshot was taken, is another
+/// relation (`40001`). Neither is an internal error.
 #[test]
 fn a_materialized_view_is_created_only_over_the_views_its_body_was_analyzed_over() {
     use nusadb_btree::BtreeEngine;
@@ -6030,11 +6031,23 @@ fn a_materialized_view_is_created_only_over_the_views_its_body_was_analyzed_over
         "INSERT INTO t VALUES (1)",
         "CREATE VIEW v AS SELECT x FROM t",
         "CREATE VIEW w AS SELECT x FROM v",
+        "CREATE TABLE u (x INT)",
     ] {
         run(sql).unwrap();
     }
     let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM w");
     run("CREATE OR REPLACE VIEW v AS SELECT 666 AS x").unwrap();
+    let err = execute(create, &engine).unwrap_err();
+    assert_eq!(err.sqlstate(), "40001", "{err}");
+    // A table dropped after the analysis, and one dropped and made again under its name.
+    let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM u");
+    run("DROP TABLE u").unwrap();
+    let err = execute(create, &engine).unwrap_err();
+    assert_eq!(err.sqlstate(), "42P01", "{err}");
+    run("CREATE TABLE u (x INT)").unwrap();
+    let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM u");
+    run("DROP TABLE u").unwrap();
+    run("CREATE TABLE u (x INT)").unwrap();
     let err = execute(create, &engine).unwrap_err();
     assert_eq!(err.sqlstate(), "40001", "{err}");
     let create = analyzed("CREATE MATERIALIZED VIEW m AS SELECT x FROM v");
