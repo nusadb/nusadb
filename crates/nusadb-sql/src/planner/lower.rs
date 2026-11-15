@@ -477,15 +477,36 @@ pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
             }
             remaining = keep;
         }
-        op = build_join(
-            op,
-            right,
-            join.on,
-            join.kind,
-            left_width,
-            right_width,
-            join.coalesce,
-        );
+        // A `WHERE` conjunct over the two inputs of an INNER or CROSS join together is that join's
+        // own predicate, when no later RIGHT/FULL join null-extends the rows it would remove: inside
+        // the join the pairs it rejects are never built, where a Filter above the join has the whole
+        // product built first (two tables of twenty thousand rows made four hundred million pairs).
+        // A conjunct carrying a subquery stays above, as it may correlate to the joined row.
+        let mut on = join.on;
+        let mut kind = join.kind;
+        if matches!(join.kind, ast::JoinKind::Inner | ast::JoinKind::Cross)
+            && !downstream_null_extends_left
+        {
+            let joined_width = left_width + right_width;
+            let (joined, keep): (Vec<TypedExpr>, Vec<TypedExpr>) =
+                std::mem::take(&mut remaining).into_iter().partition(|c| {
+                    !crate::executor::ops::contains_subquery(c)
+                        && matches!(column_side(c, joined_width), Side::Left)
+                });
+            if !joined.is_empty() {
+                let mut conjuncts = Vec::new();
+                split_conjuncts(on, &mut conjuncts);
+                conjuncts.extend(joined);
+                on = rebuild_and(conjuncts).unwrap_or(TypedExpr {
+                    kind: TypedExprKind::Literal(ast::Value::Bool(true)),
+                    ty: ColumnType::Bool,
+                });
+                // A cross join with a predicate is an inner join.
+                kind = ast::JoinKind::Inner;
+            }
+            remaining = keep;
+        }
+        op = build_join(op, right, on, kind, left_width, right_width, join.coalesce);
         left_width += right_width;
     }
     // Whatever `WHERE` conjuncts could not be pushed to a single input (multi-input, subquery, or an
