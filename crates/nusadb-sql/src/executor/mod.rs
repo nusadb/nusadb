@@ -7066,6 +7066,9 @@ fn run_create_materialized_view(
     let mut replaced = None;
     match engine.lookup_table_as_of(txn, &p.name)? {
         Some(existing) if p.or_replace => {
+            // Checked before anything is replaced: the body reads the view under the name, which
+            // is about to be dropped.
+            matview_tables::refuse_reading_itself(engine, txn, &p.name, existing.id, &p.tables)?;
             drop_backing_table(&existing, engine, txn)?;
             replaced = Some(existing.id);
         },
@@ -7573,8 +7576,13 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
 
 /// Refuse to drop `what` while a materialized view reads `relation`, as recorded when the view was
 /// created (or, for one an earlier release made, as the database opened); with `cascade`, drop
-/// those views first, each with what reads it in turn. Another relation of the name could otherwise
-/// be created and read by the next `REFRESH` in its place.
+/// those views first, and every view that reads one of them in turn. Another relation of the name
+/// could otherwise be created and read by the next `REFRESH` in its place.
+///
+/// The views to drop are all found before the first is dropped, each once (see
+/// [`matview_tables::dependents_closure`]), and each is then dropped without looking for its own
+/// readers again: a long chain of views is dropped without nesting, and views that read one
+/// another are each dropped once.
 ///
 /// # Errors
 /// `2BP01` naming the views without `cascade`; what dropping them fails with.
@@ -7585,14 +7593,18 @@ fn drop_dependent_materialized_views(
     what: &str,
     cascade: bool,
 ) -> Result<(), Error> {
-    let dependents = matview_tables::dependents(engine, txn, relation)?;
+    let dependents = if cascade {
+        matview_tables::dependents_closure(engine, txn, relation)?
+    } else {
+        matview_tables::dependents(engine, txn, relation)?
+    };
     if dependents.is_empty() {
         return Ok(());
     }
     if !cascade {
         let names = dependents
             .iter()
-            .map(|name| format!("\"{name}\""))
+            .map(|dependent| format!("\"{}\"", dependent.name))
             .collect::<Vec<_>>()
             .join(", ");
         let readers = if dependents.len() == 1 {
@@ -7605,11 +7617,14 @@ fn drop_dependent_materialized_views(
              CASCADE to drop them too"
         )));
     }
-    for name in dependents {
-        crate::notice::notice(format!("drop cascades to materialized view \"{name}\""));
-        run_drop_view(
+    for dependent in dependents {
+        crate::notice::notice(format!(
+            "drop cascades to materialized view \"{}\"",
+            dependent.name
+        ));
+        drop_view(
             &DropViewPlan {
-                name,
+                name: dependent.name,
                 schema: None,
                 if_exists: true,
                 materialized: Some(true),
@@ -7617,18 +7632,39 @@ fn drop_dependent_materialized_views(
             },
             engine,
             txn,
+            Readers::Dropped,
         )?;
     }
     Ok(())
 }
 
-/// `DROP [MATERIALIZED] VIEW` — drop the view's backing table and forget its definition (sqlparser
-/// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement). A materialized view
-/// that reads the view refuses the drop, unless `CASCADE` drops it too.
+/// Whether a view's drop still has to deal with the materialized views that read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readers {
+    /// They refuse the drop, or with `CASCADE` are dropped first.
+    Check,
+    /// The caller drops every one of them itself.
+    Dropped,
+}
+
+/// `DROP [MATERIALIZED] VIEW` as a statement wrote it (see [`drop_view`]).
 fn run_drop_view(
     p: &DropViewPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    drop_view(p, engine, txn, Readers::Check)
+}
+
+/// `DROP [MATERIALIZED] VIEW`: drop the view's backing table and forget its definition (sqlparser
+/// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement). With
+/// [`Readers::Check`], a materialized view that reads the view refuses the drop, unless `CASCADE`
+/// drops it too.
+fn drop_view(
+    p: &DropViewPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    readers: Readers,
 ) -> Result<ExecutionResult, Error> {
     match &p.schema {
         Some(schema) => temp_schemas::check_pinned(engine, txn, schema)?,
@@ -7651,13 +7687,15 @@ fn run_drop_view(
         && p.materialized != Some(false)
         && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
     {
-        drop_dependent_materialized_views(
-            engine,
-            txn,
-            matview_tables::Read::Table(schema.id),
-            &format!("materialized view \"{}\"", p.name),
-            p.cascade,
-        )?;
+        if readers == Readers::Check {
+            drop_dependent_materialized_views(
+                engine,
+                txn,
+                matview_tables::Read::Table(schema.id),
+                &format!("materialized view \"{}\"", p.name),
+                p.cascade,
+            )?;
+        }
         // A materialized view's backing table: drop it with its indexes, forget its definition,
         // and stop maintaining it incrementally.
         drop_backing_table(&schema, engine, txn)?;
@@ -7691,7 +7729,10 @@ fn run_drop_view(
     } else {
         None
     };
-    if view_here && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some() {
+    if view_here
+        && readers == Readers::Check
+        && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some()
+    {
         drop_dependent_materialized_views(
             engine,
             txn,

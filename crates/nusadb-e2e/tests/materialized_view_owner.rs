@@ -871,3 +871,105 @@ async fn a_renamed_materialized_view_keeps_what_it_reads() {
     );
     refused(root, "DROP TABLE app.t", "2BP01").await;
 }
+
+/// `CREATE OR REPLACE MATERIALIZED VIEW` refuses a body that reads the view itself, directly,
+/// through a plain view, or through materialized views that read it, with `42P17`, and leaves the
+/// view as it was: such views could each only be refreshed from the other's rows.
+#[tokio::test]
+async fn a_materialized_view_cannot_be_replaced_to_read_itself() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE t (a INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW mva AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW mvb AS SELECT a FROM mva",
+        "CREATE MATERIALIZED VIEW mvc AS SELECT a FROM mvb",
+        "CREATE VIEW pv AS SELECT a FROM mvc",
+    ] {
+        ok(root, sql).await;
+    }
+    for body in [
+        "SELECT a FROM mva",
+        "SELECT a FROM mvb",
+        "SELECT a FROM mvc",
+        "SELECT a FROM pv",
+        "SELECT a FROM t WHERE a IN (SELECT a FROM mvc)",
+    ] {
+        let (code, message) = refusal(
+            root,
+            &format!("CREATE OR REPLACE MATERIALIZED VIEW mva AS {body}"),
+        )
+        .await;
+        assert_eq!(code, "42P17", "{body}: {message}");
+        assert!(message.contains("\"mva\" cannot read itself"), "{message}");
+    }
+    let (_, message) = refusal(
+        root,
+        "CREATE OR REPLACE MATERIALIZED VIEW mva AS SELECT a FROM mvc",
+    )
+    .await;
+    assert!(
+        message.contains("reads \"mvc\", which reads \"mva\""),
+        "{message}"
+    );
+    ok(root, "INSERT INTO t VALUES (2)").await;
+    for view in ["mva", "mvb", "mvc"] {
+        ok(root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+    }
+    assert_eq!(list(root, "SELECT a FROM mvc ORDER BY a").await, "1,2");
+    // A view that does not lead back may be read, and a replaced view keeps its readers.
+    ok(
+        root,
+        "CREATE OR REPLACE MATERIALIZED VIEW mvc AS SELECT a + 10 AS a FROM mva",
+    )
+    .await;
+    assert_eq!(list(root, "SELECT a FROM pv ORDER BY a").await, "11,12");
+    refused(root, "DROP MATERIALIZED VIEW mva", "2BP01").await;
+    ok(root, "DROP TABLE t CASCADE").await;
+    assert_eq!(
+        one(root, "SELECT count(*) FROM nusadb_matview_tables").await,
+        "0"
+    );
+}
+
+/// A drop with `CASCADE` takes a chain of materialized views of any length, each reading the one
+/// before, without its work nesting as deep as the chain, so the stack it needs does not grow with
+/// the chain's length.
+#[tokio::test]
+async fn a_drop_cascades_through_a_chain_of_any_length() {
+    const DEPTH: usize = 3000;
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT)").await;
+    ok(root, "INSERT INTO t VALUES (1)").await;
+    let mut previous = "t".to_owned();
+    for level in 0..DEPTH {
+        ok(
+            root,
+            &format!("CREATE MATERIALIZED VIEW c{level} AS SELECT a FROM {previous}"),
+        )
+        .await;
+        previous = format!("c{level}");
+    }
+    refused(root, "DROP TABLE t", "2BP01").await;
+    let mut conn = open_with_notices(&db).await;
+    let raised = notices(&mut conn, "DROP TABLE t CASCADE").await;
+    // One notice per view, the first thousand kept and the rest counted.
+    assert_eq!(raised.len(), 1001, "{:?}", raised.first());
+    assert_eq!(raised[0].2, "drop cascades to materialized view \"c0\"");
+    assert_eq!(raised[999].2, "drop cascades to materialized view \"c999\"");
+    assert!(
+        raised[1000]
+            .2
+            .starts_with(&format!("{} more notices", DEPTH - 1000)),
+        "{:?}",
+        raised[1000]
+    );
+    let root = &mut db.root;
+    assert_eq!(one(root, "SELECT count(*) FROM nusadb_matviews").await, "0");
+    assert_eq!(
+        one(root, "SELECT count(*) FROM nusadb_matview_tables").await,
+        "0"
+    );
+}

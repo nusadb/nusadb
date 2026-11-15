@@ -5771,3 +5771,59 @@ fn a_catalog_made_meanwhile_by_another_transaction_is_a_retryable_conflict() {
     assert_eq!(err.sqlstate(), "40001", "{err}");
     engine.rollback(second).unwrap();
 }
+
+/// Materialized views recorded as reading one another, as an earlier build of this release let
+/// `CREATE OR REPLACE MATERIALIZED VIEW` record them, are left alone as the database opens, refuse a
+/// drop without `CASCADE`, and are each dropped once with it.
+#[test]
+fn materialized_views_recorded_as_reading_one_another_drop_with_cascade() {
+    use nusadb_btree::BtreeEngine;
+
+    struct Cat<'a>(&'a BtreeEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.0.lookup_table(name).map_err(Into::into)
+        }
+    }
+
+    let engine = BtreeEngine::new();
+    let mut session = crate::Session::new(&engine);
+    let mut sql = |sql: &str| {
+        analyze(parse(sql)?, &Cat(&engine)).and_then(|logical| session.execute(plan(logical)))
+    };
+    for statement in [
+        "CREATE TABLE t (a INT)",
+        "CREATE MATERIALIZED VIEW mva AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW mvb AS SELECT a FROM mva",
+        "CREATE MATERIALIZED VIEW mvc AS SELECT a FROM mvb",
+    ] {
+        sql(statement).unwrap();
+    }
+    let id = |name: &str| engine.lookup_table(name).unwrap().unwrap().id;
+    let bound = |name: &str| crate::planner::BoundTable {
+        id: id(name),
+        schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+        name: name.to_owned(),
+    };
+    // mva reads mvc, which reads mvb, which reads mva.
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    super::matview_tables::record(&engine, txn, id("mva"), "mva", &[bound("mvc")], &[]).unwrap();
+    engine.commit(txn).unwrap();
+
+    assert_eq!(
+        super::settle_materialized_views(&engine).unwrap(),
+        super::SettledMatviews::default()
+    );
+    for view in ["mva", "mvb", "mvc"] {
+        let err = sql(&format!("DROP MATERIALIZED VIEW {view}")).unwrap_err();
+        assert_eq!(err.sqlstate(), "2BP01", "{view}: {err}");
+    }
+    sql("DROP MATERIALIZED VIEW mvb CASCADE").unwrap();
+    for view in ["mva", "mvb", "mvc"] {
+        assert!(engine.lookup_table(view).unwrap().is_none(), "{view}");
+    }
+    let rows = sql("SELECT count(*) FROM nusadb_matview_tables").unwrap();
+    assert_eq!(rows_of(rows).1, vec![vec![Value::Int(0)]]);
+    sql("DROP TABLE t").unwrap();
+}

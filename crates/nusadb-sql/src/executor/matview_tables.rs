@@ -259,6 +259,76 @@ pub(super) fn rebind(
     Ok(())
 }
 
+/// Which of `reads`, the tables a body reads, leads back to the materialized view whose backing
+/// table is `view`: the view itself, or a materialized view recorded as reading it, directly or
+/// through other materialized views. Each view is met once, so views recorded as reading one
+/// another end the walk.
+///
+/// # Errors
+/// Storage errors.
+fn leading_back<'a>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    view: nusadb_core::TableId,
+    reads: &'a [BoundTable],
+) -> Result<Option<&'a BoundTable>, Error> {
+    let mut met = std::collections::HashSet::new();
+    for first in reads {
+        let mut pending = vec![first.id];
+        while let Some(id) = pending.pop() {
+            if id == view {
+                return Ok(Some(first));
+            }
+            if !met.insert(id) {
+                continue;
+            }
+            if let Some(bindings) = load(engine, txn, id)? {
+                pending.extend(
+                    bindings
+                        .tables
+                        .iter()
+                        .map(|table| table.id)
+                        .filter(|table| *table != id),
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse the body `reads` for the materialized view `name`, whose backing table is `view`, when it
+/// reads the view itself, directly or through a materialized view that reads it: each of them
+/// would then be refreshed from the other's rows. `CREATE OR REPLACE MATERIALIZED VIEW` checks
+/// this before it replaces anything.
+///
+/// # Errors
+/// `42P17` naming the relation of the body that leads back to the view; storage errors.
+pub(super) fn refuse_reading_itself(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    view: nusadb_core::TableId,
+    reads: &[BoundTable],
+) -> Result<(), Error> {
+    let Some(first) = leading_back(engine, txn, view, reads)? else {
+        return Ok(());
+    };
+    let through = if first.id == view {
+        String::new()
+    } else {
+        format!(
+            "\"{}\", which reads ",
+            crate::analyzer::qualified_display(&first.schema, &first.name)
+        )
+    };
+    Err(Error::Coded {
+        message: format!(
+            "materialized view \"{name}\" cannot read itself: its body reads {through}\"{name}\""
+        ),
+        sqlstate: "42P17",
+    })
+}
+
 /// Name the materialized view whose backing table is `view` by its new name `name` in what is
 /// recorded for it, as it is renamed.
 ///
@@ -315,8 +385,17 @@ pub(super) enum Read<'a> {
     View(&'a str),
 }
 
-/// The materialized views recorded as reading `relation`, by name, each once. A row left for a
-/// view that is gone, or whose backing table is another materialized view's now, names none.
+/// A materialized view recorded as reading a relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Dependent {
+    /// The view's name.
+    pub name: String,
+    /// Its backing table.
+    pub table: nusadb_core::TableId,
+}
+
+/// The materialized views recorded as reading `relation`, each once. A row left for a view that is
+/// gone, or whose backing table is another materialized view's now, names none.
 ///
 /// # Errors
 /// Storage errors.
@@ -324,7 +403,7 @@ pub(super) fn dependents(
     engine: &dyn StorageEngine,
     txn: TxnId,
     relation: Read<'_>,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<Dependent>, Error> {
     let mut views = Vec::new();
     for (_, view, recorded) in rows(engine, txn)? {
         let reads = match (relation, &recorded) {
@@ -336,16 +415,49 @@ pub(super) fn dependents(
             views.push(view);
         }
     }
-    let mut names = Vec::new();
+    let mut found: Vec<Dependent> = Vec::new();
     for view in views {
         if let Some(table) = engine.lookup_table_by_id_as_of(txn, view)?
             && super::load_view_def(engine, txn, MATVIEW_CATALOG, &table.name)?.is_some()
-            && !names.contains(&table.name)
+            && !found.iter().any(|dependent| dependent.name == table.name)
         {
-            names.push(table.name);
+            found.push(Dependent {
+                name: table.name,
+                table: view,
+            });
         }
     }
-    Ok(names)
+    Ok(found)
+}
+
+/// The materialized views that read `relation`, directly or through one another, each once, in
+/// the order they are met: the views reading `relation`, then the views reading those, and so on.
+/// The views are walked one level at a time, with each view met only once, so a chain of any
+/// length is walked without nesting, and views recorded as reading one another end the walk
+/// instead of repeating it. A table of `relation` is never one of them.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn dependents_closure(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    relation: Read<'_>,
+) -> Result<Vec<Dependent>, Error> {
+    let mut met = std::collections::HashSet::new();
+    if let Read::Table(id) = relation {
+        met.insert(id);
+    }
+    let mut out = Vec::new();
+    let mut queue: std::collections::VecDeque<Dependent> =
+        dependents(engine, txn, relation)?.into();
+    while let Some(dependent) = queue.pop_front() {
+        if !met.insert(dependent.table) {
+            continue;
+        }
+        queue.extend(dependents(engine, txn, Read::Table(dependent.table))?);
+        out.push(dependent);
+    }
+    Ok(out)
 }
 
 /// The relations a materialized view was created over.
@@ -577,7 +689,14 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
     for (name, definition, view) in pending {
         let mut entries = vec![itself(view, &name)];
         super::store_matview_search_path(engine, txn, &name, &path)?;
-        match resolve_earlier(engine, txn, &name, &definition, view, &path, &relations)? {
+        let resolved =
+            match resolve_earlier(engine, txn, &name, &definition, view, &path, &relations)? {
+                Ok((tables, _)) if leading_back(engine, txn, view, &tables)?.is_some() => {
+                    Err("its body reads the view itself".to_owned())
+                },
+                other => other,
+            };
+        match resolved {
             Ok((tables, views)) => {
                 entries.extend(tables.into_iter().map(Recorded::Table));
                 entries.extend(views.into_iter().map(Recorded::View));
