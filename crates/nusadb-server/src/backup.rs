@@ -116,6 +116,25 @@ pub(crate) fn moment_name(secs: u64) -> String {
     )
 }
 
+/// The seconds since the Unix epoch that the backup name `name` (see [`moment_name`]) stands for.
+fn moment_secs(name: &str) -> Option<u64> {
+    if !is_moment_name(name) {
+        return None;
+    }
+    let num = |from: usize, to: usize| name.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(4, 6)?, num(6, 8)?);
+    let (hour, minute, second) = (num(9, 11)?, num(11, 13)?, num(13, 15)?);
+    // A civil date (proleptic Gregorian) to days since 1970-01-01.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+}
+
 /// Whether `name` is a complete backup's directory name.
 fn is_moment_name(name: &str) -> bool {
     name.len() == 16
@@ -136,8 +155,14 @@ fn is_moment_name(name: &str) -> bool {
 pub(crate) fn run_backup(manager: &DatabaseManager, config: &BackupConfig) -> io::Result<PathBuf> {
     std::fs::create_dir_all(&config.dir)?;
     remove_partials(&config.dir);
-    let mut moment = unix_now();
-    // Two backups within one second take the next free second's name.
+    // The retention keeps the names that sort last, so a new backup is named after every backup
+    // already there: two backups within one second, or a clock set back, take the second after
+    // the newest name instead of an older free one the retention would remove at once.
+    let newest = std::fs::read_dir(&config.dir)?
+        .filter_map(Result::ok)
+        .filter_map(|e| moment_secs(&e.file_name().to_string_lossy()))
+        .max();
+    let mut moment = unix_now().max(newest.map_or(0, |secs| secs + 1));
     while config.dir.join(moment_name(moment)).exists() {
         moment += 1;
     }
@@ -544,6 +569,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_backup_name_reads_back_as_its_moment() {
+        for secs in [
+            0,
+            59,
+            951_782_400,
+            1_709_164_800,
+            1_798_675_199,
+            4_102_444_800,
+        ] {
+            let name = moment_name(secs);
+            assert_eq!(moment_secs(&name), Some(secs), "{name}");
+        }
+        assert_eq!(moment_secs("not-a-backup"), None);
+    }
+
+    /// A backup is named after every backup already there, so the retention never removes the
+    /// one just taken: not when a newer name exists (a clock set back), and not when backups
+    /// follow each other within one second.
+    #[test]
+    fn a_new_backup_is_named_after_the_newest_one_and_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let m = manager(data.path(), None);
+        with_rows(&m, "nusadb", 3);
+        let ahead = moment_name(unix_now() + 3600);
+        std::fs::create_dir_all(backups.path().join(&ahead)).unwrap();
+        std::fs::write(
+            backups.path().join(&ahead).join("BACKUP"),
+            "nusadb backup\n",
+        )
+        .unwrap();
+        let mut previous = ahead;
+        for _ in 0..4 {
+            let dir = run_backup(&m, &config(backups.path(), 1)).unwrap();
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name > previous, "{name} after {previous}");
+            assert!(dir.join("BACKUP").exists(), "{name} was removed");
+            previous = name;
+        }
+    }
+
     /// A backup that fails part way (a database's page segments cannot be read) leaves no
     /// backup and no partial directory, and the next one succeeds.
     #[cfg(unix)]
@@ -564,6 +631,11 @@ mod tests {
             .join("btree.wal.pages");
         let mode = std::fs::metadata(&pages).unwrap().permissions().mode();
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&pages).is_ok() {
+            // The user ignores file permissions (a superuser), so nothing can make the copy fail.
+            std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(mode)).unwrap();
+            return;
+        }
         let failed = run_backup(&m, &config(backups.path(), 5));
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(mode)).unwrap();
         let err = failed.unwrap_err().to_string();
