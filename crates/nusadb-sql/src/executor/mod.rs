@@ -7645,9 +7645,10 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
 /// [`matview_tables::dependents_closure`]), and each is then dropped without looking for its own
 /// readers again: a long chain of views is dropped without nesting, and views that read one
 /// another are each dropped once. Each view found is held exclusively before its own readers are
-/// read, as the caller holds the relation it names: a creation over the view holds it shared until
-/// it commits, so the two never both commit, and one committed already is read and dropped too.
-/// Another drop that holds a view already refuses this one with `40001`.
+/// read, as the caller holds the relation it names, and the readers are read as of the moment it
+/// is held: a creation over the view holds it shared until it commits, so the two never both
+/// commit, and one committed already is read and dropped too. Another drop that holds a view
+/// already refuses this one with `40001`.
 ///
 /// # Errors
 /// `2BP01` naming the views without `cascade`; `40001` when another transaction holds one of the
@@ -7669,6 +7670,10 @@ fn drop_dependent_materialized_views(
                 view,
                 nusadb_core::engine::TableLockMode::AccessExclusive,
             )?;
+            // The fresh view above was taken before this view was held: a creation over it that
+            // committed in between is missing from it. Now that nothing can commit over the view,
+            // read on from this moment.
+            drop(crate::rbac::LatestReads::begin(engine, txn)?);
             Ok(())
         })?
     } else {
