@@ -973,3 +973,83 @@ async fn a_drop_cascades_through_a_chain_of_any_length() {
         "0"
     );
 }
+
+/// A table dropped without `CASCADE` takes its partitions and their partitions with it, and a
+/// materialized view reading any of them, at any depth, refuses the drop (`2BP01`); `CASCADE` drops
+/// the view too, with a notice. A tree of many levels is dropped without nesting.
+#[tokio::test]
+async fn a_view_over_any_partition_below_holds_up_the_drop() {
+    const LEVELS: usize = 60;
+    let db = Db::new().await;
+    let mut conn = open_with_notices(&db).await;
+    for sql in [
+        "CREATE TABLE pt (k INT, j INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (j)",
+        "CREATE TABLE pt1a PARTITION OF pt1 FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO pt VALUES (1, 1)",
+        "CREATE MATERIALIZED VIEW ma AS SELECT k FROM pt1a",
+        "CREATE TABLE par (x INT)",
+        "CREATE TABLE kid (y INT) INHERITS (par)",
+        "CREATE TABLE gkid (z INT) INHERITS (kid)",
+        "CREATE MATERIALIZED VIEW mg AS SELECT z FROM gkid",
+    ] {
+        notices(&mut conn, sql).await;
+    }
+    for sql in [
+        "DROP TABLE pt",
+        "DROP TABLE pt1",
+        "DROP TABLE par",
+        "DROP TABLE kid",
+    ] {
+        let (code, message) = refusal(&mut conn, sql).await;
+        assert_eq!(code, "2BP01", "{sql}: {message}");
+    }
+    let (_, message) = refusal(&mut conn, "DROP TABLE pt").await;
+    assert!(message.contains("\"pt1a\""), "{message}");
+    assert_eq!(list(&mut conn, "SELECT k FROM ma").await, "1");
+    for (sql, view) in [
+        ("DROP TABLE pt CASCADE", "ma"),
+        ("DROP TABLE par CASCADE", "mg"),
+    ] {
+        let raised = notices(&mut conn, sql).await;
+        assert_eq!(
+            raised
+                .iter()
+                .map(|(_, _, message)| message.as_str())
+                .collect::<Vec<_>>(),
+            [format!("drop cascades to materialized view \"{view}\"")],
+            "{sql}"
+        );
+    }
+
+    // Many levels of partitions, each a partition of the one above.
+    notices(&mut conn, "CREATE TABLE d0 (k INT) PARTITION BY RANGE (k)").await;
+    for level in 1..LEVELS {
+        notices(
+            &mut conn,
+            &format!(
+                "CREATE TABLE d{level} PARTITION OF d{} FOR VALUES FROM (0) TO (10) PARTITION BY \
+                 RANGE (k)",
+                level - 1
+            ),
+        )
+        .await;
+    }
+    notices(
+        &mut conn,
+        &format!(
+            "CREATE TABLE dleaf PARTITION OF d{} FOR VALUES FROM (0) TO (10)",
+            LEVELS - 1
+        ),
+    )
+    .await;
+    notices(
+        &mut conn,
+        "CREATE MATERIALIZED VIEW md AS SELECT k FROM dleaf",
+    )
+    .await;
+    assert_eq!(refusal(&mut conn, "DROP TABLE d0").await.0, "2BP01");
+    assert_eq!(notices(&mut conn, "DROP TABLE d0 CASCADE").await.len(), 1);
+    assert_eq!(refusal(&mut conn, "SELECT * FROM dleaf").await.0, "42P01");
+    assert_eq!(refusal(&mut conn, "SELECT * FROM md").await.0, "42P01");
+}

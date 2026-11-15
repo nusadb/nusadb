@@ -2262,20 +2262,27 @@ fn drop_table_with(
             // independent tables that would be orphaned); `CASCADE` drops them, transitively.
             let table_key = crate::analyzer::qualified_display(&plan.schema, &plan.table);
             let children = super::inheritance::direct_children(engine, txn, &table_key)?;
-            // A materialized view reading the table, or without CASCADE one of the children the
+            // Every table below it, at any depth, each once and after the tables below it: the drop
+            // takes them all with it.
+            let below = if children.is_empty() {
+                Vec::new()
+            } else {
+                super::inheritance::descendants_deepest_first(engine, txn, &table_key)?
+            };
+            // A materialized view reading the table, or without CASCADE one of the tables the
             // drop takes with it, refuses the drop; CASCADE drops the view first.
             if !plan.cascade {
-                for child in &children {
-                    let (child_schema, child_name) = crate::analyzer::split_qualified(child);
-                    let child_schema = child_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+                for table in &below {
+                    let (table_schema, table_name) = crate::analyzer::split_qualified(table);
+                    let table_schema = table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
                     if let Some(found) =
-                        engine.lookup_table_as_of_in(txn, child_schema, child_name)?
+                        engine.lookup_table_as_of_in(txn, table_schema, table_name)?
                     {
                         super::drop_dependent_materialized_views(
                             engine,
                             txn,
                             super::matview_tables::Read::Table(found.id),
-                            &format!("table \"{}\" with its table \"{child_name}\"", plan.table),
+                            &format!("table \"{}\" with its table \"{table_name}\"", plan.table),
                             false,
                         )?;
                     }
@@ -2299,18 +2306,19 @@ fn drop_table_with(
                         children.len()
                     )));
                 }
-                for child in children {
-                    // The edge key is schema-qualified (bare = `public`); split it back into the
-                    // child's own coordinates. A stale edge may name a table that no longer exists;
-                    // `if_exists` skips it. The recursion carries CASCADE so a child's own subtree
-                    // (a sub-partitioned mid parent, an inheriting grandchild) goes with it.
-                    let (child_schema, child_name) = crate::analyzer::split_qualified(&child);
+                // The deepest first, so each table's own drop finds no child left to take, and the
+                // drops never nest, however deep the tables are. Each is dropped with CASCADE,
+                // which takes the materialized views reading it (without CASCADE there are none, as
+                // checked above). The edge key is schema-qualified (bare = `public`); a stale edge
+                // may name a table that no longer exists, which `if_exists` skips.
+                for table in &below {
+                    let (table_schema, table_name) = crate::analyzer::split_qualified(table);
                     run_drop_table(
                         &DropTablePlan {
-                            schema: child_schema
+                            schema: table_schema
                                 .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
                                 .to_owned(),
-                            table: child_name.to_owned(),
+                            table: table_name.to_owned(),
                             if_exists: true,
                             cascade: true,
                         },

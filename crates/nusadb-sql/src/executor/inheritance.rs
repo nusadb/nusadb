@@ -148,6 +148,45 @@ pub(super) fn descendants(
     Ok(out)
 }
 
+/// The transitive descendants of `parent`, each once, every table listed after all the tables below
+/// it (`parent` itself is not included): an order in which dropping them one by one finds each with
+/// no child left. Walked with an explicit stack, so a chain of any depth is walked without nesting;
+/// a malformed edge cycle is bounded by the record of the tables already met.
+pub(super) fn descendants_deepest_first(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    parent: &str,
+) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    let mut met = HashSet::new();
+    met.insert(parent.to_owned());
+    // `true` once the table's children have been pushed: it is listed when it comes up again.
+    let mut stack: Vec<(String, bool)> = direct_children(engine, txn, parent)?
+        .into_iter()
+        .rev()
+        .map(|child| (child, false))
+        .collect();
+    while let Some((table, expanded)) = stack.pop() {
+        if expanded {
+            out.push(table);
+            continue;
+        }
+        if !met.insert(table.clone()) {
+            continue;
+        }
+        let children = direct_children(engine, txn, &table)?;
+        stack.push((table, true));
+        stack.extend(
+            children
+                .into_iter()
+                .rev()
+                .filter(|child| !met.contains(child))
+                .map(|child| (child, false)),
+        );
+    }
+    Ok(out)
+}
+
 /// Remove every inheritance edge naming `table` as child or parent — called when the table is dropped
 /// so a later same-named table does not inherit stale edges.
 pub(super) fn remove_edges_for(
