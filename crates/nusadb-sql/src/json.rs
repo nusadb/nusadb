@@ -844,8 +844,12 @@ enum FilterOperand {
 /// a predicate-check (`@@`). Evaluated with three-valued logic (true / false / unknown); a `?` filter
 /// keeps an item only when the predicate is definitely true.
 enum FilterExpr {
-    Or(Box<Self>, Box<Self>),
-    And(Box<Self>, Box<Self>),
+    /// `a || b || ...`: at least two operands. A chain is one node however long it is written, so
+    /// the tree is only as deep as the predicate is nested, which the parser bounds by
+    /// [`MAX_FILTER_DEPTH`]; every walk over it recurses that far at most.
+    Or(Vec<Self>),
+    /// `a && b && ...`: at least two operands, as for [`Self::Or`].
+    And(Vec<Self>),
     Not(Box<Self>),
     /// `exists(path)` — true iff the path yields at least one value.
     Exists {
@@ -905,14 +909,16 @@ fn compile_like_regex(pattern: &str, flags: &str) -> Option<regex::Regex> {
 
 /// Consume a `? (...)` filter body from `chars` (the `?` already consumed) and parse it: skip
 /// whitespace, require the opening `(`, capture up to the matching `)` (tracking nesting and skipping
-/// parentheses inside string literals), then parse the captured text as a predicate. `None` if the
-/// parentheses are unbalanced or the body is not a valid predicate.
-fn capture_filter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<FilterExpr> {
+/// parentheses inside string literals), then parse the captured text as a predicate. An unusable
+/// path if the parentheses are unbalanced or the body is not a valid predicate.
+fn capture_filter(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<FilterExpr, PathQueryError> {
     while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
         chars.next();
     }
     if chars.next() != Some('(') {
-        return None;
+        return Err(PathQueryError::UnusablePath);
     }
     let mut inner = String::new();
     let mut depth = 1u32;
@@ -938,18 +944,20 @@ fn capture_filter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Optio
         inner.push(ch);
     }
     if depth != 0 {
-        return None;
+        return Err(PathQueryError::UnusablePath);
     }
     parse_filter(&inner)
 }
 
 /// Parse the supported `jsonpath` subset: `$` root, `.key`, `.*`, `.**` (recursive descent),
 /// `.type()`/`.size()` item methods, `['key']`/`["key"]`, `[n]`, `[*]`, and `? (predicate)` filters.
-/// Returns `None` for any syntax outside the subset (e.g. the level-bounded `.**{n}` form).
-fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
+/// An unusable path for any syntax outside the subset (e.g. the level-bounded `.**{n}` form); too
+/// deep for a filter nested past [`MAX_FILTER_DEPTH`].
+fn parse_jsonpath(path: &str) -> Result<Vec<PathStep>, PathQueryError> {
+    let unusable = PathQueryError::UnusablePath;
     let mut chars = path.trim().chars().peekable();
-    if chars.next()? != '$' {
-        return None;
+    if chars.next().ok_or(unusable)? != '$' {
+        return Err(unusable);
     }
     let mut steps = Vec::new();
     while let Some(&c) = chars.peek() {
@@ -971,7 +979,7 @@ fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
                         // The level-bounded form `.**{n}` is not supported (reject it loudly rather
                         // than treat the `{...}` as a key).
                         if chars.peek() == Some(&'{') {
-                            return None;
+                            return Err(unusable);
                         }
                         steps.push(PathStep::RecursiveDescent);
                     } else {
@@ -988,15 +996,15 @@ fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
                     chars.next();
                 }
                 if key.is_empty() {
-                    return None;
+                    return Err(unusable);
                 }
                 // A trailing `()` makes this an item method (`.type()`, `.size()`); otherwise a key.
                 if chars.peek() == Some(&'(') {
                     chars.next();
                     if chars.next() != Some(')') {
-                        return None;
+                        return Err(unusable);
                     }
-                    steps.push(PathStep::Method(item_method(&key)?));
+                    steps.push(PathStep::Method(item_method(&key).ok_or(unusable)?));
                 } else {
                     steps.push(PathStep::Key(key));
                 }
@@ -1012,7 +1020,7 @@ fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
                     chars.next();
                 }
                 if chars.next() != Some(']') {
-                    return None;
+                    return Err(unusable);
                 }
                 let inner = inner.trim();
                 if inner == "*" {
@@ -1024,13 +1032,13 @@ fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
                 {
                     steps.push(PathStep::Key(inner[1..inner.len() - 1].to_owned()));
                 } else {
-                    return None;
+                    return Err(unusable);
                 }
             },
-            _ => return None,
+            _ => return Err(unusable),
         }
     }
-    Some(steps)
+    Ok(steps)
 }
 
 /// Recursive-descent parser for the filter predicate inside `? (...)`.
@@ -1039,14 +1047,40 @@ fn parse_jsonpath(path: &str) -> Option<Vec<PathStep>> {
 /// parenthesized group, an `exists(path)`, or a comparison `operand <cmp> operand`. An operand is an
 /// accessor path (rooted at `@` or `$`) or a literal (number / double- or single-quoted string /
 /// `true` / `false` / `null`). Returns `None` for anything outside this grammar.
+///
+/// A `||` or `&&` chain is one node, so only the predicate's nesting (`!`s and parenthesized
+/// groups) deepens the tree and the parse; both are bounded by [`MAX_FILTER_DEPTH`], past which the
+/// parse stops and `too_deep` is set, so the whole predicate is refused rather than walked.
 struct FilterParser {
     chars: Vec<char>,
     pos: usize,
+    /// The `!`s and parenthesized groups open at this point.
+    depth: usize,
+    /// Whether the predicate nests past [`MAX_FILTER_DEPTH`].
+    too_deep: bool,
 }
+
+/// How deeply a `jsonpath` filter predicate may nest: the `!`s and parenthesized groups on the way
+/// from the whole predicate to a comparison. A deeper one is refused with `54001` rather than walked.
+const MAX_FILTER_DEPTH: usize = 100;
 
 impl FilterParser {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
+    }
+
+    /// Enter a `!` or a parenthesized group; `None` (and `too_deep`) past [`MAX_FILTER_DEPTH`].
+    const fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_FILTER_DEPTH {
+            self.too_deep = true;
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    const fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn skip_ws(&mut self) {
@@ -1072,21 +1106,27 @@ impl FilterParser {
     }
 
     fn parse_or(&mut self) -> Option<FilterExpr> {
-        let mut left = self.parse_and()?;
+        let mut operands = vec![self.parse_and()?];
         while self.eat("||") {
-            let right = self.parse_and()?;
-            left = FilterExpr::Or(Box::new(left), Box::new(right));
+            operands.push(self.parse_and()?);
         }
-        Some(left)
+        Some(if operands.len() == 1 {
+            operands.pop()?
+        } else {
+            FilterExpr::Or(operands)
+        })
     }
 
     fn parse_and(&mut self) -> Option<FilterExpr> {
-        let mut left = self.parse_not()?;
+        let mut operands = vec![self.parse_not()?];
         while self.eat("&&") {
-            let right = self.parse_not()?;
-            left = FilterExpr::And(Box::new(left), Box::new(right));
+            operands.push(self.parse_not()?);
         }
-        Some(left)
+        Some(if operands.len() == 1 {
+            operands.pop()?
+        } else {
+            FilterExpr::And(operands)
+        })
     }
 
     fn parse_not(&mut self) -> Option<FilterExpr> {
@@ -1094,7 +1134,10 @@ impl FilterParser {
         // A leading `!` is negation only when it is not the `!=` comparison operator.
         if self.peek() == Some('!') && self.chars.get(self.pos + 1) != Some(&'=') {
             self.pos += 1;
-            return Some(FilterExpr::Not(Box::new(self.parse_not()?)));
+            self.enter()?;
+            let inner = self.parse_not();
+            self.leave();
+            return Some(FilterExpr::Not(Box::new(inner?)));
         }
         self.parse_primary()
     }
@@ -1102,7 +1145,10 @@ impl FilterParser {
     fn parse_primary(&mut self) -> Option<FilterExpr> {
         self.skip_ws();
         if self.eat("(") {
-            let inner = self.parse_or()?;
+            self.enter()?;
+            let inner = self.parse_or();
+            self.leave();
+            let inner = inner?;
             if !self.eat(")") {
                 return None;
             }
@@ -1312,18 +1358,25 @@ impl FilterParser {
     }
 }
 
-/// Parse a `jsonpath` filter predicate, or `None` if it falls outside the accepted grammar.
-fn parse_filter(inner: &str) -> Option<FilterExpr> {
+/// Parse a `jsonpath` filter predicate: unusable if it falls outside the accepted grammar, too deep
+/// if it nests past [`MAX_FILTER_DEPTH`].
+fn parse_filter(inner: &str) -> Result<FilterExpr, PathQueryError> {
     let mut parser = FilterParser {
         chars: inner.chars().collect(),
         pos: 0,
+        depth: 0,
+        too_deep: false,
     };
-    let expr = parser.parse_or()?;
+    let expr = parser.parse_or();
+    if parser.too_deep {
+        return Err(PathQueryError::TooDeep(MAX_FILTER_DEPTH));
+    }
+    let expr = expr.ok_or(PathQueryError::UnusablePath)?;
     parser.skip_ws();
     if parser.pos == parser.chars.len() {
-        Some(expr)
+        Ok(expr)
     } else {
-        None
+        Err(PathQueryError::UnusablePath)
     }
 }
 
@@ -1337,6 +1390,9 @@ pub enum PathQueryError {
     /// the supported subset. Both are the caller's to fix, and neither is a reason to skip the
     /// statement, so they share one variant.
     UnusablePath,
+    /// The path's filter predicate nests deeper than the engine walks (the limit carried), which
+    /// is refused rather than evaluated.
+    TooDeep(usize),
 }
 
 /// `jsonb_path_query(json, path)` — every value in `json` matching the `jsonpath` `path`.
@@ -1351,7 +1407,7 @@ pub enum PathQueryError {
 /// [`PathQueryError::UnusablePath`] if `path` is not a usable `jsonpath`.
 pub fn path_query(json: &str, path: &str) -> Result<Vec<String>, PathQueryError> {
     let doc = parse(json).ok_or(PathQueryError::MalformedDocument)?;
-    let steps = parse_jsonpath(path).ok_or(PathQueryError::UnusablePath)?;
+    let steps = parse_jsonpath(path)?;
     let matches = apply_steps(vec![doc.clone()], &steps, &doc);
     Ok(matches.iter().map(to_text).collect())
 }
@@ -1373,12 +1429,14 @@ pub fn path_match(json: &str, path: &str) -> Result<Option<bool>, PathQueryError
     let doc = parse(json).ok_or(PathQueryError::MalformedDocument)?;
     let trimmed = path.trim();
     // A predicate-check expression (comparison / logical / exists) evaluates to a boolean directly.
-    if let Some(expr) = parse_filter(trimmed) {
-        return Ok(eval_filter(&expr, &doc, &doc));
+    match parse_filter(trimmed) {
+        Ok(expr) => return Ok(eval_filter(&expr, &doc, &doc)),
+        Err(too_deep @ PathQueryError::TooDeep(_)) => return Err(too_deep),
+        Err(_) => {},
     }
     // Otherwise the argument must be a plain accessor path, which is a boolean check only when it
     // resolves to exactly one boolean value; anything else is not a single boolean, hence NULL.
-    let steps = parse_jsonpath(trimmed).ok_or(PathQueryError::UnusablePath)?;
+    let steps = parse_jsonpath(trimmed)?;
     let values = apply_steps(vec![doc.clone()], &steps, &doc);
     Ok(match values.as_slice() {
         [J::Bool(b)] => Some(*b),
@@ -1486,12 +1544,17 @@ fn collect_descendants(value: J, out: &mut Vec<J>) {
 /// `@` in the predicate); `root` is the whole document (the `$`).
 fn eval_filter(expr: &FilterExpr, current: &J, root: &J) -> Option<bool> {
     match expr {
-        FilterExpr::Or(a, b) => {
-            three_or(eval_filter(a, current, root), eval_filter(b, current, root))
-        },
-        FilterExpr::And(a, b) => {
-            three_and(eval_filter(a, current, root), eval_filter(b, current, root))
-        },
+        // A chain combines its operands left to right; every operand is evaluated, as the pair was.
+        FilterExpr::Or(operands) => operands
+            .iter()
+            .map(|operand| eval_filter(operand, current, root))
+            .reduce(three_or)
+            .flatten(),
+        FilterExpr::And(operands) => operands
+            .iter()
+            .map(|operand| eval_filter(operand, current, root))
+            .reduce(three_and)
+            .flatten(),
         FilterExpr::Not(a) => eval_filter(a, current, root).map(|v| !v),
         FilterExpr::Exists { root: r, steps } => {
             let start = filter_start(*r, current, root);
@@ -1891,6 +1954,59 @@ fn value_contains(a: &J, b: &J) -> bool {
 )]
 mod tests {
     use super::*;
+
+    /// A `&&` or `||` chain of many thousands of comparisons is one node: the predicate parses and
+    /// evaluates without recursing once per operand. Nesting (`!`, parenthesized groups) is bounded,
+    /// and a predicate past the bound is refused as too deep rather than walked.
+    #[test]
+    fn filter_chains_are_flat_and_nesting_is_bounded() {
+        let n = 20_000;
+        let ands = std::iter::repeat_n("@ > 0", n)
+            .collect::<Vec<_>>()
+            .join(" && ");
+        assert_eq!(path_match("1", &ands), Ok(Some(true)));
+        assert_eq!(
+            path_query("[1]", &format!("$[*] ? ({ands})")),
+            Ok(vec!["1".to_owned()])
+        );
+        let ors = std::iter::repeat_n("@ > 5", n)
+            .collect::<Vec<_>>()
+            .join(" || ");
+        assert_eq!(path_match("1", &ors), Ok(Some(false)));
+        let mixed = format!("{ors} || @ == 1");
+        assert_eq!(path_match("1", &mixed), Ok(Some(true)));
+        // Each `!(` nests twice: the negation and the group.
+        let nested_not = |n: usize| format!("{}@ > 0{}", "!(".repeat(n), ")".repeat(n));
+        assert_eq!(
+            path_match("1", &nested_not(MAX_FILTER_DEPTH / 2)),
+            Ok(Some(true))
+        );
+        let nots = |n: usize| format!("{}@ > 0", "!".repeat(n));
+        assert_eq!(path_match("1", &nots(MAX_FILTER_DEPTH)), Ok(Some(true)));
+        for deep in [
+            nested_not(MAX_FILTER_DEPTH / 2 + 1),
+            nested_not(20_000),
+            nots(MAX_FILTER_DEPTH + 1),
+            format!(
+                "{}@ > 0{}",
+                "(".repeat(MAX_FILTER_DEPTH + 1),
+                ")".repeat(MAX_FILTER_DEPTH + 1)
+            ),
+        ] {
+            let too_deep = PathQueryError::TooDeep(MAX_FILTER_DEPTH);
+            assert_eq!(path_match("1", &deep), Err(too_deep));
+            assert_eq!(
+                path_query("[1]", &format!("$[*] ? ({deep})")),
+                Err(too_deep)
+            );
+            assert_eq!(path_query("[1]", &format!("$ ? ({deep})")), Err(too_deep));
+        }
+        // A `!=` is a comparison, not a negation, and the parenthesized group a path step keeps.
+        assert_eq!(
+            path_match("1", "@ != 2 && (@ == 1 || @ == 3)"),
+            Ok(Some(true))
+        );
+    }
 
     #[test]
     fn canonicalize_sorts_keys_and_strips_whitespace() {

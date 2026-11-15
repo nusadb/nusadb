@@ -3527,6 +3527,12 @@ pub(super) fn jsonpath_error(
             "{func}: `{path}` is not a jsonpath this server accepts (supported: `$` root, `.key`, \
              `.*`, `['key']`, `[n]`, `[*]`)"
         )),
+        // A filter nested past what the engine walks: refused up front, like a statement nested
+        // too deep, rather than evaluated.
+        crate::json::PathQueryError::TooDeep(limit) => Error::ValueNestingTooDeep {
+            what: "jsonpath",
+            limit,
+        },
     }
 }
 
