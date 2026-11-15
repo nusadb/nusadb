@@ -843,11 +843,45 @@ pub(super) fn dependents_closure(
     if let Read::Table(id) = relation {
         met.insert(id);
     }
-    // The names of the materialized views, read once for the whole walk.
+    // The names of the materialized views, read once per level of the walk: `hold` may move what
+    // the reads see forward (a view held is read as of that moment), and a view defined since the
+    // names were last read is then among them.
     let mut names: Option<std::collections::HashSet<String>> = None;
-    let mut defined = |name: &str| -> Result<bool, Error> {
+    let mut out = Vec::new();
+    let mut queue: std::collections::VecDeque<Dependent> = dependents_among(
+        engine,
+        txn,
+        relation,
+        &mut defined_among(engine, txn, &mut names),
+    )?
+    .into();
+    while let Some(dependent) = queue.pop_front() {
+        if !met.insert(dependent.table) {
+            continue;
+        }
+        hold(dependent.table)?;
+        names = None;
+        queue.extend(dependents_among(
+            engine,
+            txn,
+            Read::Table(dependent.table),
+            &mut defined_among(engine, txn, &mut names),
+        )?);
+        out.push(dependent);
+    }
+    Ok(out)
+}
+
+/// Whether a materialized view of a name is defined, as the names in `names` say; they are read
+/// when first asked and kept until the caller forgets them.
+fn defined_among<'a>(
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+    names: &'a mut Option<std::collections::HashSet<String>>,
+) -> impl FnMut(&str) -> Result<bool, Error> + 'a {
+    move |name: &str| {
         if names.is_none() {
-            names = Some(
+            *names = Some(
                 super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?
                     .into_iter()
                     .filter_map(|row| row.into_iter().next())
@@ -855,24 +889,7 @@ pub(super) fn dependents_closure(
             );
         }
         Ok(names.as_ref().is_some_and(|names| names.contains(name)))
-    };
-    let mut out = Vec::new();
-    let mut queue: std::collections::VecDeque<Dependent> =
-        dependents_among(engine, txn, relation, &mut defined)?.into();
-    while let Some(dependent) = queue.pop_front() {
-        if !met.insert(dependent.table) {
-            continue;
-        }
-        hold(dependent.table)?;
-        queue.extend(dependents_among(
-            engine,
-            txn,
-            Read::Table(dependent.table),
-            &mut defined,
-        )?);
-        out.push(dependent);
     }
-    Ok(out)
 }
 
 /// The relations a materialized view was created over.
