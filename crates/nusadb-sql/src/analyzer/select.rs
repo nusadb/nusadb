@@ -753,8 +753,9 @@ fn resolve_join_input(
     {
         return match &cte.source {
             CteSource::Inline(plan) => {
+                note_inlined(cte.inline_depth);
                 let schema = cte_schema(&table.name, &table.column_aliases, plan)?;
-                Ok((schema, Some(plan.clone())))
+                Ok((schema, Some(Box::new((**plan).clone()))))
             },
             // A materialized (volatile) CTE resolves to its synthetic table just like the FROM base:
             // the executor binds its run-once rows before the body, so this join input scans that
@@ -924,6 +925,14 @@ pub(super) fn resolve_from(
     catalog: &dyn Catalog,
     ctes: &[ResolvedCte],
 ) -> Result<ResolvedFrom, Error> {
+    // The joins of one FROM clause are planned and run one inside the other, as deep as the list
+    // is long, so the list is bounded like any other nesting: a longer one is refused up front,
+    // whatever it joins, rather than overflowing the stack as it runs.
+    if from.is_some_and(|from| from.joins.len() >= MAX_JOINED_RELATIONS) {
+        return Err(Error::JoinListTooLong {
+            limit: MAX_JOINED_RELATIONS,
+        });
+    }
     let Some(from) = from else {
         return Ok(ResolvedFrom {
             table: None,
@@ -957,7 +966,10 @@ pub(super) fn resolve_from(
     {
         // A CTE only shadows an unqualified reference.
         match &cte.source {
-            CteSource::Inline(plan) => (cte.schema.clone(), Some((**plan).clone())),
+            CteSource::Inline(plan) => {
+                note_inlined(cte.inline_depth);
+                (cte.schema.clone(), Some((**plan).clone()))
+            },
             // Recursive / data-modifying / materialized CTEs resolve to their synthetic table; the
             // executor binds the rows (the fixpoint working set / the RETURNING rows / the run-once
             // SELECT output) before the body runs.
@@ -2570,6 +2582,11 @@ fn resolve_table_indexes(
     Ok(out)
 }
 
+/// The most relations one `FROM` clause may join (its base and its joins together). The joins run
+/// one inside the other, so the limit bounds how deep that goes; the reference engine plans a
+/// longer list, slowly, where this engine refuses it with `54001`.
+const MAX_JOINED_RELATIONS: usize = 128;
+
 /// A `WITH`-clause CTE resolved to its output schema + how the outer query consumes it.
 #[derive(Clone)]
 pub(super) struct ResolvedCte {
@@ -2580,14 +2597,19 @@ pub(super) struct ResolvedCte {
     schema: TableSchema,
     /// How the planner/executor sources the CTE's rows.
     source: CteSource,
+    /// How many inlined bodies sit one inside the other where this CTE is inlined: its own, plus
+    /// those of the inline CTEs its body reads, down to one that reads none. Zero for a CTE that is
+    /// not inlined. See [`MAX_INLINE_CTE_DEPTH`].
+    inline_depth: usize,
 }
 
 /// How a [`ResolvedCte`]'s rows are produced.
 #[derive(Clone)]
 enum CteSource {
-    /// Non-recursive: the planned body, inlined as the FROM base by the planner. Boxed
-    /// because a `SelectPlan` is far larger than the unit `Recursive` variant.
-    Inline(Box<SelectPlan>),
+    /// Non-recursive: the planned body, inlined as the FROM base by the planner. Shared, not
+    /// copied, between the frames of CTEs that see it (a `SelectPlan` is large, and a body is
+    /// copied once more each time it is inlined).
+    Inline(std::rc::Rc<SelectPlan>),
     /// Recursive: the CTE resolves to the synthetic table id in its `schema`, materialized
     /// to a fixpoint at execution; the def is carried separately in [`SelectPlan::recursive_ctes`].
     Recursive,
@@ -2603,7 +2625,56 @@ enum CteSource {
     /// [`SelectPlan::modifying_ctes`], run a single time, and its rows bound to the synthetic table id
     /// in its `schema`. A non-volatile CTE stays [`CteSource::Inline`] so predicate/projection
     /// pushdown into its body is preserved.
+    ///
+    /// A CTE whose inlining would nest bodies deeper than [`MAX_INLINE_CTE_DEPTH`] is materialized
+    /// the same way, whatever its body holds: the planner, the executor and the plan's own
+    /// `Debug`/`Drop` all walk an inlined body inside the body that reads it, so a chain of CTEs
+    /// each reading the one before would otherwise nest, and recurse, as deep as the chain is long.
+    /// Run once in order, each such CTE reads the bound rows of the one before it, and the chain
+    /// costs stack for at most [`MAX_INLINE_CTE_DEPTH`] bodies at a time.
     Materialized,
+}
+
+/// How many inlined CTE bodies may sit one inside the other before the next is materialized
+/// instead (see [`CteSource::Materialized`]). A chain this long is still inlined whole, as the
+/// reference engine inlines a CTE that is read once; beyond it the chain is run in pieces.
+const MAX_INLINE_CTE_DEPTH: usize = 16;
+
+thread_local! {
+    /// The deepest `inline_depth` of a CTE inlined since the current CTE body's analysis began
+    /// (see [`inlining`]); what the body's own depth is counted from.
+    static INLINED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The run-once CTE ids handed out on this thread, so no two CTEs of one statement share
+    /// one, wherever in its nesting each `WITH` clause sits.
+    static RUN_ONCE_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Note that a CTE of `inline_depth` is inlined into the body being analyzed.
+fn note_inlined(inline_depth: usize) {
+    INLINED_DEPTH.with(|deepest| deepest.set(deepest.get().max(inline_depth)));
+}
+
+/// Analyze a CTE body with `analyze`, returning its plan with the `inline_depth` it has when it is
+/// inlined: one more than the deepest inline CTE it reads. The enclosing body's count is kept
+/// aside meanwhile and restored after, since what this body reads is accounted for in its depth.
+fn inlining<T>(analyze: impl FnOnce() -> Result<T, Error>) -> Result<(T, usize), Error> {
+    let outer = INLINED_DEPTH.with(|deepest| deepest.replace(0));
+    let result = analyze();
+    let read = INLINED_DEPTH.with(|deepest| deepest.replace(outer));
+    Ok((result?, read + 1))
+}
+
+/// A synthetic table id for a run-once CTE (data-modifying or materialized), unique within the
+/// statement: the ids count down from the top of the band for every `WITH` clause analyzed on this
+/// thread, so a `WITH` nested in another's body never takes an id the outer one bound. The band
+/// wraps far above every engine id.
+fn next_run_once_table_id() -> nusadb_core::TableId {
+    let n = RUN_ONCE_IDS.with(|ids| {
+        let n = ids.get();
+        ids.set((n + 1) % (1 << 40));
+        n
+    });
+    synthetic_modifying_table_id(usize::try_from(n).unwrap_or(0))
 }
 
 /// Combine a block's own resolved CTEs (`own`, which take precedence) with the enclosing `outer`
@@ -2650,8 +2721,7 @@ fn analyze_ctes(
         // synthetic relation. The caller has already forbidden the target everywhere else.
         let query = match &cte.body {
             ast::CteBody::Modifying(stmt) => {
-                let (cte_resolved, def) =
-                    analyze_modifying_cte(cte, stmt, modifying_defs.len(), catalog)?;
+                let (cte_resolved, def) = analyze_modifying_cte(cte, stmt, catalog)?;
                 resolved.push(cte_resolved);
                 modifying_defs.push(def);
                 continue;
@@ -2673,9 +2743,9 @@ fn analyze_ctes(
         // carries no envelope ORDER BY/LIMIT (rejected at the parser), so wrap it with empty ones.
         // This CTE body may reference any earlier sibling in this WITH plus any enclosing CTE.
         let visible = combine_ctes(resolved.clone(), outer_ctes);
-        let plan = match &**query {
+        let (plan, inline_depth) = inlining(|| match &**query {
             ast::SelectBody::Select(select) => {
-                analyze_select_scoped((**select).clone(), catalog, &visible)?
+                analyze_select_scoped((**select).clone(), catalog, &visible)
             },
             set_op @ ast::SelectBody::SetOp { .. } => {
                 let so = ast::SetOperation {
@@ -2684,9 +2754,9 @@ fn analyze_ctes(
                     order_by: Vec::new(),
                     limit: None,
                 };
-                analyze_set_op_table(so, catalog)?
+                analyze_set_op_table(so, catalog)
             },
-        };
+        })?;
         let mut schema = cte_schema(&cte.name, &cte.columns, &plan)?;
         // Materialize a volatile CTE only when it is referenced *more than once* in the consuming
         // query's FROM. Materializing means running the body once at execution, so an UNREFERENCED
@@ -2697,11 +2767,17 @@ fn analyze_ctes(
         // re-evaluates the volatile function), so only they need the run-once treatment. The count
         // covers top-level FROM base + joins — the canonical multiply-referenced shape; a reference
         // reached only through a subquery or a later sibling CTE stays `Inline` (unchanged behavior).
-        if cte_body_is_volatile(&plan) && count_from_table_refs(body_from, &cte.name) >= 2 {
-            // Give it a synthetic table id — shared with the data-modifying CTE id space, keyed by the
-            // run-once def count — and carry the body as a `SELECT` def in `modifying_defs` so the
+        //
+        // A CTE whose inlining would nest bodies past `MAX_INLINE_CTE_DEPTH` is materialized too,
+        // so a chain of CTEs is run in pieces of bounded nesting instead of as one tree as deep as
+        // the chain (see [`CteSource::Materialized`]).
+        let volatile_shared =
+            cte_body_is_volatile(&plan) && count_from_table_refs(body_from, &cte.name) >= 2;
+        if volatile_shared || inline_depth > MAX_INLINE_CTE_DEPTH {
+            // Give it a synthetic table id from the run-once id space it shares with the
+            // data-modifying CTEs, and carry the body as a `SELECT` def in `modifying_defs` so the
             // planner wraps it in the same run-once operator (see [`CteSource::Materialized`]).
-            schema.id = synthetic_modifying_table_id(modifying_defs.len());
+            schema.id = next_run_once_table_id();
             modifying_defs.push(ModifyingCteDef {
                 id: schema.id,
                 plan: Box::new(crate::planner::LogicalPlan::Select(Box::new(plan))),
@@ -2710,12 +2786,14 @@ fn analyze_ctes(
                 name: cte.name.clone(),
                 schema,
                 source: CteSource::Materialized,
+                inline_depth: 0,
             });
         } else {
             resolved.push(ResolvedCte {
                 name: cte.name.clone(),
                 schema,
-                source: CteSource::Inline(Box::new(plan)),
+                source: CteSource::Inline(std::rc::Rc::new(plan)),
+                inline_depth,
             });
         }
     }
@@ -2803,7 +2881,6 @@ const fn synthetic_modifying_table_id(index: usize) -> nusadb_core::TableId {
 fn analyze_modifying_cte(
     cte: &ast::Cte,
     stmt: &ast::Statement,
-    index: usize,
     catalog: &dyn Catalog,
 ) -> Result<(ResolvedCte, ModifyingCteDef), Error> {
     let target = dml_target_name(stmt).ok_or_else(|| {
@@ -2853,7 +2930,7 @@ fn analyze_modifying_cte(
         .collect();
     let schema = TableSchema {
         schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
-        id: synthetic_modifying_table_id(index),
+        id: next_run_once_table_id(),
         name: cte.name.clone(),
         columns,
     };
@@ -2865,6 +2942,7 @@ fn analyze_modifying_cte(
         name: cte.name.clone(),
         schema,
         source: CteSource::Modifying,
+        inline_depth: 0,
     };
     Ok((resolved, def))
 }
@@ -2981,6 +3059,7 @@ fn analyze_recursive_cte(
         name: cte.name.clone(),
         schema,
         source: CteSource::Recursive,
+        inline_depth: 0,
     };
     Ok((resolved, def))
 }
