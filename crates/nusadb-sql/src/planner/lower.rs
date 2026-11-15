@@ -210,6 +210,16 @@ pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
     // predicate collapses, etc. — so every later step (vector-knn detection, lowering) sees the
     // simplified form.
     let mut select = fold::fold_select(select);
+    // A `WHERE` that folds to `false` or to NULL is true of no row, whatever the FROM clause holds:
+    // nothing of it is scanned or joined (a cross join of large tables under `WHERE false` would
+    // otherwise be built in full only to be thrown away), and the clauses above it see an empty
+    // input, which is what they would see anyway. Decided here, before any clause is consumed.
+    let never_true = select.filter.as_ref().is_some_and(|filter| {
+        matches!(
+            filter.kind,
+            TypedExprKind::Literal(ast::Value::Bool(false) | ast::Value::Null)
+        )
+    });
     // `ORDER BY col <=> q LIMIT k` over a plain single-table scan lowers to a `VectorKnn`,
     // replacing the Sort+scan: the executor uses an HNSW index when one is declared, else an exact
     // scan. Detected up front, before the clause fields are consumed below.
@@ -270,7 +280,20 @@ pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
     // CTE's inlined pipeline, a real table's `SeqScan`, or `OneRow`.
     let values = std::mem::take(&mut select.values);
     let set_op_source = select.set_op_source.take();
-    let (mut left_width, mut op) = if let Some(set_op) = set_op_source {
+    let (mut left_width, mut op) = if never_true {
+        // No row of the FROM clause can pass: an empty source as wide as the joined row stands in
+        // for every source and join, and the filter itself has nothing left to do.
+        let width = select.table.as_ref().map_or(0, |t| t.columns.len())
+            + select
+                .joins
+                .iter()
+                .map(|join| join.table.columns.len())
+                .sum::<usize>();
+        select.from_cte = None;
+        select.joins.clear();
+        select.filter = None;
+        (width, PhysicalOperator::Values { rows: Vec::new() })
+    } else if let Some(set_op) = set_op_source {
         // `(SELECT ... UNION ...) AS x` base: lower the set-op tree and run it as a row source,
         // exactly like a top-level set operation. Column count = the set-op's output column count.
         let set_op = *set_op;
