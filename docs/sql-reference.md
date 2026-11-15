@@ -1236,8 +1236,10 @@ it does nothing.
 `ALTER MATERIALIZED VIEW [IF EXISTS] name RENAME TO new` (or `ALTER TABLE` naming the materialized
 view) renames a materialized view: its definition, incremental maintenance, comment and the record
 of the relations it reads go with it, so it refreshes under the new name from the same relations.
-`ALTER MATERIALIZED VIEW` on a name that is not a materialized view is refused (`42809`); it takes no
-other action than `RENAME TO`.
+`ALTER MATERIALIZED VIEW [IF EXISTS] name OWNER TO role` gives it a new owner (see `ALTER ...
+OWNER TO` below); these are the two actions it takes, and any other is refused (`0A000`). Either
+named on a relation of another kind (a table, a view or a sequence) is refused (`42809`), also with
+`IF EXISTS`; on a name that holds nothing it is `42P01`, or with `IF EXISTS` a notice.
 
 `RENAME TO` keeps the table's schema and takes everything filed under the table's name with it:
 ownership and grants (table- and column-level), row-level security and its policies, triggers,
@@ -1559,11 +1561,18 @@ view replaced with `CREATE OR REPLACE MATERIALIZED VIEW`. Other names resolve th
 A table, view or materialized view that a materialized view reads, directly or through a view,
 cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
 later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
-and the ones that read them in turn (a `NOTICE` names each). So does `DROP SCHEMA ... CASCADE` for
-the relations of the schema, and `DROP TABLE` of a partitioned table, whose partitions go with it,
-only with `CASCADE` when a materialized view reads one of them. A plain view reads its relations by
-name and does not hold up their drop. A relation an earlier release dropped is not refreshed from
-(`42P01`), and the view keeps its rows; drop the view and create it again. For a view an
+and the ones that read them in turn, each once (a `NOTICE` names each). So does `DROP SCHEMA ...
+CASCADE` for the relations of the schema, and `DROP TABLE` of a partitioned table, whose partitions
+go with it at any depth, only with `CASCADE` when a materialized view reads one of them. A
+materialized view being created holds the relations its body reads until it commits, and such a drop
+holds the relation it drops, so the two never both commit: while one of them runs, the other is
+refused (`40001`) and can be retried. `ALTER TABLE ... DROP COLUMN ... CASCADE` names
+in a `NOTICE` each view, materialized view, policy and trigger it drops with the column.
+`CREATE OR REPLACE MATERIALIZED VIEW` refuses a body that reads the view itself, directly, through a
+plain view or through materialized views that read it (`42P17`), and leaves the view as it was. A
+plain view reads its relations by name and does not hold up their drop. A relation an earlier
+release dropped is not refreshed from (`42P01`), and the view keeps its rows; drop the view and
+create it again. For a view an
 earlier release created, the relations are recorded as the database opens (see the deployment
 guide), resolved through the default schema as that release's `REFRESH` resolved them, and never a
 table created after the view; one whose relations could not be told is not refreshed (`55000`)
@@ -3201,6 +3210,8 @@ a name another relation holds is refused with `42P07`, whoever owns it. A `SERIA
 whose sequence name (`table_column_seq`) is taken gets the first free name with a number appended
 (`table_column_seq1`). `DROP VIEW` drops only a view and `DROP MATERIALIZED VIEW` only a materialized
 view; either named on a relation of another kind is refused with `42809`, even with `IF EXISTS`.
+`DROP TABLE` named on a materialized view is refused the same way, with or without `IF EXISTS` or
+`CASCADE`, and the error names `DROP MATERIALIZED VIEW`.
 A view or sequence of the default schema whose own name holds a dot (`CREATE VIEW "app.v"`) is
 reached by that quoted name (`"app.v"`, `nextval('"app.v"')`); `app.v`, `nextval('app.v')` and a
 bare `v` under `search_path = app` name an object of schema `app` and never reach it, and the quoted

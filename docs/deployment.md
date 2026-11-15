@@ -1053,13 +1053,27 @@ again, with the `search_path` it was meant to read through, to refresh it.
 view be dropped while a materialized view read it; the next `REFRESH` then failed, or read whatever
 relation took the name later. Now such a drop is refused (`2BP01`, naming the materialized views)
 unless it says `CASCADE`, which drops those materialized views too, and the ones that read them in
-turn. `DROP SCHEMA ... CASCADE` drops the materialized views that read the schema's relations. This
+turn. `DROP SCHEMA ... CASCADE` drops the materialized views that read the schema's relations, and
+`DROP TABLE` of a partitioned table is refused when a materialized view reads one of its partitions,
+at any depth. A drop and the creation of a materialized view over what it drops never both commit:
+while one of them runs, the other is refused with `40001` and can be retried. This
 holds for the views an earlier release made once the database has recorded what they read as it
 opens. An application that drops and creates again a table under a materialized view (a reload,
 say) drops the view first, or uses `CASCADE` and creates the view again afterwards.
 `ALTER MATERIALIZED VIEW ... RENAME TO` is new; a materialized view renamed with `ALTER TABLE ...
 RENAME TO`, which earlier releases accepted but left unable to refresh, now keeps refreshing under
-its new name.
+its new name. `CREATE OR REPLACE MATERIALIZED VIEW` now refuses a body that reads the view itself,
+directly or through other views (`42P17`); earlier releases accepted one through another
+materialized view. A pair an earlier release made that way is recorded as the database opens with
+the view replaced last reading the other, which is not refreshed (`55000`); `DROP MATERIALIZED VIEW
+... CASCADE` of that other one drops both.
+
+`DROP TABLE` on a materialized view is now refused (`42809`, naming `DROP MATERIALIZED VIEW`).
+Earlier releases dropped its backing table and left its definition under the name, which then could
+be neither created again (`42P07`) nor dropped. A name left so, also by an earlier release's `ALTER
+TABLE ... RENAME TO` of a materialized view, is freed with `DROP MATERIALIZED VIEW name`, run by a
+superuser; a backing table an earlier release renamed stays, as a table of its new name with the
+view's rows.
 
 **Incremental maintenance that is no longer exact.** Earlier releases kept maintaining an
 incrementally maintained view after row-level security was enabled on its base table, without
@@ -1102,7 +1116,12 @@ every role keeps using it as it could there, provided that release lists its seq
 sequence catalog (0.1.0-beta.11 and later) or a `SERIAL` or identity column draws from it. A
 standalone sequence created by a release before 0.1.0-beta.11 is not in any catalog. This release
 keeps it with its value, usable by superusers only, and names it at `WARN` each time the database
-opens, whatever its name, also one that starts like a temporary schema's (`"nusadb_temp_5.s"`). A view,
+opens, also one whose name starts like a temporary schema's (`"nusadb_temp_5.s"`). There is one
+exception: when this release stopped while a session was creating a sequence in its temporary
+schema, and a release before 0.1.0-beta.11, run on the database before this one opened it again,
+created a standalone sequence under exactly that sequence's name
+(`nusadb_temp_<n>.<table>_<column>_seq`), the next open of this release drops it as the leftover of
+that creation (see the temporary tables below). A view,
 function, procedure, type or domain created there reads as the bootstrap superuser's. A superuser
 gives each its owner, which for a sequence is also how its creator gets it back:
 
@@ -1190,17 +1209,22 @@ transaction of its own that commits first. When the server stopped before the cr
 the next open drops the sequence a note names, provided no catalog shows that anything committed
 it since: an owner, a schema it is filed in, a row in `nusadb_sequences`, a column default drawing
 from it. It is dropped also when the rest of its schema's entries are kept (see below), and each
-one dropped without a schema it went with is logged at `INFO`. A sequence no session noted is never
-dropped as the database opens, whatever its name. Apart from these, a restart removes no object,
+one dropped without a schema it went with is logged at `INFO`. A note names the sequence by its
+schema and name alone, and every open of this release deletes the notes it read, so a sequence is
+dropped only under a name a note gives. That name is the noted creation's own unless, before this
+release opened the database again, a release before 0.1.0-beta.11 (which records no sequence in any
+catalog) created a standalone sequence under exactly it: that sequence is dropped in its place. A
+sequence under any other name is never dropped as the database opens. Apart from these, a restart
+removes no object,
 nor its owner, grants, column defaults, or inheritance and partition links. Two cases are left as
 they are, and no later session is given the schema's name, so none finds what is left there:
 
 - A table, view or sequence of the default schema is named like an object of that temporary schema
   (`"nusadb_temp_5.s"`), or a view or sequence with no record of its schema, which no session
   noted creating there, is: one that an earlier release made (a release before 0.1.0-beta.11
-  records no sequence anywhere, so one it creates under that name after the server stopped is
-  such a sequence). The server logs a `WARN` naming the schema and those objects, and they keep
-  working as before.
+  records no sequence anywhere, so one it creates under that schema's name after the server
+  stopped is such a sequence, unless it takes exactly the name a note gives, as above). The server
+  logs a `WARN` naming the schema and those objects, and they keep working as before.
 - The entries carry no record of their schema being a session's temporary one, because a build
   before this one, which recorded none, left them. The server logs an `INFO` line naming the schema
   each time the database opens.
