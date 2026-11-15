@@ -218,6 +218,11 @@ pub(crate) fn is_script(body: &str) -> bool {
 /// Parse a NusaScript `BEGIN <statements> [EXCEPTION ...] END` block.
 pub(crate) fn parse_script(sql: &str) -> Result<ScriptBlock, Error> {
     let dialect = NusaParserDialect;
+    // A block is checked for its nesting before anything is built from it, as a statement is: the
+    // parse below, the tree it builds and the interpreter that walks it all recurse with the
+    // block's control structure and its expressions, so a block nested past the limit is refused
+    // here rather than overflowing the stack somewhere below.
+    super::reject_excessive_script_nesting(sql)?;
     // The embedded statements are user SQL: the same `EXCLUDE` rewrite as a top-level statement,
     // with this parse's own rewrite scope.
     let _exclusion_scope = super::exclusion::RewriteScope::enter(false);

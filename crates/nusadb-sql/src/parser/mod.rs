@@ -5769,6 +5769,71 @@ fn nest_pop(stack: &mut Vec<NestLevel>) {
 /// Over-counting is safe: it only rejects sooner, and the cap keeps a wide margin over any real
 /// query.
 fn reject_excessive_nesting(sql: &str) -> Result<(), Error> {
+    reject_excessive_nesting_in(sql, Nesting::Statement)
+}
+
+/// What [`reject_excessive_nesting_in`] reads: a statement, or a NusaScript block, whose `BEGIN`,
+/// `IF` and `LOOP` blocks nest like `CASE` and whose statements a `;` separates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nesting {
+    Statement,
+    Script,
+}
+
+/// Refuse a NusaScript block nested deeper than [`MAX_NESTING_DEPTH`] (its control blocks and the
+/// expressions in them together), as [`reject_excessive_nesting`] does for a statement, with
+/// `54001` naming the block. The body is checked before it is parsed, so a block of any depth is
+/// refused rather than built, walked or run.
+pub(super) fn reject_excessive_script_nesting(body: &str) -> Result<(), Error> {
+    reject_excessive_nesting_in(body, Nesting::Script).map_err(|e| match e {
+        Error::NestingTooDeep { limit } => Error::ValueNestingTooDeep {
+            what: "NusaScript",
+            limit,
+        },
+        other => other,
+    })
+}
+
+/// What the word at `at` of a NusaScript block does to its nesting.
+enum BlockWord {
+    /// Opens a block: `BEGIN`, an `IF` that is not `IF [NOT] EXISTS`, or the `LOOP` of a `WHILE`
+    /// or `FOR`, whose condition or range before it is then done with (`ends_header`), as an `IF`'s
+    /// condition is at `THEN`.
+    Opens { ends_header: bool },
+    /// Names the block the `END` before it closed (`END IF`, `END LOOP`, `END CASE`): opens nothing.
+    Closed,
+    /// Any other word, read as in a statement.
+    Other,
+}
+
+/// Read the word at `at` among the `significant` tokens of a NusaScript block (see [`BlockWord`]).
+fn block_word(significant: &[&Token], at: usize) -> BlockWord {
+    let word = |at: usize| match significant.get(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w),
+        _ => None,
+    };
+    let Some(w) = word(at) else {
+        return BlockWord::Other;
+    };
+    let after_end = at > 0 && word(at - 1).is_some_and(|w| w.keyword == Keyword::END);
+    let is_loop = w.value.eq_ignore_ascii_case("loop");
+    match w.keyword {
+        Keyword::IF | Keyword::CASE if after_end => BlockWord::Closed,
+        _ if is_loop && after_end => BlockWord::Closed,
+        _ if is_loop => BlockWord::Opens { ends_header: true },
+        Keyword::BEGIN => BlockWord::Opens { ends_header: false },
+        Keyword::IF
+            if !word(at + 1)
+                .is_some_and(|w| matches!(w.keyword, Keyword::EXISTS | Keyword::NOT)) =>
+        {
+            BlockWord::Opens { ends_header: false }
+        },
+        _ => BlockWord::Other,
+    }
+}
+
+/// [`reject_excessive_nesting`] over a statement, or over a NusaScript block (see [`Nesting`]).
+fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::Syntax(e.to_string()))?;
@@ -5780,15 +5845,37 @@ fn reject_excessive_nesting(sql: &str) -> Result<(), Error> {
     let too_deep = || Error::NestingTooDeep {
         limit: MAX_NESTING_DEPTH,
     };
-    for token in &tokens {
-        match token {
+    let script = nesting == Nesting::Script;
+    // The tokens without whitespace, so a script keyword can be read with its neighbors.
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    // A sibling begins: a new operand at this level.
+    let reset = |stack: &mut Vec<NestLevel>| {
+        if let Some(top) = stack.last_mut() {
+            top.chain = 0;
+            top.operand = 0;
+        }
+    };
+    for (at, token) in significant.iter().enumerate() {
+        match *token {
             Token::LParen | Token::LBracket | Token::LBrace => nest_push(&mut stack)?,
             Token::RParen | Token::RBracket | Token::RBrace => nest_pop(&mut stack),
-            Token::Comma => {
-                if let Some(top) = stack.last_mut() {
-                    top.chain = 0;
-                    top.operand = 0;
+            Token::Comma => reset(&mut stack),
+            // A script's statements follow one another at the level of the block they are in.
+            Token::SemiColon if script => reset(&mut stack),
+            // A script's control blocks nest like `CASE`; the word after an `END` opens nothing.
+            Token::Word(_)
+                if script && matches!(block_word(&significant, at), BlockWord::Closed) => {},
+            Token::Word(_)
+                if script
+                    && let BlockWord::Opens { ends_header } = block_word(&significant, at) =>
+            {
+                if ends_header {
+                    reset(&mut stack);
                 }
+                nest_push(&mut stack)?;
             },
             Token::Word(w) if w.quote_style.is_none() => match w.keyword {
                 // `CASE ... END` nests like a bracket: its arm expressions (and any `CASE` nested in
@@ -5798,12 +5885,7 @@ fn reject_excessive_nesting(sql: &str) -> Result<(), Error> {
                 Keyword::CASE => nest_push(&mut stack)?,
                 Keyword::END => nest_pop(&mut stack),
                 // Sibling separators between CASE arms reset the level like a comma.
-                Keyword::WHEN | Keyword::THEN | Keyword::ELSE => {
-                    if let Some(top) = stack.last_mut() {
-                        top.chain = 0;
-                        top.operand = 0;
-                    }
-                },
+                Keyword::WHEN | Keyword::THEN | Keyword::ELSE => reset(&mut stack),
                 // Low-precedence connectives extend the spine and begin a fresh operand.
                 Keyword::AND
                 | Keyword::OR

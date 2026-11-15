@@ -3627,6 +3627,74 @@ fn nusascript_block_parses_and_rejects_malformed() {
     assert!(super::parse_script("BEGIN IF 1 > 0 THEN INSERT INTO t VALUES (1); END").is_err());
 }
 
+/// A NusaScript block is bounded in its nesting like a statement: its control blocks and the
+/// expressions in them together may not go past the limit, and a block past it is refused with
+/// `54001` before anything is built from it. Blocks and statements that merely follow one another
+/// do not count, nor does the `IF [NOT] EXISTS` of an embedded statement.
+#[test]
+fn nusascript_nesting_is_bounded() {
+    let nested_ifs = |n: usize| {
+        format!(
+            "BEGIN {}RETURN 1;{} RETURN 0; END",
+            "IF n > 0 THEN ".repeat(n),
+            " END IF;".repeat(n)
+        )
+    };
+    let nested_loops = |n: usize| {
+        format!(
+            "BEGIN {}i := i + 1;{} RETURN i; END",
+            "WHILE i < n LOOP ".repeat(n),
+            " END LOOP;".repeat(n)
+        )
+    };
+    let nested_blocks = |n: usize| format!("{}RETURN 1;{}", "BEGIN ".repeat(n), " END;".repeat(n));
+    let sum = |n: usize| {
+        format!(
+            "BEGIN RETURN {}; END",
+            std::iter::repeat_n("n", n).collect::<Vec<_>>().join(" + ")
+        )
+    };
+    for ok in [
+        nested_ifs(60),
+        nested_loops(60),
+        nested_blocks(60),
+        sum(60),
+        // Many statements and blocks one after another are shallow.
+        format!(
+            "BEGIN {} RETURN 0; END",
+            "IF n > 0 THEN RETURN 1; END IF; i := i + 1 + 1;".repeat(500)
+        ),
+        format!(
+            "BEGIN {} RETURN 0; END",
+            "FOR k IN 1 TO 3 LOOP i := i + k; END LOOP; i := CASE WHEN i > 0 THEN 0 ELSE i END;"
+                .repeat(300)
+        ),
+        format!(
+            "BEGIN {} RETURN 0; END",
+            "CREATE TABLE IF NOT EXISTS t (a INT); DROP TABLE IF EXISTS u;".repeat(300)
+        ),
+    ] {
+        super::parse_script(&ok).unwrap_or_else(|e| panic!("{e}: {}", &ok[..80]));
+    }
+    for too_deep in [
+        nested_ifs(101),
+        nested_ifs(5000),
+        nested_loops(101),
+        nested_blocks(101),
+        sum(101),
+        sum(10_000),
+        format!(
+            "BEGIN RETURN {}n{}; END",
+            "(".repeat(10_000),
+            ")".repeat(10_000)
+        ),
+    ] {
+        let err = super::parse_script(&too_deep).unwrap_err();
+        assert_eq!(err.sqlstate(), "54001", "{}: {err}", &too_deep[..80]);
+        assert!(err.to_string().contains("NusaScript nesting"), "{err}");
+    }
+}
+
 #[test]
 fn alter_policy_parse() {
     // ALTER POLICY captures the changed clauses; omitted ones are None (the analyzer keeps the
