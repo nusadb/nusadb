@@ -135,6 +135,9 @@ fn moment_secs(name: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
 }
 
+/// The last moment a backup name spells, `99991231T235959Z`; no backup is named past it.
+const LAST_MOMENT: u64 = 253_402_300_799;
+
 /// Whether `name` is a complete backup's directory name.
 fn is_moment_name(name: &str) -> bool {
     name.len() == 16
@@ -157,14 +160,29 @@ pub(crate) fn run_backup(manager: &DatabaseManager, config: &BackupConfig) -> io
     remove_partials(&config.dir);
     // The retention keeps the names that sort last, so a new backup is named after every backup
     // already there: two backups within one second, or a clock set back, take the second after
-    // the newest name instead of an older free one the retention would remove at once.
+    // the newest name instead of an older free one the retention would remove at once. Only a
+    // complete backup counts as one already there: a stray file or directory named like a backup
+    // is nothing the retention touches, so it must not set the names of every backup after it.
     let newest = std::fs::read_dir(&config.dir)?
         .filter_map(Result::ok)
+        .filter(|e| e.path().join("BACKUP").is_file())
         .filter_map(|e| moment_secs(&e.file_name().to_string_lossy()))
         .max();
-    let mut moment = unix_now().max(newest.map_or(0, |secs| secs + 1));
+    let now = unix_now();
+    let mut moment = now.max(newest.map_or(0, |secs| secs + 1));
     while config.dir.join(moment_name(moment)).exists() {
         moment += 1;
+    }
+    // Names end with the last moment of the year 9999: the retention counts only names of that
+    // shape, so a backup named past it would never be removed. Nothing is written for it.
+    if moment > LAST_MOMENT {
+        return Err(io::Error::other(format!(
+            "no name is left for a new backup: the newest backup in {} is named {}, and backup \
+             names end at {}; move it out of the directory",
+            config.dir.display(),
+            newest.map_or_else(String::new, moment_name),
+            moment_name(LAST_MOMENT)
+        )));
     }
     let name = moment_name(moment);
     let partial = config.dir.join(format!(".partial-{name}"));
@@ -188,9 +206,12 @@ fn build(
     name: &str,
 ) -> io::Result<()> {
     std::fs::create_dir_all(partial.join("global"))?;
+    // `taken` is the backup's name, which orders it among the backups; `taken at` is the clock,
+    // which the name follows unless the newest backup is named later than the clock reads.
     let mut manifest = format!(
-        "nusadb backup\nwritten by nusadb {}\ntaken {name}\n",
-        env!("CARGO_PKG_VERSION")
+        "nusadb backup\nwritten by nusadb {}\ntaken {name}\ntaken at {}\n",
+        env!("CARGO_PKG_VERSION"),
+        moment_name(unix_now())
     );
     let mut synced_dirs: Vec<PathBuf> = Vec::new();
     for db in manager.database_names() {
@@ -666,6 +687,97 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left, vec![format!("recent.dropped-{new_ms}")]);
+    }
+
+    /// A stray entry named like a backup (a plain file, a directory without a manifest) is not
+    /// a backup: it sets no later backup's name, and the retention leaves it alone.
+    #[test]
+    fn a_stray_entry_named_like_a_backup_names_no_later_backup() {
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let m = manager(data.path(), None);
+        with_rows(&m, "nusadb", 2);
+        std::fs::write(backups.path().join("30000101T000000Z"), "a file").unwrap();
+        std::fs::create_dir_all(backups.path().join("21500101T000000Z")).unwrap();
+        std::fs::create_dir_all(backups.path().join("notes")).unwrap();
+        let before = unix_now();
+        let dir = run_backup(&m, &config(backups.path(), 1)).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let moment = moment_secs(&name).unwrap();
+        assert!(
+            (before..before + 60).contains(&moment),
+            "{name} is not named for the clock"
+        );
+        assert!(dir.join("BACKUP").exists());
+        for stray in ["30000101T000000Z", "21500101T000000Z", "notes"] {
+            assert!(backups.path().join(stray).exists(), "{stray} was removed");
+        }
+        // A complete backup, however named, does set the next name.
+        std::fs::write(
+            backups.path().join("21500101T000000Z").join("BACKUP"),
+            "nusadb backup\n",
+        )
+        .unwrap();
+        let dir = run_backup(&m, &config(backups.path(), 5)).unwrap();
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "21500101T000001Z"
+        );
+    }
+
+    /// No backup is named past the last moment a name spells: a backup that would be is refused
+    /// with a clear error and leaves nothing behind, since the retention would never remove it.
+    #[test]
+    fn no_backup_is_named_past_the_last_moment() {
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let m = manager(data.path(), None);
+        with_rows(&m, "nusadb", 2);
+        assert_eq!(moment_name(LAST_MOMENT), "99991231T235959Z");
+        assert_eq!(moment_secs("99991231T235959Z"), Some(LAST_MOMENT));
+        assert_ne!(moment_name(LAST_MOMENT + 1).len(), 16);
+        let last = backups.path().join("99991231T235959Z");
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::write(last.join("BACKUP"), "nusadb backup\n").unwrap();
+        let err = run_backup(&m, &config(backups.path(), 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("99991231T235959Z"), "{err}");
+        let names: Vec<String> = std::fs::read_dir(backups.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["99991231T235959Z".to_owned()]);
+    }
+
+    /// The manifest carries both the name a backup took and the clock when it was taken.
+    #[test]
+    fn the_manifest_says_when_a_backup_was_taken() {
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let m = manager(data.path(), None);
+        with_rows(&m, "nusadb", 2);
+        let ahead = moment_name(unix_now() + 3600);
+        std::fs::create_dir_all(backups.path().join(&ahead)).unwrap();
+        std::fs::write(
+            backups.path().join(&ahead).join("BACKUP"),
+            "nusadb backup\n",
+        )
+        .unwrap();
+        let dir = run_backup(&m, &config(backups.path(), 5)).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let manifest = std::fs::read_to_string(dir.join("BACKUP")).unwrap();
+        assert!(
+            manifest.contains(&format!("\ntaken {name}\n")),
+            "{manifest}"
+        );
+        let at = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("taken at "))
+            .unwrap();
+        let at = moment_secs(at).unwrap();
+        assert!(at < moment_secs(&name).unwrap(), "{manifest}");
+        assert!(at + 60 > unix_now(), "{manifest}");
     }
 
     #[test]
