@@ -5632,6 +5632,7 @@ fn only_a_noted_sequence_that_nothing_committed_is_dropped_as_a_database_opens()
 /// committed goes with the schema's entries. A sequence no session noted there (a release before
 /// 0.1.0-beta.11 made it after the process stopped), or a noted one something committed since,
 /// keeps the schema's entries, and itself, as they are; a noted one nothing committed still goes.
+/// Of the entries kept, a sequence a committed creation filed in the schema stays too.
 #[test]
 fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
     use nusadb_btree::BtreeEngine;
@@ -5649,15 +5650,34 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
         "nusadb_temp_1.left",
         "nusadb_temp_2.invoice_no",
         "nusadb_temp_2.left",
+        "nusadb_temp_2.counted",
+        "nusadb_temp_2.filed",
         "nusadb_temp_3.s",
     ] {
         engine.create_sequence(txn, &plain_sequence(key)).unwrap();
     }
+    // A sequence a committed creation filed in the schema.
+    super::object_schema::record(
+        &engine,
+        txn,
+        super::object_schema::SEQUENCE,
+        "nusadb_temp_2.filed",
+        "nusadb_temp_2",
+    )
+    .unwrap();
     super::seqcatalog::record(&engine, txn, &plain_sequence("nusadb_temp_3.s")).unwrap();
+    super::seqcatalog::record(&engine, txn, &plain_sequence("nusadb_temp_2.counted")).unwrap();
     engine.commit(txn).unwrap();
     let creating = engine.begin(IsolationLevel::default()).unwrap();
     super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_1", "nusadb_temp_1.left");
     super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_2", "nusadb_temp_2.left");
+    // Noted, and committed since: it stays with the kept entries of its schema.
+    super::temp_leftovers::note_sequence(
+        &engine,
+        creating,
+        "nusadb_temp_2",
+        "nusadb_temp_2.counted",
+    );
     super::temp_leftovers::note_sequence(&engine, creating, "nusadb_temp_3", "nusadb_temp_3.s");
     engine.commit(creating).unwrap();
 
@@ -5669,7 +5689,10 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
         [
             (
                 "nusadb_temp_2".to_owned(),
-                vec!["nusadb_temp_2.invoice_no".to_owned()]
+                vec![
+                    "nusadb_temp_2.counted".to_owned(),
+                    "nusadb_temp_2.invoice_no".to_owned()
+                ]
             ),
             (
                 "nusadb_temp_3".to_owned(),
@@ -5682,7 +5705,12 @@ fn a_dead_schema_keeps_its_entries_for_a_sequence_no_session_noted() {
     for key in ["nusadb_temp_1.left", "nusadb_temp_2.left"] {
         assert!(engine.lookup_sequence(key).unwrap().is_none(), "{key}");
     }
-    for key in ["nusadb_temp_2.invoice_no", "nusadb_temp_3.s"] {
+    for key in [
+        "nusadb_temp_2.invoice_no",
+        "nusadb_temp_2.counted",
+        "nusadb_temp_2.filed",
+        "nusadb_temp_3.s",
+    ] {
         assert!(engine.lookup_sequence(key).unwrap().is_some(), "{key}");
     }
     // Nothing is left for a later open to take for a namesake.

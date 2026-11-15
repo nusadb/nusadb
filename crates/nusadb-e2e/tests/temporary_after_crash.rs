@@ -687,6 +687,8 @@ fn an_unfiled_sequence_of_a_schema_named_with_a_dot_is_not_reported() {
         .unwrap();
     engine.create_schema(txn, "nusadb_temp_1.x").unwrap();
     engine.create_schema(txn, "gone").unwrap();
+    // A schema whose name begins the dotted key, short of its dot, does not own it.
+    engine.create_schema(txn, "go").unwrap();
     engine.commit(txn).unwrap();
     for sql in [
         "CREATE TABLE \"nusadb_temp_1.x\".t (id SERIAL)",

@@ -833,7 +833,8 @@ async fn a_body_that_reads_the_acting_role_is_not_maintained_row_by_row() {
 /// A materialized view renamed with `ALTER MATERIALIZED VIEW ... RENAME TO`, or with `ALTER TABLE`,
 /// keeps its definition, its incremental maintenance and the record of what it reads: it refreshes
 /// under its new name from the same tables, also once the database has opened again.
-/// `ALTER MATERIALIZED VIEW` refuses a name that is not a materialized view's.
+/// `ALTER MATERIALIZED VIEW` refuses a name that is not a materialized view's. Its comment goes with
+/// it.
 #[tokio::test]
 async fn a_renamed_materialized_view_keeps_what_it_reads() {
     let mut db = Db::new().await;
@@ -846,11 +847,23 @@ async fn a_renamed_materialized_view_keeps_what_it_reads() {
         "CREATE MATERIALIZED VIEW mv AS SELECT n FROM t",
         "CREATE MATERIALIZED VIEW mw WITH (incremental = true) AS SELECT n FROM t",
         "RESET search_path",
+        "COMMENT ON MATERIALIZED VIEW mv IS 'kept'",
+        "COMMENT ON MATERIALIZED VIEW mw IS 'kept too'",
         "ALTER MATERIALIZED VIEW mv RENAME TO mv2",
         "ALTER TABLE mw RENAME TO mw2",
     ] {
         ok(root, sql).await;
     }
+    // The comments go with the views.
+    assert_eq!(
+        list(
+            root,
+            "SELECT object_name || '=' || description FROM information_schema.nusadb_comments \
+             WHERE object_type = 'MATERIALIZED VIEW' ORDER BY 1"
+        )
+        .await,
+        "mv2=kept,mw2=kept too"
+    );
     refused(root, "ALTER MATERIALIZED VIEW app.t RENAME TO x", "42809").await;
     let recorded = "SELECT name FROM nusadb_matview_tables WHERE view_id = table_id ORDER BY 1";
     assert_eq!(list(root, recorded).await, "mv2,mw2");
@@ -1267,4 +1280,39 @@ async fn a_column_dropped_with_cascade_names_each_object_it_takes() {
         );
     }
     assert_eq!(list(&mut conn, "SELECT count(*) FROM mc2").await, "0");
+}
+
+/// A view an earlier release made over a partitioned table, or a table others inherit from, is
+/// recorded over it as the database opens though partitions and children were made after the view:
+/// they are read through the table, not named by the body.
+#[tokio::test]
+async fn an_earlier_view_over_a_parent_reads_the_parts_made_after_it() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE parted (k INT, n TEXT) PARTITION BY RANGE (k)",
+        "CREATE TABLE par (n TEXT)",
+        "CREATE MATERIALIZED VIEW mpart AS SELECT n FROM parted",
+        "CREATE MATERIALIZED VIEW mpar AS SELECT n FROM par",
+    ] {
+        ok(root, sql).await;
+    }
+    // As an earlier release left them: nothing recorded.
+    ok(root, "DELETE FROM nusadb_matview_tables").await;
+    for sql in [
+        "CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO parted VALUES (1, 'part')",
+        "CREATE TABLE kid () INHERITS (par)",
+        "INSERT INTO kid VALUES ('kid')",
+    ] {
+        ok(root, sql).await;
+    }
+    let settled = nusadb_sql::settle_materialized_views(&*db.engine).unwrap();
+    assert_eq!(settled.recorded, ["mpart", "mpar"]);
+    assert!(settled.unresolved.is_empty(), "{:?}", settled.unresolved);
+    let root = &mut db.root;
+    for (view, rows) in [("mpart", "part"), ("mpar", "kid")] {
+        ok(root, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(list(root, &format!("SELECT n FROM {view}")).await, rows);
+    }
 }
