@@ -702,6 +702,31 @@ pub(super) fn forget(
     Ok(())
 }
 
+/// Whether the table `table` is a materialized view's backing table, as the record tells it from the
+/// view's own row: through the index over the view, so the answer costs the same however many
+/// materialized views there are. Every view this release creates has that row, and every view an
+/// earlier release made is given it as the database opens. `None` when there is no record to ask
+/// (none was made yet, or a table that is not the record holds its name).
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn records_as_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+) -> Result<Option<bool>, Error> {
+    let Found::Catalog(catalog) = find(engine, txn)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        rows_of(engine, txn, &catalog, Rows::Of(table))?
+            .iter()
+            .any(|(_, view, recorded)| {
+                *view == table && matches!(recorded, Recorded::Table(own) if own.id == table)
+            }),
+    ))
+}
+
 /// A relation a materialized view may be recorded over.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Read<'a> {

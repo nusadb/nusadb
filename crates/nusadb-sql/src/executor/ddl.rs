@@ -2255,8 +2255,15 @@ fn drop_table_with(
 ) -> Result<ExecutionResult, Error> {
     match engine.lookup_table_as_of_in(txn, &plan.schema, &plan.table)? {
         // A materialized view's backing table goes only with the view: dropped on its own, it would
-        // leave the definition behind under a name no statement could free again.
-        Some(_) if super::is_materialized_view(engine, txn, &plan.schema, &plan.table)? => {
+        // leave the definition behind under a name no statement could free again. The record says
+        // through its index whether the table can be one, so the definitions are read only for a
+        // table it records as a view's, or when there is no record.
+        Some(found)
+            if plan.schema == nusadb_core::PUBLIC_SCHEMA
+                && super::matview_tables::records_as_view(engine, txn, found.id)?
+                    != Some(false)
+                && super::is_materialized_view(engine, txn, &plan.schema, &plan.table)? =>
+        {
             return Err(Error::WrongObjectType(format!(
                 "\"{}\" is not a table; use DROP MATERIALIZED VIEW to remove a materialized view",
                 plan.table
