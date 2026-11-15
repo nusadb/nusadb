@@ -2957,8 +2957,8 @@ fn recognize_refresh(sql: &str) -> Option<Result<ast::Statement, Error>> {
 /// Recognize `ALTER MATERIALIZED VIEW [IF EXISTS] <name> RENAME TO <new>`, which the generic parser
 /// does not take. A materialized view's backing store is a table of the default schema, so this is
 /// the table rename of [`ast::AlterTableAction::RenameTable`], marked as naming a materialized view.
-/// Any other `ALTER MATERIALIZED VIEW` action is refused as unsupported; any other statement falls
-/// through (`None`).
+/// `OWNER TO` is recognized before this; any other `ALTER MATERIALIZED VIEW` action is refused as
+/// unsupported. Any other statement falls through (`None`).
 fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
     let trimmed = sql.trim();
     if !starts_with_three(trimmed, "alter", "materialized", "view") {
@@ -2976,7 +2976,7 @@ fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> 
         let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         let object = parser.parse_object_name(false).map_err(syntax)?;
         if !parser.parse_keywords(&[Keyword::RENAME, Keyword::TO]) {
-            return unsupported("ALTER MATERIALIZED VIEW supports only RENAME TO");
+            return unsupported("ALTER MATERIALIZED VIEW supports only RENAME TO and OWNER TO");
         }
         let new_name = parser.parse_object_name(false).map_err(syntax)?;
         expect_statement_end(&mut parser)?;
