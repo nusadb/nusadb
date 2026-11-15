@@ -1188,18 +1188,23 @@ pub fn tsvector_concat(left: &str, right: &str) -> Result<String, Error> {
 /// A `42601`-coded [`Error::Coded`] for a malformed `tsquery`, or [`Error::Unsupported`] for an
 /// unimplemented weight form.
 pub fn numnode(input: &str) -> Result<i32, Error> {
-    Ok(parse_tsquery_operand(input)?.map_or(0, |query| count_nodes(&query)))
+    Ok(parse_tsquery_operand(input)?.map_or(0, |parsed| count_nodes(&parsed.query)))
 }
 
 /// Count the nodes of a parsed query: each lexeme and each `&`/`|`/`!`/`<->` operator is one
-/// node.
+/// node (a chain of `n` operands holds `n - 1` operators).
 fn count_nodes(query: &TsQuery) -> i32 {
     match query {
         TsQuery::Lexeme(_) => 1,
         TsQuery::Not(inner) => 1 + count_nodes(inner),
-        TsQuery::And(a, b) | TsQuery::Or(a, b) | TsQuery::Phrase(_, a, b) => {
-            1 + count_nodes(a) + count_nodes(b)
+        TsQuery::And(operands) | TsQuery::Or(operands) => {
+            let operators = i32::try_from(operands.len()).unwrap_or(i32::MAX) - 1;
+            operands.iter().fold(operators, |n, q| n + count_nodes(q))
         },
+        TsQuery::Phrase(first, rest) => rest.iter().fold(
+            i32::try_from(rest.len()).unwrap_or(i32::MAX) + count_nodes(first),
+            |n, (_, q)| n + count_nodes(q),
+        ),
     }
 }
 
@@ -1210,7 +1215,7 @@ fn count_nodes(query: &TsQuery) -> i32 {
 /// # Errors
 /// A `42601`-coded [`Error::Coded`] for a malformed `tsquery`, or [`Error::Unsupported`] for an
 /// unimplemented weight form.
-fn parse_tsquery_operand(input: &str) -> Result<Option<TsQuery>, Error> {
+fn parse_tsquery_operand(input: &str) -> Result<Option<Parsed>, Error> {
     if input.trim().is_empty() {
         return Ok(None);
     }
@@ -1224,7 +1229,7 @@ fn parse_tsquery_operand(input: &str) -> Result<Option<TsQuery>, Error> {
 /// A `42601`-coded [`Error::Coded`] for a malformed operand, or [`Error::Unsupported`] for an
 /// unimplemented weight form.
 pub fn ts_and(left: &str, right: &str) -> Result<String, Error> {
-    combine(left, right, TsQuery::And)
+    combine(left, right, Operator::And)
 }
 
 /// `tsquery || tsquery` — combine two queries with `|` (OR); an empty operand is the identity (the
@@ -1234,21 +1239,19 @@ pub fn ts_and(left: &str, right: &str) -> Result<String, Error> {
 /// A `42601`-coded [`Error::Coded`] for a malformed operand, or [`Error::Unsupported`] for an
 /// unimplemented weight form.
 pub fn ts_or(left: &str, right: &str) -> Result<String, Error> {
-    combine(left, right, TsQuery::Or)
+    combine(left, right, Operator::Or)
 }
 
-/// Combine two `tsquery` operands with `combiner` (`&` or `|`), rendering the result canonically. An
+/// Combine two `tsquery` operands with `operator` (`&` or `|`), rendering the result canonically. An
 /// empty operand drops out, leaving the other side (or the empty query if both are empty).
-fn combine(
-    left: &str,
-    right: &str,
-    combiner: fn(Box<TsQuery>, Box<TsQuery>) -> TsQuery,
-) -> Result<String, Error> {
+fn combine(left: &str, right: &str, operator: Operator) -> Result<String, Error> {
     let combined = match (parse_tsquery_operand(left)?, parse_tsquery_operand(right)?) {
-        (Some(l), Some(r)) => Some(combiner(Box::new(l), Box::new(r))),
+        (Some(l), Some(r)) => Some(operator.apply(l, r)?),
         (one, other) => one.or(other),
     };
-    Ok(render_or_empty(combined.as_ref()))
+    Ok(render_or_empty(
+        combined.as_ref().map(|parsed| &parsed.query),
+    ))
 }
 
 /// `!! tsquery` — negate a query with `!`; the empty query stays empty. `!!'cat'` -> `!'cat'`.
@@ -1257,8 +1260,12 @@ fn combine(
 /// A `42601`-coded [`Error::Coded`] for a malformed operand, or [`Error::Unsupported`] for an
 /// unimplemented weight form.
 pub fn ts_not(input: &str) -> Result<String, Error> {
-    let negated = parse_tsquery_operand(input)?.map(|q| TsQuery::Not(Box::new(q)));
-    Ok(render_or_empty(negated.as_ref()))
+    let negated = parse_tsquery_operand(input)?
+        .map(Parsed::negated)
+        .transpose()?;
+    Ok(render_or_empty(
+        negated.as_ref().map(|parsed| &parsed.query),
+    ))
 }
 
 /// Render a (possibly empty) query to its canonical text form; the empty query is `""`.
@@ -1340,23 +1347,137 @@ enum Normalized {
 }
 
 /// A parsed `tsquery`: the boolean/phrase structure over lexemes.
+///
+/// A chain of one operator (`a & b & c`, `a <-> b <2> c`) is one node over all its operands,
+/// however long it is written. The tree is then only as deep as the query is nested (its `!`s, and
+/// a group under an operator of another kind), which the parser bounds by [`MAX_TSQUERY_DEPTH`],
+/// so a walk over it never recurses further than that, whatever the query's size. A chain's
+/// operands combine from left to right, as the chain written without parentheses groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TsQuery {
     Lexeme(String),
     Not(Box<Self>),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-    /// `L <n> R` — `R` starts exactly `n` positions past `L`'s end (`<->` is `<1>`).
-    Phrase(u32, Box<Self>, Box<Self>),
+    /// `a & b & ...`: at least two operands.
+    And(Vec<Self>),
+    /// `a | b | ...`: at least two operands.
+    Or(Vec<Self>),
+    /// `first <n> next <m> ...`: the first operand, then each further operand with the distance
+    /// before it, which it starts exactly that many positions past the end of what precedes it
+    /// (`<->` is `<1>`).
+    Phrase(Box<Self>, Vec<(u32, Self)>),
+}
+
+/// How deeply a `tsquery` may nest: the `!`s and parenthesized groups on the way from the whole
+/// query down to a lexeme. A chain of one operator counts as one level however long it is. The
+/// reference engine's own ceiling on nested `!` is lower still; a deeper query is refused with
+/// `54001` rather than walked.
+const MAX_TSQUERY_DEPTH: usize = 100;
+
+/// A parsed `tsquery` with its nesting depth, which every operator that joins two queries carries
+/// forward so the depth is known without walking the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parsed {
+    query: TsQuery,
+    /// A lexeme is 0; an operator is one more than its deepest operand, a chain extended by an
+    /// operand one more than that operand at least.
+    depth: usize,
+}
+
+impl Parsed {
+    /// Refuse a query nested deeper than [`MAX_TSQUERY_DEPTH`].
+    fn bounded(self) -> Result<Self, Error> {
+        if self.depth > MAX_TSQUERY_DEPTH {
+            return Err(Error::ValueNestingTooDeep {
+                what: "tsquery",
+                limit: MAX_TSQUERY_DEPTH,
+            });
+        }
+        Ok(self)
+    }
+
+    /// `!self`.
+    fn negated(self) -> Result<Self, Error> {
+        Self {
+            query: TsQuery::Not(Box::new(self.query)),
+            depth: self.depth + 1,
+        }
+        .bounded()
+    }
+}
+
+/// A binary `tsquery` operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Or,
+    And,
+    /// `<N>` (`<->` is `<1>`).
+    Phrase(u32),
+}
+
+impl Operator {
+    /// Binding strength: `|` loosest, then `&`, then `<->`.
+    const fn precedence(self) -> u8 {
+        match self {
+            Self::Or => 1,
+            Self::And => 2,
+            Self::Phrase(_) => 3,
+        }
+    }
+
+    /// `left <op> right`. When `left` is already a chain of this operator the operand joins it,
+    /// which is what the chain written left to right means; a group under another operator
+    /// nests.
+    fn apply(self, left: Parsed, right: Parsed) -> Result<Parsed, Error> {
+        let extends = matches!(
+            (self, &left.query),
+            (Self::And, TsQuery::And(_))
+                | (Self::Or, TsQuery::Or(_))
+                | (Self::Phrase(_), TsQuery::Phrase(..))
+        );
+        let depth = if extends {
+            left.depth.max(right.depth + 1)
+        } else {
+            left.depth.max(right.depth) + 1
+        };
+        Parsed {
+            query: TsQuery::chained(self, left.query, right.query),
+            depth,
+        }
+        .bounded()
+    }
 }
 
 impl TsQuery {
+    /// `left <operator> right`: `right` joins the chain `left` already is of this operator, as the
+    /// chain written left to right means; any other `left` becomes the first operand of a new one.
+    fn chained(operator: Operator, left: Self, right: Self) -> Self {
+        match (operator, left) {
+            (Operator::And, Self::And(mut operands)) => {
+                operands.push(right);
+                Self::And(operands)
+            },
+            (Operator::Or, Self::Or(mut operands)) => {
+                operands.push(right);
+                Self::Or(operands)
+            },
+            (Operator::Phrase(distance), Self::Phrase(first, mut rest)) => {
+                rest.push((distance, right));
+                Self::Phrase(first, rest)
+            },
+            (Operator::And, left) => Self::And(vec![left, right]),
+            (Operator::Or, left) => Self::Or(vec![left, right]),
+            (Operator::Phrase(distance), left) => {
+                Self::Phrase(Box::new(left), vec![(distance, right)])
+            },
+        }
+    }
+
     /// Binding strength for canonical printing: `|` loosest, then `&`, then `<->`, then
     /// `!`/atoms.
     const fn precedence(&self) -> u8 {
         match self {
-            Self::Or(..) => 1,
-            Self::And(..) => 2,
+            Self::Or(_) => 1,
+            Self::And(_) => 2,
             Self::Phrase(..) => 3,
             Self::Not(_) | Self::Lexeme(_) => 4,
         }
@@ -1365,58 +1486,49 @@ impl TsQuery {
     /// Render in the reference engine's canonical form: children parenthesized (with interior spaces, `( 'a' | 'b' )`)
     /// only where precedence requires.
     fn render(&self, out: &mut String) {
+        // An operand of an operator binding at `at_least` or looser is parenthesized.
+        let operand = |out: &mut String, side: &Self, at_least: u8| {
+            if side.precedence() < at_least {
+                out.push_str("( ");
+                side.render(out);
+                out.push_str(" )");
+            } else {
+                side.render(out);
+            }
+        };
         match self {
             Self::Lexeme(lexeme) => out.push_str(&quote_lexeme(lexeme)),
             Self::Not(inner) => {
                 out.push('!');
-                if inner.precedence() < 4 {
-                    out.push_str("( ");
-                    inner.render(out);
-                    out.push_str(" )");
-                } else {
-                    inner.render(out);
-                }
+                operand(out, inner, 4);
             },
-            Self::Phrase(distance, left, right) => {
-                for (i, side) in [left, right].into_iter().enumerate() {
-                    if i > 0 {
-                        if *distance == 1 {
-                            out.push_str(" <-> ");
-                        } else {
-                            out.push_str(" <");
-                            out.push_str(&distance.to_string());
-                            out.push_str("> ");
-                        }
+            Self::Phrase(first, rest) => {
+                operand(out, first, 3);
+                for (distance, side) in rest {
+                    if *distance == 1 {
+                        out.push_str(" <-> ");
+                    } else {
+                        out.push_str(" <");
+                        out.push_str(&distance.to_string());
+                        out.push_str("> ");
                     }
                     // The reference form keeps a nested right-hand phrase parenthesized
-                    // (`'a' <-> ( 'b' <-> 'c' )`), so the right side needs parens at equal
+                    // (`'a' <-> ( 'b' <-> 'c' )`), so a later operand needs parens at equal
                     // precedence too.
-                    if side.precedence() < 3 + u8::from(i == 1) {
-                        out.push_str("( ");
-                        side.render(out);
-                        out.push_str(" )");
-                    } else {
-                        side.render(out);
-                    }
+                    operand(out, side, 4);
                 }
             },
-            Self::And(left, right) | Self::Or(left, right) => {
-                let (my_prec, op) = if matches!(self, Self::And(..)) {
+            Self::And(operands) | Self::Or(operands) => {
+                let (my_prec, op) = if matches!(self, Self::And(_)) {
                     (2, " & ")
                 } else {
                     (1, " | ")
                 };
-                for (i, side) in [left, right].into_iter().enumerate() {
+                for (i, side) in operands.iter().enumerate() {
                     if i > 0 {
                         out.push_str(op);
                     }
-                    if side.precedence() < my_prec {
-                        out.push_str("( ");
-                        side.render(out);
-                        out.push_str(" )");
-                    } else {
-                        side.render(out);
-                    }
+                    operand(out, side, my_prec);
                 }
             },
         }
@@ -1428,8 +1540,8 @@ impl TsQuery {
         match self {
             Self::Lexeme(lexeme) => doc.contains_key(lexeme.as_str()),
             Self::Not(inner) => !inner.matches(doc),
-            Self::And(left, right) => left.matches(doc) && right.matches(doc),
-            Self::Or(left, right) => left.matches(doc) || right.matches(doc),
+            Self::And(operands) => operands.iter().all(|side| side.matches(doc)),
+            Self::Or(operands) => operands.iter().any(|side| side.matches(doc)),
             Self::Phrase(..) => !self.extents(doc).is_empty(),
         }
     }
@@ -1461,53 +1573,22 @@ impl TsQuery {
                     Extents::Fin(exc.into_iter().map(|p| (p, p)).collect())
                 },
             },
-            Self::And(left, right) => match (left.extents(doc), right.extents(doc)) {
-                (Extents::Fin(a), Extents::Fin(b)) => {
-                    let keep: std::collections::BTreeSet<(i64, i64)> = b.into_iter().collect();
-                    Extents::Fin(
-                        a.into_iter()
-                            .filter(|extent| keep.contains(extent))
-                            .collect(),
-                    )
-                },
-                (Extents::Fin(a), Extents::Cofin { exc, .. })
-                | (Extents::Cofin { exc, .. }, Extents::Fin(a)) => Extents::Fin(
-                    a.into_iter()
-                        .filter(|&(_, hi)| !exc.contains(&hi))
-                        .collect(),
-                ),
-                (Extents::Cofin { exc: a, width }, Extents::Cofin { exc: b, .. }) => {
-                    Extents::Cofin {
-                        exc: a.union(&b).copied().collect(),
-                        width,
-                    }
-                },
-            },
-            Self::Or(left, right) => match (left.extents(doc), right.extents(doc)) {
-                (Extents::Fin(mut a), Extents::Fin(b)) => {
-                    a.extend(b);
-                    a.sort_unstable();
-                    a.dedup();
-                    Extents::Fin(a)
-                },
-                (Extents::Fin(a), Extents::Cofin { exc, width })
-                | (Extents::Cofin { exc, width }, Extents::Fin(a)) => {
-                    let ends: std::collections::BTreeSet<i64> =
-                        a.iter().map(|&(_, hi)| hi).collect();
-                    Extents::Cofin {
-                        exc: exc.into_iter().filter(|p| !ends.contains(p)).collect(),
-                        width,
-                    }
-                },
-                (Extents::Cofin { exc: a, width }, Extents::Cofin { exc: b, .. }) => {
-                    Extents::Cofin {
-                        exc: a.intersection(&b).copied().collect(),
-                        width,
-                    }
-                },
-            },
-            Self::Phrase(distance, left, right) => {
-                phrase_extents(i64::from(*distance), left.extents(doc), right.extents(doc))
+            // A chain combines its operands' extents left to right, each with the next.
+            Self::And(operands) => operands
+                .iter()
+                .map(|side| side.extents(doc))
+                .reduce(and_extents)
+                .unwrap_or_else(|| Extents::Fin(Vec::new())),
+            Self::Or(operands) => operands
+                .iter()
+                .map(|side| side.extents(doc))
+                .reduce(or_extents)
+                .unwrap_or_else(|| Extents::Fin(Vec::new())),
+            Self::Phrase(first, rest) => {
+                rest.iter()
+                    .fold(first.extents(doc), |left, (distance, side)| {
+                        phrase_extents(i64::from(*distance), left, side.extents(doc))
+                    })
             },
         }
     }
@@ -1529,31 +1610,49 @@ impl TsQuery {
                 },
                 dropped @ Normalized::Dropped(_) => dropped,
             },
-            Self::And(left, right) => {
-                Self::normalize_bool(left.normalize(config), right.normalize(config), Self::And)
+            // A chain normalizes left to right, each operand combined with what the ones before
+            // it came to.
+            Self::And(operands) => Self::normalize_chain(operands, config, Operator::And),
+            Self::Or(operands) => Self::normalize_chain(operands, config, Operator::Or),
+            Self::Phrase(first, rest) => {
+                rest.into_iter()
+                    .fold(first.normalize(config), |left, (distance, side)| {
+                        Self::normalize_phrase(left, distance, side.normalize(config))
+                    })
             },
-            Self::Or(left, right) => {
-                Self::normalize_bool(left.normalize(config), right.normalize(config), Self::Or)
+        }
+    }
+
+    /// Normalize the operands of a `&`/`|` chain and combine them left to right (see
+    /// [`Self::normalize_bool`]).
+    fn normalize_chain(operands: Vec<Self>, config: Config, operator: Operator) -> Normalized {
+        operands
+            .into_iter()
+            .map(|operand| operand.normalize(config))
+            .reduce(|left, right| Self::normalize_bool(left, right, operator))
+            .unwrap_or(Normalized::Dropped(0))
+    }
+
+    /// Combine the normalized operands of `left <distance> right`: both kept joins them at the
+    /// distance widened by the dropped neighbors at the inner edges, one kept carries the dropped
+    /// span into its outer pad, both dropped adds up the span.
+    fn normalize_phrase(left: Normalized, distance: u32, right: Normalized) -> Normalized {
+        match (left, right) {
+            (Normalized::Kept(l, ll, lr), Normalized::Kept(r, rl, rr)) => {
+                let d = distance
+                    .saturating_add(lr)
+                    .saturating_add(rl)
+                    .min(MAXENTRYPOS);
+                Normalized::Kept(Self::chained(Operator::Phrase(d), l, r), ll, rr)
             },
-            Self::Phrase(distance, left, right) => {
-                match (left.normalize(config), right.normalize(config)) {
-                    (Normalized::Kept(l, ll, lr), Normalized::Kept(r, rl, rr)) => {
-                        let d = distance
-                            .saturating_add(lr)
-                            .saturating_add(rl)
-                            .min(MAXENTRYPOS);
-                        Normalized::Kept(Self::Phrase(d, Box::new(l), Box::new(r)), ll, rr)
-                    },
-                    (Normalized::Kept(l, ll, lr), Normalized::Dropped(w)) => {
-                        Normalized::Kept(l, ll, lr.saturating_add(distance).saturating_add(w))
-                    },
-                    (Normalized::Dropped(w), Normalized::Kept(r, rl, rr)) => {
-                        Normalized::Kept(r, w.saturating_add(distance).saturating_add(rl), rr)
-                    },
-                    (Normalized::Dropped(a), Normalized::Dropped(b)) => {
-                        Normalized::Dropped(a.saturating_add(distance).saturating_add(b))
-                    },
-                }
+            (Normalized::Kept(l, ll, lr), Normalized::Dropped(w)) => {
+                Normalized::Kept(l, ll, lr.saturating_add(distance).saturating_add(w))
+            },
+            (Normalized::Dropped(w), Normalized::Kept(r, rl, rr)) => {
+                Normalized::Kept(r, w.saturating_add(distance).saturating_add(rl), rr)
+            },
+            (Normalized::Dropped(a), Normalized::Dropped(b)) => {
+                Normalized::Dropped(a.saturating_add(distance).saturating_add(b))
             },
         }
     }
@@ -1561,19 +1660,65 @@ impl TsQuery {
     /// Combine two normalized `&`/`|` operands: both kept rebuilds the node (edge pads reset — a
     /// phrase distance never crosses a boolean operator), one kept collapses to that side (its
     /// own pads intact), both dropped stays dropped.
-    fn normalize_bool(
-        left: Normalized,
-        right: Normalized,
-        combine: fn(Box<Self>, Box<Self>) -> Self,
-    ) -> Normalized {
+    fn normalize_bool(left: Normalized, right: Normalized, operator: Operator) -> Normalized {
         match (left, right) {
             (Normalized::Kept(l, ..), Normalized::Kept(r, ..)) => {
-                Normalized::Kept(combine(Box::new(l), Box::new(r)), 0, 0)
+                Normalized::Kept(Self::chained(operator, l, r), 0, 0)
             },
             (kept @ Normalized::Kept(..), Normalized::Dropped(_))
             | (Normalized::Dropped(_), kept @ Normalized::Kept(..)) => kept,
             (Normalized::Dropped(_), Normalized::Dropped(_)) => Normalized::Dropped(0),
         }
+    }
+}
+
+/// The extents at which `left & right` matches: those common to both sides (a cofinite side
+/// excludes its end positions from the other; two cofinite sides exclude both sets).
+fn and_extents(left: Extents, right: Extents) -> Extents {
+    match (left, right) {
+        (Extents::Fin(a), Extents::Fin(b)) => {
+            let keep: std::collections::BTreeSet<(i64, i64)> = b.into_iter().collect();
+            Extents::Fin(
+                a.into_iter()
+                    .filter(|extent| keep.contains(extent))
+                    .collect(),
+            )
+        },
+        (Extents::Fin(a), Extents::Cofin { exc, .. })
+        | (Extents::Cofin { exc, .. }, Extents::Fin(a)) => Extents::Fin(
+            a.into_iter()
+                .filter(|&(_, hi)| !exc.contains(&hi))
+                .collect(),
+        ),
+        (Extents::Cofin { exc: a, width }, Extents::Cofin { exc: b, .. }) => Extents::Cofin {
+            exc: a.union(&b).copied().collect(),
+            width,
+        },
+    }
+}
+
+/// The extents at which `left | right` matches: either side's (a cofinite side stays cofinite,
+/// less the positions the other side ends at; two cofinite sides exclude only what both do).
+fn or_extents(left: Extents, right: Extents) -> Extents {
+    match (left, right) {
+        (Extents::Fin(mut a), Extents::Fin(b)) => {
+            a.extend(b);
+            a.sort_unstable();
+            a.dedup();
+            Extents::Fin(a)
+        },
+        (Extents::Fin(a), Extents::Cofin { exc, width })
+        | (Extents::Cofin { exc, width }, Extents::Fin(a)) => {
+            let ends: std::collections::BTreeSet<i64> = a.iter().map(|&(_, hi)| hi).collect();
+            Extents::Cofin {
+                exc: exc.into_iter().filter(|p| !ends.contains(p)).collect(),
+                width,
+            }
+        },
+        (Extents::Cofin { exc: a, width }, Extents::Cofin { exc: b, .. }) => Extents::Cofin {
+            exc: a.intersection(&b).copied().collect(),
+            width,
+        },
     }
 }
 
@@ -1716,94 +1861,105 @@ fn lex_phrase_distance(
     }
 }
 
-/// Recursive-descent parser over the lexed tokens, the reference engine's precedence:
-/// `|` < `&` < `<->` < `!`.
-struct QueryParser<'a> {
-    tokens: &'a [QueryToken],
-    pos: usize,
-    input: &'a str,
-}
-
-impl QueryParser<'_> {
-    fn or_expr(&mut self) -> Result<TsQuery, Error> {
-        let mut left = self.and_expr()?;
-        while matches!(self.tokens.get(self.pos), Some(QueryToken::Or)) {
-            self.pos += 1;
-            let right = self.and_expr()?;
-            left = TsQuery::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn and_expr(&mut self) -> Result<TsQuery, Error> {
-        let mut left = self.phrase_expr()?;
-        while matches!(self.tokens.get(self.pos), Some(QueryToken::And)) {
-            self.pos += 1;
-            let right = self.phrase_expr()?;
-            left = TsQuery::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn phrase_expr(&mut self) -> Result<TsQuery, Error> {
-        let mut left = self.unary()?;
-        while let Some(QueryToken::Phrase(distance)) = self.tokens.get(self.pos) {
-            let distance = *distance;
-            self.pos += 1;
-            let right = self.unary()?;
-            left = TsQuery::Phrase(distance, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn unary(&mut self) -> Result<TsQuery, Error> {
-        match self.tokens.get(self.pos) {
-            Some(QueryToken::Not) => {
-                self.pos += 1;
-                Ok(TsQuery::Not(Box::new(self.unary()?)))
-            },
-            Some(QueryToken::Open) => {
-                self.pos += 1;
-                let inner = self.or_expr()?;
-                if !matches!(self.tokens.get(self.pos), Some(QueryToken::Close)) {
-                    return Err(syntax_error(self.input));
-                }
-                self.pos += 1;
-                Ok(inner)
-            },
-            Some(QueryToken::Lexeme(lexeme)) => {
-                let lexeme = lexeme.clone();
-                self.pos += 1;
-                Ok(TsQuery::Lexeme(lexeme))
-            },
-            _ => Err(syntax_error(self.input)),
-        }
-    }
+/// What the `tsquery` parser has read but not yet resolved: an operator waiting for its right
+/// operand (or, for `!`, its operand), and an open parenthesis waiting for its close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    Open,
+    Not,
+    Binary(Operator),
 }
 
 /// Parse a `tsquery` from its input (or canonical) text form into its AST, case-folding each lexeme
 /// (the dictionary path shared by `to_tsquery` and `@@`).
-fn parse_tsquery_ast(input: &str) -> Result<TsQuery, Error> {
+fn parse_tsquery_ast(input: &str) -> Result<Parsed, Error> {
     parse_tsquery_with_case(input, true)
 }
 
 /// Parse a `tsquery`, choosing whether the lexemes are case-folded (`to_tsquery`) or kept verbatim
-/// (the `'…'::tsquery` literal cast).
-fn parse_tsquery_with_case(input: &str, lowercase: bool) -> Result<TsQuery, Error> {
+/// (the `'…'::tsquery` literal cast), with the reference engine's precedence `|` < `&` < `<->` <
+/// `!`, the binary operators grouping left to right.
+///
+/// The parser keeps its own stacks of operands and of waiting operators instead of recursing, so
+/// the text's nesting (parentheses, `!`s) costs no stack of this process; a parenthesized lexeme
+/// is accepted however many parentheses enclose it. The tree it builds is bounded by
+/// [`MAX_TSQUERY_DEPTH`] (`54001` beyond it), which bounds every later walk over the query.
+fn parse_tsquery_with_case(input: &str, lowercase: bool) -> Result<Parsed, Error> {
     let tokens = lex_tsquery(input, lowercase)?;
-    if tokens.is_empty() {
-        return Err(syntax_error(input));
-    }
-    let mut parser = QueryParser {
-        tokens: &tokens,
-        pos: 0,
-        input,
+    let mut operands: Vec<Parsed> = Vec::new();
+    let mut waiting: Vec<Waiting> = Vec::new();
+    // Whether an operand must come next (at the start, after an operator or an open
+    // parenthesis); else an operator or a close parenthesis.
+    let mut need_operand = true;
+    // Resolve the waiting operator `op` over the operands read so far.
+    let resolve = |op: Waiting, operands: &mut Vec<Parsed>| -> Result<(), Error> {
+        let right = operands.pop().ok_or_else(|| syntax_error(input))?;
+        let resolved = match op {
+            Waiting::Not => right.negated()?,
+            Waiting::Binary(operator) => {
+                let left = operands.pop().ok_or_else(|| syntax_error(input))?;
+                operator.apply(left, right)?
+            },
+            Waiting::Open => return Err(syntax_error(input)),
+        };
+        operands.push(resolved);
+        Ok(())
     };
-    let query = parser.or_expr()?;
-    if parser.pos != tokens.len() {
+    for token in tokens {
+        match token {
+            QueryToken::Lexeme(lexeme) if need_operand => {
+                operands.push(Parsed {
+                    query: TsQuery::Lexeme(lexeme),
+                    depth: 0,
+                });
+                need_operand = false;
+            },
+            QueryToken::Not if need_operand => waiting.push(Waiting::Not),
+            QueryToken::Open if need_operand => waiting.push(Waiting::Open),
+            QueryToken::Close if !need_operand => loop {
+                match waiting.pop() {
+                    Some(Waiting::Open) => break,
+                    Some(op) => resolve(op, &mut operands)?,
+                    None => return Err(syntax_error(input)),
+                }
+            },
+            QueryToken::And | QueryToken::Or | QueryToken::Phrase(_) if !need_operand => {
+                let operator = match token {
+                    QueryToken::And => Operator::And,
+                    QueryToken::Or => Operator::Or,
+                    QueryToken::Phrase(distance) => Operator::Phrase(distance),
+                    _ => return Err(syntax_error(input)),
+                };
+                // The operators read before bind at least as tightly (or are `!`): they take
+                // their operands first, which groups a chain left to right.
+                while let Some(&op) = waiting.last() {
+                    let binds_first = match op {
+                        Waiting::Open => false,
+                        Waiting::Not => true,
+                        Waiting::Binary(before) => before.precedence() >= operator.precedence(),
+                    };
+                    if !binds_first {
+                        break;
+                    }
+                    waiting.pop();
+                    resolve(op, &mut operands)?;
+                }
+                waiting.push(Waiting::Binary(operator));
+                need_operand = true;
+            },
+            _ => return Err(syntax_error(input)),
+        }
+    }
+    if need_operand {
         return Err(syntax_error(input));
     }
-    Ok(query)
+    while let Some(op) = waiting.pop() {
+        resolve(op, &mut operands)?;
+    }
+    match (operands.pop(), operands.is_empty()) {
+        (Some(parsed), true) => Ok(parsed),
+        _ => Err(syntax_error(input)),
+    }
 }
 
 /// Validate and canonicalize a `tsquery` literal — the `'…'::tsquery` cast.
@@ -1817,7 +1973,9 @@ fn parse_tsquery_with_case(input: &str, lowercase: bool) -> Result<TsQuery, Erro
 /// unimplemented weight operators.
 pub fn parse_tsquery(input: &str) -> Result<String, Error> {
     let mut out = String::new();
-    parse_tsquery_with_case(input, false)?.render(&mut out);
+    parse_tsquery_with_case(input, false)?
+        .query
+        .render(&mut out);
     Ok(out)
 }
 
@@ -1833,7 +1991,7 @@ pub fn parse_tsquery(input: &str) -> Result<String, Error> {
 /// a `42601`-coded [`Error::Coded`] for a malformed query (like the reference engine's `syntax error in tsquery`).
 pub fn to_tsquery(config: &str, text: &str) -> Result<String, Error> {
     let config = check_config(config)?;
-    let Normalized::Kept(query, ..) = parse_tsquery_ast(text)?.normalize(config) else {
+    let Normalized::Kept(query, ..) = parse_tsquery_ast(text)?.query.normalize(config) else {
         return Ok(String::new());
     };
     let mut out = String::new();
@@ -1881,14 +2039,11 @@ pub fn phraseto_tsquery(config: &str, text: &str) -> Result<String, Error> {
             continue; // a stopword: dropped, but the position gap it leaves still counts
         };
         let node = TsQuery::Lexeme(lexeme);
+        // One phrase chain over every word, however many: the query is two levels deep.
         query = Some(match query {
             None => (node, position),
             Some((chain, last)) => (
-                TsQuery::Phrase(
-                    position.saturating_sub(last),
-                    Box::new(chain),
-                    Box::new(node),
-                ),
+                TsQuery::chained(Operator::Phrase(position.saturating_sub(last)), chain, node),
                 position,
             ),
         });
@@ -1911,10 +2066,10 @@ pub fn tsquery_phrase(left: &str, right: &str, distance: i64) -> Result<String, 
         .filter(|&n| n <= MAXENTRYPOS)
         .ok_or_else(phrase_distance_error)?;
     let joined = match (parse_tsquery_operand(left)?, parse_tsquery_operand(right)?) {
-        (Some(l), Some(r)) => Some(TsQuery::Phrase(distance, Box::new(l), Box::new(r))),
+        (Some(l), Some(r)) => Some(Operator::Phrase(distance).apply(l, r)?),
         (one, other) => one.or(other),
     };
-    Ok(render_or_empty(joined.as_ref()))
+    Ok(render_or_empty(joined.as_ref().map(|parsed| &parsed.query)))
 }
 
 /// The `@@` match: does `tsvector` (text form) satisfy `tsquery` (text form)?
@@ -1932,7 +2087,7 @@ pub fn ts_match(tsvector: &str, tsquery: &str) -> Result<bool, Error> {
     }
     let entries = parse_tsvector_entries(tsvector)?;
     let query = parse_tsquery_ast(tsquery)?;
-    Ok(query.matches(&build_map(&entries)))
+    Ok(query.query.matches(&build_map(&entries)))
 }
 
 // ===== Relevance ranking: `ts_rank` / `ts_rank_cd` =====
@@ -2121,9 +2276,16 @@ fn collect_operands(q: &TsQuery, out: &mut std::collections::BTreeSet<String>) {
             out.insert(l.clone());
         },
         TsQuery::Not(inner) => collect_operands(inner, out),
-        TsQuery::And(a, b) | TsQuery::Or(a, b) | TsQuery::Phrase(_, a, b) => {
-            collect_operands(a, out);
-            collect_operands(b, out);
+        TsQuery::And(operands) | TsQuery::Or(operands) => {
+            for operand in operands {
+                collect_operands(operand, out);
+            }
+        },
+        TsQuery::Phrase(first, rest) => {
+            collect_operands(first, out);
+            for (_, operand) in rest {
+                collect_operands(operand, out);
+            }
         },
     }
 }
@@ -2280,7 +2442,7 @@ pub fn ts_rank(tsvector: &str, tsquery: &str, method: i32) -> Result<f32, Error>
     }
     let entries = parse_tsvector_entries(tsvector)?;
     let query = parse_tsquery_ast(tsquery)?;
-    Ok(calc_rank(&entries, &query, method))
+    Ok(calc_rank(&entries, &query.query, method))
 }
 
 /// One matched occurrence in the document representation used by cover-density ranking.
@@ -2325,8 +2487,8 @@ fn cover_eval(q: &TsQuery, present: &std::collections::HashMap<&str, Vec<WordPos
     match q {
         TsQuery::Lexeme(l) => present.contains_key(l.as_str()),
         TsQuery::Not(_) => true,
-        TsQuery::And(a, b) => cover_eval(a, present) && cover_eval(b, present),
-        TsQuery::Or(a, b) => cover_eval(a, present) || cover_eval(b, present),
+        TsQuery::And(operands) => operands.iter().all(|side| cover_eval(side, present)),
+        TsQuery::Or(operands) => operands.iter().any(|side| cover_eval(side, present)),
         TsQuery::Phrase(..) => {
             let view: DocMap<'_> = present
                 .iter()
@@ -2503,12 +2665,129 @@ pub fn ts_rank_cd(tsvector: &str, tsquery: &str, method: i32) -> Result<f32, Err
     }
     let entries = parse_tsvector_entries(tsvector)?;
     let query = parse_tsquery_ast(tsquery)?;
-    Ok(calc_rank_cd(&entries, &query, method))
+    Ok(calc_rank_cd(&entries, &query.query, method))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of one operator is one node however long it is: a query of many thousands of
+    /// operands parses, prints, matches, counts and drops without recursing once per operand.
+    #[test]
+    fn a_long_chain_of_one_operator_is_flat() {
+        let n = 20_000;
+        for (op, sep) in [("&", " & "), ("|", " | "), ("<->", " <-> ")] {
+            let text = std::iter::repeat_n("a", n).collect::<Vec<_>>().join(sep);
+            let parsed = parse_tsquery_with_case(&text, false).unwrap();
+            assert_eq!(parsed.depth, 1, "{op}");
+            assert_eq!(numnode(&text).unwrap(), i32::try_from(2 * n - 1).unwrap());
+            let rendered = parse_tsquery(&text).unwrap();
+            assert_eq!(rendered.matches(op).count(), n - 1, "{op}");
+            // `a` at one position cannot follow itself, so only the phrase chain fails to match.
+            assert_eq!(ts_match("'a':1", &text).unwrap(), op != "<->", "{op}");
+            // The dictionary path, and the rank functions, walk the same chain.
+            assert_eq!(to_tsquery("simple", &text).unwrap(), rendered, "{op}");
+            assert!(ts_rank("'a':1 'b':2", &text, 0).unwrap() >= 0.0);
+            assert!(ts_rank_cd("'a':1 'b':2", &text, 0).unwrap() >= 0.0);
+        }
+        // So are the plain-text forms over many words (positions past the last one representable
+        // share it, so the later phrase distances are `<0>`).
+        let words = std::iter::repeat_n("word", n).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            phraseto_tsquery("simple", &words)
+                .unwrap()
+                .matches(" <")
+                .count(),
+            n - 1
+        );
+        assert_eq!(
+            plainto_tsquery("simple", &words)
+                .unwrap()
+                .matches('&')
+                .count(),
+            n - 1
+        );
+    }
+
+    /// Parentheses cost the parser no nesting, so a lexeme wrapped in thousands of them is the
+    /// lexeme; the operators inside them nest the tree, and past the limit the query is refused
+    /// with `54001` rather than walked.
+    #[test]
+    fn nesting_is_bounded_and_parentheses_are_free() {
+        let wrapped = format!("{}a{}", "(".repeat(20_000), ")".repeat(20_000));
+        assert_eq!(parse_tsquery(&wrapped).unwrap(), "'a'");
+        let not = |n: usize| format!("{}a", "!".repeat(n));
+        assert_eq!(
+            parse_tsquery(&not(MAX_TSQUERY_DEPTH)).unwrap(),
+            format!("{}'a'", "!".repeat(MAX_TSQUERY_DEPTH))
+        );
+        for text in [
+            not(MAX_TSQUERY_DEPTH + 1),
+            not(20_000),
+            // Alternating operators nest one group under another.
+            (0..=MAX_TSQUERY_DEPTH).fold("a".to_owned(), |inner, i| {
+                if i % 2 == 0 {
+                    format!("a & ({inner})")
+                } else {
+                    format!("a | ({inner})")
+                }
+            }),
+        ] {
+            let err = parse_tsquery(&text).unwrap_err();
+            assert_eq!(err.sqlstate(), "54001", "{err}");
+            assert!(err.to_string().contains("tsquery nesting"), "{err}");
+            assert_eq!(to_tsquery("simple", &text).unwrap_err().sqlstate(), "54001");
+            assert_eq!(ts_match("'a':1", &text).unwrap_err().sqlstate(), "54001");
+        }
+        // The operators that join two queries keep the bound.
+        let deepest = not(MAX_TSQUERY_DEPTH);
+        assert_eq!(ts_not(&deepest).unwrap_err().sqlstate(), "54001");
+        assert_eq!(ts_and(&deepest, "b").unwrap_err().sqlstate(), "54001");
+        assert_eq!(ts_and("b", &deepest).unwrap_err().sqlstate(), "54001");
+        assert_eq!(
+            tsquery_phrase(&deepest, "b", 1).unwrap_err().sqlstate(),
+            "54001"
+        );
+        assert_eq!(
+            ts_not(&not(MAX_TSQUERY_DEPTH - 1)).unwrap(),
+            deepest.replace('a', "'a'")
+        );
+    }
+
+    /// The parser without recursion reads every shape the recursive one did, and refuses what it
+    /// refused.
+    #[test]
+    fn the_grammar_is_unchanged() {
+        for (input, canonical) in [
+            ("a & b | c", "'a' & 'b' | 'c'"),
+            ("a | b & c", "'a' | 'b' & 'c'"),
+            ("(a | b) & c", "( 'a' | 'b' ) & 'c'"),
+            ("a & (b | c)", "'a' & ( 'b' | 'c' )"),
+            ("a & (b & c)", "'a' & 'b' & 'c'"),
+            ("(a & b) & c", "'a' & 'b' & 'c'"),
+            ("!a & b", "!'a' & 'b'"),
+            ("!(a | b)", "!( 'a' | 'b' )"),
+            ("!!a", "!!'a'"),
+            ("a <-> b <-> c", "'a' <-> 'b' <-> 'c'"),
+            ("a <-> (b <-> c)", "'a' <-> ( 'b' <-> 'c' )"),
+            ("(a <-> b) <2> c", "'a' <-> 'b' <2> 'c'"),
+            ("a <-> b & c", "'a' <-> 'b' & 'c'"),
+            ("a & b <-> c", "'a' & 'b' <-> 'c'"),
+            ("!a <-> b", "!'a' <-> 'b'"),
+            ("((a))", "'a'"),
+            ("'a b' & c", "'a b' & 'c'"),
+        ] {
+            assert_eq!(parse_tsquery(input).unwrap(), canonical, "{input}");
+        }
+        for malformed in [
+            "", "a b", "a &", "& a", "()", "(a", "a)", "a !b", "!", "a & & b", "(a | ) b",
+            "a <-> ", "<-> a", "a (b)", "(a) b",
+        ] {
+            let err = parse_tsquery(malformed).unwrap_err();
+            assert_eq!(err.sqlstate(), "42601", "{malformed:?}: {err}");
+        }
+    }
 
     #[test]
     fn to_tsvector_matches_the_reference_simple_output() {

@@ -390,6 +390,26 @@ pub enum Error {
         limit: usize,
     },
 
+    /// A value with a grammar of its own (a `tsquery`, a `jsonpath` filter, a routine body) nested
+    /// deeper than the engine walks. Refused as the value is parsed, before the deep tree is built,
+    /// for the same reason as [`Self::NestingTooDeep`].
+    #[error("{what} nesting exceeds the maximum depth ({limit})")]
+    ValueNestingTooDeep {
+        /// What is nested: `tsquery`, `jsonpath` or `NusaScript`.
+        what: &'static str,
+        /// The maximum accepted nesting depth.
+        limit: usize,
+    },
+
+    /// A `FROM` clause joining more relations than the engine executes in one query: the joins
+    /// run one inside the other, so a list of any length is refused, like a statement nested too
+    /// deep, rather than run.
+    #[error("the FROM clause joins more than {limit} relations")]
+    JoinListTooLong {
+        /// The most relations one `FROM` clause may join.
+        limit: usize,
+    },
+
     /// `CREATE PROCEDURE` named a procedure that already exists (and no `OR REPLACE` was given).
     #[error("procedure `{name}` already exists")]
     ProcedureExists {
@@ -704,7 +724,9 @@ impl Error {
             // statement_too_complex — the nesting limit, not a fault.
             Self::TriggerRecursionLimit { .. }
             | Self::ProcedureRecursionLimit { .. }
-            | Self::NestingTooDeep { .. } => "54001",
+            | Self::NestingTooDeep { .. }
+            | Self::ValueNestingTooDeep { .. }
+            | Self::JoinListTooLong { .. } => "54001",
             // raise_exception — the user's own RAISE from a procedure body. Reporting this as an
             // engine fault is the single most misleading code here: the statement did exactly what
             // it was told to.
