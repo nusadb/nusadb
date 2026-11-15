@@ -30,6 +30,8 @@
 //! never read or written: nothing is recorded, and every `REFRESH` of a view is refused.
 #![allow(clippy::wildcard_imports)]
 
+use std::ops::Bound;
+
 use super::*;
 use crate::planner::{BoundTable, BoundView};
 
@@ -59,10 +61,31 @@ const CATALOG_SCHEMA: [ColumnType; 4] = [
     ColumnType::Int,
 ];
 
+/// The index over the catalog's `view_id`: the rows recorded for one view.
+const VIEW_INDEX: &str = "nusadb_matview_tables_view";
+
+/// The index over the catalog's `(table_id, name)`: the rows that record one relation.
+const READ_INDEX: &str = "nusadb_matview_tables_read";
+
+/// The columns of [`VIEW_INDEX`].
+const VIEW_INDEX_COLUMNS: [&str; 1] = ["view_id"];
+
+/// The columns of [`READ_INDEX`].
+const READ_INDEX_COLUMNS: [&str; 2] = ["table_id", "name"];
+
+/// The catalog as a transaction sees it: its table and, when present, its indexes. A catalog an
+/// earlier build of this release made has none until the database opens, and is read by a scan.
+#[derive(Debug, Clone, Copy)]
+struct Catalog {
+    table: nusadb_core::TableId,
+    by_view: Option<nusadb_core::IndexId>,
+    by_read: Option<nusadb_core::IndexId>,
+}
+
 /// What the catalog's name resolves to.
 enum Found {
     Missing,
-    Catalog(nusadb_core::TableId),
+    Catalog(Catalog),
     Foreign,
 }
 
@@ -76,10 +99,68 @@ fn find(engine: &dyn StorageEngine, txn: TxnId) -> Result<Found, Error> {
                     .zip(CATALOG_COLUMNS)
                     .all(|(c, (name, ty))| c.name == name && c.ty == ty && !c.nullable) =>
         {
-            Found::Catalog(t.id)
+            Found::Catalog(Catalog {
+                table: t.id,
+                by_view: index_over(engine, txn, t.id, &VIEW_INDEX_COLUMNS)?,
+                by_read: index_over(engine, txn, t.id, &READ_INDEX_COLUMNS)?,
+            })
         },
         Some(_) => Found::Foreign,
     })
+}
+
+/// The plain index of the catalog `table` over `columns`, whatever it is called.
+fn index_over(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+    columns: &[&str],
+) -> Result<Option<nusadb_core::IndexId>, Error> {
+    match engine
+        .list_indexes_as_of(txn, table)?
+        .into_iter()
+        .find(|i| {
+            i.columns == columns
+                && i.key_exprs.is_empty()
+                && i.predicate.is_none()
+                && i.kind == nusadb_core::engine::IndexKind::BTree
+        }) {
+        Some(def) => Ok(engine.lookup_index(&def.name)?),
+        None => Ok(None),
+    }
+}
+
+/// Create the index of the catalog `table` over `columns`, named `name` or, when an index holds that
+/// name already, the first free one with a number appended. `None` for an engine without secondary
+/// indexes (the in-memory test double), whose catalog is read by a scan.
+fn create_index(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+    name: &str,
+    columns: &[&str],
+) -> Result<Option<nusadb_core::IndexId>, Error> {
+    let mut free = name.to_owned();
+    let mut suffix = 0u32;
+    while engine.lookup_index(&free)?.is_some() {
+        suffix += 1;
+        free = format!("{name}{suffix}");
+    }
+    let def = nusadb_core::engine::IndexDef {
+        name: free,
+        table,
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        key_exprs: Vec::new(),
+        predicate: None,
+        include: Vec::new(),
+        kind: nusadb_core::engine::IndexKind::BTree,
+        unique: false,
+    };
+    match engine.create_index(txn, &def) {
+        Ok(id) => Ok(Some(id)),
+        Err(nusadb_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A table id as the catalog stores it.
@@ -97,104 +178,251 @@ enum Recorded {
     Unresolved(String),
 }
 
-/// Every row: `(address, view id, what it records)`.
-fn rows(
+impl Recorded {
+    /// The row's `table_id` and `name` columns.
+    fn read_key(&self) -> Result<(ast::Value, &str), Error> {
+        Ok(match self {
+            Self::Table(table) => (id_value(table.id)?, table.name.as_str()),
+            Self::View(bound) => (ast::Value::Int(VIEW), bound.name.as_str()),
+            Self::Unresolved(name) => (ast::Value::Int(UNRESOLVED), name.as_str()),
+        })
+    }
+}
+
+/// Which rows of the catalog to read.
+#[derive(Debug, Clone, Copy)]
+enum Rows<'a> {
+    /// Every row.
+    All,
+    /// The rows recorded for the view whose backing table is this.
+    Of(nusadb_core::TableId),
+    /// The rows recording the table of this id, of any name.
+    ReadingTable(nusadb_core::TableId),
+    /// The rows recording a plain view of this bare name, in any schema.
+    ReadingView(&'a str),
+}
+
+/// The key range that holds exactly the keys beginning with `prefix`.
+fn prefix_range(prefix: Vec<u8>) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let mut end = prefix.clone();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return (Bound::Included(prefix), Bound::Excluded(end));
+        }
+    }
+    (Bound::Included(prefix), Bound::Unbounded)
+}
+
+/// The rows `which` names: `(address, view id, what it records)`, through an index when the catalog
+/// has the one that finds them.
+fn rows_of(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    catalog: &Catalog,
+    which: Rows<'_>,
 ) -> Result<Vec<(nusadb_core::Tid, nusadb_core::TableId, Recorded)>, Error> {
-    let Found::Catalog(catalog) = find(engine, txn)? else {
-        return Ok(Vec::new());
+    let probe = match which {
+        Rows::All => None,
+        Rows::Of(view) => catalog
+            .by_view
+            .map(|index| Ok::<_, Error>((index, super::catalog_index_key(&[id_value(view)?])?)))
+            .transpose()?,
+        Rows::ReadingTable(table) => catalog
+            .by_read
+            .map(|index| Ok::<_, Error>((index, super::catalog_index_key(&[id_value(table)?])?)))
+            .transpose()?,
+        Rows::ReadingView(name) => catalog
+            .by_read
+            .map(|index| {
+                Ok::<_, Error>((
+                    index,
+                    super::catalog_index_key(&[
+                        ast::Value::Int(VIEW),
+                        ast::Value::Text(name.to_owned()),
+                    ])?,
+                ))
+            })
+            .transpose()?,
+    };
+    let mut scan = match probe {
+        Some((index, prefix)) => {
+            let (from, to) = prefix_range(prefix);
+            engine.index_scan(txn, index, from, to)?
+        },
+        None => engine.scan(txn, catalog.table)?,
     };
     let mut out = Vec::new();
-    let mut scan = engine.scan(txn, catalog)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        let decoded = row::decode(&bytes, &CATALOG_SCHEMA)?;
-        let [
-            ast::Value::Int(view),
-            ast::Value::Text(schema),
-            ast::Value::Text(name),
-            ast::Value::Int(table),
-        ] = decoded.as_slice()
-        else {
+        let Some((view, recorded)) = decode(&bytes)? else {
             continue;
         };
-        let Ok(view) = u64::try_from(*view) else {
-            continue;
+        let wanted = match (which, &recorded) {
+            (Rows::All, _) => true,
+            (Rows::Of(id), _) => view == id,
+            (Rows::ReadingTable(id), Recorded::Table(table)) => table.id == id,
+            (Rows::ReadingView(name), Recorded::View(bound)) => bound.name == name,
+            _ => false,
         };
-        let recorded = match *table {
-            VIEW => Recorded::View(BoundView {
-                schema: schema.clone(),
-                name: name.clone(),
-            }),
-            UNRESOLVED => Recorded::Unresolved(name.clone()),
-            table => match u64::try_from(table) {
-                Ok(id) => Recorded::Table(BoundTable {
-                    id: nusadb_core::TableId(id),
-                    schema: schema.clone(),
-                    name: name.clone(),
-                }),
-                Err(_) => continue,
-            },
-        };
-        out.push((tid, nusadb_core::TableId(view), recorded));
+        if wanted {
+            out.push((tid, view, recorded));
+        }
     }
     Ok(out)
 }
 
-/// The catalog, created when it is missing; `None` when a table that is not the catalog holds its
-/// name.
-fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<nusadb_core::TableId>, Error> {
+/// One row as `(view id, what it records)`; `None` for a row not in the catalog's shape.
+fn decode(bytes: &[u8]) -> Result<Option<(nusadb_core::TableId, Recorded)>, Error> {
+    let decoded = row::decode(bytes, &CATALOG_SCHEMA)?;
+    let [
+        ast::Value::Int(view),
+        ast::Value::Text(schema),
+        ast::Value::Text(name),
+        ast::Value::Int(table),
+    ] = decoded.as_slice()
+    else {
+        return Ok(None);
+    };
+    let Ok(view) = u64::try_from(*view) else {
+        return Ok(None);
+    };
+    let recorded = match *table {
+        VIEW => Recorded::View(BoundView {
+            schema: schema.clone(),
+            name: name.clone(),
+        }),
+        UNRESOLVED => Recorded::Unresolved(name.clone()),
+        table => match u64::try_from(table) {
+            Ok(id) => Recorded::Table(BoundTable {
+                id: nusadb_core::TableId(id),
+                schema: schema.clone(),
+                name: name.clone(),
+            }),
+            Err(_) => return Ok(None),
+        },
+    };
+    Ok(Some((nusadb_core::TableId(view), recorded)))
+}
+
+/// The rows `which` names, or none when there is no catalog.
+fn rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    which: Rows<'_>,
+) -> Result<Vec<(nusadb_core::Tid, nusadb_core::TableId, Recorded)>, Error> {
+    match find(engine, txn)? {
+        Found::Catalog(catalog) => rows_of(engine, txn, &catalog, which),
+        Found::Missing | Found::Foreign => Ok(Vec::new()),
+    }
+}
+
+/// The catalog, created with its indexes when it is missing; `None` when a table that is not the
+/// catalog holds its name.
+fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<Option<Catalog>, Error> {
     Ok(match find(engine, txn)? {
-        Found::Catalog(id) => Some(id),
+        Found::Catalog(catalog) => Some(catalog),
         Found::Foreign => None,
-        Found::Missing => Some(crate::executor::create_catalog_table(
-            engine,
-            txn,
-            &TableDef {
-                schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
-                name: CATALOG.to_owned(),
-                columns: CATALOG_COLUMNS
-                    .into_iter()
-                    .map(|(name, ty)| ColumnDef {
-                        name: name.to_owned(),
-                        ty,
-                        nullable: false,
-                    })
-                    .collect(),
-            },
-        )?),
+        Found::Missing => {
+            let table = crate::executor::create_catalog_table(
+                engine,
+                txn,
+                &TableDef {
+                    schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+                    name: CATALOG.to_owned(),
+                    columns: CATALOG_COLUMNS
+                        .into_iter()
+                        .map(|(name, ty)| ColumnDef {
+                            name: name.to_owned(),
+                            ty,
+                            nullable: false,
+                        })
+                        .collect(),
+                },
+            )?;
+            Some(Catalog {
+                table,
+                by_view: create_index(engine, txn, table, VIEW_INDEX, &VIEW_INDEX_COLUMNS)?,
+                by_read: create_index(engine, txn, table, READ_INDEX, &READ_INDEX_COLUMNS)?,
+            })
+        },
     })
+}
+
+/// Give a catalog an earlier build of this release made the indexes it lacks, filled from its rows.
+fn index_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    let Found::Catalog(catalog) = find(engine, txn)? else {
+        return Ok(());
+    };
+    if catalog.by_view.is_some() && catalog.by_read.is_some() {
+        return Ok(());
+    }
+    let existing = rows_of(engine, txn, &catalog, Rows::All)?;
+    // Only the indexes made here are filled.
+    let made = Catalog {
+        table: catalog.table,
+        by_view: match catalog.by_view {
+            Some(_) => None,
+            None => create_index(engine, txn, catalog.table, VIEW_INDEX, &VIEW_INDEX_COLUMNS)?,
+        },
+        by_read: match catalog.by_read {
+            Some(_) => None,
+            None => create_index(engine, txn, catalog.table, READ_INDEX, &READ_INDEX_COLUMNS)?,
+        },
+    };
+    for (tid, view, recorded) in existing {
+        index_row(engine, txn, &made, tid, view, &recorded)?;
+    }
+    Ok(())
+}
+
+/// Add the index entries of the row `tid`, recorded for `view`, to the indexes `catalog` has.
+fn index_row(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &Catalog,
+    tid: nusadb_core::Tid,
+    view: nusadb_core::TableId,
+    recorded: &Recorded,
+) -> Result<(), Error> {
+    if let Some(index) = catalog.by_view {
+        engine.index_insert(
+            txn,
+            index,
+            &super::catalog_index_key(&[id_value(view)?])?,
+            tid,
+        )?;
+    }
+    if let Some(index) = catalog.by_read {
+        let (table, name) = recorded.read_key()?;
+        let key = super::catalog_index_key(&[table, ast::Value::Text(name.to_owned())])?;
+        engine.index_insert(txn, index, &key, tid)?;
+    }
+    Ok(())
 }
 
 /// Insert the rows `recorded` for the view whose backing table is `view`.
 fn insert(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    catalog: nusadb_core::TableId,
+    catalog: &Catalog,
     view: nusadb_core::TableId,
     recorded: &[Recorded],
 ) -> Result<(), Error> {
     for entry in recorded {
-        let (schema, name, table) = match entry {
-            Recorded::Table(table) => (
-                table.schema.as_str(),
-                table.name.as_str(),
-                id_value(table.id)?,
-            ),
-            Recorded::View(bound) => (
-                bound.schema.as_str(),
-                bound.name.as_str(),
-                ast::Value::Int(VIEW),
-            ),
-            Recorded::Unresolved(name) => ("", name.as_str(), ast::Value::Int(UNRESOLVED)),
+        let schema = match entry {
+            Recorded::Table(table) => table.schema.as_str(),
+            Recorded::View(bound) => bound.schema.as_str(),
+            Recorded::Unresolved(_) => "",
         };
+        let (table, name) = entry.read_key()?;
         let row = [
             id_value(view)?,
             ast::Value::Text(schema.to_owned()),
             ast::Value::Text(name.to_owned()),
             table,
         ];
-        engine.insert(txn, catalog, &row::encode(&row, &CATALOG_SCHEMA)?)?;
+        let tid = engine.insert(txn, catalog.table, &row::encode(&row, &CATALOG_SCHEMA)?)?;
+        index_row(engine, txn, catalog, tid, view, entry)?;
     }
     Ok(())
 }
@@ -229,7 +457,7 @@ pub(super) fn record(
         .chain(tables.iter().cloned().map(Recorded::Table))
         .chain(views.iter().cloned().map(Recorded::View))
         .collect();
-    insert(engine, txn, catalog, view, &recorded)
+    insert(engine, txn, &catalog, view, &recorded)
 }
 
 /// Hold what the body of a materialized view being created reads until `txn` ends, and require it to
@@ -349,13 +577,13 @@ pub(super) fn rebind(
     let Found::Catalog(catalog) = find(engine, txn)? else {
         return Ok(());
     };
-    for (tid, view, recorded) in rows(engine, txn)? {
+    for (tid, view, recorded) in rows_of(engine, txn, &catalog, Rows::ReadingTable(old))? {
         if let Recorded::Table(mut table) = recorded
             && table.id == old
         {
             table.id = new;
-            engine.delete(txn, catalog, tid)?;
-            insert(engine, txn, catalog, view, &[Recorded::Table(table)])?;
+            engine.delete(txn, catalog.table, tid)?;
+            insert(engine, txn, &catalog, view, &[Recorded::Table(table)])?;
         }
     }
     Ok(())
@@ -445,13 +673,13 @@ pub(super) fn rename(
     let Found::Catalog(catalog) = find(engine, txn)? else {
         return Ok(());
     };
-    for (tid, recorded, entry) in rows(engine, txn)? {
+    for (tid, recorded, entry) in rows_of(engine, txn, &catalog, Rows::Of(view))? {
         if recorded == view
             && let Recorded::Table(table) = entry
             && table.id == view
         {
-            engine.delete(txn, catalog, tid)?;
-            insert(engine, txn, catalog, view, &[itself(view, name)])?;
+            engine.delete(txn, catalog.table, tid)?;
+            insert(engine, txn, &catalog, view, &[itself(view, name)])?;
         }
     }
     Ok(())
@@ -470,9 +698,9 @@ pub(super) fn forget(
     let Found::Catalog(catalog) = find(engine, txn)? else {
         return Ok(());
     };
-    for (tid, recorded, _) in rows(engine, txn)? {
+    for (tid, recorded, _) in rows_of(engine, txn, &catalog, Rows::Of(view))? {
         if recorded == view {
-            engine.delete(txn, catalog, tid)?;
+            engine.delete(txn, catalog.table, tid)?;
         }
     }
     Ok(())
@@ -506,8 +734,32 @@ pub(super) fn dependents(
     txn: TxnId,
     relation: Read<'_>,
 ) -> Result<Vec<Dependent>, Error> {
+    dependents_among(engine, txn, relation, &mut |name| {
+        Ok(super::load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some())
+    })
+}
+
+/// [`dependents`], with `defined` telling whether a materialized view of a name is defined.
+fn dependents_among(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    relation: Read<'_>,
+    defined: &mut dyn FnMut(&str) -> Result<bool, Error>,
+) -> Result<Vec<Dependent>, Error> {
+    let found = match relation {
+        Read::Table(id) => rows(engine, txn, Rows::ReadingTable(id))?,
+        // The bare name of a view of the key: the key itself in the default schema, else what
+        // follows one of its dots.
+        Read::View(key) => {
+            let mut found = rows(engine, txn, Rows::ReadingView(key))?;
+            for (at, _) in key.match_indices('.') {
+                found.extend(rows(engine, txn, Rows::ReadingView(&key[at + 1..]))?);
+            }
+            found
+        },
+    };
     let mut views = Vec::new();
-    for (_, view, recorded) in rows(engine, txn)? {
+    for (_, view, recorded) in found {
         let reads = match (relation, &recorded) {
             (Read::Table(id), Recorded::Table(table)) => table.id == id && view != id,
             (Read::View(key), Recorded::View(bound)) => bound.key() == key,
@@ -520,8 +772,8 @@ pub(super) fn dependents(
     let mut found: Vec<Dependent> = Vec::new();
     for view in views {
         if let Some(table) = engine.lookup_table_by_id_as_of(txn, view)?
-            && super::load_view_def(engine, txn, MATVIEW_CATALOG, &table.name)?.is_some()
             && !found.iter().any(|dependent| dependent.name == table.name)
+            && defined(&table.name)?
         {
             found.push(Dependent {
                 name: table.name,
@@ -549,14 +801,32 @@ pub(super) fn dependents_closure(
     if let Read::Table(id) = relation {
         met.insert(id);
     }
+    // The names of the materialized views, read once for the whole walk.
+    let mut names: Option<std::collections::HashSet<String>> = None;
+    let mut defined = |name: &str| -> Result<bool, Error> {
+        if names.is_none() {
+            names = Some(
+                super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?
+                    .into_iter()
+                    .filter_map(|row| row.into_iter().next())
+                    .collect(),
+            );
+        }
+        Ok(names.as_ref().is_some_and(|names| names.contains(name)))
+    };
     let mut out = Vec::new();
     let mut queue: std::collections::VecDeque<Dependent> =
-        dependents(engine, txn, relation)?.into();
+        dependents_among(engine, txn, relation, &mut defined)?.into();
     while let Some(dependent) = queue.pop_front() {
         if !met.insert(dependent.table) {
             continue;
         }
-        queue.extend(dependents(engine, txn, Read::Table(dependent.table))?);
+        queue.extend(dependents_among(
+            engine,
+            txn,
+            Read::Table(dependent.table),
+            &mut defined,
+        )?);
         out.push(dependent);
     }
     Ok(out)
@@ -614,7 +884,7 @@ pub(super) fn load(
 ) -> Result<Option<Bindings>, Error> {
     let mut bindings = Bindings::default();
     let mut any = false;
-    for (_, recorded, entry) in rows(engine, txn)? {
+    for (_, recorded, entry) in rows(engine, txn, Rows::Of(view))? {
         if recorded != view {
             continue;
         }
@@ -740,10 +1010,15 @@ pub fn settle_materialized_views(engine: &dyn StorageEngine) -> Result<SettledMa
 /// [`settle_materialized_views`] inside `txn`.
 fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, Error> {
     let mut settled = SettledMatviews::default();
+    index_catalog(engine, txn)?;
     let views = super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?;
+    let named: std::collections::HashSet<&str> = views
+        .iter()
+        .filter_map(|row| row.first().map(String::as_str))
+        .collect();
     let mut recorded = std::collections::HashSet::new();
     let mut stale = std::collections::HashSet::new();
-    for (_, view, entry) in rows(engine, txn)? {
+    for (_, view, entry) in rows(engine, txn, Rows::All)? {
         recorded.insert(view);
         // What was recorded for a view an earlier release dropped stays behind, and the view's
         // table id can be given to another table: such rows name a view that is not the one of
@@ -752,12 +1027,12 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
             && table.id == view
             && !stale.contains(&view)
         {
-            let live = match engine.lookup_table_by_id_as_of(txn, view)? {
-                Some(found) => {
-                    super::is_materialized_view(engine, txn, &found.schema, &found.name)?
-                },
-                None => false,
-            };
+            let live = engine
+                .lookup_table_by_id_as_of(txn, view)?
+                .is_some_and(|found| {
+                    found.schema == nusadb_core::PUBLIC_SCHEMA
+                        && named.contains(found.name.as_str())
+                });
             if !live {
                 stale.insert(view);
             }
@@ -809,7 +1084,7 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
                 settled.unresolved.push((name, reason));
             },
         }
-        insert(engine, txn, catalog, view, &entries)?;
+        insert(engine, txn, &catalog, view, &entries)?;
     }
     Ok(settled)
 }

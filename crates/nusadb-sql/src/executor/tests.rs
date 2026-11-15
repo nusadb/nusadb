@@ -5827,3 +5827,82 @@ fn materialized_views_recorded_as_reading_one_another_drop_with_cascade() {
     assert_eq!(rows_of(rows).1, vec![vec![Value::Int(0)]]);
     sql("DROP TABLE t").unwrap();
 }
+
+/// The record of what materialized views read is found through its indexes, and a record an
+/// earlier build of this release made without them is read by a scan until the database opens,
+/// which gives it the indexes, filled from its rows.
+#[test]
+fn the_record_of_what_materialized_views_read_is_indexed_as_the_database_opens() {
+    use nusadb_btree::BtreeEngine;
+
+    struct Cat<'a>(&'a BtreeEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.0.lookup_table(name).map_err(Into::into)
+        }
+    }
+
+    let engine = BtreeEngine::new();
+    let mut session = crate::Session::new(&engine);
+    let mut sql = |sql: &str| {
+        analyze(parse(sql)?, &Cat(&engine)).and_then(|logical| session.execute(plan(logical)))
+    };
+    for statement in [
+        "CREATE TABLE t (a INT)",
+        "CREATE TABLE u (a INT)",
+        "CREATE MATERIALIZED VIEW mva AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW mvb AS SELECT a FROM mva",
+    ] {
+        sql(statement).unwrap();
+    }
+    let catalog = engine
+        .lookup_table("nusadb_matview_tables")
+        .unwrap()
+        .unwrap();
+    let indexes = || {
+        let mut names: Vec<String> = engine
+            .list_indexes(catalog.id)
+            .unwrap()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let made = [
+        "nusadb_matview_tables_read".to_owned(),
+        "nusadb_matview_tables_view".to_owned(),
+    ];
+    assert_eq!(indexes(), made);
+    // As an earlier build left it.
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for name in &made {
+        let id = engine.lookup_index(name).unwrap().unwrap();
+        engine.drop_index(txn, id).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    assert!(indexes().is_empty());
+    for statement in ["DROP TABLE t", "DROP MATERIALIZED VIEW mva"] {
+        let err = sql(statement).unwrap_err();
+        assert_eq!(err.sqlstate(), "2BP01", "{statement}: {err}");
+    }
+    sql("DROP TABLE u").unwrap();
+
+    super::settle_materialized_views(&engine).unwrap();
+    assert_eq!(indexes(), made);
+    for statement in ["DROP TABLE t", "DROP MATERIALIZED VIEW mva"] {
+        let err = sql(statement).unwrap_err();
+        assert_eq!(err.sqlstate(), "2BP01", "{statement}: {err}");
+    }
+    sql("CREATE OR REPLACE MATERIALIZED VIEW mva AS SELECT a + 1 AS a FROM t").unwrap();
+    let err = sql("DROP MATERIALIZED VIEW mva").unwrap_err();
+    assert_eq!(err.sqlstate(), "2BP01", "{err}");
+    sql("REFRESH MATERIALIZED VIEW mvb").unwrap();
+    sql("DROP TABLE t CASCADE").unwrap();
+    for view in ["mva", "mvb"] {
+        assert!(engine.lookup_table(view).unwrap().is_none(), "{view}");
+    }
+    let rows = sql("SELECT count(*) FROM nusadb_matview_tables").unwrap();
+    assert_eq!(rows_of(rows).1, vec![vec![Value::Int(0)]]);
+}
