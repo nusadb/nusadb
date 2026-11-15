@@ -256,15 +256,15 @@ fn expand_inheritance(
     };
     // Every branch takes a schema-qualified key (bare = `public`) so a descendant living in another
     // schema resolves to exactly the recorded table, not a search-path lookalike.
-    let mut body = branch(&super::qualified_display(&parent.schema, &parent.name));
-    for descendant in descendants {
-        body = ast::SelectBody::SetOp {
-            op: ast::SetOp::Union,
-            all: true,
-            left: Box::new(body),
-            right: Box::new(branch(descendant)),
-        };
-    }
+    let branches = std::iter::once(branch(&super::qualified_display(
+        &parent.schema,
+        &parent.name,
+    )))
+    .chain(descendants.iter().map(|descendant| branch(descendant)))
+    .collect();
+    let body = union_all_balanced(branches).ok_or_else(|| {
+        Error::Internal("an inheritance expansion without its parent's branch".to_owned())
+    })?;
     // The branches are reached through the parent, whose privileges the enclosing query checks
     // (per column, against the columns it really reads). The generated branches name their own
     // table and nothing else, so the name-keyed answers of `ViaParent` reach no other reference.
@@ -289,6 +289,30 @@ fn expand_inheritance(
         add_parent_rls(&mut set_op.tree, parent, catalog)?;
     }
     Ok(plan)
+}
+
+/// `branches` joined by `UNION ALL` in their order, as a balanced tree: its depth grows with the
+/// logarithm of their number, so a parent with thousands of partitions or children is analyzed,
+/// planned and read without nesting once per branch, which would need far more stack than a
+/// statement runs on. `None` when there is no branch.
+fn union_all_balanced(mut branches: Vec<ast::SelectBody>) -> Option<ast::SelectBody> {
+    while branches.len() > 1 {
+        let mut paired = Vec::with_capacity(branches.len().div_ceil(2));
+        let mut each = branches.into_iter();
+        while let Some(left) = each.next() {
+            paired.push(match each.next() {
+                Some(right) => ast::SelectBody::SetOp {
+                    op: ast::SetOp::Union,
+                    all: true,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                None => left,
+            });
+        }
+        branches = paired;
+    }
+    branches.pop()
 }
 
 /// AND the parent's `SELECT` policies into the `WHERE` of every branch of its expansion. A branch

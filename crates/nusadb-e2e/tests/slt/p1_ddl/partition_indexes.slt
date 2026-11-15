@@ -72,19 +72,19 @@ Project (1 column(s))
         Union ALL
           Union ALL
             Union ALL
-              Union ALL
-                Project (5 column(s))
-                  Filter
-                    IndexScan: g using g_v_idx
-                Project (5 column(s))
-                  Filter
-                    IndexScan: g_p202610 using g_p202610_v_idx1
+              Project (5 column(s))
+                Filter
+                  IndexScan: g using g_v_idx
+              Project (5 column(s))
+                Filter
+                  IndexScan: g_p202610 using g_p202610_v_idx1
+            Union ALL
               Project (5 column(s))
                 Filter
                   IndexScan: g_p202611 using g_p202611_v_idx
-            Project (5 column(s))
-              Filter
-                IndexScan: g_p202611_lo using g_p202611_lo_v_idx
+              Project (5 column(s))
+                Filter
+                  IndexScan: g_p202611_lo using g_p202611_lo_v_idx
           Project (5 column(s))
             Filter
               IndexScan: g_p202611_hi using g_p202611_hi_v_idx
