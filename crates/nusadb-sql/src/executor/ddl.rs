@@ -1721,6 +1721,10 @@ fn refuse_table_rename_with_dependents(
              resolving — drop it, rename the table, then declare it again"
         ))
     };
+    // The caller holds the table exclusively; a definition over it committed since this
+    // transaction's snapshot (a materialized view, whose creation held the table shared) is read
+    // too, so the two never both commit.
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
     let display = crate::analyzer::qualified_display(schema, old);
     let temporary = super::temp_schemas::is_temporary(engine, schema);
     // `home`: the schema the definition belongs to, when it lives with a table (a policy or a

@@ -1316,3 +1316,211 @@ async fn an_earlier_view_over_a_parent_reads_the_parts_made_after_it() {
         assert_eq!(list(root, &format!("SELECT n FROM {view}")).await, rows);
     }
 }
+
+/// A cascaded drop holds every materialized view it reaches, not only the relation it names, so a
+/// creation over a view inside the drop's closure and the drop never both commit: whichever runs
+/// second is refused with `40001`, and once the first commits the second meets what it left
+/// (`2BP01` for a drop that then has no CASCADE, `42P01` for a creation over what is gone). Two
+/// drops whose closures overlap refuse each other the same way, never with an internal error.
+#[tokio::test]
+async fn a_cascaded_drop_holds_every_view_it_reaches() {
+    let mut db = Db::new().await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    let root = &mut db.root;
+    let chain = [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x FROM t",
+        "CREATE MATERIALIZED VIEW m2 AS SELECT x FROM m1",
+        "CREATE VIEW v2 AS SELECT x FROM m2",
+    ];
+    for sql in chain {
+        ok(root, sql).await;
+    }
+    // The creation over a member first, uncommitted: every drop reaching the member is refused.
+    for (create, drops) in [
+        (
+            "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m2",
+            &[
+                "DROP TABLE t CASCADE",
+                "DROP MATERIALIZED VIEW m1 CASCADE",
+                "DROP MATERIALIZED VIEW m2 CASCADE",
+            ][..],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM v2",
+            &[
+                "DROP TABLE t CASCADE",
+                "DROP MATERIALIZED VIEW m1 CASCADE",
+                "DROP MATERIALIZED VIEW m2 CASCADE",
+                "DROP VIEW v2 CASCADE",
+            ][..],
+        ),
+    ] {
+        ok(&mut other, "BEGIN").await;
+        ok(&mut other, create).await;
+        for drop in drops {
+            refused(root, drop, "40001").await;
+        }
+        ok(&mut other, "COMMIT").await;
+        refused(root, "DROP MATERIALIZED VIEW m2", "2BP01").await;
+        ok(root, "DROP MATERIALIZED VIEW m3").await;
+    }
+    // The drop first, uncommitted: a creation over a member is refused, and after the commit the
+    // member is gone.
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "DROP TABLE t CASCADE").await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m2",
+        "40001",
+    )
+    .await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m1",
+        "40001",
+    )
+    .await;
+    ok(&mut other, "ROLLBACK").await;
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "DROP TABLE t CASCADE").await;
+    ok(&mut other, "COMMIT").await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m2",
+        "42P01",
+    )
+    .await;
+    assert_eq!(
+        list(root, "SELECT name FROM nusadb_matviews ORDER BY 1").await,
+        ""
+    );
+    // Two drops whose closures overlap: the second waits for nothing and is refused with 40001,
+    // then succeeds, or finds nothing left, once the first commits. (The plain view v2 holds up
+    // no drop and was not dropped.)
+    ok(root, "DROP VIEW IF EXISTS v2").await;
+    for sql in chain {
+        ok(root, sql).await;
+    }
+    ok(root, "CREATE TABLE u (x INT)").await;
+    ok(
+        root,
+        "CREATE MATERIALIZED VIEW mu AS SELECT t.x FROM t JOIN u ON t.x = u.x",
+    )
+    .await;
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "DROP MATERIALIZED VIEW m1 CASCADE").await;
+    refused(root, "DROP TABLE t CASCADE", "40001").await;
+    refused(root, "DROP MATERIALIZED VIEW m2 CASCADE", "40001").await;
+    ok(&mut other, "COMMIT").await;
+    ok(root, "DROP TABLE t CASCADE").await;
+    assert_eq!(
+        list(root, "SELECT name FROM nusadb_matviews ORDER BY 1").await,
+        ""
+    );
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "DROP TABLE u CASCADE").await;
+    ok(root, "CREATE TABLE t (x INT)").await;
+    ok(root, "CREATE MATERIALIZED VIEW mt AS SELECT x FROM t").await;
+    ok(&mut other, "COMMIT").await;
+    ok(root, "DROP TABLE t CASCADE").await;
+    assert_eq!(
+        list(root, "SELECT name FROM nusadb_matviews ORDER BY 1").await,
+        ""
+    );
+}
+
+/// A cascaded drop reads the readers of every view it reaches as they are when it holds the view,
+/// not as they were when its transaction began: a view created over a member and committed after
+/// the drop's snapshot was taken is dropped with the member instead of being left over a table
+/// that is gone.
+#[tokio::test]
+async fn a_cascaded_drop_reads_the_readers_of_each_view_fresh() {
+    let mut db = Db::new().await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x FROM t",
+        "CREATE MATERIALIZED VIEW m2 AS SELECT x FROM m1",
+    ] {
+        ok(root, sql).await;
+    }
+    for (drop, left) in [
+        ("DROP TABLE t CASCADE", "CREATE TABLE t (x INT)"),
+        (
+            "DROP MATERIALIZED VIEW m1 CASCADE",
+            "CREATE TABLE t (x INT)",
+        ),
+    ] {
+        // The drop's transaction takes its snapshot before the creation commits.
+        ok(root, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        assert_eq!(one(root, "SELECT count(*) FROM t").await, "1");
+        ok(
+            &mut other,
+            "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m2",
+        )
+        .await;
+        ok(root, drop).await;
+        ok(root, "COMMIT").await;
+        assert_eq!(
+            list(root, "SELECT name FROM nusadb_matviews ORDER BY 1").await,
+            ""
+        );
+        refused(root, "REFRESH MATERIALIZED VIEW m3", "42P01").await;
+        for sql in [
+            "DROP TABLE IF EXISTS t",
+            left,
+            "INSERT INTO t VALUES (1)",
+            "CREATE MATERIALIZED VIEW m1 AS SELECT x FROM t",
+            "CREATE MATERIALIZED VIEW m2 AS SELECT x FROM m1",
+        ] {
+            ok(root, sql).await;
+        }
+    }
+}
+
+/// A rename of a materialized view and a creation over it never both commit: the creation that
+/// runs while the rename is open is refused with `40001`, and so is the rename that runs while the
+/// creation is open; a creation analyzed before a rename committed is refused as well, since the
+/// record it would make names a table no longer there under that name.
+#[tokio::test]
+async fn a_rename_and_a_creation_over_the_view_never_both_commit() {
+    let mut db = Db::new().await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW m0 AS SELECT x FROM t",
+    ] {
+        ok(root, sql).await;
+    }
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "CREATE MATERIALIZED VIEW m AS SELECT x FROM m0").await;
+    refused(root, "ALTER MATERIALIZED VIEW m0 RENAME TO m0x", "40001").await;
+    ok(&mut other, "COMMIT").await;
+    refused(root, "ALTER MATERIALIZED VIEW m0 RENAME TO m0x", "2BP01").await;
+    ok(root, "REFRESH MATERIALIZED VIEW m").await;
+    assert_eq!(one(root, "SELECT x FROM m").await, "1");
+    ok(root, "DROP MATERIALIZED VIEW m").await;
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "ALTER MATERIALIZED VIEW m0 RENAME TO m0x").await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM m0",
+        "40001",
+    )
+    .await;
+    ok(&mut other, "COMMIT").await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM m0",
+        "42P01",
+    )
+    .await;
+    ok(root, "CREATE MATERIALIZED VIEW m AS SELECT x FROM m0x").await;
+    assert_eq!(one(root, "SELECT x FROM m").await, "1");
+}

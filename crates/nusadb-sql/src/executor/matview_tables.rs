@@ -516,11 +516,27 @@ pub(super) fn hold_read(
     }
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
     for table in tables {
-        if engine.lookup_table_by_id_as_of(txn, table.id)?.is_none() {
-            let made_again = engine
-                .lookup_table_as_of_in(txn, &table.schema, &table.name)?
-                .is_some();
-            return Err(changed(&table.schema, &table.name, made_again));
+        match engine.lookup_table_by_id_as_of(txn, table.id)? {
+            None => {
+                let made_again = engine
+                    .lookup_table_as_of_in(txn, &table.schema, &table.name)?
+                    .is_some();
+                return Err(changed(&table.schema, &table.name, made_again));
+            },
+            // Renamed since the body was analyzed: the record would name a table that is no
+            // longer there under that name. The rename held the table exclusively, so this
+            // creation lost the race and can be retried.
+            Some(found) if found.schema != table.schema || found.name != table.name => {
+                return Err(Error::Coded {
+                    message: format!(
+                        "relation \"{}\" was renamed while the materialized view was created; \
+                         try again",
+                        crate::analyzer::qualified_display(&table.schema, &table.name)
+                    ),
+                    sqlstate: "40001",
+                });
+            },
+            Some(_) => {},
         }
     }
     for view in views {
@@ -811,12 +827,17 @@ fn dependents_among(
 /// length is walked without nesting, and views recorded as reading one another end the walk
 /// instead of repeating it. A table of `relation` is never one of them.
 ///
+/// `hold` is called with each view's backing table before the view's own readers are read, so the
+/// caller can lock it first and read them as they are then: a creation over the view that holds
+/// it shared is refused, or, committed already, is found.
+///
 /// # Errors
-/// Storage errors.
+/// What `hold` fails with; storage errors.
 pub(super) fn dependents_closure(
     engine: &dyn StorageEngine,
     txn: TxnId,
     relation: Read<'_>,
+    hold: &mut dyn FnMut(nusadb_core::TableId) -> Result<(), Error>,
 ) -> Result<Vec<Dependent>, Error> {
     let mut met = std::collections::HashSet::new();
     if let Read::Table(id) = relation {
@@ -842,6 +863,7 @@ pub(super) fn dependents_closure(
         if !met.insert(dependent.table) {
             continue;
         }
+        hold(dependent.table)?;
         queue.extend(dependents_among(
             engine,
             txn,

@@ -7644,10 +7644,14 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
 /// The views to drop are all found before the first is dropped, each once (see
 /// [`matview_tables::dependents_closure`]), and each is then dropped without looking for its own
 /// readers again: a long chain of views is dropped without nesting, and views that read one
-/// another are each dropped once.
+/// another are each dropped once. Each view found is held exclusively before its own readers are
+/// read, as the caller holds the relation it names: a creation over the view holds it shared until
+/// it commits, so the two never both commit, and one committed already is read and dropped too.
+/// Another drop that holds a view already refuses this one with `40001`.
 ///
 /// # Errors
-/// `2BP01` naming the views without `cascade`; what dropping them fails with.
+/// `2BP01` naming the views without `cascade`; `40001` when another transaction holds one of the
+/// views; what dropping them fails with.
 fn drop_dependent_materialized_views(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -7659,7 +7663,14 @@ fn drop_dependent_materialized_views(
     // holds it shared: one that committed since this transaction's snapshot is read too.
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
     let dependents = if cascade {
-        matview_tables::dependents_closure(engine, txn, relation)?
+        matview_tables::dependents_closure(engine, txn, relation, &mut |view| {
+            engine.lock_table(
+                txn,
+                view,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+            Ok(())
+        })?
     } else {
         matview_tables::dependents(engine, txn, relation)?
     };
@@ -7682,11 +7693,15 @@ fn drop_dependent_materialized_views(
              CASCADE to drop them too"
         )));
     }
-    for dependent in dependents {
+    // Every view is held by now, so nothing refuses the drops below for a conflict: the notices
+    // name what is dropped.
+    for dependent in &dependents {
         crate::notice::notice(format!(
             "drop cascades to materialized view \"{}\"",
             dependent.name
         ));
+    }
+    for dependent in dependents {
         drop_view(
             &DropViewPlan {
                 name: dependent.name,
