@@ -7261,7 +7261,7 @@ fn store_matview_search_path(
 }
 
 /// The `search_path` materialized view `name` was created under.
-fn matview_search_path(
+pub(super) fn matview_search_path(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,

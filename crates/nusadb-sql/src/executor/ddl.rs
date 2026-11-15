@@ -1818,7 +1818,9 @@ fn refuse_rename_with_dependents(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    if let Some((what, name)) = sql_dependent_naming(table, column, engine, txn)? {
+    if let Some((what, name)) =
+        super::column_deps::first_dependent_naming(table, column, engine, txn)?
+    {
         return Err(Error::DependentObjects(format!(
             "cannot rename column \"{column}\" of \"{}\": {what} \"{name}\" refers to it by name \
              and would stop resolving; drop it, rename the column, then declare it again",
@@ -1853,102 +1855,6 @@ fn synthetic_type_checks_on_column(
         }
     }
     Ok(out)
-}
-
-/// The first SQL-holding derived object — view, materialized view, policy, trigger, function,
-/// procedure — whose stored definition names `column` of `table`, as `(kind, name)`.
-///
-/// Split from [`refuse_rename_with_dependents`] only for length; the policy is the same, erring
-/// toward reporting a dependant.
-fn sql_dependent_naming(
-    table: &TableSchema,
-    column: &str,
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-) -> Result<Option<(&'static str, String)>, Error> {
-    // The derived objects below keep their defining SQL as text and re-analyze it later — a view
-    // on every read, a materialized view on refresh (and, when incrementally maintained, on every
-    // write to this table), a policy on every read it protects, a trigger on every firing, a
-    // function or procedure body when called. Their catalogs key by name, so a definition naming
-    // this table and this column is what breaks.
-    //
-    // The view and routine catalogs store the table bare; the policy and trigger catalogs now
-    // carry a schema column, which the callers below check against this table's own. The qualified
-    // spelling is still accepted for the catalogs that key by a single name.
-    let qualified = format!("{}.{}", table.schema, table.name);
-    let names_this_table = |t: &str| t == table.name || t == qualified;
-    // For a catalog with its own schema column: the name must match AND, when the row records a
-    // namespace, it must be this one. Without the second half, renaming a column on `public.t` was
-    // refused because a policy on `app.t` mentioned the name.
-    let owns =
-        |t: &str, s: Option<&String>| names_this_table(t) && s.is_none_or(|s| *s == table.schema);
-    let mut views = Vec::new();
-    for (catalog, what) in [
-        (VIEW_CATALOG, "view"),
-        (MATVIEW_CATALOG, "materialized view"),
-    ] {
-        for row in scan_text_catalog(engine, txn, catalog, &[2])? {
-            let mut row = row.into_iter();
-            if let (Some(name), Some(def)) = (row.next(), row.next()) {
-                views.push((what, name, def));
-            }
-        }
-    }
-    // A view can stand for the table without naming it: `v2` reads `v1` reads the table, and only
-    // `v1`'s definition says so. Grow the set of names that reach the table until it stops
-    // growing, then judge every definition against the whole set.
-    let mut reaches: Vec<&str> = vec![&table.name];
-    loop {
-        let mut grew = false;
-        for (_, name, def) in &views {
-            if !reaches.iter().any(|n| n == name)
-                && reaches.iter().any(|n| sql_mentions_column(def, n))
-            {
-                reaches.push(name);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    for (what, name, def) in &views {
-        if sql_mentions_column(def, column) && reaches.iter().any(|n| sql_mentions_column(def, n)) {
-            return Ok(Some((what, name.clone())));
-        }
-    }
-    // A function or procedure body is re-analyzed when called, and may read the table through any
-    // of the names that reach it. Both catalogs are `(name, …, body)` with the body last; the
-    // function catalog has a legacy three-column layout from before parameter names were kept.
-    for (what, name, body) in routine_bodies(engine, txn)? {
-        if sql_mentions_column(&body, column)
-            && reaches.iter().any(|n| sql_mentions_column(&body, n))
-        {
-            return Ok(Some((what, name)));
-        }
-    }
-    // (table, name, command, roles, using, check, permissive) — an orphaned policy fails closed,
-    // which locks every non-superuser out of the table rather than leaking rows.
-    for row in scan_text_catalog(engine, txn, POLICY_CATALOG, &[8, 7])? {
-        if let [tbl, name, _, _, using, check, _, rest @ ..] = row.as_slice()
-            && owns(tbl, rest.first())
-            && (sql_mentions_column(using, column) || sql_mentions_column(check, column))
-        {
-            return Ok(Some(("policy", name.clone())));
-        }
-    }
-    // (name, table, timing, events, for_each, when, action, enabled) — with a legacy seven-column
-    // row missing the trailing flag. A disabled trigger blocks too: it can be re-enabled at any
-    // time, and would come back broken.
-    for row in scan_text_catalog(engine, txn, super::trigger::TRIGGER_CATALOG, &[9, 8, 7])? {
-        if let [name, tbl, _, _, _, when, action, rest @ ..] = row.as_slice()
-            && owns(tbl, rest.get(1))
-            && (sql_mentions_column(when, column) || sql_mentions_column(action, column))
-        {
-            return Ok(Some(("trigger", name.clone())));
-        }
-    }
-    Ok(None)
 }
 
 /// Every function and procedure body, as `(kind, name, body)`. The function catalog's rows are

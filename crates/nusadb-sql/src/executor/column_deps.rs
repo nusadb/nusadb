@@ -7,6 +7,12 @@
 //! outside the table still needs it. `RENAME COLUMN` takes the table's own objects off the old name
 //! before the rename and puts them back under the new one after it, in the same transaction, so a
 //! rollback undoes all of it.
+//!
+//! An object outside the table needs the column only when it reads this table: a definition that
+//! names a same-named table of another schema does not. A materialized view reads the relations
+//! recorded for it when it was created; a view, a policy, a trigger or a routine keeps only its
+//! text, whose names are resolved the way the engine resolves them when the text runs, an
+//! unqualified name through the schema the definition belongs to and then the default schema.
 #![allow(clippy::wildcard_imports)]
 
 use super::*;
@@ -31,44 +37,217 @@ impl SqlDependent {
     }
 }
 
+/// A relation a stored definition reads, resolved to the one it denotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Relation {
+    /// A table, or a materialized view through its backing table, by id.
+    Table(nusadb_core::TableId),
+    /// A plain view, by its catalog key.
+    View(String),
+}
+
+/// A view or materialized view with its definition and what it reads, as far as that can be told.
+struct Definition {
+    kind: &'static str,
+    /// Its catalog key: a view's `schema.name` (bare in the default schema), a materialized view's
+    /// name.
+    key: String,
+    /// The schema it is in, and its bare name: how another definition spells it.
+    schema: String,
+    name: String,
+    /// What it is, for another definition that reads it; a materialized view whose backing table
+    /// is gone is nothing another definition can read.
+    identity: Option<Relation>,
+    def: String,
+    /// The schemas an unqualified name in the text resolves through, before the default schema:
+    /// a view's own, a materialized view's recorded search path.
+    path: Vec<String>,
+    /// For a materialized view, the relations recorded for it when it was created.
+    bound: Option<matview_tables::Bindings>,
+}
+
+/// Resolves the names a definition's text spells, remembering each answer for the statement.
+struct Resolver<'a> {
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+    resolved: std::collections::HashMap<(String, Vec<String>), Option<Relation>>,
+}
+
+impl Resolver<'_> {
+    /// What the bare name `name` denotes when resolved through `path` and then the default schema:
+    /// the first schema holding a table or a view of the name.
+    fn bare(&mut self, name: &str, path: &[String]) -> Result<Option<Relation>, Error> {
+        let key = (name.to_owned(), path.to_vec());
+        if let Some(found) = self.resolved.get(&key) {
+            return Ok(found.clone());
+        }
+        let public = nusadb_core::PUBLIC_SCHEMA.to_owned();
+        let mut found = None;
+        for schema in path.iter().chain(std::iter::once(&public)) {
+            if let Some(table) = self.engine.lookup_table_as_of_in(self.txn, schema, name)? {
+                found = Some(Relation::Table(table.id));
+                break;
+            }
+            let view_key = crate::analyzer::qualified_display(schema, name);
+            if super::load_view_def(self.engine, self.txn, VIEW_CATALOG, &view_key)?.is_some()
+                && super::object_schema::filed_in(
+                    self.engine,
+                    self.txn,
+                    super::object_schema::VIEW,
+                    &view_key,
+                )?
+                .is_none_or(|filed| filed == *schema)
+            {
+                found = Some(Relation::View(view_key));
+                break;
+            }
+        }
+        self.resolved.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// Whether the text `def`, whose unqualified names resolve through `path`, reads `relation`,
+    /// which is `schema.name`: it spells the name qualified with that schema, or spells it bare and
+    /// the bare name resolves to it.
+    fn text_reads(
+        &mut self,
+        def: &str,
+        path: &[String],
+        relation: &Relation,
+        schema: &str,
+        name: &str,
+    ) -> Result<bool, Error> {
+        let (qualified, unqualified) = super::ddl::sql_mentions_table(def, schema, name);
+        if qualified {
+            return Ok(true);
+        }
+        if !unqualified {
+            return Ok(false);
+        }
+        Ok(self.bare(name, path)?.as_ref() == Some(relation))
+    }
+
+    /// Whether `definition` reads `relation` (`schema.name`): by its record for a materialized view
+    /// that has one, by its text otherwise.
+    fn reads(
+        &mut self,
+        definition: &Definition,
+        relation: &Relation,
+        schema: &str,
+        name: &str,
+    ) -> Result<bool, Error> {
+        if let Some(bound) = &definition.bound {
+            return Ok(match relation {
+                Relation::Table(id) => bound.tables.iter().any(|table| table.id == *id),
+                Relation::View(key) => bound.views.iter().any(|view| view.key() == *key),
+            });
+        }
+        self.text_reads(&definition.def, &definition.path, relation, schema, name)
+    }
+}
+
+/// Every view and materialized view, with what it reads.
+fn definitions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Definition>, Error> {
+    let mut out = Vec::new();
+    for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
+        let mut row = row.into_iter();
+        let (Some(key), Some(def)) = (row.next(), row.next()) else {
+            continue;
+        };
+        let (written, name) = crate::analyzer::split_qualified(&key);
+        let schema = super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, &key)?
+            .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+        out.push(Definition {
+            kind: "view",
+            identity: Some(Relation::View(key.clone())),
+            schema: schema.clone(),
+            name: name.to_owned(),
+            key,
+            def,
+            path: vec![schema],
+            bound: None,
+        });
+    }
+    for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])? {
+        let mut row = row.into_iter();
+        let (Some(name), Some(def)) = (row.next(), row.next()) else {
+            continue;
+        };
+        let table = engine.lookup_table_as_of(txn, &name)?;
+        let bound = match &table {
+            Some(table) => matview_tables::load(engine, txn, table.id)?,
+            None => None,
+        };
+        out.push(Definition {
+            kind: "materialized view",
+            identity: table.map(|table| Relation::Table(table.id)),
+            schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+            path: super::matview_search_path(engine, txn, &name)?,
+            key: name.clone(),
+            name,
+            def,
+            bound,
+        });
+    }
+    Ok(out)
+}
+
+/// What the dependents are wanted for: `DROP COLUMN` takes every object that cannot do without
+/// the column, `RENAME COLUMN` refuses for every object whose text names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Drop,
+    Rename,
+}
+
 /// The views, materialized views, policies, triggers, functions and procedures whose stored SQL
 /// needs `column` of `table`.
 ///
 /// A definition needs the column when it names it and reads the table, directly or through views
-/// that do, or when it reads the table itself through a `*` / `t.*` or a `NATURAL` join, whose
-/// columns are every column the table has. A view built on a view that needs the column needs it
-/// too. A policy or trigger attached to the table needs it when its text names the column at all;
-/// one attached to another table counts by the same rules as a view.
+/// that do, or (for a drop) when it reads the table itself through a `*` / `t.*` or a `NATURAL`
+/// join, whose columns are every column the table has. For a drop, a view built on a view that
+/// needs the column needs it too. A policy or trigger attached to the table needs it when its text
+/// names the column at all; one attached to another table counts by the same rules as a view.
+///
+/// Reading is judged by identity (see the module documentation), so a definition over another
+/// table of the same name is never counted, and every definition over this one is.
 fn sql_dependents(
     table: &TableSchema,
     column: &str,
     engine: &dyn StorageEngine,
     txn: TxnId,
+    purpose: Purpose,
 ) -> Result<Vec<SqlDependent>, Error> {
-    let mut views = Vec::new();
-    for (catalog, kind) in [
-        (VIEW_CATALOG, "view"),
-        (MATVIEW_CATALOG, "materialized view"),
-    ] {
-        for row in super::ddl::scan_text_catalog(engine, txn, catalog, &[2])? {
-            let mut row = row.into_iter();
-            if let (Some(name), Some(def)) = (row.next(), row.next()) {
-                views.push((kind, name, def));
-            }
-        }
-    }
-    // The names that reach the table: the table itself and every view reading it, transitively.
-    let qualified = format!("{}.{}", table.schema, table.name);
-    let direct =
-        |sql: &str| sql_mentions_column(sql, &table.name) || sql_mentions_column(sql, &qualified);
-    let mut reaches: Vec<&str> = vec![&table.name, &qualified];
+    let definitions = definitions(engine, txn)?;
+    let mut resolver = Resolver {
+        engine,
+        txn,
+        resolved: std::collections::HashMap::new(),
+    };
+    let target = Relation::Table(table.id);
+    // The definitions that reach the table: they read it, or a view that does, transitively.
+    let mut reaches = vec![false; definitions.len()];
     loop {
         let mut grew = false;
-        for (_, name, def) in &views {
-            if !reaches.iter().any(|n| n == name)
-                && reaches.iter().any(|n| sql_mentions_column(def, n))
-            {
-                reaches.push(name);
+        for i in 0..definitions.len() {
+            if reaches.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(definition) = definitions.get(i) else {
+                break;
+            };
+            if reads_target_or_reaching(
+                &mut resolver,
+                &definition.def,
+                &definition.path,
+                Some(definition),
+                table,
+                &definitions,
+                &reaches,
+            )? {
+                if let Some(reached) = reaches.get_mut(i) {
+                    *reached = true;
+                }
                 grew = true;
             }
         }
@@ -76,50 +255,135 @@ fn sql_dependents(
             break;
         }
     }
-    let needs = |sql: &str| {
-        (crate::parser::sql_references_column(sql, column)
-            && reaches.iter().any(|n| sql_mentions_column(sql, n)))
-            || (direct(sql) && crate::parser::sql_reads_all_columns(sql))
-    };
     let mut out: Vec<SqlDependent> = Vec::new();
-    for (kind, name, def) in &views {
-        if needs(def) {
+    for definition in &definitions {
+        let names_column = crate::parser::sql_references_column(&definition.def, column);
+        let direct = resolver.reads(definition, &target, &table.schema, &table.name)?;
+        let needs = (names_column
+            && (direct
+                || reads_target_or_reaching(
+                    &mut resolver,
+                    &definition.def,
+                    &definition.path,
+                    Some(definition),
+                    table,
+                    &definitions,
+                    &reaches,
+                )?))
+            || (purpose == Purpose::Drop
+                && direct
+                && crate::parser::sql_reads_all_columns(&definition.def));
+        if needs {
             out.push(SqlDependent {
-                kind,
-                name: name.clone(),
+                kind: definition.kind,
+                name: definition.key.clone(),
                 on: None,
             });
         }
     }
     // A view over a dependent view stops resolving with it.
+    if purpose == Purpose::Drop {
+        add_views_over_dependents(&mut resolver, &definitions, &mut out)?;
+    }
+    routine_and_attached_dependents(
+        table,
+        column,
+        &mut resolver,
+        &definitions,
+        &reaches,
+        engine,
+        txn,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Add to `out` every definition that reads one already in `out`, until none is left: a view over
+/// a dependent view stops resolving with it.
+fn add_views_over_dependents(
+    resolver: &mut Resolver<'_>,
+    definitions: &[Definition],
+    out: &mut Vec<SqlDependent>,
+) -> Result<(), Error> {
     loop {
         let mut grew = false;
-        for (kind, name, def) in &views {
-            if !out.iter().any(|d| &d.name == name)
-                && out.iter().any(|d| sql_mentions_column(def, &d.name))
-            {
+        for definition in definitions {
+            if out.iter().any(|d| d.name == definition.key) {
+                continue;
+            }
+            let mut over_dependent = false;
+            for dependent in definitions {
+                if let Some(identity) = &dependent.identity
+                    && out.iter().any(|d| d.name == dependent.key)
+                    && resolver.reads(definition, identity, &dependent.schema, &dependent.name)?
+                {
+                    over_dependent = true;
+                    break;
+                }
+            }
+            if over_dependent {
                 out.push(SqlDependent {
-                    kind,
-                    name: name.clone(),
+                    kind: definition.kind,
+                    name: definition.key.clone(),
                     on: None,
                 });
                 grew = true;
             }
         }
         if !grew {
-            break;
+            return Ok(());
         }
     }
-    routine_and_attached_dependents(table, column, &needs, engine, txn, &mut out)?;
-    Ok(out)
 }
 
-/// The policies, triggers, functions and procedures of [`sql_dependents`], appended to `out`.
-/// `needs` judges a definition the way a view is judged.
+/// Whether the text `def` (resolving unqualified names through `path`; the definition it is, if
+/// it is one of `definitions`) reads `table` or one of the `definitions` marked in `reaches`.
+fn reads_target_or_reaching(
+    resolver: &mut Resolver<'_>,
+    def: &str,
+    path: &[String],
+    definition: Option<&Definition>,
+    table: &TableSchema,
+    definitions: &[Definition],
+    reaches: &[bool],
+) -> Result<bool, Error> {
+    let target = Relation::Table(table.id);
+    let reads = |resolver: &mut Resolver<'_>, relation: &Relation, schema: &str, name: &str| {
+        match definition {
+            Some(definition) => resolver.reads(definition, relation, schema, name),
+            None => resolver.text_reads(def, path, relation, schema, name),
+        }
+    };
+    if reads(resolver, &target, &table.schema, &table.name)? {
+        return Ok(true);
+    }
+    for (other, reached) in definitions.iter().zip(reaches) {
+        if !reached {
+            continue;
+        }
+        if let Some(identity) = &other.identity
+            && definition.is_none_or(|d| d.key != other.key)
+            && reads(resolver, identity, &other.schema, &other.name)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The policies, triggers, functions and procedures of [`sql_dependents`], appended to `out`. A
+/// text is judged the way a view's is, resolving its unqualified names through the schema of the
+/// table it is attached to (a routine's through the default schema alone).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the judgement over the views found so far is handed on whole, as the drop built it"
+)]
 fn routine_and_attached_dependents(
     table: &TableSchema,
     column: &str,
-    needs: &dyn Fn(&str) -> bool,
+    resolver: &mut Resolver<'_>,
+    definitions: &[Definition],
+    reaches: &[bool],
     engine: &dyn StorageEngine,
     txn: TxnId,
     out: &mut Vec<SqlDependent>,
@@ -130,16 +394,32 @@ fn routine_and_attached_dependents(
         let schema = s.map_or(nusadb_core::PUBLIC_SCHEMA, String::as_str);
         (schema.to_owned(), t.to_owned())
     };
-    let needed_by = |on: &(String, String), texts: &[&String]| {
-        texts.iter().any(|sql| {
-            needs(sql) || (owns(&on.1, &on.0) && crate::parser::sql_references_column(sql, column))
-        })
+    let target = Relation::Table(table.id);
+    let mut needs = |sql: &str, path: &[String]| -> Result<bool, Error> {
+        let names_column = crate::parser::sql_references_column(sql, column);
+        if names_column
+            && reads_target_or_reaching(resolver, sql, path, None, table, definitions, reaches)?
+        {
+            return Ok(true);
+        }
+        Ok(crate::parser::sql_reads_all_columns(sql)
+            && resolver.text_reads(sql, path, &target, &table.schema, &table.name)?)
     };
     // (table, name, command, roles, using, check, permissive, schema)
     for row in super::ddl::scan_text_catalog(engine, txn, POLICY_CATALOG, &[8, 7])? {
         if let [tbl, name, _, _, using, check, _, rest @ ..] = row.as_slice() {
             let on = attached(tbl, rest.first());
-            if needed_by(&on, &[using, check]) {
+            let path = vec![on.0.clone()];
+            let mut needed = false;
+            for sql in [using, check] {
+                if needs(sql, &path)?
+                    || (owns(&on.1, &on.0) && crate::parser::sql_references_column(sql, column))
+                {
+                    needed = true;
+                    break;
+                }
+            }
+            if needed {
                 out.push(SqlDependent {
                     kind: "policy",
                     name: name.clone(),
@@ -154,7 +434,17 @@ fn routine_and_attached_dependents(
     {
         if let [name, tbl, _, _, _, when, action, rest @ ..] = row.as_slice() {
             let on = attached(tbl, rest.get(1));
-            if needed_by(&on, &[when, action]) {
+            let path = vec![on.0.clone()];
+            let mut needed = false;
+            for sql in [when, action] {
+                if needs(sql, &path)?
+                    || (owns(&on.1, &on.0) && crate::parser::sql_references_column(sql, column))
+                {
+                    needed = true;
+                    break;
+                }
+            }
+            if needed {
                 out.push(SqlDependent {
                     kind: "trigger",
                     name: name.clone(),
@@ -163,9 +453,11 @@ fn routine_and_attached_dependents(
             }
         }
     }
-    // A function or procedure body is re-analyzed when called.
+    // A function or procedure body is re-analyzed when called, through the caller's search path,
+    // which is the default one as far as this can tell.
+    let default_path = vec![nusadb_core::PUBLIC_SCHEMA.to_owned()];
     for (kind, name, body) in super::ddl::routine_bodies(engine, txn)? {
-        if needs(&body) {
+        if needs(&body, &default_path)? {
             out.push(SqlDependent {
                 kind,
                 name,
@@ -174,6 +466,23 @@ fn routine_and_attached_dependents(
         }
     }
     Ok(())
+}
+
+/// The first object whose stored SQL names `column` of `table` and reads the table, as
+/// `(kind, name)`: what `RENAME COLUMN` refuses for, since the text would stop resolving.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn first_dependent_naming(
+    table: &TableSchema,
+    column: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<(&'static str, String)>, Error> {
+    Ok(sql_dependents(table, column, engine, txn, Purpose::Rename)?
+        .into_iter()
+        .next()
+        .map(|dependent| (dependent.kind, dependent.name)))
 }
 
 /// The refusal for a `DROP COLUMN` without `CASCADE` that `kind` `name` still depends on.
@@ -302,7 +611,7 @@ pub(super) fn drop_column_dependents(
             fk.parent_table == table.id && fk.parent_columns.contains(&column) && !own_fk(fk)
         })
         .collect();
-    let text = sql_dependents(table, &column, engine, txn)?;
+    let text = sql_dependents(table, &column, engine, txn, Purpose::Drop)?;
     if let Some(dep) = text.iter().find(|d| !d.cascades()) {
         return Err(Error::DependentObjects(format!(
             "cannot drop column \"{column}\" of table \"{}\" because the body of {} \"{}\" \
