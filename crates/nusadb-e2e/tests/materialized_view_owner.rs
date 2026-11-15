@@ -1524,3 +1524,79 @@ async fn a_rename_and_a_creation_over_the_view_never_both_commit() {
     ok(root, "CREATE MATERIALIZED VIEW m AS SELECT x FROM m0x").await;
     assert_eq!(one(root, "SELECT x FROM m").await, "1");
 }
+
+/// A drop names in its notices only what it drops: one refused for a conflict names nothing, and a
+/// schema drop names each table, view and sequence of the schema once, the materialized views it
+/// reaches, and never a partition or child already gone with its parent.
+#[tokio::test]
+async fn a_drop_names_what_it_drops_and_nothing_else() {
+    let db = Db::new().await;
+    let mut conn = open_with_notices(&db).await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x FROM t",
+        "CREATE MATERIALIZED VIEW m2 AS SELECT x FROM m1",
+    ] {
+        notices(&mut conn, sql).await;
+    }
+    ok(&mut other, "BEGIN").await;
+    ok(
+        &mut other,
+        "CREATE MATERIALIZED VIEW m3 AS SELECT x FROM m2",
+    )
+    .await;
+    let (code, _) = refusal(&mut conn, "DROP TABLE t CASCADE").await;
+    assert_eq!(code, "40001");
+    // The refused statement raised no notice: the next statement's notices are only its own.
+    let raised = notices(&mut conn, "DROP TABLE IF EXISTS nothing_here").await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert!(
+        raised[0].2.contains("does not exist, skipping"),
+        "{raised:?}"
+    );
+    ok(&mut other, "COMMIT").await;
+    let raised = notices(&mut conn, "DROP TABLE t CASCADE").await;
+    let mut names: Vec<&str> = raised.iter().map(|(_, _, m)| m.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "drop cascades to materialized view \"m1\"",
+            "drop cascades to materialized view \"m2\"",
+            "drop cascades to materialized view \"m3\"",
+        ]
+    );
+    // A schema with a partitioned table, a table, a view and a sequence, and materialized views
+    // outside it reading them.
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (a INT)",
+        "CREATE VIEW s.v AS SELECT a FROM s.t",
+        "CREATE SEQUENCE s.sq",
+        "CREATE TABLE s.pt (k INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE s.pt1 PARTITION OF s.pt FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)",
+        "CREATE TABLE s.pt1a PARTITION OF s.pt1 FOR VALUES FROM (0) TO (5)",
+        "CREATE MATERIALIZED VIEW mt AS SELECT a FROM s.t",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM s.v",
+        "CREATE MATERIALIZED VIEW mp AS SELECT k FROM s.pt1a",
+    ] {
+        notices(&mut conn, sql).await;
+    }
+    let raised = notices(&mut conn, "DROP SCHEMA s CASCADE").await;
+    let mut names: Vec<&str> = raised.iter().map(|(_, _, m)| m.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "drop cascades to materialized view \"mp\"",
+            "drop cascades to materialized view \"mt\"",
+            "drop cascades to materialized view \"mv\"",
+            "drop cascades to sequence \"s.sq\"",
+            "drop cascades to table \"s.pt\"",
+            "drop cascades to table \"s.t\"",
+            "drop cascades to view \"s.v\"",
+        ]
+    );
+}
