@@ -4756,7 +4756,18 @@ pub fn catalog_approx_row_count(
     let Some(schema) = engine.lookup_table_as_of(txn, name)? else {
         return Ok(0);
     };
-    engine.approx_row_count(schema.id).map_err(Into::into)
+    approx_rows_of(engine, schema.id)
+}
+
+/// The approximate row count of the table `table`, for a plan's estimate. A table that a
+/// transaction committing meanwhile has dropped has no size any more: it is counted as empty, and
+/// the statement then finds it gone when it reads it, instead of failing with an internal error
+/// while it is planned.
+fn approx_rows_of(engine: &dyn StorageEngine, table: nusadb_core::TableId) -> Result<u64, Error> {
+    match engine.approx_row_count(table) {
+        Err(nusadb_core::Error::TableNotFound { .. }) => Ok(0),
+        other => Ok(other?),
+    }
 }
 
 /// [`catalog_approx_row_count`] for the table identified as `(schema, name)`.
@@ -4772,7 +4783,7 @@ pub fn catalog_approx_row_count_in(
     let Some(table) = engine.lookup_table_as_of_in(txn, schema, name)? else {
         return Ok(0);
     };
-    engine.approx_row_count(table.id).map_err(Into::into)
+    approx_rows_of(engine, table.id)
 }
 
 /// The schema the view filed under the dotted key `key` was created in, when recorded (see
