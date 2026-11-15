@@ -2269,6 +2269,27 @@ fn drop_table_with(
             } else {
                 super::inheritance::descendants_deepest_first(engine, txn, &table_key)?
             };
+            // Held before what depends on them is read: a materialized view being created over
+            // one of them holds it shared until it commits, and then is read below.
+            engine.lock_table(
+                txn,
+                schema.id,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+            for table in &below {
+                let (table_schema, table_name) = crate::analyzer::split_qualified(table);
+                if let Some(found) = engine.lookup_table_as_of_in(
+                    txn,
+                    table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+                    table_name,
+                )? {
+                    engine.lock_table(
+                        txn,
+                        found.id,
+                        nusadb_core::engine::TableLockMode::AccessExclusive,
+                    )?;
+                }
+            }
             // A materialized view reading the table, or without CASCADE one of the tables the
             // drop takes with it, refuses the drop; CASCADE drops the view first.
             if !plan.cascade {

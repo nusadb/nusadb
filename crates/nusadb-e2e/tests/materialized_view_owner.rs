@@ -1053,3 +1053,99 @@ async fn a_view_over_any_partition_below_holds_up_the_drop() {
     assert_eq!(refusal(&mut conn, "SELECT * FROM dleaf").await.0, "42P01");
     assert_eq!(refusal(&mut conn, "SELECT * FROM md").await.0, "42P01");
 }
+
+/// A materialized view being created holds what its body reads until it commits, and a drop or a
+/// replacement of one of those holds it exclusively before it reads what depends on it: of the two,
+/// whichever comes second is refused (`40001`) while the other runs, and once the other has
+/// committed it is held up by it (`2BP01`) or finds the relation gone (`42P01`). So the drop and
+/// the creation never both commit.
+#[tokio::test]
+async fn a_creation_and_a_drop_of_what_it_reads_never_both_commit() {
+    let mut db = Db::new().await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE VIEW v AS SELECT x FROM t",
+        "CREATE TABLE pt (k INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)",
+        "CREATE TABLE pt1a PARTITION OF pt1 FOR VALUES FROM (0) TO (10)",
+    ] {
+        ok(root, sql).await;
+    }
+    // The creation first.
+    for (create, drops) in [
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT x FROM v",
+            &[
+                "DROP VIEW v",
+                "DROP VIEW v CASCADE",
+                "CREATE OR REPLACE VIEW v AS SELECT 2 AS x",
+            ][..],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT x FROM t",
+            &["DROP TABLE t", "DROP TABLE t CASCADE"][..],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT k AS x FROM pt1a",
+            &["DROP TABLE pt", "DROP TABLE pt CASCADE"][..],
+        ),
+    ] {
+        ok(root, "BEGIN").await;
+        ok(root, create).await;
+        for drop in drops {
+            refused(&mut other, drop, "40001").await;
+        }
+        ok(root, "COMMIT").await;
+        refused(&mut other, drops[0], "2BP01").await;
+        ok(root, "DROP MATERIALIZED VIEW m").await;
+    }
+    // The drop first.
+    for (drop, create, then) in [
+        (
+            "DROP VIEW v",
+            "CREATE MATERIALIZED VIEW m AS SELECT x FROM v",
+            "42P01",
+        ),
+        (
+            "DROP TABLE pt",
+            "CREATE MATERIALIZED VIEW m AS SELECT k FROM pt1a",
+            "42P01",
+        ),
+        (
+            "DROP TABLE t",
+            "CREATE MATERIALIZED VIEW m AS SELECT x FROM t",
+            "42P01",
+        ),
+    ] {
+        ok(&mut other, "BEGIN").await;
+        ok(&mut other, drop).await;
+        refused(root, create, "40001").await;
+        ok(&mut other, "COMMIT").await;
+        refused(root, create, then).await;
+    }
+    // A view dropped and made again under its name after a transaction's snapshot is not the view
+    // the creation was analyzed over.
+    for sql in [
+        "CREATE TABLE t (x INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE VIEW v AS SELECT x FROM t",
+        "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "SELECT count(*) FROM t",
+    ] {
+        ok(root, sql).await;
+    }
+    ok(&mut other, "DROP VIEW v").await;
+    ok(&mut other, "CREATE VIEW v AS SELECT 666 AS x").await;
+    refused(
+        root,
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM v",
+        "40001",
+    )
+    .await;
+    ok(root, "ROLLBACK").await;
+    ok(root, "CREATE MATERIALIZED VIEW m AS SELECT x FROM v").await;
+    assert_eq!(list(root, "SELECT x FROM m").await, "666");
+}

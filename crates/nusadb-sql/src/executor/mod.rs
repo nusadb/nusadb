@@ -6736,6 +6736,30 @@ fn lock_schema(
     Ok(())
 }
 
+/// The key-lock namespace in which the statements that drop or replace a plain view meet the
+/// creation of a materialized view over it. No table is ever given this id (ids are allocated
+/// upward from 1), so these locks share nothing with a real table's.
+const VIEW_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 105);
+
+/// Take the plain view filed under the catalog key `key` for `txn` until it ends: shared to create
+/// a materialized view over it, exclusively to drop or replace it. Whichever comes second is
+/// refused with `40001` (the engine does not wait).
+///
+/// # Errors
+/// `40001` while another transaction holds the view in a conflicting mode.
+pub(super) fn lock_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    mode: nusadb_core::engine::RowLockMode,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    engine.lock_key(txn, VIEW_LOCK_SPACE, hasher.finish(), mode)?;
+    Ok(())
+}
+
 /// Create a catalog table the SQL layer keeps (made the first time it is needed).
 ///
 /// Two transactions that both find it missing may both try to make it; the one that comes second
@@ -7063,12 +7087,29 @@ fn run_create_materialized_view(
     } else {
         None
     };
+    // What the body reads stays what it was analyzed over until this transaction ends.
+    matview_tables::hold_read(engine, txn, &p.tables, &p.views)?;
     let mut replaced = None;
     match engine.lookup_table_as_of(txn, &p.name)? {
         Some(existing) if p.or_replace => {
-            // Checked before anything is replaced: the body reads the view under the name, which
-            // is about to be dropped.
-            matview_tables::refuse_reading_itself(engine, txn, &p.name, existing.id, &p.tables)?;
+            // Checked before anything is replaced, since the body reads the view under the name
+            // which is about to be dropped, and against what every committed transaction recorded:
+            // the relations the body reads are held, and the view is held from here on.
+            engine.lock_table(
+                txn,
+                existing.id,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+            {
+                let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+                matview_tables::refuse_reading_itself(
+                    engine,
+                    txn,
+                    &p.name,
+                    existing.id,
+                    &p.tables,
+                )?;
+            }
             drop_backing_table(&existing, engine, txn)?;
             replaced = Some(existing.id);
         },
@@ -7121,6 +7162,7 @@ fn run_create_materialized_view(
     matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
     // The views created over the one replaced read this one now, as they read it by its name.
     if let Some(old) = replaced {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
         matview_tables::rebind(engine, txn, old, table_id)?;
     }
     // Register for incremental maintenance when the body is IVM-eligible; otherwise the view
@@ -7382,6 +7424,15 @@ fn run_create_view(
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::ViewCreated);
     }
+    if p.or_replace {
+        // A materialized view being created over the view holds it shared.
+        lock_view(
+            engine,
+            txn,
+            &p.name,
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
+    }
     if !p.or_replace
         || replace_target_owner(&p.name, schema, Relation::View, engine, txn)?.is_none()
     {
@@ -7593,6 +7644,9 @@ fn drop_dependent_materialized_views(
     what: &str,
     cascade: bool,
 ) -> Result<(), Error> {
+    // The caller holds the relation exclusively, and a creation of a materialized view over it
+    // holds it shared: one that committed since this transaction's snapshot is read too.
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
     let dependents = if cascade {
         matview_tables::dependents_closure(engine, txn, relation)?
     } else {
@@ -7688,6 +7742,11 @@ fn drop_view(
         && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
     {
         if readers == Readers::Check {
+            engine.lock_table(
+                txn,
+                schema.id,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
             drop_dependent_materialized_views(
                 engine,
                 txn,
@@ -7733,6 +7792,12 @@ fn drop_view(
         && readers == Readers::Check
         && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some()
     {
+        lock_view(
+            engine,
+            txn,
+            &p.name,
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
         drop_dependent_materialized_views(
             engine,
             txn,

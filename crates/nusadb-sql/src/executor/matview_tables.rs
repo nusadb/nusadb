@@ -232,6 +232,108 @@ pub(super) fn record(
     insert(engine, txn, catalog, view, &recorded)
 }
 
+/// Hold what the body of a materialized view being created reads until `txn` ends, and require it to
+/// be, as last committed, what the body was analyzed over: each table (with every table below it)
+/// shared, as every write of it is held, and each plain view shared under its key. A drop or a
+/// replacement of one of them, which holds it exclusively, then either refuses this creation
+/// (`40001`, the engine does not wait), is refused while it runs, or once it committed is seen
+/// here; it then reads what this view was created over, and is held up by it.
+///
+/// # Errors
+/// `40001` while another transaction holds one of them exclusively, or when one was dropped and a
+/// relation of its name made since; `42P01` when one was dropped; storage errors.
+pub(super) fn hold_read(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    tables: &[BoundTable],
+    views: &[BoundView],
+) -> Result<(), Error> {
+    let below = super::inheritance::has_any(engine, txn)?;
+    for table in tables {
+        engine.lock_table(
+            txn,
+            table.id,
+            nusadb_core::engine::TableLockMode::AccessShare,
+        )?;
+        if below {
+            let key = crate::analyzer::qualified_display(&table.schema, &table.name);
+            for child in super::inheritance::descendants(engine, txn, &key)? {
+                let (schema, name) = crate::analyzer::split_qualified(&child);
+                if let Some(found) = engine.lookup_table_as_of_in(
+                    txn,
+                    schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+                    name,
+                )? {
+                    engine.lock_table(
+                        txn,
+                        found.id,
+                        nusadb_core::engine::TableLockMode::AccessShare,
+                    )?;
+                }
+            }
+        }
+    }
+    // A view has no identity but its key: the one the body was analyzed over is the one whose
+    // definition and owner are still the same.
+    let mut analyzed = Vec::new();
+    for view in views {
+        let key = view.key();
+        super::lock_view(engine, txn, &key, nusadb_core::engine::RowLockMode::Shared)?;
+        analyzed.push(view_identity(engine, txn, &key)?);
+    }
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    for table in tables {
+        if engine.lookup_table_by_id_as_of(txn, table.id)?.is_none() {
+            let made_again = engine
+                .lookup_table_as_of_in(txn, &table.schema, &table.name)?
+                .is_some();
+            return Err(changed(&table.schema, &table.name, made_again));
+        }
+    }
+    for (view, analyzed) in views.iter().zip(analyzed) {
+        let latest = view_identity(engine, txn, &view.key())?;
+        if latest != analyzed {
+            return Err(changed(&view.schema, &view.name, latest.is_some()));
+        }
+    }
+    Ok(())
+}
+
+/// The definition and owner of the plain view filed under `key`, or `None` when there is none.
+fn view_identity(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<(String, String)>, Error> {
+    let Some(definition) = super::lookup_view_definition(engine, txn, key)? else {
+        return Ok(None);
+    };
+    let owner = crate::rbac::object_owner(
+        engine,
+        txn,
+        ast::ObjectKind::Table,
+        &super::ownership::view_object(key),
+    )?;
+    Ok(Some((definition, owner)))
+}
+
+/// What [`hold_read`] refuses a creation with when the relation `schema.name` its body was analyzed
+/// over is gone: a retryable conflict when a relation of the name was made since, else `42P01`.
+fn changed(schema: &str, name: &str, made_again: bool) -> Error {
+    let name = crate::analyzer::qualified_display(schema, name);
+    if made_again {
+        Error::Coded {
+            message: format!(
+                "relation \"{name}\" was dropped and made again while the materialized view was \
+                 created; try again"
+            ),
+            sqlstate: "40001",
+        }
+    } else {
+        Error::TableNotFound { name }
+    }
+}
+
 /// Move what views were recorded over the backing table `old` to `new`, as `CREATE OR REPLACE
 /// MATERIALIZED VIEW` gives a view a new backing table: the view of the name stays the one they
 /// read.
