@@ -2254,6 +2254,14 @@ fn drop_table_with(
     rbac_cleared: bool,
 ) -> Result<ExecutionResult, Error> {
     match engine.lookup_table_as_of_in(txn, &plan.schema, &plan.table)? {
+        // A materialized view's backing table goes only with the view: dropped on its own, it would
+        // leave the definition behind under a name no statement could free again.
+        Some(_) if super::is_materialized_view(engine, txn, &plan.schema, &plan.table)? => {
+            return Err(Error::WrongObjectType(format!(
+                "\"{}\" is not a table; use DROP MATERIALIZED VIEW to remove a materialized view",
+                plan.table
+            )));
+        },
         Some(schema) => {
             // Child tables (partitions and INHERITS children), checked before any teardown so a
             // refusal is a no-op. Dropping a *partitioned* parent drops its partitions with it —

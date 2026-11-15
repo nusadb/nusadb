@@ -725,7 +725,20 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
     // What is recorded for a view whose table is gone is forgotten: its id may be given to another
     // table.
     ok(root, "CREATE MATERIALIZED VIEW mx AS SELECT n FROM app.t").await;
-    ok(root, "DROP TABLE mx").await;
+    // An earlier release dropped the view, and the rows recorded for it stayed.
+    ok(
+        root,
+        "CREATE TABLE left_rows AS SELECT * FROM nusadb_matview_tables WHERE view_id IN (SELECT \
+         view_id FROM nusadb_matview_tables WHERE name = 'mx')",
+    )
+    .await;
+    ok(root, "DROP MATERIALIZED VIEW mx").await;
+    ok(
+        root,
+        "INSERT INTO nusadb_matview_tables SELECT * FROM left_rows",
+    )
+    .await;
+    ok(root, "DROP TABLE left_rows").await;
     let recorded = "SELECT count(*) FROM nusadb_matview_tables WHERE name = 'mx'";
     assert_eq!(one(root, recorded).await, "1");
 

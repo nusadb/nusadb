@@ -7710,6 +7710,69 @@ fn run_drop_view(
     drop_view(p, engine, txn, Readers::Check)
 }
 
+/// Forget what the materialized view `name` keeps under its name: its definition, the
+/// `search_path` of its body, its incremental maintenance and its comment.
+///
+/// # Errors
+/// Storage errors.
+fn forget_materialized_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<(), Error> {
+    delete_view_def(engine, txn, MATVIEW_CATALOG, name)?;
+    delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
+    ivm::unregister_ivm_view(engine, txn, name)?;
+    comment::forget(engine, txn, &comment::matview_key(name))
+}
+
+/// The materialized view part of [`drop_view`]: `p` names a materialized view's definition.
+fn drop_materialized_view(
+    p: &DropViewPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    readers: Readers,
+) -> Result<(), Error> {
+    if let Some(schema) = engine.lookup_table_as_of(txn, &p.name)? {
+        if readers == Readers::Check {
+            engine.lock_table(
+                txn,
+                schema.id,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+            drop_dependent_materialized_views(
+                engine,
+                txn,
+                matview_tables::Read::Table(schema.id),
+                &format!("materialized view \"{}\"", p.name),
+                p.cascade,
+            )?;
+        }
+        // A materialized view's backing table: drop it with its indexes, forget its definition,
+        // and stop maintaining it incrementally.
+        drop_backing_table(&schema, engine, txn)?;
+        forget_materialized_view(engine, txn, &p.name)?;
+        comment::forget_table(engine, txn, &schema.schema, &schema.name)?;
+        ownership::forget(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &format!("{}.{}", schema.schema, schema.name),
+        )?;
+        return Ok(());
+    }
+    // A definition whose backing table is gone: an earlier release dropped the table with
+    // `DROP TABLE`, or renamed it with `ALTER TABLE`, and left the definition under the name,
+    // which then could be neither created nor dropped. Dropping the view forgets what is left.
+    forget_materialized_view(engine, txn, &p.name)?;
+    ownership::forget(
+        engine,
+        txn,
+        ast::ObjectKind::Table,
+        &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, p.name),
+    )
+}
+
 /// `DROP [MATERIALIZED] VIEW`: drop the view's backing table and forget its definition (sqlparser
 /// maps both `DROP VIEW` and `DROP MATERIALIZED VIEW` to the same statement). With
 /// [`Readers::Check`], a materialized view that reads the view refuses the drop, unless `CASCADE`
@@ -7737,38 +7800,8 @@ fn drop_view(
         .as_deref()
         .is_none_or(|schema| schema == nusadb_core::PUBLIC_SCHEMA)
         && load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
-    if matview
-        && p.materialized != Some(false)
-        && let Some(schema) = engine.lookup_table_as_of(txn, &p.name)?
-    {
-        if readers == Readers::Check {
-            engine.lock_table(
-                txn,
-                schema.id,
-                nusadb_core::engine::TableLockMode::AccessExclusive,
-            )?;
-            drop_dependent_materialized_views(
-                engine,
-                txn,
-                matview_tables::Read::Table(schema.id),
-                &format!("materialized view \"{}\"", p.name),
-                p.cascade,
-            )?;
-        }
-        // A materialized view's backing table: drop it with its indexes, forget its definition,
-        // and stop maintaining it incrementally.
-        drop_backing_table(&schema, engine, txn)?;
-        delete_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?;
-        delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, &p.name)?;
-        ivm::unregister_ivm_view(engine, txn, &p.name)?;
-        comment::forget(engine, txn, &comment::matview_key(&p.name))?;
-        comment::forget_table(engine, txn, &schema.schema, &schema.name)?;
-        ownership::forget(
-            engine,
-            txn,
-            ast::ObjectKind::Table,
-            &format!("{}.{}", schema.schema, schema.name),
-        )?;
+    if matview && p.materialized != Some(false) {
+        drop_materialized_view(p, engine, txn, readers)?;
         return Ok(ExecutionResult::MaterializedViewDropped);
     }
     if p.materialized == Some(true) {

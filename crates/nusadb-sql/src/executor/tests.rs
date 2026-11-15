@@ -5906,3 +5906,77 @@ fn the_record_of_what_materialized_views_read_is_indexed_as_the_database_opens()
     let rows = sql("SELECT count(*) FROM nusadb_matview_tables").unwrap();
     assert_eq!(rows_of(rows).1, vec![vec![Value::Int(0)]]);
 }
+
+/// `DROP TABLE` refuses a materialized view (`42809`), and `DROP MATERIALIZED VIEW` frees a name an
+/// earlier release left a definition under without its backing table: dropped with `DROP TABLE`,
+/// or renamed away with `ALTER TABLE`. The name can be created again after.
+#[test]
+fn a_materialized_view_is_dropped_only_as_one_and_a_name_left_behind_is_freed() {
+    use nusadb_btree::BtreeEngine;
+
+    struct Cat<'a>(&'a BtreeEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.0.lookup_table(name).map_err(Into::into)
+        }
+    }
+
+    let engine = BtreeEngine::new();
+    let mut session = crate::Session::new(&engine);
+    let mut sql = |sql: &str| {
+        analyze(parse(sql)?, &Cat(&engine)).and_then(|logical| session.execute(plan(logical)))
+    };
+    for statement in [
+        "CREATE TABLE t (a INT)",
+        "CREATE TABLE u (a INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE MATERIALIZED VIEW dropped AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW renamed AS SELECT a FROM t",
+    ] {
+        sql(statement).unwrap();
+    }
+    for statement in [
+        "DROP TABLE dropped",
+        "DROP TABLE IF EXISTS dropped",
+        "DROP TABLE dropped CASCADE",
+        "DROP TABLE u, dropped",
+    ] {
+        let err = sql(statement).unwrap_err();
+        assert_eq!(err.sqlstate(), "42809", "{statement}: {err}");
+        assert!(err.to_string().contains("DROP MATERIALIZED VIEW"), "{err}");
+    }
+    assert!(engine.lookup_table("u").unwrap().is_some());
+    assert!(engine.lookup_table("dropped").unwrap().is_some());
+
+    // What an earlier release left: the definitions, without the backing tables of their names.
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let backing = engine.lookup_table("dropped").unwrap().unwrap();
+    engine.drop_table(txn, backing.id).unwrap();
+    let backing = engine.lookup_table("renamed").unwrap().unwrap();
+    engine
+        .alter_table(
+            txn,
+            backing.id,
+            &nusadb_core::AlterOp::RenameTable {
+                name: "renamed2".to_owned(),
+            },
+        )
+        .unwrap();
+    engine.commit(txn).unwrap();
+    for name in ["dropped", "renamed"] {
+        let err = sql(&format!("CREATE TABLE {name} (a INT)")).unwrap_err();
+        assert_eq!(err.sqlstate(), "42P07", "{name}: {err}");
+        sql(&format!("DROP MATERIALIZED VIEW {name}")).unwrap();
+        let err = sql(&format!("DROP MATERIALIZED VIEW {name}")).unwrap_err();
+        assert_eq!(err.sqlstate(), "42P01", "{name}: {err}");
+        sql(&format!(
+            "CREATE MATERIALIZED VIEW {name} AS SELECT a FROM t"
+        ))
+        .unwrap();
+        let (_, rows) = rows_of(sql(&format!("SELECT a FROM {name}")).unwrap());
+        assert_eq!(rows, vec![vec![Value::Int(1)]], "{name}");
+    }
+    // The renamed backing table is a table of its own now.
+    sql("DROP TABLE renamed2").unwrap();
+}
