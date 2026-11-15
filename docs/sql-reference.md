@@ -1565,8 +1565,9 @@ and the ones that read them in turn, each once (a `NOTICE` names each). So does 
 CASCADE` for the relations of the schema, and `DROP TABLE` of a partitioned table, whose partitions
 go with it at any depth, only with `CASCADE` when a materialized view reads one of them. A
 materialized view being created holds the relations its body reads until it commits, and such a drop
-holds the relation it drops, so the two never both commit: while one of them runs, the other is
-refused (`40001`) and can be retried. `ALTER TABLE ... DROP COLUMN ... CASCADE` names
+holds the relation it drops and every materialized view it drops with it, so the two never both
+commit: while one of them runs, the other is refused (`40001`) and can be retried, as are two drops
+that reach the same materialized view, and a creation over a materialized view being renamed. `ALTER TABLE ... DROP COLUMN ... CASCADE` names
 in a `NOTICE` each view, materialized view, policy and trigger it drops with the column.
 `CREATE OR REPLACE MATERIALIZED VIEW` refuses a body that reads the view itself, directly, through a
 plain view or through materialized views that read it (`42P17`), and leaves the view as it was. A

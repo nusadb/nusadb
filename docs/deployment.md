@@ -727,7 +727,15 @@ its own, not as of one moment across databases.
 A backup is built under `DIR/.partial-<moment>` and renamed to its final name only once complete,
 so a directory with a moment name always holds a whole backup; a backup that fails (logged, and
 counted in `nusadb_backup_failures_total`) leaves nothing behind and is tried again at the next
-interval. Nothing else in `DIR` is touched, so `DIR` can be synchronised elsewhere as it is. A
+interval. The names sort in the order the backups were taken, which is what the retention keeps
+the newest by: a backup taken while the clock has not moved past the newest backup's name (two
+backups within one second, or a clock set back) is named one second after that name, and after a
+clock jump ahead the names keep counting from the newest until the clock catches up. The
+manifest's `taken` line is the name; its `taken at` line is the clock when the backup was taken.
+Only complete backups count: a stray file or directory in `DIR` named like a backup sets no name.
+Names end at `99991231T235959Z`; a backup that would be named past it fails, with the name of the
+backup to move out of the way in the log. Nothing else in `DIR` is touched, so `DIR` can be
+synchronised elsewhere as it is. A
 backup opens every database it copies (a database is otherwise opened by its first connection),
 and `DROP DATABASE` of a database being copied waits for the copy and reports it is in use if
 it does not finish in time.
@@ -1055,10 +1063,11 @@ relation took the name later. Now such a drop is refused (`2BP01`, naming the ma
 unless it says `CASCADE`, which drops those materialized views too, and the ones that read them in
 turn. `DROP SCHEMA ... CASCADE` drops the materialized views that read the schema's relations, and
 `DROP TABLE` of a partitioned table is refused when a materialized view reads one of its partitions,
-at any depth. A drop and the creation of a materialized view over what it drops never both commit:
-while one of them runs, the other is refused with `40001` and can be retried. This
-holds for the views an earlier release made once the database has recorded what they read as it
-opens. An application that drops and creates again a table under a materialized view (a reload,
+at any depth. A drop and the creation of a materialized view over what it drops, or over any of the
+materialized views it drops with `CASCADE`, never both commit: while one of them runs, the other is
+refused with `40001` and can be retried, and so are two drops that would drop the same materialized
+view. This holds for the views an earlier release made once the database has recorded what they
+read as it opens. An application that drops and creates again a table under a materialized view (a reload,
 say) drops the view first, or uses `CASCADE` and creates the view again afterwards.
 `ALTER MATERIALIZED VIEW ... RENAME TO` is new; a materialized view renamed with `ALTER TABLE ...
 RENAME TO`, which earlier releases accepted but left unable to refresh, now keeps refreshing under
