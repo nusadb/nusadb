@@ -5782,10 +5782,16 @@ enum Nesting {
 
 /// Refuse a NusaScript block nested deeper than [`MAX_NESTING_DEPTH`] (its control blocks and the
 /// expressions in them together), as [`reject_excessive_nesting`] does for a statement, with
-/// `54001` naming the block. The body is checked before it is parsed, so a block of any depth is
-/// refused rather than built, walked or run.
-pub(super) fn reject_excessive_script_nesting(body: &str) -> Result<(), Error> {
-    reject_excessive_nesting_in(body, Nesting::Script).map_err(|e| match e {
+/// `54001` naming the block. The block's `tokens` are checked before they are parsed, so a block
+/// of any depth is refused rather than built, walked or run; they are the tokens the parse reads,
+/// so a routine called many times is not tokenized twice per call.
+pub(super) fn reject_excessive_script_nesting(tokens: &[TokenWithSpan]) -> Result<(), Error> {
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    reject_excessive_nesting_of(&significant, Nesting::Script).map_err(|e| match e {
         Error::NestingTooDeep { limit } => Error::ValueNestingTooDeep {
             what: "NusaScript",
             limit,
@@ -5832,11 +5838,22 @@ fn block_word(significant: &[&Token], at: usize) -> BlockWord {
     }
 }
 
-/// [`reject_excessive_nesting`] over a statement, or over a NusaScript block (see [`Nesting`]).
+/// [`reject_excessive_nesting`] over a statement's text.
 fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::Syntax(e.to_string()))?;
+    // The tokens without whitespace, so a script keyword can be read with its neighbors.
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    reject_excessive_nesting_of(&significant, nesting)
+}
+
+/// [`reject_excessive_nesting`] over the `significant` (non-whitespace) tokens of a statement or of
+/// a NusaScript block (see [`Nesting`]).
+fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Result<(), Error> {
     let mut stack = vec![NestLevel {
         base: 0,
         chain: 0,
@@ -5846,11 +5863,6 @@ fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error>
         limit: MAX_NESTING_DEPTH,
     };
     let script = nesting == Nesting::Script;
-    // The tokens without whitespace, so a script keyword can be read with its neighbors.
-    let significant: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
     // A sibling begins: a new operand at this level.
     let reset = |stack: &mut Vec<NestLevel>| {
         if let Some(top) = stack.last_mut() {
@@ -5867,10 +5879,9 @@ fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error>
             Token::SemiColon if script => reset(&mut stack),
             // A script's control blocks nest like `CASE`; the word after an `END` opens nothing.
             Token::Word(_)
-                if script && matches!(block_word(&significant, at), BlockWord::Closed) => {},
+                if script && matches!(block_word(significant, at), BlockWord::Closed) => {},
             Token::Word(_)
-                if script
-                    && let BlockWord::Opens { ends_header } = block_word(&significant, at) =>
+                if script && let BlockWord::Opens { ends_header } = block_word(significant, at) =>
             {
                 if ends_header {
                     reset(&mut stack);

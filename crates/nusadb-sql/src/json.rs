@@ -1106,27 +1106,27 @@ impl FilterParser {
     }
 
     fn parse_or(&mut self) -> Option<FilterExpr> {
-        let mut operands = vec![self.parse_and()?];
+        let first = self.parse_and()?;
+        if !self.eat("||") {
+            return Some(first);
+        }
+        let mut operands = vec![first, self.parse_and()?];
         while self.eat("||") {
             operands.push(self.parse_and()?);
         }
-        Some(if operands.len() == 1 {
-            operands.pop()?
-        } else {
-            FilterExpr::Or(operands)
-        })
+        Some(FilterExpr::Or(operands))
     }
 
     fn parse_and(&mut self) -> Option<FilterExpr> {
-        let mut operands = vec![self.parse_not()?];
+        let first = self.parse_not()?;
+        if !self.eat("&&") {
+            return Some(first);
+        }
+        let mut operands = vec![first, self.parse_not()?];
         while self.eat("&&") {
             operands.push(self.parse_not()?);
         }
-        Some(if operands.len() == 1 {
-            operands.pop()?
-        } else {
-            FilterExpr::And(operands)
-        })
+        Some(FilterExpr::And(operands))
     }
 
     fn parse_not(&mut self) -> Option<FilterExpr> {
