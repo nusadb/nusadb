@@ -418,24 +418,31 @@ fn work_mem_budget_enforced_then_reset() {
     )
     .expect("a small top-N fits work_mem");
 
-    // A cross join materializes its full N×M output. A tight budget must fail it LOUDLY with an
-    // out-of-memory error, checked incrementally as the output grows, rather than letting the join
-    // balloon (400×400 = 160k joined rows) and OOM-kill the whole server.
+    // A cross join hands its joined rows on as it makes them, so a count over 400 x 400 = 160k
+    // joined rows holds one input, not the product, and fits a budget the product would not.
     set_work_mem(128 * 1024);
-    match run(
+    let counted = run(
         engine,
         &mut session,
         "SELECT count(*) FROM big AS a CROSS JOIN big AS b",
+    );
+    assert!(counted.is_ok(), "{counted:?}");
+    // What must hold the product (a sort of it) still fails LOUDLY with an out-of-memory error
+    // under the budget, rather than letting it balloon and OOM-kill the whole server.
+    match run(
+        engine,
+        &mut session,
+        "SELECT a.id, b.id FROM big AS a CROSS JOIN big AS b ORDER BY 1, 2",
     ) {
         Err(Error::Core(nusadb_core::Error::OutOfMemory(msg))) => {
             assert!(
-                msg.contains("work_mem") && msg.contains("join"),
-                "a cross-join OOM must name work_mem and the join: {msg}"
+                msg.contains("work_mem"),
+                "an out-of-memory error must name work_mem: {msg}"
             );
         },
         other => {
             set_work_mem(0);
-            panic!("a cross join over work_mem must fail loudly, not OOM-kill, got {other:?}");
+            panic!("a sort of a cross join over work_mem must fail loudly, got {other:?}");
         },
     }
     set_work_mem(0);

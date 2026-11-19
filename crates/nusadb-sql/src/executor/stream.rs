@@ -651,6 +651,72 @@ pub(super) fn stream_op<'a>(
             )?;
             Ok(counted(op, source))
         },
+        // A nested-loop join streams its output: the inner (right) side is collected once, as the
+        // materializing join collects it, and the outer side is pulled row by row, each joined row
+        // handed on as it is made. What it holds is the inner side, never the product: a count or a
+        // filter over a cross join of two large inputs keeps one input in memory, not both
+        // multiplied.
+        PhysicalOperator::NestedLoopJoin {
+            left,
+            right,
+            predicate,
+            kind,
+            left_width,
+            right_width,
+            coalesce_pairs,
+        } => {
+            let right_rows = execute_op(right, engine, txn)?;
+            // A subquery in the JOIN ON predicate is uncorrelated, so resolve it once up front.
+            let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
+            let right_matched = vec![false; right_rows.len()];
+            Ok(counted(
+                op,
+                Box::new(NestedLoopJoinSource {
+                    left: stream_op(left, engine, txn)?,
+                    right_rows,
+                    predicate,
+                    kind: *kind,
+                    left_width: *left_width,
+                    right_width: *right_width,
+                    coalesce_pairs,
+                    right_matched,
+                    current: None,
+                    next_right: 0,
+                    left_matched: false,
+                    drain_at: None,
+                    steps: 0,
+                }),
+            ))
+        },
+        // A lateral join (a table function in FROM is one) streams its output the same way: its
+        // right side is run again for each left row, under that row, and only that run's rows are
+        // held while they are joined.
+        PhysicalOperator::LateralJoin {
+            left,
+            right,
+            predicate,
+            kind,
+            right_width,
+        } => {
+            // The predicate spans `[left ++ right]` and never references the outer scope, so any
+            // subquery in it is uncorrelated: resolve it once up front.
+            let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
+            Ok(counted(
+                op,
+                Box::new(LateralJoinSource {
+                    left: stream_op(left, engine, txn)?,
+                    right,
+                    predicate,
+                    keep_unmatched_left: matches!(kind, ast::JoinKind::Left | ast::JoinKind::Full),
+                    right_width: *right_width,
+                    engine,
+                    txn,
+                    current: None,
+                    right_rows: Vec::new().into_iter(),
+                    left_matched: false,
+                }),
+            ))
+        },
         // Inherently blocking or rarer operators: materialize once, then stream the buffer. Result is
         // identical to `execute_op`; converting these to spill internally is the next phase.
         _ => Ok(Box::new(Materialized(
@@ -810,6 +876,186 @@ impl RowSource for HashJoinLeftBuildSource<'_> {
 /// then the NULL-padded row for an unmatched LEFT/FULL probe; once the probe side is exhausted,
 /// the unmatched build rows for RIGHT/FULL in build order. `USING` coalescing applies per row on
 /// emission, exactly as the materializing arm's whole-result pass does.
+/// A nested-loop join over a collected inner side and a streamed outer side: the same rows, in the
+/// same order, as `run_nested_loop_join` over both collected, produced one at a time.
+struct NestedLoopJoinSource<'a> {
+    left: Box<dyn RowSource + 'a>,
+    right_rows: Vec<Row>,
+    predicate: TypedExpr,
+    kind: ast::JoinKind,
+    left_width: usize,
+    right_width: usize,
+    coalesce_pairs: &'a [(usize, usize)],
+    right_matched: Vec<bool>,
+    /// The outer row being joined, the inner row to try next, and whether any matched it yet.
+    current: Option<Row>,
+    next_right: usize,
+    left_matched: bool,
+    /// `Some(cursor)` once the outer side is exhausted: the RIGHT/FULL unmatched-inner drain.
+    drain_at: Option<usize>,
+    /// Inner rows tried, so a long inner loop polls for a cancel every 1024 of them.
+    steps: u32,
+}
+
+impl NestedLoopJoinSource<'_> {
+    /// A joined row with its `USING`/`NATURAL` columns merged, as `merge_join_using_columns` does.
+    fn coalesced(&self, mut row: Row) -> Row {
+        for &(left, right) in self.coalesce_pairs {
+            if matches!(row.get(left), Some(ast::Value::Null))
+                && let Some(value) = row.get(right).cloned()
+                && let Some(slot) = row.get_mut(left)
+            {
+                *slot = value;
+            }
+        }
+        row
+    }
+
+    /// The next joined row of the current outer row, or its NULL-padded row when it matched none
+    /// and the join keeps it; `None` once the outer row is done.
+    fn next_of_current(&mut self) -> Result<Option<Row>, Error> {
+        let Some(left_row) = &self.current else {
+            return Ok(None);
+        };
+        while let Some(right_row) = self.right_rows.get(self.next_right) {
+            let at = self.next_right;
+            self.next_right += 1;
+            self.steps = self.steps.wrapping_add(1);
+            if self.steps.is_multiple_of(1024) {
+                crate::cancel::check()?;
+            }
+            let mut joined = left_row.clone();
+            joined.extend(right_row.iter().cloned());
+            if matches!(
+                eval::eval(&self.predicate, &joined)?,
+                ast::Value::Bool(true)
+            ) {
+                self.left_matched = true;
+                if let Some(matched) = self.right_matched.get_mut(at) {
+                    *matched = true;
+                }
+                return Ok(Some(joined));
+            }
+        }
+        let keep_unmatched = matches!(self.kind, ast::JoinKind::Left | ast::JoinKind::Full);
+        let unmatched = !self.left_matched;
+        let Some(mut left_row) = self.current.take() else {
+            return Ok(None);
+        };
+        if keep_unmatched && unmatched {
+            left_row.extend(std::iter::repeat_n(ast::Value::Null, self.right_width));
+            return Ok(Some(left_row));
+        }
+        Ok(None)
+    }
+}
+
+impl RowSource for NestedLoopJoinSource<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if self.current.is_some() {
+                if let Some(row) = self.next_of_current()? {
+                    return Ok(Some(self.coalesced(row)));
+                }
+                continue;
+            }
+            if let Some(cursor) = self.drain_at {
+                // Outer side exhausted: RIGHT/FULL emits each unmatched inner row NULL-padded on
+                // the left, in inner order (same tail as the materializing join).
+                let mut i = cursor;
+                while let Some(&matched) = self.right_matched.get(i) {
+                    if matched {
+                        i += 1;
+                        continue;
+                    }
+                    let Some(right_row) = self.right_rows.get(i) else {
+                        break;
+                    };
+                    let mut joined: Row = vec![ast::Value::Null; self.left_width];
+                    joined.extend(right_row.iter().cloned());
+                    self.drain_at = Some(i + 1);
+                    return Ok(Some(self.coalesced(joined)));
+                }
+                self.drain_at = Some(i);
+                return Ok(None);
+            }
+            // Cooperative cancellation at each outer row, as the materializing join polls.
+            crate::cancel::check()?;
+            match self.left.try_next()? {
+                Some(left_row) => {
+                    self.current = Some(left_row);
+                    self.next_right = 0;
+                    self.left_matched = false;
+                },
+                None if matches!(self.kind, ast::JoinKind::Right | ast::JoinKind::Full) => {
+                    self.drain_at = Some(0);
+                },
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+/// A lateral join over a streamed left side: the right side is run for one left row at a time, with
+/// that row bound as its outer row, as `run_lateral_join` runs it, and the joined rows handed on as
+/// they are made.
+struct LateralJoinSource<'a> {
+    left: Box<dyn RowSource + 'a>,
+    right: &'a PhysicalOperator,
+    predicate: TypedExpr,
+    keep_unmatched_left: bool,
+    right_width: usize,
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+    /// The left row being joined, the rest of its right side's rows, and whether any matched it.
+    current: Option<Row>,
+    right_rows: std::vec::IntoIter<Row>,
+    left_matched: bool,
+}
+
+impl RowSource for LateralJoinSource<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(left_row) = &self.current {
+                for right_row in self.right_rows.by_ref() {
+                    let mut joined = left_row.clone();
+                    joined.extend(right_row);
+                    if matches!(
+                        eval::eval(&self.predicate, &joined)?,
+                        ast::Value::Bool(true)
+                    ) {
+                        self.left_matched = true;
+                        return Ok(Some(joined));
+                    }
+                }
+                let unmatched = !self.left_matched;
+                if let Some(mut left_row) = self.current.take()
+                    && self.keep_unmatched_left
+                    && unmatched
+                {
+                    left_row.extend(std::iter::repeat_n(ast::Value::Null, self.right_width));
+                    return Ok(Some(left_row));
+                }
+                continue;
+            }
+            // Cooperative cancellation at each left row, as the materializing join polls.
+            crate::cancel::check()?;
+            let Some(left_row) = self.left.try_next()? else {
+                return Ok(None);
+            };
+            // Bind the left row so the right side's outer references read it, and run the right
+            // side for it alone; the guard pops the binding before the next.
+            let right_rows = {
+                let _outer = eval::bind_outer_row(left_row.clone());
+                execute_op(self.right, self.engine, self.txn)?
+            };
+            self.right_rows = right_rows.into_iter();
+            self.current = Some(left_row);
+            self.left_matched = false;
+        }
+    }
+}
+
 struct HashJoinSource<'a> {
     left: Box<dyn RowSource + 'a>,
     right_rows: Vec<Row>,

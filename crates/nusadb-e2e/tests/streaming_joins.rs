@@ -1,0 +1,111 @@
+//! A nested-loop join hands each joined row on as it makes it: what it holds is its inner input,
+//! never the product, so a count, a filter or a limit over the cross join of two inputs runs in the
+//! memory of one of them. Every join kind keeps its rows, its NULL-padded unmatched rows and their
+//! order.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use wire_session::{Db, ok, one, run_as};
+
+/// A product far larger than the work memory set for the session is counted, filtered and limited
+/// without holding it: before, the join collected every joined row and refused past the budget.
+#[tokio::test]
+async fn a_cross_join_is_counted_without_holding_the_product() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE a (x INT)").await;
+    ok(
+        root,
+        "INSERT INTO a SELECT g FROM generate_series(1, 2000) AS g",
+    )
+    .await;
+    ok(root, "CREATE TABLE b (y INT)").await;
+    ok(
+        root,
+        "INSERT INTO b SELECT g FROM generate_series(1, 2000) AS g",
+    )
+    .await;
+    ok(root, "SET work_mem = '1MB'").await;
+    for extended in [false, true] {
+        for (sql, want) in [
+            ("SELECT count(*) FROM a, b", "4000000"),
+            (
+                "SELECT count(*) FROM a CROSS JOIN b WHERE a.x + b.y = 3",
+                "2",
+            ),
+            (
+                "SELECT count(*) FROM a, b WHERE a.x + b.y = 3 OR EXISTS (SELECT 1 WHERE false)",
+                "2",
+            ),
+            (
+                "SELECT count(*) FROM a LEFT JOIN b ON a.x + b.y = 3",
+                "2000",
+            ),
+            ("SELECT count(*) FROM (SELECT a.x FROM a, b LIMIT 5) s", "5"),
+            (
+                "SELECT count(*) FROM generate_series(1, 2000) AS g, generate_series(1, 2000) AS h",
+                "4000000",
+            ),
+        ] {
+            let rows = run_as(root, sql, extended)
+                .await
+                .unwrap_or_else(|code| panic!("`{sql}` refused with {code}"));
+            assert_eq!(rows[0][0].as_deref(), Some(want), "{sql}");
+        }
+    }
+}
+
+/// Every join kind a nested loop runs gives the rows, the NULL-padded unmatched rows on either side
+/// and the order it gave when it collected both inputs.
+#[tokio::test]
+async fn every_nested_loop_join_kind_keeps_its_rows() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE l (k INT, v TEXT)").await;
+    ok(root, "INSERT INTO l VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    ok(root, "CREATE TABLE r (k INT, w TEXT)").await;
+    ok(root, "INSERT INTO r VALUES (2, 'x'), (3, 'y'), (4, 'z')").await;
+    // A predicate no hash join can take: the join runs as a nested loop.
+    for (kind, want) in [
+        ("JOIN", "2:b:2:x|3:c:3:y"),
+        ("LEFT JOIN", "1:a::|2:b:2:x|3:c:3:y"),
+        ("RIGHT JOIN", "2:b:2:x|3:c:3:y|::4:z"),
+        ("FULL JOIN", "1:a::|2:b:2:x|3:c:3:y|::4:z"),
+    ] {
+        let rows = ok(
+            root,
+            &format!(
+                "SELECT l.k, l.v, r.k, r.w FROM l {kind} r ON l.k + 0 >= r.k AND l.k <= r.k \
+                 ORDER BY l.k NULLS LAST, r.k"
+            ),
+        )
+        .await;
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(got, want, "{kind}");
+    }
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM l FULL JOIN r ON l.k + r.k > 100"
+        )
+        .await,
+        "6"
+    );
+}
