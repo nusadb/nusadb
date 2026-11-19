@@ -42,6 +42,7 @@ pub mod range;
 pub mod rbac;
 pub mod retry;
 pub(crate) mod sqlstate;
+pub mod stack;
 pub mod temporal;
 pub mod two_phase;
 pub mod udf;

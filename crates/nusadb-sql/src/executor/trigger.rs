@@ -9,12 +9,10 @@
 //!
 //! `NEW.col` / `OLD.col` references in the action and `WHEN` bodies are bound by substituting them
 //! with the affected row's literal values ([`substitute_row_refs`]; a `NULL` as `column_null` binds
-//! it) before the body is analyzed and run re-entrantly in the same transaction. A
-//! thread-local depth guard ([`DepthGuard`]) bounds cascading triggers so a (possibly mutual)
-//! self-firing trigger aborts rather than overflowing the stack.
+//! it) before the body is analyzed and run re-entrantly in the same transaction. Each firing checks
+//! the stack first ([`crate::stack::check`]), so a (possibly mutual) self-firing trigger cascade is
+//! refused with `54001` when its statement's stack runs low, never overflowing it.
 #![allow(clippy::wildcard_imports)]
-
-use std::cell::Cell;
 
 use super::*;
 use crate::parser::{ScriptBlock, ScriptStmt, TriggerReturn};
@@ -78,39 +76,6 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
 fn trigger_row_is_for(row: &[ast::Value], schema: &str, table: &str) -> bool {
     matches!((row.get(1), row.get(8)),
         (Some(ast::Value::Text(t)), Some(ast::Value::Text(s))) if t == table && s == schema)
-}
-
-/// Maximum nesting depth for cascading trigger actions.
-const MAX_TRIGGER_DEPTH: usize = 64;
-
-thread_local! {
-    /// Current trigger nesting depth on this thread, used to bound cascades.
-    static TRIGGER_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// RAII guard that increments the trigger depth on entry and decrements on drop, refusing to enter
-/// past [`MAX_TRIGGER_DEPTH`].
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> Result<Self, Error> {
-        TRIGGER_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= MAX_TRIGGER_DEPTH {
-                return Err(Error::TriggerRecursionLimit {
-                    limit: MAX_TRIGGER_DEPTH,
-                });
-            }
-            depth.set(current + 1);
-            Ok(Self)
-        })
-    }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        TRIGGER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
 }
 
 /// A trigger definition decoded from the catalog (its owning table is implied by the lookup).
@@ -1115,7 +1080,7 @@ fn fire_each(
 }
 
 /// Fire a single trigger: evaluate its `WHEN` guard (if any) and, if it passes, run its action with
-/// `NEW`/`OLD` bound. Runs re-entrantly in the same transaction, behind the recursion guard.
+/// `NEW`/`OLD` bound. Runs re-entrantly in the same transaction, once the stack check lets it.
 fn fire_one(
     trig: &StoredTrigger,
     event: ast::TriggerEvent,
@@ -1125,7 +1090,7 @@ fn fire_one(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Fired, Error> {
-    let _guard = DepthGuard::enter()?;
+    crate::stack::check()?;
     let mut refs = RowRefs {
         schema: table,
         old,

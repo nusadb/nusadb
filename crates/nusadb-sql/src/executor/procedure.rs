@@ -12,8 +12,6 @@
 //! hi` works as well as the positional `$1`..`$n`. A plain linear-SQL body keeps positional binding.
 #![allow(clippy::wildcard_imports)]
 
-use std::cell::Cell;
-
 use super::*;
 use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan};
 
@@ -42,38 +40,6 @@ const PROCEDURE_CATALOG_SCHEMA_V4: [ColumnType; 4] = [
     ColumnType::Text,
     ColumnType::Text,
 ];
-
-/// Maximum nesting depth for cascading `CALL`s.
-const MAX_CALL_DEPTH: usize = 64;
-
-thread_local! {
-    /// Current `CALL` nesting depth on this thread, used to bound recursion.
-    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// RAII guard incrementing the call depth on entry and decrementing on drop; refuses past the limit.
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> Result<Self, Error> {
-        CALL_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= MAX_CALL_DEPTH {
-                return Err(Error::ProcedureRecursionLimit {
-                    limit: MAX_CALL_DEPTH,
-                });
-            }
-            depth.set(current + 1);
-            Ok(Self)
-        })
-    }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        CALL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
 
 /// `CREATE [OR REPLACE] PROCEDURE ...`: persist the definition. Without `OR REPLACE`, a
 /// same-named procedure is an error.
@@ -139,13 +105,13 @@ pub(super) fn run_drop_procedure(
 }
 
 /// `CALL name(args)`: bind the arguments to the body's `$1..$n` and run each statement in
-/// sequence in the caller's transaction, behind the recursion guard.
+/// sequence in the caller's transaction, once the stack check lets it.
 pub(super) fn run_call(
     plan: &CallPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    let _guard = DepthGuard::enter()?;
+    crate::stack::check()?;
     let Some(proc) = load_procedure(engine, txn, &plan.name)? else {
         return Err(Error::ProcedureNotFound {
             name: plan.name.clone(),
@@ -190,7 +156,7 @@ pub(super) fn run_do(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    let _guard = DepthGuard::enter()?;
+    crate::stack::check()?;
     if crate::parser::is_script(body) {
         let block = crate::parser::parse_script(body)?;
         super::script::run_block(&block, &[], &[], engine, txn)?;

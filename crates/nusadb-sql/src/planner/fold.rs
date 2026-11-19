@@ -100,6 +100,11 @@ fn fold_in_place(expr: &mut TypedExpr) {
 
 /// Fold every constant sub-expression of `expr` to a literal, bottom-up.
 pub(super) fn fold_expr(expr: TypedExpr) -> TypedExpr {
+    crate::stack::grow_if_short(|| fold_expr_step(expr))
+}
+
+/// [`fold_expr`], with the stack to go on with.
+fn fold_expr_step(expr: TypedExpr) -> TypedExpr {
     let ty = expr.ty;
     let node = TypedExpr {
         kind: fold_children(expr.kind),

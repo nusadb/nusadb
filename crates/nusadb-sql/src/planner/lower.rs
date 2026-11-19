@@ -12,11 +12,16 @@ use super::*;
 /// Infallible: the analyzer has already resolved and type-checked everything,
 /// so the lowering is a pure structural transformation.
 #[must_use]
+pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
+    crate::stack::with_statement_stack(|| lower(logical))
+}
+
+/// [`plan`], on the statement's stack.
 #[allow(
     clippy::too_many_lines,
     reason = "one flat arm per LogicalPlan variant; length tracks the plan grammar, not complexity"
 )]
-pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
+fn lower(logical: LogicalPlan) -> PhysicalPlan {
     match logical {
         LogicalPlan::LockTable { tables, mode } => PhysicalPlan::LockTable { tables, mode },
         LogicalPlan::Prepare {
@@ -179,6 +184,11 @@ pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
 
 /// Lower a set-operation tree's `SELECT` leaves to operator pipelines.
 pub(super) fn lower_set_tree(tree: SetOpTree<SelectPlan>) -> SetOpTree<PhysicalOperator> {
+    crate::stack::grow_if_short(|| lower_set_tree_step(tree))
+}
+
+/// [`lower_set_tree`], with the stack to go on with.
+fn lower_set_tree_step(tree: SetOpTree<SelectPlan>) -> SetOpTree<PhysicalOperator> {
     match tree {
         SetOpTree::Leaf(select) => SetOpTree::Leaf(Box::new(plan_select(*select))),
         SetOpTree::Node {
@@ -201,11 +211,16 @@ pub(super) fn lower_set_tree(tree: SetOpTree<SelectPlan>) -> SetOpTree<PhysicalO
 /// `Sort` is placed below `Project`. For a plain `SELECT` its keys reference
 /// source-table columns; for an aggregated `SELECT` they reference the
 /// synthesized post-aggregation row (so `Sort` sits above the aggregate).
+pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
+    crate::stack::grow_if_short(|| plan_select_step(select))
+}
+
+/// [`plan_select`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat clause-by-clause pipeline assembly; length tracks the operator set, not branching"
 )]
-pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
+fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
     // Constant-fold the clause expressions first: `WHERE 1=1 AND p` → `WHERE p`, a constant
     // predicate collapses, etc. — so every later step (vector-knn detection, lowering) sees the
     // simplified form.

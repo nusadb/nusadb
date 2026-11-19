@@ -3677,11 +3677,11 @@ fn nusascript_nesting_is_bounded() {
         super::parse_script(&ok).unwrap_or_else(|e| panic!("{e}: {}", &ok[..80]));
     }
     for too_deep in [
-        nested_ifs(101),
+        nested_ifs(2001),
         nested_ifs(5000),
-        nested_loops(101),
-        nested_blocks(101),
-        sum(101),
+        nested_loops(2001),
+        nested_blocks(2001),
+        sum(2001),
         sum(10_000),
         format!(
             "BEGIN RETURN {}n{}; END",
@@ -3721,14 +3721,19 @@ fn every_block_opener_counts_one_level() {
         // The `IF [NOT] EXISTS` of embedded statements opens nothing, so the `END IF`s close the
         // blocks: were each such `IF` a level, two would be left open per block.
         nested(
-            90,
+            700,
             "IF n > 0 THEN ",
             " END IF; CREATE TABLE IF NOT EXISTS t (a INT); DROP TABLE IF EXISTS t;",
         ),
     ] {
         super::parse_script(&ok).unwrap_or_else(|e| panic!("{e}: {}", &ok[..80]));
     }
-    for too_deep in [if_not(101), if_exists(101), while_true(101), paired(101)] {
+    for too_deep in [
+        if_not(2001),
+        if_exists(2001),
+        while_true(2001),
+        paired(2001),
+    ] {
         let err = super::parse_script(&too_deep).unwrap_err();
         assert_eq!(err.sqlstate(), "54001", "{}: {err}", &too_deep[..80]);
         assert!(err.to_string().contains("NusaScript nesting"), "{err}");

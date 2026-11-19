@@ -55,6 +55,10 @@ zstd           = "0.13"
 
 # === SQL ===
 sqlparser      = "0.62"
+# The bounds of the current thread's stack, read from the operating system, and a stack of a given
+# size for a statement on a thread with less. Already in the tree (sqlparser's recursion protection);
+# MIT/Apache-2.0, deny.toml-compliant.
+stacker        = "0.1.24"
 # Regular-expression engine for REGEXP_* / regex match / SIMILAR TO. Already in the
 # tree transitively; linear-time RE (no catastrophic backtracking), MIT/Apache-2.0, deny.toml-compliant.
 regex          = "1"

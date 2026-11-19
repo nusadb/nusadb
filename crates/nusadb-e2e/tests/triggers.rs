@@ -1,7 +1,7 @@
 //! End-to-end tests for SQL triggers: `CREATE`/`DROP TRIGGER`, row- and
 //! statement-level firing on INSERT/UPDATE/DELETE, `NEW`/`OLD` binding, `WHEN` guards, `OR REPLACE`,
-//! and the recursion limit — driven through the whole `parse → analyze → plan → execute` pipeline
-//! against the production `BtreeEngine`.
+//! and a runaway cascade refused by the stack check, driven through the whole parse, analyze,
+//! plan and execute pipeline against the production `BtreeEngine`.
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -355,14 +355,14 @@ fn recursion_limit_aborts_runaway_cascade() {
     let engine = BtreeEngine::new();
     setup(&engine);
     // An AFTER INSERT trigger that unconditionally inserts another row re-fires itself forever; the
-    // depth guard aborts it rather than overflowing the stack.
+    // stack check refuses it (`54001`) once its statement's stack runs low, never overflowing it.
     run(
         &engine,
         "CREATE TRIGGER loop_ins AFTER INSERT ON t FOR EACH ROW INSERT INTO t VALUES (0, 0)",
     );
     assert!(matches!(
         run_try(&engine, "INSERT INTO t VALUES (1, 1)"),
-        Err(Error::TriggerRecursionLimit { .. })
+        Err(Error::StackDepthExceeded { .. })
     ));
     // The whole statement rolled back: t is empty.
     match run(&engine, "SELECT id FROM t") {
@@ -377,7 +377,7 @@ fn reentrant_before_update_of_the_same_row_aborts_rather_than_losing_the_trigger
     // re-entrant case — the parent's write loop holds the row's pre-trigger tid, so a "completed"
     // trigger write could be silently overwritten (last-writer-wins, trigger change lost). It cannot
     // complete: the parent applies the row write only *after* the BEFORE trigger returns, so the
-    // nested same-row UPDATE keeps re-matching and re-firing until the depth guard aborts the whole
+    // nested same-row UPDATE keeps re-matching and re-firing until the stack check refuses the whole
     // statement. The outcome is a loud error + full rollback, never a silent lost write.
     let engine = BtreeEngine::new();
     setup(&engine);
@@ -388,7 +388,7 @@ fn reentrant_before_update_of_the_same_row_aborts_rather_than_losing_the_trigger
     );
     assert!(matches!(
         run_try(&engine, "UPDATE t SET val = 99 WHERE id = 1"),
-        Err(Error::TriggerRecursionLimit { .. })
+        Err(Error::StackDepthExceeded { .. })
     ));
     // The statement rolled back entirely: neither the parent's 99 nor the trigger's 555 landed.
     match run(&engine, "SELECT val FROM t WHERE id = 1") {

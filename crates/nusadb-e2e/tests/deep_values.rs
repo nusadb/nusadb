@@ -1,9 +1,10 @@
-//! Values with a grammar of their own (a `tsquery`, a `jsonpath` filter, a NusaScript body), a
-//! chain of CTEs each reading the one before, and a `WHERE` that is never true: in large sizes each
-//! is answered or refused with `54001`, and the session goes on.
+//! Values with a grammar of their own (a `tsquery`, a `jsonpath` filter, a NusaScript body), long
+//! chains of CTEs, a FROM clause joining many relations and a `WHERE` that is never true: each is
+//! answered, or refused with `54001` past the depth its stack or its bound allows, and the session
+//! goes on.
 //!
-//! The tests run the server in this process, so they also show that no walk here recurses as deep
-//! as the value is large.
+//! The server runs in the test's own process, so these tests also show that no statement here
+//! runs its thread out of stack: one that did would end the test run.
 
 #![allow(
     clippy::unwrap_used,
@@ -181,14 +182,14 @@ async fn long_jsonpath_chains_are_answered_and_deep_nesting_is_refused() {
         .await,
         "1"
     );
-    // Fifty `!(` are a hundred levels, the most that is walked.
+    // A thousand `!(` are two thousand levels, the most that is walked.
     assert_eq!(
         holds(
             root,
             &format!(
                 "jsonb_path_exists('[1]', '$[*] ? ({}@ > 0{})')",
-                "!(".repeat(50),
-                ")".repeat(50)
+                "!(".repeat(1000),
+                ")".repeat(1000)
             )
         )
         .await,
@@ -197,8 +198,8 @@ async fn long_jsonpath_chains_are_answered_and_deep_nesting_is_refused() {
     for deep in [
         format!(
             "SELECT jsonb_path_exists('[1]', '$ ? ({}@ > 0{})')",
-            "!(".repeat(51),
-            ")".repeat(51)
+            "!(".repeat(1001),
+            ")".repeat(1001)
         ),
         format!(
             "SELECT jsonb_path_exists('[1]', '$ ? ({}@ > 0{})')",
@@ -207,8 +208,8 @@ async fn long_jsonpath_chains_are_answered_and_deep_nesting_is_refused() {
         ),
         format!(
             "SELECT jsonb_path_query('[1]', '$[*] ? ({}@ > 0{})')",
-            "(".repeat(101),
-            ")".repeat(101)
+            "(".repeat(2001),
+            ")".repeat(2001)
         ),
         format!(
             "SELECT '1'::jsonb @@ '{}$ > 0{}'",
@@ -222,7 +223,7 @@ async fn long_jsonpath_chains_are_answered_and_deep_nesting_is_refused() {
 }
 
 /// A NusaScript body nested deeper than the engine walks is refused when the routine is created,
-/// with `54001`; one within the bound runs.
+/// with `54001`; one within the bound runs, whatever its blocks begin with.
 #[tokio::test]
 async fn deep_nusascript_bodies_are_refused_and_shallow_ones_run() {
     let mut db = Db::new().await;
@@ -238,7 +239,7 @@ async fn deep_nusascript_bodies_are_refused_and_shallow_ones_run() {
         root,
         &format!(
             "CREATE FUNCTION shallow(n INT) RETURNS INT LANGUAGE nusascript AS $${}$$",
-            nested_ifs(60)
+            nested_ifs(500)
         ),
     )
     .await;
@@ -255,7 +256,7 @@ async fn deep_nusascript_bodies_are_refused_and_shallow_ones_run() {
     assert_eq!(one(root, "SELECT summed(2)").await, "120");
     ok(root, "CREATE TABLE trig (a INT)").await;
     for (name, body) in [
-        ("deep_ifs", nested_ifs(101)),
+        ("deep_ifs", nested_ifs(2001)),
         ("deeper_ifs", nested_ifs(5000)),
         (
             "deep_loops",
@@ -316,6 +317,50 @@ async fn deep_nusascript_bodies_are_refused_and_shallow_ones_run() {
     )
     .await;
     assert_eq!(one(root, "SELECT shallow(1)").await, "1");
+}
+
+/// A block opened by `IF NOT cond THEN` or `IF EXISTS (...) THEN` nests like any other: a thousand
+/// of them run, and a body nested past the bound is refused when the routine is created.
+#[tokio::test]
+async fn blocks_opened_by_negated_or_exists_conditions_nest_like_any_other() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    let nested = |n: usize, open: &str| {
+        format!(
+            "BEGIN {}RETURN 1;{} RETURN 0; END",
+            open.repeat(n),
+            " END IF;".repeat(n)
+        )
+    };
+    ok(
+        root,
+        &format!(
+            "CREATE FUNCTION negated(n INT) RETURNS INT LANGUAGE nusascript AS $${}$$",
+            nested(1000, "IF NOT n < 0 THEN ")
+        ),
+    )
+    .await;
+    assert_eq!(one(root, "SELECT negated(1)").await, "1");
+    assert_eq!(one(root, "SELECT negated(-1)").await, "0");
+    for (name, body) in [
+        ("deep_negations", nested(2001, "IF NOT n < 0 THEN ")),
+        ("deep_exists", nested(5000, "IF EXISTS (SELECT 1) THEN ")),
+        (
+            "deep_loops",
+            format!(
+                "BEGIN {}RETURN 1;{} RETURN 0; END",
+                "WHILE true LOOP ".repeat(2001),
+                " END LOOP;".repeat(2001)
+            ),
+        ),
+    ] {
+        refused_both_ways(
+            root,
+            &format!("CREATE FUNCTION {name}(n INT) RETURNS INT LANGUAGE nusascript AS $${body}$$"),
+            "54001",
+        )
+        .await;
+    }
 }
 
 /// A chain of CTEs each reading the one before, of any length, gives what the plain query gives:
@@ -498,8 +543,8 @@ async fn a_where_clause_that_is_never_true_scans_nothing() {
     );
 }
 
-/// The joins of one FROM clause run one inside the other, so their number is bounded: a list past
-/// the bound is refused with `54001` whatever it holds, and a shorter one runs.
+/// The joins of one FROM clause are built one inside the other, so their number is bounded: a list
+/// past the bound is refused with `54001` whatever it holds, and a shorter one runs.
 #[tokio::test]
 async fn a_from_clause_joining_too_many_relations_is_refused() {
     let mut db = Db::new().await;
@@ -512,25 +557,40 @@ async fn a_from_clause_joining_too_many_relations_is_refused() {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    assert_eq!(
-        one(root, &format!("SELECT count(*) FROM {}", tables(100))).await,
-        "1"
-    );
+    for n in [100, 1000] {
+        assert_eq!(
+            one(root, &format!("SELECT count(*) FROM {}", tables(n))).await,
+            "1"
+        );
+        assert_eq!(
+            one(
+                root,
+                &format!("SELECT count(*) FROM {} WHERE false", tables(n))
+            )
+            .await,
+            "0"
+        );
+    }
     assert_eq!(
         one(
             root,
-            &format!("SELECT count(*) FROM {} WHERE false", tables(100))
+            &format!(
+                "SELECT count(*) FROM one AS t0 {}",
+                (1..1000)
+                    .map(|i| format!("JOIN one AS t{i} ON t{i}.a = t{}.a", i - 1))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
         )
         .await,
-        "0"
+        "1"
     );
     for wide in [
-        format!("SELECT count(*) FROM {}", tables(129)),
-        format!("SELECT count(*) FROM {}", tables(1000)),
-        format!("SELECT count(*) FROM {} WHERE false", tables(1000)),
+        format!("SELECT count(*) FROM {}", tables(4097)),
+        format!("SELECT count(*) FROM {} WHERE false", tables(4097)),
         format!(
             "SELECT count(*) FROM one AS t0 {}",
-            (1..1000)
+            (1..4097)
                 .map(|i| format!("CROSS JOIN one AS t{i}"))
                 .collect::<Vec<_>>()
                 .join(" ")

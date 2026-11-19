@@ -230,10 +230,10 @@ pub(super) fn convert_update(
         Some(
             sql::UpdateTableFromKind::BeforeSet(twjs) | sql::UpdateTableFromKind::AfterSet(twjs),
         ) => {
-            let [twj] = twjs.as_slice() else {
+            if twjs.len() != 1 {
                 return unsupported("UPDATE ... FROM with comma-separated items");
-            };
-            convert_from(std::slice::from_ref(twj))?
+            }
+            convert_from(twjs)?
         },
     };
     let mut converted = Vec::with_capacity(assignments.len());
@@ -302,7 +302,7 @@ pub(super) fn convert_delete(delete: sql::Delete) -> Result<ast::Delete, Error> 
                     "comma-separated tables in DELETE ... USING (use an explicit JOIN)",
                 );
             }
-            convert_from(&tables)?
+            convert_from(tables)?
         },
     };
     let filter = delete.selection.map(convert_expr).transpose()?;
@@ -323,7 +323,7 @@ pub(super) fn convert_delete(delete: sql::Delete) -> Result<ast::Delete, Error> 
 pub(super) fn convert_merge(
     into: bool,
     table: &sql::TableFactor,
-    source: &sql::TableFactor,
+    source: sql::TableFactor,
     on: sql::Expr,
     clauses: Vec<sql::MergeClause>,
 ) -> Result<ast::Merge, Error> {

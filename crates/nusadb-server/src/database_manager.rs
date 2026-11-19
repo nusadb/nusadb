@@ -1051,6 +1051,8 @@ fn spawn_analyze_scheduler(engine: &Arc<BtreeEngine>, db: &str, config: AutoAnal
     let db = db.to_owned();
     let spawned = std::thread::Builder::new()
         .name(format!("analyze-{db}"))
+        // `ANALYZE` runs as a statement: it gets a statement's stack.
+        .stack_size(nusadb_sql::stack::statement_stack_size())
         .spawn(move || {
             while let Some(engine) = weak.upgrade() {
                 match nusadb_sql::auto_analyze_stale_tables(&*engine, config.scale, config.base) {

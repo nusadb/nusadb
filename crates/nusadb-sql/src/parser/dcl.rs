@@ -31,6 +31,7 @@ fn parser_for(sql: &str) -> Result<Parser<'static>, Error> {
     // `'static` borrow it wants without allocating per statement.
     const DIALECT: &NusaParserDialect = &NusaParserDialect;
     Parser::new(DIALECT)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .try_with_sql(sql)
         .map_err(|e| syntax(&e))
 }

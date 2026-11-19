@@ -15,6 +15,7 @@ use super::*;
 /// [`ast::Statement::SetOperation`], whose `ORDER BY`/`LIMIT` bind to the combined result.
 /// A `WITH` clause is extracted first and attached to the resulting `Select.with`.
 pub(super) fn convert_query(query: sql::Query) -> Result<ast::Statement, Error> {
+    crate::stack::check()?;
     // Extract and convert any WITH clause before handing off to sub-converters so that
     // reject_query_envelope (called by convert_select) does not see `with` and reject it.
     let with = convert_with(query.with)?;
@@ -357,6 +358,7 @@ pub(super) fn reject_query_envelope(query: &sql::Query, allow_locks: bool) -> Re
 /// traversal seed `(SELECT ... ORDER BY dist LIMIT 5) UNION ALL ...`; a parenthesized
 /// operand that is itself a set operation has no place to carry them and stays rejected.
 pub(super) fn convert_set_expr(body: sql::SetExpr) -> Result<ast::SelectBody, Error> {
+    crate::stack::check()?;
     match body {
         sql::SetExpr::Select(select) => Ok(ast::SelectBody::Select(Box::new(convert_bare_select(
             *select,

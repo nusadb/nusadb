@@ -231,15 +231,15 @@ fn procedures_compose_via_nested_call() {
 fn unbounded_recursive_call_hits_depth_limit() {
     let engine = BtreeEngine::new();
     setup(&engine);
-    // A procedure that calls itself with no base case is aborted by the call-depth guard, not a
-    // stack overflow, and the whole call rolls back.
+    // A procedure that calls itself with no base case is refused by the stack check (`54001`), not
+    // a stack overflow, and the whole call rolls back.
     run(
         &engine,
         "CREATE PROCEDURE spin() AS $$ INSERT INTO log VALUES (1); CALL spin() $$",
     );
     assert!(matches!(
         run_try(&engine, "CALL spin()"),
-        Err(Error::ProcedureRecursionLimit { .. })
+        Err(Error::StackDepthExceeded { .. })
     ));
     assert!(
         select_ints(&engine, "SELECT op FROM log").is_empty(),

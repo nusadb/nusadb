@@ -7,7 +7,7 @@
 use super::*;
 
 /// Convert a single `SELECT` body (no `ORDER BY`/`LIMIT`, which live on the enclosing `Query`).
-pub(super) fn convert_bare_select(select: sql::Select) -> Result<ast::Select, Error> {
+pub(super) fn convert_bare_select(mut select: sql::Select) -> Result<ast::Select, Error> {
     reject_unsupported_select(&select)?;
     // Capture this SELECT's `WINDOW w AS (...)` definitions so an `OVER w` reference in its
     // projection / DISTINCT / HAVING resolves to them; the guard restores the enclosing scope on
@@ -30,7 +30,7 @@ pub(super) fn convert_bare_select(select: sql::Select) -> Result<ast::Select, Er
             Some(ast::Distinct::On(exprs))
         },
     };
-    let from = convert_from(&select.from)?;
+    let from = convert_from(std::mem::take(&mut select.from))?;
     let projection = select
         .projection
         .into_iter()
@@ -207,14 +207,17 @@ pub(super) fn reject_unsupported_select(select: &sql::Select) -> Result<(), Erro
     Ok(())
 }
 
-pub(super) fn convert_from(from: &[sql::TableWithJoins]) -> Result<Option<ast::FromClause>, Error> {
-    let Some((first, rest)) = from.split_first() else {
+pub(super) fn convert_from(
+    from: Vec<sql::TableWithJoins>,
+) -> Result<Option<ast::FromClause>, Error> {
+    let mut items = from.into_iter();
+    let Some(first) = items.next() else {
         return Ok(None);
     };
-    let base = convert_from_item(&first.relation)?;
+    let base = convert_from_item(first.relation)?;
     let mut joins = first
         .joins
-        .iter()
+        .into_iter()
         .map(convert_join)
         .collect::<Result<Vec<_>, _>>()?;
     // Comma-separated FROM items are implicit CROSS JOINs: `FROM a, b` ≡ `FROM a CROSS JOIN b`,
@@ -222,12 +225,12 @@ pub(super) fn convert_from(from: &[sql::TableWithJoins]) -> Result<Option<ast::F
     // without its own JOINs — a comma mixed with an explicit JOIN (`FROM a, b JOIN c ON ...`) has subtle
     // precedence against outer joins (the JOIN binds tighter than the comma), so it stays rejected
     // rather than silently flattened to a different shape.
-    for twj in rest {
+    for twj in items {
         if !twj.joins.is_empty() {
             return unsupported("comma-separated FROM item mixed with an explicit JOIN");
         }
         joins.push(ast::Join {
-            table: convert_from_item(&twj.relation)?,
+            table: convert_from_item(twj.relation)?,
             kind: ast::JoinKind::Cross,
             condition: ast::JoinCondition::None,
         });
@@ -402,7 +405,8 @@ fn convert_table_alias(alias: Option<&sql::TableAlias>) -> Result<Option<String>
 /// Convert a `FROM`/join item: a named table (via [`convert_table_ref`]), a *derived table* —
 /// `[LATERAL] (SELECT ...) AS x` — or a table function `func(args) [AS x]`, e.g.
 /// `FROM generate_series(1, 10)`.
-pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableRef, Error> {
+pub(super) fn convert_from_item(factor: sql::TableFactor) -> Result<ast::TableRef, Error> {
+    crate::stack::check()?;
     // `FROM func(args) [AS x[(cols)]]` — a (set-returning) function in FROM. Desugar to a derived
     // table `(SELECT func(args)) AS x` so it reuses the projection-`ProjectSet` + derived-table path.
     if let sql::TableFactor::Table {
@@ -413,7 +417,7 @@ pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableR
         ..
     } = factor
     {
-        return desugar_table_function(name, &table_args.args, alias.as_ref(), *with_ordinality);
+        return desugar_table_function(&name, &table_args.args, alias.as_ref(), with_ordinality);
     }
     // `JOIN LATERAL func(args) [AS x]` — sqlparser models a lateral function call as its own
     // `Function` factor (distinct from the `Table { args }` base form above). Desugar it the same
@@ -427,7 +431,7 @@ pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableR
         ..
     } = factor
     {
-        return desugar_table_function(name, args, alias.as_ref(), *with_ordinality);
+        return desugar_table_function(&name, &args, alias.as_ref(), with_ordinality);
     }
     // `FROM UNNEST(array) [AS x[(col)]]` — sqlparser models UNNEST as its own table factor, not the
     // generic function form, so route it through the dedicated desugaring.
@@ -440,11 +444,11 @@ pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableR
     } = factor
     {
         return desugar_unnest(
-            array_exprs,
+            &array_exprs,
             alias.as_ref(),
-            *with_offset,
+            with_offset,
             with_offset_alias.as_ref(),
-            *with_ordinality,
+            with_ordinality,
         );
     }
     if let sql::TableFactor::Derived {
@@ -454,9 +458,11 @@ pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableR
         sample,
     } = factor
     {
-        return convert_derived_table_factor(*lateral, subquery, alias.as_ref(), sample.is_some());
+        // The subquery is taken, not copied: a copy would walk it once more for each level it
+        // nests, as deep as it nests.
+        return convert_derived_table_factor(lateral, *subquery, alias.as_ref(), sample.is_some());
     }
-    convert_table_ref(factor)
+    convert_table_ref(&factor)
 }
 
 /// Convert a `(SELECT ...)` / `(VALUES ...)` derived-table FROM item — a plain `SELECT` body, a
@@ -464,7 +470,7 @@ pub(super) fn convert_from_item(factor: &sql::TableFactor) -> Result<ast::TableR
 /// [`convert_from_item`] to keep that per-factor dispatcher small; a derived table must have an alias.
 fn convert_derived_table_factor(
     lateral: bool,
-    subquery: &sql::Query,
+    subquery: sql::Query,
     alias: Option<&sql::TableAlias>,
     has_sample: bool,
 ) -> Result<ast::TableRef, Error> {
@@ -513,7 +519,7 @@ fn convert_derived_table_factor(
     // set-op body (a single SELECT body cannot represent it). `convert_query` lowers the inner
     // query, yielding a `SetOperation` for a set-op body and a `Select` for a plain one.
     if matches!(&*subquery.body, sql::SetExpr::SetOperation { .. }) {
-        let ast::Statement::SetOperation(so) = convert_query(subquery.clone())? else {
+        let ast::Statement::SetOperation(so) = convert_query(subquery)? else {
             return unsupported("a derived-table set operation could not be lowered");
         };
         return Ok(ast::TableRef {
@@ -531,7 +537,7 @@ fn convert_derived_table_factor(
             sample: None,
         });
     }
-    let body = convert_select(subquery.clone())?;
+    let body = convert_select(subquery)?;
     Ok(ast::TableRef {
         // Derived `(SELECT ...)` table: the schema field is unused.
         schema: None,
@@ -692,8 +698,8 @@ fn srf_derived_table(
     }
 }
 
-pub(super) fn convert_join(join: &sql::Join) -> Result<ast::Join, Error> {
-    let table = convert_from_item(&join.relation)?;
+pub(super) fn convert_join(join: sql::Join) -> Result<ast::Join, Error> {
+    let table = convert_from_item(join.relation)?;
     // Cross join has no constraint (sqlparser 0.62 carries a constraint slot; a CROSS JOIN with an
     // actual constraint is out of surface).
     if matches!(
@@ -706,7 +712,7 @@ pub(super) fn convert_join(join: &sql::Join) -> Result<ast::Join, Error> {
             condition: ast::JoinCondition::None,
         });
     }
-    let (kind, constraint) = match &join.join_operator {
+    let (kind, constraint) = match join.join_operator {
         // A bare `JOIN` (0.62 models it separately) is the standard synonym for `INNER JOIN`.
         sql::JoinOperator::Join(c) | sql::JoinOperator::Inner(c) => (ast::JoinKind::Inner, c),
         sql::JoinOperator::Left(c) | sql::JoinOperator::LeftOuter(c) => (ast::JoinKind::Left, c),
@@ -715,7 +721,7 @@ pub(super) fn convert_join(join: &sql::Join) -> Result<ast::Join, Error> {
         _ => return unsupported("unsupported JOIN kind (only INNER/LEFT/RIGHT/FULL/CROSS)"),
     };
     let condition = match constraint {
-        sql::JoinConstraint::On(expr) => ast::JoinCondition::On(convert_expr(expr.clone())?),
+        sql::JoinConstraint::On(expr) => ast::JoinCondition::On(convert_expr(expr)?),
         sql::JoinConstraint::Using(cols) => ast::JoinCondition::Using(
             cols.iter()
                 .map(column_ident_name)

@@ -432,7 +432,7 @@ impl ParallelGroupedAggregate {
             for _ in 0..workers {
                 let (tx, rx) = mpsc::sync_channel::<(u64, Vec<SharedTuple>)>(CHANNEL_DEPTH);
                 senders.push(tx);
-                handles.push(scope.spawn(move || {
+                handles.push(spawn_worker(scope, move || {
                     worker_fold(
                         &rx,
                         input_schema,
@@ -444,7 +444,7 @@ impl ParallelGroupedAggregate {
                         arg_shapes,
                         group_cap,
                     )
-                }));
+                })?);
             }
             // Producer: walk the single engine cursor on this thread (cursor and cancellation
             // are both thread-local by design) and deal chunks round-robin.
@@ -563,6 +563,18 @@ impl ParallelGroupedAggregate {
         }
         Ok(out)
     }
+}
+
+/// Start a worker of `scope` running `work`: it evaluates the statement's expressions, so it gets a
+/// statement's stack.
+fn spawn_worker<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> Result<std::thread::ScopedJoinHandle<'scope, T>, Error> {
+    std::thread::Builder::new()
+        .stack_size(crate::stack::statement_stack_size())
+        .spawn_scoped(scope, work)
+        .map_err(|e| Error::Internal(format!("a worker did not start: {e}")))
 }
 
 /// One worker's loop: decode each received chunk through the typed-builder batch decode and

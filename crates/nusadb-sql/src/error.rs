@@ -373,14 +373,6 @@ pub enum Error {
         table: String,
     },
 
-    /// Trigger actions cascaded deeper than the recursion limit — a (possibly mutual) trigger that
-    /// keeps re-firing itself. Aborts the statement rather than overflowing the stack.
-    #[error("trigger recursion limit ({limit}) exceeded")]
-    TriggerRecursionLimit {
-        /// The maximum allowed trigger nesting depth.
-        limit: usize,
-    },
-
     /// A statement whose expression / query nesting is deeper than the parser accepts. Rejected up
     /// front, before the deeply nested tree is built, so that walking it (analysis, evaluation, or
     /// simply dropping it) cannot overflow the stack and abort the whole process.
@@ -399,6 +391,20 @@ pub enum Error {
         what: &'static str,
         /// The maximum accepted nesting depth.
         limit: usize,
+    },
+
+    /// A statement nested or recursing deeper than the stack it runs on holds: its expressions,
+    /// subqueries, views, CTEs and functions, the routines and triggers it runs, or the values it
+    /// walks. Refused at the step that would leave less than the margin the check keeps free (see
+    /// [`crate::stack`]), so the statement ends and the session goes on.
+    #[error(
+        "stack depth limit exceeded (the statement, or a routine, trigger or view it runs, nests or \
+         recurses deeper than its {stack_kib} KiB stack allows; nest less, or start the server with a \
+         larger --statement-stack-size)"
+    )]
+    StackDepthExceeded {
+        /// The stack a statement runs on, in KiB.
+        stack_kib: usize,
     },
 
     /// A `FROM` clause joining more relations than the engine executes in one query: the joins
@@ -433,14 +439,6 @@ pub enum Error {
         expected: usize,
         /// The number of arguments supplied.
         found: usize,
-    },
-
-    /// `CALL` cascaded deeper than the recursion limit — a (possibly mutual) procedure that keeps
-    /// calling itself. Aborts rather than overflowing the stack.
-    #[error("procedure call recursion limit ({limit}) exceeded")]
-    ProcedureRecursionLimit {
-        /// The maximum allowed call nesting depth.
-        limit: usize,
     },
 
     /// A NusaScript `RAISE` raised a user error from a procedure body. The string is the
@@ -722,10 +720,9 @@ impl Error {
             // The engine has not built this. The only variant that may say so; see its doc.
             Self::Unsupported(_) => "0A000", // feature_not_supported
             // statement_too_complex — the nesting limit, not a fault.
-            Self::TriggerRecursionLimit { .. }
-            | Self::ProcedureRecursionLimit { .. }
-            | Self::NestingTooDeep { .. }
+            Self::NestingTooDeep { .. }
             | Self::ValueNestingTooDeep { .. }
+            | Self::StackDepthExceeded { .. }
             | Self::JoinListTooLong { .. } => "54001",
             // raise_exception — the user's own RAISE from a procedure body. Reporting this as an
             // engine fault is the single most misleading code here: the statement did exactly what

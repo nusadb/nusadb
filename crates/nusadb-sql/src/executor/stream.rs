@@ -311,6 +311,7 @@ pub(super) fn stream_op<'a>(
     engine: &'a dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Box<dyn RowSource + 'a>, Error> {
+    crate::stack::check()?;
     match op {
         PhysicalOperator::SeqScan { table, columns } => {
             // A recursive CTE's working set lives in memory; stream it from there, as `scan_rows`

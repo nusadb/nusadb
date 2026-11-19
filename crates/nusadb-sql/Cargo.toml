@@ -16,6 +16,7 @@ nusadb-core    = { workspace = true }
 thiserror      = { workspace = true }
 bytes          = { workspace = true }
 sqlparser      = { workspace = true }
+stacker        = { workspace = true }
 regex          = { workspace = true }
 quick-xml      = { workspace = true }
 ahash          = { workspace = true }

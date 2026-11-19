@@ -58,6 +58,7 @@ pub(super) fn analyze_expr_agg(
     hint: Option<ColumnType>,
     aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
+    crate::stack::check()?;
     // Coerce against the *physical* type: a `VARCHAR(n)`/`CHAR(n)` column hint behaves as `TEXT`,
     // so literal/value coercion never has to special-case the declared character types.
     let hint = hint.map(ColumnType::physical);
@@ -957,18 +958,25 @@ fn analyze_advisory_function(
     })
 }
 
-/// Maximum SQL-function inlining depth, so a (mutually) recursive function aborts rather than
-/// inlining forever at analysis time.
-const MAX_FN_INLINE_DEPTH: usize = 32;
-
 thread_local! {
-    /// Current SQL-function inlining depth on this thread.
-    static FN_INLINE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The SQL functions being inlined on this thread, outermost first: a function met again inside
+    /// its own body calls itself (directly or through others), which inlining cannot end. How deep a
+    /// chain of distinct functions goes is bounded by the stack check of the analysis.
+    static FNS_INLINING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the function [`analyze_sql_function`] is inlining off [`FNS_INLINING`] again.
+struct InliningFn;
+
+impl Drop for InliningFn {
+    fn drop(&mut self) {
+        FNS_INLINING.with(|fns| fns.borrow_mut().pop());
+    }
 }
 
 /// Inline a SQL scalar function: substitute the call's argument expressions for the body's
 /// `$1..$n` and analyze the resulting expression in place of the call, against the caller's scope.
-/// Bounded by a recursion-depth guard so a recursive function definition cannot loop forever.
+/// A function that calls itself, directly or through others, is refused: inlining it would not end.
 fn analyze_sql_function(
     name: &str,
     func: &crate::analyzer::FunctionDef,
@@ -1020,17 +1028,15 @@ fn analyze_sql_function(
             found: args.len(),
         });
     }
-    let depth = FN_INLINE_DEPTH.with(|d| {
-        let n = d.get();
-        d.set(n + 1);
-        n
-    });
-    let result = (|| {
-        if depth >= MAX_FN_INLINE_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "function `{name}` inlining exceeded the recursion limit"
-            )));
-        }
+    if FNS_INLINING.with(|fns| fns.borrow().iter().any(|f| f == name)) {
+        return Err(Error::LimitExceeded(format!(
+            "function `{name}` calls itself: a SQL function is inlined where it is called, so it \
+             cannot recurse"
+        )));
+    }
+    FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
+    let _inlining = InliningFn;
+    (|| {
         // The body parsed + validated to `SELECT <expr>` at creation; extract its expression.
         let ast::Statement::Select(select) = crate::parse(&func.body)? else {
             return Err(Error::Unsupported(format!(
@@ -1046,9 +1052,7 @@ fn analyze_sql_function(
         crate::params::substitute_param_exprs(&mut inlined, args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
         analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
-    })();
-    FN_INLINE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    result
+    })()
 }
 
 /// Analyze a scalar built-in [`ScalarFunc`] call: validate arity, type-check each

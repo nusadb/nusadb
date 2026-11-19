@@ -69,12 +69,7 @@ struct ExecContext {
 
 thread_local! {
     static EXEC_CONTEXT: Cell<Option<ExecContext>> = const { Cell::new(None) };
-    /// Nesting depth of NusaScript function invocations, bounding (mutually) recursive calls.
-    static NUSA_CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
-
-/// Maximum nesting depth of NusaScript function calls (a call inside a call inside …).
-const MAX_NUSA_CALL_DEPTH: usize = 64;
 
 /// Pin `engine` + `txn` as the execution context for the returned guard's lifetime, so a `NusaCall`
 /// evaluated within it can run its body against them. Restored to the previous context on drop, so a
@@ -118,20 +113,11 @@ impl Drop for ExecContextGuard {
     }
 }
 
-/// Decrements the NusaScript call-depth counter on drop, pairing with the increment in
-/// [`invoke_nusa_function`] so every early return still restores the depth.
-struct NusaCallDepthGuard;
-
-impl Drop for NusaCallDepthGuard {
-    fn drop(&mut self) {
-        NUSA_CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
-
 /// Invoke a NusaScript function: run its `body` against the pinned execution context, binding
 /// `arg_values` to the parameters, and return the value of its `RETURN` coerced to `return_type`.
 /// Errors if there is no execution context (a `NusaCall` reached outside statement execution) or the
-/// call nesting is too deep.
+/// stack check refuses the call (`54001`): a (mutually) recursive function is bounded by the stack
+/// its statement runs on.
 fn invoke_nusa_function(
     name: &str,
     body: &str,
@@ -144,13 +130,7 @@ fn invoke_nusa_function(
             "a NusaScript function (`{name}`) cannot be called in this context"
         )));
     };
-    NUSA_CALL_DEPTH.with(|d| d.set(d.get() + 1));
-    let _depth = NusaCallDepthGuard;
-    if NUSA_CALL_DEPTH.with(Cell::get) > MAX_NUSA_CALL_DEPTH {
-        return Err(Error::LimitExceeded(format!(
-            "NusaScript function `{name}` exceeded the call-nesting limit"
-        )));
-    }
+    crate::stack::check()?;
     // SAFETY: `ctx.engine` was pinned by `bind_exec_context`'s guard, which lives for the whole of the
     // statement's execution on this thread. This evaluation is reached only from within that
     // execution (a function body runs in the same pinned context), so the engine reference is live.
@@ -211,6 +191,7 @@ fn json_predicate_holds(text: &str, item_type: ast::JsonItemType, unique_keys: b
     reason = "flat one-arm-per-expression-kind dispatch; length tracks the expression grammar"
 )]
 pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
+    crate::stack::check()?;
     match &expr.kind {
         TypedExprKind::Literal(v) => Ok(v.clone()),
         TypedExprKind::Column(index) => row
@@ -3532,6 +3513,9 @@ pub(super) fn jsonpath_error(
         crate::json::PathQueryError::TooDeep(limit) => Error::ValueNestingTooDeep {
             what: "jsonpath",
             limit,
+        },
+        crate::json::PathQueryError::OutOfStack => Error::StackDepthExceeded {
+            stack_kib: crate::stack::statement_stack_size() / 1024,
         },
     }
 }

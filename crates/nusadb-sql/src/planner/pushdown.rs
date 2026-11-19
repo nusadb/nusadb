@@ -309,6 +309,11 @@ fn project_count(op: &PhysicalOperator) -> usize {
 // ── Collect referenced table columns ──────────────────────────────────────
 
 fn collect_op(op: &PhysicalOperator, cols: &mut BTreeSet<usize>, has_sq: &mut bool) {
+    crate::stack::grow_if_short(|| collect_op_step(op, cols, has_sq));
+}
+
+/// [`collect_op`], with the stack to go on with.
+fn collect_op_step(op: &PhysicalOperator, cols: &mut BTreeSet<usize>, has_sq: &mut bool) {
     use PhysicalOperator as O;
     match op {
         O::Filter { input, predicate } => {
@@ -339,11 +344,16 @@ fn collect_op(op: &PhysicalOperator, cols: &mut BTreeSet<usize>, has_sq: &mut bo
     }
 }
 
+fn collect_expr(expr: &TypedExpr, cols: &mut BTreeSet<usize>, has_sq: &mut bool) {
+    crate::stack::grow_if_short(|| collect_expr_step(expr, cols, has_sq));
+}
+
+/// [`collect_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive recursion arm per expression variant"
 )]
-fn collect_expr(expr: &TypedExpr, cols: &mut BTreeSet<usize>, has_sq: &mut bool) {
+fn collect_expr_step(expr: &TypedExpr, cols: &mut BTreeSet<usize>, has_sq: &mut bool) {
     use TypedExprKind as K;
     match &expr.kind {
         K::Column(ord) => {
@@ -461,6 +471,11 @@ fn collect_expr(expr: &TypedExpr, cols: &mut BTreeSet<usize>, has_sq: &mut bool)
 // ── Rewrite references onto the narrowed layout ───────────────────────────
 
 fn remap_op(op: &mut PhysicalOperator, map: &HashMap<usize, usize>) {
+    crate::stack::grow_if_short(|| remap_op_step(op, map));
+}
+
+/// [`remap_op`], with the stack to go on with.
+fn remap_op_step(op: &mut PhysicalOperator, map: &HashMap<usize, usize>) {
     use PhysicalOperator as O;
     match op {
         O::Filter { input, predicate } => {
@@ -490,11 +505,16 @@ fn remap_op(op: &mut PhysicalOperator, map: &HashMap<usize, usize>) {
     }
 }
 
+fn remap_expr(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
+    crate::stack::grow_if_short(|| remap_expr_step(expr, map));
+}
+
+/// [`remap_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one arm per TypedExprKind variant; length tracks the expression grammar"
 )]
-fn remap_expr(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
+fn remap_expr_step(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
     use TypedExprKind as K;
     match &mut expr.kind {
         K::Column(ord) => {

@@ -925,6 +925,7 @@ pub(super) fn resolve_from(
     catalog: &dyn Catalog,
     ctes: &[ResolvedCte],
 ) -> Result<ResolvedFrom, Error> {
+    crate::stack::check()?;
     // The joins of one FROM clause are planned and run one inside the other, as deep as the list
     // is long, so the list is bounded like any other nesting: a longer one is refused up front,
     // whatever it joins, rather than overflowing the stack as it runs.
@@ -1721,6 +1722,7 @@ pub(super) fn analyze_set_body(
     body: ast::SelectBody,
     catalog: &dyn Catalog,
 ) -> Result<SetBody, Error> {
+    crate::stack::check()?;
     match body {
         ast::SelectBody::Select(select) => {
             let plan = analyze_select(*select, catalog)?;
@@ -1821,9 +1823,19 @@ fn promote_set_column(tree: &mut SetOpTree<SelectPlan>, idx: usize, ty: ColumnTy
 }
 
 thread_local! {
-    /// Recursion depth while inlining non-materialized views, to bound a pathological view cycle
-    /// (e.g. one built via `CREATE OR REPLACE`) instead of overflowing the stack.
-    static VIEW_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The views being inlined on this thread, outermost first: a view met again inside its own
+    /// body is a cycle (one `CREATE OR REPLACE` can make), refused rather than inlined forever. How
+    /// deep a chain of distinct views goes is bounded by the stack check of the analysis.
+    static VIEWS_INLINING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the view [`resolve_view`] is inlining off [`VIEWS_INLINING`] again, however it ends.
+struct InliningView;
+
+impl Drop for InliningView {
+    fn drop(&mut self) {
+        VIEWS_INLINING.with(|views| views.borrow_mut().pop());
+    }
 }
 
 /// The catalog key a `FROM` base looks a plain view up under, the same scheme `CREATE VIEW` stores it
@@ -1888,20 +1900,21 @@ pub(super) fn view_filed_here(
 
 /// Resolve a non-materialized view name to its analyzed body by parsing + analyzing its stored SQL,
 /// so it can be inlined in place of a `FROM` base. Errors with `TableNotFound` if `name` is
-/// neither a base table nor a view, or `Unsupported` if view nesting is too deep (a cycle).
+/// neither a base table nor a view, or `42P17` if the view reads itself through its own body.
 pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPlan, Error> {
-    const MAX_VIEW_DEPTH: u32 = 64;
     let Some(sql) = catalog.lookup_view(name)? else {
         return Err(Error::TableNotFound {
             name: name.to_owned(),
         });
     };
-    if VIEW_DEPTH.with(std::cell::Cell::get) >= MAX_VIEW_DEPTH {
-        return Err(Error::LimitExceeded(format!(
-            "view `{name}` nests deeper than {MAX_VIEW_DEPTH} levels (likely a recursive view)"
-        )));
+    if VIEWS_INLINING.with(|views| views.borrow().iter().any(|v| v == name)) {
+        return Err(Error::Coded {
+            message: format!("infinite recursion detected in the definition of view \"{name}\""),
+            sqlstate: "42P17",
+        });
     }
-    VIEW_DEPTH.with(|d| d.set(d.get() + 1));
+    VIEWS_INLINING.with(|views| views.borrow_mut().push(name.to_owned()));
+    let _inlining = InliningView;
     // The body means what it meant at `CREATE VIEW`: a relation the querying statement declares is
     // not in its scope.
     let no_query_names = push_visible_ctes(&[]);
@@ -1913,7 +1926,6 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
         Err(e) => Err(e),
     };
     drop(no_query_names);
-    VIEW_DEPTH.with(|d| d.set(d.get() - 1));
     result
 }
 
@@ -1951,6 +1963,7 @@ fn visible_ctes() -> Vec<ResolvedCte> {
 }
 
 pub(super) fn analyze_select(sel: ast::Select, catalog: &dyn Catalog) -> Result<SelectPlan, Error> {
+    crate::stack::check()?;
     // A subquery inherits the enclosing block's visible CTEs (pushed by `analyze_select_scoped`); the
     // top-level call sees an empty frame.
     analyze_select_scoped(sel, catalog, &visible_ctes())
@@ -2582,10 +2595,11 @@ fn resolve_table_indexes(
     Ok(out)
 }
 
-/// The most relations one `FROM` clause may join (its base and its joins together). The joins run
-/// one inside the other, so the limit bounds how deep that goes; the reference engine plans a
-/// longer list, slowly, where this engine refuses it with `54001`.
-const MAX_JOINED_RELATIONS: usize = 128;
+/// The most relations one `FROM` clause may join (its base and its joins together). The joins are
+/// built one inside the other without recursion, and later code (dropping the plan among it) walks
+/// them with one recursive step per join where no stack check runs, so the list is bounded far
+/// below what any stack would have to hold; planning and running the joins check the stack.
+const MAX_JOINED_RELATIONS: usize = 4096;
 
 /// A `WITH`-clause CTE resolved to its output schema + how the outer query consumes it.
 #[derive(Clone)]

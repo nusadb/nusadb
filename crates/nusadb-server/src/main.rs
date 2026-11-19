@@ -94,6 +94,13 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     maintenance_work_mem: usize,
 
+    /// Stack in bytes that each statement runs on; every thread that runs statements is started
+    /// with it. A statement that nests or recurses deeper than it holds (expressions, subqueries,
+    /// views, CTEs, functions, triggers) is refused with `54001` "stack depth limit exceeded"
+    /// rather than running out of it. `0` (the default) uses 16 MiB.
+    #[arg(long, default_value_t = 0)]
+    statement_stack_size: usize,
+
     /// Directory for transient spill-to-disk files (external sort / hash join). When set, blocking
     /// operators over more than the spill threshold stream the overflow to this directory instead of
     /// failing; unset (the default) keeps the in-memory `work_mem` behavior. Stale files from a prior
@@ -981,13 +988,25 @@ fn encryption_setup(
     Ok(Some(master_key))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    // Every thread that runs statements has the statement stack: the runtime's workers (statements
+    // run inline there) and its blocking pool, and the background threads that run statements.
+    if args.statement_stack_size != 0 {
+        nusadb_sql::stack::set_statement_stack_size(args.statement_stack_size);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(nusadb_sql::stack::statement_stack_size())
+        .build()?
+        .block_on(serve_from_args(args))
+}
+
+/// Run the server [`main`] parsed `args` for, on the runtime it built.
+async fn serve_from_args(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-
-    let args = Args::parse();
 
     let Some(master_key) = encryption_setup(&args)? else {
         return Ok(());

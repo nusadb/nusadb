@@ -200,6 +200,7 @@ pub(super) fn eval_set_tree(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
+    crate::stack::check()?;
     match tree {
         SetOpTree::Leaf(op) => execute_op(op, engine, txn),
         SetOpTree::Node {
@@ -395,6 +396,7 @@ pub(super) fn resolve_subqueries(
     txn: TxnId,
 ) -> Result<(), Error> {
     use crate::planner::TypedExprKind as K;
+    crate::stack::check()?;
     // Descend into children first (an `InSubquery` probe is descended when the node is rewritten).
     match &mut expr.kind {
         K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
@@ -1370,6 +1372,7 @@ pub(super) fn eval_correlated(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ast::Value, Error> {
+    crate::stack::check()?;
     let mut resolved = expr.clone();
     {
         let _outer = eval::bind_outer_row(row.clone());
@@ -1602,6 +1605,7 @@ fn execute_op_inner(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
+    crate::stack::check()?;
     match op {
         PhysicalOperator::SeqScan { table, columns } => {
             super::scan::scan_rows_projected(table, columns, engine, txn)

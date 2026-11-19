@@ -593,11 +593,16 @@ fn recognize_vector_distance_op(parser: &Parser) -> Option<(&'static str, usize)
 /// `GenericDialect` to enable grammar extensions inside sqlparser. The input
 /// must contain exactly one statement; empty input and multi-statement input
 /// are both rejected.
+pub fn parse(sql: &str) -> Result<ast::Statement, Error> {
+    crate::stack::with_statement_stack(|| parse_statement(sql))
+}
+
+/// [`parse`], on the statement's stack.
 #[allow(
     clippy::too_many_lines,
     reason = "a flat chain of statement recognizers; length tracks the number of statement forms               custom-parsed, not branching depth"
 )]
-pub fn parse(sql: &str) -> Result<ast::Statement, Error> {
+fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     // This parse's `EXCLUDE` rewrites, and only they, may produce an exclusion constraint.
     let _exclusion_scope = exclusion::RewriteScope::enter(true);
     // A comment before, after or inside the statement must not change which statement it is: the
@@ -867,6 +872,7 @@ pub fn parse(sql: &str) -> Result<ast::Statement, Error> {
     // marker inside the referenced column list the foreign key conversion splits back out.
     fk_set_columns::rewrite_set_columns(&mut tokens)?;
     let mut statements = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .with_tokens_with_locations(tokens)
         .parse_statements()
         .map_err(|e| Error::Syntax(e.to_string()))?;
@@ -2230,6 +2236,7 @@ fn parse_window_spec(spec: &str) -> Result<sql::WindowSpec, Error> {
     let src = format!("count(*) OVER ({spec})");
     let dialect = NusaParserDialect;
     let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .try_with_sql(&src)
         .map_err(|e| Error::Syntax(e.to_string()))?;
     let expr = parser
@@ -2968,6 +2975,7 @@ fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> 
     let dialect = NusaParserDialect;
     let parsed = (|| {
         let mut parser = Parser::new(&dialect)
+            .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
             .try_with_sql(trimmed)
             .map_err(syntax)?;
         parser
@@ -3022,6 +3030,7 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
     let dialect = NusaParserDialect;
     let parsed = (|| {
         let mut parser = Parser::new(&dialect)
+            .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
             .try_with_sql(trimmed)
             .map_err(syntax)?;
         parser
@@ -3244,7 +3253,10 @@ fn parse_create_policy(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::POLICY).map_err(syntax)?;
@@ -3335,7 +3347,10 @@ fn parse_drop_policy(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::POLICY).map_err(syntax)?;
@@ -3363,7 +3378,10 @@ fn parse_alter_policy(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::POLICY).map_err(syntax)?;
@@ -3437,7 +3455,10 @@ fn parse_create_sequence_flexible(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let temporary = parser
@@ -3537,7 +3558,10 @@ fn parse_alter_sequence(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::SEQUENCE).map_err(syntax)?;
@@ -3670,7 +3694,10 @@ fn parse_drop_database(sql: &str, force_prefix: bool) -> Result<ast::Statement, 
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::DATABASE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
@@ -3699,7 +3726,10 @@ fn parse_alter_database(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::DATABASE).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
@@ -3714,7 +3744,10 @@ fn parse_create_type_enum(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
@@ -3787,7 +3820,10 @@ fn parse_drop_type(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
@@ -3815,7 +3851,10 @@ fn parse_create_domain(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
@@ -3873,7 +3912,10 @@ fn parse_drop_domain(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
@@ -3890,7 +3932,10 @@ pub fn parse_column_type(text: &str) -> Result<nusadb_core::ColumnType, Error> {
     use sqlparser::parser::ParserError;
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(text).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(text)
+        .map_err(syntax)?;
     let dt = parser.parse_data_type().map_err(syntax)?;
     ddl::convert_data_type(&dt)
 }
@@ -4115,7 +4160,10 @@ fn parse_create_trigger(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
@@ -4251,7 +4299,10 @@ fn parse_drop_trigger(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::TRIGGER).map_err(syntax)?;
@@ -4279,7 +4330,10 @@ fn parse_alter_trigger(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::TRIGGER).map_err(syntax)?;
@@ -4341,6 +4395,7 @@ pub(crate) fn parse_statements(sql: &str) -> Result<Vec<ast::Statement>, Error> 
     let _exclusion_scope = exclusion::RewriteScope::enter(false);
     let tokens = embedded_tokens(sql)?;
     Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .with_tokens_with_locations(tokens)
         .parse_statements()
         .map_err(|e| Error::Syntax(e.to_string()))?
@@ -4388,7 +4443,10 @@ fn parse_create_procedure(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
@@ -4479,7 +4537,10 @@ fn parse_drop_procedure(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::PROCEDURE).map_err(syntax)?;
@@ -4501,7 +4562,10 @@ fn parse_call(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CALL).map_err(syntax)?;
     let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
@@ -4562,7 +4626,10 @@ fn parse_do(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     // Consume the leading `DO` word (recognized above); it is not a reserved keyword.
     let _do = parser.next_token();
     if parser.parse_keyword(Keyword::LANGUAGE) {
@@ -4602,7 +4669,10 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
@@ -4748,7 +4818,10 @@ fn parse_alter_owner(sql: &str) -> Option<Result<ast::Statement, Error>> {
     use sqlparser::keywords::Keyword;
 
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).ok()?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .ok()?;
     parser.expect_keyword(Keyword::ALTER).ok()?;
     let kind = match parser
         .expect_one_of_keywords(&[
@@ -4854,7 +4927,10 @@ fn parse_drop_function(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::FUNCTION).map_err(syntax)?;
@@ -4910,7 +4986,10 @@ pub(crate) fn parse_expression(sql: &str) -> Result<ast::Expr, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     let expr = parser.parse_expr().map_err(syntax)?;
     if !matches!(parser.peek_token().token, Token::EOF | Token::SemiColon) {
         return unsupported("a policy predicate must be a single expression");
@@ -4958,7 +5037,10 @@ fn parse_comment_on(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::COMMENT).map_err(syntax)?;
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
@@ -5149,7 +5231,10 @@ fn parse_copy_stmt(sql: &str) -> Result<ast::Statement, Error> {
 
     let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::COPY).map_err(syntax)?;
 
@@ -5663,12 +5748,24 @@ fn convert_close(cursor: sql::CloseCursor) -> ast::Statement {
     })
 }
 
-/// The maximum statement nesting depth the parser accepts. Real queries nest a handful of levels;
-/// this cap sits far above any human- or tool-generated SQL yet well below the depth at which
-/// recursion over the AST (analysis, evaluation, or `Drop`) runs the worker stack out and aborts
-/// the process. Measured: the pipeline overflows a default worker stack near two hundred levels, so
-/// the cap keeps a wide margin.
-const MAX_NESTING_DEPTH: usize = 100;
+/// The deepest a statement's text may nest (its expressions, subqueries and set operations
+/// together), estimated by a flat scan of its tokens before anything is built from it.
+///
+/// Analysis, planning and execution check the stack as they recurse ([`crate::stack`]), so a
+/// statement nested deeper than its stack holds is refused there. This bound is for what the
+/// generic parser builds without recursing (a left-deep operator chain) and later code takes apart
+/// with one recursive step per level where no check runs, such as dropping the parsed tree: it
+/// keeps that depth far below what any stack would have to hold.
+const MAX_STATEMENT_NESTING_DEPTH: usize = 1000;
+
+/// The deepest a NusaScript block may nest (its control blocks and the expressions in them), as
+/// [`MAX_STATEMENT_NESTING_DEPTH`] is for a statement.
+const MAX_SCRIPT_NESTING_DEPTH: usize = 2000;
+
+/// How deep the generic parser's own recursion may go, for every statement, routine body and
+/// stored definition it parses: above what the nesting bounds above let through, so they decide,
+/// and on a stack the parser extends as it needs.
+pub(crate) const SQL_RECURSION_LIMIT: usize = 4 * MAX_SCRIPT_NESTING_DEPTH;
 
 /// One open-bracket level while scanning for nesting depth. The spine depth reached here is
 /// `base + chain + operand`.
@@ -5743,13 +5840,11 @@ const fn token_adds_depth(token: &Token) -> bool {
 }
 
 /// Push a new bracket- or `CASE`-level whose spine sits one above the current operand position, or
-/// reject if that would exceed [`MAX_NESTING_DEPTH`].
-fn nest_push(stack: &mut Vec<NestLevel>, opener: Opener) -> Result<(), Error> {
+/// reject if that would exceed `limit`.
+fn nest_push(stack: &mut Vec<NestLevel>, opener: Opener, limit: usize) -> Result<(), Error> {
     let base = stack.last().map_or(0, NestLevel::depth) + 1;
-    if base > MAX_NESTING_DEPTH {
-        return Err(Error::NestingTooDeep {
-            limit: MAX_NESTING_DEPTH,
-        });
+    if base > limit {
+        return Err(Error::NestingTooDeep { limit });
     }
     stack.push(NestLevel {
         opener,
@@ -5775,7 +5870,7 @@ fn nest_pop(stack: &mut Vec<NestLevel>, opener: Opener) {
     }
 }
 
-/// Reject a statement whose structural nesting exceeds [`MAX_NESTING_DEPTH`], in one flat O(n) token
+/// Reject a statement whose structural nesting exceeds [`MAX_STATEMENT_NESTING_DEPTH`], in one flat O(n) token
 /// pass with no recursion of its own. The running estimate is a safe upper bound on the AST depth.
 /// Brackets AND `CASE ... END` nest with a stack: opening pushes a level one above the current
 /// operand, and closing carries the closed sub-tree's depth into the enclosing operand (so a
@@ -5797,7 +5892,7 @@ enum Nesting {
     Script,
 }
 
-/// Refuse a NusaScript block nested deeper than [`MAX_NESTING_DEPTH`] (its control blocks and the
+/// Refuse a NusaScript block nested deeper than [`MAX_SCRIPT_NESTING_DEPTH`] (its control blocks and the
 /// expressions in them together), as [`reject_excessive_nesting`] does for a statement, with
 /// `54001` naming the block. The block's `tokens` are checked before they are parsed, so a block
 /// of any depth is refused rather than built, walked or run; they are the tokens the parse reads,
@@ -5882,6 +5977,11 @@ fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error>
 
 /// [`reject_excessive_nesting`] over the `significant` (non-whitespace) tokens of a statement or of
 /// a NusaScript block (see [`Nesting`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat token loop with an arm per kind of token; splitting it would scatter the \
+              nesting rules it applies"
+)]
 fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Result<(), Error> {
     let mut stack = vec![NestLevel {
         opener: Opener::Base,
@@ -5889,10 +5989,13 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
         chain: 0,
         operand: 0,
     }];
-    let too_deep = || Error::NestingTooDeep {
-        limit: MAX_NESTING_DEPTH,
-    };
     let script = nesting == Nesting::Script;
+    let limit = if script {
+        MAX_SCRIPT_NESTING_DEPTH
+    } else {
+        MAX_STATEMENT_NESTING_DEPTH
+    };
+    let too_deep = || Error::NestingTooDeep { limit };
     // A sibling begins: a new operand at this level.
     let reset = |stack: &mut Vec<NestLevel>| {
         if let Some(top) = stack.last_mut() {
@@ -5903,7 +6006,7 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
     for (at, token) in significant.iter().enumerate() {
         match *token {
             Token::LParen | Token::LBracket | Token::LBrace => {
-                nest_push(&mut stack, Opener::Bracket)?;
+                nest_push(&mut stack, Opener::Bracket, limit)?;
             },
             Token::RParen | Token::RBracket | Token::RBrace => {
                 nest_pop(&mut stack, Opener::Bracket);
@@ -5920,17 +6023,29 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
                 if ends_header {
                     reset(&mut stack);
                 }
-                nest_push(&mut stack, Opener::End)?;
+                nest_push(&mut stack, Opener::End, limit)?;
             },
             Token::Word(w) if w.quote_style.is_none() => match w.keyword {
                 // `CASE ... END` nests like a bracket: its arm expressions (and any `CASE` nested in
                 // one) sit a level under it, so a `THEN`/`ELSE`-nested `CASE` chain is counted rather
                 // than slipping past a per-level reset. A stray `END` (e.g. `END` as `COMMIT`) with
                 // only the base level open is a no-op.
-                Keyword::CASE => nest_push(&mut stack, Opener::End)?,
+                Keyword::CASE => nest_push(&mut stack, Opener::End, limit)?,
                 Keyword::END => nest_pop(&mut stack, Opener::End),
-                // Sibling separators between CASE arms reset the level like a comma.
-                Keyword::WHEN | Keyword::THEN | Keyword::ELSE => reset(&mut stack),
+                // Sibling separators between CASE arms reset the level like a comma, and so does a
+                // clause that never continues an expression: it begins a sibling of what came
+                // before it (a join's table and its condition, each later clause of a query).
+                Keyword::WHEN
+                | Keyword::THEN
+                | Keyword::ELSE
+                | Keyword::JOIN
+                | Keyword::ON
+                | Keyword::WHERE
+                | Keyword::GROUP
+                | Keyword::HAVING
+                | Keyword::ORDER
+                | Keyword::LIMIT
+                | Keyword::OFFSET => reset(&mut stack),
                 // Low-precedence connectives extend the spine and begin a fresh operand.
                 Keyword::AND
                 | Keyword::OR
@@ -5941,7 +6056,7 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
                     if let Some(top) = stack.last_mut() {
                         top.chain += 1;
                         top.operand = 0;
-                        if top.depth() > MAX_NESTING_DEPTH {
+                        if top.depth() > limit {
                             return Err(too_deep());
                         }
                     }
@@ -5975,7 +6090,7 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
                 | Keyword::MEMBER => {
                     if let Some(top) = stack.last_mut() {
                         top.operand += 1;
-                        if top.depth() > MAX_NESTING_DEPTH {
+                        if top.depth() > limit {
                             return Err(too_deep());
                         }
                     }
@@ -5986,7 +6101,7 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
             other if token_adds_depth(other) => {
                 if let Some(top) = stack.last_mut() {
                     top.operand += 1;
-                    if top.depth() > MAX_NESTING_DEPTH {
+                    if top.depth() > limit {
                         return Err(too_deep());
                     }
                 }
@@ -6542,7 +6657,7 @@ pub(super) fn convert_statement(stmt: sql::Statement) -> Result<ast::Statement, 
             if m.output.is_some() {
                 return unsupported("MERGE ... OUTPUT");
             }
-            convert_merge(m.into, &m.table, &m.source, *m.on, m.clauses).map(ast::Statement::Merge)
+            convert_merge(m.into, &m.table, m.source, *m.on, m.clauses).map(ast::Statement::Merge)
         },
         sql::Statement::Explain {
             statement,

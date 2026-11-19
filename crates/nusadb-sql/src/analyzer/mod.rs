@@ -743,6 +743,11 @@ fn pad_fixed_char_output(plan: &mut SelectPlan) {
 
 /// Analyze a parsed [`ast::Statement`] into a typed [`LogicalPlan`].
 pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
+    crate::stack::with_statement_stack(|| analyze_on_stack(stmt, catalog))
+}
+
+/// [`analyze`], on the statement's stack.
+fn analyze_on_stack(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     // Pin the session time zone before any expression is analyzed: constant evaluation during
     // analysis/planning (and the executor after it, which re-pins the same value) must interpret
     // and render zone-dependent temporal values in the SAME zone, or a folded constant would
@@ -760,6 +765,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
     reason = "flat one-arm-per-statement dispatch; length tracks the statement set, not complexity"
 )]
 fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
+    crate::stack::check()?;
     let mut stmt = stmt;
     // The prepared-transaction view is the engine's live state, read into the query here.
     crate::two_phase::rewrite_view(&mut stmt, catalog)?;

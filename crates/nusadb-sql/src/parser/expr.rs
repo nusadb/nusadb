@@ -216,6 +216,7 @@ pub(super) const fn interval_field_unit(field: &sql::DateTimeField) -> &'static 
     reason = "one arm per sqlparser expression variant; a flat dispatch reads better than splitting it"
 )]
 pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
+    crate::stack::check()?;
     match expr {
         // A surviving `IS JSON` sentinel reaching here means the predicate was chained directly
         // before an operator that binds tighter than `IS` (`x IS JSON BETWEEN a AND b`), which

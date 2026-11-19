@@ -1058,21 +1058,29 @@ struct FilterParser {
     depth: usize,
     /// Whether the predicate nests past [`MAX_FILTER_DEPTH`].
     too_deep: bool,
+    /// Whether the stack check refused to go deeper: the statement runs on less stack than the
+    /// bound needs.
+    out_of_stack: bool,
 }
 
 /// How deeply a `jsonpath` filter predicate may nest: the `!`s and parenthesized groups on the way
 /// from the whole predicate to a comparison. A deeper one is refused with `54001` rather than walked.
-const MAX_FILTER_DEPTH: usize = 100;
+const MAX_FILTER_DEPTH: usize = 2000;
 
 impl FilterParser {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
 
-    /// Enter a `!` or a parenthesized group; `None` (and `too_deep`) past [`MAX_FILTER_DEPTH`].
-    const fn enter(&mut self) -> Option<()> {
+    /// Enter a `!` or a parenthesized group; `None` (and `too_deep`) past [`MAX_FILTER_DEPTH`], or
+    /// (and `out_of_stack`) when the stack check refuses.
+    fn enter(&mut self) -> Option<()> {
         if self.depth >= MAX_FILTER_DEPTH {
             self.too_deep = true;
+            return None;
+        }
+        if crate::stack::check().is_err() {
+            self.out_of_stack = true;
             return None;
         }
         self.depth += 1;
@@ -1366,8 +1374,12 @@ fn parse_filter(inner: &str) -> Result<FilterExpr, PathQueryError> {
         pos: 0,
         depth: 0,
         too_deep: false,
+        out_of_stack: false,
     };
     let expr = parser.parse_or();
+    if parser.out_of_stack {
+        return Err(PathQueryError::OutOfStack);
+    }
     if parser.too_deep {
         return Err(PathQueryError::TooDeep(MAX_FILTER_DEPTH));
     }
@@ -1393,6 +1405,8 @@ pub enum PathQueryError {
     /// The path's filter predicate nests deeper than the engine walks (the limit carried), which
     /// is refused rather than evaluated.
     TooDeep(usize),
+    /// The path nests deeper than the stack the statement runs on holds (see [`crate::stack`]).
+    OutOfStack,
 }
 
 /// `jsonb_path_query(json, path)` — every value in `json` matching the `jsonpath` `path`.
@@ -1431,7 +1445,9 @@ pub fn path_match(json: &str, path: &str) -> Result<Option<bool>, PathQueryError
     // A predicate-check expression (comparison / logical / exists) evaluates to a boolean directly.
     match parse_filter(trimmed) {
         Ok(expr) => return Ok(eval_filter(&expr, &doc, &doc)),
-        Err(too_deep @ PathQueryError::TooDeep(_)) => return Err(too_deep),
+        Err(too_deep @ (PathQueryError::TooDeep(_) | PathQueryError::OutOfStack)) => {
+            return Err(too_deep);
+        },
         Err(_) => {},
     }
     // Otherwise the argument must be a plain accessor path, which is a boolean check only when it
@@ -1543,6 +1559,11 @@ fn collect_descendants(value: J, out: &mut Vec<J>) {
 /// (unknown — e.g. a comparison against an incompatible type). `current` is the item under test (the
 /// `@` in the predicate); `root` is the whole document (the `$`).
 fn eval_filter(expr: &FilterExpr, current: &J, root: &J) -> Option<bool> {
+    crate::stack::grow_if_short(|| eval_filter_step(expr, current, root))
+}
+
+/// [`eval_filter`] of one node, with the stack to go on with.
+fn eval_filter_step(expr: &FilterExpr, current: &J, root: &J) -> Option<bool> {
     match expr {
         // A chain combines its operands left to right; every operand is evaluated, as the pair was.
         FilterExpr::Or(operands) => operands
@@ -1957,9 +1978,14 @@ mod tests {
 
     /// A `&&` or `||` chain of many thousands of comparisons is one node: the predicate parses and
     /// evaluates without recursing once per operand. Nesting (`!`, parenthesized groups) is bounded,
-    /// and a predicate past the bound is refused as too deep rather than walked.
+    /// and a predicate past the bound is refused as too deep rather than walked. Run with the stack
+    /// a statement has, as every path query runs.
     #[test]
     fn filter_chains_are_flat_and_nesting_is_bounded() {
+        crate::stack::with_statement_stack(filter_chains_are_flat_and_nesting_is_bounded_here);
+    }
+
+    fn filter_chains_are_flat_and_nesting_is_bounded_here() {
         let n = 20_000;
         let ands = std::iter::repeat_n("@ > 0", n)
             .collect::<Vec<_>>()

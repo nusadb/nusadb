@@ -190,7 +190,10 @@ pub(super) fn parse_spec(stored: &str) -> Result<ast::ExclusionDecl, Error> {
     use sqlparser::tokenizer::Token;
     let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(stored).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(stored)
+        .map_err(syntax)?;
     let expr = parser.parse_expr().map_err(syntax)?;
     let malformed = || {
         Error::Syntax(format!(

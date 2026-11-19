@@ -2115,7 +2115,7 @@ impl<'engine> Session<'engine> {
         // Whatever this thread raised before belongs to someone else: set it aside, keep only this
         // statement's, and put the rest back.
         let earlier = crate::notice::take_buffer();
-        let result = self.execute_plan(plan);
+        let result = crate::stack::with_statement_stack(|| self.execute_plan(plan));
         self.notices.absorb(crate::notice::take_buffer());
         crate::notice::restore(earlier);
         result
@@ -2449,7 +2449,7 @@ impl<'engine> Session<'engine> {
         // any rows into the sink so behaviour is identical to `execute`.
         if let PhysicalPlan::Select(op, _est) = plan {
             self.used_txn = self.current_txn;
-            return self.stream_select(&op, sink);
+            return crate::stack::with_statement_stack(|| self.stream_select(&op, sink));
         }
         // Capture the row shape before the plan is consumed so a replayed RETURNING set is typed.
         let types = describe_column_types(&plan);
@@ -3147,6 +3147,16 @@ fn stream_select_rows(
     txn: TxnId,
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
+    crate::stack::with_statement_stack(|| stream_select_rows_on_stack(op, engine, txn, sink))
+}
+
+/// [`stream_select_rows`], on the statement's stack.
+fn stream_select_rows_on_stack(
+    op: &PhysicalOperator,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    sink: &mut dyn RowSink,
+) -> Result<StreamOutcome, Error> {
     let columns = output_columns(op);
     sink.columns_typed(&columns, &output_column_types(op))?;
     let mut source = stream::stream_op(op, engine, txn)?;
@@ -3211,6 +3221,16 @@ fn dispatch(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    crate::stack::with_statement_stack(|| dispatch_on_stack(plan, engine, txn))
+}
+
+/// [`dispatch`], on the statement's stack.
+fn dispatch_on_stack(
+    plan: PhysicalPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    crate::stack::check()?;
     // Pin the clock for this statement so every NOW()/CURRENT_TIMESTAMP/STATEMENT_TIMESTAMP() it
     // contains observes the same instants. A nested dispatch (a `Batch` child, a trigger, a
     // procedure or function body) keeps the outer statement's clock.

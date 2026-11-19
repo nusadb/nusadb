@@ -281,6 +281,7 @@ fn exec_block(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Flow, Error> {
+    crate::stack::check()?;
     let Some(handler) = &block.handler else {
         return exec_stmts(&block.body, env, params, engine, txn);
     };
@@ -323,6 +324,7 @@ fn exec_one(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Flow, Error> {
+    crate::stack::check()?;
     match stmt {
         ScriptStmt::Declare { name, default } => {
             let value = match default {
@@ -412,12 +414,7 @@ fn exec_one(
         },
         ScriptStmt::ReturnRow(row) => Ok(Flow::ReturnRow(*row)),
         ScriptStmt::Block(block) => exec_block(block, env, params, engine, txn),
-        ScriptStmt::Sql(sql) => {
-            let bound = bind((**sql).clone(), env, params, engine, txn)?;
-            let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
-            super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
-            Ok(Flow::Normal)
-        },
+        ScriptStmt::Sql(sql) => run_sql(sql, env, params, engine, txn),
         ScriptStmt::SelectInto {
             query,
             targets,
@@ -426,9 +423,26 @@ fn exec_one(
     }
 }
 
+/// Run an embedded SQL statement of a block. Kept out of [`exec_one`], so that the frame each
+/// nested block level costs holds none of the plans a statement builds.
+#[inline(never)]
+fn run_sql(
+    sql: &ast::Statement,
+    env: &Env,
+    params: &[ast::Value],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Flow, Error> {
+    let bound = bind(sql.clone(), env, params, engine, txn)?;
+    let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
+    super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
+    Ok(Flow::Normal)
+}
+
 /// `SELECT ... INTO [STRICT] targets`: run the query and assign its first row's columns to the
 /// targets in order. Every target must already be a variable, so a misspelled name is an error
 /// rather than a silently created one, and nothing runs when one is not.
+#[inline(never)]
 fn select_into(
     query: &ast::Statement,
     targets: &[String],
@@ -472,6 +486,7 @@ fn select_into(
 
 /// Evaluate a scalar expression with the current variables + parameters bound, by running
 /// `SELECT (expr)` and reading the single result cell.
+#[inline(never)]
 fn eval_value(
     expr: &ast::Expr,
     env: &Env,
@@ -542,6 +557,7 @@ fn wrap_select(expr: ast::Expr) -> ast::Statement {
 
 /// `RAISE level 'format', args`: an error for `EXCEPTION`, nothing for `LOG`/`DEBUG`, a notice
 /// for the rest.
+#[inline(never)]
 fn raise_message(
     level: RaiseLevel,
     format: &str,
@@ -575,6 +591,7 @@ fn raise_message(
 /// message the condition's text as written is the message. `EXCEPTION` then fails with the
 /// condition (`P0001` when none is named, and for `00000`); `NOTICE`, `INFO` and `WARNING` send a
 /// notice with it (by default `00000`, `00000` and `01000`); `LOG` and `DEBUG` send nothing.
+#[inline(never)]
 fn raise_with(
     spec: &RaiseSpec,
     env: &Env,

@@ -217,6 +217,11 @@ pub(crate) fn is_script(body: &str) -> bool {
 
 /// Parse a NusaScript `BEGIN <statements> [EXCEPTION ...] END` block.
 pub(crate) fn parse_script(sql: &str) -> Result<ScriptBlock, Error> {
+    crate::stack::with_statement_stack(|| parse_script_on_stack(sql))
+}
+
+/// [`parse_script`], on the statement's stack.
+fn parse_script_on_stack(sql: &str) -> Result<ScriptBlock, Error> {
     let dialect = NusaParserDialect;
     // The embedded statements are user SQL: the same `EXCLUDE` rewrite as a top-level statement,
     // with this parse's own rewrite scope.
@@ -227,7 +232,9 @@ pub(crate) fn parse_script(sql: &str) -> Result<ScriptBlock, Error> {
     // block's control structure and its expressions, so a block nested past the limit is refused
     // here rather than overflowing the stack somewhere below.
     super::reject_excessive_script_nesting(&tokens)?;
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .with_tokens_with_locations(tokens);
     let block = parse_block(&mut parser)?;
     eat_semicolons(&mut parser);
     if !matches!(parser.peek_token().token, Token::EOF) {
@@ -240,6 +247,7 @@ pub(crate) fn parse_script(sql: &str) -> Result<ScriptBlock, Error> {
 
 /// Parse a `BEGIN <body> [EXCEPTION WHEN OTHERS THEN <handler>] END` block from the current position.
 fn parse_block(parser: &mut Parser) -> Result<ScriptBlock, Error> {
+    crate::stack::check()?;
     expect_word(parser, "begin")?;
     let body = parse_stmts(parser, &["exception", "end"])?;
     let handler = if eat_word(parser, "exception") {
@@ -322,6 +330,7 @@ fn parse_stmts(parser: &mut Parser, terminators: &[&str]) -> Result<Vec<ScriptSt
 
 /// Parse one NusaScript statement.
 fn parse_one(parser: &mut Parser) -> Result<ScriptStmt, Error> {
+    crate::stack::check()?;
     match peek_word(parser).as_deref() {
         // A nested block (`parse_block` consumes the `BEGIN` itself).
         Some("begin") => parse_block(parser).map(ScriptStmt::Block),
@@ -430,8 +439,9 @@ fn parse_select_into(parser: &mut Parser) -> Result<Option<ScriptStmt>, Error> {
 
     // `[STRICT] target [, target ...]`.
     let after_into: Vec<_> = tokens.split_off(into_at).into_iter().skip(1).collect();
-    let mut target_parser =
-        Parser::new(&NusaParserDialect).with_tokens_with_locations(after_into.clone());
+    let mut target_parser = Parser::new(&NusaParserDialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .with_tokens_with_locations(after_into.clone());
     let strict = eat_word(&mut target_parser, "strict");
     let mut targets = Vec::new();
     loop {
@@ -451,7 +461,9 @@ fn parse_select_into(parser: &mut Parser) -> Result<Option<ScriptStmt>, Error> {
     // The query without its `INTO` clause.
     tokens.extend(after_into.into_iter().skip(targets_len));
     let query_len = tokens.len();
-    let mut query_parser = Parser::new(&NusaParserDialect).with_tokens_with_locations(tokens);
+    let mut query_parser = Parser::new(&NusaParserDialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .with_tokens_with_locations(tokens);
     let stmt = query_parser.parse_statement().map_err(syntax)?;
     let consumed = consumed(&query_parser, query_len);
     if consumed < into_at {

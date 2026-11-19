@@ -39,7 +39,10 @@ pub(super) fn recognize_set_constraints(sql: &str) -> Option<Result<ast::Stateme
 
 fn parse_set_constraints(sql: &str) -> Result<ast::Statement, Error> {
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::SET).map_err(syntax)?;
     // `CONSTRAINTS` is not a keyword of the generic grammar: match the word.
     match parser.next_token().token {
@@ -116,7 +119,10 @@ pub(super) fn recognize_alter_constraint(sql: &str) -> Option<Result<ast::Statem
 
 fn parse_alter_constraint(sql: &str) -> Result<ast::Statement, Error> {
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).try_with_sql(sql).map_err(syntax)?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .map_err(syntax)?;
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::TABLE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);

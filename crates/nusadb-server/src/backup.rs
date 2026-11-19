@@ -395,6 +395,9 @@ pub(crate) fn spawn(
     }
     let spawned = std::thread::Builder::new()
         .name("backup".to_owned())
+        // A backup may open a database, which settles its views as statements do: it gets a
+        // statement's stack.
+        .stack_size(nusadb_sql::stack::statement_stack_size())
         .spawn(move || {
             const PRUNE_EVERY: Duration = Duration::from_hours(1);
             // Wake often enough for the interval, and at least every 30 seconds.

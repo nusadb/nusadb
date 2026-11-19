@@ -68,6 +68,7 @@ pub(super) fn predicate_conjuncts(sql: &str) -> Result<Vec<ast::Expr>, Error> {
     }
     let dialect = NusaParserDialect;
     let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .try_with_sql(sql)
         .map_err(|e| Error::Syntax(e.to_string()))?;
     let expr = parser
@@ -175,7 +176,9 @@ fn conflict_where_at(tokens: &mut Vec<TokenWithSpan>, i: usize) -> Option<usize>
     let do_at = do_at?;
     let predicate: Vec<TokenWithSpan> = tokens.get(where_at + 1..do_at)?.to_vec();
     let dialect = NusaParserDialect;
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(predicate);
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .with_tokens_with_locations(predicate);
     let expr = parser.parse_expr().ok()?;
     if !matches!(parser.peek_token().token, Token::EOF) {
         return None;
