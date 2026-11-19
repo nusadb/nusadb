@@ -3262,12 +3262,47 @@ fn dispatch_on_stack(
     // The keys the statement writes under a unique key enforced across partitions are checked
     // when it finishes (`global_unique`).
     let access = temp_schemas::plan_access(&plan);
+    let drops = drops_with_notices(&plan);
     let outcome = global_unique::statement(engine, txn, || {
-        temp_schemas::with_access(access, || dispatch_plan(plan, engine, txn))
+        temp_schemas::with_access(access, || {
+            if drops {
+                notices_once_done(|| dispatch_plan(plan, engine, txn))
+            } else {
+                dispatch_plan(plan, engine, txn)
+            }
+        })
     });
     if changes_definitions {
         global_unique::invalidate();
     }
+    outcome
+}
+
+/// Whether `plan` is a drop that may name, in notices, objects it drops with what it drops: a
+/// `DROP TABLE`, `DROP VIEW` or `DROP SCHEMA`, an `ALTER TABLE` (which drops what a dropped column
+/// takes with it), or several of them.
+const fn drops_with_notices(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::DropTable(_)
+            | PhysicalPlan::DropView(_)
+            | PhysicalPlan::DropSchema(_)
+            | PhysicalPlan::AlterTable(_)
+            | PhysicalPlan::Batch(_)
+    )
+}
+
+/// Run `drop`, holding back the notices it raises until it is done: a drop refused part of the way
+/// (by a conflict with another transaction, say) names none of the objects it did not drop after
+/// all. The notices raised before it keep their place in front.
+fn notices_once_done<T>(drop: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let earlier = crate::notice::take_buffer();
+    let outcome = drop();
+    let raised = crate::notice::take_buffer();
+    if outcome.is_ok() {
+        crate::notice::restore(raised);
+    }
+    crate::notice::restore(earlier);
     outcome
 }
 

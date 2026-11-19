@@ -1600,3 +1600,66 @@ async fn a_drop_names_what_it_drops_and_nothing_else() {
         ]
     );
 }
+
+/// The SQLSTATE `sql` is refused with, and the notices it raised on the way.
+async fn refusal_and_notices(conn: &mut Conn, sql: &str) -> (String, Vec<String>) {
+    wire_session::send(
+        conn,
+        nusadb_wire::FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    let mut raised = Vec::new();
+    loop {
+        match wire_session::next(conn).await {
+            nusadb_wire::BackendMessage::NoticeResponse { message, .. } => raised.push(message),
+            nusadb_wire::BackendMessage::Error { code, .. } => refused = Some(code),
+            nusadb_wire::BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    (
+        refused.unwrap_or_else(|| panic!("`{sql}` was not refused")),
+        raised,
+    )
+}
+
+/// A cascaded drop refused part of the way by a conflict with another transaction names none of
+/// the objects it would have dropped: its notices are raised once it has dropped them all.
+#[tokio::test]
+async fn a_drop_refused_part_of_the_way_names_nothing() {
+    let db = Db::new().await;
+    let mut conn = open_with_notices(&db).await;
+    let mut other = wire_session::session(&db, wire_session::ROOT).await;
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.a1 (x INT)",
+        "CREATE TABLE s.b2 (x INT)",
+        "CREATE TABLE s.c3 (x INT)",
+        "CREATE VIEW s.v AS SELECT x FROM s.c3",
+        "CREATE TABLE t (x INT)",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x FROM t",
+        "CREATE TABLE u (x INT)",
+    ] {
+        notices(&mut conn, sql).await;
+    }
+    ok(&mut other, "BEGIN").await;
+    ok(
+        &mut other,
+        "CREATE MATERIALIZED VIEW mc AS SELECT x FROM s.c3",
+    )
+    .await;
+    ok(&mut other, "CREATE MATERIALIZED VIEW mu AS SELECT x FROM u").await;
+    for sql in ["DROP SCHEMA s CASCADE", "DROP TABLE t, u CASCADE"] {
+        let (code, raised) = refusal_and_notices(&mut conn, sql).await;
+        assert_eq!(code, "40001", "{sql}");
+        assert!(raised.is_empty(), "{sql}: {raised:?}");
+    }
+    ok(&mut other, "ROLLBACK").await;
+    let raised = notices(&mut conn, "DROP SCHEMA s CASCADE").await;
+    assert_eq!(raised.len(), 4, "{raised:?}");
+    let raised = notices(&mut conn, "DROP TABLE t, u CASCADE").await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+}
