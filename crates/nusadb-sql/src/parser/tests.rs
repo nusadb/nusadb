@@ -1246,20 +1246,30 @@ fn create_materialized_view_parses_with_flag() {
 
 #[test]
 fn cte_materialized_hint_parses_as_ordinary_cte() {
-    // `WITH x AS [NOT] MATERIALIZED (...)` — the hint keyword is accepted and dropped, so the query
-    // parses as an ordinary CTE (the hint never changes results; sqlparser only parses it for one
-    // specific built-in dialect). `CREATE MATERIALIZED VIEW` is untouched — see
-    // `create_materialized_view_parses_with_flag`.
-    for sql in [
-        "WITH c AS (SELECT 1 AS x) SELECT x FROM c",
-        "WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM c",
-        "WITH c AS NOT MATERIALIZED (SELECT 1 AS x) SELECT x FROM c",
+    // `WITH x AS [NOT] MATERIALIZED (...)`: the hint is accepted and kept on the CTE, which parses
+    // as an ordinary one (sqlparser only parses the hint for one specific built-in dialect).
+    // `CREATE MATERIALIZED VIEW` is untouched, see `create_materialized_view_parses_with_flag`.
+    for (sql, hint) in [
+        ("WITH c AS (SELECT 1 AS x) SELECT x FROM c", None),
+        (
+            "WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM c",
+            Some(true),
+        ),
+        (
+            "WITH c AS NOT MATERIALIZED (SELECT 1 AS x) SELECT x FROM c",
+            Some(false),
+        ),
+        (
+            "WITH c (y) AS NOT MATERIALIZED (SELECT 1 AS x) SELECT y FROM c",
+            Some(false),
+        ),
     ] {
         let ast::Statement::Select(s) = ok(sql) else {
             panic!("expected Select for {sql:?}");
         };
         assert_eq!(s.with.len(), 1, "one CTE for {sql:?}");
         assert_eq!(s.with[0].name, "c", "CTE name for {sql:?}");
+        assert_eq!(s.with[0].materialized, hint, "hint for {sql:?}");
     }
 }
 

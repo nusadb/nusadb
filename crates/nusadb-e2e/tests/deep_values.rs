@@ -363,8 +363,10 @@ async fn blocks_opened_by_negated_or_exists_conditions_nest_like_any_other() {
     }
 }
 
-/// A chain of CTEs each reading the one before, of any length, gives what the plain query gives:
-/// the chain is run in pieces of bounded nesting, wherever its CTEs are read from.
+/// A chain of CTEs each reading the one before, of any length, gives what the plain query gives,
+/// wherever its CTEs are read from: one read once is inlined, a long chain of them is run in pieces
+/// of bounded depth, and one read more than once is computed once, so the work grows with the
+/// chain and not with how often each CTE reads the one before.
 #[tokio::test]
 async fn a_long_chain_of_ctes_is_answered() {
     let mut db = Db::new().await;

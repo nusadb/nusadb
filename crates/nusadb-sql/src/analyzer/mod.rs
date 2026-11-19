@@ -41,6 +41,7 @@ use crate::planner::{
     WindowFrame,
 };
 
+mod cte_refs;
 mod dcl;
 mod ddl;
 mod dml;

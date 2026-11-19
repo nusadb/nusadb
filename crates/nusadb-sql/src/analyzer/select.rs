@@ -1634,8 +1634,16 @@ pub(super) fn analyze_set_operation(
     let outer = visible_ctes();
     // A set operation has no single FROM to count CTE references against (each branch carries its
     // own), so volatile CTEs on it stay `Inline` — pass `None`.
-    let (own_ctes, recursive, modifying) = analyze_ctes(&so.with, catalog, &outer, None)?;
-    if !recursive.is_empty() || !modifying.is_empty() {
+    let (own_ctes, recursive, run_once) = analyze_ctes(
+        &so.with,
+        catalog,
+        &outer,
+        super::cte_refs::Body::SetOperation(&so),
+    )?;
+    let modifying = run_once
+        .iter()
+        .any(|def| !matches!(*def.plan, crate::planner::LogicalPlan::Select(_)));
+    if !recursive.is_empty() || modifying {
         return Err(Error::Unsupported(
             "a recursive or data-modifying WITH on a UNION / INTERSECT / EXCEPT is not yet supported"
                 .to_owned(),
@@ -1708,6 +1716,7 @@ pub(super) fn analyze_set_operation(
         column_types,
         order_by,
         limit: so.limit,
+        run_once,
     })
 }
 
@@ -1982,6 +1991,7 @@ fn analyze_select_scoped(
     catalog: &dyn Catalog,
     outer_ctes: &[ResolvedCte],
 ) -> Result<SelectPlan, Error> {
+    let _nesting = SelectNesting::enter();
     // `FOR UPDATE` / `FOR SHARE` is validated against the resolved shape just before the
     // plan is returned (below), once joins/aggregation/etc. are known.
     // Plain DISTINCT de-dups all output columns; DISTINCT ON (keys) keeps the first source row per
@@ -2007,8 +2017,12 @@ fn analyze_select_scoped(
     // Resolve `WITH` CTEs so the FROM base can reference them. Recursive CTEs also
     // yield fixpoint defs threaded into the plan and materialized at execution; data-modifying CTEs
     // yield run-once defs whose RETURNING rows are bound to the synthetic table.
-    let (own_ctes, recursive_ctes, modifying_ctes) =
-        analyze_ctes(&sel.with, catalog, outer_ctes, sel.from.as_ref())?;
+    let (own_ctes, recursive_ctes, modifying_ctes) = analyze_ctes(
+        &sel.with,
+        catalog,
+        outer_ctes,
+        super::cte_refs::Body::Select(&sel),
+    )?;
     // The CTEs visible to this block's FROM: its own (which shadow same-named enclosing ones), then
     // the enclosing `outer_ctes`.
     let ctes = combine_ctes(own_ctes, outer_ctes);
@@ -2611,8 +2625,8 @@ pub(super) struct ResolvedCte {
     schema: TableSchema,
     /// How the planner/executor sources the CTE's rows.
     source: CteSource,
-    /// How many inlined bodies sit one inside the other where this CTE is inlined: its own, plus
-    /// those of the inline CTEs its body reads, down to one that reads none. Zero for a CTE that is
+    /// How many queries sit one inside the other where this CTE is inlined: its body's own
+    /// derived tables and subqueries, and those of the inline CTEs it reads. Zero for a CTE that is
     /// not inlined. See [`MAX_INLINE_CTE_DEPTH`].
     inline_depth: usize,
 }
@@ -2631,51 +2645,80 @@ enum CteSource {
     /// resolves to the synthetic table id in its `schema`, bound to the statement's RETURNING rows.
     /// The def (the DML plan) is carried separately in [`SelectPlan::modifying_ctes`].
     Modifying,
-    /// Materialized: a non-recursive CTE whose body contains a volatile function (`random()`,
-    /// `nextval()`, …). Inlining would clone the body per reference and re-evaluate the function at
-    /// each site, so a multiply-referenced CTE would hand out a different value at every reference —
-    /// a divergence from the reference engine, which computes the CTE once. It therefore rides the
-    /// run-once machinery: the body is planned as a `SELECT` def carried in
-    /// [`SelectPlan::modifying_ctes`], run a single time, and its rows bound to the synthetic table id
-    /// in its `schema`. A non-volatile CTE stays [`CteSource::Inline`] so predicate/projection
-    /// pushdown into its body is preserved.
+    /// Computed once: a non-recursive CTE the query reads more than once. Its body is planned as a
+    /// `SELECT` def carried in [`SelectPlan::modifying_ctes`], run a single time, and its rows bound
+    /// to the synthetic table id in its `schema`, which every reference reads, as the reference
+    /// engine computes such a CTE once: a volatile function in it hands every reference the same
+    /// value, and a chain of CTEs each reading the one before several times costs one run per CTE
+    /// instead of one copy of every earlier body per reference.
     ///
-    /// A CTE whose inlining would nest bodies deeper than [`MAX_INLINE_CTE_DEPTH`] is materialized
-    /// the same way, whatever its body holds: the planner, the executor and the plan's own
-    /// `Debug`/`Drop` all walk an inlined body inside the body that reads it, so a chain of CTEs
-    /// each reading the one before would otherwise nest, and recurse, as deep as the chain is long.
-    /// Run once in order, each such CTE reads the bound rows of the one before it, and the chain
-    /// costs stack for at most [`MAX_INLINE_CTE_DEPTH`] bodies at a time.
+    /// A CTE read once whose inlining would nest deeper than [`MAX_INLINE_CTE_DEPTH`] queries is
+    /// computed once the same way: the planner and the executor walk an inlined body inside the
+    /// body that reads it, so a long chain of CTEs each reading the one before would otherwise be
+    /// one tree as deep as the chain. Run once in order, the chain is run in pieces of bounded depth.
     Materialized,
 }
 
-/// How many inlined CTE bodies may sit one inside the other before the next is materialized
-/// instead (see [`CteSource::Materialized`]). A chain this long is still inlined whole, as the
-/// reference engine inlines a CTE that is read once; beyond it the chain is run in pieces.
-const MAX_INLINE_CTE_DEPTH: usize = 16;
+/// How many queries an inlined CTE may hold one inside the other (its body's derived tables and
+/// subqueries, and those of the CTEs inlined into it) before a CTE read once is computed once
+/// instead (see [`CteSource::Materialized`]). Within it a CTE read once is inlined, so a filter on
+/// it moves into its body, as the reference engine inlines one; past it a chain is run in pieces.
+/// It keeps an inlined chain well inside the stack a statement has, and its copies few.
+const MAX_INLINE_CTE_DEPTH: usize = 64;
 
 thread_local! {
-    /// The deepest `inline_depth` of a CTE inlined since the current CTE body's analysis began
-    /// (see [`inlining`]); what the body's own depth is counted from.
+    /// The deepest nesting, counted from the start of the current CTE body's analysis (see
+    /// [`inlining`]), of a query or an inlined CTE met so far; what the body's own depth is.
     static INLINED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many `SELECT`s are being analyzed one inside the other on this thread.
+    static SELECT_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`SELECT_NESTING`] where the current CTE body's analysis began.
+    static BODY_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The run-once CTE ids handed out on this thread, so no two CTEs of one statement share
     /// one, wherever in its nesting each `WITH` clause sits.
     static RUN_ONCE_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Note that a CTE of `inline_depth` is inlined into the body being analyzed.
+/// How deep the query being analyzed sits in the current CTE body.
+fn nesting_in_body() -> usize {
+    SELECT_NESTING
+        .with(std::cell::Cell::get)
+        .saturating_sub(BODY_BASE.with(std::cell::Cell::get))
+}
+
+/// Note that a CTE of `inline_depth` is inlined into the query being analyzed.
 fn note_inlined(inline_depth: usize) {
-    INLINED_DEPTH.with(|deepest| deepest.set(deepest.get().max(inline_depth)));
+    let depth = nesting_in_body() + inline_depth;
+    INLINED_DEPTH.with(|deepest| deepest.set(deepest.get().max(depth)));
+}
+
+/// One `SELECT` being analyzed: counted in [`SELECT_NESTING`] until dropped.
+struct SelectNesting;
+
+impl SelectNesting {
+    fn enter() -> Self {
+        SELECT_NESTING.with(|n| n.set(n.get() + 1));
+        note_inlined(0);
+        Self
+    }
+}
+
+impl Drop for SelectNesting {
+    fn drop(&mut self) {
+        SELECT_NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+    }
 }
 
 /// Analyze a CTE body with `analyze`, returning its plan with the `inline_depth` it has when it is
-/// inlined: one more than the deepest inline CTE it reads. The enclosing body's count is kept
-/// aside meanwhile and restored after, since what this body reads is accounted for in its depth.
+/// inlined: the deepest query in it, counting those of the inline CTEs it reads. The enclosing
+/// body's count is kept aside meanwhile and restored after.
 fn inlining<T>(analyze: impl FnOnce() -> Result<T, Error>) -> Result<(T, usize), Error> {
     let outer = INLINED_DEPTH.with(|deepest| deepest.replace(0));
+    let base = BODY_BASE.with(|b| b.replace(SELECT_NESTING.with(std::cell::Cell::get)));
     let result = analyze();
+    BODY_BASE.with(|b| b.set(base));
     let read = INLINED_DEPTH.with(|deepest| deepest.replace(outer));
-    Ok((result?, read + 1))
+    Ok((result?, read.max(1)))
 }
 
 /// A synthetic table id for a run-once CTE (data-modifying or materialized), unique within the
@@ -2707,9 +2750,8 @@ fn combine_ctes(mut own: Vec<ResolvedCte>, outer: &[ResolvedCte]) -> Vec<Resolve
 /// siblings in this clause plus any enclosing `outer_ctes`, so `WITH a …, b AS (SELECT … FROM a)`
 /// resolves (a set-operation / recursive body does not yet see siblings — a follow-up).
 ///
-/// `body_from` is the consuming query's `FROM` clause, used only to decide whether a volatile CTE is
-/// referenced enough times to require materialization (see the routing at the call site); `None`
-/// leaves every volatile CTE `Inline` (e.g. for a set-operation, whose branches carry their own FROM).
+/// `body` is the query the clause is attached to: how many times it and the later CTEs read a CTE
+/// decides how the CTE runs (see [`CteSource`]).
 #[allow(
     clippy::type_complexity,
     reason = "the three CTE kinds (inline/recursive/modifying) are returned together; a named tuple \
@@ -2719,12 +2761,12 @@ fn analyze_ctes(
     with: &[ast::Cte],
     catalog: &dyn Catalog,
     outer_ctes: &[ResolvedCte],
-    body_from: Option<&ast::FromClause>,
+    body: super::cte_refs::Body<'_>,
 ) -> Result<(Vec<ResolvedCte>, Vec<RecursiveCteDef>, Vec<ModifyingCteDef>), Error> {
     let mut resolved: Vec<ResolvedCte> = Vec::with_capacity(with.len());
     let mut recursive_defs: Vec<RecursiveCteDef> = Vec::new();
     let mut modifying_defs: Vec<ModifyingCteDef> = Vec::new();
-    for cte in with {
+    for (at, cte) in with.iter().enumerate() {
         if resolved.iter().any(|c| c.name == cte.name) {
             return Err(Error::InvalidStatement(format!(
                 "duplicate CTE name `{}` in the same WITH clause",
@@ -2772,22 +2814,19 @@ fn analyze_ctes(
             },
         })?;
         let mut schema = cte_schema(&cte.name, &cte.columns, &plan)?;
-        // Materialize a volatile CTE only when it is referenced *more than once* in the consuming
-        // query's FROM. Materializing means running the body once at execution, so an UNREFERENCED
-        // CTE must stay `Inline` — the reference engine prunes an unreferenced non-data-modifying CTE
-        // and never runs it (a volatile `nextval()` would otherwise advance the sequence). A CTE
-        // referenced exactly once also stays `Inline`: it executes once either way, and inlining keeps
-        // predicate/projection pushdown into its body. Only 2+ references diverge (each inlined copy
-        // re-evaluates the volatile function), so only they need the run-once treatment. The count
-        // covers top-level FROM base + joins — the canonical multiply-referenced shape; a reference
-        // reached only through a subquery or a later sibling CTE stays `Inline` (unchanged behavior).
-        //
-        // A CTE whose inlining would nest bodies past `MAX_INLINE_CTE_DEPTH` is materialized too,
-        // so a chain of CTEs is run in pieces of bounded nesting instead of as one tree as deep as
-        // the chain (see [`CteSource::Materialized`]).
-        let volatile_shared =
-            cte_body_is_volatile(&plan) && count_from_table_refs(body_from, &cte.name) >= 2;
-        if volatile_shared || inline_depth > MAX_INLINE_CTE_DEPTH {
+        // How the CTE runs follows how many times it is read (see [`CteSource`]): read more than
+        // once, it is computed once; read once, it is inlined, unless that would nest too deep;
+        // never read, it stays inline and so never runs. Its body was analyzed all the same, so a
+        // mistake in it is reported either way. `AS MATERIALIZED` computes a CTE that is read at
+        // all once, and `AS NOT MATERIALIZED` inlines it however often it is read, unless its body
+        // is volatile, which every reference must see the same of.
+        let reads = super::cte_refs::reads_of(&cte.name, with.get(at + 1..).unwrap_or(&[]), body);
+        let computed_once = match cte.materialized {
+            Some(true) => reads >= 1,
+            Some(false) => reads >= 2 && cte_body_is_volatile(&plan),
+            None => reads >= 2,
+        };
+        if computed_once || (reads == 1 && inline_depth > MAX_INLINE_CTE_DEPTH) {
             // Give it a synthetic table id from the run-once id space it shares with the
             // data-modifying CTEs, and carry the body as a `SELECT` def in `modifying_defs` so the
             // planner wraps it in the same run-once operator (see [`CteSource::Materialized`]).
@@ -2814,31 +2853,11 @@ fn analyze_ctes(
     Ok((resolved, recursive_defs, modifying_defs))
 }
 
-/// Whether a CTE body contains a volatile scalar function — one whose value can differ between
-/// evaluations (`random()`, `nextval()`, …) — so a multiply-referenced CTE must be materialized
-/// (computed once) rather than inlined per reference. Reuses the plan-cache volatility predicate over
-/// the plan's `Debug` rendering, which names every scalar function the plan contains: conservative for
-/// its marker set (a false positive only over-materializes, which stays correct and matches the
-/// reference engine's blocking of pushdown through a materialized CTE).
+/// Whether a CTE body contains a volatile scalar function, one whose value can differ between
+/// evaluations (`random()`, `nextval()`, ...): such a CTE read more than once is computed once even
+/// when written `AS NOT MATERIALIZED`.
 fn cte_body_is_volatile(plan: &SelectPlan) -> bool {
     crate::executor::rendered_plan_is_volatile(&format!("{plan:?}"))
-}
-
-/// Count how many times an unqualified name appears as a plain table reference in a `FROM` clause —
-/// its base plus each join — ignoring derived tables (subquery / `VALUES` / set-op) and schema-
-/// qualified names, which never denote a CTE. Used to decide whether a volatile CTE is referenced
-/// often enough to need materializing; a reference reached only through a subquery or a later sibling
-/// CTE is deliberately not counted (those cases stay `Inline`).
-fn count_from_table_refs(from: Option<&ast::FromClause>, name: &str) -> usize {
-    let is_cte_ref = |t: &ast::TableRef| {
-        t.schema.is_none()
-            && t.subquery.is_none()
-            && t.values.is_none()
-            && t.set_op.is_none()
-            && t.name == name
-    };
-    let Some(from) = from else { return 0 };
-    usize::from(is_cte_ref(&from.base)) + from.joins.iter().filter(|j| is_cte_ref(&j.table)).count()
 }
 
 /// Re-expose a materialized CTE's synthetic schema for a `JOIN` reference: keep the synthetic table

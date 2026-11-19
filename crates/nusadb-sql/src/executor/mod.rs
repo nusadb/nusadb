@@ -1965,11 +1965,10 @@ fn plan_is_volatile(rendered: &str) -> bool {
         .any(|marker| rendered.contains(marker))
 }
 
-/// Whether a plan's `Debug` rendering names any volatile scalar function — used both here (plan-cache
-/// eligibility) and by the analyzer to decide whether a CTE must be materialized (computed once)
-/// rather than inlined per reference. The `Debug` string names every `ScalarFunc` variant the plan
-/// contains, so this is conservative: a false positive only over-materializes (still correct); there
-/// are no false negatives.
+/// Whether a plan's `Debug` rendering names any volatile scalar function: also what keeps a CTE
+/// written `AS NOT MATERIALIZED` computed once when its body is volatile. The rendering names every
+/// `ScalarFunc` the plan holds, so a false positive only computes a CTE once that could have been
+/// inlined (the same rows); there are no false negatives.
 pub(crate) fn rendered_plan_is_volatile(rendered: &str) -> bool {
     plan_is_volatile(rendered)
 }

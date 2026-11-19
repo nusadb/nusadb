@@ -573,6 +573,9 @@ pub struct SetOpPlan {
     pub order_by: Vec<OrderByKey>,
     /// `LIMIT` on the combined result.
     pub limit: Option<u64>,
+    /// The CTEs of the operation's `WITH` that are computed once (read more than once), run before
+    /// the branches and their rows bound to their synthetic tables, which the branches read.
+    pub run_once: Vec<ModifyingCteDef>,
 }
 
 /// Physical form of [`SetOpPlan`]: leaves lowered to operator pipelines.
@@ -588,6 +591,8 @@ pub struct PhysicalSetOp {
     pub order_by: Vec<OrderByKey>,
     /// `LIMIT` on the combined result.
     pub limit: Option<u64>,
+    /// The CTEs computed once before the branches run (see [`SetOpPlan::run_once`]).
+    pub run_once: Vec<PhysicalModifyingCte>,
 }
 
 /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (cols) [INCLUDE (cols)]` — table and

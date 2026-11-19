@@ -809,8 +809,8 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     let dialect = NusaParserDialect;
     // `WITH x AS [NOT] MATERIALIZED (...)`: sqlparser only parses the CTE materialization keyword for
     // one specific built-in dialect (a hardcoded `dialect_of!` check a custom `Dialect` cannot opt
-    // into), so it would reject the keyword here. The hint never changes results — see `convert_cte` —
-    // so tokenize, drop the hint keyword, and parse the remaining tokens as an ordinary CTE.
+    // into), so it would reject the keyword here. Tokenize, drop the hint keyword, carry the hint on
+    // the CTE's name, and parse the remaining tokens as an ordinary CTE (see `convert_cte`).
     let mut tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| Error::Syntax(e.to_string()))?;
@@ -1818,12 +1818,19 @@ fn between_symmetric_delimiter(tokens: &[TokenWithSpan], sym: usize) -> Result<u
     ))
 }
 
+/// What a CTE's name carries after [`strip_cte_materialized_hint`] took `AS MATERIALIZED` off it.
+pub(super) const CTE_MATERIALIZED_MARK: &str = "\u{0}materialized";
+
+/// What a CTE's name carries after [`strip_cte_materialized_hint`] took `AS NOT MATERIALIZED` off it.
+pub(super) const CTE_NOT_MATERIALIZED_MARK: &str = "\u{0}not materialized";
+
 /// Remove the CTE materialization hint (`MATERIALIZED` / `NOT MATERIALIZED`) that appears between a
-/// CTE's `AS` and its opening `(`, so the query parses as an ordinary CTE (the hint carries no effect
-/// — see [`convert_cte`]). Only the exact `AS [NOT] MATERIALIZED (` shape is touched: the keyword must
-/// be immediately preceded (ignoring whitespace) by `AS`, or by `NOT` which is itself preceded by
-/// `AS`, and immediately followed by `(`. `CREATE/DROP/REFRESH MATERIALIZED VIEW` never matches (its
-/// keyword follows `CREATE`/`VIEW`, not `AS`, and is not followed by `(`).
+/// CTE's `AS` and its opening `(`, so the query parses as an ordinary CTE, and append the hint to the
+/// CTE's name ([`CTE_MATERIALIZED_MARK`], [`CTE_NOT_MATERIALIZED_MARK`]), which `convert_cte` takes
+/// off again into [`ast::Cte::materialized`]. Only the exact `AS [NOT] MATERIALIZED (` shape is
+/// touched: the keyword must be immediately preceded (ignoring whitespace) by `AS`, or by `NOT` which
+/// is itself preceded by `AS`, and immediately followed by `(`. `CREATE/DROP/REFRESH MATERIALIZED
+/// VIEW` never matches (its keyword follows `CREATE`/`VIEW`, not `AS`, and is not followed by `(`).
 fn strip_cte_materialized_hint(tokens: &mut Vec<TokenWithSpan>) {
     use sqlparser::keywords::Keyword;
     // `.get`-based (never index) — this workspace denies `indexing_slicing` in production code.
@@ -1859,6 +1866,18 @@ fn strip_cte_materialized_hint(tokens: &mut Vec<TokenWithSpan>) {
             };
             if let Some(mut idxs) = drop {
                 idxs.sort_unstable();
+                let mark = if idxs.len() == 1 {
+                    CTE_MATERIALIZED_MARK
+                } else {
+                    CTE_NOT_MATERIALIZED_MARK
+                };
+                // The `AS` before the hint, then the CTE's name before it (past a column list).
+                if let Some(as_at) = idxs.first().and_then(|&first| prev_nonws(tokens, first))
+                    && let Some(name_at) = cte_name_before_as(tokens, as_at)
+                    && let Some(Token::Word(word)) = tokens.get_mut(name_at).map(|t| &mut t.token)
+                {
+                    word.value.push_str(mark);
+                }
                 for idx in idxs.into_iter().rev() {
                     tokens.remove(idx);
                 }
@@ -1868,6 +1887,37 @@ fn strip_cte_materialized_hint(tokens: &mut Vec<TokenWithSpan>) {
         }
         i += 1;
     }
+}
+
+/// The position of the name of the CTE whose `AS` is at `as_at`: the word before it, past a
+/// `(column, ...)` list.
+fn cte_name_before_as(tokens: &[TokenWithSpan], as_at: usize) -> Option<usize> {
+    let prev = |from: usize| {
+        (0..from).rev().find(|&j| {
+            tokens
+                .get(j)
+                .is_some_and(|t| !matches!(t.token, Token::Whitespace(_)))
+        })
+    };
+    let mut at = prev(as_at)?;
+    if matches!(tokens.get(at).map(|t| &t.token), Some(Token::RParen)) {
+        let mut depth = 0usize;
+        loop {
+            match tokens.get(at).map(|t| &t.token) {
+                Some(Token::RParen) => depth += 1,
+                Some(Token::LParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                },
+                _ => {},
+            }
+            at = at.checked_sub(1)?;
+        }
+        at = prev(at)?;
+    }
+    matches!(tokens.get(at).map(|t| &t.token), Some(Token::Word(_))).then_some(at)
 }
 
 /// The reserved identifier prefix for the synthetic named windows the exclude preprocessor mints.
@@ -2069,7 +2119,13 @@ fn cte_name_before_close(mi: &[usize], tokens: &[TokenWithSpan], close: usize) -
     } else {
         before_as
     };
-    word_value(tok(name_pos))
+    // The name as the query spells it, without a materialization hint the pre-parse appended.
+    word_value(tok(name_pos)).map(|name| {
+        [CTE_MATERIALIZED_MARK, CTE_NOT_MATERIALIZED_MARK]
+            .iter()
+            .find_map(|mark| name.strip_suffix(mark).map(str::to_owned))
+            .unwrap_or(name)
+    })
 }
 
 /// Strip the window-frame `EXCLUDE` clause that sqlparser cannot parse, rewriting each affected

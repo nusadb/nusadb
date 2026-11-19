@@ -10,8 +10,8 @@ use super::*;
 ///
 /// The body is a query for a read CTE, or a data-modifying statement for `WITH x AS (INSERT/UPDATE …
 /// RETURNING …)`. For `WITH RECURSIVE` (`recursive = true`) the query body is `anchor
-/// UNION ALL recursive_arm` (a `SelectBody::SetOp`). Nested CTEs, `AS MATERIALIZED`, and `FROM`
-/// aliases are rejected at the parser door with `Error::Unsupported`.
+/// UNION ALL recursive_arm` (a `SelectBody::SetOp`). `FROM` aliases are rejected at the parser door
+/// with `Error::Unsupported`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cte {
     /// CTE name, folded to lowercase (like any unquoted identifier).
@@ -25,6 +25,10 @@ pub struct Cte {
     /// `CYCLE c SET mark USING path` — cycle detection for a recursive CTE, captured by the parser's
     /// pre-parse (sqlparser has no grammar for it). `None` when absent.
     pub cycle: Option<CycleSpec>,
+    /// `AS MATERIALIZED` (`Some(true)`: computed once even if read once) or `AS NOT MATERIALIZED`
+    /// (`Some(false)`: inlined even if read more than once, unless its body is volatile); `None`
+    /// when not written, which decides by how many times the CTE is read.
+    pub materialized: Option<bool>,
 }
 
 /// A recursive CTE's `CYCLE <column> SET <mark_column> USING <path_column>` clause.

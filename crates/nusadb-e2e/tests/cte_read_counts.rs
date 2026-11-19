@@ -1,0 +1,227 @@
+//! How a CTE runs follows how many times the query reads it: read once, it is inlined into the
+//! place that reads it; read more than once, it is computed once and its rows shared; never read,
+//! it does not run, unless it writes, which it then does once.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use wire_session::{Db, ok, one};
+
+/// `n` CTEs, the first over `t`, each later one reading the one before `reads` times.
+fn chain(n: usize, reads: usize) -> String {
+    (0..n)
+        .map(|i| {
+            if i == 0 {
+                "c0 AS (SELECT a FROM t)".to_owned()
+            } else {
+                let from = (0..reads)
+                    .map(|r| format!("c{} AS x{r}", i - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let same = (1..reads)
+                    .map(|r| format!(" AND x0.a = x{r}.a"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                format!("c{i} AS (SELECT x0.a FROM {from} WHERE true{same})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A CTE read several times by each next one is computed once: the chain answers at once, where
+/// copying every earlier body into each reference would grow as the reads to the power of the
+/// length.
+#[tokio::test]
+async fn a_cte_read_more_than_once_is_computed_once() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT)").await;
+    ok(root, "INSERT INTO t VALUES (1), (2)").await;
+    for (n, reads) in [(14, 3), (40, 2), (200, 2)] {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            one(
+                root,
+                &format!("WITH {} SELECT count(*) FROM c{}", chain(n, reads), n - 1)
+            )
+            .await,
+            "2",
+            "{n} x {reads}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{n} x {reads}: {:?}",
+            started.elapsed()
+        );
+    }
+    // Every reference reads the same rows: a volatile body runs once.
+    let rows = ok(
+        root,
+        "WITH r AS (SELECT random() AS v) SELECT count(DISTINCT x.v) FROM r x, r y WHERE x.v = y.v",
+    )
+    .await;
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+    ok(root, "CREATE SEQUENCE s").await;
+    assert_eq!(
+        one(
+            root,
+            "WITH n AS (SELECT nextval('s') AS v) SELECT count(*) FROM n x \
+             WHERE x.v IN (SELECT v FROM n)"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(one(root, "SELECT nextval('s')").await, "2");
+    // And so do the branches of a set operation.
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(DISTINCT v) FROM (WITH r AS (SELECT random() AS v) \
+             SELECT v FROM r UNION ALL SELECT v FROM r) s"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// A CTE nothing reads does not run, however many CTEs come before it; one that writes runs once.
+#[tokio::test]
+async fn a_cte_nothing_reads_does_not_run() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT)").await;
+    ok(root, "INSERT INTO t VALUES (1)").await;
+    ok(root, "CREATE TABLE side (a INT)").await;
+    ok(
+        root,
+        "CREATE FUNCTION touch() RETURNS INT LANGUAGE nusascript AS $$BEGIN \
+         INSERT INTO side VALUES (1); RETURN 1; END$$",
+    )
+    .await;
+    for n in [2, 20, 100] {
+        let earlier = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    "c0 AS (SELECT a FROM t)".to_owned()
+                } else {
+                    format!("c{i} AS (SELECT a FROM c{})", i - 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            one(
+                root,
+                &format!(
+                    "WITH {earlier}, unread AS (SELECT touch() AS a FROM c{}) \
+                     SELECT count(*) FROM c0",
+                    n - 1
+                )
+            )
+            .await,
+            "1"
+        );
+    }
+    assert_eq!(one(root, "SELECT count(*) FROM side").await, "0");
+    ok(
+        root,
+        "WITH w AS (INSERT INTO side VALUES (2) RETURNING a) SELECT count(*) FROM t",
+    )
+    .await;
+    assert_eq!(one(root, "SELECT count(*) FROM side").await, "1");
+}
+
+/// A chain of CTEs each read once is inlined past sixteen of them: the query runs no CTE on its
+/// own first, so a filter on the last reaches the table.
+#[tokio::test]
+async fn a_chain_of_ctes_read_once_is_inlined() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT)").await;
+    ok(
+        root,
+        "INSERT INTO t SELECT g FROM generate_series(1, 100) AS g",
+    )
+    .await;
+    let with = (0..20)
+        .map(|i| {
+            if i == 0 {
+                "c0 AS (SELECT a FROM t)".to_owned()
+            } else {
+                format!("c{i} AS (SELECT a FROM c{})", i - 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!("WITH {with} SELECT a FROM c19 WHERE a = 42");
+    assert_eq!(one(root, &query).await, "42");
+    let plan = ok(root, &format!("EXPLAIN {query}")).await;
+    let text = plan
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("WithModifying"), "{text}");
+}
+
+/// `AS MATERIALIZED` computes a CTE once even when it is read once, and `AS NOT MATERIALIZED`
+/// inlines one read twice, unless its body is volatile: the rows are the same either way.
+#[tokio::test]
+async fn the_materialized_hints_choose_how_a_cte_runs() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT)").await;
+    ok(
+        root,
+        "INSERT INTO t SELECT g FROM generate_series(1, 10) AS g",
+    )
+    .await;
+    let explained = async |conn: &mut wire_session::Conn, sql: &str| {
+        ok(conn, &format!("EXPLAIN {sql}"))
+            .await
+            .iter()
+            .filter_map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (sql, computed_once) in [
+        (
+            "WITH c AS MATERIALIZED (SELECT a FROM t) SELECT a FROM c WHERE a = 4",
+            true,
+        ),
+        (
+            "WITH c AS (SELECT a FROM t) SELECT x.a FROM c x, c y WHERE x.a = y.a AND x.a = 4",
+            true,
+        ),
+        (
+            "WITH c AS NOT MATERIALIZED (SELECT a FROM t) \
+             SELECT x.a FROM c x, c y WHERE x.a = y.a AND x.a = 4",
+            false,
+        ),
+    ] {
+        assert_eq!(one(root, sql).await, "4", "{sql}");
+        let plan = explained(root, sql).await;
+        assert_eq!(
+            plan.contains("WithModifying"),
+            computed_once,
+            "{sql}\n{plan}"
+        );
+    }
+    assert_eq!(
+        one(
+            root,
+            "WITH r AS NOT MATERIALIZED (SELECT random() AS v) \
+             SELECT count(DISTINCT x.v) FROM r x, r y WHERE x.v = y.v"
+        )
+        .await,
+        "1"
+    );
+}

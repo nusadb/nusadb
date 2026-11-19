@@ -168,6 +168,8 @@ pub(super) fn run_set_operation(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    // The CTEs computed once run first; their rows stay bound while the branches read them.
+    let _bound = run_once(&plan.run_once, engine, txn)?;
     let mut rows = if let Some(cfg) = super::spill::spill_config() {
         // Spill-to-disk: sorted-merge the set-op tree over disk-backed runs so the operands
         // and the de-dup set never co-reside in memory.
@@ -2306,6 +2308,20 @@ fn run_modifying_ctes(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
+    let guards = run_once(ctes, engine, txn)?;
+    // The bindings stay live for the whole body, and unbind once it has run.
+    let result = execute_op(body, engine, txn);
+    drop(guards);
+    result
+}
+
+/// Run each run-once CTE of `ctes` in order (a data-modifying one, or a read one computed once)
+/// and bind its rows to its synthetic table for as long as the returned guards live.
+fn run_once(
+    ctes: &[crate::planner::PhysicalModifyingCte],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<super::recursive::WorkingSetGuard>, Error> {
     use crate::planner::PhysicalPlan;
     let mut guards = Vec::with_capacity(ctes.len());
     for cte in ctes {
@@ -2338,10 +2354,7 @@ fn run_modifying_ctes(
         };
         guards.push(super::recursive::bind(cte.id, rows));
     }
-    // The bindings must stay live for the whole body, then unbind — drop the guards after it runs.
-    let result = execute_op(body, engine, txn);
-    drop(guards);
-    result
+    Ok(guards)
 }
 
 /// `LATERAL` dependent join: for each left row, bind it as the enclosing scope and

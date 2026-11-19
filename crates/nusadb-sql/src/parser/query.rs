@@ -112,10 +112,8 @@ fn convert_top_level_values(query: sql::Query) -> Result<ast::Statement, Error> 
 
 /// Convert an optional `WITH` clause into a list of [`ast::Cte`]s.
 ///
-/// `RECURSIVE` CTEs are supported; `AS [NOT] MATERIALIZED` never reaches here (the
-/// mandatory `GenericDialect` tokenizerdoes not parse it; tracked with the other
-/// upstream-grammar gaps) and would be ignored as a hint if it ever did; a `FROM` alias is
-/// rejected with [`Error::Unsupported`].
+/// `RECURSIVE` CTEs are supported, and so is the `AS [NOT] MATERIALIZED` hint (see
+/// [`ast::Cte::materialized`]); a `FROM` alias is rejected with [`Error::Unsupported`].
 pub(super) fn convert_with(with: Option<sql::With>) -> Result<Vec<ast::Cte>, Error> {
     let Some(with) = with else {
         return Ok(Vec::new());
@@ -129,16 +127,23 @@ pub(super) fn convert_with(with: Option<sql::With>) -> Result<Vec<ast::Cte>, Err
 
 /// Convert one sqlparser `Cte` into the internal [`ast::Cte`] (non-recursive or recursive).
 pub(super) fn convert_cte(cte: sql::Cte, recursive: bool) -> Result<ast::Cte, Error> {
-    // `AS [NOT] MATERIALIZED` is a planner hint that never changes results, so both spellings are
-    // accepted and the hint carries no effect. A CTE is inlined by default and materialized (run once)
-    // only when its body is volatile and it is referenced more than once — see the analyzer. This
-    // matches the reference engine's observable behavior: it always materializes a volatile CTE (so
-    // `NOT MATERIALIZED` never inlines one) and always prunes an unreferenced CTE (so `MATERIALIZED`
-    // never forces one to run); for a non-volatile CTE, materialize vs inline yields identical data.
+    // `AS [NOT] MATERIALIZED` says how the CTE runs when it is read: computed once, or inlined
+    // where it is read (see the analyzer). A CTE nothing reads does not run either way.
     if cte.from.is_some() {
         return unsupported("CTE with a FROM alias");
     }
-    let name = fold_ident(&cte.alias.name);
+    let mut name = fold_ident(&cte.alias.name);
+    // The hint the pre-parse took off and appended to the name (see `strip_cte_materialized_hint`).
+    let mut materialized = None;
+    for (mark, hint) in [
+        (super::CTE_MATERIALIZED_MARK, true),
+        (super::CTE_NOT_MATERIALIZED_MARK, false),
+    ] {
+        if let Some(bare) = name.strip_suffix(mark) {
+            name = bare.to_owned();
+            materialized = Some(hint);
+        }
+    }
     let columns = fold_alias_columns(&cte.alias.columns)?;
     let body = convert_cte_body(*cte.query, recursive)?;
     Ok(ast::Cte {
@@ -149,6 +154,7 @@ pub(super) fn convert_cte(cte: sql::Cte, recursive: bool) -> Result<ast::Cte, Er
         // Attached after parsing from the pre-parse's captured `CYCLE` clauses (sqlparser has no
         // grammar for them), keyed by CTE name — see `parse` / `apply_cte_cycles`.
         cycle: None,
+        materialized,
     })
 }
 

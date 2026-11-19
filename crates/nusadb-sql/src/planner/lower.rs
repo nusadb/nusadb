@@ -172,13 +172,26 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
         LogicalPlan::DropSequence(p) => PhysicalPlan::DropSequence(p),
         LogicalPlan::CreateIndex(p) => PhysicalPlan::CreateIndex(p),
         LogicalPlan::DropIndex(p) => PhysicalPlan::DropIndex(p),
-        LogicalPlan::SetOperation(p) => PhysicalPlan::SetOperation(PhysicalSetOp {
-            tree: lower_set_tree(p.tree),
-            columns: p.columns,
-            column_types: p.column_types,
-            order_by: p.order_by,
-            limit: p.limit,
-        }),
+        LogicalPlan::SetOperation(p) => PhysicalPlan::SetOperation(lower_set_op(p)),
+    }
+}
+
+/// Lower a set operation: its branches to operator pipelines, and the CTEs it computes once.
+fn lower_set_op(p: SetOpPlan) -> PhysicalSetOp {
+    PhysicalSetOp {
+        tree: lower_set_tree(p.tree),
+        columns: p.columns,
+        column_types: p.column_types,
+        order_by: p.order_by,
+        limit: p.limit,
+        run_once: p
+            .run_once
+            .into_iter()
+            .map(|def| PhysicalModifyingCte {
+                id: def.id,
+                plan: plan(*def.plan),
+            })
+            .collect(),
     }
 }
 
@@ -313,14 +326,10 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
         // exactly like a top-level set operation. Column count = the set-op's output column count.
         let set_op = *set_op;
         let width = set_op.columns.len();
-        let physical = PhysicalSetOp {
-            tree: lower_set_tree(set_op.tree),
-            columns: set_op.columns,
-            column_types: set_op.column_types,
-            order_by: set_op.order_by,
-            limit: set_op.limit,
-        };
-        (width, PhysicalOperator::SetOperation(Box::new(physical)))
+        (
+            width,
+            PhysicalOperator::SetOperation(Box::new(lower_set_op(set_op))),
+        )
     } else if !values.is_empty() {
         // `(VALUES ...) AS x` base: every row has the same width, so column count = the first row's
         // arity.
