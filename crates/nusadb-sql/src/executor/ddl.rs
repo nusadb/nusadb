@@ -2201,6 +2201,7 @@ fn drop_table_with(
                 schema.id,
                 nusadb_core::engine::TableLockMode::AccessExclusive,
             )?;
+            super::refuse_if_dropped_since_read(engine, txn, &plan.schema, &plan.table, schema.id)?;
             for table in &below {
                 let (table_schema, table_name) = crate::analyzer::split_qualified(table);
                 if let Some(found) = engine.lookup_table_as_of_in(

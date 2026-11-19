@@ -827,9 +827,9 @@ fn dependents_among(
 /// length is walked without nesting, and views recorded as reading one another end the walk
 /// instead of repeating it. A table of `relation` is never one of them.
 ///
-/// `hold` is called with each view's backing table before the view's own readers are read, so the
-/// caller can lock it first and read them as they are then: a creation over the view that holds
-/// it shared is refused, or, committed already, is found.
+/// `hold` is called with each view (its name and backing table) before the view's own readers are
+/// read, so the caller can lock it first and read them as they are then: a creation over the view
+/// that holds it shared is refused, or, committed already, is found.
 ///
 /// # Errors
 /// What `hold` fails with; storage errors.
@@ -837,7 +837,7 @@ pub(super) fn dependents_closure(
     engine: &dyn StorageEngine,
     txn: TxnId,
     relation: Read<'_>,
-    hold: &mut dyn FnMut(nusadb_core::TableId) -> Result<(), Error>,
+    hold: &mut dyn FnMut(&Dependent) -> Result<(), Error>,
 ) -> Result<Vec<Dependent>, Error> {
     let mut met = std::collections::HashSet::new();
     if let Read::Table(id) = relation {
@@ -859,7 +859,7 @@ pub(super) fn dependents_closure(
         if !met.insert(dependent.table) {
             continue;
         }
-        hold(dependent.table)?;
+        hold(&dependent)?;
         names = None;
         queue.extend(dependents_among(
             engine,

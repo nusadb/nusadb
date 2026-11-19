@@ -7686,8 +7686,15 @@ fn drop_dependent_materialized_views(
         matview_tables::dependents_closure(engine, txn, relation, &mut |view| {
             engine.lock_table(
                 txn,
-                view,
+                view.table,
                 nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+            refuse_if_dropped_since_read(
+                engine,
+                txn,
+                nusadb_core::PUBLIC_SCHEMA,
+                &view.name,
+                view.table,
             )?;
             // The fresh view above was taken before this view was held: a creation over it that
             // committed in between is missing from it. Now that nothing can commit over the view,
@@ -7742,6 +7749,24 @@ fn drop_dependent_materialized_views(
     Ok(())
 }
 
+/// Refuse with a serialization failure (`40001`) when table `schema.name`, which this statement read
+/// at its snapshot as table `id` and has just been granted its lock on, is no longer that table: a
+/// transaction that committed before the lock was granted dropped it (and maybe made another of
+/// the name). The statement would otherwise go on dropping a table that is gone; run again, it
+/// finds what is there now, as a statement starting after that drop does.
+pub(super) fn refuse_if_dropped_since_read(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    id: nusadb_core::TableId,
+) -> Result<(), Error> {
+    match engine.lookup_table_in(schema, name)? {
+        Some(table) if table.id == id => Ok(()),
+        _ => Err(nusadb_core::Error::SerializationConflict { txn }.into()),
+    }
+}
+
 /// Whether a view's drop still has to deal with the materialized views that read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Readers {
@@ -7790,6 +7815,7 @@ fn drop_materialized_view(
                 schema.id,
                 nusadb_core::engine::TableLockMode::AccessExclusive,
             )?;
+            refuse_if_dropped_since_read(engine, txn, &schema.schema, &schema.name, schema.id)?;
             drop_dependent_materialized_views(
                 engine,
                 txn,
