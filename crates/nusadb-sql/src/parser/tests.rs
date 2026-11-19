@@ -3695,6 +3695,46 @@ fn nusascript_nesting_is_bounded() {
     }
 }
 
+/// Every statement that opens a block counts one level, whatever its condition begins with, and an
+/// `END` never takes away a level the scan did not see open: `IF NOT cond THEN`, `IF EXISTS (...)
+/// THEN` and `WHILE true LOOP` nest like any other block, while the `IF [NOT] EXISTS` of an embedded
+/// statement opens nothing.
+#[test]
+fn every_block_opener_counts_one_level() {
+    let nested = |n: usize, open: &str, close: &str| {
+        format!(
+            "BEGIN {}RETURN 1;{} RETURN 0; END",
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    let if_not = |n| nested(n, "IF NOT n < 0 THEN ", " END IF;");
+    let if_exists = |n| nested(n, "IF EXISTS (SELECT 1) THEN ", " END IF;");
+    let while_true = |n| nested(n, "WHILE true LOOP ", " END LOOP;");
+    // An empty `IF NOT` before each block: its `END IF` closes what its own `IF` opened.
+    let paired = |n| nested(n, "IF NOT n < 0 THEN END IF; IF n > 0 THEN ", " END IF;");
+    for ok in [
+        if_not(60),
+        if_exists(60),
+        while_true(60),
+        paired(60),
+        // The `IF [NOT] EXISTS` of embedded statements opens nothing, so the `END IF`s close the
+        // blocks: were each such `IF` a level, two would be left open per block.
+        nested(
+            90,
+            "IF n > 0 THEN ",
+            " END IF; CREATE TABLE IF NOT EXISTS t (a INT); DROP TABLE IF EXISTS t;",
+        ),
+    ] {
+        super::parse_script(&ok).unwrap_or_else(|e| panic!("{e}: {}", &ok[..80]));
+    }
+    for too_deep in [if_not(101), if_exists(101), while_true(101), paired(101)] {
+        let err = super::parse_script(&too_deep).unwrap_err();
+        assert_eq!(err.sqlstate(), "54001", "{}: {err}", &too_deep[..80]);
+        assert!(err.to_string().contains("NusaScript nesting"), "{err}");
+    }
+}
+
 #[test]
 fn alter_policy_parse() {
     // ALTER POLICY captures the changed clauses; omitted ones are None (the analyzer keeps the

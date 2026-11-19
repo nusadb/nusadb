@@ -5673,6 +5673,8 @@ const MAX_NESTING_DEPTH: usize = 100;
 /// One open-bracket level while scanning for nesting depth. The spine depth reached here is
 /// `base + chain + operand`.
 struct NestLevel {
+    /// What opened this level, and so what may close it.
+    opener: Opener,
     /// The spine depth just outside this bracket level (everything enclosing it).
     base: usize,
     /// Low-precedence connective steps chained at this level (`AND`/`OR`/`UNION`/...): each extends
@@ -5682,6 +5684,18 @@ struct NestLevel {
     /// The depth of the operand currently being built (comparisons, arithmetic, casts, nested
     /// brackets). Reset by a connective and by a sibling separator (comma, or CASE's WHEN/THEN/ELSE).
     operand: usize,
+}
+
+/// What opened a [`NestLevel`]: a close only ends a level of its own kind, so a close the scan saw
+/// no opener for never takes away a level something else opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    /// The statement or block itself, never closed.
+    Base,
+    /// `(`, `[` or `{`, closed by its bracket.
+    Bracket,
+    /// `CASE`, or a NusaScript block (`BEGIN`, `IF`, `LOOP`), closed by `END`.
+    End,
 }
 
 impl NestLevel {
@@ -5730,7 +5744,7 @@ const fn token_adds_depth(token: &Token) -> bool {
 
 /// Push a new bracket- or `CASE`-level whose spine sits one above the current operand position, or
 /// reject if that would exceed [`MAX_NESTING_DEPTH`].
-fn nest_push(stack: &mut Vec<NestLevel>) -> Result<(), Error> {
+fn nest_push(stack: &mut Vec<NestLevel>, opener: Opener) -> Result<(), Error> {
     let base = stack.last().map_or(0, NestLevel::depth) + 1;
     if base > MAX_NESTING_DEPTH {
         return Err(Error::NestingTooDeep {
@@ -5738,6 +5752,7 @@ fn nest_push(stack: &mut Vec<NestLevel>) -> Result<(), Error> {
         });
     }
     stack.push(NestLevel {
+        opener,
         base,
         chain: 0,
         operand: 0,
@@ -5745,11 +5760,13 @@ fn nest_push(stack: &mut Vec<NestLevel>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Pop a bracket- or `CASE`-level, carrying the closed sub-tree's depth into the enclosing operand
-/// so a value that becomes the left operand of a following operator keeps its depth. A close with
-/// only the base level open (an unmatched `)`/`END`, which the real parser will reject) is a no-op.
-fn nest_pop(stack: &mut Vec<NestLevel>) {
-    if stack.len() > 1 {
+/// Pop a level `opener` opened, carrying the closed sub-tree's depth into the enclosing operand so a
+/// value that becomes the left operand of a following operator keeps its depth. A close that does
+/// not match the open level (an unmatched `)` or `END`, which the real parser will reject, or the
+/// `END` of a block the scan did not see open) is a no-op: it never takes away a level it did not
+/// open, so the estimate stays an upper bound.
+fn nest_pop(stack: &mut Vec<NestLevel>, opener: Opener) {
+    if stack.last().is_some_and(|top| top.opener == opener) {
         let subtree = stack.pop().map_or(0, |l| l.depth());
         if let Some(parent) = stack.last_mut() {
             let anchor = parent.base + parent.chain;
@@ -5802,8 +5819,9 @@ pub(super) fn reject_excessive_script_nesting(tokens: &[TokenWithSpan]) -> Resul
 
 /// What the word at `at` of a NusaScript block does to its nesting.
 enum BlockWord {
-    /// Opens a block: `BEGIN`, an `IF` that is not `IF [NOT] EXISTS`, or the `LOOP` of a `WHILE`
-    /// or `FOR`, whose condition or range before it is then done with (`ends_header`), as an `IF`'s
+    /// Opens a block: `BEGIN`, an `IF` that begins a statement (see [`starts_statement`]; the `IF`
+    /// of an embedded statement's `IF [NOT] EXISTS` never does), or the `LOOP` of a `WHILE` or
+    /// `FOR`, whose condition or range before it is then done with (`ends_header`), as an `IF`'s
     /// condition is at `THEN`.
     Opens { ends_header: bool },
     /// Names the block the `END` before it closed (`END IF`, `END LOOP`, `END CASE`): opens nothing.
@@ -5828,13 +5846,24 @@ fn block_word(significant: &[&Token], at: usize) -> BlockWord {
         _ if is_loop && after_end => BlockWord::Closed,
         _ if is_loop => BlockWord::Opens { ends_header: true },
         Keyword::BEGIN => BlockWord::Opens { ends_header: false },
-        Keyword::IF
-            if !word(at + 1)
-                .is_some_and(|w| matches!(w.keyword, Keyword::EXISTS | Keyword::NOT)) =>
-        {
-            BlockWord::Opens { ends_header: false }
-        },
+        // `IF NOT cond THEN` and `IF EXISTS (...) THEN` open a block like any `IF` statement; the
+        // `IF` of `DROP TABLE IF EXISTS t` follows the object it names, never a statement's start.
+        Keyword::IF if starts_statement(significant, at) => BlockWord::Opens { ends_header: false },
         _ => BlockWord::Other,
+    }
+}
+
+/// Whether the word at `at` among the `significant` tokens of a NusaScript block begins one of its
+/// statements: it is the first token, or follows a `;` or a word a list of statements follows
+/// (`BEGIN`, `THEN`, `ELSE`, `LOOP`).
+fn starts_statement(significant: &[&Token], at: usize) -> bool {
+    match at.checked_sub(1).and_then(|before| significant.get(before)) {
+        None | Some(Token::SemiColon) => true,
+        Some(Token::Word(w)) if w.quote_style.is_none() => {
+            matches!(w.keyword, Keyword::BEGIN | Keyword::THEN | Keyword::ELSE)
+                || w.value.eq_ignore_ascii_case("loop")
+        },
+        _ => false,
     }
 }
 
@@ -5855,6 +5884,7 @@ fn reject_excessive_nesting_in(sql: &str, nesting: Nesting) -> Result<(), Error>
 /// a NusaScript block (see [`Nesting`]).
 fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Result<(), Error> {
     let mut stack = vec![NestLevel {
+        opener: Opener::Base,
         base: 0,
         chain: 0,
         operand: 0,
@@ -5872,8 +5902,12 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
     };
     for (at, token) in significant.iter().enumerate() {
         match *token {
-            Token::LParen | Token::LBracket | Token::LBrace => nest_push(&mut stack)?,
-            Token::RParen | Token::RBracket | Token::RBrace => nest_pop(&mut stack),
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                nest_push(&mut stack, Opener::Bracket)?;
+            },
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                nest_pop(&mut stack, Opener::Bracket);
+            },
             Token::Comma => reset(&mut stack),
             // A script's statements follow one another at the level of the block they are in.
             Token::SemiColon if script => reset(&mut stack),
@@ -5886,15 +5920,15 @@ fn reject_excessive_nesting_of(significant: &[&Token], nesting: Nesting) -> Resu
                 if ends_header {
                     reset(&mut stack);
                 }
-                nest_push(&mut stack)?;
+                nest_push(&mut stack, Opener::End)?;
             },
             Token::Word(w) if w.quote_style.is_none() => match w.keyword {
                 // `CASE ... END` nests like a bracket: its arm expressions (and any `CASE` nested in
                 // one) sit a level under it, so a `THEN`/`ELSE`-nested `CASE` chain is counted rather
                 // than slipping past a per-level reset. A stray `END` (e.g. `END` as `COMMIT`) with
                 // only the base level open is a no-op.
-                Keyword::CASE => nest_push(&mut stack)?,
-                Keyword::END => nest_pop(&mut stack),
+                Keyword::CASE => nest_push(&mut stack, Opener::End)?,
+                Keyword::END => nest_pop(&mut stack, Opener::End),
                 // Sibling separators between CASE arms reset the level like a comma.
                 Keyword::WHEN | Keyword::THEN | Keyword::ELSE => reset(&mut stack),
                 // Low-precedence connectives extend the spine and begin a fresh operand.
