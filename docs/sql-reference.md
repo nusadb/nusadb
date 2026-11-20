@@ -1543,6 +1543,16 @@ The check applies to `INSERT` and `UPDATE` (a `DELETE` cannot make a row invisib
 `LOCAL` and `CASCADED` are both accepted and behave the same, since an updatable view sits on one
 base table.
 
+A view's unqualified names resolve through the `search_path` in effect when it was created, or last
+replaced with `CREATE OR REPLACE VIEW`, whoever reads it and under whatever `search_path`; a
+temporary table of the reader's with the same name is not read in its place. A view whose body
+reads a temporary table resolves through its reader's `search_path`, and so does a view created by
+an earlier release, until it is replaced. `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` judge a
+view by the relations it reads: a view that reads the column holds the change up (`2BP01`, or is
+dropped with `DROP COLUMN ... CASCADE`), and a view that reads another table of the same name does
+not. A view created by an earlier release is judged by what it reads under the default
+`search_path`.
+
 A materialized view holds the result of its last `REFRESH`. Incremental maintenance is opt-in with
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
