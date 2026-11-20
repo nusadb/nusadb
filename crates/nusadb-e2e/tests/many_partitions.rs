@@ -1,6 +1,6 @@
-//! A parent with thousands of partitions or inheritance children is read, written and dropped
-//! without its work nesting once per table, so the stack a statement needs does not grow with the
-//! number of tables it reaches.
+//! A parent with thousands of partitions or inheritance children, or a tree of partitions a
+//! thousand levels deep, is read, written and dropped, its work taking the same stack however many
+//! tables it reaches.
 
 #![allow(
     clippy::unwrap_used,

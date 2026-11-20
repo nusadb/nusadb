@@ -1927,8 +1927,14 @@ WITH gone AS (
 INSERT INTO profiles SELECT id, 'former staff' FROM gone;
 ```
 
-`WITH x AS MATERIALIZED (...)` and `NOT MATERIALIZED` are accepted as hints. A data-modifying
-statement with `RETURNING` can be used inside `WITH`.
+A CTE runs according to how many times the query reads it. Read once, it is inlined where it
+is read, as if its body were written there. Read more than once, it is computed once and every
+reference reads the same rows. A CTE nothing reads does not run, unless it writes, which it does
+exactly once. `AS MATERIALIZED` computes a CTE once even when it is read once, and `AS NOT
+MATERIALIZED` inlines one read more than once, unless its body calls a volatile function such as
+`random()` or `nextval()`. A long chain of CTEs, each read once by the next, is inlined while the
+queries it nests stay within 64 levels; a CTE past that is computed once and read from there. A
+data-modifying statement with `RETURNING` can be used inside `WITH`.
 
 A recursive walk over a graph that may loop uses `CYCLE` to stop instead of running forever:
 
@@ -2114,8 +2120,11 @@ SELECT with_tax(100), greet('ana'), fact(5);
 DROP FUNCTION greet;          -- by name, without a parameter list
 ```
 
-A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`, and
-runaway recursion is stopped at a nesting limit rather than overflowing the stack.
+A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`. A
+function may call itself, directly or through other functions, triggers and views, as deep as the
+stack its statement runs on holds; a recursion that goes deeper is refused with `54001` (stack
+depth limit exceeded), and the session goes on. A SQL function is inlined where it is called, so
+one that calls itself, directly or through others, is refused with `54000`.
 
 ### Procedures and `CALL`
 
@@ -2441,7 +2450,8 @@ $$;
 ```
 
 The action runs in the same transaction as the triggering statement; an error in it
-aborts that statement. Cascading triggers are bounded by a depth limit (`54001`).
+aborts that statement. Cascading triggers are bounded by the stack their statement runs on: a
+cascade that would go deeper is refused with `54001`, and the statement is rolled back.
 
 On a partitioned table, a row-level trigger runs for the rows of every partition below it,
 whether the statement names the parent or the partition, and also for a partition created or
@@ -3433,7 +3443,7 @@ on the message text.
 | `44000` | row violates a view's `WITH CHECK OPTION` | |
 | `53300` | too many connections | only with `--reject-excess-connections`; back off and retry |
 | `54000` | program limit exceeded | the request must get smaller |
-| `54001` | statement too complex | trigger or procedure recursion limit |
+| `54001` | statement too complex | stack depth limit exceeded, or a statement, routine body or value nested past its bound |
 | `55P02` | parameter cannot be changed | `server_version` and the other read-only settings |
 | `57014` | query cancelled | `statement_timeout` or a client cancel |
 | `P0001` | raised by a procedure's own `RAISE` | a `RAISE` that names a condition reports that code instead, in whatever class it is |
@@ -3588,6 +3598,13 @@ Recognised and refused with `0A000` and a clear message rather than half-impleme
 - a `DEFAULT` or `COLLATE` on a domain;
 - `LANGUAGE` other than `SQL` for functions and procedures.
 
-A statement may nest expressions and subqueries up to a fixed depth; one nested far past any
-practical query (a hundred levels) is refused with `54001` before it is parsed, rather than risking
-the stack. Ordinary queries are nowhere near this bound.
+A statement runs on a stack of its own size (16 MiB unless the server is started with
+`--statement-stack-size`). Everything a statement nests or recurses through counts against it
+together: its expressions and subqueries, the views, CTEs and SQL functions folded into it, the
+NusaScript routines and triggers it runs. A statement that would need more is refused with `54001`
+(stack depth limit exceeded) at the step that would run short, and the session goes on. A few
+bounds also hold on their own, checked before anything is built: a statement's text may nest 1000
+levels, a NusaScript body 2000, a `jsonpath` filter 2000 (each parenthesis and each `!` a level)
+and a `tsquery` 100, and one `FROM` clause may join 4096 relations; past them the statement is
+refused with `54001` naming the bound. A view that reads itself through its own body is refused
+with `42P17`. Ordinary queries are nowhere near any of these.

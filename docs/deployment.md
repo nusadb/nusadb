@@ -39,6 +39,7 @@ the database.
 | `--work-mem` | `0` | Per-query memory for one sort, aggregate or join stage. Past it a stage spills (with `--spill-dir`) or fails with an error naming the limit. `0` is unlimited unless a budget derives a value. |
 | `--spill-dir` | none | Directory for transient spill files. Sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), window functions, set operations and hash joins over `--work-mem` stream to it instead of failing. Stale files from a crash are removed at start-up. |
 | `--maintenance-work-mem` | `0` | Bytes of index entries a `CREATE INDEX` buffers before flushing a sorted batch. `0` uses a built-in bound. |
+| `--statement-stack-size` | `0` | Bytes of stack each statement runs on; every thread that runs statements is started with it. A statement nesting or recursing deeper than it holds is refused with `54001` (stack depth limit exceeded). `0` uses 16 MiB; a value under 2 MiB is raised to 2 MiB. |
 | `--max-txn-write-bytes` | `0` | Ceiling on the uncommitted writes one transaction may buffer; past it the transaction fails with `XX000` instead of growing until the host kills the process. `0` derives 25% of the budget (floor 128 MiB). |
 | `--copy-max-bytes` | derived | Ceiling on one `COPY ... FROM STDIN`. Derived as about 20% of the budget, capped at 1 GiB; `0` is unbounded. |
 | `--autoanalyze-interval` | `60` | Seconds between sweeps of the background worker that re-analyzes tables whose statistics went stale. `0` disables it. |
@@ -229,6 +230,11 @@ until it applies them (as every write does until commit), and an `UPDATE` or `ME
 `UNIQUE` or primary-key column holds the table's new image to check it. A failed query leaves the
 server responsive, which is the point. A session's `SET work_mem` moves both the budget and the
 point where spilling starts.
+
+A join whose condition no hash join can take runs as a nested loop that passes each joined row on as
+it makes it. It holds one of its inputs, within `--work-mem`, and never their product, so a count, a
+filter or a `LIMIT` over the cross join of two large inputs needs the memory of one of them only. A
+lateral join over a table function holds the rows one call returns.
 
 On Linux all of these derive from `--mem-budget`, which auto-detects the host or container limit, so
 a container with a memory limit gets sensible ceilings with no flags. On other systems set
