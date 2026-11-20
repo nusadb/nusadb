@@ -225,3 +225,36 @@ async fn the_materialized_hints_choose_how_a_cte_runs() {
         "1"
     );
 }
+
+/// A CTE computed once is read with its own columns wherever it is read: by the query, by a scalar
+/// subquery and by a subquery under `IN`, whichever of its columns each one takes.
+#[tokio::test]
+async fn a_cte_computed_once_reads_the_same_columns_everywhere() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE ct (id INT, grp INT, v INT)").await;
+    ok(
+        root,
+        "INSERT INTO ct SELECT g, g % 5, g * 3 FROM generate_series(1, 200) AS g",
+    )
+    .await;
+    assert_eq!(
+        one(
+            root,
+            "WITH a AS (SELECT grp, count(*) AS n FROM ct GROUP BY grp) \
+             SELECT grp || ',' || n || ',' || (SELECT sum(n) FROM a) FROM a WHERE grp = 2",
+        )
+        .await,
+        "2,40,200"
+    );
+    assert_eq!(
+        one(
+            root,
+            "WITH a AS (SELECT grp, v FROM ct WHERE id <= 4) \
+             SELECT (SELECT max(v) FROM a) || ',' || (SELECT max(grp) FROM a) || ',' || count(*) \
+             FROM a WHERE v IN (SELECT v FROM a)",
+        )
+        .await,
+        "12,4,4"
+    );
+}
