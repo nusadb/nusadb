@@ -4417,6 +4417,12 @@ const VIEW_COLUMNS_CATALOG: &str = "nusadb_view_columns";
 /// here, so older catalogs (predating the option) read as "off" with no migration.
 const VIEW_CHECK_CATALOG: &str = "nusadb_view_check_options";
 
+/// Engine-scoped system catalog of the search path each plain view was made under, keyed by view:
+/// `(view key, schemas joined by commas, a NUL, the body it was made for)`, in the shape of
+/// [`VIEW_CATALOG`]. A view with no row was made by an earlier release, or over a temporary table,
+/// and resolves through its reader's path, as does one whose body is no longer the recorded one.
+const VIEW_PATH_CATALOG: &str = "nusadb_view_search_paths";
+
 /// `(name, def)` text schema of the view catalog tables.
 const VIEW_CATALOG_SCHEMA: [ColumnType; 2] = [ColumnType::Text, ColumnType::Text];
 
@@ -4909,6 +4915,29 @@ pub fn lookup_view_check_option(
     name: &str,
 ) -> Result<bool, Error> {
     Ok(load_view_def(engine, txn, VIEW_CHECK_CATALOG, name)?.is_some())
+}
+
+/// Production adapter: the search path plain view `key` was made under.
+///
+/// `None` for a view made without one recorded (see
+/// [`Catalog::lookup_view_search_path`](crate::Catalog::lookup_view_search_path)).
+///
+/// # Errors
+/// Propagates catalog storage errors.
+pub fn lookup_view_search_path(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    definition: &str,
+) -> Result<Option<Vec<String>>, Error> {
+    // The record names the body it was made for: a body an earlier release put in its place
+    // since (dropping and making the view again, or replacing it) is read as that release reads it.
+    Ok(
+        load_view_def(engine, txn, VIEW_PATH_CATALOG, key)?.and_then(|record| {
+            let (joined, made_for) = record.split_once('\u{0}')?;
+            (made_for == definition).then(|| crate::search_path_schemas(Some(joined)))
+        }),
+    )
 }
 
 /// Production adapter: whether any table inherits from another (the cheap plan-cache gate). Used by
@@ -6077,6 +6106,14 @@ impl crate::Catalog for ExecCatalog<'_> {
         lookup_view_check_option(self.engine, self.txn, name)
     }
 
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        lookup_view_search_path(self.engine, self.txn, key, definition)
+    }
+
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
         function::lookup_function_definition(self.engine, self.txn, name)
     }
@@ -6392,6 +6429,14 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         lookup_view_check_option(self.engine, self.txn, name)
+    }
+
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        lookup_view_search_path(self.engine, self.txn, key, definition)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
@@ -7527,7 +7572,48 @@ fn run_create_view(
     } else {
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
     }
+    // Record the search path the body was written under, so it reads the same relations whoever
+    // reads it; a body over a temporary table records none (see `CreatePlainViewPlan`).
+    match &p.search_path {
+        Some(path) => store_view_search_path(engine, txn, &p.name, path, &p.definition_sql)?,
+        None => {
+            delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
+        },
+    }
     Ok(ExecutionResult::ViewCreated)
+}
+
+/// Record the search path plain view `name`, whose body is `definition`, was made under, temporary
+/// schemas left out, with the body it was made for. Every view made from now on has a row, the
+/// default path too, which tells it from one an earlier release made.
+fn store_view_search_path(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    search_path: &[String],
+    definition: &str,
+) -> Result<(), Error> {
+    let mut schemas: Vec<&str> = search_path
+        .iter()
+        .map(String::as_str)
+        .filter(|schema| !temp_schemas::is_temporary(engine, schema))
+        .collect();
+    if schemas.is_empty() {
+        schemas.push(nusadb_core::PUBLIC_SCHEMA);
+    }
+    // A schema name may hold a comma; quote each one as an identifier.
+    let joined = schemas
+        .iter()
+        .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    store_view_def(
+        engine,
+        txn,
+        VIEW_PATH_CATALOG,
+        name,
+        &format!("{joined}\u{0}{definition}"),
+    )
 }
 
 /// `REFRESH MATERIALIZED VIEW name`: re-execute the view's stored definition and replace its
@@ -7958,6 +8044,8 @@ fn drop_view(
         delete_view_def(engine, txn, VIEW_COLUMNS_CATALOG, &p.name)?;
         // Forget any `WITH CHECK OPTION` flag (no-op if the view had none).
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
+        // Forget the search path it was made under (no-op for one made without a record).
+        delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
         comment::forget(engine, txn, &comment::view_key(&p.name))?;
     }
     if removed && let Some(object) = owner_key {

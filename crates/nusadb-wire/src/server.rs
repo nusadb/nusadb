@@ -6264,6 +6264,15 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::lookup_view_check_option(self.engine, self.txn, name)
     }
 
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, nusadb_sql::Error> {
+        // The path the view was made under, which its body resolves through.
+        nusadb_sql::lookup_view_search_path(self.engine, self.txn, key, definition)
+    }
+
     fn any_inheritance(&self) -> Result<bool, nusadb_sql::Error> {
         // Whether any table inherits from another — the cheap gate for parent→descendant expansion.
         nusadb_sql::inheritance_any(self.engine, self.txn)

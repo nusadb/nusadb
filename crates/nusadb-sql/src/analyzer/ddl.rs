@@ -403,6 +403,7 @@ fn create_table_scope(ct: &ast::CreateTable) -> Vec<ScopedColumn> {
     ct.columns
         .iter()
         .map(|c| ScopedColumn {
+            table: None,
             qualifier: ct.name.clone(),
             def: ColumnDef {
                 name: c.name.clone(),
@@ -627,6 +628,7 @@ fn resolve_column_defaults(
         .iter()
         .filter(|c| c.generated.is_none())
         .map(|c| ScopedColumn {
+            table: None,
             qualifier: ct.name.clone(),
             def: ColumnDef {
                 name: c.name.clone(),

@@ -1503,6 +1503,10 @@ pub struct CreatePlainViewPlan {
     pub columns: Vec<String>,
     /// `WITH CHECK OPTION` — persisted so a write through this view is checked against its `WHERE`.
     pub check_option: bool,
+    /// The search path the body was analyzed under, recorded so the view reads the same relations
+    /// wherever it is read; `None` when the body read a temporary table, which leaves the view to
+    /// resolve through its reader's path as views of earlier releases do.
+    pub search_path: Option<Vec<String>>,
 }
 
 /// A resolved `PRIMARY KEY` / `UNIQUE` constraint to declare at `CREATE TABLE`.

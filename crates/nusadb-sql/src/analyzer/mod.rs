@@ -49,6 +49,7 @@ mod expr;
 mod select;
 mod typecheck;
 mod via_parent;
+mod view_path;
 mod window;
 use ddl::*;
 use dml::*;
@@ -215,6 +216,20 @@ pub trait Catalog {
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         let _ = name;
         Ok(false)
+    }
+
+    /// The search path the plain view `key`, whose stored body is `definition`, was made under,
+    /// which its body's unqualified names resolve through wherever it is read; `None` for a view
+    /// made without one recorded (by an earlier release, or over a temporary table), or whose body
+    /// an earlier release replaced since, whose body resolves through the reader's path. Default
+    /// `None`; the production adapter reads the view search-path catalog.
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let _ = (key, definition);
+        Ok(None)
     }
 
     /// The definition of a SQL scalar function named `name`, or `None` if no such function exists.
@@ -1530,6 +1545,13 @@ fn analyze_create_materialized_view(
                 found: cv.columns.len(),
             });
         }
+        // The body's names are bound to what they resolved to now, unless one resolved to a
+        // temporary table, which no other session sees and which goes with this one.
+        let temp = catalog.temp_schema();
+        let reads_temporary = resolved
+            .tables
+            .iter()
+            .any(|t| temp.as_deref() == Some(t.table.schema.as_str()));
         return Ok(LogicalPlan::CreateView(CreatePlainViewPlan {
             name: cv.name,
             schema: cv
@@ -1540,6 +1562,7 @@ fn analyze_create_materialized_view(
             definition_sql: cv.definition_sql,
             columns: cv.columns,
             check_option: cv.check_option,
+            search_path: (!reads_temporary).then(|| catalog.search_path()),
         }));
     }
     let mut columns: Vec<(String, ColumnType)> = body
@@ -2654,6 +2677,84 @@ pub(crate) struct ScopedColumn {
     /// leaves out a column ranked `None`. Every column ranks [`IN_SCOPE_ORDER`] except those of a
     /// write's target reached through a parent, whose whole row is the parent's.
     whole_row_rank: Option<usize>,
+    /// The table the column is a column of, for a base table's column in a `SELECT` scope; `None`
+    /// for a derived column (CTE, view, subquery, projection). What [`recording_reads`] records.
+    table: Option<nusadb_core::TableId>,
+}
+
+/// What a stored definition's own text reads, as its analysis resolves it (see
+/// [`recording_reads`]).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DefinitionReads {
+    /// The tables it reads, by id.
+    pub tables: std::collections::HashSet<nusadb_core::TableId>,
+    /// The plain views it reads, by catalog key.
+    pub views: std::collections::HashSet<String>,
+    /// The columns of those tables it reads, by table id and name: named, taken by `*` or a whole
+    /// row, or compared by a `USING` / `NATURAL` join.
+    pub columns: std::collections::HashSet<(nusadb_core::TableId, String)>,
+}
+
+thread_local! {
+    /// What the definition being analyzed under [`recording_reads`] reads so far.
+    static DEFINITION_READS: std::cell::RefCell<Option<DefinitionReads>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many views are being inlined into it: what their bodies read is theirs, not its own.
+    static READS_PAUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `analyze` (the analysis of a stored definition) recording what the definition's own text
+/// reads: the tables and plain views it names, and the columns of the tables. What a view it reads
+/// reads is that view's, and is not recorded.
+pub(crate) fn recording_reads<T>(analyze: impl FnOnce() -> T) -> (T, DefinitionReads) {
+    let outer = DEFINITION_READS.with(|r| r.replace(Some(DefinitionReads::default())));
+    let paused = READS_PAUSED.with(|p| p.replace(0));
+    let result = analyze();
+    READS_PAUSED.with(|p| p.set(paused));
+    let reads = DEFINITION_READS
+        .with(|r| r.replace(outer))
+        .unwrap_or_default();
+    (result, reads)
+}
+
+/// Add to what the definition being recorded reads, unless a view's body is being inlined.
+fn note_read(note: impl FnOnce(&mut DefinitionReads)) {
+    if READS_PAUSED.with(std::cell::Cell::get) != 0 {
+        return;
+    }
+    DEFINITION_READS.with(|r| {
+        if let Some(reads) = r.borrow_mut().as_mut() {
+            note(reads);
+        }
+    });
+}
+
+/// Note that the definition being recorded reads `col`.
+fn note_column_read(col: &ScopedColumn) {
+    if let Some(table) = col.table {
+        note_read(|reads| {
+            reads.columns.insert((table, col.def.name.clone()));
+        });
+    }
+}
+
+/// Note that the definition being recorded reads the plain view `key`, and stop recording until
+/// the returned guard drops: what the view's body reads is the view's.
+pub(super) fn inlining_view(key: &str) -> PausedReads {
+    note_read(|reads| {
+        reads.views.insert(key.to_owned());
+    });
+    READS_PAUSED.with(|p| p.set(p.get() + 1));
+    PausedReads
+}
+
+/// Resumes the recording [`inlining_view`] paused.
+pub(super) struct PausedReads;
+
+impl Drop for PausedReads {
+    fn drop(&mut self) {
+        READS_PAUSED.with(|p| p.set(p.get().saturating_sub(1)));
+    }
 }
 
 /// The [`ScopedColumn::whole_row_rank`] of a column a whole-row reference takes in scope order.
@@ -2681,6 +2782,7 @@ fn whole_row_columns(
                 col.def.name, col.qualifier
             )));
         }
+        note_column_read(col);
         columns.push((rank, ordinal, col));
     }
     columns.sort_by_key(|&(rank, ..)| rank);
@@ -2711,6 +2813,9 @@ pub(crate) fn base_scope(
     } else {
         vec![true; table.columns.len()]
     };
+    note_read(|reads| {
+        reads.tables.insert(table.id);
+    });
     let mut out = Vec::with_capacity(table.columns.len());
     for (def, select_granted) in table.columns.iter().zip(select_grants) {
         let composite_type =
@@ -2730,6 +2835,7 @@ pub(crate) fn base_scope(
             enum_type,
             select_granted,
             whole_row_rank: IN_SCOPE_ORDER,
+            table: Some(table.id),
         });
     }
     Ok(out)
@@ -2783,6 +2889,7 @@ pub(crate) fn scope_of_aliased(table: &TableSchema, qualifier: &str) -> Vec<Scop
         .columns
         .iter()
         .map(|def| ScopedColumn {
+            table: None,
             qualifier: qualifier.to_owned(),
             def: def.clone(),
             qualified_only: false,
@@ -2905,6 +3012,7 @@ fn resolve_scoped(
         // (the declared length is catalog metadata only), but the integer widths are kept so a
         // `BIGINT` column is not falsely bounded at int4 and a `SMALLINT`/`INT` column enforces its
         // range in arithmetic.
+        note_column_read(col);
         found = Some((index, expr_type(col.def.ty)));
     }
     found.ok_or_else(|| Error::ColumnNotFound {

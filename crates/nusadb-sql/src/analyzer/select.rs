@@ -1226,6 +1226,7 @@ pub(super) fn single_table_scope(table: &TableSchema) -> Vec<ScopedColumn> {
         .columns
         .iter()
         .map(|def| ScopedColumn {
+            table: None,
             qualifier: table.name.clone(),
             def: def.clone(),
             qualified_only: false,
@@ -1446,6 +1447,7 @@ fn join_equality_predicate(
         // The join compares both copies and its output merges them, so each side is read.
         let right_scoped = scope.get(left_width + right_pos);
         for side in std::iter::once(left_col).chain(right_scoped) {
+            super::note_column_read(side);
             if !side.select_granted {
                 return Err(Error::PermissionDenied(format!(
                     "SELECT on column `{name}` of table `{}`",
@@ -1661,6 +1663,7 @@ pub(super) fn analyze_set_operation(
     let scope: Vec<ScopedColumn> = cols
         .iter()
         .map(|(name, ty)| ScopedColumn {
+            table: None,
             qualifier: String::new(),
             def: ColumnDef {
                 name: name.clone(),
@@ -1924,11 +1927,21 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
     }
     VIEWS_INLINING.with(|views| views.borrow_mut().push(name.to_owned()));
     let _inlining = InliningView;
+    let _own_reads = super::inlining_view(name);
     // The body means what it meant at `CREATE VIEW`: a relation the querying statement declares is
     // not in its scope.
     let no_query_names = push_visible_ctes(&[]);
+    // A view made with its search path recorded resolves through that path, whoever reads it; one
+    // made without (by an earlier release) resolves through the reader's, as it always did.
+    let bound_path = catalog.lookup_view_search_path(name, &sql)?;
     let result = match crate::parse(&sql) {
-        Ok(ast::Statement::Select(sel)) => analyze_select(sel, catalog.catalog_for_stored_sql()),
+        Ok(ast::Statement::Select(sel)) => match bound_path {
+            Some(path) => analyze_select(
+                sel,
+                &super::view_path::ViewPath::new(catalog.catalog_for_stored_sql(), path),
+            ),
+            None => analyze_select(sel, catalog.catalog_for_stored_sql()),
+        },
         Ok(_) => Err(Error::Internal(format!(
             "view `{name}` definition is not a SELECT"
         ))),
@@ -2093,6 +2106,7 @@ fn analyze_select_scoped(
         .iter()
         .cloned()
         .chain(windows.iter().enumerate().map(|(i, w)| ScopedColumn {
+            table: None,
             qualifier: String::new(),
             def: ColumnDef {
                 name: window_col_name(i),
@@ -3345,6 +3359,14 @@ impl Catalog for CteCatalog<'_> {
 
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         self.inner.lookup_view_check_option(name)
+    }
+
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        self.inner.lookup_view_search_path(key, definition)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<super::FunctionDef>, Error> {

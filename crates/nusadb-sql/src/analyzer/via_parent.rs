@@ -128,6 +128,13 @@ impl Catalog for ViaParent<'_> {
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         self.inner.lookup_view_check_option(name)
     }
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        self.inner.lookup_view_search_path(key, definition)
+    }
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function(name)
     }

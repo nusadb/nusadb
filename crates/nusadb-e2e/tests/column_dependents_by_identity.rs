@@ -82,7 +82,7 @@ async fn dependents_are_found_through_every_way_of_reading_the_table() {
         "INSERT INTO t VALUES (1, 20)",
         // Qualified: reads app.t.
         "CREATE VIEW vq AS SELECT b FROM app.t",
-        // In schema app, unqualified: resolves through app first.
+        // In schema app, unqualified: resolves through the creator's search path, so public.t.
         "CREATE VIEW app.va AS SELECT b FROM t",
         // In public, unqualified: public.t.
         "CREATE VIEW vp AS SELECT b FROM t",
@@ -106,13 +106,13 @@ async fn dependents_are_found_through_every_way_of_reading_the_table() {
     // Without CASCADE each table's column is refused for, naming one of its own dependents.
     refused(root, "ALTER TABLE app.t DROP COLUMN b", "2BP01").await;
     refused(root, "ALTER TABLE t DROP COLUMN b", "2BP01").await;
-    // With CASCADE, app.t's column takes vq, app.va, vv, ma, mq and the policy pa: nothing of
+    // With CASCADE, app.t's column takes vq, vv, ma, mq and the policy pa: nothing of
     // public.t's.
     ok(root, "ALTER TABLE app.t DROP COLUMN b CASCADE").await;
-    for gone in ["vq", "app.va", "vv", "ma", "mq"] {
+    for gone in ["vq", "vv", "ma", "mq"] {
         refused(root, &format!("SELECT * FROM {gone}"), "42P01").await;
     }
-    for kept in ["vp", "vpp", "mp"] {
+    for kept in ["vp", "vpp", "mp", "app.va"] {
         assert_eq!(
             one(root, &format!("SELECT b FROM {kept}")).await,
             "20",
@@ -122,7 +122,7 @@ async fn dependents_are_found_through_every_way_of_reading_the_table() {
     refused(root, "DROP POLICY pa ON u", "42704").await;
     // Then public.t's column takes the rest.
     ok(root, "ALTER TABLE t DROP COLUMN b CASCADE").await;
-    for gone in ["vp", "vpp", "mp"] {
+    for gone in ["vp", "vpp", "mp", "app.va"] {
         refused(root, &format!("SELECT * FROM {gone}"), "42P01").await;
     }
     refused(root, "DROP POLICY pp ON u", "42704").await;

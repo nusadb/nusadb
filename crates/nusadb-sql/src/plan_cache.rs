@@ -383,6 +383,15 @@ impl Catalog for RecordingCatalog<'_> {
         // sets `saw_view` and makes the plan non-cacheable.
         self.inner.lookup_view_check_option(name)
     }
+
+    fn lookup_view_search_path(
+        &self,
+        key: &str,
+        definition: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        // Delegation is enough, as for the check option: a view read made the plan non-cacheable.
+        self.inner.lookup_view_search_path(key, definition)
+    }
     fn lookup_composite(
         &self,
         name: &str,

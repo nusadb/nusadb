@@ -9,10 +9,17 @@
 //! rollback undoes all of it.
 //!
 //! An object outside the table needs the column only when it reads this table: a definition that
-//! names a same-named table of another schema does not. A materialized view reads the relations
-//! recorded for it when it was created; a view, a policy, a trigger or a routine keeps only its
+//! names a same-named table of another schema does not. A view resolves its text through the
+//! search path recorded when it was made (the default path for a view an earlier release made,
+//! which recorded none, as a session on the default path reads it); a materialized view reads the
+//! relations recorded for it when it was created; a policy, a trigger or a routine keeps only its
 //! text, whose names are resolved the way the engine resolves them when the text runs, an
 //! unqualified name through the schema the definition belongs to and then the default schema.
+//!
+//! Whether a view or a materialized view that reads the table reads the column is told by analyzing
+//! its text the way the engine reads it and recording the columns it resolves, each to the relation
+//! that owns it: a column of another relation of the same name, read through an alias or a join,
+//! decides nothing by its spelling.
 #![allow(clippy::wildcard_imports)]
 
 use super::*;
@@ -59,8 +66,8 @@ struct Definition {
     /// is gone is nothing another definition can read.
     identity: Option<Relation>,
     def: String,
-    /// The schemas an unqualified name in the text resolves through, before the default schema:
-    /// a view's own, a materialized view's recorded search path.
+    /// The schemas an unqualified name in the text resolves through: the search path recorded
+    /// when it was made, or the default one for a view an earlier release made.
     path: Vec<String>,
     /// For a materialized view, the relations recorded for it when it was created.
     bound: Option<matview_tables::Bindings>,
@@ -83,7 +90,10 @@ impl Resolver<'_> {
         }
         let public = nusadb_core::PUBLIC_SCHEMA.to_owned();
         let mut found = None;
-        for schema in path.iter().chain(std::iter::once(&public)) {
+        for schema in path
+            .iter()
+            .chain((!path.contains(&public)).then_some(&public))
+        {
             if let Some(table) = self.engine.lookup_table_as_of_in(self.txn, schema, name)? {
                 found = Some(Relation::Table(table.id));
                 break;
@@ -117,6 +127,10 @@ impl Resolver<'_> {
         schema: &str,
         name: &str,
     ) -> Result<bool, Error> {
+        // A text that does not spell the name anywhere reads nothing of it.
+        if !def.to_lowercase().contains(&name.to_lowercase()) {
+            return Ok(false);
+        }
         let (qualified, unqualified) = super::ddl::sql_mentions_table(def, schema, name);
         if qualified {
             return Ok(true);
@@ -146,48 +160,82 @@ impl Resolver<'_> {
     }
 }
 
-/// Every view and materialized view, with what it reads.
-fn definitions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Definition>, Error> {
-    let mut out = Vec::new();
-    for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
-        let mut row = row.into_iter();
-        let (Some(key), Some(def)) = (row.next(), row.next()) else {
-            continue;
-        };
-        let (written, name) = crate::analyzer::split_qualified(&key);
-        let schema = super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, &key)?
-            .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
-        out.push(Definition {
-            kind: "view",
-            identity: Some(Relation::View(key.clone())),
-            schema: schema.clone(),
-            name: name.to_owned(),
-            key,
-            def,
-            path: vec![schema],
-            bound: None,
-        });
+/// Every view and materialized view whose text can reach the relation `name`, with what it reads:
+/// the ones whose text spells the name, then the ones whose text spells one of those, and so on. A
+/// definition whose text spells none of them reads none of them, so it is not loaded further.
+fn definitions(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Vec<Definition>, Error> {
+    // (is a view, catalog key, bare name, text, text in lower case)
+    let mut texts: Vec<(bool, String, String, String, String)> = Vec::new();
+    for (is_view, catalog) in [(true, VIEW_CATALOG), (false, MATVIEW_CATALOG)] {
+        for row in super::ddl::scan_text_catalog(engine, txn, catalog, &[2])? {
+            let mut row = row.into_iter();
+            let (Some(key), Some(def)) = (row.next(), row.next()) else {
+                continue;
+            };
+            let bare = crate::analyzer::split_qualified(&key).1.to_owned();
+            let lower = def.to_lowercase();
+            texts.push((is_view, key, bare, def, lower));
+        }
     }
-    for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])? {
-        let mut row = row.into_iter();
-        let (Some(name), Some(def)) = (row.next(), row.next()) else {
-            continue;
-        };
-        let table = engine.lookup_table_as_of(txn, &name)?;
-        let bound = match &table {
-            Some(table) => matview_tables::load(engine, txn, table.id)?,
-            None => None,
-        };
-        out.push(Definition {
-            kind: "materialized view",
-            identity: table.map(|table| Relation::Table(table.id)),
-            schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
-            path: super::matview_search_path(engine, txn, &name)?,
-            key: name.clone(),
-            name,
-            def,
-            bound,
-        });
+    let mut spelled: Vec<String> = vec![name.to_lowercase()];
+    let mut reached = vec![false; texts.len()];
+    loop {
+        let mut grew = false;
+        for ((_, _, bare, _, lower), reached) in texts.iter().zip(reached.iter_mut()) {
+            if !*reached && spelled.iter().any(|name| lower.contains(name.as_str())) {
+                *reached = true;
+                spelled.push(bare.to_lowercase());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for ((is_view, key, name, def, _), _) in texts.into_iter().zip(reached).filter(|(_, r)| *r) {
+        if is_view {
+            let written = crate::analyzer::split_qualified(&key).0.map(str::to_owned);
+            let schema =
+                super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, &key)?
+                    .unwrap_or_else(|| {
+                        written.unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
+                    });
+            // How the engine reads the view: through the path it was made under, or, for one an
+            // earlier release made, through the reader's path, here the default one.
+            let path = super::lookup_view_search_path(engine, txn, &key, &def)?
+                .unwrap_or_else(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]);
+            out.push(Definition {
+                kind: "view",
+                identity: Some(Relation::View(key.clone())),
+                schema,
+                name,
+                key,
+                def,
+                path,
+                bound: None,
+            });
+        } else {
+            let table = engine.lookup_table_as_of(txn, &key)?;
+            let bound = match &table {
+                Some(table) => matview_tables::load(engine, txn, table.id)?,
+                None => None,
+            };
+            out.push(Definition {
+                kind: "materialized view",
+                identity: table.map(|table| Relation::Table(table.id)),
+                schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+                path: super::matview_search_path(engine, txn, &key)?,
+                name,
+                key,
+                def,
+                bound,
+            });
+        }
     }
     Ok(out)
 }
@@ -218,7 +266,7 @@ fn sql_dependents(
     txn: TxnId,
     purpose: Purpose,
 ) -> Result<Vec<SqlDependent>, Error> {
-    let definitions = definitions(engine, txn)?;
+    let definitions = definitions(engine, txn, &table.name)?;
     let mut resolver = Resolver {
         engine,
         txn,
@@ -256,23 +304,24 @@ fn sql_dependents(
         }
     }
     let mut out: Vec<SqlDependent> = Vec::new();
-    for definition in &definitions {
+    for (i, definition) in definitions.iter().enumerate() {
+        if !reaches.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let names_column = crate::parser::sql_references_column(&definition.def, column);
-        let direct = resolver.reads(definition, &target, &table.schema, &table.name)?;
-        let needs = (names_column
-            && (direct
-                || reads_target_or_reaching(
-                    &mut resolver,
-                    &definition.def,
-                    &definition.path,
-                    Some(definition),
-                    table,
-                    &definitions,
-                    &reaches,
-                )?))
-            || (purpose == Purpose::Drop
-                && direct
-                && crate::parser::sql_reads_all_columns(&definition.def));
+        let reads_all = crate::parser::sql_reads_all_columns(&definition.def);
+        // A text that neither spells the column nor takes every column reads none of it.
+        if !names_column && !reads_all {
+            continue;
+        }
+        // Its own text reads the column of this table, resolved as the engine resolves it; a text
+        // that no longer analyzes is judged by its text, as far as that can tell.
+        let needs = if let Some(reads) = analyzed_reads(definition, engine, txn) {
+            reads.columns.contains(&(table.id, column.to_owned()))
+        } else {
+            let direct = resolver.reads(definition, &target, &table.schema, &table.name)?;
+            names_column || (purpose == Purpose::Drop && direct && reads_all)
+        };
         if needs {
             out.push(SqlDependent {
                 kind: definition.kind,
@@ -296,6 +345,33 @@ fn sql_dependents(
         &mut out,
     )?;
     Ok(out)
+}
+
+/// What `definition`'s own text reads, as the engine resolves it (see the module documentation),
+/// or `None` when its text no longer analyzes.
+fn analyzed_reads(
+    definition: &Definition,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Option<crate::analyzer::DefinitionReads> {
+    // Analyzed for what it reads, never run: as the superuser, so no privilege or policy of the
+    // role altering the table changes what the text is found to read.
+    let catalog = ExecCatalog::for_stored_definition(
+        engine,
+        txn,
+        crate::BOOTSTRAP_SUPERUSER.to_owned(),
+        definition.path.clone(),
+    );
+    let catalog = match &definition.bound {
+        Some(bound) => catalog.reading(bound.clone()),
+        None => catalog,
+    };
+    let (analyzed, reads) = crate::analyzer::recording_reads(|| {
+        session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+            crate::analyze(crate::parse(&definition.def)?, &catalog).map(drop)
+        })
+    });
+    analyzed.ok().map(|()| reads)
 }
 
 /// Add to `out` every definition that reads one already in `out`, until none is left: a view over

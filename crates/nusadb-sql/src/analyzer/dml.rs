@@ -372,6 +372,7 @@ fn resolve_conflict_target(
 fn upsert_scope(table: &TableSchema) -> Vec<ScopedColumn> {
     let mut scope = single_table_scope(table);
     scope.extend(table.columns.iter().map(|def| ScopedColumn {
+        table: None,
         qualifier: "excluded".to_owned(),
         def: def.clone(),
         qualified_only: true,
@@ -1266,6 +1267,7 @@ fn aux_scope(table: &TableSchema, qualifier: &str, readable: &[bool]) -> Vec<Sco
         .iter()
         .zip(readable)
         .map(|(def, &select_granted)| ScopedColumn {
+            table: None,
             qualifier: qualifier.to_owned(),
             def: def.clone(),
             qualified_only: false,

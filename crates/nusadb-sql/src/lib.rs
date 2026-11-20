@@ -78,7 +78,7 @@ pub use executor::{
     inheritance_partition_fingerprint, is_cursor_plan, is_prepare_plan, lookup_composite,
     lookup_composite_column, lookup_enum, lookup_enum_column, lookup_function_definition,
     lookup_policies_for, lookup_view_check_option, lookup_view_columns, lookup_view_definition,
-    maintenance_work_mem, note_legacy_char_indexes, note_legacy_sequences,
+    lookup_view_search_path, maintenance_work_mem, note_legacy_char_indexes, note_legacy_sequences,
     note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem, partition_key_columns,
     partitions_to_prune, pin_statement_timezone, pin_transaction_start,
     purge_dead_temporary_schemas, purge_schema_catalogs, reindex_each_table, reindex_in_block,
