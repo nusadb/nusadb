@@ -215,6 +215,35 @@ pub(crate) fn is_script(body: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("begin"))
 }
 
+/// How many routine bodies [`parse_script_once`] keeps parsed on one thread before it starts over.
+const PARSED_SCRIPTS_KEPT: usize = 64;
+
+thread_local! {
+    /// The routine bodies parsed on this thread, by their text (see [`parse_script_once`]).
+    static PARSED_SCRIPTS: std::cell::RefCell<
+        std::collections::HashMap<String, std::rc::Rc<ScriptBlock>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// [`parse_script`], once per body text on this thread: a function called for every row of a
+/// statement is parsed, and its nesting checked, at its first call, not at each one. The text is
+/// the whole key, so a routine replaced with another body is parsed afresh; what a parse yields
+/// depends on nothing but the text, and a refused body is never kept.
+pub(crate) fn parse_script_once(sql: &str) -> Result<std::rc::Rc<ScriptBlock>, Error> {
+    if let Some(block) = PARSED_SCRIPTS.with(|parsed| parsed.borrow().get(sql).cloned()) {
+        return Ok(block);
+    }
+    let block = std::rc::Rc::new(parse_script(sql)?);
+    PARSED_SCRIPTS.with(|parsed| {
+        let mut parsed = parsed.borrow_mut();
+        if parsed.len() >= PARSED_SCRIPTS_KEPT {
+            parsed.clear();
+        }
+        parsed.insert(sql.to_owned(), std::rc::Rc::clone(&block));
+    });
+    Ok(block)
+}
+
 /// Parse a NusaScript `BEGIN <statements> [EXCEPTION ...] END` block.
 pub(crate) fn parse_script(sql: &str) -> Result<ScriptBlock, Error> {
     crate::stack::with_statement_stack(|| parse_script_on_stack(sql))

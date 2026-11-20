@@ -54,7 +54,7 @@ use expr::*;
 use query::*;
 pub(crate) use script::{
     RaiseLevel, RaiseOption, RaiseSpec, RaiseText, ScriptBlock, ScriptStmt, TriggerReturn,
-    is_script, parse_script,
+    is_script, parse_script, parse_script_once,
 };
 use select::*;
 

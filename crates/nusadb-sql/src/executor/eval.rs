@@ -135,7 +135,7 @@ fn invoke_nusa_function(
     // statement's execution on this thread. This evaluation is reached only from within that
     // execution (a function body runs in the same pinned context), so the engine reference is live.
     let engine: &dyn StorageEngine = unsafe { &*ctx.engine };
-    let block = crate::parser::parse_script(body)?;
+    let block = crate::parser::parse_script_once(body)?;
     super::script::run_function_block(
         &block,
         arg_values,

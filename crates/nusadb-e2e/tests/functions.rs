@@ -271,3 +271,31 @@ fn nusascript_function_is_created_stored_and_invoked() {
         .is_err()
     );
 }
+
+/// A function called once per row runs the body it has when called: a replaced body is seen at the
+/// next call, though a body is parsed once per thread rather than once per call.
+#[test]
+fn a_replaced_function_runs_its_new_body_for_every_row() {
+    let engine = BtreeEngine::new();
+    run(
+        &engine,
+        "CREATE FUNCTION twice(n INT) RETURNS INT LANGUAGE nusascript AS $$BEGIN RETURN n * 2; END$$",
+    );
+    run(&engine, "CREATE TABLE nums (n INT)");
+    run(
+        &engine,
+        "INSERT INTO nums SELECT g FROM generate_series(1, 100) AS g",
+    );
+    assert_eq!(
+        rows(run(&engine, "SELECT sum(twice(n)) FROM nums")),
+        vec![vec![Value::Int(10_100)]]
+    );
+    run(
+        &engine,
+        "CREATE OR REPLACE FUNCTION twice(n INT) RETURNS INT LANGUAGE nusascript AS $$BEGIN RETURN n * 3; END$$",
+    );
+    assert_eq!(
+        rows(run(&engine, "SELECT sum(twice(n)) FROM nums")),
+        vec![vec![Value::Int(15_150)]]
+    );
+}
