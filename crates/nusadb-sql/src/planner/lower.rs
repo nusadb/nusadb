@@ -228,6 +228,75 @@ pub fn plan_select(select: SelectPlan) -> PhysicalOperator {
     crate::stack::grow_if_short(|| plan_select_step(select))
 }
 
+/// Wrap `body` in the operators that compute a `WITH`'s recursive CTEs (to a fixpoint) and its CTEs
+/// run once (data-modifying ones, and read ones computed once), each bound to its synthetic table
+/// before what follows it runs. They are computed in the order the `WITH` declares them, so a CTE
+/// reads every one declared before it: one computed once over a recursive CTE runs after it, and a
+/// recursive CTE over one computed once after that one. Neighbours of one kind share an operator.
+fn wrap_computed_ctes(
+    body: PhysicalOperator,
+    recursive: Vec<RecursiveCteDef>,
+    once: Vec<ModifyingCteDef>,
+) -> PhysicalOperator {
+    enum Computed {
+        Recursive(PhysicalRecursiveCte),
+        Once(Box<PhysicalModifyingCte>),
+    }
+    let mut computed: Vec<(usize, Computed)> = recursive
+        .into_iter()
+        .map(|def| {
+            let cte = PhysicalRecursiveCte {
+                id: def.id,
+                base: Box::new(plan_select(*def.base)),
+                recursive: Box::new(plan_select(*def.recursive)),
+                union_all: def.union_all,
+            };
+            (def.at, Computed::Recursive(cte))
+        })
+        .chain(once.into_iter().map(|def| {
+            let cte = PhysicalModifyingCte {
+                id: def.id,
+                plan: plan(*def.plan),
+            };
+            (def.at, Computed::Once(Box::new(cte)))
+        }))
+        .collect();
+    computed.sort_by_key(|(at, _)| *at);
+    // From the last declared outwards, each run of one kind wraps what follows it.
+    let mut op = body;
+    while let Some((_, last)) = computed.pop() {
+        match last {
+            Computed::Recursive(cte) => {
+                let mut ctes = vec![cte];
+                while let Some((_, Computed::Recursive(_))) = computed.last() {
+                    if let Some((_, Computed::Recursive(cte))) = computed.pop() {
+                        ctes.push(cte);
+                    }
+                }
+                ctes.reverse();
+                op = PhysicalOperator::WithRecursive {
+                    ctes,
+                    body: Box::new(op),
+                };
+            },
+            Computed::Once(cte) => {
+                let mut ctes = vec![*cte];
+                while let Some((_, Computed::Once(_))) = computed.last() {
+                    if let Some((_, Computed::Once(cte))) = computed.pop() {
+                        ctes.push(*cte);
+                    }
+                }
+                ctes.reverse();
+                op = PhysicalOperator::WithModifying {
+                    ctes,
+                    body: Box::new(op),
+                };
+            },
+        }
+    }
+    op
+}
+
 /// [`plan_select`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
@@ -679,36 +748,7 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
             offset: select.offset.unwrap_or(0),
         };
     }
-    // `WITH RECURSIVE`: wrap the finished body so each CTE is materialized to a fixpoint and
-    // bound to its synthetic table before the body (which scans those tables) runs.
-    if !recursive_ctes.is_empty() {
-        op = PhysicalOperator::WithRecursive {
-            ctes: recursive_ctes
-                .into_iter()
-                .map(|def| PhysicalRecursiveCte {
-                    id: def.id,
-                    base: Box::new(plan_select(*def.base)),
-                    recursive: Box::new(plan_select(*def.recursive)),
-                    union_all: def.union_all,
-                })
-                .collect(),
-            body: Box::new(op),
-        };
-    }
-    // Data-modifying CTEs: wrap the body so each statement runs once and binds its
-    // RETURNING rows to the synthetic table before the body (which reads them) runs.
-    if !modifying_ctes.is_empty() {
-        op = PhysicalOperator::WithModifying {
-            ctes: modifying_ctes
-                .into_iter()
-                .map(|def| PhysicalModifyingCte {
-                    id: def.id,
-                    plan: plan(*def.plan),
-                })
-                .collect(),
-            body: Box::new(op),
-        };
-    }
+    op = wrap_computed_ctes(op, recursive_ctes, modifying_ctes);
     // `FOR UPDATE` / `FOR SHARE`: wrap the finished pipeline so the executor locks every
     // matched base row before producing output. Only set for the validated single-table shape.
     if let Some((mode, skip_locked, nowait)) = row_lock {

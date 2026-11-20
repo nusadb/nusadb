@@ -2793,7 +2793,7 @@ fn analyze_ctes(
             ast::CteBody::Modifying(stmt) => {
                 let (cte_resolved, def) = analyze_modifying_cte(cte, stmt, catalog)?;
                 resolved.push(cte_resolved);
-                modifying_defs.push(def);
+                modifying_defs.push(ModifyingCteDef { at, ..def });
                 continue;
             },
             ast::CteBody::Query(q) => q,
@@ -2805,7 +2805,7 @@ fn analyze_ctes(
             // The synthetic table id is keyed by the CTE's position among the recursive ones.
             let (cte_resolved, def) = analyze_recursive_cte(cte, recursive_defs.len(), catalog)?;
             resolved.push(cte_resolved);
-            recursive_defs.push(def);
+            recursive_defs.push(RecursiveCteDef { at, ..def });
             continue;
         }
         // A non-recursive CTE body is a plain SELECT or a set operation. The set-op
@@ -2848,6 +2848,7 @@ fn analyze_ctes(
             modifying_defs.push(ModifyingCteDef {
                 id: schema.id,
                 plan: Box::new(crate::planner::LogicalPlan::Select(Box::new(plan))),
+                at,
             });
             resolved.push(ResolvedCte {
                 name: cte.name.clone(),
@@ -2984,6 +2985,7 @@ fn analyze_modifying_cte(
     let def = ModifyingCteDef {
         id: schema.id,
         plan: Box::new(logical),
+        at: 0,
     };
     let resolved = ResolvedCte {
         name: cte.name.clone(),
@@ -3101,6 +3103,7 @@ fn analyze_recursive_cte(
         base: Box::new(base_plan),
         recursive: Box::new(recursive_plan),
         union_all: *all,
+        at: 0,
     };
     let resolved = ResolvedCte {
         name: cte.name.clone(),

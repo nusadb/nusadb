@@ -2056,6 +2056,9 @@ pub struct RecursiveCteDef {
     pub recursive: Box<SelectPlan>,
     /// `UNION ALL` (keep duplicates) vs `UNION` (distinct rows only).
     pub union_all: bool,
+    /// Its place among the CTEs of its `WITH`, which orders it among the ones computed before the
+    /// statement's body (see [`ModifyingCteDef::at`]).
+    pub at: usize,
 }
 
 /// A data-modifying CTE: `WITH x AS (INSERT/UPDATE … RETURNING …)`.
@@ -2069,6 +2072,9 @@ pub struct ModifyingCteDef {
     /// The data-modifying statement's logical plan (`LogicalPlan::Insert`/`Update`), planned and run
     /// once; its `RETURNING` rows form the relation.
     pub plan: Box<LogicalPlan>,
+    /// Its place among the CTEs of its `WITH`. The CTEs computed before the body, recursive ones and
+    /// ones run once, are computed in this order, so each can read the ones declared before it.
+    pub at: usize,
 }
 
 /// A base-table index, resolved for planning: its name plus the table-column ordinals or the key

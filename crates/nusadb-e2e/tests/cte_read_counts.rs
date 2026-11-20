@@ -258,3 +258,30 @@ async fn a_cte_computed_once_reads_the_same_columns_everywhere() {
         "12,4,4"
     );
 }
+
+/// A CTE computed once may read a recursive CTE declared before it: it is computed after it.
+#[tokio::test]
+async fn ctes_computed_before_the_query_run_in_the_order_they_are_declared() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    assert_eq!(
+        one(
+            root,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 50), \
+             u AS (SELECT n FROM t WHERE n % 7 = 0) \
+             SELECT count(*) || ',' || sum(a.n) FROM u AS a, u AS b",
+        )
+        .await,
+        "49,1372"
+    );
+    assert_eq!(
+        one(
+            root,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 50), \
+             u AS MATERIALIZED (SELECT n FROM t) \
+             SELECT (SELECT max(n) FROM u) || ',' || count(*) FROM u",
+        )
+        .await,
+        "50,50"
+    );
+}
