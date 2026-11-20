@@ -145,3 +145,40 @@ async fn a_view_an_earlier_release_made_is_read_and_judged_as_before() {
     ok(root, "ALTER TABLE app.t DROP COLUMN b").await;
     refused(root, "ALTER TABLE t DROP COLUMN b", "2BP01").await;
 }
+
+/// A view an earlier release made again, with the same text, after the server went back to it, has
+/// a new definition row: it is read through its reader's path, as that release made it to be, not
+/// through the path recorded for the view of the same name that came before.
+#[tokio::test]
+async fn a_view_an_earlier_release_made_again_is_read_as_it_made_it() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE t (a INT, b INT)",
+        "INSERT INTO t VALUES (1, 20)",
+        "CREATE TABLE app.t (a INT, b INT)",
+        "INSERT INTO app.t VALUES (1, 99)",
+        "SET search_path = app, public",
+        "CREATE VIEW public.v AS SELECT b FROM t",
+        "RESET search_path",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(one(root, "SELECT b FROM v").await, "99");
+    // What an earlier release leaves when it drops the view and makes it again with the same text:
+    // a new definition row, and the record of the view before it untouched.
+    for sql in [
+        "CREATE TABLE saved AS SELECT name, def FROM nusadb_views WHERE name = 'v'",
+        "DELETE FROM nusadb_views WHERE name = 'v'",
+        "INSERT INTO nusadb_views SELECT name, def FROM saved",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(one(root, "SELECT b FROM v").await, "20");
+    // Made again here, it is bound again.
+    ok(root, "SET search_path = app, public").await;
+    ok(root, "CREATE OR REPLACE VIEW public.v AS SELECT b FROM t").await;
+    ok(root, "RESET search_path").await;
+    assert_eq!(one(root, "SELECT b FROM v").await, "99");
+}

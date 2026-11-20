@@ -4418,9 +4418,10 @@ const VIEW_COLUMNS_CATALOG: &str = "nusadb_view_columns";
 const VIEW_CHECK_CATALOG: &str = "nusadb_view_check_options";
 
 /// Engine-scoped system catalog of the search path each plain view was made under, keyed by view:
-/// `(view key, schemas joined by commas, a NUL, the body it was made for)`, in the shape of
-/// [`VIEW_CATALOG`]. A view with no row was made by an earlier release, or over a temporary table,
-/// and resolves through its reader's path, as does one whose body is no longer the recorded one.
+/// `(view key, schemas joined by commas, a NUL, the place of the view's definition row, a NUL, the
+/// body it was made for)`, in the shape of [`VIEW_CATALOG`]. A view with no row was made by an
+/// earlier release, or over a temporary table, and resolves through its reader's path, as does one
+/// whose definition row is no longer the recorded one.
 const VIEW_PATH_CATALOG: &str = "nusadb_view_search_paths";
 
 /// `(name, def)` text schema of the view catalog tables.
@@ -4465,6 +4466,18 @@ fn store_view_def(
     name: &str,
     def_sql: &str,
 ) -> Result<(), Error> {
+    store_view_def_at(engine, txn, catalog, name, def_sql)?;
+    Ok(())
+}
+
+/// [`store_view_def`], returning where the row is.
+fn store_view_def_at(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    name: &str,
+    def_sql: &str,
+) -> Result<nusadb_core::engine::Tid, Error> {
     let cat = ensure_view_catalog(engine, txn, catalog)?;
     delete_view_def(engine, txn, catalog, name)?;
     let row = [
@@ -4472,8 +4485,7 @@ fn store_view_def(
         ast::Value::Text(def_sql.to_owned()),
     ];
     let bytes = row::encode(&row, &VIEW_CATALOG_SCHEMA)?;
-    engine.insert(txn, cat, &bytes)?;
-    Ok(())
+    Ok(engine.insert(txn, cat, &bytes)?)
 }
 
 /// Fetch a view's defining SQL from `catalog`, or `None` if it has none recorded.
@@ -4493,6 +4505,28 @@ fn load_view_def(
             && n == name
         {
             return Ok(Some(def.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Where a view's row in `catalog` is, or `None` if it has none.
+fn view_def_tid(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    name: &str,
+) -> Result<Option<nusadb_core::engine::Tid>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+        return Ok(None);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+        if let [ast::Value::Text(n), _] = row.as_slice()
+            && n == name
+        {
+            return Ok(Some(tid));
         }
     }
     Ok(None)
@@ -4930,14 +4964,28 @@ pub fn lookup_view_search_path(
     key: &str,
     definition: &str,
 ) -> Result<Option<Vec<String>>, Error> {
-    // The record names the body it was made for: a body an earlier release put in its place
-    // since (dropping and making the view again, or replacing it) is read as that release reads it.
-    Ok(
-        load_view_def(engine, txn, VIEW_PATH_CATALOG, key)?.and_then(|record| {
-            let (joined, made_for) = record.split_once('\u{0}')?;
-            (made_for == definition).then(|| crate::search_path_schemas(Some(joined)))
-        }),
-    )
+    // The record names the row of the view's definition it was made with, and its body: a view an
+    // earlier release made again since (dropping and making it, or replacing it) has another row,
+    // since the engine never gives a row's place to another, and is read as that release reads it.
+    let Some(record) = load_view_def(engine, txn, VIEW_PATH_CATALOG, key)? else {
+        return Ok(None);
+    };
+    let mut parts = record.splitn(3, '\u{0}');
+    let (Some(joined), Some(made_at), Some(made_for)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(None);
+    };
+    if made_for != definition {
+        return Ok(None);
+    }
+    let at = view_def_tid(engine, txn, VIEW_CATALOG, key)?;
+    Ok((at.map(tid_text).as_deref() == Some(made_at))
+        .then(|| crate::search_path_schemas(Some(joined))))
+}
+
+/// A row's place as the view search-path catalog records it.
+fn tid_text(tid: nusadb_core::engine::Tid) -> String {
+    format!("{}.{}", tid.page.0, tid.slot.0)
 }
 
 /// Production adapter: whether any table inherits from another (the cheap plan-cache gate). Used by
@@ -7554,7 +7602,7 @@ fn run_create_view(
             &ownership::view_object(&p.name),
         )?;
     }
-    store_view_def(engine, txn, VIEW_CATALOG, &p.name, &p.definition_sql)?;
+    let definition_at = store_view_def_at(engine, txn, VIEW_CATALOG, &p.name, &p.definition_sql)?;
     // Which schema the key is in, for a key the name alone cannot say it of.
     object_schema::record(engine, txn, object_schema::VIEW, &p.name, &p.schema)?;
     // Record (or, under OR REPLACE, clear) the explicit column-name list. Always remove the prior
@@ -7575,7 +7623,10 @@ fn run_create_view(
     // Record the search path the body was written under, so it reads the same relations whoever
     // reads it; a body over a temporary table records none (see `CreatePlainViewPlan`).
     match &p.search_path {
-        Some(path) => store_view_search_path(engine, txn, &p.name, path, &p.definition_sql)?,
+        Some(path) => {
+            let made = (definition_at, p.definition_sql.as_str());
+            store_view_search_path(engine, txn, &p.name, path, made)?;
+        },
         None => {
             delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
         },
@@ -7583,15 +7634,15 @@ fn run_create_view(
     Ok(ExecutionResult::ViewCreated)
 }
 
-/// Record the search path plain view `name`, whose body is `definition`, was made under, temporary
-/// schemas left out, with the body it was made for. Every view made from now on has a row, the
-/// default path too, which tells it from one an earlier release made.
+/// Record the search path plain view `name` was made under, temporary schemas left out, with the
+/// place and the text of the definition row it was made with (`made`). Every view made from now on
+/// has a row, the default path too, which tells it from one an earlier release made.
 fn store_view_search_path(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
     search_path: &[String],
-    definition: &str,
+    made: (nusadb_core::engine::Tid, &str),
 ) -> Result<(), Error> {
     let mut schemas: Vec<&str> = search_path
         .iter()
@@ -7607,13 +7658,10 @@ fn store_view_search_path(
         .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(",");
-    store_view_def(
-        engine,
-        txn,
-        VIEW_PATH_CATALOG,
-        name,
-        &format!("{joined}\u{0}{definition}"),
-    )
+    let (at, definition) = made;
+    let record = format!("{joined}\u{0}{}\u{0}{definition}", tid_text(at));
+    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
+    Ok(())
 }
 
 /// `REFRESH MATERIALIZED VIEW name`: re-execute the view's stored definition and replace its
