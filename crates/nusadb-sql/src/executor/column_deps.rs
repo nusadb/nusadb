@@ -197,6 +197,8 @@ fn definitions(
         }
     }
     let mut out = Vec::new();
+    // The search paths of the views, read once for all of them when any view is reached.
+    let mut view_paths = None;
     for ((is_view, key, name, def, _), _) in texts.into_iter().zip(reached).filter(|(_, r)| *r) {
         if is_view {
             let written = crate::analyzer::split_qualified(&key).0.map(str::to_owned);
@@ -207,7 +209,12 @@ fn definitions(
                     });
             // How the engine reads the view: through the path it was made under, or, for one an
             // earlier release made, through the reader's path, here the default one.
-            let path = super::lookup_view_search_path(engine, txn, &key, &def)?
+            if view_paths.is_none() {
+                view_paths = Some(super::view_search_paths(engine, txn)?);
+            }
+            let path = view_paths
+                .as_ref()
+                .and_then(|paths| paths.get(&key).cloned())
                 .unwrap_or_else(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]);
             out.push(Definition {
                 kind: "view",

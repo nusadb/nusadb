@@ -4970,9 +4970,7 @@ pub fn lookup_view_search_path(
     let Some(record) = load_view_def(engine, txn, VIEW_PATH_CATALOG, key)? else {
         return Ok(None);
     };
-    let mut parts = record.splitn(3, '\u{0}');
-    let (Some(joined), Some(made_at), Some(made_for)) = (parts.next(), parts.next(), parts.next())
-    else {
+    let Some((joined, made_at, made_for)) = split_path_record(&record) else {
         return Ok(None);
     };
     if made_for != definition {
@@ -4981,6 +4979,51 @@ pub fn lookup_view_search_path(
     let at = view_def_tid(engine, txn, VIEW_CATALOG, key)?;
     Ok((at.map(tid_text).as_deref() == Some(made_at))
         .then(|| crate::search_path_schemas(Some(joined))))
+}
+
+/// A view search-path record's parts: the schemas joined by commas, the place of the definition row
+/// it was made with, and that row's text.
+fn split_path_record(record: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = record.splitn(3, '\u{0}');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+/// [`lookup_view_search_path`] for every plain view at once, by view key, in one pass over the view
+/// catalog and one over the search-path catalog: the views with no record of their own are absent.
+pub(super) fn view_search_paths(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::collections::HashMap<String, Vec<String>>, Error> {
+    let mut out = std::collections::HashMap::new();
+    let (Some(views), Some(paths)) = (
+        engine.lookup_table_as_of(txn, VIEW_CATALOG)?,
+        engine.lookup_table_as_of(txn, VIEW_PATH_CATALOG)?,
+    ) else {
+        return Ok(out);
+    };
+    // Where each view's definition row is, and its text.
+    let mut rows = std::collections::HashMap::new();
+    let mut scan = engine.scan(txn, views.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(name), ast::Value::Text(def)] =
+            row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+        {
+            rows.insert(name.clone(), (tid_text(tid), def.clone()));
+        }
+    }
+    let mut scan = engine.scan(txn, paths.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(name), ast::Value::Text(record)] =
+            row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+            && let Some((joined, made_at, made_for)) = split_path_record(record)
+            && rows
+                .get(name)
+                .is_some_and(|(at, def)| at == made_at && def == made_for)
+        {
+            out.insert(name.clone(), crate::search_path_schemas(Some(joined)));
+        }
+    }
+    Ok(out)
 }
 
 /// A row's place as the view search-path catalog records it.
