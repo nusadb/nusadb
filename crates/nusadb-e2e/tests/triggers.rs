@@ -271,14 +271,15 @@ fn when_guard_skips_non_matching_rows() {
 fn a_when_guard_with_a_subquery_is_refused() {
     let engine = BtreeEngine::new();
     setup(&engine);
+    run(&engine, "CREATE TABLE seen (tag TEXT, n INT)");
     for when in [
-        "(SELECT count(*) FROM audit) > 0",
-        "EXISTS (SELECT 1 FROM audit)",
-        "new.val IN (SELECT n FROM audit)",
+        "(SELECT count(*) FROM seen) > 0",
+        "EXISTS (SELECT 1 FROM seen)",
+        "new.val IN (SELECT n FROM seen)",
     ] {
         let sql = format!(
             "CREATE TRIGGER guarded AFTER INSERT ON t FOR EACH ROW WHEN ({when}) \
-             INSERT INTO audit VALUES ('x', new.val)"
+             INSERT INTO seen VALUES ('x', new.val)"
         );
         let refused = analyze(parse(&sql).expect("parse"), &EngineCatalog(&engine))
             .expect_err("a subquery in WHEN");
@@ -288,7 +289,7 @@ fn a_when_guard_with_a_subquery_is_refused() {
     run(
         &engine,
         "CREATE TRIGGER plain AFTER INSERT ON t FOR EACH ROW WHEN (new.val > 0) \
-         INSERT INTO audit VALUES ('select from', new.val)",
+         INSERT INTO seen VALUES ('select from', new.val)",
     );
 }
 
