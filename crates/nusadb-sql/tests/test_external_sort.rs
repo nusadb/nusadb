@@ -107,3 +107,44 @@ fn external_sort_matches_in_memory_then_resets() {
 
     set_spill_config(None);
 }
+
+/// A sort that cuts thousands of runs merges them a level at a time, a bounded number at once, and
+/// still returns every row in order, rows of equal keys in the order they were read.
+#[test]
+fn a_sort_of_thousands_of_runs_merges_them_in_levels() {
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    exec(engine, &mut session, "CREATE TABLE big (id INT, grp INT)");
+    exec(
+        engine,
+        &mut session,
+        "INSERT INTO big SELECT g, (g * 7919) % 13 FROM generate_series(1, 6000) AS g",
+    );
+    let sql = "SELECT id, grp FROM big ORDER BY grp";
+    set_spill_config(None);
+    let baseline = ordered(engine, &mut session, sql);
+    assert_eq!(baseline.len(), 6000);
+    // About one row a run: six thousand runs, more than the square of what one merge takes.
+    let dir = std::env::temp_dir().join(format!("nusadb-sort-levels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    set_spill_config(Some(SpillConfig {
+        dir: dir.clone(),
+        threshold_bytes: 64,
+    }));
+    let spilled = ordered(engine, &mut session, sql);
+    // The rows go to disk: with nowhere to put them the sort fails.
+    set_spill_config(Some(SpillConfig {
+        dir: dir.join("missing"),
+        threshold_bytes: 64,
+    }));
+    let logical = analyze(parse(sql).unwrap(), &Cat(engine)).unwrap();
+    assert!(Session::new(engine).execute(plan(logical)).is_err());
+    set_spill_config(None);
+    assert_eq!(spilled, baseline);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "runs left on disk"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
