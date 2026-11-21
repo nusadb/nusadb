@@ -36,11 +36,11 @@ the database.
 | `--drain-timeout` | `30` | On Ctrl-C or SIGTERM (the signal `docker stop` and Kubernetes send), wait this long for in-flight connections to finish before aborting them, then exit cleanly. `0` waits indefinitely. |
 | `--mem-budget` | `0` | Total memory budget in bytes. `0` auto-detects on Linux as the smaller of host RAM and the cgroup limit, so a container limit is honoured; on other systems `0` means no budget. The budget derives the limits below. |
 | `--max-resident-bytes` | derived | Bound on each database's page cache: clean pages are evicted and changed pages spill past it, and an insert or update is refused only once what cannot leave memory reaches it (see [Table data](#table-data-a-page-cache-over-the-checkpoint-image)). Derived from the memory budget (floor 256 MiB); unlimited when no budget is known. |
-| `--work-mem` | `0` | Per-query memory for one sort, aggregate or join stage. Past it a stage spills (with `--spill-dir`) or fails with an error naming the limit. `0` is unlimited unless a budget derives a value. |
-| `--spill-dir` | none | Directory for transient spill files. Sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), window functions, set operations and hash joins over `--work-mem` stream to it instead of failing. Stale files from a crash are removed at start-up. |
+| `--work-mem` | `0` | Memory of one executor stage: a sort, an aggregate, a join's build side, a CTE's rows. Past it the stage spills to the spill directory, or, where it cannot, is refused with `53200` and a message naming the limit. `0` derives it from the budget, or uses 32 MiB when there is none. |
+| `--spill-dir` | `<data-dir>/tmp` | Directory for transient spill files, created at start-up readable by the server's user only. Sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once spill to it past `--work-mem`. Each statement removes its files when it ends, however it ends; files left by a crash are removed at the next start. |
 | `--maintenance-work-mem` | `0` | Bytes of index entries a `CREATE INDEX` buffers before flushing a sorted batch. `0` uses a built-in bound. |
 | `--statement-stack-size` | `0` | Bytes of stack each statement runs on; every thread that runs statements is started with it. A statement nesting or recursing deeper than it holds is refused with `54001` (stack depth limit exceeded). `0` uses 16 MiB; a value under 2 MiB is raised to 2 MiB. |
-| `--max-txn-write-bytes` | `0` | Ceiling on the uncommitted writes one transaction may buffer; past it the transaction fails with `XX000` instead of growing until the host kills the process. `0` derives 25% of the budget (floor 128 MiB). |
+| `--max-txn-write-bytes` | `0` | Ceiling on the uncommitted writes one transaction may buffer; past it the transaction fails with `53200` instead of growing until the host kills the process. `0` derives 25% of the budget (floor 128 MiB). |
 | `--copy-max-bytes` | derived | Ceiling on one `COPY ... FROM STDIN`. Derived as about 20% of the budget, capped at 1 GiB; `0` is unbounded. |
 | `--autoanalyze-interval` | `60` | Seconds between sweeps of the background worker that re-analyzes tables whose statistics went stale. `0` disables it. |
 | `--autoanalyze-scale` / `--autoanalyze-threshold` | `0.1` / `50` | A table is re-analyzed once its writes since the last analyze exceed `threshold + scale * rows`. |
@@ -139,7 +139,7 @@ entries awaiting purge (see below); once they reach it, the next insert or updat
 always completes) with an error that names the limit and the bytes held:
 
 ```text
-ERROR XX000: out of memory: the engine reached its resident-memory limit of 858993440 bytes
+ERROR 53200: out of memory: the engine reached its resident-memory limit of 858993440 bytes
 (859001088 bytes held by index entries); free rows (DELETE/TRUNCATE), drop indexes that are not
 needed, raise the limit, or use a larger host
 ```
@@ -198,8 +198,8 @@ The other three limits bound what a single client can do to the server:
 
 | Limit | Flag | Past it |
 | --- | --- | --- |
-| one executor stage (sort, aggregate, join) | `--work-mem` | spills to `--spill-dir` for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), window functions, set operations and hash joins; otherwise fails with a message naming the limit and the flag |
-| one transaction's uncommitted writes | `--max-txn-write-bytes` | the transaction fails with `XX000` |
+| one executor stage (sort, aggregate, join, CTE) | `--work-mem` | spills to the spill directory for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once; otherwise fails with `53200` and a message naming the limit and the flag |
+| one transaction's uncommitted writes | `--max-txn-write-bytes` | the transaction fails with `53200` |
 | one `COPY ... FROM STDIN` | `--copy-max-bytes` | the load is aborted; split it or raise the flag |
 
 A spilled sort, `DISTINCT` or `GROUP BY` streams its result to the client straight from the merge of
@@ -237,8 +237,16 @@ filter or a `LIMIT` over the cross join of two large inputs needs the memory of 
 lateral join over a table function holds the rows one call returns.
 
 On Linux all of these derive from `--mem-budget`, which auto-detects the host or container limit, so
-a container with a memory limit gets sensible ceilings with no flags. On other systems set
-`--mem-budget` (or the individual flags) explicitly; without it the derived limits are unlimited.
+a container with a memory limit gets sensible ceilings with no flags. On other systems with no
+budget, each executor stage keeps the default 32 MiB of work memory and spills to `<data-dir>/tmp`,
+and the other ceilings are unlimited unless their flags set them. There is no switch that turns
+spilling off; `--spill-dir` moves it, and `--work-mem` moves the point where it starts.
+
+A stage that spills holds a few times its work memory at its peak, not exactly the budget: the rows
+in memory carry their own bookkeeping, and a merge keeps a buffer per run. What does not spill is
+refused with `53200` past the work memory: the inner side of a nested-loop join, the result of a
+`UNION` (not `UNION ALL`) recursive CTE, and a subquery or derived table that has to be collected; a
+spill file the disk has no room for fails the statement with `53100`.
 
 ### CPU compatibility
 

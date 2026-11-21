@@ -2517,9 +2517,8 @@ unknown or deallocated name is `26000`; the wrong number of arguments is `42883`
 ### Cursors
 
 A cursor reads a result in pieces. Its rows are captured when the cursor is declared, so it pages
-through a stable snapshot. With a spill directory configured, a `SELECT` result larger than
-`work_mem` is kept on disk rather than in memory (a `UNION`, `INTERSECT` or `EXCEPT` result is still
-held in memory).
+through a stable snapshot. A `SELECT` result larger than `work_mem` is kept on disk rather than in
+memory (a `UNION`, `INTERSECT` or `EXCEPT` result is still held in memory).
 
 ```sql
 BEGIN;
@@ -3451,13 +3450,15 @@ on the message text.
 | `42P01` / `42P07` | undefined / duplicate table | |
 | `42P03` | duplicate cursor | `CLOSE` the open cursor, or pick another name |
 | `44000` | row violates a view's `WITH CHECK OPTION` | |
+| `53100` | disk full | a spill file the disk had no room for |
+| `53200` | out of memory | a stage past `work_mem` that cannot spill, a transaction past `--max-txn-write-bytes`, or the resident-memory limit; the message names the limit and the flag that raises it |
 | `53300` | too many connections | only with `--reject-excess-connections`; back off and retry |
 | `54000` | program limit exceeded | the request must get smaller |
 | `54001` | statement too complex | stack depth limit exceeded, or a statement, routine body or value nested past its bound |
 | `55P02` | parameter cannot be changed | `server_version` and the other read-only settings |
 | `57014` | query cancelled | `statement_timeout` or a client cancel |
 | `P0001` | raised by a procedure's own `RAISE` | a `RAISE` that names a condition reports that code instead, in whatever class it is |
-| `XX000` | internal error, or a memory ceiling was reached | the message names the limit and the flag that raises it |
+| `XX000` | internal error | |
 
 ---
 
@@ -3559,11 +3560,13 @@ connection.
 
 ### Memory budgets: spill or fail, never silently swap
 
-A sort, `DISTINCT`, `GROUP BY`, set operation or hash join whose input exceeds the work-memory
-budget streams the overflow to the spill directory when one is configured (`--spill-dir`, or
-automatically on a Linux host where the budget is detected), and a spilled sort, `DISTINCT` or
-`GROUP BY` streams its result back from there, so the result may be larger than the budget. Without
-a spill directory, a stage over `--work-mem` fails with an error naming the limit, the bytes
+A sort, `DISTINCT`, `GROUP BY`, `DISTINCT` aggregate, set operation, hash join, `UNION ALL`
+recursive CTE or CTE computed once whose input exceeds the work-memory budget streams the overflow
+to the spill directory (`--spill-dir`, by default `<data-dir>/tmp`), and a spilled sort, `DISTINCT`
+or `GROUP BY` streams its result back from there, so the result may be larger than the budget. The
+budget is 32 MiB unless `--work-mem` or the host's memory budget sets it. A stage that cannot
+spill, and every stage when the spill directory cannot be created, fails with `53200` past
+`--work-mem` and an error naming the limit, the bytes
 involved and how to raise it, and the server stays responsive. Window functions evaluate each
 partition in memory when it fits and from disk when it does not; over a partition larger than the
 budget only a `RANGE` / `GROUPS` frame with an offset, or an aggregate frame that has to hold its
