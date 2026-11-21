@@ -1514,15 +1514,54 @@ pub(super) fn session_work_mem() -> Option<usize> {
     super::session_ctx::setting("work_mem").and_then(|v| parse_work_mem(&v))
 }
 
-/// Estimated heap + inline bytes of one value: the enum's own size plus the heap a
-/// variable-length variant owns (text/JSON string bytes, array elements recursively).
+/// Estimated heap + inline bytes of one value: the enum's own size plus the heap every
+/// variable-length variant owns (the bytes of text, JSON, byte strings, full-text documents and
+/// queries, XML and enum labels; the elements of arrays, vectors and bit strings; the vertices of
+/// a path or polygon; the bounds of a range).
 pub(super) fn value_bytes(v: &ast::Value) -> usize {
-    std::mem::size_of::<ast::Value>()
-        + match v {
-            ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
-            ast::Value::Array(items) => items.iter().map(value_bytes).sum(),
-            _ => 0,
-        }
+    std::mem::size_of::<ast::Value>() + value_heap_bytes(v)
+}
+
+/// The heap one value owns beyond the enum's own size (see [`value_bytes`]). Every variant is
+/// named, so a new variable-length one cannot be left out of the estimate unseen.
+fn value_heap_bytes(v: &ast::Value) -> usize {
+    match v {
+        ast::Value::Text(s)
+        | ast::Value::Json(s)
+        | ast::Value::Tsvector(s)
+        | ast::Value::Tsquery(s)
+        | ast::Value::Xml(s)
+        | ast::Value::Enum { label: s, .. } => s.len(),
+        ast::Value::Bytes(b) => b.len(),
+        ast::Value::Bit(bits) => bits.len() * std::mem::size_of::<bool>(),
+        ast::Value::Vector(items) => items.len() * std::mem::size_of::<f32>(),
+        ast::Value::Array(items) => items.iter().map(value_bytes).sum(),
+        ast::Value::Range(range) => {
+            std::mem::size_of::<crate::range::RangeVal>()
+                + range.lower.as_ref().map_or(0, value_heap_bytes)
+                + range.upper.as_ref().map_or(0, value_heap_bytes)
+        },
+        ast::Value::Geometry(
+            crate::geometry::GeomVal::Path { points, .. }
+            | crate::geometry::GeomVal::Polygon { points },
+        ) => points.len() * std::mem::size_of::<(f64, f64)>(),
+        ast::Value::Geometry(_)
+        | ast::Value::Null
+        | ast::Value::Bool(_)
+        | ast::Value::Int(_)
+        | ast::Value::Float(_)
+        | ast::Value::Date(_)
+        | ast::Value::Time(_)
+        | ast::Value::Timestamp(_)
+        | ast::Value::TimestampTz(_)
+        | ast::Value::TimeTz(_)
+        | ast::Value::Uuid(_)
+        | ast::Value::Macaddr(_)
+        | ast::Value::Macaddr8(_)
+        | ast::Value::Inet(_)
+        | ast::Value::Numeric(_)
+        | ast::Value::Interval(_) => 0,
+    }
 }
 
 /// Estimated bytes one row occupies. Shared with the spill `MemBudget` so its per-row budget agrees
