@@ -2078,8 +2078,9 @@ fn execute_op_inner(
         },
         PhysicalOperator::Distinct { input } => {
             if let Some(cfg) = super::spill::spill_config() {
-                // Spill-to-disk: sort on all columns, emit one row per adjacent-equal run.
-                return collect_rows(&mut sort_based_distinct(input, &cfg, engine, txn)?);
+                // Spill-to-disk: an input past the work memory is sorted on all columns and one
+                // row per adjacent-equal run is emitted.
+                return collect_rows(sort_based_distinct(input, &cfg, engine, txn)?.as_mut());
             }
             let rows = execute_op(input, engine, txn)?;
             Ok(dedupe_rows(rows))
@@ -5476,10 +5477,11 @@ pub(super) fn group_keys_equal(a: &[ast::Value], b: &[ast::Value]) -> bool {
         })
 }
 
-/// Spilling `DISTINCT`: bound working memory to ~`threshold_bytes` by sorting the input on
-/// **all** output columns (external merge sort, [`spill_sort::sorted_input`]) and emitting the first
-/// row of each adjacent-equal run. Duplicates land next to each other after the sort, so a single
-/// trailing `prev` row suffices to deduplicate, never the whole input or output at once.
+/// `DISTINCT` within ~`threshold_bytes`: an input that fits is de-duplicated in memory
+/// ([`dedupe_rows`], first occurrence kept); a larger one is sorted on **all** output columns
+/// (external merge sort, [`spill_sort::sorted_rows`]) and the first row of each adjacent-equal run
+/// is emitted. Duplicates land next to each other after the sort, so a single trailing `prev` row
+/// suffices to deduplicate, never the whole input or output at once.
 ///
 /// The sort keys are synthesized `Column(i)` references for `i in 0..width`. Their `ty` is a
 /// sort-only placeholder: [`eval`](crate::executor::eval::eval) resolves a `Column` ref by indexing
@@ -5490,15 +5492,24 @@ pub(super) fn group_keys_equal(a: &[ast::Value], b: &[ast::Value]) -> bool {
 ///
 /// # Errors
 /// Propagates streaming, spill-file I/O, and key-evaluation errors.
-pub(super) fn sort_based_distinct(
-    input: &PhysicalOperator,
+pub(super) fn sort_based_distinct<'a>(
+    input: &'a PhysicalOperator,
     config: &super::spill::SpillConfig,
-    engine: &dyn StorageEngine,
+    engine: &'a dyn StorageEngine,
     txn: TxnId,
-) -> Result<SortedDistinct, Error> {
+) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
     use crate::planner::{OrderByKey, TypedExpr, TypedExprKind};
 
     let width = output_columns(input).len();
+    let child = super::stream::stream_op(input, engine, txn)?;
+    let mut rest = match super::stream::hold_within(child, config.threshold_bytes)? {
+        super::stream::Held::All(rows) => {
+            return Ok(Box::new(super::stream::Materialized(
+                dedupe_rows(rows).into_iter(),
+            )));
+        },
+        super::stream::Held::Overflow(rest) => rest,
+    };
     let keys: Vec<OrderByKey> = (0..width)
         .map(|i| OrderByKey {
             expr: TypedExpr {
@@ -5510,11 +5521,11 @@ pub(super) fn sort_based_distinct(
             nulls: ast::NullOrdering::Default,
         })
         .collect();
-    Ok(SortedDistinct {
-        sorted: super::spill_sort::sorted_input(input, &keys, config, engine, txn)?,
+    Ok(Box::new(SortedDistinct {
+        sorted: super::spill_sort::sorted_rows(rest.as_mut(), &keys, config)?,
         width,
         prev: None,
-    })
+    }))
 }
 
 /// The output of [`sort_based_distinct`]: each distinct row once, as the sorted input streams past.

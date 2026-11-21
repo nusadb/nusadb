@@ -36,11 +36,15 @@ use super::*;
 use crate::ast::WindowFunc as W;
 use crate::planner::{FrameBound, OrderByKey, WindowExpr};
 
+/// The most a window evaluated through disk holds per sorted run and per partition buffer.
+const SPILL_PASS_BYTES: usize = 64 << 20;
+
 /// Monotonic id for window spill file names (process-local uniqueness; not persisted).
 static WINDOW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Stream `input` with one column appended per window in `windows`, holding at most about the
-/// budget of `config` in memory per partition (see the module docs).
+/// budget of `config` in memory per partition (see the module docs). An input that fits the
+/// budget is evaluated in memory, as without spill-to-disk.
 ///
 /// # Errors
 /// Propagates source, spill-file and evaluation errors, and fails with the budget error for a
@@ -52,7 +56,22 @@ pub(super) fn window_source<'a>(
     engine: &'a dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Box<dyn RowSource + 'a>, Error> {
-    let mut source = numbered(super::stream::stream_op(input, engine, txn)?);
+    let child = super::stream::stream_op(input, engine, txn)?;
+    let rest = match super::stream::hold_within(child, config.threshold_bytes)? {
+        super::stream::Held::All(rows) => {
+            return Ok(Box::new(super::stream::Materialized(
+                super::ops::run_window(rows, windows)?.into_iter(),
+            )));
+        },
+        super::stream::Held::Overflow(rest) => rest,
+    };
+    // Past the budget the input goes through sorted runs and partitions read back from disk; runs
+    // and partition buffers far larger than the cap gain nothing on that path but copying.
+    let config = &SpillConfig {
+        threshold_bytes: config.threshold_bytes.min(SPILL_PASS_BYTES),
+        ..config.clone()
+    };
+    let mut source = numbered(rest);
     let mut start = 0;
     while let Some(first) = windows.get(start) {
         let len = windows

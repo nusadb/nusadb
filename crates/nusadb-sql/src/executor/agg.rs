@@ -35,11 +35,14 @@ pub(super) fn bounded_group_aggregate<'a>(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
-    let mut child = super::stream::stream_op(input, engine, txn)?;
-    let mut held: Vec<Row> = Vec::new();
-    let mut budget = super::spill::MemBudget::new(config.threshold_bytes);
-    while let Some(row) = child.try_next()? {
-        if !budget.admit(&row) {
+    let child = super::stream::stream_op(input, engine, txn)?;
+    match super::stream::hold_within(child, config.threshold_bytes)? {
+        super::stream::Held::All(held) => {
+            let mut source = super::stream::Materialized(held.into_iter());
+            let rows = run_group_aggregate_streamed(&mut source, group_keys, calls)?;
+            Ok(Box::new(super::stream::Materialized(rows.into_iter())))
+        },
+        super::stream::Held::Overflow(mut rest) => {
             let order: Vec<crate::planner::OrderByKey> = group_keys
                 .iter()
                 .map(|expr| crate::planner::OrderByKey {
@@ -48,43 +51,13 @@ pub(super) fn bounded_group_aggregate<'a>(
                     nulls: ast::NullOrdering::Default,
                 })
                 .collect();
-            let mut rest = HeldThenRest {
-                held: held.into_iter(),
-                next: Some(row),
-                rest: child,
-            };
-            let sorted = super::spill_sort::sorted_rows(&mut rest, &order, config)?;
-            return Ok(Box::new(SortedGroups::over(
+            let sorted = super::spill_sort::sorted_rows(rest.as_mut(), &order, config)?;
+            Ok(Box::new(SortedGroups::over(
                 sorted,
                 std::borrow::Cow::Borrowed(group_keys),
                 calls,
-            )));
-        }
-        held.push(row);
-    }
-    drop(child);
-    let mut source = super::stream::Materialized(held.into_iter());
-    let rows = run_group_aggregate_streamed(&mut source, group_keys, calls)?;
-    Ok(Box::new(super::stream::Materialized(rows.into_iter())))
-}
-
-/// The rows collected before a stage outgrew its budget, the row that did, then the rest of its
-/// input.
-struct HeldThenRest<'a> {
-    held: std::vec::IntoIter<Row>,
-    next: Option<Row>,
-    rest: Box<dyn super::stream::RowSource + 'a>,
-}
-
-impl super::stream::RowSource for HeldThenRest<'_> {
-    fn try_next(&mut self) -> Result<Option<Row>, Error> {
-        if let Some(row) = self.held.next() {
-            return Ok(Some(row));
-        }
-        if let Some(row) = self.next.take() {
-            return Ok(Some(row));
-        }
-        self.rest.try_next()
+            )))
+        },
     }
 }
 

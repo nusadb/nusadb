@@ -532,7 +532,7 @@ pub(super) fn stream_op<'a>(
         PhysicalOperator::Distinct { input } => match super::spill::spill_config() {
             Some(cfg) => Ok(counted(
                 op,
-                Box::new(super::ops::sort_based_distinct(input, &cfg, engine, txn)?),
+                super::ops::sort_based_distinct(input, &cfg, engine, txn)?,
             )),
             None => Ok(Box::new(Materialized(
                 execute_op(op, engine, txn)?.into_iter(),
@@ -741,6 +741,61 @@ pub(super) fn stream_op<'a>(
         _ => Ok(Box::new(Materialized(
             execute_op(op, engine, txn)?.into_iter(),
         ))),
+    }
+}
+
+/// What a stage pulled from its input while what it held stayed within its work memory.
+pub(super) enum Held<'a> {
+    /// The whole input, which fit.
+    All(Vec<Row>),
+    /// More than fit: the rows held, the one that did not fit, then the rest of the input, as one
+    /// source.
+    Overflow(Box<dyn RowSource + 'a>),
+}
+
+/// Pull `source` into memory while its rows fit `limit` bytes (as [`row_bytes`](super::ops::row_bytes)
+/// counts them): a stage that fits runs its in-memory algorithm over [`Held::All`], one that does
+/// not goes on with its spilling one over [`Held::Overflow`], which yields every row once, in the
+/// order `source` did.
+///
+/// # Errors
+/// Propagates the source's errors.
+pub(super) fn hold_within<'a>(
+    mut source: Box<dyn RowSource + 'a>,
+    limit: usize,
+) -> Result<Held<'a>, Error> {
+    let mut held: Vec<Row> = Vec::new();
+    let mut budget = super::spill::MemBudget::new(limit);
+    while let Some(row) = source.try_next()? {
+        if !budget.admit(&row) {
+            return Ok(Held::Overflow(Box::new(HeldThenRest {
+                held: held.into_iter(),
+                next: Some(row),
+                rest: source,
+            })));
+        }
+        held.push(row);
+    }
+    Ok(Held::All(held))
+}
+
+/// The rows collected before a stage outgrew its budget, the row that did, then the rest of its
+/// input.
+struct HeldThenRest<'a> {
+    held: std::vec::IntoIter<Row>,
+    next: Option<Row>,
+    rest: Box<dyn RowSource + 'a>,
+}
+
+impl RowSource for HeldThenRest<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        if let Some(row) = self.held.next() {
+            return Ok(Some(row));
+        }
+        if let Some(row) = self.next.take() {
+            return Ok(Some(row));
+        }
+        self.rest.try_next()
     }
 }
 
