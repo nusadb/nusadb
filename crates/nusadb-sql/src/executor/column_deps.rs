@@ -69,6 +69,9 @@ struct Definition {
     /// The schemas an unqualified name in the text resolves through: the search path recorded
     /// when it was made, or the default one for a view an earlier release made.
     path: Vec<String>,
+    /// For a plain view, what the unqualified names of its text were bound to when it was made: a
+    /// name it holds means that schema's relation alone.
+    names: Option<crate::analyzer::NameBindings>,
     /// For a materialized view, the relations recorded for it when it was created.
     bound: Option<matview_tables::Bindings>,
 }
@@ -116,13 +119,14 @@ impl Resolver<'_> {
         Ok(found)
     }
 
-    /// Whether the text `def`, whose unqualified names resolve through `path`, reads `relation`,
-    /// which is `schema.name`: it spells the name qualified with that schema, or spells it bare and
-    /// the bare name resolves to it.
+    /// Whether the text `def`, whose unqualified names resolve through `path` unless `names` binds
+    /// them, reads `relation`, which is `schema.name`: it spells the name qualified with that
+    /// schema, or spells it bare and the bare name resolves to it.
     fn text_reads(
         &mut self,
         def: &str,
         path: &[String],
+        names: Option<&crate::analyzer::NameBindings>,
         relation: &Relation,
         schema: &str,
         name: &str,
@@ -137,6 +141,10 @@ impl Resolver<'_> {
         }
         if !unqualified {
             return Ok(false);
+        }
+        // A bound name means the relation of the schema it was bound to and nothing else.
+        if let Some(bound) = names.and_then(|names| names.relation_schema(name)) {
+            return Ok(bound == schema);
         }
         Ok(self.bare(name, path)?.as_ref() == Some(relation))
     }
@@ -156,7 +164,14 @@ impl Resolver<'_> {
                 Relation::View(key) => bound.views.iter().any(|view| view.key() == *key),
             });
         }
-        self.text_reads(&definition.def, &definition.path, relation, schema, name)
+        self.text_reads(
+            &definition.def,
+            &definition.path,
+            definition.names.as_ref(),
+            relation,
+            schema,
+            name,
+        )
     }
 }
 
@@ -197,8 +212,9 @@ fn definitions(
         }
     }
     let mut out = Vec::new();
-    // The search paths of the views, read once for all of them when any view is reached.
-    let mut view_paths = None;
+    // What the names of the views were bound to, read once for all of them when any view is
+    // reached.
+    let mut view_bindings = None;
     for ((is_view, key, name, def, _), _) in texts.into_iter().zip(reached).filter(|(_, r)| *r) {
         if is_view {
             let written = crate::analyzer::split_qualified(&key).0.map(str::to_owned);
@@ -207,15 +223,14 @@ fn definitions(
                     .unwrap_or_else(|| {
                         written.unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
                     });
-            // How the engine reads the view: through the path it was made under, or, for one an
+            // How the engine reads the view: by what its names were bound to, or, for one an
             // earlier release made, through the reader's path, here the default one.
-            if view_paths.is_none() {
-                view_paths = Some(super::view_search_paths(engine, txn)?);
+            if view_bindings.is_none() {
+                view_bindings = Some(super::view_bindings(engine, txn)?);
             }
-            let path = view_paths
+            let names = view_bindings
                 .as_ref()
-                .and_then(|paths| paths.get(&key).cloned())
-                .unwrap_or_else(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]);
+                .and_then(|all| all.get(&key).cloned());
             out.push(Definition {
                 kind: "view",
                 identity: Some(Relation::View(key.clone())),
@@ -223,7 +238,8 @@ fn definitions(
                 name,
                 key,
                 def,
-                path,
+                path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+                names,
                 bound: None,
             });
         } else {
@@ -237,6 +253,7 @@ fn definitions(
                 identity: table.map(|table| Relation::Table(table.id)),
                 schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
                 path: super::matview_search_path(engine, txn, &key)?,
+                names: None,
                 name,
                 key,
                 def,
@@ -373,6 +390,10 @@ fn analyzed_reads(
         Some(bound) => catalog.reading(bound.clone()),
         None => catalog,
     };
+    let catalog = match &definition.names {
+        Some(names) => catalog.binding(names.clone()),
+        None => catalog,
+    };
     let (analyzed, reads) = crate::analyzer::recording_reads(|| {
         session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
             crate::analyze(crate::parse(&definition.def)?, &catalog).map(drop)
@@ -434,7 +455,7 @@ fn reads_target_or_reaching(
     let reads = |resolver: &mut Resolver<'_>, relation: &Relation, schema: &str, name: &str| {
         match definition {
             Some(definition) => resolver.reads(definition, relation, schema, name),
-            None => resolver.text_reads(def, path, relation, schema, name),
+            None => resolver.text_reads(def, path, None, relation, schema, name),
         }
     };
     if reads(resolver, &target, &table.schema, &table.name)? {
@@ -486,7 +507,7 @@ fn routine_and_attached_dependents(
             return Ok(true);
         }
         Ok(crate::parser::sql_reads_all_columns(sql)
-            && resolver.text_reads(sql, path, &target, &table.schema, &table.name)?)
+            && resolver.text_reads(sql, path, None, &target, &table.schema, &table.name)?)
     };
     // (table, name, command, roles, using, check, permissive, schema)
     for row in super::ddl::scan_text_catalog(engine, txn, POLICY_CATALOG, &[8, 7])? {

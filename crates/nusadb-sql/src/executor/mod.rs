@@ -4995,7 +4995,7 @@ pub fn lookup_view_definition(
 
 thread_local! {
     /// The transaction, key and place of the view definition row [`lookup_view_definition`] read
-    /// last on this thread, so [`lookup_view_search_path`] does not scan the view catalog again for
+    /// last on this thread, so [`lookup_view_bindings`] does not scan the view catalog again for
     /// the view just read.
     static LAST_VIEW_ROW: std::cell::RefCell<Option<(TxnId, String, nusadb_core::engine::Tid)>> =
         const { std::cell::RefCell::new(None) };
@@ -5033,19 +5033,19 @@ pub fn lookup_view_check_option(
     Ok(load_view_def(engine, txn, VIEW_CHECK_CATALOG, name)?.is_some())
 }
 
-/// Production adapter: the search path plain view `key` was made under.
+/// Production adapter: what the unqualified names of plain view `key` were bound to.
 ///
-/// `None` for a view made without one recorded (see
-/// [`Catalog::lookup_view_search_path`](crate::Catalog::lookup_view_search_path)).
+/// `None` for a view made without a record (see
+/// [`Catalog::lookup_view_bindings`](crate::Catalog::lookup_view_bindings)).
 ///
 /// # Errors
 /// Propagates catalog storage errors.
-pub fn lookup_view_search_path(
+pub fn lookup_view_bindings(
     engine: &dyn StorageEngine,
     txn: TxnId,
     key: &str,
     definition: &str,
-) -> Result<Option<Vec<String>>, Error> {
+) -> Result<Option<crate::analyzer::NameBindings>, Error> {
     // The record names the row of the view's definition it was made with: a view an earlier
     // release made again since (dropping and making it, or replacing it) has another row, since
     // the engine never gives a row's place to another, and is read as that release reads it.
@@ -5053,7 +5053,7 @@ pub fn lookup_view_search_path(
     let Some(record) = load_view_def(engine, txn, VIEW_PATH_CATALOG, key)? else {
         return Ok(None);
     };
-    let Some((joined, made_at)) = split_path_record(&record) else {
+    let Some((made_at, bindings)) = split_binding_record(&record) else {
         return Ok(None);
     };
     let remembered = LAST_VIEW_ROW.with(|last| {
@@ -5065,24 +5065,17 @@ pub fn lookup_view_search_path(
         Some(tid) => Some(tid),
         None => view_def_tid(engine, txn, VIEW_CATALOG, key)?,
     };
-    Ok((at.map(tid_text).as_deref() == Some(made_at))
-        .then(|| crate::search_path_schemas(Some(joined))))
+    Ok((at.map(tid_text).as_deref() == Some(made_at)).then_some(bindings))
 }
 
-/// A view search-path record's parts: the schemas joined by commas, and the place of the
-/// definition row it was made with.
-fn split_path_record(record: &str) -> Option<(&str, &str)> {
-    record.split_once('\u{0}')
-}
-
-/// [`lookup_view_search_path`] for every plain view at once, by view key, in one pass over the view
-/// catalog and one over the search-path catalog: the views with no record of their own are absent.
-pub(super) fn view_search_paths(
+/// [`lookup_view_bindings`] for every plain view at once, by view key, in one pass over the view
+/// catalog and one over the binding catalog: the views with no record of their own are absent.
+pub(super) fn view_bindings(
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<std::collections::HashMap<String, Vec<String>>, Error> {
+) -> Result<std::collections::HashMap<String, crate::analyzer::NameBindings>, Error> {
     let mut out = std::collections::HashMap::new();
-    let (Some(views), Some(paths)) = (
+    let (Some(views), Some(records)) = (
         engine.lookup_table_as_of(txn, VIEW_CATALOG)?,
         engine.lookup_table_as_of(txn, VIEW_PATH_CATALOG)?,
     ) else {
@@ -5096,17 +5089,100 @@ pub(super) fn view_search_paths(
             rows.insert(name.clone(), tid_text(tid));
         }
     }
-    let mut scan = engine.scan(txn, paths.id)?;
+    let mut scan = engine.scan(txn, records.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         if let [ast::Value::Text(name), ast::Value::Text(record)] =
             row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
-            && let Some((joined, made_at)) = split_path_record(record)
+            && let Some((made_at, bindings)) = split_binding_record(record)
             && rows.get(name).is_some_and(|at| at == made_at)
         {
-            out.insert(name.clone(), crate::search_path_schemas(Some(joined)));
+            out.insert(name.clone(), bindings);
         }
     }
     Ok(out)
+}
+
+/// The catalog of what the unqualified names of each row-level security policy were bound to:
+/// `(schema, table and policy name joined by tabs; the USING and WITH CHECK texts it was made
+/// with, then the bindings, joined by NULs)`, in the shape of [`VIEW_CATALOG`]. A policy whose
+/// texts are no longer the recorded ones (an earlier release replaced it) has no record.
+const POLICY_BINDINGS_CATALOG: &str = "nusadb_policy_bindings";
+
+/// The key of `policy` of `table` in `schema` in [`POLICY_BINDINGS_CATALOG`].
+fn policy_binding_key(schema: &str, table: &str, policy: &str) -> String {
+    format!("{schema}\t{table}\t{policy}")
+}
+
+/// Record what the names of the policy `p` was made as were bound to.
+fn store_policy_bindings(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    p: &crate::planner::CreatePolicyPlan,
+) -> Result<(), Error> {
+    let record = format!(
+        "{}\u{0}{}\u{0}{}",
+        p.using.as_deref().unwrap_or_default(),
+        p.check.as_deref().unwrap_or_default(),
+        p.bindings.encode()
+    );
+    store_view_def(
+        engine,
+        txn,
+        POLICY_BINDINGS_CATALOG,
+        &policy_binding_key(&p.schema, &p.table, &p.name),
+        &record,
+    )
+}
+
+/// Production adapter: what the unqualified names of `policy` on `table` of `schema` were bound
+/// to; `None` for a policy made without a record (see
+/// [`Catalog::lookup_policy_bindings`](crate::Catalog::lookup_policy_bindings)).
+///
+/// # Errors
+/// Propagates catalog storage errors.
+pub fn lookup_policy_bindings(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    policy: &crate::PolicyDef,
+) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+    let Some(record) = load_view_def(
+        engine,
+        txn,
+        POLICY_BINDINGS_CATALOG,
+        &policy_binding_key(schema, table, &policy.name),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut parts = record.splitn(3, '\u{0}');
+    let (Some(using), Some(check), Some(encoded)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(None);
+    };
+    if using != policy.using.as_deref().unwrap_or_default()
+        || check != policy.check.as_deref().unwrap_or_default()
+    {
+        return Ok(None);
+    }
+    Ok(crate::analyzer::NameBindings::decode(encoded))
+}
+
+/// Production adapter: whether `schema` holds a sequence named `name` (see
+/// [`Catalog::sequence_in`](crate::Catalog::sequence_in)).
+///
+/// # Errors
+/// Propagates catalog storage errors.
+pub fn sequence_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    let key = crate::analyzer::qualified_display(schema, name);
+    Ok(engine.lookup_sequence(&key)?.is_some()
+        && filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?)
 }
 
 /// A row's place as the view search-path catalog records it.
@@ -5887,6 +5963,12 @@ fn delete_policy_row(
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
     }
+    delete_view_def(
+        engine,
+        txn,
+        POLICY_BINDINGS_CATALOG,
+        &policy_binding_key(schema, table, name),
+    )?;
     Ok(present)
 }
 
@@ -5903,15 +5985,28 @@ pub(super) fn delete_policies_for_table(
         return Ok(());
     };
     let mut victims = Vec::new();
+    let mut names = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
         let row = decode_policy_row(&bytes)?;
         if policy_row_is_for(&row, schema, table) {
             victims.push(tid);
+            if let Some(ast::Value::Text(name)) = row.get(1) {
+                names.push(name.clone());
+            }
         }
     }
+    drop(scan);
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
+    }
+    for name in names {
+        delete_view_def(
+            engine,
+            txn,
+            POLICY_BINDINGS_CATALOG,
+            &policy_binding_key(schema, table, &name),
+        )?;
     }
     Ok(())
 }
@@ -5941,6 +6036,20 @@ pub(super) fn rename_policies_for_table(
         engine.delete(txn, cat.id, tid)?;
         if let Some(table) = row.first_mut() {
             *table = ast::Value::Text(new.to_owned());
+        }
+        // The policy keeps the names it was bound to.
+        if let Some(ast::Value::Text(name)) = row.get(1) {
+            let old_key = policy_binding_key(schema, old, name);
+            if let Some(record) = load_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)? {
+                delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
+                store_view_def(
+                    engine,
+                    txn,
+                    POLICY_BINDINGS_CATALOG,
+                    &policy_binding_key(schema, new, name),
+                    &record,
+                )?;
+            }
         }
         // `decode_policy_row` appends the schema to a legacy row, so every row re-encodes at the
         // current width.
@@ -5982,6 +6091,7 @@ fn run_create_policy(
     ];
     let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
     engine.insert(txn, cat, &bytes)?;
+    store_policy_bindings(engine, txn, p)?;
     Ok(ExecutionResult::PolicyCreated)
 }
 
@@ -6091,6 +6201,9 @@ struct ExecCatalog<'a> {
     /// The relations a materialized view's definition reads (see [`Self::reading`]); `None`
     /// resolves every name through the search path.
     bound: Option<matview_tables::Bindings>,
+    /// What the unqualified names of a plain view's definition were bound to (see
+    /// [`Self::binding`]); a name it does not hold resolves through the search path.
+    names: Option<crate::analyzer::NameBindings>,
     /// Whether inheritance descendants that are temporary tables are passed over, every session's
     /// own too (see [`Self::passing_over_temporary_descendants`]).
     skip_temporary_descendants: bool,
@@ -6106,6 +6219,7 @@ impl<'a> ExecCatalog<'a> {
             session: OnceCell::new(),
             stored_path: None,
             bound: None,
+            names: None,
             skip_temporary_descendants: false,
         }
     }
@@ -6128,6 +6242,7 @@ impl<'a> ExecCatalog<'a> {
             session: OnceCell::new(),
             stored_path: Some(search_path),
             bound: None,
+            names: None,
             skip_temporary_descendants: false,
         }
     }
@@ -6138,6 +6253,13 @@ impl<'a> ExecCatalog<'a> {
     /// is expanded into, and names no recorded relation carries, resolve as usual.
     fn reading(mut self, bound: matview_tables::Bindings) -> Self {
         self.bound = Some(bound);
+        self
+    }
+
+    /// Resolve each unqualified name `names` holds in the schema it was bound to alone, as a plain
+    /// view made with `names` reads it.
+    fn binding(mut self, names: crate::analyzer::NameBindings) -> Self {
+        self.names = Some(names);
         self
     }
 
@@ -6169,6 +6291,16 @@ fn statement_session<'c>(
 impl crate::Catalog for ExecCatalog<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
+    }
+
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        let schema = self.names.as_ref()?.relation_schema(name)?;
+        Some(Some(schema.to_owned()))
+    }
+
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        let schema = self.names.as_ref()?.sequence_schema(name)?;
+        Some(Some(schema.to_owned()))
     }
 
     fn search_path(&self) -> Vec<String> {
@@ -6280,12 +6412,25 @@ impl crate::Catalog for ExecCatalog<'_> {
         lookup_view_check_option(self.engine, self.txn, name)
     }
 
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
-        lookup_view_search_path(self.engine, self.txn, key, definition)
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        lookup_view_bindings(self.engine, self.txn, key, definition)
+    }
+
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        lookup_policy_bindings(self.engine, self.txn, schema, table, policy)
+    }
+
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        sequence_in(self.engine, self.txn, schema, name)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
@@ -6605,12 +6750,25 @@ impl crate::Catalog for SessionCatalog<'_> {
         lookup_view_check_option(self.engine, self.txn, name)
     }
 
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
-        lookup_view_search_path(self.engine, self.txn, key, definition)
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        lookup_view_bindings(self.engine, self.txn, key, definition)
+    }
+
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        lookup_policy_bindings(self.engine, self.txn, schema, table, policy)
+    }
+
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        sequence_in(self.engine, self.txn, schema, name)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
@@ -7746,46 +7904,34 @@ fn run_create_view(
     } else {
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
     }
-    // Record the search path the body was written under, so it reads the same relations whoever
-    // reads it; a body over a temporary table records none (see `CreatePlainViewPlan`).
-    match &p.search_path {
-        Some(path) => {
-            store_view_search_path(engine, txn, &p.name, path, definition_at)?;
-        },
-        None => {
-            delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
-        },
-    }
+    // Record what the body's names were bound to, so it reads the same relations whoever reads it.
+    store_view_bindings(engine, txn, &p.name, &p.bindings, definition_at)?;
     Ok(ExecutionResult::ViewCreated)
 }
 
-/// Record the search path plain view `name` was made under, temporary schemas left out, with the
-/// place of the definition row it was made with (`at`). Every view made from now on has a row, the
-/// default path too, which tells it from one an earlier release made.
-fn store_view_search_path(
+/// Record what the unqualified names of plain view `name` were bound to, with the place of the
+/// definition row it was made with (`at`). Every view made from now on has a record, which tells
+/// it from one an earlier release made.
+fn store_view_bindings(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
-    search_path: &[String],
+    bindings: &crate::analyzer::NameBindings,
     at: nusadb_core::engine::Tid,
 ) -> Result<(), Error> {
-    let mut schemas: Vec<&str> = search_path
-        .iter()
-        .map(String::as_str)
-        .filter(|schema| !temp_schemas::is_temporary(engine, schema))
-        .collect();
-    if schemas.is_empty() {
-        schemas.push(nusadb_core::PUBLIC_SCHEMA);
-    }
-    // A schema name may hold a comma; quote each one as an identifier.
-    let joined = schemas
-        .iter()
-        .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let record = format!("{joined}\u{0}{}", tid_text(at));
-    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
-    Ok(())
+    let record = format!("{BINDING_RECORD}{}\u{0}{}", tid_text(at), bindings.encode());
+    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)
+}
+
+/// The mark a view's binding record starts with, which no search-path record of an unreleased
+/// build started with.
+const BINDING_RECORD: char = '\u{1}';
+
+/// A view binding record's parts: the place of the definition row it was made with, and the
+/// bindings; `None` for a record of another form.
+fn split_binding_record(record: &str) -> Option<(&str, crate::analyzer::NameBindings)> {
+    let (made_at, encoded) = record.strip_prefix(BINDING_RECORD)?.split_once('\u{0}')?;
+    Some((made_at, crate::analyzer::NameBindings::decode(encoded)?))
 }
 
 /// `REFRESH MATERIALIZED VIEW name`: re-execute the view's stored definition and replace its

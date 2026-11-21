@@ -872,10 +872,48 @@ fn analyze_sequence_function(
         }
         typed.push(expr);
     }
+    if let Some(first) = typed.first_mut() {
+        bind_sequence_literal(first, catalog)?;
+    }
     Ok(TypedExpr {
         kind: TypedExprKind::ScalarFunction { func, args: typed },
         ty: ColumnType::Int,
     })
+}
+
+/// The sequence an unqualified name in a `nextval` / `currval` / `setval` literal means, as a
+/// stored definition binds it: under a definition whose names are bound, the literal is rewritten to
+/// name the schema it was bound to; while one is being made, the schema it resolves to now (the
+/// session's temporary sequence first, then the search path) is recorded. A quoted or qualified
+/// literal, and a name computed at run time, are left as they are.
+fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
+    let TypedExprKind::Literal(ast::Value::Text(name)) = &mut arg.kind else {
+        return Ok(());
+    };
+    if name.contains('"') || name.contains('.') {
+        return Ok(());
+    }
+    if let Some(bound) = catalog.bound_sequence(name) {
+        if let Some(schema) = bound {
+            super::note_binding(|names| names.bind_sequence(name, &schema));
+            *name = format!("{schema}.{name}");
+        }
+        return Ok(());
+    }
+    if !super::recording_bindings_now() {
+        return Ok(());
+    }
+    let schemas = catalog
+        .temp_schema()
+        .into_iter()
+        .chain(catalog.search_path());
+    for schema in schemas {
+        if catalog.sequence_in(&schema, name)? {
+            super::note_binding(|names| names.bind_sequence(name, &schema));
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Map a (case-insensitive) function name to its advisory-lock built-in, or `None` if it is not
@@ -1036,6 +1074,15 @@ fn analyze_sql_function(
     }
     FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
     let _inlining = InliningFn;
+    // In a stored definition being made, the call's arguments are the definition's own text and
+    // their names are bound with it; the function's body resolves its own names wherever it is
+    // called, as a body that is parsed at each call would, so they are left out.
+    if super::recording_bindings_now() {
+        for arg in args {
+            let _ = analyze_expr_agg(arg, scope, catalog, None, None);
+        }
+    }
+    let _body_names_are_the_functions = super::pause_bindings();
     (|| {
         // The body parsed + validated to `SELECT <expr>` at creation; extract its expression.
         let ast::Statement::Select(select) = crate::parse(&func.body)? else {

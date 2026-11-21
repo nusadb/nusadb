@@ -128,12 +128,29 @@ impl Catalog for ViaParent<'_> {
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         self.inner.lookup_view_check_option(name)
     }
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
-        self.inner.lookup_view_search_path(key, definition)
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        self.inner.lookup_view_bindings(key, definition)
+    }
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        self.inner.lookup_policy_bindings(schema, table, policy)
+    }
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_relation(name)
+    }
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_sequence(name)
+    }
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        self.inner.sequence_in(schema, name)
     }
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function(name)

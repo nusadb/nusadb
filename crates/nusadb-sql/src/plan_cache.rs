@@ -384,13 +384,32 @@ impl Catalog for RecordingCatalog<'_> {
         self.inner.lookup_view_check_option(name)
     }
 
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
         // Delegation is enough, as for the check option: a view read made the plan non-cacheable.
-        self.inner.lookup_view_search_path(key, definition)
+        self.inner.lookup_view_bindings(key, definition)
+    }
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        // A policy changes only with its table's policies, which every plan reading the table
+        // depends on already.
+        self.inner.lookup_policy_bindings(schema, table, policy)
+    }
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_relation(name)
+    }
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_sequence(name)
+    }
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        self.inner.sequence_in(schema, name)
     }
     fn lookup_composite(
         &self,

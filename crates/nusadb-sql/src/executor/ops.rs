@@ -1059,6 +1059,15 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
             "sequence \"{text}\" does not exist"
         )));
     }
+    // The default schema keys its sequences by their bare names: `public.q` is sequence `q` there
+    // (unless a sequence whose own name is `public.q` exists), never a temporary one.
+    if schema == nusadb_core::PUBLIC_SCHEMA
+        && engine.lookup_sequence(text)?.is_none()
+        && let Some((_, bare)) = text.split_once('.')
+        && engine.lookup_sequence(bare)?.is_some()
+    {
+        return Ok(bare.to_owned());
+    }
     Ok(text.to_owned())
 }
 

@@ -1,12 +1,17 @@
-//! The names a view's body reads, resolved as they were when the view was made.
+//! The names a stored definition reads, bound to what they resolved to when it was made.
 //!
-//! A view keeps its body as text and is analyzed again wherever it is read. The search path the
-//! body was written under is recorded with it, and the body is analyzed under [`ViewPath`]: an
-//! unqualified name resolves through that path alone, never through the search path or the
-//! temporary tables of the session that reads the view, so a view reads the relations it read when
-//! it was made whoever reads it. Everything else, privileges and row-level security among it, is
-//! the wrapped catalog's answer. A view an earlier release made has no record and is read as it
-//! always was.
+//! A view keeps its body as text and is analyzed again wherever it is read; a materialized view's
+//! body is analyzed again at every refresh, a row-level security policy's predicate at every
+//! statement it filters. When such a definition is made, the schema each unqualified relation name
+//! of it resolved to (a table, a view, a materialized view) and the schema each sequence a
+//! `nextval` / `currval` / `setval` literal names resolved to are recorded with it
+//! ([`NameBindings`]), and it is analyzed under [`Bound`] wherever it is used: an unqualified name
+//! means that schema's object of that name and nothing else. The search path and the temporary
+//! objects of the session using it play no part, so another role cannot put a relation of its own
+//! in front of the one the definition read; and a name whose object was dropped since is not found
+//! (`42P01`), never answered by another schema's object of that name. Everything else, privileges
+//! and row-level security among it, is the wrapped catalog's answer. A definition an earlier release
+//! made has no record and is read as it always was.
 
 use nusadb_core::TableSchema;
 
@@ -14,52 +19,167 @@ use super::{Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint};
 use crate::ast::{ObjectKind, Privilege, TriggerEvent};
 use crate::error::Error;
 
-/// The catalog a view's body is analyzed under (see the module docs).
-pub(super) struct ViewPath<'a> {
-    inner: &'a dyn Catalog,
-    /// The search path the view was made under, with no temporary schema.
-    path: Vec<String>,
+/// What the unqualified names of a stored definition were bound to when it was made: per name,
+/// the schema of the relation, and of the sequence, it resolved to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameBindings {
+    relations: Vec<(String, String)>,
+    sequences: Vec<(String, String)>,
 }
 
-impl<'a> ViewPath<'a> {
-    /// The catalog for a view made under `path`.
-    pub(super) const fn new(inner: &'a dyn Catalog, path: Vec<String>) -> Self {
-        Self { inner, path }
+impl NameBindings {
+    /// The schema the unqualified relation `name` was bound to, if it was.
+    #[must_use]
+    pub fn relation_schema(&self, name: &str) -> Option<&str> {
+        Self::find(&self.relations, name)
+    }
+
+    /// The schema the unqualified sequence `name` was bound to, if it was.
+    #[must_use]
+    pub fn sequence_schema(&self, name: &str) -> Option<&str> {
+        Self::find(&self.sequences, name)
+    }
+
+    fn find<'a>(entries: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        entries
+            .iter()
+            .find(|(bound, _)| bound == name)
+            .map(|(_, schema)| schema.as_str())
+    }
+
+    /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
+    /// name is the one a definition reads).
+    pub(crate) fn bind_relation(&mut self, name: &str, schema: &str) {
+        if self.relation_schema(name).is_none() {
+            self.relations.push((name.to_owned(), schema.to_owned()));
+        }
+    }
+
+    /// Bind the sequence `name` to `schema`, unless it is bound already.
+    pub(crate) fn bind_sequence(&mut self, name: &str, schema: &str) {
+        if self.sequence_schema(name).is_none() {
+            self.sequences.push((name.to_owned(), schema.to_owned()));
+        }
+    }
+
+    /// The bindings as text: each `r` (relation) or `s` (sequence) entry followed by its name and
+    /// schema, each written as its byte length, a colon, and the bytes.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        for (kind, entries) in [('r', &self.relations), ('s', &self.sequences)] {
+            for (name, schema) in entries {
+                out.push(kind);
+                for part in [name, schema] {
+                    out.push_str(&part.len().to_string());
+                    out.push(':');
+                    out.push_str(part);
+                }
+            }
+        }
+        out
+    }
+
+    /// The bindings [`encode`](Self::encode) wrote, or `None` for text it did not write.
+    #[must_use]
+    pub fn decode(text: &str) -> Option<Self> {
+        fn part(rest: &mut &str) -> Option<String> {
+            let (len, tail) = rest.split_once(':')?;
+            let len: usize = len.parse().ok()?;
+            let value = tail.get(..len)?;
+            *rest = tail.get(len..)?;
+            Some(value.to_owned())
+        }
+        let mut bindings = Self::default();
+        let mut rest = text;
+        while let Some(kind) = rest.chars().next() {
+            rest = rest.get(kind.len_utf8()..)?;
+            let (name, schema) = (part(&mut rest)?, part(&mut rest)?);
+            match kind {
+                'r' => bindings.relations.push((name, schema)),
+                's' => bindings.sequences.push((name, schema)),
+                _ => return None,
+            }
+        }
+        Some(bindings)
     }
 }
 
-impl Catalog for ViewPath<'_> {
+/// The catalog a stored definition is analyzed under (see the module docs).
+pub(super) struct Bound<'a> {
+    inner: &'a dyn Catalog,
+    names: NameBindings,
+    /// Whether a name the record does not hold means the default schema's object of that name
+    /// (a definition made without a record whose names must still not follow the reader's path);
+    /// otherwise it resolves as the reader resolves it (the names of a function body the
+    /// definition calls, if the function was replaced since).
+    in_default_schema: bool,
+}
+
+impl<'a> Bound<'a> {
+    /// The catalog for a definition whose names were bound as `names` record.
+    pub(super) const fn new(inner: &'a dyn Catalog, names: NameBindings) -> Self {
+        Self {
+            inner,
+            names,
+            in_default_schema: false,
+        }
+    }
+
+    /// The catalog for a definition made without a record: every unqualified name means the
+    /// default schema's object of that name.
+    pub(super) fn in_default_schema(inner: &'a dyn Catalog) -> Self {
+        Self {
+            inner,
+            names: NameBindings::default(),
+            in_default_schema: true,
+        }
+    }
+
+    fn relation(&self, name: &str) -> Option<&str> {
+        self.names
+            .relation_schema(name)
+            .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
+    }
+
+    fn sequence(&self, name: &str) -> Option<&str> {
+        self.names
+            .sequence_schema(name)
+            .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
+    }
+}
+
+impl Catalog for Bound<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn Catalog {
         self.inner.catalog_for_stored_sql()
     }
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
-        // A bare name resolves through the view's own path, as the analyzer resolves it.
         if super::split_qualified(name).0.is_some() {
             return self.inner.lookup_table(name);
         }
-        for schema in &self.path {
-            if let Some(table) = self.inner.lookup_table_in(schema, name)? {
-                return Ok(Some(table));
-            }
+        match self.relation(name) {
+            Some(schema) => self.inner.lookup_table_in(schema, name),
+            None => self.inner.lookup_table(name),
         }
-        Ok(None)
     }
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
         self.inner.lookup_table_in(schema, name)
     }
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        self.relation(name).map(|schema| Some(schema.to_owned()))
+    }
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        self.sequence(name).map(|schema| Some(schema.to_owned()))
+    }
+    // A name the record does not hold resolves as the reader resolves it (see `in_default_schema`).
     fn search_path(&self) -> Vec<String> {
-        self.path.clone()
+        self.inner.search_path()
     }
     fn current_schema(&self) -> String {
-        self.path
-            .first()
-            .cloned()
-            .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
+        self.inner.current_schema()
     }
     fn temp_schema(&self) -> Option<String> {
-        // A view reads what it read when it was made, never a temporary table of the session
-        // reading it.
-        None
+        self.inner.temp_schema()
     }
     fn session_timezone(&self) -> Option<String> {
         self.inner.session_timezone()
@@ -105,12 +225,23 @@ impl Catalog for ViewPath<'_> {
     fn lookup_view_check_option(&self, name: &str) -> Result<bool, Error> {
         self.inner.lookup_view_check_option(name)
     }
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
-        self.inner.lookup_view_search_path(key, definition)
+    ) -> Result<Option<NameBindings>, Error> {
+        self.inner.lookup_view_bindings(key, definition)
+    }
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        self.inner.sequence_in(schema, name)
+    }
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &PolicyDef,
+    ) -> Result<Option<NameBindings>, Error> {
+        self.inner.lookup_policy_bindings(schema, table, policy)
     }
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function(name)
@@ -218,5 +349,31 @@ impl Catalog for ViewPath<'_> {
     }
     fn owns_object(&self, kind: ObjectKind, object: &str) -> Result<bool, Error> {
         self.inner.owns_object(kind, object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NameBindings;
+
+    /// The record keeps every binding through text, whatever the names hold, and refuses text it
+    /// did not write.
+    #[test]
+    fn bindings_round_trip_through_their_record() {
+        let mut names = NameBindings::default();
+        names.bind_relation("prices", "public");
+        names.bind_relation("a:b\u{0}c", "s\u{1}2:x");
+        names.bind_relation("prices", "shared");
+        names.bind_sequence("sq", "app");
+        let decoded = NameBindings::decode(&names.encode()).unwrap();
+        assert_eq!(decoded, names);
+        assert_eq!(decoded.relation_schema("prices"), Some("public"));
+        assert_eq!(decoded.relation_schema("a:b\u{0}c"), Some("s\u{1}2:x"));
+        assert_eq!(decoded.sequence_schema("sq"), Some("app"));
+        assert_eq!(decoded.relation_schema("sq"), None);
+        assert_eq!(NameBindings::decode(""), Some(NameBindings::default()));
+        for bad in ["x1:a1:b", "r9:a1:b", "r1:a", "r1:ab:c"] {
+            assert_eq!(NameBindings::decode(bad), None, "{bad}");
+        }
     }
 }

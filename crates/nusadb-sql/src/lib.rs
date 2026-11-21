@@ -51,7 +51,7 @@ pub mod vectorized;
 pub mod xml;
 
 pub use analyzer::{
-    Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint, PruneOp,
+    Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, PruneConstraint, PruneOp,
     SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
 };
 pub use batch::{
@@ -77,17 +77,18 @@ pub use executor::{
     execute_in_txn_as_with_settings, inheritance_any, inheritance_descendants,
     inheritance_partition_fingerprint, is_cursor_plan, is_prepare_plan, lookup_composite,
     lookup_composite_column, lookup_enum, lookup_enum_column, lookup_function_definition,
-    lookup_policies_for, lookup_view_check_option, lookup_view_columns, lookup_view_definition,
-    lookup_view_search_path, maintenance_work_mem, note_legacy_char_indexes, note_legacy_sequences,
-    note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem, partition_key_columns,
-    partitions_to_prune, pin_statement_timezone, pin_transaction_start,
+    lookup_policies_for, lookup_policy_bindings, lookup_view_bindings, lookup_view_check_option,
+    lookup_view_columns, lookup_view_definition, maintenance_work_mem, note_legacy_char_indexes,
+    note_legacy_sequences, note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem,
+    partition_key_columns, partitions_to_prune, pin_statement_timezone, pin_transaction_start,
     purge_dead_temporary_schemas, purge_schema_catalogs, reindex_each_table, reindex_in_block,
     release_advisory_locks, repair_misfiled_column_defaults, reserved_prefix_schemas,
-    resolve_copy_table, rls_table_enabled, sequence_filed_in, session_inheritance_descendants,
-    session_temp_schema_name, set_maintenance_work_mem, set_spill_config, set_spill_encryption,
-    set_work_mem, settle_incremental_views, settle_materialized_views, settle_unowned_sequences,
-    show_session_variable, stamp_transaction_start, statement_tz_offset_secs, view_filed_in,
-    view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    resolve_copy_table, rls_table_enabled, sequence_filed_in, sequence_in,
+    session_inheritance_descendants, session_temp_schema_name, set_maintenance_work_mem,
+    set_spill_config, set_spill_encryption, set_work_mem, settle_incremental_views,
+    settle_materialized_views, settle_unowned_sequences, show_session_variable,
+    stamp_transaction_start, statement_tz_offset_secs, view_filed_in, view_has_instead_of_trigger,
+    wall_clock_micros, work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.

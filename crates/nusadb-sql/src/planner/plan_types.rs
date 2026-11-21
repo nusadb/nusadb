@@ -1359,6 +1359,9 @@ pub struct CreatePolicyPlan {
     pub using: Option<String>,
     /// `WITH CHECK` write predicate as canonical SQL, or `None`.
     pub check: Option<String>,
+    /// What the unqualified names of the predicates resolved to, which they mean wherever the
+    /// policy filters.
+    pub bindings: crate::analyzer::NameBindings,
 }
 
 /// `DROP POLICY [IF EXISTS] name ON table`.
@@ -1503,10 +1506,9 @@ pub struct CreatePlainViewPlan {
     pub columns: Vec<String>,
     /// `WITH CHECK OPTION` — persisted so a write through this view is checked against its `WHERE`.
     pub check_option: bool,
-    /// The search path the body was analyzed under, recorded so the view reads the same relations
-    /// wherever it is read; `None` when the body read a temporary table, which leaves the view to
-    /// resolve through its reader's path as views of earlier releases do.
-    pub search_path: Option<Vec<String>>,
+    /// What the body's unqualified names resolved to, recorded so the view reads the same
+    /// relations wherever it is read.
+    pub bindings: crate::analyzer::NameBindings,
 }
 
 /// A resolved `PRIMARY KEY` / `UNIQUE` constraint to declare at `CREATE TABLE`.

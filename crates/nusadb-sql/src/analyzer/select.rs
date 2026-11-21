@@ -1345,6 +1345,8 @@ fn combine_rls_policies(
     // A policy names catalog objects. The query it filters can name its own relations whatever it
     // likes, and none of them is in the policy's scope.
     let _no_query_names = push_visible_ctes(&[]);
+    // Its names are its own, not those of a definition reading the table.
+    let _not_the_readers = super::pause_bindings();
     let catalog = catalog.catalog_for_stored_sql();
     let user = catalog.current_user();
     // A policy reads the row on the table's terms, not the session's: the session needs no SELECT
@@ -1370,7 +1372,13 @@ fn combine_rls_policies(
             continue;
         };
         let expr = crate::parser::parse_expression(&sql)?;
-        let Some(typed) = analyze_predicate(Some(expr), scope, catalog)? else {
+        // The policy's names mean what they resolved to when it was made; a policy made without a
+        // record reads the default schema's objects, never ones the session's path puts first.
+        let bound = match catalog.lookup_policy_bindings(schema, table, &policy)? {
+            Some(names) => super::view_path::Bound::new(catalog, names),
+            None => super::view_path::Bound::in_default_schema(catalog),
+        };
+        let Some(typed) = analyze_predicate(Some(expr), scope, &bound)? else {
             continue;
         };
         if policy.permissive {
@@ -1868,21 +1876,42 @@ pub(super) fn view_lookup_key(
             .lookup_view(&key)?
             .and_then(|definition| found(schema, key, &definition)));
     }
+    // In a stored definition whose names are bound, the name means the view of its schema and
+    // nothing else.
+    if let Some(bound) = catalog.bound_relation(name) {
+        let Some(schema) = bound else {
+            return Ok(None);
+        };
+        let key = qualified_display(&schema, name);
+        if !view_filed_here(catalog, &key, &schema)? {
+            return Ok(None);
+        }
+        return Ok(catalog
+            .lookup_view(&key)?
+            .and_then(|definition| found(&schema, key, &definition)));
+    }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
+    let bound = |schema: &str, key: Option<String>| {
+        if key.is_some() {
+            super::note_binding(|names| names.bind_relation(name, schema));
+        }
+        key
+    };
     let schema = catalog.current_schema();
     let current = qualified_display(&schema, name);
     if current != name
         && view_filed_here(catalog, &current, &schema)?
         && let Some(definition) = catalog.lookup_view(&current)?
     {
-        return Ok(found(&schema, current, &definition));
+        return Ok(bound(&schema, found(&schema, current, &definition)));
     }
     if !view_filed_here(catalog, name, nusadb_core::PUBLIC_SCHEMA)? {
         return Ok(None);
     }
-    Ok(catalog
+    let key = catalog
         .lookup_view(name)?
-        .and_then(|definition| found(nusadb_core::PUBLIC_SCHEMA, name.to_owned(), &definition)))
+        .and_then(|definition| found(nusadb_core::PUBLIC_SCHEMA, name.to_owned(), &definition));
+    Ok(bound(nusadb_core::PUBLIC_SCHEMA, key))
 }
 
 /// Whether the view catalog key `key`, made from a name in `schema`, is that schema's view. A
@@ -1926,14 +1955,16 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
     // The body means what it meant at `CREATE VIEW`: a relation the querying statement declares is
     // not in its scope.
     let no_query_names = push_visible_ctes(&[]);
-    // A view made with its search path recorded resolves through that path, whoever reads it; one
-    // made without (by an earlier release) resolves through the reader's, as it always did.
-    let bound_path = catalog.lookup_view_search_path(name, &sql)?;
+    // The body's names are the view's own, not those of a definition that reads it.
+    let _not_the_readers = super::pause_bindings();
+    // A view made with its names bound reads what they were bound to, whoever reads it; one made
+    // without a record (by an earlier release) resolves through the reader's path, as it always did.
+    let bindings = catalog.lookup_view_bindings(name, &sql)?;
     let result = match crate::parse(&sql) {
-        Ok(ast::Statement::Select(sel)) => match bound_path {
-            Some(path) => analyze_select(
+        Ok(ast::Statement::Select(sel)) => match bindings {
+            Some(names) => analyze_select(
                 sel,
-                &super::view_path::ViewPath::new(catalog.catalog_for_stored_sql(), path),
+                &super::view_path::Bound::new(catalog.catalog_for_stored_sql(), names),
             ),
             None => analyze_select(sel, catalog.catalog_for_stored_sql()),
         },
@@ -3361,12 +3392,29 @@ impl Catalog for CteCatalog<'_> {
         self.inner.lookup_view_check_option(name)
     }
 
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
-        self.inner.lookup_view_search_path(key, definition)
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        self.inner.lookup_view_bindings(key, definition)
+    }
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+        self.inner.lookup_policy_bindings(schema, table, policy)
+    }
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_relation(name)
+    }
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        self.inner.bound_sequence(name)
+    }
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        self.inner.sequence_in(schema, name)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<super::FunctionDef>, Error> {

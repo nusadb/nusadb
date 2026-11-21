@@ -56,6 +56,7 @@ use dml::*;
 use expr::*;
 use select::*;
 use typecheck::*;
+pub use view_path::NameBindings;
 use window::*;
 
 /// Schema-resolution port used by the analyzer.
@@ -218,18 +219,55 @@ pub trait Catalog {
         Ok(false)
     }
 
-    /// The search path the plain view `key` (stored body `definition`, just read) was made under,
-    /// which its body's unqualified names resolve through wherever it is read; `None` for a view
-    /// made without one recorded (by an earlier release, or over a temporary table), or one an
-    /// earlier release made again since, whose body resolves through the reader's path. Default
-    /// `None`; the production adapter reads the view search-path catalog.
-    fn lookup_view_search_path(
+    /// What the unqualified names of the plain view `key` (stored body `definition`, just read)
+    /// were bound to when it was made, which they mean wherever it is read; `None` for a view made
+    /// without a record (by an earlier release), or one an earlier release made again since, whose
+    /// body resolves through the reader's path. Default `None`; the production adapter reads the
+    /// view binding catalog.
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, Error> {
+    ) -> Result<Option<NameBindings>, Error> {
         let _ = (key, definition);
         Ok(None)
+    }
+
+    /// What the unqualified names of `policy` on table `table` of `schema` were bound to when it
+    /// was made; `None` for a policy made without a record (by an earlier release), whose names
+    /// resolve in the default schema alone. Default `None`; the production adapter reads the policy
+    /// binding catalog.
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &PolicyDef,
+    ) -> Result<Option<NameBindings>, Error> {
+        let _ = (schema, table, policy);
+        Ok(None)
+    }
+
+    /// Under a stored definition whose names are bound ([`NameBindings`]), the schema the
+    /// unqualified relation `name` was bound to (`Some(None)` when it was bound to none), which is
+    /// the only place it is looked up; `None` when no binding is in force and `name` resolves
+    /// through the search path. Default `None`.
+    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+        let _ = name;
+        None
+    }
+
+    /// [`bound_relation`](Self::bound_relation) for the sequence a `nextval` / `currval` /
+    /// `setval` literal names.
+    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+        let _ = name;
+        None
+    }
+
+    /// Whether `schema` holds a sequence named `name`. Default `false`; the production adapter asks
+    /// the engine.
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        let _ = (schema, name);
+        Ok(false)
     }
 
     /// The definition of a SQL scalar function named `name`, or `None` if no such function exists.
@@ -1528,7 +1566,9 @@ fn analyze_create_materialized_view(
     {
         return Err(Error::TableExists { name: cv.name });
     }
-    let (body, resolved) = resolving_tables(|| analyze_select((*cv.query).clone(), catalog));
+    // The body's names are bound to what they resolve to now (see `NameBindings`).
+    let ((body, resolved), bindings) =
+        recording_bindings(|| resolving_tables(|| analyze_select((*cv.query).clone(), catalog)));
     let body = body?;
     if cv.materialized {
         refuse_temporary_in_materialized_view(&resolved.tables, catalog.temp_schema().as_deref())?;
@@ -1545,13 +1585,6 @@ fn analyze_create_materialized_view(
                 found: cv.columns.len(),
             });
         }
-        // The body's names are bound to what they resolved to now, unless one resolved to a
-        // temporary table, which no other session sees and which goes with this one.
-        let temp = catalog.temp_schema();
-        let reads_temporary = resolved
-            .tables
-            .iter()
-            .any(|t| temp.as_deref() == Some(t.table.schema.as_str()));
         return Ok(LogicalPlan::CreateView(CreatePlainViewPlan {
             name: cv.name,
             schema: cv
@@ -1562,7 +1595,7 @@ fn analyze_create_materialized_view(
             definition_sql: cv.definition_sql,
             columns: cv.columns,
             check_option: cv.check_option,
-            search_path: (!reads_temporary).then(|| catalog.search_path()),
+            bindings,
         }));
     }
     let mut columns: Vec<(String, ColumnType)> = body
@@ -2375,20 +2408,108 @@ fn lookup_table_ref_unrecorded(
     if let Some(s) = schema {
         return catalog.lookup_table_in(s, name);
     }
-    // Unqualified: a temporary table shadows the search path — resolve the session's temp schema
-    // first, so `t` finds the session's temp `t` before any durable `public.t`.
+    // In a stored definition whose names are bound, the name means the relation of its schema
+    // and nothing else.
+    if let Some(bound) = catalog.bound_relation(name) {
+        let Some(s) = bound else {
+            return Ok(None);
+        };
+        note_binding(|names| names.bind_relation(name, &s));
+        return catalog.lookup_table_in(&s, name);
+    }
+    let found = unqualified_table(name, catalog)?;
+    if let Some(table) = &found {
+        note_binding(|names| names.bind_relation(name, &table.schema));
+    }
+    Ok(found)
+}
+
+/// An unqualified table name resolved for the session: its own temporary table of that name, else
+/// the first schema of the search path holding one.
+fn unqualified_table(name: &str, catalog: &dyn Catalog) -> Result<Option<TableSchema>, Error> {
+    // A temporary table shadows the search path — resolve the session's temp schema first, so `t`
+    // finds the session's temp `t` before any durable `public.t`.
     if let Some(temp) = catalog.temp_schema()
         && let Some(table) = catalog.lookup_table_in(&temp, name)?
     {
         return Ok(Some(table));
     }
-    // Unqualified: walk the search path, taking the first schema that has the table.
+    // Walk the search path, taking the first schema that has the table.
     for s in catalog.search_path() {
         if let Some(table) = catalog.lookup_table_in(&s, name)? {
             return Ok(Some(table));
         }
     }
     Ok(None)
+}
+
+thread_local! {
+    /// The bindings being recorded for the stored definition analyzed on this thread
+    /// ([`recording_bindings`]), with how many nested definitions have paused the recording; `None`
+    /// when nothing is recorded.
+    static BINDINGS: std::cell::RefCell<Option<(NameBindings, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work`, the analysis of a stored definition being made, and return with its result what its
+/// unqualified relation and sequence names resolved to ([`NameBindings`]). Names a nested
+/// definition resolves (a view the body reads, a policy of a table it reads, a function it
+/// calls) are that definition's own and are left out.
+pub(crate) fn recording_bindings<R>(work: impl FnOnce() -> R) -> (R, NameBindings) {
+    /// Puts back what an enclosing call was recording, also when `work` unwinds.
+    struct Restore(Option<(NameBindings, usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDINGS.with(|cell| {
+                cell.replace(self.0.take());
+            });
+        }
+    }
+    let restore = Restore(BINDINGS.with(|cell| cell.replace(Some((NameBindings::default(), 0)))));
+    let result = work();
+    let names = BINDINGS
+        .with(|cell| cell.borrow().as_ref().map(|(names, _)| names.clone()))
+        .unwrap_or_default();
+    drop(restore);
+    (result, names)
+}
+
+/// Keep what is analyzed until the returned guard drops out of the bindings being recorded: it is
+/// another definition's (see [`recording_bindings`]).
+pub(super) fn pause_bindings() -> PausedBindings {
+    BINDINGS.with(|cell| {
+        if let Some((_, paused)) = cell.borrow_mut().as_mut() {
+            *paused += 1;
+        }
+    });
+    PausedBindings
+}
+
+/// Resumes the recording [`pause_bindings`] paused.
+pub(super) struct PausedBindings;
+
+impl Drop for PausedBindings {
+    fn drop(&mut self) {
+        BINDINGS.with(|cell| {
+            if let Some((_, paused)) = cell.borrow_mut().as_mut() {
+                *paused = paused.saturating_sub(1);
+            }
+        });
+    }
+}
+
+/// Whether the bindings of a definition being made are being recorded on this thread now.
+pub(super) fn recording_bindings_now() -> bool {
+    BINDINGS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))
+}
+
+/// Record a binding of the definition being made, if one is being recorded and not paused.
+pub(super) fn note_binding(note: impl FnOnce(&mut NameBindings)) {
+    BINDINGS.with(|cell| {
+        if let Some((names, 0)) = cell.borrow_mut().as_mut() {
+            note(names);
+        }
+    });
 }
 
 /// A table a table reference resolved to while [`resolving_tables`] ran.
@@ -2703,14 +2824,19 @@ fn analyze_create_policy(
             name: cp.table.clone(),
         })?;
     let scope = single_table_scope(&table);
-    for predicate in [cp.using.as_deref(), cp.check.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        let expr = crate::parser::parse_expression(predicate)?;
-        // `analyze_predicate` type-checks the expression as boolean against the table's columns.
-        analyze_predicate(Some(expr), &scope, catalog)?;
-    }
+    // The names the predicates read are bound to what they resolve to now.
+    let (analyzed, bindings) = recording_bindings(|| {
+        for predicate in [cp.using.as_deref(), cp.check.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let expr = crate::parser::parse_expression(predicate)?;
+            // `analyze_predicate` type-checks the expression as boolean against the table's columns.
+            analyze_predicate(Some(expr), &scope, catalog)?;
+        }
+        Ok::<(), Error>(())
+    });
+    analyzed?;
     Ok(LogicalPlan::CreatePolicy(CreatePolicyPlan {
         schema: table.schema,
         name: cp.name,
@@ -2721,6 +2847,7 @@ fn analyze_create_policy(
         roles: cp.roles,
         using: cp.using,
         check: cp.check,
+        bindings,
     }))
 }
 
@@ -2747,16 +2874,36 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
             ))
         })?;
 
+    // A clause the statement keeps keeps the names it was bound to; a new one binds its names to
+    // what they resolve to now.
+    let kept = catalog.lookup_policy_bindings(&table.schema, &table.name, &existing)?;
+    let kept_catalog = match kept {
+        Some(names) => view_path::Bound::new(catalog, names),
+        None => view_path::Bound::in_default_schema(catalog),
+    };
     // Omitted clauses keep the existing policy's parts; a `Some` replaces them.
     let roles = ap.roles.unwrap_or(existing.roles);
+    let using_is_new = ap.using.is_some();
+    let check_is_new = ap.check.is_some();
     let using = ap.using.or(existing.using);
     let check = ap.check.or(existing.check);
 
     let scope = single_table_scope(&table);
-    for predicate in [using.as_deref(), check.as_deref()].into_iter().flatten() {
-        let expr = crate::parser::parse_expression(predicate)?;
-        analyze_predicate(Some(expr), &scope, catalog)?;
-    }
+    let (analyzed, bindings) = recording_bindings(|| {
+        for (predicate, is_new) in [
+            (using.as_deref(), using_is_new),
+            (check.as_deref(), check_is_new),
+        ] {
+            let Some(predicate) = predicate else {
+                continue;
+            };
+            let expr = crate::parser::parse_expression(predicate)?;
+            let under: &dyn Catalog = if is_new { catalog } else { &kept_catalog };
+            analyze_predicate(Some(expr), &scope, under)?;
+        }
+        Ok::<(), Error>(())
+    });
+    analyzed?;
     Ok(LogicalPlan::CreatePolicy(CreatePolicyPlan {
         schema: table.schema,
         name: ap.name,
@@ -2767,6 +2914,7 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
         roles,
         using,
         check,
+        bindings,
     }))
 }
 

@@ -6264,13 +6264,26 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::lookup_view_check_option(self.engine, self.txn, name)
     }
 
-    fn lookup_view_search_path(
+    fn lookup_view_bindings(
         &self,
         key: &str,
         definition: &str,
-    ) -> Result<Option<Vec<String>>, nusadb_sql::Error> {
-        // The path the view was made under, which its body resolves through.
-        nusadb_sql::lookup_view_search_path(self.engine, self.txn, key, definition)
+    ) -> Result<Option<nusadb_sql::NameBindings>, nusadb_sql::Error> {
+        // What the view's names were bound to when it was made.
+        nusadb_sql::lookup_view_bindings(self.engine, self.txn, key, definition)
+    }
+
+    fn lookup_policy_bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &nusadb_sql::PolicyDef,
+    ) -> Result<Option<nusadb_sql::NameBindings>, nusadb_sql::Error> {
+        nusadb_sql::lookup_policy_bindings(self.engine, self.txn, schema, table, policy)
+    }
+
+    fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, nusadb_sql::Error> {
+        nusadb_sql::sequence_in(self.engine, self.txn, schema, name)
     }
 
     fn any_inheritance(&self) -> Result<bool, nusadb_sql::Error> {
