@@ -336,10 +336,7 @@ fn add_parent_rls(
                 &scope,
                 catalog,
             )?;
-            branch.filter = Some(match branch.filter.take() {
-                None => policy,
-                Some(existing) => and_exprs(existing, policy),
-            });
+            branch.filter = Some(super::security_barrier(policy, branch.filter.take()));
             Ok(())
         },
         SetOpTree::Node { left, right, .. } => {
@@ -1258,7 +1255,8 @@ pub(super) fn and_exprs(left: TypedExpr, right: TypedExpr) -> TypedExpr {
 /// For a superuser, an RLS-free table, or a non-base source (CTE / `SELECT` without `FROM`), the
 /// filter is returned unchanged. For a non-superuser reading a single RLS-enabled base table, the
 /// applicable permissive policies are folded into one predicate (default-deny `FALSE` when none
-/// apply) and `AND`-combined with the existing filter. A `JOIN` over an RLS table is refused — the
+/// apply) and combined with the existing filter as a security barrier ([`security_barrier`]): the
+/// statement's own predicate runs on no row the policies hide. A `JOIN` over an RLS table is refused — the
 /// per-relation predicate placement that joins need is a follow-up; refusing fails closed.
 fn apply_rls(
     filter: Option<TypedExpr>,
@@ -1287,10 +1285,7 @@ fn apply_rls(
         &policy_scope,
         catalog,
     )?;
-    Ok(Some(match filter {
-        None => policy,
-        Some(existing) => and_exprs(existing, policy),
-    }))
+    Ok(Some(super::security_barrier(policy, filter)))
 }
 
 /// Build the row predicate that selects which rows a non-superuser may touch on `table` for a

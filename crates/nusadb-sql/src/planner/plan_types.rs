@@ -1877,6 +1877,10 @@ pub enum OnConflictPlan {
         /// Optional `WHERE` predicate over the same combined scope; the update is applied only when
         /// it evaluates to `TRUE`.
         filter: Option<TypedExpr>,
+        /// For a session under row-level security, the `USING` predicate of the table's UPDATE
+        /// policies over the existing row (ordinals `[0, n)`): a conflicting row it does not accept
+        /// is refused with `42501` before the `WHERE` or a `SET` value is evaluated on it.
+        rls_using: Option<TypedExpr>,
     },
 }
 

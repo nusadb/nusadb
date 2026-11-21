@@ -1374,7 +1374,58 @@ pub(super) fn eval_correlated(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ast::Value, Error> {
+    use crate::planner::TypedExprKind as K;
     crate::stack::check()?;
+    match &expr.kind {
+        // A searched CASE takes its branches in order, as the evaluator does, so a subquery in a
+        // branch it does not take is never run for this row: the security barrier over a table
+        // with row-level security keeps the statement's own subqueries off the rows the policies
+        // hide this way.
+        K::Case {
+            operand: None,
+            branches,
+            default,
+        } if expr.ty == ColumnType::Bool && contains_subquery(expr) => {
+            for branch in branches {
+                if matches!(
+                    eval_correlated(&branch.when, row, engine, txn)?,
+                    ast::Value::Bool(true)
+                ) {
+                    return eval_correlated(&branch.then, row, engine, txn);
+                }
+            }
+            return default.as_deref().map_or(Ok(ast::Value::Null), |d| {
+                eval_correlated(d, row, engine, txn)
+            });
+        },
+        // Each side of AND / OR is decided on its own, so a CASE inside either is taken as above.
+        K::Binary {
+            left,
+            op: op @ (ast::BinaryOp::And | ast::BinaryOp::Or),
+            right,
+        } if contains_subquery(expr) => {
+            let value = |v| {
+                Box::new(TypedExpr {
+                    kind: K::Literal(v),
+                    ty: ColumnType::Bool,
+                })
+            };
+            let left = value(eval_correlated(left, row, engine, txn)?);
+            let right = value(eval_correlated(right, row, engine, txn)?);
+            return eval::eval(
+                &TypedExpr {
+                    kind: K::Binary {
+                        left,
+                        op: *op,
+                        right,
+                    },
+                    ty: ColumnType::Bool,
+                },
+                row,
+            );
+        },
+        _ => {},
+    }
     let mut resolved = expr.clone();
     {
         let _outer = eval::bind_outer_row(row.clone());

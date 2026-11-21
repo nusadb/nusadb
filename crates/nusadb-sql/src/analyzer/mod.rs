@@ -1689,6 +1689,166 @@ pub(crate) fn ivm_base_table(body: &SelectPlan) -> Option<IvmBase> {
     })
 }
 
+/// Whether evaluating `expr` on a row may tell its caller more about the row than the value it
+/// yields: whether it applies to the row's columns anything that is not leakproof.
+///
+/// Leakproof are the operations that read values and fail on none: comparisons (`=`, `<>`, `<`,
+/// `<=`, `>`, `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list, `BETWEEN`, `IS [NOT] NULL`,
+/// `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, `CASE` and `COALESCE` over leakproof
+/// parts, and the widening casts that cannot fail. Every function, user-defined or built-in, every
+/// other cast and operator (arithmetic can overflow or divide by zero, a cast can reject a value),
+/// pattern matches and subqueries are not. A part that reads no column of the row (a constant, a
+/// parameter, a column of an outer query) leaks nothing about it, whatever it calls.
+pub(crate) fn expr_leaks_row(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(|| expr_leaks_row_step(expr))
+}
+
+fn expr_leaks_row_step(expr: &TypedExpr) -> bool {
+    use crate::planner::TypedExprKind as K;
+    if !expr_reads_row(expr) {
+        return false;
+    }
+    match &expr.kind {
+        K::Column(_) => false,
+        K::Binary { left, op, right } => {
+            !matches!(
+                op,
+                ast::BinaryOp::And
+                    | ast::BinaryOp::Or
+                    | ast::BinaryOp::Eq
+                    | ast::BinaryOp::NotEq
+                    | ast::BinaryOp::Lt
+                    | ast::BinaryOp::LtEq
+                    | ast::BinaryOp::Gt
+                    | ast::BinaryOp::GtEq
+            ) || expr_leaks_row(left)
+                || expr_leaks_row(right)
+        },
+        K::Unary {
+            op: ast::UnaryOp::Not,
+            expr: inner,
+        }
+        | K::IsNull { expr: inner, .. }
+        | K::IsBool { expr: inner, .. } => expr_leaks_row(inner),
+        K::IsDistinctFrom { left, right, .. } => expr_leaks_row(left) || expr_leaks_row(right),
+        K::InList {
+            expr: inner, list, ..
+        } => expr_leaks_row(inner) || list.iter().any(expr_leaks_row),
+        K::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => expr_leaks_row(inner) || expr_leaks_row(low) || expr_leaks_row(high),
+        K::Case {
+            operand,
+            branches,
+            default,
+        } => {
+            operand.as_deref().is_some_and(expr_leaks_row)
+                || branches
+                    .iter()
+                    .any(|b| expr_leaks_row(&b.when) || expr_leaks_row(&b.then))
+                || default.as_deref().is_some_and(expr_leaks_row)
+        },
+        K::Coalesce(args) => args.iter().any(expr_leaks_row),
+        K::Cast(inner, _) => !cast_cannot_fail(inner.ty, expr.ty) || expr_leaks_row(inner),
+        _ => true,
+    }
+}
+
+/// Whether a cast from `from` to `to` succeeds for every value: one between integer widths that
+/// only grow, from an integer to a floating-point type, an unconstrained decimal or text, or to
+/// unbounded text.
+const fn cast_cannot_fail(from: ColumnType, to: ColumnType) -> bool {
+    use ColumnType as T;
+    matches!(
+        (from, to),
+        (T::SmallInt, T::SmallInt | T::Int | T::BigInt)
+            | (T::Int, T::Int | T::BigInt)
+            | (T::BigInt, T::BigInt)
+            | (
+                T::SmallInt | T::Int | T::BigInt,
+                T::Float | T::Real | T::Numeric { precision: 0, .. } | T::Text
+            )
+            | (T::Text | T::VarChar(_) | T::Char(_), T::Text)
+            | (T::Bool, T::Bool | T::Text)
+    )
+}
+
+/// Whether `expr` reads a column of the row it is evaluated on (an outer query's column is a
+/// value fixed for the whole evaluation, not this row's).
+fn expr_reads_row(expr: &TypedExpr) -> bool {
+    use crate::planner::TypedExprKind as K;
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            K::Column(_) | K::AggregateRef(_) => return true,
+            // A subquery's own columns are not this row's; one it correlates with this row is read
+            // through the outer reference the subquery holds, which it may pass to anything.
+            K::ScalarSubquery(_)
+            | K::Exists { .. }
+            | K::InSubquery { .. }
+            | K::QuantifiedSubquery { .. } => return true,
+            _ => push_children(node, &mut stack),
+        }
+    }
+    false
+}
+
+/// `policy`, the row-level security predicate of a table, with `user`, the predicate the statement
+/// gives over the same rows, as a security barrier: the policy decides on every row, and the
+/// conjuncts of `user` that may leak a row ([`expr_leaks_row`]) are evaluated only on a row the
+/// policy accepted, as `CASE WHEN policy THEN rest ELSE false END`, so a function the session calls
+/// in them never sees a row the policy hides, and nothing it could raise on one is raised. The
+/// leakproof conjuncts stay beside the policy, where an index scan can still use them; they reveal
+/// nothing about a row they are evaluated on.
+pub(super) fn security_barrier(policy: TypedExpr, user: Option<TypedExpr>) -> TypedExpr {
+    let Some(user) = user else {
+        return policy;
+    };
+    let mut conjuncts = Vec::new();
+    let mut pending = vec![user];
+    while let Some(expr) = pending.pop() {
+        let ty = expr.ty;
+        match expr.kind {
+            crate::planner::TypedExprKind::Binary {
+                left,
+                op: ast::BinaryOp::And,
+                right,
+            } => {
+                // Popped in order: left before right.
+                pending.push(*right);
+                pending.push(*left);
+            },
+            kind => conjuncts.push(TypedExpr { kind, ty }),
+        }
+    }
+    let (gated, beside): (Vec<TypedExpr>, Vec<TypedExpr>) =
+        conjuncts.into_iter().partition(expr_leaks_row);
+    let mut combined = match gated.into_iter().reduce(and_exprs) {
+        None => policy,
+        Some(rest) => TypedExpr {
+            kind: crate::planner::TypedExprKind::Case {
+                operand: None,
+                branches: vec![TypedCaseBranch {
+                    when: policy,
+                    then: rest,
+                }],
+                default: Some(Box::new(TypedExpr {
+                    kind: crate::planner::TypedExprKind::Literal(ast::Value::Bool(false)),
+                    ty: ColumnType::Bool,
+                })),
+            },
+            ty: ColumnType::Bool,
+        },
+    };
+    for conjunct in beside {
+        combined = and_exprs(combined, conjunct);
+    }
+    combined
+}
+
 /// Whether a typed expression is stable enough to maintain incrementally: it always yields
 /// the same value for the same base row. Rejects subqueries, correlated/aggregate references, scalar
 /// UDFs (which may be non-deterministic), set-returning calls, and volatile built-ins (`NOW`,

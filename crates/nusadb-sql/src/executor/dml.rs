@@ -64,6 +64,7 @@ pub(super) fn run_insert(
                 target,
                 assignments,
                 filter,
+                rls_using,
             }) => upsert_rows(
                 &plan.table,
                 &plan.columns,
@@ -73,6 +74,7 @@ pub(super) fn run_insert(
                 target,
                 assignments,
                 filter.as_ref(),
+                rls_using.as_ref(),
                 engine,
                 txn,
                 true,
@@ -238,6 +240,7 @@ fn insert_into_partition_tree(
             Some(OnConflictPlan::DoUpdate {
                 assignments,
                 filter,
+                rls_using,
                 ..
             }) => upsert_rows(
                 &leaf,
@@ -248,6 +251,7 @@ fn insert_into_partition_tree(
                 &arbiters.on(&leaf)?,
                 assignments,
                 filter.as_ref(),
+                rls_using.as_ref(),
                 engine,
                 txn,
                 own_triggers,
@@ -2132,6 +2136,7 @@ fn upsert_rows(
     target: &ConflictArbiter,
     assignments: &[(usize, crate::planner::TypedExpr)],
     filter: Option<&crate::planner::TypedExpr>,
+    rls_using: Option<&crate::planner::TypedExpr>,
     engine: &dyn StorageEngine,
     txn: TxnId,
     fire_statement_triggers: bool,
@@ -2211,6 +2216,19 @@ fn upsert_rows(
             // Evaluate SET / WHERE against `existing ++ EXCLUDED(proposed)`.
             let mut combined = erow.clone();
             combined.extend(prow.iter().cloned());
+            // Under row-level security the existing row must be one the UPDATE policies grant,
+            // decided before anything the statement wrote is evaluated on it.
+            if let Some(using) = rls_using
+                && !matches!(eval::eval(using, &combined)?, ast::Value::Bool(true))
+            {
+                return Err(Error::Coded {
+                    message: format!(
+                        "new row violates row-level security policy (USING expression) for table \"{}\"",
+                        table.name
+                    ),
+                    sqlstate: "42501",
+                });
+            }
             if let Some(predicate) = filter
                 && !matches!(eval::eval(predicate, &combined)?, ast::Value::Bool(true))
             {

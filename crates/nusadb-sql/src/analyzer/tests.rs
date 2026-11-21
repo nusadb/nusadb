@@ -2904,3 +2904,56 @@ fn an_overlay_answers_every_question_of_the_catalog() {
         assert!(missing.is_empty(), "{name} does not answer {missing:?}");
     }
 }
+
+/// A predicate leaks a row when it applies something not leakproof to the row's columns: a
+/// function, arithmetic, a cast that can fail, a pattern match or a subquery. Comparisons, the
+/// boolean connectives, `IN`, `BETWEEN` and `IS NULL` over columns and constants do not, and
+/// neither does anything over constants alone.
+#[test]
+fn which_predicates_may_run_on_a_row_the_policies_hide() {
+    let filter = |predicate: &str| {
+        let LogicalPlan::Select(p) = plan(
+            &format!("SELECT id FROM users WHERE {predicate}"),
+            &catalog(),
+        )
+        .unwrap() else {
+            panic!("expected a SELECT plan");
+        };
+        p.filter.unwrap()
+    };
+    for leakproof in [
+        "id = 1",
+        "id = 1 AND name = 'x'",
+        "id < 5 OR NOT active",
+        "id IN (1, 2, 3)",
+        "age BETWEEN 1 AND 9",
+        "name IS NULL",
+        "active IS TRUE",
+        "id IS DISTINCT FROM age",
+        "1 / 0 = 1",
+        "id = abs(-4)",
+        "CAST(id AS BIGINT) = 5",
+        "COALESCE(age, 0) = 3",
+    ] {
+        assert!(
+            !super::expr_leaks_row(&filter(leakproof)),
+            "{leakproof} leaks"
+        );
+    }
+    for leaky in [
+        "id + 1 = 2",
+        "1 / id > 0",
+        "lower(name) = 'x'",
+        "name LIKE 'x%'",
+        "CAST(name AS INT) = 1",
+        "CAST(age AS SMALLINT) = 1",
+        "id IN (SELECT 1)",
+        "EXISTS (SELECT 1 WHERE users.id = 1)",
+        "id = 1 AND lower(name) = 'x'",
+    ] {
+        assert!(
+            super::expr_leaks_row(&filter(leaky)),
+            "{leaky} is leakproof"
+        );
+    }
+}

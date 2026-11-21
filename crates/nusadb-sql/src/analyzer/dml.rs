@@ -267,10 +267,26 @@ fn analyze_on_conflict(
             Some(typed)
         },
     };
+    // Row-level security: the existing row an upsert would update must be one the UPDATE policies'
+    // USING grant, as for a plain UPDATE; the executor checks it before evaluating anything of the
+    // statement's on it.
+    let rls_using = if !catalog.is_superuser() && catalog.rls_enabled(&table.schema, &table.name)? {
+        let policy_scope = super::target_named(&scope, table.columns.len(), &table.name);
+        Some(build_rls_predicate(
+            &table.schema,
+            &table.name,
+            ast::PolicyCommand::Update,
+            &policy_scope,
+            catalog,
+        )?)
+    } else {
+        None
+    };
     Ok(OnConflictPlan::DoUpdate {
         target,
         assignments: typed,
         filter,
+        rls_using,
     })
 }
 
@@ -1194,7 +1210,7 @@ pub(super) fn analyze_update(
         filter = view.narrow(filter, &scope, table.columns.len(), catalog)?;
     }
     // Row-level security: a non-superuser may update only the rows the UPDATE/ALL policies'
-    // USING grant (AND-injected into the filter, like DELETE), and only to values their WITH CHECK
+    // USING grant (a security barrier over the filter, like DELETE), and only to values their WITH CHECK
     // admit (`rls_check`, evaluated against each post-update row by the executor). Default-deny
     // FALSE on both sides when no policy applies.
     let rls_check =
@@ -1207,10 +1223,7 @@ pub(super) fn analyze_update(
                 &policy_scope,
                 catalog,
             )?;
-            filter = Some(match filter {
-                None => using,
-                Some(existing) => and_exprs(existing, using),
-            });
+            filter = Some(security_barrier(using, filter));
             Some(build_rls_check_predicate(
                 &access.schema,
                 &access.name,
@@ -1367,10 +1380,7 @@ pub(super) fn analyze_delete(
             &policy_scope,
             catalog,
         )?;
-        filter = Some(match filter {
-            None => policy,
-            Some(existing) => and_exprs(existing, policy),
-        });
+        filter = Some(security_barrier(policy, filter));
     }
     Ok(DeletePlan {
         table,

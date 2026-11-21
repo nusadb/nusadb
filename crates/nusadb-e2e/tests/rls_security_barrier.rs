@@ -1,0 +1,280 @@
+//! Row-level security as a security barrier: the policies decide on every row first, and what the
+//! statement itself evaluates (its WHERE, the functions it calls there, its subqueries, its select
+//! list, its sort and grouping keys, an upsert's WHERE and SET) runs only on rows they accept. A
+//! function the session calls never sees a hidden row, and nothing it would raise on one is
+//! raised. Leakproof predicates may still run beside the policies, so a point lookup keeps its index.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use wire_session::{Conn, Db, ok, one, refused, run_as};
+
+/// `owner` keeps `sec` (two rows of its own, two of alice's) under a SELECT / UPDATE / DELETE
+/// policy that shows a role its own rows; alice may read and write the table and logs every value
+/// her functions see.
+async fn setup() -> Db {
+    let mut db = Db::new().await;
+    for sql in [
+        "GRANT CREATE, USAGE ON SCHEMA public TO owner, alice",
+        "ALTER ROLE owner NOSUPERUSER",
+    ] {
+        let _ = wire_session::run(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, who TEXT, secret TEXT, n INT)",
+        "INSERT INTO sec VALUES (1, 'alice', 'visible1', 1), (2, 'owner', 'HIDDEN2', 0), \
+         (3, 'owner', 'HIDDEN3', 0), (4, 'alice', 'visible4', 4)",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON sec TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for sql in [
+        "ALTER TABLE sec ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY ps ON sec FOR SELECT USING (who = current_user)",
+        "CREATE POLICY pu ON sec FOR UPDATE USING (who = current_user)",
+        "CREATE POLICY pd ON sec FOR DELETE USING (who = current_user)",
+        "CREATE POLICY pi ON sec FOR INSERT WITH CHECK (true)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE leaklog (v TEXT)",
+        "CREATE FUNCTION leak(x TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO leaklog VALUES (x); RETURN true; END $$",
+        "CREATE FUNCTION leakn(x INT) RETURNS INT LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO leaklog VALUES ('n' || x); RETURN x; END $$",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    db
+}
+
+/// How many values alice's functions logged from hidden rows, emptying the log.
+async fn hidden_seen(alice: &mut Conn) -> String {
+    let seen = one(
+        alice,
+        "SELECT count(*) FROM leaklog WHERE v LIKE 'HIDDEN%' OR v = 'n0'",
+    )
+    .await;
+    ok(alice, "DELETE FROM leaklog").await;
+    seen
+}
+
+/// The rows of `sql` as `a,b|c,d`.
+fn joined(rows: &[Vec<Option<String>>]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| v.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[tokio::test]
+async fn a_function_in_a_statement_sees_no_row_the_policies_hide() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    ok(alice, "CREATE VIEW secv AS SELECT * FROM sec").await;
+    // Each statement, with what alice is shown: only her rows, whatever she calls on them.
+    let reads = [
+        ("SELECT id FROM sec WHERE leak(secret) ORDER BY id", "1|4"),
+        ("SELECT count(*) FROM sec WHERE leak(secret)", "2"),
+        (
+            "SELECT id FROM sec WHERE length(secret) > 0 AND leak(secret) ORDER BY id",
+            "1|4",
+        ),
+        (
+            "SELECT id FROM sec WHERE leak(secret) AND id < 100 ORDER BY id",
+            "1|4",
+        ),
+        (
+            "SELECT id FROM sec WHERE secret = 'HIDDEN2' OR leak(secret) ORDER BY id",
+            "1|4",
+        ),
+        ("SELECT id FROM sec WHERE id = 2 AND leak(secret)", ""),
+        ("SELECT (SELECT count(*) FROM sec WHERE leak(secret))", "2"),
+        (
+            "SELECT s.id FROM (SELECT 1 AS one) t, \
+             LATERAL (SELECT id FROM sec WHERE leak(sec.secret) AND t.one = 1) s ORDER BY 1",
+            "1|4",
+        ),
+        (
+            "WITH c AS (SELECT id FROM sec WHERE leak(secret)) SELECT id FROM c ORDER BY id",
+            "1|4",
+        ),
+        (
+            "WITH c AS (SELECT * FROM sec) SELECT id FROM c WHERE leak(c.secret) ORDER BY id",
+            "1|4",
+        ),
+        (
+            "SELECT id FROM (SELECT * FROM sec) s WHERE leak(s.secret) ORDER BY id",
+            "1|4",
+        ),
+        ("SELECT id FROM secv WHERE leak(secret) ORDER BY id", "1|4"),
+        (
+            "SELECT id FROM sec WHERE EXISTS (SELECT 1 WHERE leak(sec.secret)) ORDER BY id",
+            "1|4",
+        ),
+        (
+            "SELECT id FROM sec WHERE (SELECT leak(sec.secret)) ORDER BY id",
+            "1|4",
+        ),
+        (
+            "SELECT id, leak(secret) FROM sec ORDER BY id",
+            "1,true|4,true",
+        ),
+        ("SELECT id FROM sec ORDER BY leak(secret), id", "1|4"),
+        (
+            "SELECT leak(secret), count(*) FROM sec GROUP BY 1",
+            "true,2",
+        ),
+        ("SELECT count(*) FILTER (WHERE leak(secret)) FROM sec", "2"),
+        (
+            "SELECT id, row_number() OVER (ORDER BY leak(secret), id) FROM sec ORDER BY id",
+            "1,1|4,2",
+        ),
+        ("SELECT DISTINCT leak(secret) FROM sec", "true"),
+        ("SELECT id FROM sec WHERE leakn(n) >= 0 ORDER BY id", "1|4"),
+    ];
+    for extended in [false, true] {
+        for (sql, want) in reads {
+            let rows = run_as(alice, sql, extended)
+                .await
+                .unwrap_or_else(|code| panic!("`{sql}` was refused with {code}"));
+            assert_eq!(joined(&rows), want, "{sql} (extended: {extended})");
+            assert_eq!(
+                hidden_seen(alice).await,
+                "0",
+                "{sql} (extended: {extended})"
+            );
+        }
+    }
+    // A cursor and a prepared statement are the same statement.
+    for sql in [
+        "BEGIN",
+        "DECLARE cur CURSOR FOR SELECT id FROM sec WHERE leak(secret) ORDER BY id",
+    ] {
+        ok(alice, sql).await;
+    }
+    assert_eq!(joined(&ok(alice, "FETCH ALL FROM cur").await), "1|4");
+    ok(alice, "COMMIT").await;
+    assert_eq!(hidden_seen(alice).await, "0");
+    ok(
+        alice,
+        "PREPARE q AS SELECT id FROM sec WHERE leak(secret) ORDER BY id",
+    )
+    .await;
+    assert_eq!(joined(&ok(alice, "EXECUTE q").await), "1|4");
+    assert_eq!(hidden_seen(alice).await, "0");
+}
+
+#[tokio::test]
+async fn an_error_a_hidden_row_would_raise_is_not_raised() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    // `n` is 0 on the hidden rows only.
+    for extended in [false, true] {
+        for (sql, want) in [
+            ("SELECT id FROM sec WHERE 1 / n > 0 ORDER BY id", "1"),
+            (
+                "SELECT id FROM sec WHERE (CASE WHEN n = 0 THEN 'oops' ELSE '1' END)::INT > 0 \
+                 ORDER BY id",
+                "1|4",
+            ),
+            ("SELECT id FROM sec WHERE id = 2 AND 1 / n > 0", ""),
+            ("SELECT sum(10 / n) FROM sec", "12"),
+        ] {
+            let rows = run_as(alice, sql, extended)
+                .await
+                .unwrap_or_else(|code| panic!("`{sql}` was refused with {code}"));
+            assert_eq!(joined(&rows), want, "{sql} (extended: {extended})");
+        }
+    }
+    ok(alice, "UPDATE sec SET n = n WHERE 1 / n > 0").await;
+    ok(alice, "DELETE FROM sec WHERE 1 / n > 100").await;
+}
+
+#[tokio::test]
+async fn an_update_or_delete_evaluates_nothing_of_its_own_on_a_hidden_row() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    ok(alice, "UPDATE sec SET n = n WHERE leak(secret)").await;
+    assert_eq!(hidden_seen(alice).await, "0");
+    assert_eq!(
+        joined(
+            &ok(
+                alice,
+                "UPDATE sec SET n = n WHERE id > 0 AND leak(secret) RETURNING id, leak(secret)",
+            )
+            .await
+        ),
+        "1,true|4,true"
+    );
+    assert_eq!(hidden_seen(alice).await, "0");
+    ok(alice, "DELETE FROM sec WHERE leak(secret) AND n < 0").await;
+    assert_eq!(hidden_seen(alice).await, "0");
+}
+
+#[tokio::test]
+async fn an_upsert_onto_a_hidden_row_is_refused_before_its_where_or_set_runs() {
+    let mut db = setup().await;
+    for sql in [
+        "INSERT INTO sec VALUES (2, 'alice', 'x', 0) ON CONFLICT (id) DO UPDATE SET n = 5",
+        "INSERT INTO sec VALUES (2, 'alice', 'x', 0) ON CONFLICT (id) \
+         DO UPDATE SET n = sec.n WHERE leak(sec.secret)",
+        "INSERT INTO sec VALUES (3, 'alice', 'x', 0) ON CONFLICT (id) \
+         DO UPDATE SET n = leakn(length(sec.secret))",
+        "INSERT INTO sec VALUES (3, 'alice', 'x', 0) ON CONFLICT (id) \
+         DO UPDATE SET n = 5 WHERE 1 / sec.n > 0",
+    ] {
+        refused(&mut db.alice, sql, "42501").await;
+        assert_eq!(hidden_seen(&mut db.alice).await, "0", "{sql}");
+    }
+    // Her own row is upserted as before.
+    assert_eq!(
+        one(
+            &mut db.alice,
+            "INSERT INTO sec VALUES (1, 'alice', 'x', 0) ON CONFLICT (id) \
+             DO UPDATE SET n = 9 RETURNING n",
+        )
+        .await,
+        "9"
+    );
+    assert_eq!(
+        joined(&ok(&mut db.root, "SELECT id, n FROM sec ORDER BY id").await),
+        "1,9|2,0|3,0|4,4"
+    );
+}
+
+#[tokio::test]
+async fn a_point_lookup_under_row_level_security_keeps_its_index() {
+    let mut db = setup().await;
+    let plan = joined(&ok(&mut db.alice, "EXPLAIN SELECT id FROM sec WHERE id = 4").await);
+    assert!(plan.contains("IndexScan: sec"), "{plan}");
+    let plan = joined(
+        &ok(
+            &mut db.alice,
+            "EXPLAIN SELECT id FROM sec WHERE id = 4 AND leak(secret)",
+        )
+        .await,
+    );
+    assert!(plan.contains("IndexScan: sec"), "{plan}");
+    assert_eq!(
+        one(&mut db.alice, "SELECT secret FROM sec WHERE id = 4").await,
+        "visible4"
+    );
+    assert!(
+        ok(&mut db.alice, "SELECT secret FROM sec WHERE id = 2")
+            .await
+            .is_empty()
+    );
+}
