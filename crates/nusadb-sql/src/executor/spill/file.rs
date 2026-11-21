@@ -122,6 +122,7 @@ impl Drop for SharedPath {
 }
 
 /// A finished spill file that several cursors read independently, each from the start.
+#[derive(Clone)]
 pub(in crate::executor) struct SharedSpill {
     path: std::rc::Rc<SharedPath>,
 }

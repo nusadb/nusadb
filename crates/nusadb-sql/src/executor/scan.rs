@@ -158,7 +158,7 @@ pub(super) fn scan_rows(
     // in-memory rows from the registry instead of the storage engine.
     if let Some(rows) = super::recursive::working_set(table.id) {
         crate::cancel::check()?;
-        return Ok(rows);
+        return rows.into_rows();
     }
     Ok(scan_table(table, engine, txn)?
         .into_iter()
@@ -184,6 +184,7 @@ pub(super) fn scan_rows_projected(
     if let Some(rows) = super::recursive::working_set(table.id) {
         crate::cancel::check()?;
         return Ok(rows
+            .into_rows()?
             .into_iter()
             .map(|r| columns.iter().filter_map(|&i| r.get(i).cloned()).collect())
             .collect());

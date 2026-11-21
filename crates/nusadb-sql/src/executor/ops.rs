@@ -2338,10 +2338,16 @@ pub(super) fn run_once(
             // the outer query reads the *same* rows — a volatile function (`random()`, `nextval()`)
             // is evaluated once, matching the reference engine, rather than re-evaluated per inlined
             // reference (which would hand out a different value at each site).
-            PhysicalPlan::Select(op, _est) => ExecutionResult::Rows {
-                columns: Vec::new(),
-                rows: execute_op(op, engine, txn)?,
-                command: RowsCommand::Select,
+            // Its rows stream into the binding, which keeps them on disk past the work memory.
+            PhysicalPlan::Select(op, _est) => {
+                let mut rows = super::recursive::BoundRowsBuilder::new();
+                let mut source = super::stream::stream_op(op, engine, txn)?;
+                while let Some(row) = source.try_next()? {
+                    rows.push(row)?;
+                }
+                drop(source);
+                guards.push(super::recursive::bind(cte.id, rows.finish()?));
+                continue;
             },
             _ => {
                 return Err(Error::Internal(
@@ -2356,7 +2362,10 @@ pub(super) fn run_once(
             ExecutionResult::Rows { rows, .. } => rows,
             _ => Vec::new(),
         };
-        guards.push(super::recursive::bind(cte.id, rows));
+        guards.push(super::recursive::bind(
+            cte.id,
+            super::recursive::BoundRows::memory(rows),
+        ));
     }
     Ok(guards)
 }
@@ -4338,7 +4347,8 @@ fn run_recursive_cte(
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     // Materialize each CTE fully before binding any, so the body sees complete results.
-    let mut materialized: Vec<(nusadb_core::TableId, Vec<Row>)> = Vec::with_capacity(ctes.len());
+    let mut materialized: Vec<(nusadb_core::TableId, super::recursive::BoundRows)> =
+        Vec::with_capacity(ctes.len());
     for cte in ctes {
         materialized.push((cte.id, materialize_recursive_cte(cte, engine, txn)?));
     }
@@ -4358,7 +4368,10 @@ fn materialize_recursive_cte(
     cte: &PhysicalRecursiveCte,
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<Vec<Row>, Error> {
+) -> Result<super::recursive::BoundRows, Error> {
+    if cte.union_all {
+        return materialize_recursive_union_all(cte, engine, txn);
+    }
     let base = execute_op(&cte.base, engine, txn)?;
     let (mut accumulated, mut working) = if cte.union_all {
         (base.clone(), base)
@@ -4401,7 +4414,10 @@ fn materialize_recursive_cte(
         }
         // Bind the working set so the recursive term's self-reference scans exactly those rows.
         let produced = {
-            let _guard = super::recursive::bind(cte.id, working.clone());
+            let _guard = super::recursive::bind(
+                cte.id,
+                super::recursive::BoundRows::memory(std::mem::take(&mut working)),
+            );
             execute_op(&cte.recursive, engine, txn)?
         };
         if cte.union_all {
@@ -4444,7 +4460,59 @@ fn materialize_recursive_cte(
             ))));
         }
     }
-    Ok(accumulated)
+    Ok(super::recursive::BoundRows::memory(accumulated))
+}
+
+/// [`materialize_recursive_cte`] for `UNION ALL`: every round's rows are kept, so the result is
+/// collected as it grows, in memory up to the work memory and on disk past it when spill-to-disk is
+/// configured (without it, a result past `work_mem` is refused as before). Each round's working set
+/// is the rows the round before produced.
+fn materialize_recursive_union_all(
+    cte: &PhysicalRecursiveCte,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<super::recursive::BoundRows, Error> {
+    let mut working = execute_op(&cte.base, engine, txn)?;
+    let mut accumulated = super::recursive::BoundRowsBuilder::new();
+    let budget = effective_work_mem();
+    let spills = super::spill::spill_config().is_some();
+    let mut accumulated_bytes = 0_usize;
+    let mut iterations = 0;
+    loop {
+        for row in &working {
+            accumulated_bytes += row_bytes(row);
+            accumulated.push(row.clone())?;
+        }
+        if !spills && budget != 0 && accumulated_bytes > budget {
+            return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
+                "recursive CTE exceeded work_mem of {budget} bytes ({accumulated_bytes} bytes \
+                 accumulated); add a termination condition, a more selective query, or raise \
+                 work_mem (SET work_mem / --work-mem)"
+            ))));
+        }
+        if working.is_empty() {
+            break;
+        }
+        // A long or non-terminating recursion is abortable by a statement timeout / cancel request.
+        crate::cancel::check()?;
+        iterations += 1;
+        if iterations > MAX_RECURSIVE_ITERATIONS {
+            return Err(Error::LimitExceeded(format!(
+                "recursive CTE exceeded the {MAX_RECURSIVE_ITERATIONS}-round safety backstop \
+                 (likely a non-terminating recursion under an unlimited work_mem and no statement \
+                 timeout); add a termination condition, set a statement timeout, or a work_mem cap"
+            )));
+        }
+        // Bind the working set so the recursive term's self-reference scans exactly those rows.
+        working = {
+            let _guard = super::recursive::bind(
+                cte.id,
+                super::recursive::BoundRows::memory(std::mem::take(&mut working)),
+            );
+            execute_op(&cte.recursive, engine, txn)?
+        };
+    }
+    accumulated.finish()
 }
 
 /// Window-function evaluation: compute one column per [`WindowExpr`]

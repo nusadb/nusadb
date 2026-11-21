@@ -315,24 +315,11 @@ pub(super) fn stream_op<'a>(
     match op {
         PhysicalOperator::SeqScan { table, columns } => {
             // The rows of a CTE computed before the statement's body (a recursive one's working set,
-            // or one run a single time) live in memory as full-width rows; stream them from there,
-            // as `scan_rows_projected` does (including its setup cancel checkpoint), keeping only
-            // the columns a narrowed scan asks for.
+            // or one run a single time) stream from memory or from their spill file, keeping only
+            // the columns a narrowed scan asks for, as `scan_rows_projected` does.
             if let Some(rows) = super::recursive::working_set(table.id) {
                 crate::cancel::check()?;
-                let rows = if columns.is_empty() {
-                    rows
-                } else {
-                    rows.into_iter()
-                        .map(|row| {
-                            columns
-                                .iter()
-                                .filter_map(|&i| row.get(i).cloned())
-                                .collect()
-                        })
-                        .collect()
-                };
-                return Ok(counted(op, Box::new(Materialized(rows.into_iter()))));
+                return Ok(counted(op, rows.source(columns.clone())?));
             }
             let schema = column_types(table);
             let scan = engine.scan(txn, table.id)?;
