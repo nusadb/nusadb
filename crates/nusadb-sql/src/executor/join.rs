@@ -282,9 +282,11 @@ pub(super) enum GraceBuild {
     Partitioned(Box<GracePartitions>),
 }
 
-/// A grace join whose inputs are hash-partitioned to disk: each partition pair is joined in memory
-/// when the rows before it have been read, so what it holds is one partition pair and its output,
-/// never the whole join.
+/// A grace join whose inputs are hash-partitioned to disk. Each partition joins in chunks of its
+/// build (right) rows that fit the work memory: a chunk is indexed and the partition's probe (left)
+/// rows are streamed from disk against it, so what the join holds is one chunk, one probe row and
+/// that row's matches, however large a partition is. An outer join remembers which probe rows
+/// matched in a bit per row and emits the unmatched ones after the partition's last chunk.
 pub(super) struct GracePartitions {
     right: PartitionSet,
     left: PartitionSet,
@@ -295,15 +297,270 @@ pub(super) struct GracePartitions {
     kind: ast::JoinKind,
     left_width: usize,
     right_width: usize,
-    /// The joined rows of the partition being read.
-    pending: std::vec::IntoIter<Row>,
+    /// What the current chunk may hold.
+    threshold: usize,
+    /// The partition being joined, if any.
+    part: Option<PartitionJoin>,
+    /// Joined rows made by the last probe row, read before the next.
+    pending: std::collections::VecDeque<Row>,
+}
+
+/// The state of one partition's join.
+struct PartitionJoin {
+    /// The rest of the partition's build rows, and the row read past the current chunk.
+    right: Option<super::spill::SpillReader>,
+    peeked: Option<Row>,
+    /// The partition's probe rows, read once per chunk (and once more for unmatched outer rows).
+    left: Option<super::spill::SharedSpill>,
+    /// The current chunk, its index, which of its rows matched, and the memory it holds.
+    chunk: Vec<Row>,
+    index: JoinIndex,
+    chunk_matched: Vec<bool>,
+    #[allow(dead_code, reason = "held for its drop: the memory the chunk takes")]
+    held: super::spill::MemBudget,
+    /// The probe pass over the current chunk, and the ordinal of the next probe row.
+    cursor: Option<super::spill::SpillCursor>,
+    ordinal: usize,
+    /// Whether the current chunk is the partition's last.
+    last_chunk: bool,
+    /// One bit per probe row: matched by some chunk (outer-left joins over several chunks).
+    left_matched: Vec<u64>,
+    /// The pass that emits the probe rows no chunk matched, once every chunk is done.
+    unmatched: Option<super::spill::SpillCursor>,
+    /// The rows of the current chunk no probe row matched, being emitted.
+    unmatched_right: usize,
+    /// Set once the current chunk's probe pass is over.
+    probed: bool,
+}
+
+fn bit_is_set(bits: &[u64], at: usize) -> bool {
+    bits.get(at / 64)
+        .is_some_and(|word| (*word >> (at % 64)) & 1 == 1)
+}
+
+fn set_bit(bits: &mut Vec<u64>, at: usize) {
+    if bits.len() <= at / 64 {
+        bits.resize(at / 64 + 1, 0);
+    }
+    if let Some(word) = bits.get_mut(at / 64) {
+        *word |= 1 << (at % 64);
+    }
+}
+
+impl GracePartitions {
+    const fn keeps_unmatched_left(&self) -> bool {
+        matches!(self.kind, ast::JoinKind::Left | ast::JoinKind::Full)
+    }
+
+    const fn keeps_unmatched_right(&self) -> bool {
+        matches!(self.kind, ast::JoinKind::Right | ast::JoinKind::Full)
+    }
+
+    /// Read the next chunk of build rows of `part` that fits the work memory (at least one row),
+    /// and index it. Returns `false` when the partition has no build rows left.
+    fn next_chunk(&self, part: &mut PartitionJoin) -> Result<bool, Error> {
+        let mut budget = super::spill::MemBudget::new(self.threshold);
+        let mut chunk = Vec::new();
+        if let Some(row) = part.peeked.take() {
+            budget.admit_bytes(super::ops::row_bytes(&row).saturating_mul(2));
+            chunk.push(row);
+        }
+        let mut ended = true;
+        if let Some(reader) = part.right.as_mut() {
+            ended = false;
+            while let Some(row) = reader.read_row()? {
+                if budget.admit_bytes(super::ops::row_bytes(&row).saturating_mul(2)) {
+                    chunk.push(row);
+                } else {
+                    part.peeked = Some(row);
+                    break;
+                }
+            }
+            if part.peeked.is_none() {
+                part.right = None;
+                ended = true;
+            }
+        }
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        part.last_chunk = ended;
+        part.index = JoinIndex::build_right(&chunk, &self.keys, self.left_width)?;
+        part.chunk_matched = vec![false; chunk.len()];
+        part.chunk = chunk;
+        part.held = budget;
+        part.cursor = match &part.left {
+            Some(left) => Some(left.cursor()?),
+            None => None,
+        };
+        part.ordinal = 0;
+        part.probed = false;
+        part.unmatched_right = 0;
+        Ok(true)
+    }
+
+    /// Open partition `p`: its build rows to read in chunks, its probe rows to read once per
+    /// chunk. Returns `None` when both sides are empty.
+    fn open(&mut self, p: usize) -> Result<Option<PartitionJoin>, Error> {
+        let right = self.right.reader(p)?;
+        let left = self.left.shared(p)?;
+        if right.is_none() && left.is_none() {
+            return Ok(None);
+        }
+        let mut part = PartitionJoin {
+            right,
+            peeked: None,
+            left,
+            chunk: Vec::new(),
+            index: JoinIndex::build_right(&[], &self.keys, self.left_width)?,
+            chunk_matched: Vec::new(),
+            held: super::spill::MemBudget::new(0),
+            cursor: None,
+            ordinal: 0,
+            last_chunk: true,
+            left_matched: Vec::new(),
+            unmatched: None,
+            unmatched_right: 0,
+            probed: false,
+        };
+        if !self.next_chunk(&mut part)? {
+            // No build rows: every probe row is unmatched.
+            part.probed = true;
+            part.unmatched = match (&part.left, self.keeps_unmatched_left()) {
+                (Some(left), true) => Some(left.cursor()?),
+                _ => None,
+            };
+        }
+        Ok(Some(part))
+    }
+
+    /// Probe the current chunk with one more probe row, queueing what it makes. Returns `false`
+    /// when the chunk's probe pass is over.
+    fn probe_one(&mut self, part: &mut PartitionJoin) -> Result<bool, Error> {
+        let Some(cursor) = part.cursor.as_mut() else {
+            return Ok(false);
+        };
+        let Some(left_row) = cursor.read_row()? else {
+            part.cursor = None;
+            return Ok(false);
+        };
+        let ordinal = part.ordinal;
+        part.ordinal += 1;
+        let mut matched = false;
+        if let Some(indices) = part.index.probe_left(&self.keys, &left_row)? {
+            for &index in indices {
+                let Some(right_row) = part.chunk.get(index) else {
+                    continue;
+                };
+                let mut joined = left_row.clone();
+                joined.extend(right_row.iter().cloned());
+                if residual_passes(self.residual.as_ref(), &joined)? {
+                    self.pending.push_back(joined);
+                    matched = true;
+                    if let Some(flag) = part.chunk_matched.get_mut(index) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+        if self.keeps_unmatched_left() {
+            if part.last_chunk && part.left_matched.is_empty() {
+                // The partition's only chunk: an unmatched probe row is final now.
+                if !matched {
+                    let mut joined = left_row;
+                    joined.extend(std::iter::repeat_n(ast::Value::Null, self.right_width));
+                    self.pending.push_back(joined);
+                }
+            } else if matched {
+                set_bit(&mut part.left_matched, ordinal);
+            } else if part.left_matched.is_empty() {
+                // Mark the bitset in use even before the first match, so the last chunk does not
+                // treat its probe rows as final.
+                part.left_matched.push(0);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The next row of the partition being joined, or `None` once it is done.
+    fn next_of(&mut self, part: &mut PartitionJoin) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(row) = self.pending.pop_front() {
+                return Ok(Some(row));
+            }
+            if !part.probed {
+                if self.probe_one(part)? {
+                    continue;
+                }
+                part.probed = true;
+            }
+            // The chunk's probe pass is over: its unmatched build rows (outer-right joins).
+            if self.keeps_unmatched_right() {
+                while part.unmatched_right < part.chunk.len() {
+                    let at = part.unmatched_right;
+                    part.unmatched_right += 1;
+                    if !part.chunk_matched.get(at).copied().unwrap_or(true)
+                        && let Some(right_row) = part.chunk.get(at)
+                    {
+                        let mut joined: Row = vec![ast::Value::Null; self.left_width];
+                        joined.extend(right_row.iter().cloned());
+                        return Ok(Some(joined));
+                    }
+                }
+            }
+            if part.unmatched.is_none() && !part.last_chunk {
+                if self.next_chunk(part)? {
+                    continue;
+                }
+                part.last_chunk = true;
+            }
+            // Every chunk is done: the probe rows no chunk matched (outer-left joins over several
+            // chunks).
+            if self.keeps_unmatched_left() && !part.left_matched.is_empty() {
+                if part.unmatched.is_none() {
+                    part.unmatched = match &part.left {
+                        Some(left) => Some(left.cursor()?),
+                        None => None,
+                    };
+                    part.ordinal = 0;
+                    part.chunk = Vec::new();
+                    part.held = super::spill::MemBudget::new(0);
+                }
+                if let Some(cursor) = part.unmatched.as_mut() {
+                    while let Some(mut left_row) = cursor.read_row()? {
+                        let ordinal = part.ordinal;
+                        part.ordinal += 1;
+                        if !bit_is_set(&part.left_matched, ordinal) {
+                            left_row
+                                .extend(std::iter::repeat_n(ast::Value::Null, self.right_width));
+                            return Ok(Some(left_row));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(cursor) = part.unmatched.as_mut() {
+                // A partition without build rows: every probe row, NULL-padded.
+                if let Some(mut left_row) = cursor.read_row()? {
+                    left_row.extend(std::iter::repeat_n(ast::Value::Null, self.right_width));
+                    return Ok(Some(left_row));
+                }
+            }
+            return Ok(None);
+        }
+    }
 }
 
 impl super::stream::RowSource for GracePartitions {
     fn try_next(&mut self) -> Result<Option<Row>, Error> {
         loop {
-            if let Some(row) = self.pending.next() {
-                return Ok(Some(row));
+            if let Some(mut part) = self.part.take() {
+                let row = self.next_of(&mut part)?;
+                if row.is_some() {
+                    self.part = Some(part);
+                    return Ok(row);
+                }
+                continue;
             }
             if self.next > NULL_BUCKET {
                 return Ok(None);
@@ -311,23 +568,7 @@ impl super::stream::RowSource for GracePartitions {
             let p = self.next;
             self.next += 1;
             crate::cancel::check()?;
-            // A partition whose right side is empty is still joined: an outer join emits its left
-            // rows NULL-padded.
-            let right_rows = self.right.read(p)?;
-            let left_rows = self.left.read(p)?;
-            if left_rows.is_empty() && right_rows.is_empty() {
-                continue;
-            }
-            self.pending = run_hash_join(
-                &left_rows,
-                &right_rows,
-                &self.keys,
-                self.residual.as_ref(),
-                self.kind,
-                self.left_width,
-                self.right_width,
-            )?
-            .into_iter();
+            self.part = self.open(p)?;
         }
     }
 }
@@ -422,7 +663,9 @@ pub(super) fn grace_build_or_partition(
         kind,
         left_width,
         right_width,
-        pending: Vec::new().into_iter(),
+        threshold: config.threshold_bytes,
+        part: None,
+        pending: std::collections::VecDeque::new(),
     })))
 }
 
@@ -526,17 +769,22 @@ impl PartitionSet {
         Ok(())
     }
 
-    /// Read back every row of partition `p` (empty if it was never written to).
-    fn read(&mut self, p: usize) -> Result<Vec<Row>, Error> {
-        let Some(writer) = self.writers.get_mut(p).and_then(Option::take) else {
-            return Ok(Vec::new());
-        };
-        let mut reader = writer.into_reader()?;
-        let mut rows = Vec::new();
-        while let Some(row) = reader.read_row()? {
-            rows.push(row);
-        }
-        Ok(rows)
+    /// Partition `p` to read once (`None` if it was never written to).
+    fn reader(&mut self, p: usize) -> Result<Option<super::spill::SpillReader>, Error> {
+        self.writers
+            .get_mut(p)
+            .and_then(Option::take)
+            .map(super::spill::SpillWriter::into_reader)
+            .transpose()
+    }
+
+    /// Partition `p` to read any number of times (`None` if it was never written to).
+    fn shared(&mut self, p: usize) -> Result<Option<super::spill::SharedSpill>, Error> {
+        self.writers
+            .get_mut(p)
+            .and_then(Option::take)
+            .map(super::spill::SpillWriter::into_shared)
+            .transpose()
     }
 }
 

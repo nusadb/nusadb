@@ -101,10 +101,23 @@ fn grace_join_matches_in_memory_for_every_kind_then_resets() {
     );
 
     let dir = std::env::temp_dir();
-    for kind in ["INNER", "LEFT", "RIGHT", "FULL"] {
-        let sql =
-            format!("SELECT cust.id, ord.amount FROM cust {kind} JOIN ord ON cust.id = ord.uid");
-
+    // With a 64-byte budget every partition joins in chunks of about one build row: each probe row
+    // is read once per chunk, and an outer join's unmatched rows come out once, after the last.
+    let joins = ["INNER", "LEFT", "RIGHT", "FULL"]
+        .into_iter()
+        .flat_map(|kind| {
+            [
+                format!(
+                    "SELECT cust.id, ord.amount FROM cust {kind} JOIN ord ON cust.id = ord.uid"
+                ),
+                format!(
+                    "SELECT cust.id, ord.amount FROM cust {kind} JOIN ord \
+                 ON cust.id = ord.uid AND ord.amount % 20 = 0"
+                ),
+            ]
+            .map(|sql| (kind, sql))
+        });
+    for (kind, sql) in joins {
         // Oracle: spill disabled → the in-memory hash join.
         set_spill_config(None);
         let baseline = rows(engine, &mut session, &sql);
