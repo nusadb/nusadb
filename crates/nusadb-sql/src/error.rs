@@ -648,6 +648,11 @@ impl Error {
     #[must_use]
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            // out_of_memory: a stage past its work memory, or a write past a memory ceiling, is the
+            // request outgrowing what it may use, not an engine fault.
+            Self::Core(nusadb_core::Error::OutOfMemory(_)) => "53200",
+            // disk_full: a spill file the disk had no room for.
+            Self::Core(nusadb_core::Error::Io(e)) if is_disk_full(e) => "53100",
             Self::Core(e) => e.sqlstate(),
             Self::Coded { sqlstate, .. } => sqlstate,
             Self::NotNullViolation { .. } => "23502",
@@ -789,6 +794,14 @@ const fn is_datetime(ty: ColumnType) -> bool {
             | ColumnType::TimeTz
             | ColumnType::Timestamp
             | ColumnType::TimestampTz
+    )
+}
+
+/// Whether `e` reports a disk (or the user's quota on it) with no room left.
+fn is_disk_full(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
     )
 }
 
@@ -978,6 +991,20 @@ mod tests {
     /// A fault in the engine keeps reporting `internal_error`, which is what it is. Recoding the
     /// user-facing variants must not sweep these along: the batch-construction mismatch shares its
     /// wording with the query-level one and differs only in which variant carries it.
+    #[test]
+    fn a_memory_or_disk_limit_reports_its_resource_class() {
+        let memory = Error::Core(nusadb_core::Error::OutOfMemory("work_mem".to_owned()));
+        assert_eq!(memory.sqlstate(), "53200");
+        let full = Error::Core(nusadb_core::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::StorageFull,
+        )));
+        assert_eq!(full.sqlstate(), "53100");
+        let other = Error::Core(nusadb_core::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert_ne!(other.sqlstate(), "53100");
+    }
+
     #[test]
     fn an_engine_fault_still_reports_internal_error() {
         let internal: Vec<Error> = vec![
