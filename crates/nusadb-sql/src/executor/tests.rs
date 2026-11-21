@@ -2065,6 +2065,21 @@ fn explain_format_json_grows_with_the_plan_not_with_its_depth_squared() {
     );
 }
 
+/// A sort key that repeats an earlier key's column is sorted by once: the plan keeps one key per
+/// column, in the order the columns first appear.
+#[test]
+fn explain_sorts_by_a_repeated_column_once() {
+    let engine = setup();
+    let lines = explain_lines(
+        "EXPLAIN SELECT id, name FROM users ORDER BY id, id, id DESC, name, id",
+        &engine,
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("Sort (2 key(s))")),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn explain_format_json_verbose_includes_output_columns() {
     let engine = setup();

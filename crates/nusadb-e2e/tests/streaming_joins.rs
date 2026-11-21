@@ -110,6 +110,47 @@ async fn every_nested_loop_join_kind_keeps_its_rows() {
     );
 }
 
+/// A streamed `LEFT JOIN LATERAL` keeps every left row its right side finds nothing for, padded
+/// with NULLs, as the materializing join does.
+#[tokio::test]
+async fn a_streamed_left_lateral_join_keeps_its_unmatched_rows() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE l (k INT, v TEXT)").await;
+    ok(
+        root,
+        "INSERT INTO l VALUES (1, 'a'), (2, 'b'), (3, 'c'), (5, 'e')",
+    )
+    .await;
+    ok(root, "CREATE TABLE r (k INT, w TEXT)").await;
+    ok(
+        root,
+        "INSERT INTO r VALUES (2, 'x'), (3, 'y'), (3, 'yy'), (4, 'z')",
+    )
+    .await;
+    // The count pulls the join row by row: no sort or limit collects it first.
+    let counts = ok(
+        root,
+        "SELECT count(*), count(x.w), count(*) FILTER (WHERE x.w IS NULL) \
+         FROM l LEFT JOIN LATERAL (SELECT r.w FROM r WHERE r.k = l.k) x ON true",
+    )
+    .await;
+    assert_eq!(
+        counts,
+        vec![vec![
+            Some("5".to_owned()),
+            Some("3".to_owned()),
+            Some("2".to_owned())
+        ]]
+    );
+    let inner = one(
+        root,
+        "SELECT count(*) FROM l JOIN LATERAL (SELECT r.w FROM r WHERE r.k = l.k) x ON true",
+    )
+    .await;
+    assert_eq!(inner, "3");
+}
+
 /// A `UNION ALL` passes its branches' rows on as they are made: a count over a `UNION ALL` of a
 /// product far larger than the session's work memory is answered, branches keep their order, and a
 /// CTE computed once that both branches read is read by each.

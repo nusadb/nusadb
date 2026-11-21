@@ -130,6 +130,15 @@ async fn a_cte_nothing_reads_does_not_run() {
             "1"
         );
     }
+    // Asked to be computed once, a CTE nothing reads still does not run.
+    assert_eq!(
+        one(
+            root,
+            "WITH unread AS MATERIALIZED (SELECT touch() AS a FROM t) SELECT count(*) FROM t"
+        )
+        .await,
+        "1"
+    );
     assert_eq!(one(root, "SELECT count(*) FROM side").await, "0");
     ok(
         root,
