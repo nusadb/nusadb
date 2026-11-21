@@ -2022,6 +2022,49 @@ fn explain_format_json_emits_a_plan_tree() {
     assert!(labels.iter().any(|l| l == "Filter"), "{labels:?}");
 }
 
+/// A plan of ordinary depth is printed as fully indented JSON; past the indented depth each level
+/// is written at the deepest indentation, so the document grows with the number of plan nodes.
+#[test]
+fn explain_format_json_grows_with_the_plan_not_with_its_depth_squared() {
+    let engine = setup();
+    let doc = |sql: &str| {
+        let (_, rows) = rows_of(run(sql, &engine).unwrap());
+        let Value::Text(doc) = &rows[0][0] else {
+            panic!("expected a JSON text document");
+        };
+        doc.clone()
+    };
+    let shallow = doc("EXPLAIN FORMAT JSON SELECT * FROM users WHERE id = 1 ORDER BY id LIMIT 5");
+    let parsed: serde_json::Value = serde_json::from_str(&shallow).expect("valid JSON");
+    assert_eq!(
+        shallow,
+        serde_json::to_string_pretty(&parsed).unwrap(),
+        "an ordinary plan is indented in full"
+    );
+    // A chain of derived tables nests one plan level (two JSON levels) per table.
+    let nested = |n: usize| {
+        let mut sql = "SELECT id FROM users".to_owned();
+        for _ in 0..n {
+            sql = format!("SELECT id FROM ({sql}) s WHERE id > 0");
+        }
+        format!("EXPLAIN FORMAT JSON {sql}")
+    };
+    let (half, full) = (doc(&nested(150)), doc(&nested(300)));
+    let nodes = full.matches("\"node\": ").count();
+    assert!(nodes >= 300, "{nodes} plan nodes");
+    let widest = full
+        .lines()
+        .map(|line| line.len() - line.trim_start().len())
+        .max();
+    assert_eq!(widest, Some(128), "indentation stops at 64 levels");
+    assert!(
+        full.len() < half.len() * 21 / 10,
+        "{} bytes at 150 levels, {} at 300",
+        half.len(),
+        full.len()
+    );
+}
+
 #[test]
 fn explain_format_json_verbose_includes_output_columns() {
     let engine = setup();

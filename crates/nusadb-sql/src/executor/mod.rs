@@ -3700,8 +3700,7 @@ fn run_explain(
                     serde_json::json!({ "actual_rows": actual_rows, "total_time_ms": elapsed_ms }),
                 );
             }
-            let doc = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
-                .unwrap_or_else(|_| "{}".to_owned());
+            let doc = plan_json_text(&serde_json::Value::Object(obj));
             vec![vec![ast::Value::Text(doc)]]
         },
     };
@@ -3710,6 +3709,54 @@ fn run_explain(
         rows,
         command: RowsCommand::Select,
     })
+}
+
+/// How many nesting levels of an `EXPLAIN (FORMAT JSON)` document are indented: deeper levels are
+/// written at this level's indentation, so the document grows with the number of plan nodes, not
+/// with the square of the plan's depth. A plan node takes two levels (its object and its children
+/// array), so every plan up to 32 nodes deep is indented in full.
+const PLAN_JSON_INDENT_LEVELS: usize = 64;
+
+/// `doc` as pretty-printed JSON, two spaces per nesting level up to [`PLAN_JSON_INDENT_LEVELS`].
+fn plan_json_text(doc: &serde_json::Value) -> String {
+    fn indent(out: &mut String, level: usize) {
+        for _ in 0..level.min(PLAN_JSON_INDENT_LEVELS) {
+            out.push_str("  ");
+        }
+    }
+    fn write(out: &mut String, value: &serde_json::Value, level: usize) {
+        crate::stack::grow_if_short(|| match value {
+            serde_json::Value::Array(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    indent(out, level + 1);
+                    write(out, item, level + 1);
+                }
+                out.push('\n');
+                indent(out, level);
+                out.push(']');
+            },
+            serde_json::Value::Object(fields) if !fields.is_empty() => {
+                out.push('{');
+                for (i, (key, field)) in fields.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    indent(out, level + 1);
+                    out.push_str(&serde_json::Value::String(key.clone()).to_string());
+                    out.push_str(": ");
+                    write(out, field, level + 1);
+                }
+                out.push('\n');
+                indent(out, level);
+                out.push('}');
+            },
+            // A scalar, or an empty array or object, is written as compact JSON writes it.
+            other => out.push_str(&other.to_string()),
+        });
+    }
+    let mut out = String::new();
+    write(&mut out, doc, 0);
+    out
 }
 
 /// Build the `EXPLAIN (FORMAT JSON)` plan tree from the rendered text lines.
