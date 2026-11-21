@@ -251,12 +251,13 @@ sessions running large statements at once hold together within 40% of the budget
 use, their stages spill early, and the stages that cannot spill are refused with `53200` until
 memory is given back.
 
-The work memory counts what a stage holds: the bytes of its values, what holding each row and
-each allocation costs, the keys a sort evaluates beside its rows, and the hash table or index an
-in-memory `DISTINCT`, window or hash join builds over them. A statement holds up to about one and a
-half times its share at its peak (measured on rows of small and of large values alike), and a
-crowd of statements up to about the server share. Every stage counts every value with the bytes it
-holds, byte strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
+The work memory counts what a stage holds: the bytes of its values and the room their allocations
+were made with, what holding each row costs, the keys a sort evaluates beside its rows, and the hash
+table or index an in-memory `DISTINCT`, window or hash join builds over them. What a statement
+holds beyond its share at its peak is the allocator's own overhead, the buffers it reads and writes
+spill files with, and the rows passing between its stages; a crowd of statements holds that much
+per statement beyond the server share. Every stage counts every value with the bytes it holds, byte
+strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
 inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, the result
 of a `UNION` (not `UNION ALL`) recursive CTE, and an aggregate whose result is what it collects
 (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates). A statement
