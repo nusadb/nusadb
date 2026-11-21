@@ -601,3 +601,34 @@ async fn a_from_clause_joining_too_many_relations_is_refused() {
         refused_both_ways(root, &wide, "54001").await;
     }
 }
+
+/// An ORDER BY that repeats one column many times sorts by it once: twenty thousand repeats over
+/// twenty thousand rows answer at once, in the order of the column, whatever direction a repeat asks.
+#[tokio::test]
+async fn an_order_by_repeating_one_column_sorts_by_it_once() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE r (a INT, b INT)").await;
+    ok(
+        root,
+        "INSERT INTO r SELECT g, g % 7 FROM generate_series(1, 20000) AS g",
+    )
+    .await;
+    let keys = vec!["a"; 20_000].join(", ");
+    assert_eq!(
+        one(
+            root,
+            &format!("SELECT a FROM (SELECT a FROM r ORDER BY b DESC, {keys} LIMIT 1) AS s"),
+        )
+        .await,
+        "6"
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT string_agg(a::text, ',') FROM (SELECT a FROM r WHERE a <= 4 ORDER BY a DESC, a ASC, b) AS s",
+        )
+        .await,
+        "4,3,2,1"
+    );
+}

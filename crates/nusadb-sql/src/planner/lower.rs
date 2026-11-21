@@ -297,6 +297,15 @@ fn wrap_computed_ctes(
     op
 }
 
+/// Drop each sort key that is a plain column an earlier key already sorts by.
+fn dedupe_column_sort_keys(keys: &mut Vec<OrderByKey>) {
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| match key.expr.kind {
+        TypedExprKind::Column(column) => seen.insert(column),
+        _ => true,
+    });
+}
+
 /// [`plan_select`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
@@ -307,6 +316,10 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
     // predicate collapses, etc. — so every later step (vector-knn detection, lowering) sees the
     // simplified form.
     let mut select = fold::fold_select(select);
+    // A sort key that repeats an earlier one's column can never order two rows the earlier one
+    // left equal, so only the first of them is kept: `ORDER BY a, a, ...` sorts by `a` once,
+    // instead of holding the column once per repeat for every row it sorts.
+    dedupe_column_sort_keys(&mut select.order_by);
     // A `WHERE` that folds to `false` or to NULL is true of no row, whatever the FROM clause holds:
     // nothing of it is scanned or joined (a cross join of large tables under `WHERE false` would
     // otherwise be built in full only to be thrown away), and the clauses above it see an empty
