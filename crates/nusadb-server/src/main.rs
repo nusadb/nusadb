@@ -111,6 +111,13 @@ struct Args {
     #[arg(long)]
     spill_dir: Option<String>,
 
+    /// What the spill files of every running statement may hold on disk together, in bytes. A
+    /// statement whose spill would grow past it is refused with `53400`, and its files are
+    /// deleted. `0` (the default) derives it: a quarter of the space free on the spill
+    /// directory's filesystem at start-up (no limit where the platform does not report it).
+    #[arg(long, default_value_t = 0)]
+    max_spill_bytes: u64,
+
     /// Serve Prometheus metrics on this address (e.g. `127.0.0.1:9100`); disabled if unset.
     #[arg(long)]
     metrics_listen: Option<String>,
@@ -812,7 +819,8 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         nusadb_sql::set_work_mem(work_mem);
         if let Some(dir) = prepare_spill_dir(args)? {
             sweep_stale_spill_files(dir.to_string_lossy().as_ref());
-            tracing::info!(spill_dir = %dir.display(), work_mem, "spill-to-disk enabled");
+            let max_spill_bytes = apply_spill_limit(args, &dir);
+            tracing::info!(spill_dir = %dir.display(), work_mem, max_spill_bytes, "spill-to-disk enabled");
             nusadb_sql::set_spill_config(Some(nusadb_sql::SpillConfig {
                 dir,
                 threshold_bytes: work_mem,
@@ -848,8 +856,10 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     let statement_share = knobs.statement_share.max(work_mem);
     let server_share = knobs.server_share.max(statement_share);
     nusadb_sql::set_memory_shares(statement_share, server_share);
+    let mut max_spill_bytes = 0;
     if let Some(dir) = prepare_spill_dir(args)? {
         sweep_stale_spill_files(dir.to_string_lossy().as_ref());
+        max_spill_bytes = apply_spill_limit(args, &dir);
         nusadb_sql::set_spill_config(Some(nusadb_sql::SpillConfig {
             dir,
             threshold_bytes: work_mem,
@@ -882,6 +892,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         work_mem,
         statement_share,
         server_share,
+        max_spill_bytes,
         max_txn_write_bytes,
         max_resident_bytes,
         copy_max_bytes = copy_max_bytes.unwrap_or(0),
@@ -892,6 +903,18 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         max_resident_bytes: Some(max_resident_bytes),
         copy_max_bytes,
     })
+}
+
+/// Set the spill limit: `--max-spill-bytes` when given, else the one derived from the free space of
+/// the filesystem that holds `dir` (none where it is not reported). Returns it (`0`: none).
+fn apply_spill_limit(args: &Args, dir: &std::path::Path) -> u64 {
+    let limit = if args.max_spill_bytes != 0 {
+        args.max_spill_bytes
+    } else {
+        tuning::derived_spill_limit(dir).unwrap_or(0)
+    };
+    nusadb_sql::set_spill_limit(limit);
+    limit
 }
 
 /// A future that resolves when the process should shut down: Ctrl-C, or — on Unix — SIGTERM (the

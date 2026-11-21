@@ -38,6 +38,7 @@ the database.
 | `--max-resident-bytes` | derived | Bound on each database's page cache: clean pages are evicted and changed pages spill past it, and an insert or update is refused only once what cannot leave memory reaches it (see [Table data](#table-data-a-page-cache-over-the-checkpoint-image)). Derived from the memory budget (floor 256 MiB); unlimited when no budget is known. |
 | `--work-mem` | `0` | Memory of one executor stage: a sort, an aggregate, a join's build side, a CTE's rows. Past it the stage spills to the spill directory, or, where it cannot, is refused with `53200` and a message naming the limit. `0` derives it from the budget (a tenth of it: about 2.4 GiB on a 24 GiB host, about 205 MiB in a 2 GiB container), or uses 32 MiB when there is none. The stages of one statement together hold at most the statement share (the work memory), and those of every running statement together at most the server share (40% of the budget); past either share a stage spills, or, where it cannot, is refused with `53200`. |
 | `--spill-dir` | `<data-dir>/tmp` | Directory for transient spill files, created at start-up readable by the server's user only. Sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once spill to it past `--work-mem`. Each statement removes its files when it ends, however it ends; files left by a crash are removed at the next start. |
+| `--max-spill-bytes` | `0` | What the spill files of every running statement may hold on disk together. A statement whose spill would grow past it is refused with `53400`, and its files are deleted. `0` derives it: a quarter of the space free on the spill directory's filesystem at start-up (no limit where the platform does not report free space). |
 | `--maintenance-work-mem` | `0` | Bytes of index entries a `CREATE INDEX` buffers before flushing a sorted batch. `0` uses a built-in bound. |
 | `--statement-stack-size` | `0` | Bytes of stack each statement runs on; every thread that runs statements is started with it. A statement nesting or recursing deeper than it holds is refused with `54001` (stack depth limit exceeded). `0` uses 16 MiB; any other value must lie between 2 MiB and 1 GiB, and one outside that range stops the server at start-up with an argument error. The stack is memory too: a statement that recurses deep enough uses up to this much of it, on each session that runs one. |
 | `--max-txn-write-bytes` | `0` | Ceiling on the uncommitted writes one transaction may buffer; past it the transaction fails with `53200` instead of growing until the host kills the process. `0` derives 25% of the budget (floor 128 MiB). |
@@ -253,13 +254,15 @@ each allocation costs, the keys a sort evaluates beside its rows, and the hash t
 in-memory `DISTINCT`, window or hash join builds over them. A statement holds up to about one and a
 half times its share at its peak (measured on rows of small and of large values alike), and a
 crowd of statements up to about the server share. Every stage counts every value with the bytes it
-holds, byte strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory: the
+holds, byte strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
 inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, the result
 of a `UNION` (not `UNION ALL`) recursive CTE, and an aggregate whose result is what it collects
 (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates). A statement
 holds the work memory of the stages it runs at once within its statement share, so a chain of
-hash joins holds its build sides together within the share and spills the ones past it. A spill
-file the disk has no room for fails the statement with `53100`.
+hash joins holds its build sides together within the share and spills the ones past it. The spill
+files of every running statement together hold at most `--max-spill-bytes`, so a statement whose
+spill keeps growing is refused with `53400`, and its files deleted, while the disk still has room
+for the data directory. A spill file the disk has no room for fails the statement with `53100`.
 
 ### CPU compatibility
 

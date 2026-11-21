@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{codec, seal};
 use crate::ast;
@@ -19,6 +20,55 @@ const fn io_error(e: io::Error) -> Error {
     Error::Core(nusadb_core::Error::Io(e))
 }
 
+/// The bytes the spill files of every running statement hold on disk together.
+static SPILLED: AtomicU64 = AtomicU64::new(0);
+/// What [`SPILLED`] may reach (`0`: no limit).
+static SPILL_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Set what the spill files of every running statement may hold on disk together (`0`: no limit).
+/// A write past it fails the statement with `53400`; the files are deleted as the statement ends.
+pub fn set_spill_limit(bytes: u64) {
+    SPILL_LIMIT.store(bytes, Ordering::Relaxed);
+}
+
+/// The bytes the spill files of every running statement hold on disk.
+#[must_use]
+pub fn spilled_bytes() -> u64 {
+    SPILLED.load(Ordering::Relaxed)
+}
+
+/// The bytes one spill file holds of [`SPILLED`], given back when the file is deleted.
+#[derive(Debug, Default)]
+struct SpillCharge(u64);
+
+impl SpillCharge {
+    /// Take `bytes` more, or refuse them past the limit.
+    fn add(&mut self, bytes: u64) -> Result<(), Error> {
+        let limit = SPILL_LIMIT.load(Ordering::Relaxed);
+        let total = SPILLED
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        if limit != 0 && total > limit {
+            SPILLED.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(Error::Coded {
+                message: format!(
+                    "the spill files of the running statements would exceed the spill limit of \
+                     {limit} bytes; add a more selective WHERE/LIMIT, or raise --max-spill-bytes"
+                ),
+                sqlstate: "53400",
+            });
+        }
+        self.0 += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for SpillCharge {
+    fn drop(&mut self) {
+        SPILLED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// Appends rows to a transient spill file; deletes the file on drop unless converted to a
 /// [`SpillReader`].
 pub(in crate::executor) struct SpillWriter {
@@ -26,6 +76,8 @@ pub(in crate::executor) struct SpillWriter {
     writer: BufWriter<File>,
     /// When `true`, the file lives on past this writer (a [`SpillReader`] took over its lifetime).
     handed_off: bool,
+    /// What the file holds of the spill limit; whoever deletes the file gives it back.
+    charge: SpillCharge,
 }
 
 impl SpillWriter {
@@ -44,6 +96,7 @@ impl SpillWriter {
             path,
             writer: BufWriter::new(file),
             handed_off: false,
+            charge: SpillCharge::default(),
         })
     }
 
@@ -79,6 +132,7 @@ impl SpillWriter {
                 "spilled record exceeds 4 GiB",
             )))
         })?;
+        self.charge.add(4 + bytes.len() as u64)?;
         self.writer
             .write_all(&len.to_le_bytes())
             .map_err(io_error)?;
@@ -93,11 +147,15 @@ impl SpillWriter {
     /// [`Error::Core`] wrapping the underlying I/O error.
     pub(in crate::executor) fn into_reader(mut self) -> Result<SpillReader, Error> {
         self.writer.flush().map_err(io_error)?;
-        let reader = SpillReader::open(self.path.clone())?;
+        let file = File::open(&self.path).map_err(io_error)?;
         // Only once the reader exists does it own the file's lifetime; until then this writer's Drop
         // must still delete the file (so a failed reopen does not leak it).
         self.handed_off = true;
-        Ok(reader)
+        Ok(SpillReader {
+            path: self.path.clone(),
+            reader: BufReader::new(file),
+            _charge: std::mem::take(&mut self.charge),
+        })
     }
 }
 
@@ -112,13 +170,19 @@ impl SpillWriter {
         self.writer.flush().map_err(io_error)?;
         self.handed_off = true;
         Ok(SharedSpill {
-            path: std::rc::Rc::new(SharedPath(self.path.clone())),
+            path: std::rc::Rc::new(SharedPath(
+                self.path.clone(),
+                std::mem::take(&mut self.charge),
+            )),
         })
     }
 }
 
-/// Deletes a shared spill file once its last holder is gone.
-struct SharedPath(PathBuf);
+/// Deletes a shared spill file once its last holder is gone, and gives back what it held.
+struct SharedPath(
+    PathBuf,
+    #[allow(dead_code, reason = "held for its drop")] SpillCharge,
+);
 
 impl Drop for SharedPath {
     fn drop(&mut self) {
@@ -202,17 +266,11 @@ impl Drop for SpillWriter {
 pub(in crate::executor) struct SpillReader {
     path: PathBuf,
     reader: BufReader<File>,
+    /// What the file holds of the spill limit, given back after the file is deleted.
+    _charge: SpillCharge,
 }
 
 impl SpillReader {
-    fn open(path: PathBuf) -> Result<Self, Error> {
-        let file = File::open(&path).map_err(io_error)?;
-        Ok(Self {
-            path,
-            reader: BufReader::new(file),
-        })
-    }
-
     /// Read the next row, or `Ok(None)` at end of file.
     ///
     /// # Errors
@@ -276,6 +334,7 @@ impl RandomSpillWriter {
     pub(in crate::executor) fn write_row(&mut self, row: &[ast::Value]) -> Result<(), Error> {
         let bytes = codec::encode_row(row)?;
         let written = self.data.write_bytes(&bytes)?;
+        self.offsets.charge.add(8)?;
         self.offsets
             .writer
             .write_all(&self.at.to_le_bytes())
@@ -296,7 +355,10 @@ impl RandomSpillWriter {
         let offsets = File::open(&self.offsets.path).map_err(io_error)?;
         self.data.handed_off = true;
         self.offsets.handed_off = true;
+        let mut charge = std::mem::take(&mut self.data.charge);
+        charge.0 += std::mem::take(&mut self.offsets.charge).0;
         Ok(RandomSpill {
+            _charge: charge,
             data_path: self.data.path.clone(),
             offsets_path: self.offsets.path.clone(),
             data: BufReader::new(data),
@@ -316,6 +378,8 @@ impl RandomSpillWriter {
 /// inside their buffers.
 #[derive(Debug)]
 pub(in crate::executor) struct RandomSpill {
+    /// What the two files hold of the spill limit, given back after they are deleted.
+    _charge: SpillCharge,
     data_path: PathBuf,
     offsets_path: PathBuf,
     data: BufReader<File>,
@@ -409,8 +473,6 @@ impl Drop for RandomSpill {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
 
     /// A unique scratch path under the OS temp dir — no RNG (DST-safe), just pid + a counter.

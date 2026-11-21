@@ -29,6 +29,7 @@ mod seal;
 pub(crate) use budget::enter_statement;
 pub use budget::{held_by_statements, set_memory_shares};
 pub use context::{SpillConfig, set_spill_config};
+pub use file::{set_spill_limit, spilled_bytes};
 pub use seal::set_spill_encryption;
 
 // Consumed by the spilling operators (`join.rs` grace join, `spill_sort.rs` external sort);

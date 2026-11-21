@@ -1,9 +1,10 @@
 //! A buffering stage answers to the statement's share and the server's share as well as to its own
 //! work memory: past either share it spills as it would past its work memory, and what the
-//! stages held is given back when they end.
+//! stages held is given back when they end. The spill files of the running statements together
+//! answer to the spill limit.
 //!
-//! The shares, `spill_config` and `work_mem` are process-wide, so this lives in its own test
-//! binary, runs its cases in one test, and resets them before returning.
+//! The shares, the spill limit, `spill_config` and `work_mem` are process-wide, so this lives in
+//! its own test binary, runs its cases in one test, and resets them before returning.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,7 +17,8 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze,
-    held_by_statements, parse, plan, set_memory_shares, set_spill_config,
+    held_by_statements, parse, plan, set_memory_shares, set_spill_config, set_spill_limit,
+    spilled_bytes,
 };
 
 struct Cat<'a>(&'a dyn StorageEngine);
@@ -99,6 +101,30 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         assert_eq!(held_by_statements(), 0, "a statement left memory held");
     }
     set_memory_shares(0, 0);
+
+    // Each stage spills past 1 MiB; past a 2 MiB spill limit the statement is refused with 53400,
+    // and its files are deleted.
+    set_spill_config(Some(SpillConfig {
+        dir: dir.clone(),
+        threshold_bytes: 1 << 20,
+    }));
+    set_spill_limit(2 << 20);
+    for query in QUERIES {
+        let refused = rows(engine, query).expect_err(query);
+        assert_eq!(refused.sqlstate(), "53400", "{query}: {refused}");
+        assert_eq!(spilled_bytes(), 0, "{query} left spill files counted");
+    }
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "spill files left"
+    );
+    set_spill_limit(64 << 20);
+    for (query, want) in QUERIES.iter().zip(&expected) {
+        assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
+    }
+    assert_eq!(spilled_bytes(), 0);
+    set_spill_limit(0);
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
 }

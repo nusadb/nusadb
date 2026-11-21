@@ -223,6 +223,80 @@ fn macos_physical_memory() -> Option<usize> {
     usize::try_from(bytes).ok()
 }
 
+/// The bytes free to this process on the filesystem that holds `dir`, where the platform reports
+/// them.
+#[must_use]
+pub(crate) fn free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        unix_free_disk_bytes(dir)
+    }
+    #[cfg(windows)]
+    {
+        windows_free_disk_bytes(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// [`free_disk_bytes`] from `statvfs`: the blocks free to an unprivileged process.
+#[cfg(unix)]
+#[allow(
+    clippy::useless_conversion,
+    reason = "the block counts are 32-bit on some platforms and 64-bit on others"
+)]
+fn unix_free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated C string and `stat` a writable `statvfs` the call fills.
+    let rc = unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it filled `stat` in.
+    let stat = unsafe { stat.assume_init() };
+    u64::from(stat.f_bavail).checked_mul(u64::from(stat.f_frsize))
+}
+
+/// [`free_disk_bytes`] from `GetDiskFreeSpaceExW`: the bytes free to the calling user.
+#[cfg(windows)]
+fn windows_free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path and `free` a writable `u64`; the two other
+    // results are not asked for (null pointers, which the call allows).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+/// The derived spill limit: a quarter of the space free on the spill directory's filesystem at
+/// start-up, so the spill files of every running statement together leave the rest of the disk to
+/// the data directory and the host. `None` where the free space is not reported (no limit).
+#[must_use]
+pub(crate) fn derived_spill_limit(dir: &std::path::Path) -> Option<u64> {
+    free_disk_bytes(dir).map(|free| (free / 4).max(SPILL_LIMIT_FLOOR))
+}
+
+/// The derived spill limit is at least this, so a nearly full disk does not refuse every spill.
+const SPILL_LIMIT_FLOOR: u64 = 64 << 20;
+
 /// The total physical memory of a Windows host, from `GlobalMemoryStatusEx`.
 #[cfg(windows)]
 fn windows_physical_memory() -> Option<usize> {
@@ -349,6 +423,22 @@ mod tests {
         assert!(budget >= 64 << 20, "{budget}");
         let k = derive(budget, 25);
         assert_eq!(k.work_mem, (budget / 10).max(WORK_MEM_FLOOR));
+    }
+
+    /// The free space of the filesystem holding the temp directory is reported, and the derived
+    /// spill limit is a quarter of it.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn the_spill_limit_is_a_quarter_of_the_free_space() {
+        let dir = std::env::temp_dir();
+        let free = free_disk_bytes(&dir).expect("free space of the temp directory");
+        let limit = derived_spill_limit(&dir).expect("a derived spill limit");
+        assert!(limit >= SPILL_LIMIT_FLOOR);
+        assert!(
+            limit <= (free / 4).max(SPILL_LIMIT_FLOOR) + (1 << 30),
+            "{limit} of {free}"
+        );
+        assert!(free_disk_bytes(&dir.join("no such directory here")).is_none());
     }
 
     /// The connection count does not change what a stage gets: the server share bounds the
