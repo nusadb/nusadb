@@ -85,9 +85,15 @@ impl Drop for EnteredStatement {
 /// statement's and the server's shares.
 pub(in crate::executor) struct MemBudget {
     used: usize,
+    /// How much of `used` the statement's and the server's counters hold: a stage adds to them
+    /// in chunks of [`PUBLISH_CHUNK`], not per row, and counts the rest itself.
+    published: usize,
     limit: usize,
     statement: Option<Arc<StatementMemory>>,
 }
+
+/// What a stage holds before it adds it to the shared counters.
+const PUBLISH_CHUNK: usize = 256 << 10;
 
 impl MemBudget {
     /// A budget that admits up to `limit` bytes. A `limit` of `0` admits everything (spill
@@ -95,6 +101,7 @@ impl MemBudget {
     pub(in crate::executor) fn new(limit: usize) -> Self {
         Self {
             used: 0,
+            published: 0,
             limit,
             statement: CURRENT.with(|cell| cell.borrow().clone()),
         }
@@ -125,24 +132,27 @@ impl MemBudget {
 
     /// Whether the statement's and the server's shares have room for `bytes` more.
     fn shares_allow(&self, bytes: usize) -> bool {
+        let more = (self.used - self.published).saturating_add(bytes);
         let statement = STATEMENT_SHARE.load(Ordering::Relaxed);
         if statement != 0
             && let Some(held) = &self.statement
-            && held.held.load(Ordering::Relaxed).saturating_add(bytes) > statement
+            && held.held.load(Ordering::Relaxed).saturating_add(more) > statement
         {
             return false;
         }
         let server = SERVER_SHARE.load(Ordering::Relaxed);
-        server == 0 || SERVER_HELD.load(Ordering::Relaxed).saturating_add(bytes) <= server
+        server == 0 || SERVER_HELD.load(Ordering::Relaxed).saturating_add(more) <= server
     }
 
     fn hold(&mut self, bytes: usize) {
         self.used = self.used.saturating_add(bytes);
-        if self.limit != 0 {
-            SERVER_HELD.fetch_add(bytes, Ordering::Relaxed);
+        let more = self.used - self.published;
+        if self.limit != 0 && more >= PUBLISH_CHUNK {
+            SERVER_HELD.fetch_add(more, Ordering::Relaxed);
             if let Some(held) = &self.statement {
-                held.held.fetch_add(bytes, Ordering::Relaxed);
+                held.held.fetch_add(more, Ordering::Relaxed);
             }
+            self.published = self.used;
         }
     }
 
@@ -152,13 +162,14 @@ impl MemBudget {
         self.used = 0;
     }
 
-    fn release(&self) {
-        if self.limit != 0 && self.used != 0 {
-            SERVER_HELD.fetch_sub(self.used, Ordering::Relaxed);
+    fn release(&mut self) {
+        if self.published != 0 {
+            SERVER_HELD.fetch_sub(self.published, Ordering::Relaxed);
             if let Some(held) = &self.statement {
-                held.held.fetch_sub(self.used, Ordering::Relaxed);
+                held.held.fetch_sub(self.published, Ordering::Relaxed);
             }
         }
+        self.published = 0;
     }
 
     /// Bytes currently accounted for.
