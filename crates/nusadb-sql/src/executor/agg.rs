@@ -250,6 +250,9 @@ pub(crate) struct Acc {
     // wait on disk: `None` until the first value, `Some(0)` when they never do.
     distinct_bytes: usize,
     distinct_limit: Option<usize>,
+    // For STRING_AGG without ORDER BY: the result as it grows, so the values are not each held
+    // until the end. `None` until the first value.
+    text: Option<String>,
     // A DISTINCT aggregate's values past its work memory (see [`DeferredDistinct`]); `None` until
     // `distinct_seen` outgrows the budget with spill-to-disk configured.
     deferred: Option<std::sync::Arc<std::sync::Mutex<Option<DeferredDistinct>>>>,
@@ -561,6 +564,9 @@ pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<a
         },
         // STRING_AGG: the collected text values joined by the separator; NULL for an empty group.
         // An `ORDER BY` clause reorders the values before they are joined.
+        F::StringAgg if call.order_by.is_empty() => {
+            acc.text.map_or(ast::Value::Null, ast::Value::Text)
+        },
         F::StringAgg => {
             if acc.any_seen {
                 let items = if call.order_by.is_empty() {
@@ -1963,6 +1969,18 @@ fn fold_distinct_value(
         },
         // STRING_AGG collects the non-NULL text values in input order; joined with
         // the separator at finalization (reuses `array_items` as the value store).
+        // Without ORDER BY the values join in the order they come, straight into the result.
+        F::StringAgg if call.order_by.is_empty() => {
+            let text = acc.text.get_or_insert_with(String::new);
+            if !text.is_empty() || acc.count > 0 {
+                text.push_str(call.separator.as_deref().unwrap_or(""));
+            }
+            acc.count += 1;
+            match &value {
+                ast::Value::Text(s) => text.push_str(s),
+                other => text.push_str(&crate::display::value_text(other)),
+            }
+        },
         F::StringAgg => {
             acc.array_items.push(value);
             push_agg_sort_keys(acc, call, row)?;
