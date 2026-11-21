@@ -919,6 +919,24 @@ fn apply_spill_limit(args: &Args, dir: &std::path::Path) -> u64 {
     limit
 }
 
+/// On Linux with the C library's allocator, keep at most four allocation arenas and give large
+/// blocks back as soon as they are freed. By default it makes one arena per thread up to eight per
+/// core, keeps what each one freed, and raises the size from which a block is mapped on its own as
+/// large blocks come and go, so many sessions running large statements at once keep far more
+/// memory than they hold. (A build with mimalloc does not need this.)
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+fn limit_system_allocator_arenas() {
+    // SAFETY: `mallopt` only sets allocator parameters; it is called once, before any thread other
+    // than this one exists.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc"))))]
+const fn limit_system_allocator_arenas() {}
+
 /// A future that resolves when the process should shut down: Ctrl-C, or — on Unix — SIGTERM (the
 /// signal `docker stop` and Kubernetes send), whichever arrives first. Logs which was received. A
 /// SIGTERM handler that cannot be installed degrades to Ctrl-C only rather than failing start-up.
@@ -1064,6 +1082,7 @@ fn encryption_setup(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    limit_system_allocator_arenas();
     let args = Args::parse();
     // Every thread that runs statements has the statement stack: the runtime's workers (statements
     // run inline there) and its blocking pool, and the background threads that run statements.
