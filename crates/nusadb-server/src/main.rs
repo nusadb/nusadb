@@ -74,16 +74,17 @@ struct Args {
     /// turns spill-to-disk on by default, so a large query degrades gracefully instead of OOM-killing
     /// the process. `0` (the default) auto-detects the budget on Linux as `min(host RAM, cgroup
     /// limit)` — container-aware, so a cloud free-tier limit is honoured; on a non-Linux host with no
-    /// explicit value, auto-tuning is skipped and only explicit `--work-mem`/`--spill-dir` apply. Set
+    /// explicit value, auto-tuning is skipped and every stage keeps the default 32 MiB work memory
+    /// and spill directory unless `--work-mem` / `--spill-dir` say otherwise. Set
     /// a positive value to pin the budget. Explicit `--work-mem`/`--spill-dir` override the derived
     /// values.
     #[arg(long, default_value_t = 0)]
     mem_budget: usize,
 
-    /// Per-query work-memory budget in bytes; a query that materializes more than this in one
-    /// executor stage (a big sort / aggregate / join) is failed with an honest error rather than
-    /// OOM-killing the server (0 = unlimited, the default). Set it on a constrained host to bound
-    /// any single query's memory.
+    /// Work memory in bytes of one executor stage (a sort, an aggregate, a join's build side, a
+    /// CTE's rows): past it the stage spills to the spill directory, or, where it cannot, is refused
+    /// with `53200`. `0` (the default) derives it from the memory budget, or uses 32 MiB when there
+    /// is none.
     #[arg(long, default_value_t = 0)]
     work_mem: usize,
 
@@ -101,10 +102,9 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     statement_stack_size: usize,
 
-    /// Directory for transient spill-to-disk files (external sort / hash join). When set, blocking
-    /// operators over more than the spill threshold stream the overflow to this directory instead of
-    /// failing; unset (the default) keeps the in-memory `work_mem` behavior. Stale files from a prior
-    /// crash are swept on startup.
+    /// Directory for transient spill-to-disk files (external sort / hash join / CTE rows / DISTINCT
+    /// aggregates). Unset (the default) uses `<data-dir>/tmp`. Stale files from a prior crash are
+    /// swept on startup.
     #[arg(long)]
     spill_dir: Option<String>,
 
@@ -520,6 +520,39 @@ fn secs(n: u64) -> Option<Duration> {
     (n > 0).then(|| Duration::from_secs(n))
 }
 
+/// The work memory of one executor stage when neither `--work-mem` nor a memory budget sets it.
+const DEFAULT_WORK_MEM: usize = 32 << 20;
+
+/// The directory spill files go to, created if missing: an explicit `--spill-dir`, else
+/// `<data-dir>/tmp`. A default directory that cannot be created is logged and spill stays off (the
+/// stages then refuse past their work memory); an explicit one that cannot be is an error, since the
+/// operator asked for it. A directory the server creates is readable by its own user only.
+fn prepare_spill_dir(
+    args: &Args,
+) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
+    let create = |dir: &std::path::Path| {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)
+    };
+    if let Some(dir) = &args.spill_dir {
+        let dir = std::path::PathBuf::from(dir);
+        create(&dir)?;
+        return Ok(Some(dir));
+    }
+    let dir = std::path::Path::new(&args.data_dir).join("tmp");
+    match create(&dir) {
+        Ok(()) => Ok(Some(dir)),
+        Err(e) => {
+            tracing::warn!(path = %dir.display(), error = %e,
+                "could not create default spill dir; spill disabled");
+            Ok(None)
+        },
+    }
+}
+
 /// Remove spill files orphaned by a prior crash. Spilling operators clean up their own files
 /// via RAII, so anything left in the scratch dir on startup is a leak from a hard crash. Only files
 /// whose name carries the `nusadb-spill-` prefix are touched, so an operator-shared directory keeps
@@ -694,7 +727,7 @@ fn render_database_health(health: &[(String, bool)]) -> String {
 /// and spill-to-disk ON to `<data-dir>/tmp` (including the one-time sweep of stale spill files), so
 /// a large query degrades gracefully instead of OOM-killing the process. Explicit `--work-mem` /
 /// `--spill-dir` override the derived values. With no explicit budget and no detection (non-Linux),
-/// auto-tuning is skipped and only explicit flags apply.
+/// auto-tuning is skipped and every stage gets the default work memory and spill directory.
 ///
 /// Returns the resolved per-transaction write ceiling to hand every database's engine: an explicit
 /// `--max-txn-write-bytes` (non-zero) wins; otherwise, when a budget is known, the protective 25%
@@ -734,28 +767,25 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         tuning::detect_budget()
     };
     let Some(budget) = budget else {
-        // No budget (non-Linux without --mem-budget): legacy behaviour — only explicit flags apply.
+        // No budget to derive from (a non-Linux host without --mem-budget): every stage still gets
+        // the default work memory, and spills past it into the default scratch directory, unless
+        // the flags say otherwise.
         tracing::info!(
             "auto-tuning off (no memory budget detected); pass --mem-budget to enable on this host"
         );
-        if args.work_mem != 0 {
-            nusadb_sql::set_work_mem(args.work_mem);
-            tracing::info!(work_mem = args.work_mem, "per-query work_mem budget set");
-        }
-        if let Some(spill_dir) = &args.spill_dir {
-            std::fs::create_dir_all(spill_dir)?;
-            sweep_stale_spill_files(spill_dir);
-            // Without an explicit work_mem the threshold defaults to 64 MiB so spill actually triggers.
-            let threshold = if args.work_mem != 0 {
-                args.work_mem
-            } else {
-                64 * 1024 * 1024
-            };
+        let work_mem = if args.work_mem != 0 {
+            args.work_mem
+        } else {
+            DEFAULT_WORK_MEM
+        };
+        nusadb_sql::set_work_mem(work_mem);
+        if let Some(dir) = prepare_spill_dir(args)? {
+            sweep_stale_spill_files(dir.to_string_lossy().as_ref());
+            tracing::info!(spill_dir = %dir.display(), work_mem, "spill-to-disk enabled");
             nusadb_sql::set_spill_config(Some(nusadb_sql::SpillConfig {
-                dir: std::path::PathBuf::from(spill_dir),
-                threshold_bytes: threshold,
+                dir,
+                threshold_bytes: work_mem,
             }));
-            tracing::info!(spill_dir, threshold, "spill-to-disk enabled");
         }
         // No budget to derive from: each ceiling honours only its explicit flag, else stays unlimited.
         return Ok(MemoryCeilings {
@@ -784,23 +814,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         knobs.work_mem
     };
     nusadb_sql::set_work_mem(work_mem);
-    // Spill ON by default: an explicit --spill-dir wins, else `<data-dir>/tmp`. Failing to prepare
-    // the *default* scratch dir is non-fatal (log + skip spill); an explicit --spill-dir failure is
-    // fatal (the operator asked for it).
-    let spill_dir: Option<std::path::PathBuf> = if let Some(dir) = &args.spill_dir {
-        std::fs::create_dir_all(dir)?;
-        Some(std::path::PathBuf::from(dir))
-    } else {
-        let dir = std::path::Path::new(&args.data_dir).join("tmp");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(path = %dir.display(), error = %e,
-                "could not create default spill dir; spill disabled");
-            None
-        } else {
-            Some(dir)
-        }
-    };
-    if let Some(dir) = spill_dir {
+    if let Some(dir) = prepare_spill_dir(args)? {
         sweep_stale_spill_files(dir.to_string_lossy().as_ref());
         nusadb_sql::set_spill_config(Some(nusadb_sql::SpillConfig {
             dir,
@@ -1136,6 +1150,37 @@ async fn serve_from_args(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{render_database_health, resolve_auth_pairs};
+
+    /// With no `--spill-dir`, spill files go to `<data-dir>/tmp`, created readable by the server's
+    /// own user only; an explicit directory is used as given.
+    #[test]
+    fn the_default_spill_dir_is_inside_the_data_dir_and_private() {
+        use clap::Parser;
+        let root =
+            std::env::temp_dir().join(format!("nusadb-spill-dir-test-{}", std::process::id()));
+        let data = root.join("data");
+        let args = super::Args::parse_from(["nusadb-server", "--data-dir", data.to_str().unwrap()]);
+        let dir = super::prepare_spill_dir(&args).unwrap().unwrap();
+        assert_eq!(dir, data.join("tmp"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{mode:o}");
+        }
+        let own = root.join("own");
+        let args = super::Args::parse_from([
+            "nusadb-server",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--spill-dir",
+            own.to_str().unwrap(),
+        ]);
+        assert_eq!(super::prepare_spill_dir(&args).unwrap(), Some(own.clone()));
+        assert!(own.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn database_health_renders_one_gauge_per_database() {

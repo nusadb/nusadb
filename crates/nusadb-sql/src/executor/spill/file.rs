@@ -34,7 +34,12 @@ impl SpillWriter {
     /// # Errors
     /// [`Error::Core`] wrapping the underlying I/O error if the file cannot be created.
     pub(in crate::executor) fn create(path: PathBuf) -> Result<Self, Error> {
-        let file = File::create(&path).map_err(io_error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Readable by the server's own user only, like the data directory: a spill holds rows.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(io_error)?;
         Ok(Self {
             path,
             writer: BufWriter::new(file),
@@ -413,6 +418,22 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("nusadb-spill-test-{}-{n}.tmp", std::process::id()))
+    }
+
+    /// A spill file is readable by the server's own user only, and gone once its handle drops.
+    #[test]
+    fn a_spill_file_is_private_and_removed_on_drop() {
+        let path = scratch_path();
+        let mut writer = SpillWriter::create(path.clone()).unwrap();
+        writer.write_row(&[ast::Value::Int(1)]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        drop(writer);
+        assert!(!path.exists());
     }
 
     fn sample_rows() -> Vec<Row> {
