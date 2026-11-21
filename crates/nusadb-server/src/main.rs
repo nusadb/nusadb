@@ -523,6 +523,15 @@ fn secs(n: u64) -> Option<Duration> {
 /// The work memory of one executor stage when neither `--work-mem` nor a memory budget sets it.
 const DEFAULT_WORK_MEM: usize = 32 << 20;
 
+/// The work memory of one stage on a server with no memory budget: `--work-mem`, else the default.
+const fn unbudgeted_work_mem(args: &Args) -> usize {
+    if args.work_mem != 0 {
+        args.work_mem
+    } else {
+        DEFAULT_WORK_MEM
+    }
+}
+
 /// The directory spill files go to, created if missing: an explicit `--spill-dir`, else
 /// `<data-dir>/tmp`. A default directory that cannot be created is logged and spill stays off (the
 /// stages then refuse past their work memory); an explicit one that cannot be is an error, since the
@@ -773,11 +782,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         tracing::info!(
             "auto-tuning off (no memory budget detected); pass --mem-budget to enable on this host"
         );
-        let work_mem = if args.work_mem != 0 {
-            args.work_mem
-        } else {
-            DEFAULT_WORK_MEM
-        };
+        let work_mem = unbudgeted_work_mem(args);
         nusadb_sql::set_work_mem(work_mem);
         if let Some(dir) = prepare_spill_dir(args)? {
             sweep_stale_spill_files(dir.to_string_lossy().as_ref());
@@ -1150,6 +1155,29 @@ async fn serve_from_args(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{render_database_health, resolve_auth_pairs};
+
+    /// With no budget, a stage gets 32 MiB of work memory unless `--work-mem` sets it.
+    #[test]
+    fn a_server_with_no_budget_bounds_every_stage() {
+        use clap::Parser;
+        let args = super::Args::parse_from(["nusadb-server"]);
+        assert_eq!(super::unbudgeted_work_mem(&args), 32 << 20);
+        let args = super::Args::parse_from(["nusadb-server", "--work-mem", "1048576"]);
+        assert_eq!(super::unbudgeted_work_mem(&args), 1 << 20);
+    }
+
+    /// The start-up sweep removes the spill files a crash left, and nothing else in the directory.
+    #[test]
+    fn the_sweep_removes_only_spill_files() {
+        let dir = std::env::temp_dir().join(format!("nusadb-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nusadb-spill-sort-1-0-0.tmp"), b"rows").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        super::sweep_stale_spill_files(dir.to_str().unwrap());
+        assert!(!dir.join("nusadb-spill-sort-1-0-0.tmp").exists());
+        assert!(dir.join("notes.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// With no `--spill-dir`, spill files go to `<data-dir>/tmp`, created readable by the server's
     /// own user only; an explicit directory is used as given.
