@@ -3656,6 +3656,8 @@ fn json_object_from_kv(keys: &[ast::Value], vals: &[ast::Value]) -> Result<ast::
 
 fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     let mut pairs = Vec::with_capacity(args.len() / 2);
+    // The document is checked against the size limit of one value before it is made.
+    let mut bound = 2usize;
     for pair in args.chunks_exact(2) {
         let [key_expr, val_expr] = pair else {
             continue;
@@ -3668,18 +3670,36 @@ fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, E
             },
             other => crate::display::value_text(&other),
         };
-        let val = crate::json::value_to_json(&eval(val_expr, row)?);
-        pairs.push((key, val));
+        let val = eval(val_expr, row)?;
+        bound = bound
+            .saturating_add(key.len().saturating_mul(2))
+            .saturating_add(json_text_bound(&val));
+        within_value_limit(bound)?;
+        pairs.push((key, crate::json::value_to_json(&val)));
     }
     Ok(ast::Value::Json(crate::json::build_object(pairs)))
+}
+
+/// At most how many bytes `value` takes as an element of a JSON document being built: text and a
+/// document it cannot read as JSON become a JSON string, whose escaping can double them.
+fn json_text_bound(value: &ast::Value) -> usize {
+    match value {
+        ast::Value::Text(s) | ast::Value::Json(s) => s.len().saturating_mul(2).saturating_add(4),
+        other => 64 + super::ops::value_heap_bytes_of(other).saturating_mul(2),
+    }
 }
 
 /// `json_build_array(v1, v2, ...)`: build a JSON array from the arguments in order. A NULL
 /// argument becomes JSON `null` (it does not propagate NULL), so this skips the NULL-strict path.
 fn eval_json_build_array(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     let mut items = Vec::with_capacity(args.len());
+    // The document is checked against the size limit of one value before it is made.
+    let mut bound = 2usize;
     for arg in args {
-        items.push(crate::json::value_to_json(&eval(arg, row)?));
+        let value = eval(arg, row)?;
+        bound = bound.saturating_add(json_text_bound(&value));
+        within_value_limit(bound)?;
+        items.push(crate::json::value_to_json(&value));
     }
     Ok(ast::Value::Json(crate::json::build_array(items)))
 }

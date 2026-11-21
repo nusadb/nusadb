@@ -1669,6 +1669,11 @@ pub(super) fn row_bytes(row: &Row) -> usize {
         + row.iter().map(value_heap_bytes).sum::<usize>()
 }
 
+/// The heap bytes `value` owns (see [`value_bytes`]).
+pub(super) fn value_heap_bytes_of(value: &ast::Value) -> usize {
+    value_heap_bytes(value)
+}
+
 /// [`row_bytes`] of a row holding `value` alone.
 pub(super) fn value_row_bytes(value: &ast::Value) -> usize {
     ROW_OVERHEAD + value_bytes(value)
