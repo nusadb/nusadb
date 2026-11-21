@@ -624,11 +624,16 @@ pub(super) fn stream_op<'a>(
                         txn,
                     )? {
                         super::join::GraceBuild::Fits(rows) => rows,
-                        // Build overflowed: the whole join already ran through disk
-                        // partitioning — stream the finished rows out.
-                        super::join::GraceBuild::Joined(rows) => {
-                            let rows = super::join::merge_join_using_columns(rows, coalesce_pairs);
-                            return Ok(counted(op, Box::new(Materialized(rows.into_iter()))));
+                        // Build overflowed: both inputs are partitioned to disk, and the join's
+                        // rows stream out a partition pair at a time.
+                        super::join::GraceBuild::Partitioned(parts) => {
+                            return Ok(counted(
+                                op,
+                                Box::new(UsingMerged {
+                                    inner: Box::new(parts),
+                                    pairs: coalesce_pairs,
+                                }),
+                            ));
                         },
                     }
                 },
@@ -736,11 +741,81 @@ pub(super) fn stream_op<'a>(
                 }),
             ))
         },
+        // With spill configured, any other set operation streams its rows off the merge of its
+        // sorted branches (sorted again for its own ORDER BY, cut at its LIMIT), so a count or a
+        // filter over a large UNION / INTERSECT / EXCEPT holds none of its result.
+        PhysicalOperator::SetOperation(set_op) if super::spill::spill_config().is_some() => {
+            let Some(cfg) = super::spill::spill_config() else {
+                return Ok(Box::new(Materialized(
+                    execute_op(op, engine, txn)?.into_iter(),
+                )));
+            };
+            let bound = super::ops::run_once(&set_op.run_once, engine, txn)?;
+            let merged = super::spill_setop::set_tree_source(
+                &set_op.tree,
+                set_op.columns.len(),
+                &cfg,
+                engine,
+                txn,
+            )?;
+            let mut source: Box<dyn RowSource + 'a> = Box::new(merged);
+            if !set_op.order_by.is_empty() {
+                source = Box::new(SortedSource(super::spill_sort::sorted_rows(
+                    source.as_mut(),
+                    &set_op.order_by,
+                    &cfg,
+                )?));
+            }
+            if let Some(limit) = set_op.limit {
+                source = Box::new(LimitSource {
+                    child: source,
+                    skip: 0,
+                    remaining: usize::try_from(limit).unwrap_or(usize::MAX),
+                });
+            }
+            Ok(counted(
+                op,
+                Box::new(WithBound {
+                    inner: source,
+                    _bound: bound,
+                }),
+            ))
+        },
         // Inherently blocking or rarer operators: materialize once, then stream the buffer. Result is
         // identical to `execute_op`; converting these to spill internally is the next phase.
         _ => Ok(Box::new(Materialized(
             execute_op(op, engine, txn)?.into_iter(),
         ))),
+    }
+}
+
+/// A source read while the rows of the CTEs its operation computes once stay bound.
+struct WithBound<'a> {
+    inner: Box<dyn RowSource + 'a>,
+    _bound: Vec<super::recursive::WorkingSetGuard>,
+}
+
+impl RowSource for WithBound<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        self.inner.try_next()
+    }
+}
+
+/// The rows of a join over `USING` / `NATURAL` columns, each merged column filled from its right
+/// copy where the left one is `NULL` (see
+/// [`merge_join_using_columns`](super::join::merge_join_using_columns)).
+struct UsingMerged<'a> {
+    inner: Box<dyn RowSource + 'a>,
+    pairs: &'a [(usize, usize)],
+}
+
+impl RowSource for UsingMerged<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        let Some(mut row) = self.inner.try_next()? else {
+            return Ok(None);
+        };
+        super::join::merge_using_columns_of(&mut row, self.pairs);
+        Ok(Some(row))
     }
 }
 

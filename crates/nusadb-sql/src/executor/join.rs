@@ -94,17 +94,22 @@ pub(super) fn merge_join_using_columns(mut rows: Vec<Row>, pairs: &[(usize, usiz
         return rows;
     }
     for row in &mut rows {
-        for &(left, right) in pairs {
-            // Only an unmatched RIGHT/FULL row has a NULL left here; fill it from the right copy.
-            if matches!(row.get(left), Some(ast::Value::Null))
-                && let Some(value) = row.get(right).cloned()
-                && let Some(slot) = row.get_mut(left)
-            {
-                *slot = value;
-            }
-        }
+        merge_using_columns_of(row, pairs);
     }
     rows
+}
+
+/// [`merge_join_using_columns`] for one row.
+pub(super) fn merge_using_columns_of(row: &mut Row, pairs: &[(usize, usize)]) {
+    for &(left, right) in pairs {
+        // Only an unmatched RIGHT/FULL row has a NULL left here; fill it from the right copy.
+        if matches!(row.get(left), Some(ast::Value::Null))
+            && let Some(value) = row.get(right).cloned()
+            && let Some(slot) = row.get_mut(left)
+        {
+            *slot = value;
+        }
+    }
 }
 
 /// Hash join over materialized inputs. Builds a hash table on `right_rows`
@@ -271,8 +276,59 @@ fn partition_of(key: &[KeyAtom]) -> usize {
 pub(super) enum GraceBuild {
     /// The build (right) side fit `threshold_bytes`: join against these rows.
     Fits(Vec<Row>),
-    /// The build overflowed: both sides were partitioned to disk and joined — the finished rows.
-    Joined(Vec<Row>),
+    /// The build overflowed: both sides were partitioned to disk; the join's rows come from
+    /// joining the partition pairs one at a time as they are read.
+    Partitioned(GracePartitions),
+}
+
+/// A grace join whose inputs are hash-partitioned to disk: each partition pair is joined in memory
+/// when the rows before it have been read, so what it holds is one partition pair and its output,
+/// never the whole join.
+pub(super) struct GracePartitions {
+    right: PartitionSet,
+    left: PartitionSet,
+    /// The next partition to join (`0..=NULL_BUCKET`).
+    next: usize,
+    keys: Vec<HashKey>,
+    residual: Option<TypedExpr>,
+    kind: ast::JoinKind,
+    left_width: usize,
+    right_width: usize,
+    /// The joined rows of the partition being read.
+    pending: std::vec::IntoIter<Row>,
+}
+
+impl super::stream::RowSource for GracePartitions {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(row) = self.pending.next() {
+                return Ok(Some(row));
+            }
+            if self.next > NULL_BUCKET {
+                return Ok(None);
+            }
+            let p = self.next;
+            self.next += 1;
+            crate::cancel::check()?;
+            // A partition whose right side is empty is still joined: an outer join emits its left
+            // rows NULL-padded.
+            let right_rows = self.right.read(p)?;
+            let left_rows = self.left.read(p)?;
+            if left_rows.is_empty() && right_rows.is_empty() {
+                continue;
+            }
+            self.pending = run_hash_join(
+                &left_rows,
+                &right_rows,
+                &self.keys,
+                self.residual.as_ref(),
+                self.kind,
+                self.left_width,
+                self.right_width,
+            )?
+            .into_iter();
+        }
+    }
 }
 
 /// Phase 1 of the grace hash join: stream the build (right) side under the budget. If it
@@ -353,27 +409,18 @@ pub(super) fn grace_build_or_partition(
         left_parts.write(bucket, &row)?;
     }
 
-    // Join every bucket (incl. the null bucket) with the real `kind`. We process even a partition
-    // whose right side is empty: an outer join must still emit its left rows NULL-padded.
-    let mut out = Vec::new();
-    for p in 0..=NULL_BUCKET {
-        crate::cancel::check()?;
-        let right_rows = right_parts.read(p)?;
-        let left_rows = left_parts.read(p)?;
-        if left_rows.is_empty() && right_rows.is_empty() {
-            continue;
-        }
-        out.extend(run_hash_join(
-            &left_rows,
-            &right_rows,
-            keys,
-            residual,
-            kind,
-            left_width,
-            right_width,
-        )?);
-    }
-    Ok(GraceBuild::Joined(out))
+    // Every bucket (incl. the null bucket) is joined with the real `kind` as the rows are read.
+    Ok(GraceBuild::Partitioned(GracePartitions {
+        right: right_parts,
+        left: left_parts,
+        next: 0,
+        keys: keys.to_vec(),
+        residual: residual.cloned(),
+        kind,
+        left_width,
+        right_width,
+        pending: Vec::new().into_iter(),
+    }))
 }
 
 /// Equi-join that bounds the build side to `config.threshold_bytes` by spilling to disk,
@@ -411,7 +458,13 @@ pub(super) fn grace_join(
         engine,
         txn,
     )? {
-        GraceBuild::Joined(out) => Ok(out),
+        GraceBuild::Partitioned(mut parts) => {
+            let mut out = Vec::new();
+            while let Some(row) = super::stream::RowSource::try_next(&mut parts)? {
+                out.push(row);
+            }
+            Ok(out)
+        },
         GraceBuild::Fits(right_buf) => {
             let mut left_src = super::stream::stream_op(left, engine, txn)?;
             run_hash_join_streamed(
@@ -428,20 +481,20 @@ pub(super) fn grace_join(
 }
 
 /// A lazily-created set of on-disk partition files for one side of a grace join.
-struct PartitionSet<'a> {
-    dir: &'a std::path::Path,
+struct PartitionSet {
+    dir: std::path::PathBuf,
     seq: u64,
     side: &'static str,
     writers: Vec<Option<super::spill::SpillWriter>>,
 }
 
-impl<'a> PartitionSet<'a> {
-    fn new(dir: &'a std::path::Path, seq: u64, side: &'static str) -> Self {
+impl PartitionSet {
+    fn new(dir: &std::path::Path, seq: u64, side: &'static str) -> Self {
         // One slot per hash partition plus the null bucket (`0..=NULL_BUCKET`).
         let mut writers = Vec::with_capacity(NULL_BUCKET + 1);
         writers.resize_with(NULL_BUCKET + 1, || None);
         Self {
-            dir,
+            dir: dir.to_path_buf(),
             seq,
             side,
             writers,

@@ -57,6 +57,33 @@ pub(super) fn eval_set_tree_spilling(
     Ok(out)
 }
 
+/// [`eval_set_tree_spilling`] as a row source: the combined rows as the merge produces them, never
+/// all held at once.
+///
+/// # Errors
+/// Propagates streaming, spill-file I/O, and key-evaluation errors.
+pub(super) fn set_tree_source(
+    tree: &SetOpTree<PhysicalOperator>,
+    width: usize,
+    config: &super::spill::SpillConfig,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<SetTreeSource, Error> {
+    let keys = all_column_keys(width);
+    Ok(SetTreeSource(build_stream(
+        tree, &keys, config, engine, txn,
+    )?))
+}
+
+/// The rows of a spilling set operation (see [`set_tree_source`]).
+pub(super) struct SetTreeSource(Peek);
+
+impl super::stream::RowSource for SetTreeSource {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        self.0.take()
+    }
+}
+
 /// Sort keys over all `width` output columns, ascending with default NULL ordering — the same order
 /// spilling `DISTINCT` uses, so `group_keys_equal` rows sort adjacent. The `ty` is a sort-only
 /// placeholder: a `Column` ref is resolved by row index, never by its declared type.
