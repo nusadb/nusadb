@@ -169,7 +169,7 @@ async fn a_chain_of_ctes_read_once_is_inlined() {
         .filter_map(|row| row[0].clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!text.contains("WithModifying"), "{text}");
+    assert!(!text.contains("WithMaterialized"), "{text}");
 }
 
 /// `AS MATERIALIZED` computes a CTE once even when it is read once, and `AS NOT MATERIALIZED`
@@ -210,10 +210,12 @@ async fn the_materialized_hints_choose_how_a_cte_runs() {
         assert_eq!(one(root, sql).await, "4", "{sql}");
         let plan = explained(root, sql).await;
         assert_eq!(
-            plan.contains("WithModifying"),
+            plan.contains("WithMaterialized"),
             computed_once,
             "{sql}\n{plan}"
         );
+        // A CTE that only reads is never labelled as one that writes.
+        assert!(!plan.contains("WithModifying"), "{sql}\n{plan}");
     }
     assert_eq!(
         one(

@@ -4368,7 +4368,20 @@ fn format_op(
             lines.extend(format_op(body, depth + 1, ctx, actuals, engine, txn));
         },
         PhysicalOperator::WithModifying { ctes, body } => {
-            lines.push(format!("{indent}WithModifying ({} CTE(s))", ctes.len()));
+            // The operator runs data-modifying CTEs and read-only ones computed once alike; the
+            // label says which it holds.
+            let once = ctes
+                .iter()
+                .filter(|cte| matches!(cte.plan, PhysicalPlan::Select(..)))
+                .count();
+            let modifying = ctes.len() - once;
+            lines.push(match (modifying, once) {
+                (0, _) => format!("{indent}WithMaterialized ({once} CTE(s))"),
+                (_, 0) => format!("{indent}WithModifying ({modifying} CTE(s))"),
+                _ => format!(
+                    "{indent}WithModifying ({modifying} CTE(s), {once} materialized CTE(s))"
+                ),
+            });
             lines.extend(format_op(body, depth + 1, ctx, actuals, engine, txn));
         },
     }
