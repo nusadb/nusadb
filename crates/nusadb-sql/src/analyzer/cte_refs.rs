@@ -9,12 +9,24 @@
 
 use crate::ast;
 
-/// How many times `name` is read in the CTEs `later` and in `body`.
-pub(super) fn reads_of(name: &str, later: &[ast::Cte], body: Body<'_>) -> usize {
-    let mut reads = Reads { name, count: 0 };
-    for cte in later {
+/// How many times each CTE of `with` is read, by its place: in the CTEs after it and in `body`.
+/// One walk over the clause counts them all.
+pub(super) fn reads_of_each(with: &[ast::Cte], body: Body<'_>) -> Vec<usize> {
+    let mut reads = Reads {
+        places: with
+            .iter()
+            .enumerate()
+            .map(|(at, cte)| (cte.name.as_str(), at))
+            .collect(),
+        counts: vec![0; with.len()],
+        before: 0,
+    };
+    for (at, cte) in with.iter().enumerate() {
+        // A CTE's body reads only the ones declared before it.
+        reads.before = at;
         reads.cte(cte);
     }
+    reads.before = with.len();
     match body {
         Body::Select(select) => reads.select_without_with(select),
         Body::SetOperation(set) => {
@@ -22,7 +34,7 @@ pub(super) fn reads_of(name: &str, later: &[ast::Cte], body: Body<'_>) -> usize 
             reads.order_by(&set.order_by);
         },
     }
-    reads.count
+    reads.counts
 }
 
 /// The query a `WITH` clause is attached to.
@@ -34,10 +46,12 @@ pub(super) enum Body<'a> {
     SetOperation(&'a ast::SetOperation),
 }
 
-/// The walk: the name counted, and how many times it was met.
+/// The walk: the place of each CTE by name, how many times each was met, and how many of them the
+/// text being walked can read (the ones declared before it).
 struct Reads<'a> {
-    name: &'a str,
-    count: usize,
+    places: std::collections::HashMap<&'a str, usize>,
+    counts: Vec<usize>,
+    before: usize,
 }
 
 impl Reads<'_> {
@@ -171,8 +185,12 @@ impl Reads<'_> {
             }
         } else if let Some(set) = &table.set_op {
             self.set_operation(set);
-        } else if table.schema.is_none() && table.name == self.name {
-            self.count += 1;
+        } else if table.schema.is_none()
+            && let Some(&at) = self.places.get(table.name.as_str())
+            && at < self.before
+            && let Some(count) = self.counts.get_mut(at)
+        {
+            *count += 1;
         }
     }
 

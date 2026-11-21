@@ -2780,6 +2780,8 @@ fn analyze_ctes(
     let mut resolved: Vec<ResolvedCte> = Vec::with_capacity(with.len());
     let mut recursive_defs: Vec<RecursiveCteDef> = Vec::new();
     let mut modifying_defs: Vec<ModifyingCteDef> = Vec::new();
+    // How many times each CTE is read, counted over the text before anything is analyzed.
+    let reads_of_each = super::cte_refs::reads_of_each(with, body);
     for (at, cte) in with.iter().enumerate() {
         if resolved.iter().any(|c| c.name == cte.name) {
             return Err(Error::InvalidStatement(format!(
@@ -2834,7 +2836,7 @@ fn analyze_ctes(
         // mistake in it is reported either way. `AS MATERIALIZED` computes a CTE that is read at
         // all once, and `AS NOT MATERIALIZED` inlines it however often it is read, unless its body
         // is volatile, which every reference must see the same of.
-        let reads = super::cte_refs::reads_of(&cte.name, with.get(at + 1..).unwrap_or(&[]), body);
+        let reads = reads_of_each.get(at).copied().unwrap_or(0);
         let computed_once = match cte.materialized {
             Some(true) => reads >= 1,
             Some(false) => reads >= 2 && cte_body_is_volatile(&plan),
