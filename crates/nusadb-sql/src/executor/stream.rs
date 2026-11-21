@@ -136,19 +136,18 @@ pub(super) fn lazy_int_series(op: &PhysicalOperator) -> Option<(i64, i64, i64)> 
 }
 
 /// Streams the integer `generate_series` lazily: one `Vec[Int]` row at a time, O(1) state.
-/// Mirrors the materializing evaluator exactly — inclusive `stop`, sign-aware direction, clean
-/// stop on `i64` overflow, and the same loud error past the 10M-row guard (streaming removes the
-/// memory, not the runaway-series guard).
+/// Mirrors the materializing evaluator: inclusive `stop`, sign-aware direction, clean stop on
+/// `i64` overflow. It holds nothing, so it has no row limit of its own (the materializing
+/// evaluator keeps its 10M-row bound, which is about the memory it holds); a long series is
+/// stopped by `statement_timeout` or a cancel, polled on every row.
 struct SeriesSource {
     next: Option<i64>,
     stop: i64,
     step: i64,
-    emitted: usize,
 }
 
 impl RowSource for SeriesSource {
     fn try_next(&mut self) -> Result<Option<Row>, Error> {
-        const MAX_ROWS: usize = 10_000_000;
         let Some(cur) = self.next else {
             return Ok(None);
         };
@@ -161,13 +160,7 @@ impl RowSource for SeriesSource {
             self.next = None;
             return Ok(None);
         }
-        if self.emitted >= MAX_ROWS {
-            return Err(Error::LimitExceeded(format!(
-                "generate_series: the series exceeds the {MAX_ROWS}-row limit"
-            )));
-        }
         crate::cancel::check()?;
-        self.emitted += 1;
         self.next = cur.checked_add(self.step);
         Ok(Some(vec![ast::Value::Int(cur)]))
     }
@@ -554,7 +547,6 @@ pub(super) fn stream_op<'a>(
                     next: Some(start),
                     stop,
                     step,
-                    emitted: 0,
                 }),
             )),
             None => Ok(Box::new(Materialized(

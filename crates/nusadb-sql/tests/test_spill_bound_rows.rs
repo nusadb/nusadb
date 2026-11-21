@@ -141,3 +141,21 @@ fn stages_past_the_work_memory_spill_and_answer_as_in_memory() {
     set_work_mem(0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// An integer series streams one row at a time, so it has no row limit of its own.
+#[test]
+fn a_streamed_series_has_no_row_limit() {
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    assert_eq!(
+        rows(
+            engine,
+            &mut session,
+            "SELECT count(*), max(g) FROM generate_series(1, 10000001) AS g"
+        ),
+        vec![vec![
+            nusadb_sql::ast::Value::Int(10_000_001),
+            nusadb_sql::ast::Value::Int(10_000_001)
+        ]]
+    );
+}
