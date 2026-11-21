@@ -893,11 +893,9 @@ fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(
     if name.contains('"') || name.contains('.') {
         return Ok(());
     }
-    if let Some(bound) = catalog.bound_sequence(name) {
-        if let Some(schema) = bound {
-            super::note_binding(|names| names.bind_sequence(name, &schema));
-            *name = format!("{schema}.{name}");
-        }
+    if let Some(schema) = catalog.bound_sequence(name) {
+        super::note_binding(|names| names.bind_sequence(name, &schema));
+        *name = format!("{schema}.{name}");
         return Ok(());
     }
     if !super::recording_bindings_now() {

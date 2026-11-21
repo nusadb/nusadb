@@ -5134,8 +5134,9 @@ fn store_policy_bindings(
     )
 }
 
-/// Production adapter: what the unqualified names of `policy` on `table` of `schema` were bound
-/// to; `None` for a policy made without a record (see
+/// Production adapter: what the unqualified names of `policy` on `table` of `schema` were bound to.
+///
+/// `None` for a policy made without a record (see
 /// [`Catalog::lookup_policy_bindings`](crate::Catalog::lookup_policy_bindings)).
 ///
 /// # Errors
@@ -6293,14 +6294,18 @@ impl crate::Catalog for ExecCatalog<'_> {
         self
     }
 
-    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
-        let schema = self.names.as_ref()?.relation_schema(name)?;
-        Some(Some(schema.to_owned()))
+    fn bound_relation(&self, name: &str) -> Option<String> {
+        self.names
+            .as_ref()?
+            .relation_schema(name)
+            .map(str::to_owned)
     }
 
-    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
-        let schema = self.names.as_ref()?.sequence_schema(name)?;
-        Some(Some(schema.to_owned()))
+    fn bound_sequence(&self, name: &str) -> Option<String> {
+        self.names
+            .as_ref()?
+            .sequence_schema(name)
+            .map(str::to_owned)
     }
 
     fn search_path(&self) -> Vec<String> {

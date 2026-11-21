@@ -157,19 +157,19 @@ impl Catalog for Bound<'_> {
         if super::split_qualified(name).0.is_some() {
             return self.inner.lookup_table(name);
         }
-        match self.relation(name) {
-            Some(schema) => self.inner.lookup_table_in(schema, name),
-            None => self.inner.lookup_table(name),
-        }
+        self.relation(name).map_or_else(
+            || self.inner.lookup_table(name),
+            |schema| self.inner.lookup_table_in(schema, name),
+        )
     }
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
         self.inner.lookup_table_in(schema, name)
     }
-    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
-        self.relation(name).map(|schema| Some(schema.to_owned()))
+    fn bound_relation(&self, name: &str) -> Option<String> {
+        self.relation(name).map(str::to_owned)
     }
-    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
-        self.sequence(name).map(|schema| Some(schema.to_owned()))
+    fn bound_sequence(&self, name: &str) -> Option<String> {
+        self.sequence(name).map(str::to_owned)
     }
     // A name the record does not hold resolves as the reader resolves it (see `in_default_schema`).
     fn search_path(&self) -> Vec<String> {

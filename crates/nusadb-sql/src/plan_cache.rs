@@ -402,10 +402,10 @@ impl Catalog for RecordingCatalog<'_> {
         // depends on already.
         self.inner.lookup_policy_bindings(schema, table, policy)
     }
-    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+    fn bound_relation(&self, name: &str) -> Option<String> {
         self.inner.bound_relation(name)
     }
-    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+    fn bound_sequence(&self, name: &str) -> Option<String> {
         self.inner.bound_sequence(name)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {

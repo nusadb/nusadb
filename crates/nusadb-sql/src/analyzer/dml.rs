@@ -272,13 +272,13 @@ fn analyze_on_conflict(
     // statement's on it.
     let rls_using = if !catalog.is_superuser() && catalog.rls_enabled(&table.schema, &table.name)? {
         let policy_scope = super::target_named(&scope, table.columns.len(), &table.name);
-        Some(build_rls_predicate(
+        Some(Box::new(build_rls_predicate(
             &table.schema,
             &table.name,
             ast::PolicyCommand::Update,
             &policy_scope,
             catalog,
-        )?)
+        )?))
     } else {
         None
     };

@@ -630,7 +630,7 @@ pub(super) fn stream_op<'a>(
                             return Ok(counted(
                                 op,
                                 Box::new(UsingMerged {
-                                    inner: Box::new(parts),
+                                    inner: parts,
                                     pairs: coalesce_pairs,
                                 }),
                             ));

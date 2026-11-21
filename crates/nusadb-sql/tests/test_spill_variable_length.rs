@@ -63,27 +63,27 @@ fn spill_files(dir: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// One query per kind of stage that holds rows, over the column `{c}`.
+/// One query per kind of stage that holds rows, over the column `COL` stands for.
 const SHAPES: &[&str] = &[
     // A sort.
-    "SELECT id FROM src ORDER BY {c}, id",
+    "SELECT id FROM src ORDER BY COL, id",
     // DISTINCT.
-    "SELECT count(*) FROM (SELECT DISTINCT {c} FROM src) s",
+    "SELECT count(*) FROM (SELECT DISTINCT COL FROM src) s",
     // GROUP BY.
-    "SELECT count(*), sum(n) FROM (SELECT {c}, count(*) AS n FROM src GROUP BY {c}) s",
+    "SELECT count(*), sum(n) FROM (SELECT COL, count(*) AS n FROM src GROUP BY COL) s",
     // A DISTINCT aggregate.
-    "SELECT count(DISTINCT {c}) FROM src",
+    "SELECT count(DISTINCT COL) FROM src",
     // UNION.
-    "SELECT count(*) FROM (SELECT {c} FROM src UNION SELECT {c} FROM src) s",
+    "SELECT count(*) FROM (SELECT COL FROM src UNION SELECT COL FROM src) s",
     // A hash join whose build rows carry the value.
-    "SELECT count(*) FROM src a JOIN src b ON a.id = b.id AND a.{c} = b.{c}",
+    "SELECT count(*) FROM src a JOIN src b ON a.id = b.id AND a.COL = b.COL",
     // A window over the value.
-    "SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY {c}, id) AS r FROM src) s",
+    "SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY COL, id) AS r FROM src) s",
     // A recursive CTE that carries the value.
-    "WITH RECURSIVE r(n, v) AS (SELECT id, {c} FROM src WHERE id <= 2 \
+    "WITH RECURSIVE r(n, v) AS (SELECT id, COL FROM src WHERE id <= 2 \
      UNION ALL SELECT n + 2, v FROM r WHERE n < 240) SELECT count(*), max(n) FROM r",
     // A CTE read twice, so computed once.
-    "WITH w AS (SELECT id, {c} AS v FROM src) \
+    "WITH w AS (SELECT id, COL AS v FROM src) \
      SELECT count(*) FROM w x JOIN w y ON x.id = y.id WHERE x.v = y.v",
 ];
 
@@ -108,7 +108,7 @@ fn stages_over_variable_length_values_spill_past_the_work_memory() {
     .unwrap();
     let queries: Vec<String> = ["b", "q"]
         .iter()
-        .flat_map(|c| SHAPES.iter().map(move |shape| shape.replace("{c}", c)))
+        .flat_map(|c| SHAPES.iter().map(move |shape| shape.replace("COL", c)))
         .collect();
     // The in-memory answers first.
     let expected: Vec<Vec<Row>> = queries

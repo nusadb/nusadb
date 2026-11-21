@@ -248,17 +248,16 @@ pub trait Catalog {
     }
 
     /// Under a stored definition whose names are bound ([`NameBindings`]), the schema the
-    /// unqualified relation `name` was bound to (`Some(None)` when it was bound to none), which is
-    /// the only place it is looked up; `None` when no binding is in force and `name` resolves
-    /// through the search path. Default `None`.
-    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+    /// unqualified relation `name` was bound to, which is the only place it is looked up; `None`
+    /// when no binding holds it and `name` resolves through the search path. Default `None`.
+    fn bound_relation(&self, name: &str) -> Option<String> {
         let _ = name;
         None
     }
 
     /// [`bound_relation`](Self::bound_relation) for the sequence a `nextval` / `currval` /
     /// `setval` literal names.
-    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+    fn bound_sequence(&self, name: &str) -> Option<String> {
         let _ = name;
         None
     }
@@ -1827,10 +1826,11 @@ fn expr_reads_row(expr: &TypedExpr) -> bool {
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
         match &node.kind {
-            K::Column(_) | K::AggregateRef(_) => return true,
             // A subquery's own columns are not this row's; one it correlates with this row is read
             // through the outer reference the subquery holds, which it may pass to anything.
-            K::ScalarSubquery(_)
+            K::Column(_)
+            | K::AggregateRef(_)
+            | K::ScalarSubquery(_)
             | K::Exists { .. }
             | K::InSubquery { .. }
             | K::QuantifiedSubquery { .. } => return true,
@@ -2421,10 +2421,7 @@ fn lookup_table_ref_unrecorded(
     }
     // In a stored definition whose names are bound, the name means the relation of its schema
     // and nothing else.
-    if let Some(bound) = catalog.bound_relation(name) {
-        let Some(s) = bound else {
-            return Ok(None);
-        };
+    if let Some(s) = catalog.bound_relation(name) {
         note_binding(|names| names.bind_relation(name, &s));
         return catalog.lookup_table_in(&s, name);
     }
@@ -2888,10 +2885,10 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
     // A clause the statement keeps keeps the names it was bound to; a new one binds its names to
     // what they resolve to now.
     let kept = catalog.lookup_policy_bindings(&table.schema, &table.name, &existing)?;
-    let kept_catalog = match kept {
-        Some(names) => view_path::Bound::new(catalog, names),
-        None => view_path::Bound::in_default_schema(catalog),
-    };
+    let kept_catalog = kept.map_or_else(
+        || view_path::Bound::in_default_schema(catalog),
+        |names| view_path::Bound::new(catalog, names),
+    );
     // Omitted clauses keep the existing policy's parts; a `Some` replaces them.
     let roles = ap.roles.unwrap_or(existing.roles);
     let using_is_new = ap.using.is_some();

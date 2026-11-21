@@ -1374,10 +1374,12 @@ fn combine_rls_policies(
         let expr = crate::parser::parse_expression(&sql)?;
         // The policy's names mean what they resolved to when it was made; a policy made without a
         // record reads the default schema's objects, never ones the session's path puts first.
-        let bound = match catalog.lookup_policy_bindings(schema, table, &policy)? {
-            Some(names) => super::view_path::Bound::new(catalog, names),
-            None => super::view_path::Bound::in_default_schema(catalog),
-        };
+        let bound = catalog
+            .lookup_policy_bindings(schema, table, &policy)?
+            .map_or_else(
+                || super::view_path::Bound::in_default_schema(catalog),
+                |names| super::view_path::Bound::new(catalog, names),
+            );
         let Some(typed) = analyze_predicate(Some(expr), scope, &bound)? else {
             continue;
         };
@@ -1878,10 +1880,7 @@ pub(super) fn view_lookup_key(
     }
     // In a stored definition whose names are bound, the name means the view of its schema and
     // nothing else.
-    if let Some(bound) = catalog.bound_relation(name) {
-        let Some(schema) = bound else {
-            return Ok(None);
-        };
+    if let Some(schema) = catalog.bound_relation(name) {
         let key = qualified_display(&schema, name);
         if !view_filed_here(catalog, &key, &schema)? {
             return Ok(None);
@@ -3407,10 +3406,10 @@ impl Catalog for CteCatalog<'_> {
     ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
         self.inner.lookup_policy_bindings(schema, table, policy)
     }
-    fn bound_relation(&self, name: &str) -> Option<Option<String>> {
+    fn bound_relation(&self, name: &str) -> Option<String> {
         self.inner.bound_relation(name)
     }
-    fn bound_sequence(&self, name: &str) -> Option<Option<String>> {
+    fn bound_sequence(&self, name: &str) -> Option<String> {
         self.inner.bound_sequence(name)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {

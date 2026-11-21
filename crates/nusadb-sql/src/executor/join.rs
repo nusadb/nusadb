@@ -278,7 +278,7 @@ pub(super) enum GraceBuild {
     Fits(Vec<Row>),
     /// The build overflowed: both sides were partitioned to disk; the join's rows come from
     /// joining the partition pairs one at a time as they are read.
-    Partitioned(GracePartitions),
+    Partitioned(Box<GracePartitions>),
 }
 
 /// A grace join whose inputs are hash-partitioned to disk: each partition pair is joined in memory
@@ -410,7 +410,7 @@ pub(super) fn grace_build_or_partition(
     }
 
     // Every bucket (incl. the null bucket) is joined with the real `kind` as the rows are read.
-    Ok(GraceBuild::Partitioned(GracePartitions {
+    Ok(GraceBuild::Partitioned(Box::new(GracePartitions {
         right: right_parts,
         left: left_parts,
         next: 0,
@@ -420,7 +420,7 @@ pub(super) fn grace_build_or_partition(
         left_width,
         right_width,
         pending: Vec::new().into_iter(),
-    }))
+    })))
 }
 
 /// Equi-join that bounds the build side to `config.threshold_bytes` by spilling to disk,
@@ -460,7 +460,7 @@ pub(super) fn grace_join(
     )? {
         GraceBuild::Partitioned(mut parts) => {
             let mut out = Vec::new();
-            while let Some(row) = super::stream::RowSource::try_next(&mut parts)? {
+            while let Some(row) = super::stream::RowSource::try_next(parts.as_mut())? {
                 out.push(row);
             }
             Ok(out)
