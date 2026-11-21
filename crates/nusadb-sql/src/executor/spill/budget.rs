@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::ast;
 use crate::executor::ops::row_bytes;
+use crate::executor::row::Row;
 
 /// The bytes the buffering stages of every running statement hold together, and the share of the
 /// server's memory they may hold (`0`: no share is set).
@@ -114,7 +114,7 @@ impl MemBudget {
     /// the caller should flush the current in-memory batch, [`reset`](Self::reset), then call again.
     /// A single row larger than the whole limit is always admitted into an empty budget, so an
     /// operator can never deadlock on a row it can never make fit.
-    pub(in crate::executor) fn admit(&mut self, row: &[ast::Value]) -> bool {
+    pub(in crate::executor) fn admit(&mut self, row: &Row) -> bool {
         self.admit_bytes(row_bytes(row))
     }
 
@@ -197,6 +197,7 @@ impl std::fmt::Debug for MemBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast;
 
     fn row(int_cols: usize) -> Vec<ast::Value> {
         (0..int_cols)

@@ -1622,12 +1622,13 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
         | ast::Value::Tsvector(s)
         | ast::Value::Tsquery(s)
         | ast::Value::Xml(s)
-        | ast::Value::Enum { label: s, .. } => heap(s.len(), 1),
-        ast::Value::Bytes(b) => heap(b.len(), 1),
-        ast::Value::Bit(bits) => heap(bits.len(), std::mem::size_of::<bool>()),
-        ast::Value::Vector(items) => heap(items.len(), std::mem::size_of::<f32>()),
+        | ast::Value::Enum { label: s, .. } => heap(s.capacity(), 1),
+        ast::Value::Bytes(b) => heap(b.capacity(), 1),
+        ast::Value::Bit(bits) => heap(bits.capacity(), std::mem::size_of::<bool>()),
+        ast::Value::Vector(items) => heap(items.capacity(), std::mem::size_of::<f32>()),
         ast::Value::Array(items) => {
-            heap(items.len(), 0) + items.iter().map(value_bytes).sum::<usize>()
+            heap(items.capacity(), std::mem::size_of::<ast::Value>())
+                + items.iter().map(value_heap_bytes).sum::<usize>()
         },
         ast::Value::Range(range) => {
             std::mem::size_of::<crate::range::RangeVal>()
@@ -1638,7 +1639,7 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
         ast::Value::Geometry(
             crate::geometry::GeomVal::Path { points, .. }
             | crate::geometry::GeomVal::Polygon { points },
-        ) => heap(points.len(), std::mem::size_of::<(f64, f64)>()),
+        ) => heap(points.capacity(), std::mem::size_of::<(f64, f64)>()),
         ast::Value::Geometry(_)
         | ast::Value::Null
         | ast::Value::Bool(_)
@@ -1658,11 +1659,19 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
     }
 }
 
-/// Estimated bytes one row occupies: its values and what holding it costs (see
-/// [`ROW_OVERHEAD`]). Shared with the spill `MemBudget` so its per-row budget agrees with
-/// `work_mem`'s whole-stage estimate.
-pub(super) fn row_bytes(row: &[ast::Value]) -> usize {
-    ROW_OVERHEAD + row.iter().map(value_bytes).sum::<usize>()
+/// Estimated bytes one row occupies: its header in the vector that holds it, the allocation its
+/// values sit in as large as it was made (a row built by extending another keeps room to spare),
+/// and what each value owns, again as allocated. Shared with the spill `MemBudget` so its per-row
+/// budget agrees with `work_mem`'s whole-stage estimate.
+pub(super) fn row_bytes(row: &Row) -> usize {
+    std::mem::size_of::<Row>()
+        + heap(row.capacity(), std::mem::size_of::<ast::Value>())
+        + row.iter().map(value_heap_bytes).sum::<usize>()
+}
+
+/// [`row_bytes`] of a row holding `value` alone.
+pub(super) fn value_row_bytes(value: &ast::Value) -> usize {
+    ROW_OVERHEAD + value_bytes(value)
 }
 
 /// What a sort by `keys` holds per row beyond the row: nothing when every key is a plain column
@@ -1680,7 +1689,7 @@ pub(super) fn sort_key_bytes(keys: &[OrderByKey]) -> usize {
 
 /// Estimated bytes a materialized row set occupies.
 fn rows_bytes(rows: &[Row]) -> usize {
-    rows.iter().map(|r| row_bytes(r)).sum()
+    rows.iter().map(row_bytes).sum()
 }
 
 /// Enforce the work-memory `budget` (0 = unset) against the running byte size of a limit-aware
@@ -4599,7 +4608,7 @@ fn materialize_recursive_cte(
     // exhausts memory — and it is configurable via `SET work_mem` / `--work-mem`
     // (statement-effective: the session value must win here, not only the process default).
     let budget = effective_work_mem();
-    let mut accumulated_bytes: usize = accumulated.iter().map(|r| row_bytes(r)).sum();
+    let mut accumulated_bytes: usize = accumulated.iter().map(row_bytes).sum();
     let mut iterations = 0;
     while !working.is_empty() {
         // A long or non-terminating recursion is abortable by a statement timeout / cancel request.
@@ -4624,7 +4633,7 @@ fn materialize_recursive_cte(
             if produced.is_empty() {
                 break;
             }
-            accumulated_bytes += produced.iter().map(|r| row_bytes(r)).sum::<usize>();
+            accumulated_bytes += produced.iter().map(row_bytes).sum::<usize>();
             accumulated.extend(produced.iter().cloned());
             working = produced;
         } else {

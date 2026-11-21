@@ -258,14 +258,14 @@ fn spilled_windows_match_the_in_memory_window() {
                 "{sql} ({path}, in memory)"
             );
         }
-        // 2 KiB: every partition is evaluated from disk, while a frame of a few rows still fits.
+        // 4 KiB: every partition is evaluated from disk, while a frame of a few rows still fits.
         // A RANGE / GROUPS frame spans dozens of rows here, so it needs a little more room.
-        spill(if PEER.contains(sql) { 256 * 1024 } else { 2048 });
+        spill(if PEER.contains(sql) { 512 * 1024 } else { 4096 });
         let from_disk = streamed(engine, &mut session, sql);
         if PARTITION_BOUND.contains(sql) {
             let err = from_disk.expect_err(sql).to_string();
             assert!(
-                err.contains("work_mem of 2048 bytes exceeded"),
+                err.contains("work_mem of 4096 bytes exceeded"),
                 "{sql}: {err}"
             );
         } else {

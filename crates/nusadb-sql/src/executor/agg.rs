@@ -1174,10 +1174,10 @@ impl SlideState {
                         if let Some((_, gone)) = self.deque.pop_back() {
                             self.deque_bytes = self
                                 .deque_bytes
-                                .saturating_sub(super::ops::row_bytes(std::slice::from_ref(&gone)));
+                                .saturating_sub(super::ops::value_row_bytes(&gone));
                         }
                     }
-                    self.deque_bytes += super::ops::row_bytes(std::slice::from_ref(&value));
+                    self.deque_bytes += super::ops::value_row_bytes(&value);
                     self.deque.push_back((pos, value));
                 }
             },
@@ -1222,7 +1222,7 @@ impl SlideState {
                 {
                     self.deque_bytes = self
                         .deque_bytes
-                        .saturating_sub(super::ops::row_bytes(std::slice::from_ref(&gone)));
+                        .saturating_sub(super::ops::value_row_bytes(&gone));
                 }
             },
         }
