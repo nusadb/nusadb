@@ -4418,10 +4418,10 @@ const VIEW_COLUMNS_CATALOG: &str = "nusadb_view_columns";
 const VIEW_CHECK_CATALOG: &str = "nusadb_view_check_options";
 
 /// Engine-scoped system catalog of the search path each plain view was made under, keyed by view:
-/// `(view key, schemas joined by commas, a NUL, the place of the view's definition row, a NUL, the
-/// body it was made for)`, in the shape of [`VIEW_CATALOG`]. A view with no row was made by an
-/// earlier release, or over a temporary table, and resolves through its reader's path, as does one
-/// whose definition row is no longer the recorded one.
+/// `(view key, schemas joined by commas, a NUL, the place of the view's definition row)`, in the
+/// shape of [`VIEW_CATALOG`]. A view with no row was made by an earlier release, or over a temporary
+/// table, and resolves through its reader's path, as does one whose definition row is no longer the
+/// recorded one (the engine never gives a row's place to another).
 const VIEW_PATH_CATALOG: &str = "nusadb_view_search_paths";
 
 /// `(name, def)` text schema of the view catalog tables.
@@ -4916,7 +4916,29 @@ pub fn lookup_view_definition(
     txn: TxnId,
     name: &str,
 ) -> Result<Option<String>, Error> {
-    load_view_def(engine, txn, VIEW_CATALOG, name)
+    let Some(cat) = engine.lookup_table_as_of(txn, VIEW_CATALOG)? else {
+        return Ok(None);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+        if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice()
+            && n == name
+        {
+            // Where the row is, for the search-path lookup that follows reading a view.
+            LAST_VIEW_ROW.with(|last| *last.borrow_mut() = Some((txn, n.clone(), tid)));
+            return Ok(Some(def.clone()));
+        }
+    }
+    Ok(None)
+}
+
+thread_local! {
+    /// The transaction, key and place of the view definition row [`lookup_view_definition`] read
+    /// last on this thread, so [`lookup_view_search_path`] does not scan the view catalog again for
+    /// the view just read.
+    static LAST_VIEW_ROW: std::cell::RefCell<Option<(TxnId, String, nusadb_core::engine::Tid)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The explicit output column names of the non-materialized view `name`, or empty if none.
@@ -4964,28 +4986,33 @@ pub fn lookup_view_search_path(
     key: &str,
     definition: &str,
 ) -> Result<Option<Vec<String>>, Error> {
-    // The record names the row of the view's definition it was made with, and its body: a view an
-    // earlier release made again since (dropping and making it, or replacing it) has another row,
-    // since the engine never gives a row's place to another, and is read as that release reads it.
+    // The record names the row of the view's definition it was made with: a view an earlier
+    // release made again since (dropping and making it, or replacing it) has another row, since
+    // the engine never gives a row's place to another, and is read as that release reads it.
+    let _ = definition;
     let Some(record) = load_view_def(engine, txn, VIEW_PATH_CATALOG, key)? else {
         return Ok(None);
     };
-    let Some((joined, made_at, made_for)) = split_path_record(&record) else {
+    let Some((joined, made_at)) = split_path_record(&record) else {
         return Ok(None);
     };
-    if made_for != definition {
-        return Ok(None);
-    }
-    let at = view_def_tid(engine, txn, VIEW_CATALOG, key)?;
+    let remembered = LAST_VIEW_ROW.with(|last| {
+        last.borrow()
+            .as_ref()
+            .and_then(|(t, name, tid)| (*t == txn && name == key).then_some(*tid))
+    });
+    let at = match remembered {
+        Some(tid) => Some(tid),
+        None => view_def_tid(engine, txn, VIEW_CATALOG, key)?,
+    };
     Ok((at.map(tid_text).as_deref() == Some(made_at))
         .then(|| crate::search_path_schemas(Some(joined))))
 }
 
-/// A view search-path record's parts: the schemas joined by commas, the place of the definition row
-/// it was made with, and that row's text.
-fn split_path_record(record: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = record.splitn(3, '\u{0}');
-    Some((parts.next()?, parts.next()?, parts.next()?))
+/// A view search-path record's parts: the schemas joined by commas, and the place of the
+/// definition row it was made with.
+fn split_path_record(record: &str) -> Option<(&str, &str)> {
+    record.split_once('\u{0}')
 }
 
 /// [`lookup_view_search_path`] for every plain view at once, by view key, in one pass over the view
@@ -5001,24 +5028,20 @@ pub(super) fn view_search_paths(
     ) else {
         return Ok(out);
     };
-    // Where each view's definition row is, and its text.
+    // Where each view's definition row is.
     let mut rows = std::collections::HashMap::new();
     let mut scan = engine.scan(txn, views.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        if let [ast::Value::Text(name), ast::Value::Text(def)] =
-            row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
-        {
-            rows.insert(name.clone(), (tid_text(tid), def.clone()));
+        if let [ast::Value::Text(name), _] = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice() {
+            rows.insert(name.clone(), tid_text(tid));
         }
     }
     let mut scan = engine.scan(txn, paths.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         if let [ast::Value::Text(name), ast::Value::Text(record)] =
             row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
-            && let Some((joined, made_at, made_for)) = split_path_record(record)
-            && rows
-                .get(name)
-                .is_some_and(|(at, def)| at == made_at && def == made_for)
+            && let Some((joined, made_at)) = split_path_record(record)
+            && rows.get(name).is_some_and(|at| at == made_at)
         {
             out.insert(name.clone(), crate::search_path_schemas(Some(joined)));
         }
@@ -7667,8 +7690,7 @@ fn run_create_view(
     // reads it; a body over a temporary table records none (see `CreatePlainViewPlan`).
     match &p.search_path {
         Some(path) => {
-            let made = (definition_at, p.definition_sql.as_str());
-            store_view_search_path(engine, txn, &p.name, path, made)?;
+            store_view_search_path(engine, txn, &p.name, path, definition_at)?;
         },
         None => {
             delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
@@ -7678,14 +7700,14 @@ fn run_create_view(
 }
 
 /// Record the search path plain view `name` was made under, temporary schemas left out, with the
-/// place and the text of the definition row it was made with (`made`). Every view made from now on
-/// has a row, the default path too, which tells it from one an earlier release made.
+/// place of the definition row it was made with (`at`). Every view made from now on has a row, the
+/// default path too, which tells it from one an earlier release made.
 fn store_view_search_path(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
     search_path: &[String],
-    made: (nusadb_core::engine::Tid, &str),
+    at: nusadb_core::engine::Tid,
 ) -> Result<(), Error> {
     let mut schemas: Vec<&str> = search_path
         .iter()
@@ -7701,8 +7723,7 @@ fn store_view_search_path(
         .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(",");
-    let (at, definition) = made;
-    let record = format!("{joined}\u{0}{}\u{0}{definition}", tid_text(at));
+    let record = format!("{joined}\u{0}{}", tid_text(at));
     store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
     Ok(())
 }

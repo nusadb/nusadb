@@ -218,10 +218,10 @@ pub trait Catalog {
         Ok(false)
     }
 
-    /// The search path the plain view `key`, whose stored body is `definition`, was made under,
+    /// The search path the plain view `key` (stored body `definition`, just read) was made under,
     /// which its body's unqualified names resolve through wherever it is read; `None` for a view
-    /// made without one recorded (by an earlier release, or over a temporary table), or whose body
-    /// an earlier release replaced since, whose body resolves through the reader's path. Default
+    /// made without one recorded (by an earlier release, or over a temporary table), or one an
+    /// earlier release made again since, whose body resolves through the reader's path. Default
     /// `None`; the production adapter reads the view search-path catalog.
     fn lookup_view_search_path(
         &self,
