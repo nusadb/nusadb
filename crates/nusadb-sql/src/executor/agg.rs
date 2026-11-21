@@ -231,7 +231,7 @@ pub(crate) struct Acc {
     /// The bytes the values an aggregate collects hold (`array_agg`, `json_agg`, `string_agg`,
     /// `json_object_agg`, the ordered-set and hypothetical-set aggregates), and the work memory
     /// they answer to, read when the first value is collected (see [`Acc::collect`]).
-    collected: (usize, Option<usize>),
+    collected: super::spill::CollectHold,
     count: i64,
     sum: f64,
     // Exact running sum for integer SUM: `SUM(Int)` must not lose precision through
@@ -307,20 +307,25 @@ impl Acc {
     /// the aggregate is refused with `53200`, since what it collects is its result and cannot go
     /// to disk.
     fn collect(&mut self, bytes: usize) -> Result<(), Error> {
-        let budget = *self
-            .collected
-            .1
-            .get_or_insert_with(super::ops::effective_work_mem);
-        self.collected.0 = self.collected.0.saturating_add(bytes);
-        if budget != 0 && self.collected.0 > budget {
-            return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
-                "query work_mem of {budget} bytes exceeded ({} bytes collected by one \
-                 aggregate); aggregate fewer rows per group or raise work_mem (SET work_mem / \
-                 --work-mem)",
-                self.collected.0
-            ))));
+        let budget = super::ops::effective_work_mem();
+        if budget == 0 || self.collected.admit(bytes, budget) {
+            return Ok(());
         }
-        Ok(())
+        let held = self.collected.held().saturating_add(bytes);
+        Err(Error::Core(nusadb_core::Error::OutOfMemory(
+            if held > budget {
+                format!(
+                    "query work_mem of {budget} bytes exceeded ({held} bytes collected by one \
+                     aggregate); aggregate fewer rows per group or raise work_mem (SET work_mem / \
+                     --work-mem)"
+                )
+            } else {
+                format!(
+                    "the memory the running statements share is in use ({held} bytes collected \
+                     by one aggregate); run the statement again later, or raise --mem-budget"
+                )
+            },
+        )))
     }
 
     /// An accumulator for a fold that meets its rows in reverse: among equal MIN/MAX values the

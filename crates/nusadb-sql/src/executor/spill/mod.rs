@@ -35,7 +35,7 @@ pub use seal::set_spill_encryption;
 // Consumed by the spilling operators (`join.rs` grace join, `spill_sort.rs` external sort);
 // re-exported to the executor module so siblings can reach them without the longer
 // `spill::<submodule>::` paths.
-pub(in crate::executor) use budget::MemBudget;
+pub(in crate::executor) use budget::{CollectHold, MemBudget};
 pub(in crate::executor) use context::{spill_config, spill_threshold};
 pub(in crate::executor) use file::{
     RandomSpill, RandomSpillWriter, SharedSpill, SpillCursor, SpillReader, SpillWriter,

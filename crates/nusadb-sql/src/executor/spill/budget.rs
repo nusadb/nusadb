@@ -179,6 +179,32 @@ impl MemBudget {
     }
 }
 
+/// What a collecting aggregate holds of its work memory and of the statement's and the server's
+/// shares, given back when it is dropped. A clone holds nothing: it is a new accumulator.
+#[derive(Debug, Default)]
+pub(in crate::executor) struct CollectHold(Option<MemBudget>);
+
+impl Clone for CollectHold {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl CollectHold {
+    /// Take `bytes` more under a work memory of `limit`: `false` once the aggregate holds more
+    /// than `limit`, or a share has no room for it once it holds more than its floor.
+    pub(in crate::executor) fn admit(&mut self, bytes: usize, limit: usize) -> bool {
+        self.0
+            .get_or_insert_with(|| MemBudget::new(limit))
+            .admit_bytes(bytes)
+    }
+
+    /// The bytes it holds.
+    pub(in crate::executor) fn held(&self) -> usize {
+        self.0.as_ref().map_or(0, |budget| budget.used)
+    }
+}
+
 impl Drop for MemBudget {
     fn drop(&mut self) {
         self.release();

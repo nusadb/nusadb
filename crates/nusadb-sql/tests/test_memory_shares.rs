@@ -18,7 +18,7 @@ use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze,
     held_by_statements, parse, plan, set_max_value_bytes, set_memory_shares, set_spill_config,
-    set_spill_limit, spilled_bytes,
+    set_spill_limit, set_work_mem, spilled_bytes,
 };
 
 struct Cat<'a>(&'a dyn StorageEngine);
@@ -100,7 +100,19 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         }
         assert_eq!(held_by_statements(), 0, "a statement left memory held");
     }
+    // An aggregate whose result is what it collects cannot spill: past a share it is refused.
+    set_spill_config(config(&dir));
+    let collect = "SELECT length(string_agg(s, ',')) FROM src";
+    set_work_mem(256 << 20);
     set_memory_shares(0, 0);
+    let whole = rows(engine, collect).unwrap();
+    set_memory_shares(0, 4 << 20);
+    let refused = rows(engine, collect).expect_err(collect);
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    assert_eq!(held_by_statements(), 0, "an aggregate left memory held");
+    set_memory_shares(0, 0);
+    assert_eq!(rows(engine, collect).unwrap(), whole);
+    set_work_mem(0);
 
     // Each stage spills past 1 MiB; past a 2 MiB spill limit the statement is refused with 53400,
     // and its files are deleted.
