@@ -122,7 +122,11 @@ impl MemBudget {
     pub(in crate::executor) fn admit_bytes(&mut self, bytes: usize) -> bool {
         if self.limit != 0 && self.used != 0 {
             let after = self.used.saturating_add(bytes);
-            if after > self.limit || (after > STAGE_FLOOR && !self.shares_allow(bytes)) {
+            // The shares are asked only when the bytes would be added to them, once a chunk: what
+            // the other stages hold changes the counters in chunks too.
+            let publishes = (self.used - self.published).saturating_add(bytes) >= PUBLISH_CHUNK;
+            if after > self.limit || (publishes && after > STAGE_FLOOR && !self.shares_allow(bytes))
+            {
                 return false;
             }
         }
