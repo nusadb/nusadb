@@ -1543,11 +1543,18 @@ The check applies to `INSERT` and `UPDATE` (a `DELETE` cannot make a row invisib
 `LOCAL` and `CASCADED` are both accepted and behave the same, since an updatable view sits on one
 base table.
 
-A view's unqualified names resolve through the `search_path` in effect when it was created, or last
-replaced with `CREATE OR REPLACE VIEW`, whoever reads it and under whatever `search_path`; a
-temporary table of the reader's with the same name is not read in its place. A view whose body
-reads a temporary table resolves through its reader's `search_path`, and so does a view created by
-an earlier release, until it is replaced. `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` judge a
+A view's unqualified names are bound when it is created, or last replaced with `CREATE OR REPLACE
+VIEW`: the schema each relation name (a table, a view, a materialized view) resolved to under the
+creator's `search_path`, and the schema of each sequence a `nextval`, `currval` or `setval` literal
+names, are recorded with the view, and the name means that schema's object wherever the view is
+read, whoever reads it and under whatever `search_path`. A relation of the same name created later
+in another schema, by any role, is never read in its place, nor is a temporary table of the
+reader's; a relation dropped since is not found (`42P01`), even when another schema holds one of
+the name. A view over its creator's temporary table is bound to that table: other sessions are
+refused it. A SQL function the view calls resolves the names of its own body where it is called,
+through the reader's `search_path`, as a function body does in any statement; the arguments the
+view passes it are bound with the view. A view created by an earlier release resolves through its
+reader's `search_path` until it is replaced. `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` judge a
 view by the relations it reads: a view that reads the column holds the change up (`2BP01`, or is
 dropped with `DROP COLUMN ... CASCADE`), and a view that reads another table of the same name does
 not. A view created by an earlier release is judged by what it reads under the default
@@ -1941,8 +1948,9 @@ A CTE runs according to how many times the query reads it. Read once, it is inli
 is read, as if its body were written there. Read more than once, it is computed once and every
 reference reads the same rows. A CTE nothing reads does not run, unless it writes, which it does
 exactly once. `AS MATERIALIZED` computes a CTE once even when it is read once, and `AS NOT
-MATERIALIZED` inlines one read more than once, unless its body calls a volatile function such as
-`random()` or `nextval()`. A long chain of CTEs, each read once by the next, is inlined while the
+MATERIALIZED` inlines one read more than once, unless its body calls a volatile built-in function
+such as `random()` or `nextval()` (a call of a user-defined function does not count as volatile
+here, so such a CTE is inlined and the function runs once per read). A long chain of CTEs, each read once by the next, is inlined while the
 queries it nests stay within 64 levels; a CTE past that is computed once and read from there. A
 data-modifying statement with `RETURNING` can be used inside `WITH`.
 
@@ -2387,7 +2395,8 @@ DROP TRIGGER log_stock ON stock;
 ```
 
 Syntax: `CREATE [OR REPLACE] TRIGGER name {BEFORE | AFTER} {INSERT | UPDATE | DELETE} [OR ...] ON
-table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The action is one `INSERT`,
+table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The `WHEN` condition may not
+contain a subquery (`0A000`). The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body:
 
@@ -3350,6 +3359,27 @@ RESET ROLE;
 
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
+
+The policies decide on every row before anything the statement itself evaluates on it. A function
+the statement calls in its `WHERE` (or in a subquery there), a cast, arithmetic, and its select
+list, sort and grouping keys run only on rows the policies accept: they never see a row the
+policies hide, and an error such an expression would raise on a hidden row (a division by zero, a
+failed cast) is not raised. This holds for `SELECT` and for the `UPDATE` and `DELETE` that policies
+narrow, through views, CTEs, subqueries and `LATERAL`, in cursors and prepared statements, over both
+protocols. Only a leakproof condition may run beside the policies, before they have decided:
+comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list,
+`BETWEEN`, `IS [NOT] NULL`, `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, and `CASE`,
+`COALESCE` and widening casts over such parts, over columns and constants. Such a condition still
+narrows an index scan, so a lookup by key on a table with row-level security keeps its index. No
+function is leakproof, built-in or user-defined, unless it is applied to constants only. An upsert
+(`INSERT ... ON CONFLICT DO UPDATE`) whose conflicting row the `UPDATE` policies do not grant is
+refused with `42501` before its `WHERE` or `SET` is evaluated on that row.
+
+A policy's predicates name relations the way a view's body does: the schema each unqualified name
+resolved to when the policy was created (or altered, for a clause `ALTER POLICY` replaces) is
+recorded, and the name means that schema's relation in every statement the policy filters, whatever
+that session's `search_path`. A policy created by an earlier release reads the default schema's
+relations.
 Policies are `PERMISSIVE` by default (any one may allow a row) or `RESTRICTIVE` (all must allow).
 Ownership, grants, role membership and policies are enforced inside the engine; a superuser
 bypasses them.
@@ -3564,10 +3594,16 @@ A sort, `DISTINCT`, `GROUP BY`, `DISTINCT` aggregate, set operation, hash join, 
 recursive CTE or CTE computed once whose input exceeds the work-memory budget streams the overflow
 to the spill directory (`--spill-dir`, by default `<data-dir>/tmp`), and a spilled sort, `DISTINCT`
 or `GROUP BY` streams its result back from there, so the result may be larger than the budget. The
-budget is 32 MiB unless `--work-mem` or the host's memory budget sets it. A stage that cannot
-spill, and every stage when the spill directory cannot be created, fails with `53200` past
-`--work-mem` and an error naming the limit, the bytes
-involved and how to raise it, and the server stays responsive. Window functions evaluate each
+budget is derived from the host's memory unless `--work-mem` sets it (see
+[deployment](deployment.md)), and is 32 MiB on a host whose memory cannot be read. Every value
+counts against it with the bytes it holds: text, JSON, byte strings, full-text documents and
+queries, XML, bit strings, vectors, arrays, ranges and geometric paths alike. A stage that holds its
+whole input and cannot spill it (the set of an `IN`, `ANY` or `ALL` subquery, the inner side of a
+nested-loop or lateral join, the result of a `UNION` recursive CTE), an aggregate whose result is
+what it collects (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set
+aggregates), and every stage when the spill directory cannot be created, fails with `53200` as soon
+as it passes `--work-mem`, with an error naming the limit, the bytes involved and how to raise it,
+and the server stays responsive. `EXISTS` reads its subquery's first row only. Window functions evaluate each
 partition in memory when it fits and from disk when it does not; over a partition larger than the
 budget only a `RANGE` / `GROUPS` frame with an offset, or an aggregate frame that has to hold its
 rows (one with `EXCLUDE`, a floating-point `sum` or `avg`, or `array_agg` and similar), holding more
