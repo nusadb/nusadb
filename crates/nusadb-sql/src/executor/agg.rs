@@ -225,6 +225,10 @@ pub(super) fn grouping_mask(grouping_args: &[usize], active: &[usize]) -> i64 {
 /// One accumulator per aggregate call, walked in lockstep with `calls` via `zip`.
 #[derive(Default, Clone)]
 pub(crate) struct Acc {
+    /// The bytes the values an aggregate collects hold (`array_agg`, `json_agg`, `string_agg`,
+    /// `json_object_agg`, the ordered-set and hypothetical-set aggregates), and the work memory
+    /// they answer to, read when the first value is collected (see [`Acc::collect`]).
+    collected: (usize, Option<usize>),
     count: i64,
     sum: f64,
     // Exact running sum for integer SUM: `SUM(Int)` must not lose precision through
@@ -296,6 +300,26 @@ pub(crate) struct Acc {
 }
 
 impl Acc {
+    /// Count `bytes` more of the values this aggregate collects: past the statement's work memory
+    /// the aggregate is refused with `53200`, since what it collects is its result and cannot go
+    /// to disk.
+    fn collect(&mut self, bytes: usize) -> Result<(), Error> {
+        let budget = *self
+            .collected
+            .1
+            .get_or_insert_with(super::ops::effective_work_mem);
+        self.collected.0 = self.collected.0.saturating_add(bytes);
+        if budget != 0 && self.collected.0 > budget {
+            return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
+                "query work_mem of {budget} bytes exceeded ({} bytes collected by one \
+                 aggregate); aggregate fewer rows per group or raise work_mem (SET work_mem / \
+                 --work-mem)",
+                self.collected.0
+            ))));
+        }
+        Ok(())
+    }
+
     /// An accumulator for a fold that meets its rows in reverse: among equal MIN/MAX values the
     /// last one met (the earliest row) wins, as the forward fold keeps the first one.
     pub(super) fn reversed() -> Self {
@@ -1617,6 +1641,7 @@ pub(super) fn accumulate_row(
                         }
                         bucket.push(value.clone());
                     }
+                    acc.collect(super::ops::value_bytes(&value))?;
                     acc.array_items.push(value);
                     push_agg_sort_keys(acc, call, row)?;
                     acc.any_seen = true;
@@ -1638,8 +1663,10 @@ pub(super) fn accumulate_row(
                             "null value not allowed for object key".to_owned(),
                         ));
                     }
+                    let value = eval_arg(val_arg, row)?;
+                    acc.collect(super::ops::value_bytes(&key) + super::ops::value_bytes(&value))?;
                     acc.object_keys.push(key);
-                    acc.array_items.push(eval_arg(val_arg, row)?);
+                    acc.array_items.push(value);
                     acc.any_seen = true;
                 },
                 // The two-argument statistical aggregates (CORR/COVAR_*/REGR_*) fold over
@@ -1673,6 +1700,7 @@ pub(super) fn accumulate_row(
                     for key in &call.ordered_set_keys {
                         tuple.push(eval_arg(&key.expr, row)?);
                     }
+                    acc.collect(super::ops::row_bytes(&tuple))?;
                     acc.ordered_key_tuples.push(tuple);
                     acc.any_seen = true;
                 },
@@ -1974,6 +2002,7 @@ fn fold_distinct_value(
         // the separator at finalization (reuses `array_items` as the value store).
         // Without ORDER BY the values join in the order they come, straight into the result.
         F::StringAgg if call.order_by.is_empty() => {
+            let before = acc.text.as_ref().map_or(0, String::len);
             let text = acc.text.get_or_insert_with(String::new);
             if !text.is_empty() || acc.count > 0 {
                 text.push_str(call.separator.as_deref().unwrap_or(""));
@@ -1983,8 +2012,11 @@ fn fold_distinct_value(
                 ast::Value::Text(s) => text.push_str(s),
                 other => text.push_str(&crate::display::value_text(other)),
             }
+            let grown = text.len() - before;
+            acc.collect(grown)?;
         },
         F::StringAgg => {
+            acc.collect(super::ops::value_bytes(&value))?;
             acc.array_items.push(value);
             push_agg_sort_keys(acc, call, row)?;
         },
@@ -2020,6 +2052,7 @@ fn fold_distinct_value(
         // computed from the sorted set at finalization. (The hypothetical-set aggregates collect
         // their ORDER BY key tuple in `accumulate_row` instead, never reaching this per-value fold.)
         F::PercentileCont | F::PercentileDisc | F::Mode => {
+            acc.collect(super::ops::value_bytes(&value))?;
             acc.ordered_values.push(value);
         },
         // Hypothetical-set aggregates collect their ORDER BY key tuple in accumulate_row's outer

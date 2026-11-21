@@ -525,12 +525,24 @@ pub(super) fn resolve_subqueries(
         let owned = std::mem::replace(&mut expr.kind, K::Literal(ast::Value::Null));
         expr.kind = match owned {
             K::ScalarSubquery(plan) => {
-                let rows = execute_op(&crate::planner::plan_select(*plan), engine, txn)?;
+                // One row is its value; a second is all it takes to know the subquery is wrong.
+                let op = crate::planner::plan_select(*plan);
+                let mut source = super::stream::stream_op(&op, engine, txn)?;
+                let mut rows = Vec::with_capacity(1);
+                while rows.len() < 2
+                    && let Some(row) = source.try_next()?
+                {
+                    rows.push(row);
+                }
+                drop(source);
                 K::Literal(scalar_subquery_value(rows)?)
             },
             K::Exists { plan, negated } => {
-                let present =
-                    !execute_op(&crate::planner::plan_select(*plan), engine, txn)?.is_empty();
+                // Whether there is a row: the first one answers it.
+                let op = crate::planner::plan_select(*plan);
+                let present = super::stream::stream_op(&op, engine, txn)?
+                    .try_next()?
+                    .is_some();
                 K::Literal(ast::Value::Bool(present ^ negated))
             },
             K::InSubquery {
@@ -540,7 +552,8 @@ pub(super) fn resolve_subqueries(
             } => {
                 resolve_subqueries(&mut probe, engine, txn)?;
                 let elem_ty = probe.ty;
-                let rows = execute_op(&crate::planner::plan_select(*plan), engine, txn)?;
+                let rows =
+                    collect_within_work_mem(&crate::planner::plan_select(*plan), engine, txn)?;
                 let list = rows
                     .into_iter()
                     .map(|mut row| TypedExpr {
@@ -566,7 +579,8 @@ pub(super) fn resolve_subqueries(
             } => {
                 resolve_subqueries(&mut probe, engine, txn)?;
                 let elem_ty = probe.ty;
-                let rows = execute_op(&crate::planner::plan_select(*plan), engine, txn)?;
+                let rows =
+                    collect_within_work_mem(&crate::planner::plan_select(*plan), engine, txn)?;
                 // `x op ANY(rows)` is `(x op r0) OR (x op r1) ...`; `ALL` uses `AND`. Reusing the
                 // binary OR/AND eval gives correct three-valued logic for free, and an empty subquery
                 // collapses to the identity (ANY -> FALSE, ALL -> TRUE).
@@ -1655,14 +1669,43 @@ pub(super) fn enforce_work_mem(rows: &[Row]) -> Result<(), Error> {
     if budget != 0 {
         let used = rows_bytes(rows);
         if used > budget {
-            return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
-                "query work_mem of {budget} bytes exceeded ({used} bytes materialized in one \
-                 stage); add a more selective WHERE/LIMIT or raise work_mem (SET work_mem / \
-                 --work-mem)"
-            ))));
+            return Err(work_mem_exceeded(budget, used));
         }
     }
     Ok(())
+}
+
+/// The rows of `op` for a stage that holds all of them and cannot spill (the inner side of a
+/// nested-loop or lateral join, the set of an `IN` / `ANY` / `ALL` subquery): pulled through its
+/// streaming source and refused with `53200` as soon as they pass the work memory, rather than
+/// after all of them are held.
+pub(super) fn collect_within_work_mem(
+    op: &PhysicalOperator,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    let budget = effective_work_mem();
+    let mut source = super::stream::stream_op(op, engine, txn)?;
+    let mut rows = Vec::new();
+    let mut used = 0usize;
+    while let Some(row) = source.try_next()? {
+        if budget != 0 {
+            used = used.saturating_add(row_bytes(&row));
+            if used > budget {
+                return Err(work_mem_exceeded(budget, used));
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// The refusal of a stage that holds more than the work memory `budget` (`used` bytes so far).
+fn work_mem_exceeded(budget: usize, used: usize) -> Error {
+    Error::Core(nusadb_core::Error::OutOfMemory(format!(
+        "query work_mem of {budget} bytes exceeded ({used} bytes materialized in one stage); add a \
+         more selective WHERE/LIMIT or raise work_mem (SET work_mem / --work-mem)"
+    )))
 }
 
 /// Drain a row source into a `Vec`: the materializing form of a streaming operator.
@@ -2281,7 +2324,7 @@ fn execute_op_inner(
             coalesce_pairs,
         } => {
             let left_rows = execute_op(left, engine, txn)?;
-            let right_rows = execute_op(right, engine, txn)?;
+            let right_rows = collect_within_work_mem(right, engine, txn)?;
             // A subquery in the JOIN ON predicate is uncorrelated, so resolve it once up front.
             let predicate = resolved_expr(predicate, engine, txn)?;
             let rows = run_nested_loop_join(
@@ -2499,7 +2542,7 @@ fn run_lateral_join(
         // re-execute the right side for just this row. The guard pops the binding before the next.
         let right_rows = {
             let _outer = eval::bind_outer_row(left_row.clone());
-            execute_op(right, engine, txn)?
+            collect_within_work_mem(right, engine, txn)?
         };
         let mut left_matched = false;
         for right_row in &right_rows {

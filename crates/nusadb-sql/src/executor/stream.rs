@@ -666,7 +666,7 @@ pub(super) fn stream_op<'a>(
             right_width,
             coalesce_pairs,
         } => {
-            let right_rows = execute_op(right, engine, txn)?;
+            let right_rows = super::ops::collect_within_work_mem(right, engine, txn)?;
             // A subquery in the JOIN ON predicate is uncorrelated, so resolve it once up front.
             let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
             let right_matched = vec![false; right_rows.len()];
@@ -1252,7 +1252,7 @@ impl RowSource for LateralJoinSource<'_> {
             // side for it alone; the guard pops the binding before the next.
             let right_rows = {
                 let _outer = eval::bind_outer_row(left_row.clone());
-                execute_op(self.right, self.engine, self.txn)?
+                super::ops::collect_within_work_mem(self.right, self.engine, self.txn)?
             };
             self.right_rows = right_rows.into_iter();
             self.current = Some(left_row);
