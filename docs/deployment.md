@@ -235,7 +235,9 @@ point where spilling starts.
 A join whose condition no hash join can take runs as a nested loop that passes each joined row on as
 it makes it. It holds one of its inputs, within `--work-mem`, and never their product, so a count, a
 filter or a `LIMIT` over the cross join of two large inputs needs the memory of one of them only. A
-lateral join over a table function holds the rows one call returns.
+lateral join over a table function that reads the left row holds the rows one call returns; a
+function in `FROM` that reads no earlier item and calls nothing volatile joins like a table, so an
+equality join over it is a hash join.
 
 All of these derive from `--mem-budget`, which is detected with no flags: on Linux from the host's
 memory and the container's limit (`/proc/meminfo` and the cgroup files), so a container with a

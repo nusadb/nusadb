@@ -3482,6 +3482,7 @@ on the message text.
 | `44000` | row violates a view's `WITH CHECK OPTION` | |
 | `53100` | disk full | a spill file the disk had no room for |
 | `53200` | out of memory | a stage past `work_mem` that cannot spill, a transaction past `--max-txn-write-bytes`, or the resident-memory limit; the message names the limit and the flag that raises it |
+| `53400` | configuration limit exceeded | a statement whose spill files would pass `--max-spill-bytes` (its files are deleted) |
 | `53300` | too many connections | only with `--reject-excess-connections`; back off and retry |
 | `54000` | program limit exceeded | the request must get smaller |
 | `54001` | statement too complex | stack depth limit exceeded, or a statement, routine body or value nested past its bound |
@@ -3603,7 +3604,12 @@ nested-loop or lateral join, the result of a `UNION` recursive CTE), an aggregat
 what it collects (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set
 aggregates), and every stage when the spill directory cannot be created, fails with `53200` as soon
 as it passes `--work-mem`, with an error naming the limit, the bytes involved and how to raise it,
-and the server stays responsive. `EXISTS` reads its subquery's first row only. Window functions evaluate each
+and the server stays responsive. The stages of one statement together hold at most the statement's
+share of the budget, and those of every running statement together at most the server's share
+(see [deployment](deployment.md)): past either, a stage spills early, or is refused with `53200`
+where it cannot. The spill files of every running statement together hold at most
+`--max-spill-bytes`: a statement whose spill would grow past it fails with `53400`, and its files
+are deleted. `EXISTS` reads its subquery's first row only. Window functions evaluate each
 partition in memory when it fits and from disk when it does not; over a partition larger than the
 budget only a `RANGE` / `GROUPS` frame with an offset, or an aggregate frame that has to hold its
 rows (one with `EXCLUDE`, a floating-point `sum` or `avg`, or `array_agg` and similar), holding more
