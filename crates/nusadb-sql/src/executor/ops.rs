@@ -1319,7 +1319,7 @@ pub(crate) fn expr_has_outer_column(expr: &TypedExpr) -> bool {
 /// (`analyzer::hide_outer_scopes`), so neither can carry one. Walking them here instead would let
 /// that refusal be lifted. Any *new* slot able to hold a correlated expression belongs in the
 /// chain below.
-fn plan_has_outer_column(plan: &crate::planner::SelectPlan) -> bool {
+pub(crate) fn plan_has_outer_column(plan: &crate::planner::SelectPlan) -> bool {
     let exprs = plan
         .projection
         .iter()

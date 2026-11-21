@@ -524,10 +524,13 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
     for (i, join) in select.joins.into_iter().enumerate() {
         let right_width = join.table.columns.len();
         // A LATERAL join input is re-executed per left row (its subquery correlates to the left), so
-        // it lowers to a dependent `LateralJoin` rather than a materialized join (increment
-        // 3c). A non-lateral derived input lowers to its inlined subquery pipeline; a named table to
-        // a sequential scan.
-        if join.lateral {
+        // it lowers to a dependent `LateralJoin` rather than a materialized join. One that reads
+        // no enclosing row and calls nothing volatile gives the same rows for every left row (a
+        // function in `FROM` is lateral by definition), so it joins like any derived input: an
+        // equality join over two of them is a hash join, not a loop over every pair. A
+        // non-lateral derived input lowers to its inlined subquery pipeline; a named table to a
+        // sequential scan.
+        if join.lateral && join.input_cte.as_deref().is_none_or(lateral_input_reruns) {
             // A lateral join input is always a derived table, so it always carries an inlined plan;
             // fall back defensively to a one-row source rather than panicking if that ever changes.
             let right = join
@@ -1906,4 +1909,14 @@ fn is_constant_expr(expr: &TypedExpr) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether a lateral join input has to run again for each left row: it reads a row of an enclosing
+/// query (the left row among them), or calls something whose value may differ between runs.
+fn lateral_input_reruns(plan: &SelectPlan) -> bool {
+    if crate::executor::ops::plan_has_outer_column(plan) {
+        return true;
+    }
+    let rendered = format!("{plan:?}");
+    crate::executor::rendered_plan_is_volatile(&rendered) || rendered.contains("NusaCall")
 }

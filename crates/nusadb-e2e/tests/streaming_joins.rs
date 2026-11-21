@@ -189,3 +189,71 @@ async fn a_union_all_is_counted_without_holding_its_branches() {
         assert_eq!(one(root, sql).await, want, "{sql}");
     }
 }
+
+/// A function in `FROM` that reads no earlier item and calls nothing volatile gives the same rows
+/// for every left row, so an equality join over two of them is a hash join; one that reads the
+/// left row, or calls a volatile function, still runs again for each left row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncorrelated_function_in_from_joins_like_a_table() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    let plan = ok(
+        root,
+        "EXPLAIN SELECT count(*) FROM generate_series(1, 300000) a \
+         JOIN generate_series(1, 300000) b ON a = b",
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(plan.contains("HashJoin"), "{plan}");
+    assert!(!plan.contains("LateralJoin"), "{plan}");
+    let joined = one(
+        root,
+        "SELECT count(*) FROM generate_series(1, 300000) a \
+         JOIN generate_series(1, 300000) b ON a = b",
+    )
+    .await;
+    assert_eq!(joined, "300000");
+    let left = ok(
+        root,
+        "SELECT a, b FROM generate_series(1, 3) a \
+         LEFT JOIN generate_series(2, 5) b ON a = b ORDER BY a",
+    )
+    .await;
+    assert_eq!(
+        left,
+        vec![
+            vec![Some("1".to_owned()), None],
+            vec![Some("2".to_owned()), Some("2".to_owned())],
+            vec![Some("3".to_owned()), Some("3".to_owned())],
+        ]
+    );
+    // Reading the left row: a series per left row.
+    let correlated = one(
+        root,
+        "SELECT count(*) FROM generate_series(1, 4) a, generate_series(1, a) b",
+    )
+    .await;
+    assert_eq!(correlated, "10");
+    let plan = ok(
+        root,
+        "EXPLAIN SELECT count(*) FROM generate_series(1, 4) a, generate_series(1, a) b",
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(plan.contains("LateralJoin"), "{plan}");
+    // A volatile call: one value per left row.
+    let volatile = one(
+        root,
+        "SELECT count(DISTINCT r) FROM generate_series(1, 50) a, LATERAL (SELECT random() AS r) s",
+    )
+    .await;
+    assert_eq!(volatile, "50");
+}
