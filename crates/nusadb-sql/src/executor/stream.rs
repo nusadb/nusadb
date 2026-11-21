@@ -458,7 +458,11 @@ pub(super) fn stream_op<'a>(
             if let Some(cfg) = super::spill::spill_config() {
                 let budget = u64::try_from(cfg.threshold_bytes).unwrap_or(u64::MAX);
                 match super::ops::estimated_group_state_bytes(input, group_keys, engine) {
-                    Some(est) if est <= budget / 2 => super::agg::note_stats_hash_agg(),
+                    // A DISTINCT aggregate holds its values per group, which the estimate does not count:
+                    // the sort-based fold keeps one group in memory at a time.
+                    Some(est) if est <= budget / 2 && !calls.iter().any(|c| c.distinct) => {
+                        super::agg::note_stats_hash_agg();
+                    },
                     _ => {
                         return Ok(counted(
                             op,

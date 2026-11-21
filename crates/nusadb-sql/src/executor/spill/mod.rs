@@ -29,7 +29,7 @@ pub use seal::set_spill_encryption;
 // re-exported to the executor module so siblings can reach them without the longer
 // `spill::<submodule>::` paths.
 pub(in crate::executor) use budget::MemBudget;
-pub(in crate::executor) use context::spill_config;
+pub(in crate::executor) use context::{spill_config, spill_threshold};
 pub(in crate::executor) use file::{
     RandomSpill, RandomSpillWriter, SharedSpill, SpillCursor, SpillReader, SpillWriter,
 };

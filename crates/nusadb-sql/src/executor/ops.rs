@@ -1516,7 +1516,7 @@ pub(super) fn session_work_mem() -> Option<usize> {
 
 /// Estimated heap + inline bytes of one value: the enum's own size plus the heap a
 /// variable-length variant owns (text/JSON string bytes, array elements recursively).
-fn value_bytes(v: &ast::Value) -> usize {
+pub(super) fn value_bytes(v: &ast::Value) -> usize {
     std::mem::size_of::<ast::Value>()
         + match v {
             ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
@@ -2098,7 +2098,11 @@ fn execute_op_inner(
             if let Some(cfg) = super::spill::spill_config() {
                 let budget = u64::try_from(cfg.threshold_bytes).unwrap_or(u64::MAX);
                 match estimated_group_state_bytes(input, group_keys, engine) {
-                    Some(est) if est <= budget / 2 => super::agg::note_stats_hash_agg(),
+                    // A DISTINCT aggregate holds its values per group, which the estimate does not count:
+                    // the sort-based fold keeps one group in memory at a time.
+                    Some(est) if est <= budget / 2 && !calls.iter().any(|c| c.distinct) => {
+                        super::agg::note_stats_hash_agg();
+                    },
                     _ => {
                         return collect_rows(&mut sort_based_group_aggregate(
                             input, group_keys, calls, &cfg, engine, txn,

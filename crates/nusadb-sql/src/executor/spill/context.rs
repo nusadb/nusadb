@@ -46,6 +46,17 @@ pub(in crate::executor) fn spill_config() -> Option<SpillConfig> {
     Some(config)
 }
 
+/// The threshold [`spill_config`] would report, without copying the configuration: `None` when
+/// spill-to-disk is disabled.
+pub(in crate::executor) fn spill_threshold() -> Option<usize> {
+    let configured = SPILL_CONFIG.read().ok()?.as_ref()?.threshold_bytes;
+    Some(
+        super::super::ops::session_work_mem()
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(configured),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

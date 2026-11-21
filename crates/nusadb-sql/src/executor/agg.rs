@@ -246,6 +246,13 @@ pub(crate) struct Acc {
     // [`eval::compare`] within the bucket, so a hash collision costs a comparison, never correctness.
     // Empty (and unused) for non-DISTINCT calls.
     distinct_seen: std::collections::HashMap<u64, Vec<ast::Value>>,
+    // The estimated bytes `distinct_seen` holds, and the most it may hold before the values after
+    // wait on disk: `None` until the first value, `Some(0)` when they never do.
+    distinct_bytes: usize,
+    distinct_limit: Option<usize>,
+    // A DISTINCT aggregate's values past its work memory (see [`DeferredDistinct`]); `None` until
+    // `distinct_seen` outgrows the budget with spill-to-disk configured.
+    deferred: Option<std::sync::Arc<std::sync::Mutex<Option<DeferredDistinct>>>>,
     // For ordered-set aggregates (PERCENTILE_CONT/DISC, MODE): every non-`NULL` ordering
     // value in the group, sorted at finalization. Empty (and unused) for other aggregates.
     ordered_values: Vec<ast::Value>,
@@ -418,8 +425,11 @@ fn interval_total(acc: &Acc) -> Result<ast::Value, Error> {
     clippy::too_many_lines,
     reason = "flat one-arm-per-aggregate finalization; length tracks the aggregate set"
 )]
-pub(crate) fn finalize_aggregate(acc: Acc, call: &AggregateCall) -> Result<ast::Value, Error> {
+pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<ast::Value, Error> {
     use crate::ast::AggregateFunc as F;
+    if let Some(deferred) = acc.deferred.take() {
+        fold_deferred(&mut acc, call, &deferred)?;
+    }
     Ok(match call.func {
         F::Count => ast::Value::Int(acc.count),
         // GROUPING(...): the `0` placeholder ("nothing grouped away"). The grouping-sets path
@@ -1683,32 +1693,202 @@ pub(super) fn accumulate_row(
 ///
 /// # Errors
 /// Propagates sort-key evaluation errors.
-#[allow(
-    clippy::too_many_lines,
-    reason = "flat per-aggregate accumulate dispatch; length tracks the aggregate set"
-)]
 pub(crate) fn fold_value(
     acc: &mut Acc,
     call: &AggregateCall,
     value: ast::Value,
     row: &Row,
 ) -> Result<(), Error> {
-    use crate::ast::AggregateFunc as F;
     if matches!(value, ast::Value::Null) {
         return Ok(());
     }
     // DISTINCT: fold each distinct argument value only once per group.
     // NULLs are already skipped above (SQL counts distinct non-NULL values).
     if call.distinct {
-        let bucket = acc.distinct_seen.entry(distinct_hash(&value)).or_default();
-        if bucket
-            .iter()
-            .any(|seen| eval::compare(seen, &value) == std::cmp::Ordering::Equal)
-        {
+        // Past the work memory, the values wait on disk for the finalization to sort them.
+        if let Some(deferred) = &acc.deferred {
+            return lock(deferred)?
+                .as_mut()
+                .map_or(Ok(()), |deferred| deferred.push(&value));
+        }
+        if seen_distinct(acc, &value) {
             return Ok(());
         }
+        // The value, its slot in a bucket, and the bucket's entry in the map.
+        let bytes = super::ops::value_bytes(&value) + DISTINCT_ENTRY_BYTES;
+        let bucket = acc
+            .distinct_seen
+            .entry(distinct_hash(&value))
+            .or_insert_with(|| Vec::with_capacity(1));
         bucket.push(value.clone());
+        acc.distinct_bytes = acc.distinct_bytes.saturating_add(bytes);
+        // The folded values and the buffer of the ones deferred share the work memory.
+        let limit = *acc.distinct_limit.get_or_insert_with(|| {
+            if defers_distinct(call) {
+                super::spill::spill_threshold().map_or(0, |bytes| (bytes / 2).max(1))
+            } else {
+                0
+            }
+        });
+        if limit != 0
+            && acc.distinct_bytes > limit
+            && let Some(config) = super::spill::spill_config()
+        {
+            // This value is folded below; the ones after it wait on disk.
+            acc.deferred = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(
+                DeferredDistinct::new(config)?,
+            ))));
+        }
     }
+    fold_distinct_value(acc, call, value, row)
+}
+
+/// What a value folded by a DISTINCT aggregate costs besides the value: its entry in the map of
+/// buckets (key, bucket header, control byte and spare capacity).
+const DISTINCT_ENTRY_BYTES: usize = 48;
+
+/// Whether `value` is already among the values a DISTINCT aggregate folded.
+fn seen_distinct(acc: &Acc, value: &ast::Value) -> bool {
+    acc.distinct_seen
+        .get(&distinct_hash(value))
+        .is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|seen| eval::compare(seen, value) == std::cmp::Ordering::Equal)
+        })
+}
+
+/// Whether a DISTINCT aggregate can wait for its values on disk: it folds one argument, its result
+/// does not depend on the order it meets the values in, and is not the collection of them itself.
+const fn defers_distinct(call: &AggregateCall) -> bool {
+    use crate::ast::AggregateFunc as F;
+    call.order_by.is_empty()
+        && call.row_args.is_empty()
+        && call.arg.is_some()
+        && matches!(
+            call.func,
+            F::Count
+                | F::Sum
+                | F::Avg
+                | F::Min
+                | F::Max
+                | F::Stddev
+                | F::Variance
+                | F::StddevPop
+                | F::VarPop
+                | F::BoolAnd
+                | F::BoolOr
+                | F::BitAnd
+                | F::BitOr
+                | F::BitXor
+        )
+}
+
+/// The values a DISTINCT aggregate met after the ones it folded outgrew half the work memory,
+/// written to a spill file as they come. At finalization they are sorted with the external sort
+/// (bounded by the work memory), and each value met once, that was not among the values folded
+/// before, is folded (see [`fold_deferred`]).
+pub(super) struct DeferredDistinct {
+    values: super::spill::SpillWriter,
+    config: super::spill::SpillConfig,
+}
+
+/// Names a DISTINCT aggregate's spill files apart within this process.
+static DISTINCT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl DeferredDistinct {
+    fn new(config: super::spill::SpillConfig) -> Result<Self, Error> {
+        let seq = DISTINCT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = config.dir.join(format!(
+            "nusadb-spill-distinct-{}-{seq}.tmp",
+            std::process::id()
+        ));
+        Ok(Self {
+            values: super::spill::SpillWriter::create(path)?,
+            config,
+        })
+    }
+
+    fn push(&mut self, value: &ast::Value) -> Result<(), Error> {
+        self.values.write_row(std::slice::from_ref(value))
+    }
+}
+
+/// Take the lock of a deferred DISTINCT aggregate.
+fn lock(
+    deferred: &std::sync::Mutex<Option<DeferredDistinct>>,
+) -> Result<std::sync::MutexGuard<'_, Option<DeferredDistinct>>, Error> {
+    deferred
+        .lock()
+        .map_err(|_| Error::Internal("a DISTINCT aggregate's spill state was poisoned".to_owned()))
+}
+
+/// Hands on the rows of a finished spill file.
+struct SpilledValues(super::spill::SpillReader);
+
+impl super::stream::RowSource for SpilledValues {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        self.0.read_row()
+    }
+}
+
+/// Fold the values a DISTINCT aggregate left on disk: sort them, and fold each value once unless it
+/// was among the values folded before the deferral began.
+fn fold_deferred(
+    acc: &mut Acc,
+    call: &AggregateCall,
+    deferred: &std::sync::Mutex<Option<DeferredDistinct>>,
+) -> Result<(), Error> {
+    let Some(deferred) = lock(deferred)?.take() else {
+        return Ok(());
+    };
+    let Some(arg) = &call.arg else {
+        return Ok(());
+    };
+    let key = crate::planner::OrderByKey {
+        expr: TypedExpr {
+            kind: crate::planner::TypedExprKind::Column(0),
+            ty: arg.ty,
+        },
+        ascending: true,
+        nulls: ast::NullOrdering::Default,
+    };
+    let mut source = SpilledValues(deferred.values.into_reader()?);
+    let mut sorted =
+        super::spill_sort::sorted_rows(&mut source, std::slice::from_ref(&key), &deferred.config)?;
+    drop(source);
+    let empty: Row = Vec::new();
+    let mut last: Option<ast::Value> = None;
+    while let Some(row) = sorted.try_next()? {
+        let Some(value) = row.into_iter().next() else {
+            continue;
+        };
+        if last
+            .as_ref()
+            .is_some_and(|l| eval::compare(l, &value) == std::cmp::Ordering::Equal)
+        {
+            continue;
+        }
+        if !seen_distinct(acc, &value) {
+            fold_distinct_value(acc, call, value.clone(), &empty)?;
+        }
+        last = Some(value);
+    }
+    Ok(())
+}
+
+/// Fold one argument value into `acc`, past any DISTINCT check.
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat per-aggregate accumulate dispatch; length tracks the aggregate set"
+)]
+fn fold_distinct_value(
+    acc: &mut Acc,
+    call: &AggregateCall,
+    value: ast::Value,
+    row: &Row,
+) -> Result<(), Error> {
+    use crate::ast::AggregateFunc as F;
     acc.any_seen = true;
     match call.func {
         F::Count => acc.count += 1,
