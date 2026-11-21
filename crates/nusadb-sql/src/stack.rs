@@ -51,6 +51,10 @@ thread_local! {
     /// that stack's low end plus its margin. `usize::MAX` until the first check on a thread's own
     /// stack reads its bounds; a stack [`with_statement_stack`] allocates sets its own.
     static FLOOR: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// The low end of the stack this thread runs on now, read with [`FLOOR`]: `usize::MAX` until
+    /// read, or where the bounds cannot be read. [`with_statement_stack`] measures what is left
+    /// against it without asking the operating system again.
+    static LOW: Cell<usize> = const { Cell::new(usize::MAX) };
     /// Whether this thread is inside [`with_statement_stack`], so a nested entry runs in place.
     static IN_STATEMENT: Cell<bool> = const { Cell::new(false) };
 }
@@ -83,13 +87,35 @@ fn here() -> usize {
     std::ptr::from_ref(std::hint::black_box(&marker)).addr()
 }
 
-/// The floor of the stack the caller runs on, read from the operating system: its low end plus the
-/// margin for its size, which is about what is left above `here` at a stack's first check. `None`
-/// where the bounds cannot be read.
-fn read_floor(here: usize, size: Option<usize>) -> Option<usize> {
+/// The low end and the floor of the stack the caller runs on, read from the operating system: the
+/// floor is the low end plus the margin for the stack's size, which is about what is left above
+/// `here` at a stack's first check. `None` where the bounds cannot be read.
+fn read_bounds(here: usize, size: Option<usize>) -> Option<(usize, usize)> {
     let left = stacker::remaining_stack()?;
     let low = here.saturating_sub(left);
-    Some(low + margin_for(size.unwrap_or(left)))
+    Some((low, low + margin_for(size.unwrap_or(left))))
+}
+
+/// Read the bounds of the thread's own stack into [`FLOOR`] and [`LOW`], returning the floor: `0`,
+/// which lets every step through, where they cannot be read.
+fn read_own(here: usize) -> usize {
+    let (low, floor) = read_bounds(here, None).unwrap_or((usize::MAX, 0));
+    LOW.with(|l| l.set(low));
+    FLOOR.with(|f| f.set(floor));
+    floor
+}
+
+/// How much stack is left below the caller on the stack it runs on now; `0` where the bounds
+/// cannot be read.
+fn stack_left() -> usize {
+    let here = here();
+    if FLOOR.with(Cell::get) == usize::MAX {
+        read_own(here);
+    }
+    match LOW.with(Cell::get) {
+        usize::MAX => 0,
+        low => here.saturating_sub(low),
+    }
 }
 
 /// Refuse to go one step deeper when the stack left on this thread is within the margin.
@@ -115,8 +141,7 @@ pub fn check() -> Result<(), Error> {
 fn check_first_or_refuse(here: usize) -> Result<(), Error> {
     let mut floor = FLOOR.with(Cell::get);
     if floor == usize::MAX {
-        floor = read_floor(here, None).unwrap_or(0);
-        FLOOR.with(|f| f.set(floor));
+        floor = read_own(here);
     }
     if here > floor {
         Ok(())
@@ -155,15 +180,13 @@ fn grow_slow<R>(step: impl FnOnce() -> R) -> R {
     let here = here();
     let mut floor = FLOOR.with(Cell::get);
     if floor == usize::MAX {
-        floor = read_floor(here, None).unwrap_or(0);
-        FLOOR.with(|f| f.set(floor));
+        floor = read_own(here);
     }
     if here > floor {
         return step();
     }
     stacker::grow(SEGMENT, move || {
-        let floor = read_floor(self::here(), Some(SEGMENT)).unwrap_or(0);
-        let _restore = RestoreFloor(FLOOR.with(|f| f.replace(floor)));
+        let _restore = RestoreFloor::switch(read_bounds(self::here(), Some(SEGMENT)));
         step()
     })
 }
@@ -177,12 +200,25 @@ impl Drop for InStatement {
     }
 }
 
-/// Puts back the floor of the stack [`with_statement_stack`] switched away from.
-struct RestoreFloor(usize);
+/// Puts back the floor and the low end of the stack a further stack was switched to from.
+struct RestoreFloor(usize, usize);
+
+impl RestoreFloor {
+    /// Make `bounds` (the low end and floor of the stack now switched to) this thread's, until the
+    /// returned guard drops.
+    fn switch(bounds: Option<(usize, usize)>) -> Self {
+        let (low, floor) = bounds.unwrap_or((usize::MAX, 0));
+        Self(
+            FLOOR.with(|f| f.replace(floor)),
+            LOW.with(|l| l.replace(low)),
+        )
+    }
+}
 
 impl Drop for RestoreFloor {
     fn drop(&mut self) {
         FLOOR.with(|f| f.set(self.0));
+        LOW.with(|l| l.set(self.1));
     }
 }
 
@@ -200,13 +236,11 @@ pub fn with_statement_stack<R>(statement: impl FnOnce() -> R) -> R {
     IN_STATEMENT.with(|s| s.set(true));
     let _in_statement = InStatement;
     let size = statement_stack_size();
-    let left = stacker::remaining_stack().unwrap_or(0);
-    if left >= size - size / 8 {
+    if stack_left() >= size - size / 8 {
         return statement();
     }
     stacker::grow(size, move || {
-        let floor = read_floor(here(), Some(size)).unwrap_or(0);
-        let _restore = RestoreFloor(FLOOR.with(|f| f.replace(floor)));
+        let _restore = RestoreFloor::switch(read_bounds(here(), Some(size)));
         statement()
     })
 }
