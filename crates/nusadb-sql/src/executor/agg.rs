@@ -302,6 +302,21 @@ pub(crate) struct Acc {
     sum_xy: f64,
 }
 
+/// The bytes pushing one more element onto `items` adds to what it holds: nothing while it has
+/// room, else the room it grows by (it doubles, from at least four).
+fn push_growth<T>(items: &Vec<T>) -> usize {
+    if items.len() < items.capacity() {
+        return 0;
+    }
+    let grown = items.capacity().saturating_mul(2).max(4);
+    (grown - items.capacity()).saturating_mul(std::mem::size_of::<T>())
+}
+
+/// What one collected value holds beyond its place in the vector that collects it.
+fn collected_bytes(value: &ast::Value) -> usize {
+    super::ops::value_bytes(value) - std::mem::size_of::<ast::Value>()
+}
+
 impl Acc {
     /// Count `bytes` more of the values this aggregate collects: past the statement's work memory
     /// the aggregate is refused with `53200`, since what it collects is its result and cannot go
@@ -955,6 +970,10 @@ fn push_agg_sort_keys(acc: &mut Acc, call: &AggregateCall, row: &Row) -> Result<
     for key in &call.order_by {
         keys.push(eval_arg(&key.expr, row)?);
     }
+    // The keys an ordered aggregate sorts its values by are held beside them.
+    acc.collect(
+        super::ops::row_bytes(&keys) - std::mem::size_of::<Row>() + push_growth(&acc.agg_sort_keys),
+    )?;
     acc.agg_sort_keys.push(keys);
     Ok(())
 }
@@ -1649,7 +1668,7 @@ pub(super) fn accumulate_row(
                         }
                         bucket.push(value.clone());
                     }
-                    acc.collect(super::ops::value_bytes(&value))?;
+                    acc.collect(collected_bytes(&value) + push_growth(&acc.array_items))?;
                     acc.array_items.push(value);
                     push_agg_sort_keys(acc, call, row)?;
                     acc.any_seen = true;
@@ -1672,7 +1691,12 @@ pub(super) fn accumulate_row(
                         ));
                     }
                     let value = eval_arg(val_arg, row)?;
-                    acc.collect(super::ops::value_bytes(&key) + super::ops::value_bytes(&value))?;
+                    acc.collect(
+                        collected_bytes(&key)
+                            + collected_bytes(&value)
+                            + push_growth(&acc.object_keys)
+                            + push_growth(&acc.array_items),
+                    )?;
                     acc.object_keys.push(key);
                     acc.array_items.push(value);
                     acc.any_seen = true;
@@ -1708,7 +1732,10 @@ pub(super) fn accumulate_row(
                     for key in &call.ordered_set_keys {
                         tuple.push(eval_arg(&key.expr, row)?);
                     }
-                    acc.collect(super::ops::row_bytes(&tuple))?;
+                    acc.collect(
+                        super::ops::row_bytes(&tuple) - std::mem::size_of::<Row>()
+                            + push_growth(&acc.ordered_key_tuples),
+                    )?;
                     acc.ordered_key_tuples.push(tuple);
                     acc.any_seen = true;
                 },
@@ -2010,7 +2037,8 @@ fn fold_distinct_value(
         // the separator at finalization (reuses `array_items` as the value store).
         // Without ORDER BY the values join in the order they come, straight into the result.
         F::StringAgg if call.order_by.is_empty() => {
-            let before = acc.text.as_ref().map_or(0, String::len);
+            // What the text holds is the room it was made with, which grows by doubling.
+            let before = acc.text.as_ref().map_or(0, String::capacity);
             let text = acc.text.get_or_insert_with(String::new);
             if !text.is_empty() || acc.count > 0 {
                 text.push_str(call.separator.as_deref().unwrap_or(""));
@@ -2020,11 +2048,11 @@ fn fold_distinct_value(
                 ast::Value::Text(s) => text.push_str(s),
                 other => text.push_str(&crate::display::value_text(other)),
             }
-            let grown = text.len() - before;
+            let grown = text.capacity().saturating_sub(before);
             acc.collect(grown)?;
         },
         F::StringAgg => {
-            acc.collect(super::ops::value_bytes(&value))?;
+            acc.collect(collected_bytes(&value) + push_growth(&acc.array_items))?;
             acc.array_items.push(value);
             push_agg_sort_keys(acc, call, row)?;
         },
@@ -2060,7 +2088,7 @@ fn fold_distinct_value(
         // computed from the sorted set at finalization. (The hypothetical-set aggregates collect
         // their ORDER BY key tuple in `accumulate_row` instead, never reaching this per-value fold.)
         F::PercentileCont | F::PercentileDisc | F::Mode => {
-            acc.collect(super::ops::value_bytes(&value))?;
+            acc.collect(collected_bytes(&value) + push_growth(&acc.ordered_values))?;
             acc.ordered_values.push(value);
         },
         // Hypothetical-set aggregates collect their ORDER BY key tuple in accumulate_row's outer
