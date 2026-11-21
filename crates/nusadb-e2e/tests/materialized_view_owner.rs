@@ -959,9 +959,10 @@ async fn a_materialized_view_cannot_be_replaced_to_read_itself() {
     );
 }
 
-/// A drop with `CASCADE` takes a chain of materialized views of any length, each reading the one
-/// before, without its work nesting as deep as the chain, so the stack it needs does not grow with
-/// the chain's length.
+/// A drop with `CASCADE` takes a chain of 3000 materialized views, each reading the one before:
+/// the plain drop is refused for the dependents, the cascaded one drops every view of the chain,
+/// names them in its notices (the first thousand, then a count of the rest), and leaves the
+/// session working and the catalog with no view left.
 #[tokio::test]
 async fn a_drop_cascades_through_a_chain_of_any_length() {
     const DEPTH: usize = 3000;
