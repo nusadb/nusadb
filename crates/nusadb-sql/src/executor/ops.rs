@@ -2103,10 +2103,15 @@ fn execute_op_inner(
                     Some(est) if est <= budget / 2 && !calls.iter().any(|c| c.distinct) => {
                         super::agg::note_stats_hash_agg();
                     },
+                    // No estimate within the budget: fold by hash if the input ends within it, by
+                    // sort if it outgrows it.
                     _ => {
-                        return collect_rows(&mut sort_based_group_aggregate(
-                            input, group_keys, calls, &cfg, engine, txn,
-                        )?);
+                        return collect_rows(
+                            super::agg::bounded_group_aggregate(
+                                input, group_keys, calls, &cfg, engine, txn,
+                            )?
+                            .as_mut(),
+                        );
                     },
                 }
             }

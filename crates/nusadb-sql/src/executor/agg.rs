@@ -24,42 +24,72 @@ pub(super) fn note_stats_hash_agg() {
     STATS_HASH_AGG_RUNS.with(|c| c.set(c.get() + 1));
 }
 
-/// Spilling group-by: sort the input by the group keys via the external merge sort (which
-/// spills to disk under the work-memory budget), then fold *adjacent* groups in one streaming pass.
-/// Only the current group's accumulators and the merge heads are held in memory, never the input,
-/// a whole group's rows, or the output. Result is the same multiset as
-/// [`run_group_aggregate_streamed`]: rows sharing a group key are adjacent after sorting
-/// (`group_keys_equal` ⇒ they compare equal ⇒ they sort together), and each group folds its rows
-/// through the same [`accumulate_row`] steps [`fold_aggregates`] takes.
-///
-/// # Errors
-/// Propagates streaming, spill-file, sort, and aggregate-evaluation errors.
-pub(super) fn sort_based_group_aggregate<'a>(
+/// A grouped aggregate under a work memory: the input is collected up to the budget and, when it
+/// ends within it, folded by hash, which serves a small input fastest; an input that outgrows the
+/// budget goes, the rows collected first, to the sort-based fold, which holds one group at a time.
+pub(super) fn bounded_group_aggregate<'a>(
     input: &PhysicalOperator,
     group_keys: &'a [TypedExpr],
     calls: &'a [AggregateCall],
     config: &super::spill::SpillConfig,
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<SortedGroups<'a>, Error> {
-    // Sort by every group key (ascending, default NULL placement — only adjacency matters here).
-    let order: Vec<crate::planner::OrderByKey> = group_keys
-        .iter()
-        .map(|expr| crate::planner::OrderByKey {
-            expr: expr.clone(),
-            ascending: true,
-            nulls: ast::NullOrdering::Default,
-        })
-        .collect();
-    Ok(SortedGroups::over(
-        super::spill_sort::sorted_input(input, &order, config, engine, txn)?,
-        std::borrow::Cow::Borrowed(group_keys),
-        calls,
-    ))
+) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
+    let mut child = super::stream::stream_op(input, engine, txn)?;
+    let mut held: Vec<Row> = Vec::new();
+    let mut budget = super::spill::MemBudget::new(config.threshold_bytes);
+    while let Some(row) = child.try_next()? {
+        if !budget.admit(&row) {
+            let order: Vec<crate::planner::OrderByKey> = group_keys
+                .iter()
+                .map(|expr| crate::planner::OrderByKey {
+                    expr: expr.clone(),
+                    ascending: true,
+                    nulls: ast::NullOrdering::Default,
+                })
+                .collect();
+            let mut rest = HeldThenRest {
+                held: held.into_iter(),
+                next: Some(row),
+                rest: child,
+            };
+            let sorted = super::spill_sort::sorted_rows(&mut rest, &order, config)?;
+            return Ok(Box::new(SortedGroups::over(
+                sorted,
+                std::borrow::Cow::Borrowed(group_keys),
+                calls,
+            )));
+        }
+        held.push(row);
+    }
+    drop(child);
+    let mut source = super::stream::Materialized(held.into_iter());
+    let rows = run_group_aggregate_streamed(&mut source, group_keys, calls)?;
+    Ok(Box::new(super::stream::Materialized(rows.into_iter())))
 }
 
-/// The output of [`sort_based_group_aggregate`]: one row per group, folded as the sorted input
-/// streams past.
+/// The rows collected before a stage outgrew its budget, the row that did, then the rest of its
+/// input.
+struct HeldThenRest<'a> {
+    held: std::vec::IntoIter<Row>,
+    next: Option<Row>,
+    rest: Box<dyn super::stream::RowSource + 'a>,
+}
+
+impl super::stream::RowSource for HeldThenRest<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        if let Some(row) = self.held.next() {
+            return Ok(Some(row));
+        }
+        if let Some(row) = self.next.take() {
+            return Ok(Some(row));
+        }
+        self.rest.try_next()
+    }
+}
+
+/// The sort-based fold of [`bounded_group_aggregate`]: one row per group, folded as the sorted
+/// input streams past.
 pub(super) struct SortedGroups<'a> {
     sorted: super::spill_sort::SortedInput,
     group_keys: std::borrow::Cow<'a, [TypedExpr]>,

@@ -446,9 +446,9 @@ pub(super) fn stream_op<'a>(
                     _ => {
                         return Ok(counted(
                             op,
-                            Box::new(super::agg::sort_based_group_aggregate(
+                            super::agg::bounded_group_aggregate(
                                 input, group_keys, calls, &cfg, engine, txn,
-                            )?),
+                            )?,
                         ));
                     },
                 }
