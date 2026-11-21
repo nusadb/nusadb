@@ -109,3 +109,42 @@ async fn every_nested_loop_join_kind_keeps_its_rows() {
         "6"
     );
 }
+
+/// A `UNION ALL` passes its branches' rows on as they are made: a count over a `UNION ALL` of a
+/// product far larger than the session's work memory is answered, branches keep their order, and a
+/// CTE computed once that both branches read is read by each.
+#[tokio::test]
+async fn a_union_all_is_counted_without_holding_its_branches() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE a (x INT)").await;
+    ok(
+        root,
+        "INSERT INTO a SELECT g FROM generate_series(1, 2000) AS g",
+    )
+    .await;
+    ok(root, "SET work_mem = '1MB'").await;
+    for (sql, want) in [
+        (
+            "SELECT count(*) FROM (SELECT p.x FROM a AS p, a AS q UNION ALL SELECT 1) AS u",
+            "4000001",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT p.x FROM a AS p, a AS q WHERE p.x = q.x \
+             UNION ALL SELECT x FROM a UNION ALL SELECT x FROM a WHERE x < 10) AS u",
+            "4009",
+        ),
+        (
+            "SELECT string_agg(v::text, ',') FROM (SELECT 1 AS v UNION ALL SELECT 2 \
+             UNION ALL SELECT 3) AS u",
+            "1,2,3",
+        ),
+        (
+            "WITH c AS (SELECT x FROM a WHERE x <= 3) SELECT count(*) || ',' || sum(x) \
+             FROM (SELECT x FROM c UNION ALL SELECT x * 10 FROM c) AS u",
+            "6,66",
+        ),
+    ] {
+        assert_eq!(one(root, sql).await, want, "{sql}");
+    }
+}

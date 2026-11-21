@@ -2317,7 +2317,7 @@ fn run_modifying_ctes(
 
 /// Run each run-once CTE of `ctes` in order (a data-modifying one, or a read one computed once)
 /// and bind its rows to its synthetic table for as long as the returned guards live.
-fn run_once(
+pub(super) fn run_once(
     ctes: &[crate::planner::PhysicalModifyingCte],
     engine: &dyn StorageEngine,
     txn: TxnId,

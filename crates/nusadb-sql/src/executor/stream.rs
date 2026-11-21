@@ -730,11 +730,90 @@ pub(super) fn stream_op<'a>(
                 }),
             ))
         },
+        // A `UNION ALL` with no `ORDER BY` or `LIMIT` of its own passes its branches' rows on as each
+        // branch makes them, one branch after the other: it holds nothing of its own, so a count or
+        // a filter over a `UNION ALL` of large inputs needs only what its branches need. The CTEs
+        // it computes once stay bound until the last branch is read.
+        PhysicalOperator::SetOperation(set_op)
+            if set_op.order_by.is_empty()
+                && set_op.limit.is_none()
+                && union_all_only(&set_op.tree) =>
+        {
+            let bound = super::ops::run_once(&set_op.run_once, engine, txn)?;
+            let mut branches = Vec::new();
+            union_all_branches(&set_op.tree, &mut branches);
+            Ok(counted(
+                op,
+                Box::new(UnionAllSource {
+                    branches: branches.into_iter(),
+                    current: None,
+                    engine,
+                    txn,
+                    _bound: bound,
+                }),
+            ))
+        },
         // Inherently blocking or rarer operators: materialize once, then stream the buffer. Result is
         // identical to `execute_op`; converting these to spill internally is the next phase.
         _ => Ok(Box::new(Materialized(
             execute_op(op, engine, txn)?.into_iter(),
         ))),
+    }
+}
+
+/// Whether every operation of `tree` is `UNION ALL`.
+fn union_all_only(tree: &SetOpTree<PhysicalOperator>) -> bool {
+    match tree {
+        SetOpTree::Leaf(_) => true,
+        SetOpTree::Node {
+            op,
+            all,
+            left,
+            right,
+        } => *op == ast::SetOp::Union && *all && union_all_only(left) && union_all_only(right),
+    }
+}
+
+/// The branches of a `UNION ALL` tree, left to right.
+fn union_all_branches<'a>(
+    tree: &'a SetOpTree<PhysicalOperator>,
+    out: &mut Vec<&'a PhysicalOperator>,
+) {
+    crate::stack::grow_if_short(|| match tree {
+        SetOpTree::Leaf(op) => out.push(op),
+        SetOpTree::Node { left, right, .. } => {
+            union_all_branches(left, out);
+            union_all_branches(right, out);
+        },
+    });
+}
+
+/// Streams a `UNION ALL`: each branch in turn, row by row (see [`stream_op`]).
+struct UnionAllSource<'a> {
+    /// The branches not started yet.
+    branches: std::vec::IntoIter<&'a PhysicalOperator>,
+    /// The branch being read.
+    current: Option<Box<dyn RowSource + 'a>>,
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+    /// The rows of the CTEs the operation computes once, bound while its branches are read.
+    _bound: Vec<super::recursive::WorkingSetGuard>,
+}
+
+impl RowSource for UnionAllSource<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(current) = self.current.as_mut() {
+                if let Some(row) = current.try_next()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(next) = self.branches.next() else {
+                return Ok(None);
+            };
+            self.current = Some(stream_op(next, self.engine, self.txn)?);
+        }
     }
 }
 
