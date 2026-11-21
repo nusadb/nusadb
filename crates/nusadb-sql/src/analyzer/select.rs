@@ -1256,7 +1256,7 @@ pub(super) fn and_exprs(left: TypedExpr, right: TypedExpr) -> TypedExpr {
 /// filter is returned unchanged. For a non-superuser reading a single RLS-enabled base table, the
 /// applicable permissive policies are folded into one predicate (default-deny `FALSE` when none
 /// apply) and combined with the existing filter as a security barrier ([`security_barrier`]): the
-/// statement's own predicate runs on no row the policies hide. A `JOIN` over an RLS table is refused — the
+/// statement's own predicate runs on no row the policies hide. A `JOIN` over an RLS table is refused: the
 /// per-relation predicate placement that joins need is a follow-up; refusing fails closed.
 fn apply_rls(
     filter: Option<TypedExpr>,

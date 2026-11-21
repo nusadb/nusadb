@@ -155,7 +155,7 @@ struct Args {
     copy_max_bytes: Option<usize>,
 
     /// Maximum cumulative bytes one transaction may buffer for its uncommitted writes before it is
-    /// failed with an honest out-of-memory error (SQLSTATE XX000) instead of being allowed to grow
+    /// failed with an honest out-of-memory error (SQLSTATE 53200) instead of being allowed to grow
     /// the process until the host OOM-kills it. Bounds a runaway single-transaction bulk
     /// `INSERT`/`UPDATE`/`DELETE` (including `INSERT ... SELECT`), so one client cannot take the
     /// whole server down. `0` (the default) derives a protective ceiling of 25% of the memory
@@ -756,8 +756,9 @@ fn render_database_health(health: &[(String, bool)]) -> String {
 
 /// Apply the **process-global** memory configuration once at startup.
 ///
-/// Picks a memory budget — an explicit `--mem-budget`, else the detected container/host limit on
-/// Linux or the physical memory on macOS and Windows — and derives safe defaults from it ([`tuning::derive`]): a bounded per-query `work_mem`
+/// Picks a memory budget (an explicit `--mem-budget`, else the detected container/host limit on
+/// Linux or the physical memory on macOS and Windows) and derives safe defaults from it
+/// ([`tuning::derive`]): a bounded per-query `work_mem`
 /// and spill-to-disk ON to `<data-dir>/tmp` (including the one-time sweep of stale spill files), so
 /// a large query degrades gracefully instead of OOM-killing the process. Explicit `--work-mem` /
 /// `--spill-dir` override the derived values. With no explicit budget and no detection (another

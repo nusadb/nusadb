@@ -2438,7 +2438,7 @@ fn lookup_table_ref_unrecorded(
 /// An unqualified table name resolved for the session: its own temporary table of that name, else
 /// the first schema of the search path holding one.
 fn unqualified_table(name: &str, catalog: &dyn Catalog) -> Result<Option<TableSchema>, Error> {
-    // A temporary table shadows the search path — resolve the session's temp schema first, so `t`
+    // A temporary table shadows the search path: resolve the session's temp schema first, so `t`
     // finds the session's temp `t` before any durable `public.t`.
     if let Some(temp) = catalog.temp_schema()
         && let Some(table) = catalog.lookup_table_in(&temp, name)?

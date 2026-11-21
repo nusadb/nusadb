@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn tiny_budget_clamps_and_flags_overcommit() {
         // 128 MiB / 400 connections: 80% / 400 ≈ 256 KiB < floor, so work_mem clamps up to the floor
-        // and the worst-case pool (floor × 400) over-commits its 80% share — which must be flagged.
+        // and the worst-case pool (floor × 400) over-commits its 80% share, which must be flagged.
         let budget = 128 << 20;
         let k = derive(budget, 400);
         assert_eq!(k.work_mem, WORK_MEM_FLOOR);
