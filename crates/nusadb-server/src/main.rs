@@ -72,10 +72,11 @@ struct Args {
     /// Total memory budget in bytes that drives RAM-aware auto-tuning: the engine derives
     /// a bounded per-query `work_mem`, an engine footprint cap, and
     /// turns spill-to-disk on by default, so a large query degrades gracefully instead of OOM-killing
-    /// the process. `0` (the default) auto-detects the budget on Linux as `min(host RAM, cgroup
-    /// limit)` — container-aware, so a cloud free-tier limit is honoured; on a non-Linux host with no
-    /// explicit value, auto-tuning is skipped and every stage keeps the default 32 MiB work memory
-    /// and spill directory unless `--work-mem` / `--spill-dir` say otherwise. Set
+    /// the process. `0` (the default) detects the budget: on Linux `min(host RAM, cgroup limit)`,
+    /// container-aware, so a cloud free-tier limit is honoured; on macOS and Windows the physical
+    /// memory. On a platform where it cannot be detected, auto-tuning is skipped and every stage
+    /// keeps the default 32 MiB work memory and spill directory unless `--work-mem` / `--spill-dir`
+    /// say otherwise. Set
     /// a positive value to pin the budget. Explicit `--work-mem`/`--spill-dir` override the derived
     /// values.
     #[arg(long, default_value_t = 0)]
@@ -159,7 +160,7 @@ struct Args {
     /// `INSERT`/`UPDATE`/`DELETE` (including `INSERT ... SELECT`), so one client cannot take the
     /// whole server down. `0` (the default) derives a protective ceiling of 25% of the memory
     /// budget (floor 128 MiB) when a budget is known — the same budget `--work-mem` uses — and is
-    /// unlimited only when no budget can be determined (a non-Linux host with no `--mem-budget`). A
+    /// unlimited only when no budget can be determined (and no `--mem-budget` is given). A
     /// non-zero value overrides the derived default. This is a *per-transaction* bound, not a global
     /// one. Complements `--work-mem` (per-query executor memory) and `--copy-max-bytes` (single COPY
     /// load).
@@ -173,8 +174,8 @@ struct Args {
     /// update fails with an out-of-memory error instead of the process growing until the host
     /// kills it. `DELETE`/`TRUNCATE` stay available so space can be freed. `0` (the default)
     /// derives a bound from the memory budget (floor 256 MiB) when a budget is known, and is
-    /// unlimited only when no budget can be determined (a non-Linux host with no
-    /// `--mem-budget`). A non-zero value overrides the derived default.
+    /// unlimited only when no budget can be determined (and no `--mem-budget` is given). A non-zero
+    /// value overrides the derived default.
     #[arg(long, default_value_t = 0)]
     max_resident_bytes: u64,
 
@@ -756,11 +757,11 @@ fn render_database_health(health: &[(String, bool)]) -> String {
 /// Apply the **process-global** memory configuration once at startup.
 ///
 /// Picks a memory budget — an explicit `--mem-budget`, else the detected container/host limit on
-/// Linux — and derives safe defaults from it ([`tuning::derive`]): a bounded per-query `work_mem`
+/// Linux or the physical memory on macOS and Windows — and derives safe defaults from it ([`tuning::derive`]): a bounded per-query `work_mem`
 /// and spill-to-disk ON to `<data-dir>/tmp` (including the one-time sweep of stale spill files), so
 /// a large query degrades gracefully instead of OOM-killing the process. Explicit `--work-mem` /
-/// `--spill-dir` override the derived values. With no explicit budget and no detection (non-Linux),
-/// auto-tuning is skipped and every stage gets the default work memory and spill directory.
+/// `--spill-dir` override the derived values. With no explicit budget and no detection (another
+/// platform, or the source unreadable), auto-tuning is skipped and every stage gets the default work memory and spill directory.
 ///
 /// Returns the resolved per-transaction write ceiling to hand every database's engine: an explicit
 /// `--max-txn-write-bytes` (non-zero) wins; otherwise, when a budget is known, the protective 25%
@@ -800,7 +801,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         tuning::detect_budget()
     };
     let Some(budget) = budget else {
-        // No budget to derive from (a non-Linux host without --mem-budget): every stage still gets
+        // No budget to derive from (none detected and no --mem-budget): every stage still gets
         // the default work memory, and spills past it into the default scratch directory, unless
         // the flags say otherwise.
         tracing::info!(

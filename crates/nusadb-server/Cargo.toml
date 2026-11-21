@@ -35,6 +35,14 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 mimalloc    = { workspace = true, optional = true }
 
+# The physical memory the derived memory budget starts from: `sysctlbyname` on macOS,
+# `GlobalMemoryStatusEx` on Windows (Linux reads /proc and the cgroup files).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
 [dev-dependencies]
 criterion   = { workspace = true }
 nusadb-test-utils = { workspace = true }

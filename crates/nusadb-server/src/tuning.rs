@@ -8,19 +8,20 @@
 //!
 //! # The allocation model
 //!
-//! The budget must cover everything resident at once. The worst case is every connection running a
-//! blocking operator (sort / aggregate / join) at its `work_mem` cap simultaneously, on top of the
-//! engine's resident pages and MVCC version metadata. We keep the part this module controls
-//! comfortably under the budget and reserve the rest for the engine and process overhead:
+//! The budget is shared by the statements of every connection and the engine's resident pages and
+//! MVCC version metadata. The work memory of one executor stage is the budget's work share divided
+//! among the connections; the engine keeps the page share:
 //!
 //! ```text
-//!   work_mem × max_connections   ≤  40% budget   (all queries spilling at their cap at once)
-//!   ── reserved (not derived here) ──
-//!   engine pages + version store + overhead   ≈  remaining ≥ 60% budget
+//!   work_mem × max_connections   ≤  80% budget   (the stage memory of every session at its cap)
+//!   engine pages + version store + overhead   ≈  60% budget
 //! ```
 //!
-//! The split is deliberately conservative for a 1 GB box. Spill is enabled with the per-query
-//! `work_mem` as its threshold, so a query exceeding its share streams to disk instead of failing.
+//! The two shares overlap on purpose: every session holding a stage at its cap while the page cache
+//! is full is not the common case, and a smaller work share makes ordinary large statements on a
+//! host with room spill (and run slower) for nothing. What bounds memory is that each stage spills
+//! past `work_mem`, or is refused with `53200` where it cannot, so no statement grows with its
+//! input; the page cache evicts on its own. Spill is enabled with `work_mem` as its threshold.
 //! (The removed predecessor engine also took a write-buffer flush threshold and a footprint cap from this
 //! budget; the btree engine has no such knobs — its version-store reclamation is the purge
 //! scheduler, wired at the composition root.)
@@ -106,12 +107,12 @@ const COPY_MAX_FLOOR: usize = 64 << 20; // 64 MiB
 /// Derive the memory knobs from `budget` (bytes) and the configured `max_connections`.
 ///
 /// `max_connections` is treated as at least 1. Uses the percentages in the module-level allocation
-/// model; the per-query `work_mem` is `40% budget / max_connections`, floored at [`WORK_MEM_FLOOR`],
+/// model; the per-stage `work_mem` is `80% budget / max_connections`, floored at [`WORK_MEM_FLOOR`],
 /// and the per-transaction write ceiling is `25% budget`, floored at [`TXN_WRITE_FLOOR`].
 #[must_use]
 pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     let conns = max_connections.max(1);
-    let work_pool = budget / 100 * 40;
+    let work_pool = budget / 100 * 80;
     let work_mem = (work_pool / conns).max(WORK_MEM_FLOOR);
     // The per-transaction write ceiling is a flat 25% of the budget (not divided per connection —
     // it bounds any *one* transaction), floored so a small budget does not reject normal work.
@@ -141,7 +142,7 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
 }
 
 /// Whether the derived per-query `work_mem` was forced up to the floor, so the worst-case work pool
-/// (`work_mem × max_connections`) over-commits its 40% share of `budget`. The caller warns when this
+/// (`work_mem × max_connections`) over-commits its 80% share of `budget`. The caller warns when this
 /// holds: on a tiny budget with many connections, concurrent large queries can still exceed the
 /// budget — the operator should lower `--max-connections` or raise `--mem-budget`.
 #[must_use]
@@ -151,21 +152,22 @@ pub(crate) fn work_pool_overcommits(
     max_connections: usize,
 ) -> bool {
     let conns = max_connections.max(1);
-    knobs.work_mem.saturating_mul(conns) > budget / 100 * 40
+    knobs.work_mem.saturating_mul(conns) > budget / 100 * 80
 }
 
 /// Detect the memory budget available to this process, in bytes.
 ///
 /// On Linux this is `min(host RAM, cgroup memory limit)` — the cgroup limit is what actually bounds a
 /// container, and on a cloud free-tier it is usually far below host RAM, so ignoring it would
-/// over-commit and invite the OOM killer. Returns `None` when no budget can be determined (a
-/// non-Linux host, or `/proc`/`/sys` unreadable); the caller then leaves auto-tuning off and honours
-/// only explicit flags.
+/// over-commit and invite the OOM killer. On macOS it is the physical memory (`hw.memsize`), on
+/// Windows the total physical memory `GlobalMemoryStatusEx` reports. Returns `None` when no budget
+/// can be determined (another platform, or the source unreadable); the caller then leaves
+/// auto-tuning off and honours only explicit flags.
 #[must_use]
 #[allow(
     clippy::missing_const_for_fn,
-    reason = "reads /proc/meminfo + cgroup files on Linux (not const); the lint only fires on the \
-              non-Linux stub, which trivially returns None"
+    reason = "reads the platform's memory size (not const); the lint only fires on the stub of a \
+              platform with no source, which trivially returns None"
 )]
 pub(crate) fn detect_budget() -> Option<usize> {
     #[cfg(target_os = "linux")]
@@ -180,10 +182,64 @@ pub(crate) fn detect_budget() -> Option<usize> {
             (None, None) => None,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_physical_memory()
+    }
+    #[cfg(windows)]
+    {
+        windows_physical_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+/// The physical memory of a macOS host, from the `hw.memsize` sysctl.
+#[cfg(target_os = "macos")]
+fn macos_physical_memory() -> Option<usize> {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a 64-bit integer. The name is a NUL-terminated C string, `bytes` is a
+    // writable `u64` whose size `len` holds, and no new value is passed (null pointer, length 0).
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != std::mem::size_of::<u64>() || bytes == 0 {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+/// The total physical memory of a Windows host, from `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+fn windows_physical_memory() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).ok()?,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: `status` is a writable `MEMORYSTATUSEX` whose `dwLength` holds its size, as the call
+    // requires; it is only written during the call.
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    if ok == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    usize::try_from(status.ullTotalPhys).ok()
 }
 
 /// The cgroup memory limit (v2 `memory.max`, then v1 `memory.limit_in_bytes`), or `None` if neither
@@ -257,7 +313,7 @@ mod tests {
         // Worst case (all connections at their cap) must stay within the work pool's budget share.
         let worst = k.work_mem * 25;
         assert!(
-            worst <= budget / 100 * 40,
+            worst <= budget / 100 * 80,
             "worst-case work pool {worst} exceeds its share of budget {budget}"
         );
         assert!(!work_pool_overcommits(k, budget, 25));
@@ -275,12 +331,32 @@ mod tests {
 
     #[test]
     fn tiny_budget_clamps_and_flags_overcommit() {
-        // 128 MiB / 200 connections: 40% / 200 ≈ 256 KiB < floor, so work_mem clamps up to the floor
-        // and the worst-case pool (floor × 200) over-commits its 40% share — which must be flagged.
+        // 128 MiB / 400 connections: 80% / 400 ≈ 256 KiB < floor, so work_mem clamps up to the floor
+        // and the worst-case pool (floor × 400) over-commits its 80% share — which must be flagged.
         let budget = 128 << 20;
-        let k = derive(budget, 200);
+        let k = derive(budget, 400);
         assert_eq!(k.work_mem, WORK_MEM_FLOOR);
-        assert!(work_pool_overcommits(k, budget, 200));
+        assert!(work_pool_overcommits(k, budget, 400));
+    }
+
+    /// A host's physical memory is the budget where the platform reports it (Linux, macOS,
+    /// Windows): every stage then gets a derived work memory instead of the fixed default.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn the_budget_is_detected_on_this_host() {
+        let budget = detect_budget().expect("a memory budget on this platform");
+        assert!(budget >= 64 << 20, "{budget}");
+        let k = derive(budget, 25);
+        assert_eq!(k.work_mem, (budget / 100 * 80 / 25).max(WORK_MEM_FLOOR));
+    }
+
+    /// Per stage, 80% of the budget among the connections: about 33 MB at 1 GiB, about 786 MiB at
+    /// 24 GiB, with 25 connections.
+    #[test]
+    fn the_work_memory_is_80_percent_of_the_budget_per_connection() {
+        assert_eq!(derive(1 << 30, 25).work_mem, (1usize << 30) / 100 * 80 / 25);
+        let big = derive(24usize << 30, 25).work_mem;
+        assert!((780 << 20..790 << 20).contains(&big), "{big}");
     }
 
     #[test]
@@ -292,7 +368,7 @@ mod tests {
     #[test]
     fn derives_the_per_transaction_write_ceiling_at_25_percent_with_a_floor() {
         let ceiling = |budget: usize| derive(budget, 25).max_txn_write_bytes;
-        // ~25% of the budget once above the floor (integer arithmetic, like work_mem's 40%): the
+        // ~25% of the budget once above the floor (integer arithmetic, like work_mem's 80%): the
         // directive's 8 GiB→2 GiB, 64 GiB→16 GiB shape, allowing for `budget / 100 * 25` rounding.
         for &gib in &[2usize, 8, 64] {
             let budget = gib << 30;
