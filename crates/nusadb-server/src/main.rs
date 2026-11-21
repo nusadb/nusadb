@@ -98,8 +98,10 @@ struct Args {
     /// Stack in bytes that each statement runs on; every thread that runs statements is started
     /// with it. A statement that nests or recurses deeper than it holds (expressions, subqueries,
     /// views, CTEs, functions, triggers) is refused with `54001` "stack depth limit exceeded"
-    /// rather than running out of it. `0` (the default) uses 16 MiB.
-    #[arg(long, default_value_t = 0)]
+    /// rather than running out of it. `0` (the default) uses 16 MiB; any other value must lie
+    /// between 2 MiB and 1 GiB. The stack is memory a statement may use: a statement that recurses
+    /// deep enough uses up to this much, on every session that runs one.
+    #[arg(long, default_value_t = 0, value_parser = parse_statement_stack_size)]
     statement_stack_size: usize,
 
     /// Directory for transient spill-to-disk files (external sort / hash join / CTE rows / DISTINCT
@@ -518,6 +520,28 @@ fn parse_target_time(text: &str) -> Option<u64> {
 /// `0` means "disabled / unbounded"; any other value is that many seconds.
 fn secs(n: u64) -> Option<Duration> {
     (n > 0).then(|| Duration::from_secs(n))
+}
+
+/// The largest `--statement-stack-size`: far more than any statement the text and nesting bounds
+/// admit needs, and still a size every supported platform can start a thread with.
+const MAX_STATEMENT_STACK_SIZE: usize = 1 << 30;
+
+/// Parse `--statement-stack-size`: `0` (the default size), or a byte count from
+/// [`nusadb_sql::stack::MIN_STATEMENT_STACK_SIZE`] to [`MAX_STATEMENT_STACK_SIZE`].
+fn parse_statement_stack_size(text: &str) -> Result<usize, String> {
+    let bytes: usize = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{text}` is not a byte count"))?;
+    let min = nusadb_sql::stack::MIN_STATEMENT_STACK_SIZE;
+    if bytes == 0 || (min..=MAX_STATEMENT_STACK_SIZE).contains(&bytes) {
+        Ok(bytes)
+    } else {
+        Err(format!(
+            "{bytes} is out of range: give 0 for the default, or a size from {min} (2 MiB) to \
+             {MAX_STATEMENT_STACK_SIZE} (1 GiB) bytes"
+        ))
+    }
 }
 
 /// The work memory of one executor stage when neither `--work-mem` nor a memory budget sets it.
@@ -1164,6 +1188,32 @@ mod tests {
         assert_eq!(super::unbudgeted_work_mem(&args), 32 << 20);
         let args = super::Args::parse_from(["nusadb-server", "--work-mem", "1048576"]);
         assert_eq!(super::unbudgeted_work_mem(&args), 1 << 20);
+    }
+
+    /// `--statement-stack-size` takes 0 or a size from 2 MiB to 1 GiB, and refuses anything else
+    /// with an argument error instead of failing later when the threads start.
+    #[test]
+    fn the_statement_stack_size_is_checked_when_parsed() {
+        use clap::Parser;
+        for ok in ["0", "2097152", "16777216", "1073741824"] {
+            let args = super::Args::try_parse_from(["nusadb-server", "--statement-stack-size", ok])
+                .unwrap();
+            assert_eq!(args.statement_stack_size.to_string(), ok);
+        }
+        for bad in [
+            "1",
+            "2097151",
+            "1073741825",
+            "18446744073709551615",
+            "-1",
+            "big",
+        ] {
+            let flag = format!("--statement-stack-size={bad}");
+            let err = super::Args::try_parse_from(["nusadb-server", flag.as_str()])
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
     }
 
     /// The start-up sweep removes the spill files a crash left, and nothing else in the directory.
