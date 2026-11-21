@@ -9,19 +9,21 @@
 //! # The allocation model
 //!
 //! The budget is shared by the statements of every connection and the engine's resident pages and
-//! MVCC version metadata. The work memory of one executor stage is the budget's work share divided
-//! among the connections; the engine keeps the page share:
+//! MVCC version metadata. The statements get a work share of it, which their buffering stages
+//! (sorts, hashes, windows, CTE rows) hold together; one statement holds at most a statement share,
+//! and one stage at most its work memory:
 //!
 //! ```text
-//!   work_mem × max_connections   ≤  80% budget   (the stage memory of every session at its cap)
-//!   engine pages + version store + overhead   ≈  60% budget
+//!   work_mem          =  10% budget   (one stage; also the statement share)
+//!   server share      =  40% budget   (every running statement's stages together)
+//!   engine pages + version store + overhead   ≈  the rest
 //! ```
 //!
-//! The two shares overlap on purpose: every session holding a stage at its cap while the page cache
-//! is full is not the common case, and a smaller work share makes ordinary large statements on a
-//! host with room spill (and run slower) for nothing. What bounds memory is that each stage spills
-//! past `work_mem`, or is refused with `53200` where it cannot, so no statement grows with its
-//! input; the page cache evicts on its own. Spill is enabled with `work_mem` as its threshold.
+//! A stage past its work memory, or past the statement's or the server's share while it holds more
+//! than a small floor, spills, so no statement grows with its input and a crowd of statements
+//! together stays within the server share; a stage that cannot spill is refused with `53200` past
+//! its work memory. The page cache evicts on its own. One statement on an idle host may hold a
+//! tenth of the budget, which keeps ordinary large sorts, joins and windows in memory.
 //! (The removed predecessor engine also took a write-buffer flush threshold and a footprint cap from this
 //! budget; the btree engine has no such knobs — its version-store reclamation is the purge
 //! scheduler, wired at the composition root.)
@@ -39,8 +41,12 @@
 /// Knob values derived from a memory budget. Bytes throughout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DerivedKnobs {
-    /// Per-query work-memory cap (also the spill threshold). A blocking operator over this spills.
+    /// Per-stage work-memory cap (also the spill threshold). A blocking operator over this spills.
     pub(crate) work_mem: usize,
+    /// What the buffering stages of one statement may hold together.
+    pub(crate) statement_share: usize,
+    /// What the buffering stages of every running statement may hold together.
+    pub(crate) server_share: usize,
     /// Default per-transaction uncommitted-write ceiling (`--max-txn-write-bytes`): a single
     /// transaction whose buffered writes exceed this is failed loudly instead of growing the
     /// process until the host OOM-kills every client. Derived as 25% of the budget, floored at
@@ -106,14 +112,17 @@ const COPY_MAX_FLOOR: usize = 64 << 20; // 64 MiB
 
 /// Derive the memory knobs from `budget` (bytes) and the configured `max_connections`.
 ///
-/// `max_connections` is treated as at least 1. Uses the percentages in the module-level allocation
-/// model; the per-stage `work_mem` is `80% budget / max_connections`, floored at [`WORK_MEM_FLOOR`],
-/// and the per-transaction write ceiling is `25% budget`, floored at [`TXN_WRITE_FLOOR`].
+/// Uses the percentages in the module-level allocation model: the per-stage `work_mem` and the
+/// statement share are `10% budget`, floored at [`WORK_MEM_FLOOR`]; the server share is `40% budget`
+/// (at least one statement share); the per-transaction write ceiling is `25% budget`, floored at
+/// [`TXN_WRITE_FLOOR`]. The connection count does not enter: the server share bounds what the
+/// connections' statements hold together, however many there are.
 #[must_use]
 pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
-    let conns = max_connections.max(1);
-    let work_pool = budget / 100 * 80;
-    let work_mem = (work_pool / conns).max(WORK_MEM_FLOOR);
+    let _ = max_connections;
+    let work_mem = (budget / 10).max(WORK_MEM_FLOOR);
+    let statement_share = work_mem;
+    let server_share = (budget / 100 * 40).max(statement_share);
     // The per-transaction write ceiling is a flat 25% of the budget (not divided per connection —
     // it bounds any *one* transaction), floored so a small budget does not reject normal work.
     let max_txn_write_bytes = (budget / 100 * 25).max(TXN_WRITE_FLOOR);
@@ -135,24 +144,20 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
         .max(RESIDENT_FLOOR);
     DerivedKnobs {
         work_mem,
+        statement_share,
+        server_share,
         max_txn_write_bytes,
         max_resident_bytes,
         max_copy_bytes,
     }
 }
 
-/// Whether the derived per-query `work_mem` was forced up to the floor, so the worst-case work pool
-/// (`work_mem × max_connections`) over-commits its 80% share of `budget`. The caller warns when this
-/// holds: on a tiny budget with many connections, concurrent large queries can still exceed the
-/// budget — the operator should lower `--max-connections` or raise `--mem-budget`.
+/// Whether the derived work memory was forced up to its floor, so a statement may hold more than
+/// its tenth of `budget`. The caller warns when this holds: on a tiny budget, a large statement can
+/// still take a large part of it; the operator should raise `--mem-budget`.
 #[must_use]
-pub(crate) fn work_pool_overcommits(
-    knobs: DerivedKnobs,
-    budget: usize,
-    max_connections: usize,
-) -> bool {
-    let conns = max_connections.max(1);
-    knobs.work_mem.saturating_mul(conns) > budget / 100 * 80
+pub(crate) const fn work_pool_overcommits(knobs: DerivedKnobs, budget: usize) -> bool {
+    knobs.work_mem > budget / 10
 }
 
 /// Detect the memory budget available to this process, in bytes.
@@ -305,23 +310,19 @@ mod tests {
 
     #[test]
     fn derivation_respects_the_allocation_model() {
-        // At 1 GiB / 25 connections the controllable resident total stays within budget and work_mem
-        // is small enough that large queries spill.
+        // At 1 GiB a stage and a statement hold a tenth of the budget, all statements together 40%.
         let budget = 1 << 30; // 1 GiB
         let k = derive(budget, 25);
-        assert!(k.work_mem >= WORK_MEM_FLOOR);
-        // Worst case (all connections at their cap) must stay within the work pool's budget share.
-        let worst = k.work_mem * 25;
-        assert!(
-            worst <= budget / 100 * 80,
-            "worst-case work pool {worst} exceeds its share of budget {budget}"
-        );
-        assert!(!work_pool_overcommits(k, budget, 25));
+        assert_eq!(k.work_mem, budget / 10);
+        assert_eq!(k.statement_share, k.work_mem);
+        assert_eq!(k.server_share, budget / 100 * 40);
+        assert!(k.server_share >= 3 * k.statement_share);
+        assert!(!work_pool_overcommits(k, budget));
     }
 
     #[test]
     fn large_budget_does_not_starve_work_mem() {
-        // On a big host the per-query budget scales up (no regression: queries are not over-throttled).
+        // On a big host the per-stage budget scales up (no regression: queries are not over-throttled).
         let k = derive(64usize << 30, 25); // 64 GiB
         assert!(
             k.work_mem > 100 << 20,
@@ -331,12 +332,12 @@ mod tests {
 
     #[test]
     fn tiny_budget_clamps_and_flags_overcommit() {
-        // 128 MiB / 400 connections: 80% / 400 ≈ 256 KiB < floor, so work_mem clamps up to the floor
-        // and the worst-case pool (floor × 400) over-commits its 80% share, which must be flagged.
-        let budget = 128 << 20;
+        // 8 MiB: a tenth is below the floor, so work_mem clamps up to the floor, which is more than a
+        // tenth of the budget, and that must be flagged.
+        let budget = 8 << 20;
         let k = derive(budget, 400);
         assert_eq!(k.work_mem, WORK_MEM_FLOOR);
-        assert!(work_pool_overcommits(k, budget, 400));
+        assert!(work_pool_overcommits(k, budget));
     }
 
     /// A host's physical memory is the budget where the platform reports it (Linux, macOS,
@@ -347,16 +348,17 @@ mod tests {
         let budget = detect_budget().expect("a memory budget on this platform");
         assert!(budget >= 64 << 20, "{budget}");
         let k = derive(budget, 25);
-        assert_eq!(k.work_mem, (budget / 100 * 80 / 25).max(WORK_MEM_FLOOR));
+        assert_eq!(k.work_mem, (budget / 10).max(WORK_MEM_FLOOR));
     }
 
-    /// Per stage, 80% of the budget among the connections: about 33 MB at 1 GiB, about 786 MiB at
-    /// 24 GiB, with 25 connections.
+    /// The connection count does not change what a stage gets: the server share bounds the
+    /// statements together.
     #[test]
-    fn the_work_memory_is_80_percent_of_the_budget_per_connection() {
-        assert_eq!(derive(1 << 30, 25).work_mem, (1usize << 30) / 100 * 80 / 25);
-        let big = derive(24usize << 30, 25).work_mem;
-        assert!((780 << 20..790 << 20).contains(&big), "{big}");
+    fn the_connection_count_does_not_divide_the_work_memory() {
+        assert_eq!(derive(24usize << 30, 25), derive(24usize << 30, 400));
+        let big = derive(24usize << 30, 25);
+        assert_eq!(big.work_mem, (24usize << 30) / 10);
+        assert_eq!(big.server_share, (24usize << 30) / 100 * 40);
     }
 
     #[test]

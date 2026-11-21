@@ -274,8 +274,9 @@ fn partition_of(key: &[KeyAtom]) -> usize {
 /// against it — streaming the probe and, on the streaming path, the output too), or it
 /// overflowed and the whole join ran through disk partitioning here.
 pub(super) enum GraceBuild {
-    /// The build (right) side fit `threshold_bytes`: join against these rows.
-    Fits(Vec<Row>),
+    /// The build (right) side fit `threshold_bytes`: join against these rows, holding the budget
+    /// they take (with the index the join builds over them) while they are held.
+    Fits(Vec<Row>, super::spill::MemBudget),
     /// The build overflowed: both sides were partitioned to disk; the join's rows come from
     /// joining the partition pairs one at a time as they are read.
     Partitioned(Box<GracePartitions>),
@@ -362,7 +363,8 @@ pub(super) fn grace_build_or_partition(
     let mut right_src = super::stream::stream_op(right, engine, txn)?;
     let mut overflow: Option<Row> = None;
     while let Some(row) = right_src.try_next()? {
-        if budget.admit(&row) {
+        // A build row is held with its place in the join's index: about as much again.
+        if budget.admit_bytes(super::ops::row_bytes(&row).saturating_mul(2)) {
             right_buf.push(row);
         } else {
             overflow = Some(row);
@@ -371,8 +373,9 @@ pub(super) fn grace_build_or_partition(
     }
 
     if overflow.is_none() {
-        return Ok(GraceBuild::Fits(right_buf));
+        return Ok(GraceBuild::Fits(right_buf, budget));
     }
+    drop(budget);
 
     // Overflow → grace-partition both sides to disk, then join partition pairs one at a time.
     let seq = GRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -465,7 +468,7 @@ pub(super) fn grace_join(
             }
             Ok(out)
         },
-        GraceBuild::Fits(right_buf) => {
+        GraceBuild::Fits(right_buf, _budget) => {
             let mut left_src = super::stream::stream_op(left, engine, txn)?;
             run_hash_join_streamed(
                 left_src.as_mut(),

@@ -79,12 +79,16 @@ pub(super) fn sorted_rows(
     let mut runs: Vec<super::spill::SpillReader> = Vec::new();
     let mut buf: Vec<Row> = Vec::new();
     let mut budget = super::spill::MemBudget::new(config.threshold_bytes);
+    // Keys that are not plain columns are evaluated for every row while it is sorted, a copy of
+    // them beside the row.
+    let key_bytes = super::ops::sort_key_bytes(keys);
 
     while let Some(row) = src.try_next()? {
-        if !budget.admit(&row) {
+        let bytes = super::ops::row_bytes(&row) + key_bytes;
+        if !budget.admit_bytes(bytes) {
             spill_run(&mut buf, keys, config, seq, runs.len(), &mut runs)?;
             budget.reset();
-            budget.admit(&row); // account the overflow row against the fresh buffer
+            budget.admit_bytes(bytes); // account the overflow row against the fresh buffer
         }
         buf.push(row);
     }
@@ -92,7 +96,7 @@ pub(super) fn sorted_rows(
     // The whole input fit the budget → an in-memory sort, streamed back via `IntoIter`.
     if runs.is_empty() {
         sort_rows(&mut buf, keys)?;
-        return Ok(SortedInput::Memory(buf.into_iter()));
+        return Ok(SortedInput::Memory(buf.into_iter(), budget));
     }
     if !buf.is_empty() {
         spill_run(&mut buf, keys, config, seq, runs.len(), &mut runs)?;
@@ -103,7 +107,7 @@ pub(super) fn sorted_rows(
 /// A forward cursor over the fully-sorted rows: either an in-memory buffer (input fit the budget) or
 /// a k-way merge of on-disk runs.
 pub(super) enum SortedInput {
-    Memory(std::vec::IntoIter<Row>),
+    Memory(std::vec::IntoIter<Row>, super::spill::MemBudget),
     Merge(MergeCursor),
 }
 
@@ -114,7 +118,14 @@ impl SortedInput {
     /// Propagates spill-file read / key-evaluation errors from the merge.
     pub(super) fn try_next(&mut self) -> Result<Option<Row>, Error> {
         match self {
-            Self::Memory(it) => Ok(it.next()),
+            Self::Memory(it, budget) => {
+                let row = it.next();
+                if row.is_none() {
+                    // Read to the end: the rows it held are gone.
+                    budget.reset();
+                }
+                Ok(row)
+            },
             Self::Merge(cursor) => cursor.try_next(),
         }
     }

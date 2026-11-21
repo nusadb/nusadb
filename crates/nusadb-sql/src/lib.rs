@@ -74,7 +74,7 @@ pub use executor::{
     describe_prepared_execute, drop_schema_cascade, drop_temp_schema, execute, execute_in_txn,
     execute_in_txn_as, execute_in_txn_as_streaming, execute_in_txn_as_streaming_with_cursors,
     execute_in_txn_as_streaming_with_prepared, execute_in_txn_as_streaming_with_settings,
-    execute_in_txn_as_with_settings, inheritance_any, inheritance_descendants,
+    execute_in_txn_as_with_settings, held_by_statements, inheritance_any, inheritance_descendants,
     inheritance_partition_fingerprint, is_cursor_plan, is_prepare_plan, lookup_composite,
     lookup_composite_column, lookup_enum, lookup_enum_column, lookup_function_definition,
     lookup_policies_for, lookup_policy_bindings, lookup_view_bindings, lookup_view_check_option,
@@ -85,10 +85,10 @@ pub use executor::{
     release_advisory_locks, repair_misfiled_column_defaults, reserved_prefix_schemas,
     resolve_copy_table, rls_table_enabled, sequence_filed_in, sequence_in,
     session_inheritance_descendants, session_temp_schema_name, set_maintenance_work_mem,
-    set_spill_config, set_spill_encryption, set_work_mem, settle_incremental_views,
-    settle_materialized_views, settle_unowned_sequences, show_session_variable,
-    stamp_transaction_start, statement_tz_offset_secs, view_filed_in, view_has_instead_of_trigger,
-    wall_clock_micros, work_mem,
+    set_memory_shares, set_spill_config, set_spill_encryption, set_work_mem,
+    settle_incremental_views, settle_materialized_views, settle_unowned_sequences,
+    show_session_variable, stamp_transaction_start, statement_tz_offset_secs, view_filed_in,
+    view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 
 /// The bootstrap database superuser, which bypasses row-level security.

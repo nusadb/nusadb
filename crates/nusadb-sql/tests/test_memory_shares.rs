@@ -1,0 +1,104 @@
+//! A buffering stage answers to the statement's share and the server's share as well as to its own
+//! work memory: past either share it spills as it would past its work memory, and what the
+//! stages held is given back when they end.
+//!
+//! The shares, `spill_config` and `work_mem` are process-wide, so this lives in its own test
+//! binary, runs its cases in one test, and resets them before returning.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic"
+)]
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::{StorageEngine, TableSchema};
+use nusadb_sql::{
+    Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze,
+    held_by_statements, parse, plan, set_memory_shares, set_spill_config,
+};
+
+struct Cat<'a>(&'a dyn StorageEngine);
+impl Catalog for Cat<'_> {
+    nusadb_test_utils::catalog_answers_as_superuser!(nusadb_sql);
+    fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+        self.0.lookup_table(name).map_err(Into::into)
+    }
+    fn list_indexes(&self, _: &str) -> Result<Vec<IndexInfo>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+fn run(
+    engine: &dyn StorageEngine,
+    session: &mut Session,
+    sql: &str,
+) -> Result<ExecutionResult, Error> {
+    let logical = analyze(parse(sql)?, &Cat(engine))?;
+    session.execute(plan(logical))
+}
+
+fn rows(engine: &dyn StorageEngine, sql: &str) -> Result<Vec<Row>, Error> {
+    // A session of its own: a session answers a query it ran before from its cache.
+    let mut session = Session::new(engine);
+    match run(engine, &mut session, sql)? {
+        ExecutionResult::Rows { rows, .. } => Ok(rows),
+        other => panic!("expected rows from {sql}, got {other:?}"),
+    }
+}
+
+const QUERIES: &[&str] = &[
+    "SELECT count(*), min(s) FROM (SELECT s FROM src ORDER BY s, id) x",
+    "SELECT count(*) FROM (SELECT DISTINCT s FROM src) x",
+    "SELECT count(*) FROM src a JOIN src b ON a.id = b.id",
+];
+
+#[test]
+fn stages_spill_past_the_statement_and_the_server_share() {
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    run(engine, &mut session, "CREATE TABLE src (id INT, s TEXT)").unwrap();
+    // 20 000 rows of about 1 KB: about 20 MB.
+    run(
+        engine,
+        &mut session,
+        "INSERT INTO src SELECT i, repeat('z', 1000) || i FROM generate_series(1, 20000) AS i",
+    )
+    .unwrap();
+    let expected: Vec<Vec<Row>> = QUERIES.iter().map(|q| rows(engine, q).unwrap()).collect();
+
+    // Each stage may hold 256 MiB: on its own, no query here needs the disk.
+    let dir = std::env::temp_dir().join(format!("nusadb-shares-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing");
+    let config = |dir: &std::path::Path| {
+        Some(SpillConfig {
+            dir: dir.to_path_buf(),
+            threshold_bytes: 256 << 20,
+        })
+    };
+    set_spill_config(config(&missing));
+    for query in QUERIES {
+        rows(engine, query).unwrap_or_else(|e| panic!("{query} went to disk: {e}"));
+    }
+    // A small statement share, then a small server share, sends every one of them to disk.
+    for (statement, server) in [(4 << 20, 0), (0, 4 << 20)] {
+        set_memory_shares(statement, server);
+        set_spill_config(config(&missing));
+        for query in QUERIES {
+            assert!(
+                rows(engine, query).is_err(),
+                "{query} did not spill under the shares {statement} / {server}"
+            );
+        }
+        set_spill_config(config(&dir));
+        for (query, want) in QUERIES.iter().zip(&expected) {
+            assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
+        }
+        assert_eq!(held_by_statements(), 0, "a statement left memory held");
+    }
+    set_memory_shares(0, 0);
+    set_spill_config(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

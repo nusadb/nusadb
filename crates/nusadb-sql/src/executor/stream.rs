@@ -607,9 +607,9 @@ pub(super) fn stream_op<'a>(
                     }),
                 ));
             }
-            let right_rows = match super::spill::spill_config() {
+            let (right_rows, budget) = match super::spill::spill_config() {
                 // No spill: materialize the build side via the ordinary operator path.
-                None => execute_op(right, engine, txn)?,
+                None => (execute_op(right, engine, txn)?, None),
                 Some(cfg) => {
                     match super::join::grace_build_or_partition(
                         left,
@@ -623,7 +623,7 @@ pub(super) fn stream_op<'a>(
                         engine,
                         txn,
                     )? {
-                        super::join::GraceBuild::Fits(rows) => rows,
+                        super::join::GraceBuild::Fits(rows, budget) => (rows, Some(budget)),
                         // Build overflowed: both inputs are partitioned to disk, and the join's
                         // rows stream out a partition pair at a time.
                         super::join::GraceBuild::Partitioned(parts) => {
@@ -650,6 +650,14 @@ pub(super) fn stream_op<'a>(
                 engine,
                 txn,
             )?;
+            // The build side is held, with its index, while the probe side streams past it.
+            let source = match budget {
+                Some(budget) => Box::new(Holding {
+                    inner: source,
+                    budget,
+                }),
+                None => source,
+            };
             Ok(counted(op, source))
         },
         // A nested-loop join streams its output: the inner (right) side is collected once, as the
@@ -666,7 +674,7 @@ pub(super) fn stream_op<'a>(
             right_width,
             coalesce_pairs,
         } => {
-            let right_rows = super::ops::collect_within_work_mem(right, engine, txn)?;
+            let (right_rows, held) = super::ops::collect_holding(right, engine, txn)?;
             // A subquery in the JOIN ON predicate is uncorrelated, so resolve it once up front.
             let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
             let right_matched = vec![false; right_rows.len()];
@@ -675,6 +683,7 @@ pub(super) fn stream_op<'a>(
                 Box::new(NestedLoopJoinSource {
                     left: stream_op(left, engine, txn)?,
                     right_rows,
+                    _held: held,
                     predicate,
                     kind: *kind,
                     left_width: *left_width,
@@ -821,28 +830,31 @@ impl RowSource for UsingMerged<'_> {
 
 /// What a stage pulled from its input while what it held stayed within its work memory.
 pub(super) enum Held<'a> {
-    /// The whole input, which fit.
-    All(Vec<Row>),
+    /// The whole input, which fit, and what it holds of the work memory and the shares, to be kept
+    /// while the rows, or what is computed from them, are held.
+    All(Vec<Row>, super::spill::MemBudget),
     /// More than fit: the rows held, the one that did not fit, then the rest of the input, as one
     /// source.
     Overflow(Box<dyn RowSource + 'a>),
 }
 
-/// Pull `source` into memory while its rows fit `limit` bytes (as [`row_bytes`](super::ops::row_bytes)
-/// counts them): a stage that fits runs its in-memory algorithm over [`Held::All`], one that does
-/// not goes on with its spilling one over [`Held::Overflow`], which yields every row once, in the
-/// order `source` did.
+/// Pull `source` into memory while its rows fit `limit` bytes (each counted `weight` times what
+/// [`row_bytes`](super::ops::row_bytes) counts, for what the in-memory algorithm builds over them)
+/// and the statement's and the server's shares: a stage that fits runs its in-memory algorithm
+/// over [`Held::All`], one that does not goes on with its spilling one over [`Held::Overflow`],
+/// which yields every row once, in the order `source` did.
 ///
 /// # Errors
 /// Propagates the source's errors.
 pub(super) fn hold_within<'a>(
     mut source: Box<dyn RowSource + 'a>,
     limit: usize,
+    weight: usize,
 ) -> Result<Held<'a>, Error> {
     let mut held: Vec<Row> = Vec::new();
     let mut budget = super::spill::MemBudget::new(limit);
     while let Some(row) = source.try_next()? {
-        if !budget.admit(&row) {
+        if !budget.admit_bytes(super::ops::row_bytes(&row).saturating_mul(weight)) {
             return Ok(Held::Overflow(Box::new(HeldThenRest {
                 held: held.into_iter(),
                 next: Some(row),
@@ -851,7 +863,25 @@ pub(super) fn hold_within<'a>(
         }
         held.push(row);
     }
-    Ok(Held::All(held))
+    Ok(Held::All(held, budget))
+}
+
+/// A source read while it keeps its share of memory: the rows it yields, or what they were
+/// computed from, are still held.
+pub(super) struct Holding<'a> {
+    pub(super) inner: Box<dyn RowSource + 'a>,
+    pub(super) budget: super::spill::MemBudget,
+}
+
+impl RowSource for Holding<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        let row = self.inner.try_next()?;
+        if row.is_none() {
+            // Read to the end: what it held is gone.
+            self.budget.reset();
+        }
+        Ok(row)
+    }
 }
 
 /// The rows collected before a stage outgrew its budget, the row that did, then the rest of its
@@ -1086,6 +1116,8 @@ impl RowSource for HashJoinLeftBuildSource<'_> {
 struct NestedLoopJoinSource<'a> {
     left: Box<dyn RowSource + 'a>,
     right_rows: Vec<Row>,
+    /// What the inner side takes of the work memory and the shares while it is held.
+    _held: super::spill::MemBudget,
     predicate: TypedExpr,
     kind: ast::JoinKind,
     left_width: usize,

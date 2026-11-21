@@ -235,6 +235,8 @@ pub fn with_statement_stack<R>(statement: impl FnOnce() -> R) -> R {
     }
     IN_STATEMENT.with(|s| s.set(true));
     let _in_statement = InStatement;
+    // The stages the statement runs share one statement share of memory.
+    let _statement_memory = crate::executor::enter_statement();
     let size = statement_stack_size();
     if stack_left() >= size - size / 8 {
         return statement();

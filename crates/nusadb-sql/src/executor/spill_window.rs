@@ -57,11 +57,15 @@ pub(super) fn window_source<'a>(
     txn: TxnId,
 ) -> Result<Box<dyn RowSource + 'a>, Error> {
     let child = super::stream::stream_op(input, engine, txn)?;
-    let rest = match super::stream::hold_within(child, config.threshold_bytes)? {
-        super::stream::Held::All(rows) => {
-            return Ok(Box::new(super::stream::Materialized(
-                super::ops::run_window(rows, windows)?.into_iter(),
-            )));
+    // The in-memory evaluation sorts the rows by their keys and adds a value per window.
+    let rest = match super::stream::hold_within(child, config.threshold_bytes, 2)? {
+        super::stream::Held::All(rows, budget) => {
+            return Ok(Box::new(super::stream::Holding {
+                inner: Box::new(super::stream::Materialized(
+                    super::ops::run_window(rows, windows)?.into_iter(),
+                )),
+                budget,
+            }));
         },
         super::stream::Held::Overflow(rest) => rest,
     };

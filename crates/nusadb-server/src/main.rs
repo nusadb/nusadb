@@ -829,22 +829,25 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     };
 
     let knobs = tuning::derive(budget, args.max_connections);
-    if tuning::work_pool_overcommits(knobs, budget, args.max_connections) {
+    if tuning::work_pool_overcommits(knobs, budget) {
         tracing::warn!(
             budget,
-            max_connections = args.max_connections,
             work_mem = knobs.work_mem,
-            "memory budget is small for this many connections; concurrent large queries may exceed \
-             it — lower --max-connections or raise --mem-budget"
+            "memory budget is small: one large statement may hold a large part of it; raise \
+             --mem-budget"
         );
     }
-    // Per-query work_mem (also the spill threshold): an explicit flag wins over the derived value.
+    // Per-stage work_mem (also the spill threshold): an explicit flag wins over the derived value,
+    // and a statement may then hold at least that much.
     let work_mem = if args.work_mem != 0 {
         args.work_mem
     } else {
         knobs.work_mem
     };
     nusadb_sql::set_work_mem(work_mem);
+    let statement_share = knobs.statement_share.max(work_mem);
+    let server_share = knobs.server_share.max(statement_share);
+    nusadb_sql::set_memory_shares(statement_share, server_share);
     if let Some(dir) = prepare_spill_dir(args)? {
         sweep_stale_spill_files(dir.to_string_lossy().as_ref());
         nusadb_sql::set_spill_config(Some(nusadb_sql::SpillConfig {
@@ -877,6 +880,8 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     tracing::info!(
         budget,
         work_mem,
+        statement_share,
+        server_share,
         max_txn_write_bytes,
         max_resident_bytes,
         copy_max_bytes = copy_max_bytes.unwrap_or(0),

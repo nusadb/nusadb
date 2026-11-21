@@ -1596,6 +1596,23 @@ pub(super) fn value_bytes(v: &ast::Value) -> usize {
     std::mem::size_of::<ast::Value>() + value_heap_bytes(v)
 }
 
+/// What one row costs beyond its values: its own header in the vector that holds it and the
+/// allocation its values sit in.
+const ROW_OVERHEAD: usize = std::mem::size_of::<Row>() + HEAP_OVERHEAD;
+
+/// What one heap allocation costs beyond the bytes asked for: the allocator's own bookkeeping and
+/// the rounding of the size to its size classes.
+const HEAP_OVERHEAD: usize = 16;
+
+/// The heap bytes of a variable-length value of `len` units of `unit` bytes, with its allocation.
+const fn heap(len: usize, unit: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len * unit + HEAP_OVERHEAD
+    }
+}
+
 /// The heap one value owns beyond the enum's own size (see [`value_bytes`]). Every variant is
 /// named, so a new variable-length one cannot be left out of the estimate unseen.
 fn value_heap_bytes(v: &ast::Value) -> usize {
@@ -1605,20 +1622,23 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
         | ast::Value::Tsvector(s)
         | ast::Value::Tsquery(s)
         | ast::Value::Xml(s)
-        | ast::Value::Enum { label: s, .. } => s.len(),
-        ast::Value::Bytes(b) => b.len(),
-        ast::Value::Bit(bits) => bits.len() * std::mem::size_of::<bool>(),
-        ast::Value::Vector(items) => items.len() * std::mem::size_of::<f32>(),
-        ast::Value::Array(items) => items.iter().map(value_bytes).sum(),
+        | ast::Value::Enum { label: s, .. } => heap(s.len(), 1),
+        ast::Value::Bytes(b) => heap(b.len(), 1),
+        ast::Value::Bit(bits) => heap(bits.len(), std::mem::size_of::<bool>()),
+        ast::Value::Vector(items) => heap(items.len(), std::mem::size_of::<f32>()),
+        ast::Value::Array(items) => {
+            heap(items.len(), 0) + items.iter().map(value_bytes).sum::<usize>()
+        },
         ast::Value::Range(range) => {
             std::mem::size_of::<crate::range::RangeVal>()
+                + HEAP_OVERHEAD
                 + range.lower.as_ref().map_or(0, value_heap_bytes)
                 + range.upper.as_ref().map_or(0, value_heap_bytes)
         },
         ast::Value::Geometry(
             crate::geometry::GeomVal::Path { points, .. }
             | crate::geometry::GeomVal::Polygon { points },
-        ) => points.len() * std::mem::size_of::<(f64, f64)>(),
+        ) => heap(points.len(), std::mem::size_of::<(f64, f64)>()),
         ast::Value::Geometry(_)
         | ast::Value::Null
         | ast::Value::Bool(_)
@@ -1638,10 +1658,24 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
     }
 }
 
-/// Estimated bytes one row occupies. Shared with the spill `MemBudget` so its per-row budget agrees
-/// with `work_mem`'s whole-stage estimate.
+/// Estimated bytes one row occupies: its values and what holding it costs (see
+/// [`ROW_OVERHEAD`]). Shared with the spill `MemBudget` so its per-row budget agrees with
+/// `work_mem`'s whole-stage estimate.
 pub(super) fn row_bytes(row: &[ast::Value]) -> usize {
-    row.iter().map(value_bytes).sum()
+    ROW_OVERHEAD + row.iter().map(value_bytes).sum::<usize>()
+}
+
+/// What a sort by `keys` holds per row beyond the row: nothing when every key is a plain column
+/// (compared in place), else a copy of the evaluated keys.
+pub(super) fn sort_key_bytes(keys: &[OrderByKey]) -> usize {
+    if keys
+        .iter()
+        .all(|key| matches!(key.expr.kind, crate::planner::TypedExprKind::Column(_)))
+    {
+        0
+    } else {
+        ROW_OVERHEAD + keys.len() * std::mem::size_of::<ast::Value>()
+    }
 }
 
 /// Estimated bytes a materialized row set occupies.
@@ -1684,20 +1718,38 @@ pub(super) fn collect_within_work_mem(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
-    let budget = effective_work_mem();
+    collect_holding(op, engine, txn).map(|(rows, _)| rows)
+}
+
+/// [`collect_within_work_mem`], with what the rows take of the work memory and of the statement's
+/// and the server's shares, held for as long as the caller keeps it: past the shares too the stage
+/// is refused.
+pub(super) fn collect_holding(
+    op: &PhysicalOperator,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(Vec<Row>, super::spill::MemBudget), Error> {
+    let limit = effective_work_mem();
+    let mut budget = super::spill::MemBudget::new(limit);
     let mut source = super::stream::stream_op(op, engine, txn)?;
     let mut rows = Vec::new();
     let mut used = 0usize;
     while let Some(row) = source.try_next()? {
-        if budget != 0 {
-            used = used.saturating_add(row_bytes(&row));
-            if used > budget {
-                return Err(work_mem_exceeded(budget, used));
-            }
+        let bytes = row_bytes(&row);
+        used = used.saturating_add(bytes);
+        if limit != 0 && !budget.admit_bytes(bytes) {
+            return Err(if used > limit {
+                work_mem_exceeded(limit, used)
+            } else {
+                Error::Core(nusadb_core::Error::OutOfMemory(format!(
+                    "the memory the running statements share is in use ({used} bytes held by one \
+                     stage); run the statement again later, or raise --mem-budget"
+                )))
+            });
         }
         rows.push(row);
     }
-    Ok(rows)
+    Ok((rows, budget))
 }
 
 /// The refusal of a stage that holds more than the work memory `budget` (`used` bytes so far).
@@ -5605,11 +5657,13 @@ pub(super) fn sort_based_distinct<'a>(
 
     let width = output_columns(input).len();
     let child = super::stream::stream_op(input, engine, txn)?;
-    let mut rest = match super::stream::hold_within(child, config.threshold_bytes)? {
-        super::stream::Held::All(rows) => {
-            return Ok(Box::new(super::stream::Materialized(
-                dedupe_rows(rows).into_iter(),
-            )));
+    // The in-memory de-duplication holds a key per row beside the row.
+    let mut rest = match super::stream::hold_within(child, config.threshold_bytes, 2)? {
+        super::stream::Held::All(rows, budget) => {
+            return Ok(Box::new(super::stream::Holding {
+                inner: Box::new(super::stream::Materialized(dedupe_rows(rows).into_iter())),
+                budget,
+            }));
         },
         super::stream::Held::Overflow(rest) => rest,
     };
@@ -5787,6 +5841,36 @@ fn eval_sort_keys(keys: &[OrderByKey], row: &Row) -> Result<Vec<ast::Value>, Err
 }
 
 pub(super) fn sort_rows(rows: &mut Vec<Row>, keys: &[OrderByKey]) -> Result<(), Error> {
+    // Keys that are plain columns are read off the rows as they are compared: no copy of every
+    // row's keys is made, which for a large sort is as much memory again as its rows.
+    let columns: Option<Vec<(usize, bool, ast::NullOrdering)>> = keys
+        .iter()
+        .map(|key| match key.expr.kind {
+            crate::planner::TypedExprKind::Column(column) => {
+                Some((column, key.ascending, key.nulls))
+            },
+            _ => None,
+        })
+        .collect();
+    if let Some(columns) = columns
+        && rows
+            .first()
+            .is_none_or(|row| columns.iter().all(|&(column, ..)| column < row.len()))
+    {
+        crate::cancel::check()?;
+        rows.sort_by(|a, b| {
+            for &(column, ascending, nulls) in &columns {
+                if let (Some(av), Some(bv)) = (a.get(column), b.get(column)) {
+                    let ord = eval::compare_order_key(av, bv, ascending, nulls);
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        return Ok(());
+    }
     // Pre-evaluate sort keys per row so the sort comparator is infallible.
     let mut decorated: Vec<(Vec<ast::Value>, Row)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.drain(..).enumerate() {

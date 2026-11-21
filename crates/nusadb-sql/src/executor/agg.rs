@@ -36,11 +36,14 @@ pub(super) fn bounded_group_aggregate<'a>(
     txn: TxnId,
 ) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
     let child = super::stream::stream_op(input, engine, txn)?;
-    match super::stream::hold_within(child, config.threshold_bytes)? {
-        super::stream::Held::All(held) => {
+    match super::stream::hold_within(child, config.threshold_bytes, 1)? {
+        super::stream::Held::All(held, budget) => {
             let mut source = super::stream::Materialized(held.into_iter());
             let rows = run_group_aggregate_streamed(&mut source, group_keys, calls)?;
-            Ok(Box::new(super::stream::Materialized(rows.into_iter())))
+            Ok(Box::new(super::stream::Holding {
+                inner: Box::new(super::stream::Materialized(rows.into_iter())),
+                budget,
+            }))
         },
         super::stream::Held::Overflow(mut rest) => {
             let order: Vec<crate::planner::OrderByKey> = group_keys

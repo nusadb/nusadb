@@ -5,46 +5,181 @@
 //! flushes what it holds to a spill run and resets. Row sizes reuse the same estimator `work_mem`
 //! uses ([`row_bytes`](super::super::ops::row_bytes)), so the two budgets agree.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::ast;
 use crate::executor::ops::row_bytes;
 
-/// Tracks the bytes an operator currently holds in memory against a fixed limit.
+/// The bytes the buffering stages of every running statement hold together, and the share of the
+/// server's memory they may hold (`0`: no share is set).
+static SERVER_HELD: AtomicUsize = AtomicUsize::new(0);
+static SERVER_SHARE: AtomicUsize = AtomicUsize::new(0);
+/// The bytes the buffering stages of one statement may hold together (`0`: no share is set).
+static STATEMENT_SHARE: AtomicUsize = AtomicUsize::new(0);
+
+/// What a stage holds before the shares are asked: a stage that has the statement's or the
+/// server's share used up by others still gathers this much before it spills, so it makes progress
+/// in runs of a useful size.
+const STAGE_FLOOR: usize = 1 << 20;
+
+/// Set the memory shares of one statement's stages and of every running statement's stages.
+///
+/// `statement` is what the buffering stages of one statement may hold together, `server` what
+/// those of every running statement may hold together; `0` sets none. Past either a stage spills
+/// as it would past its own work memory.
+pub fn set_memory_shares(statement: usize, server: usize) {
+    STATEMENT_SHARE.store(statement, Ordering::Relaxed);
+    SERVER_SHARE.store(server, Ordering::Relaxed);
+}
+
+/// The bytes the buffering stages of every running statement hold now.
+#[must_use]
+pub fn held_by_statements() -> usize {
+    SERVER_HELD.load(Ordering::Relaxed)
+}
+
+/// What the buffering stages of one statement hold together.
+#[derive(Debug, Default)]
+struct StatementMemory {
+    held: AtomicUsize,
+}
+
+thread_local! {
+    /// The statement whose stages this thread runs now ([`enter_statement`]).
+    static CURRENT: std::cell::RefCell<Option<Arc<StatementMemory>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the stages of a statement on this thread against one statement share until the returned
+/// guard drops. A stage made meanwhile keeps its own hold on the share for as long as it lives.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "the statement entry outside the executor enters it; the module itself is private"
+)]
+pub(crate) fn enter_statement() -> EnteredStatement {
+    CURRENT.with(|cell| {
+        cell.borrow_mut()
+            .replace(Arc::new(StatementMemory::default()))
+    });
+    EnteredStatement
+}
+
+/// Leaves the statement [`enter_statement`] entered.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "returned to the statement entry outside the executor; the module itself is private"
+)]
+#[derive(Debug)]
+pub(crate) struct EnteredStatement;
+
+impl Drop for EnteredStatement {
+    fn drop(&mut self) {
+        CURRENT.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+}
+
+/// Tracks the bytes an operator currently holds in memory against a fixed limit, and against the
+/// statement's and the server's shares.
 pub(in crate::executor) struct MemBudget {
     used: usize,
     limit: usize,
+    statement: Option<Arc<StatementMemory>>,
 }
 
 impl MemBudget {
     /// A budget that admits up to `limit` bytes. A `limit` of `0` admits everything (spill
-    /// effectively disabled), matching the `work_mem == 0` convention.
-    pub(in crate::executor) const fn new(limit: usize) -> Self {
-        Self { used: 0, limit }
+    /// effectively disabled), matching the `work_mem == 0` convention, and asks no share.
+    pub(in crate::executor) fn new(limit: usize) -> Self {
+        Self {
+            used: 0,
+            limit,
+            statement: CURRENT.with(|cell| cell.borrow().clone()),
+        }
     }
 
     /// Account for `row` and report whether it still fits within the limit.
     ///
-    /// Returns `false` when adding the row would exceed the limit **and** the budget is not empty —
+    /// Returns `false` when adding the row would exceed the limit, or the statement's or the
+    /// server's share once the stage holds more than its floor, **and** the budget is not empty:
     /// the caller should flush the current in-memory batch, [`reset`](Self::reset), then call again.
     /// A single row larger than the whole limit is always admitted into an empty budget, so an
     /// operator can never deadlock on a row it can never make fit.
     pub(in crate::executor) fn admit(&mut self, row: &[ast::Value]) -> bool {
-        let bytes = row_bytes(row);
-        if self.limit != 0 && self.used != 0 && self.used.saturating_add(bytes) > self.limit {
-            return false;
+        self.admit_bytes(row_bytes(row))
+    }
+
+    /// [`admit`](Self::admit) for `bytes` the caller measured.
+    pub(in crate::executor) fn admit_bytes(&mut self, bytes: usize) -> bool {
+        if self.limit != 0 && self.used != 0 {
+            let after = self.used.saturating_add(bytes);
+            if after > self.limit || (after > STAGE_FLOOR && !self.shares_allow(bytes)) {
+                return false;
+            }
         }
-        self.used = self.used.saturating_add(bytes);
+        self.hold(bytes);
         true
     }
 
+    /// Whether the statement's and the server's shares have room for `bytes` more.
+    fn shares_allow(&self, bytes: usize) -> bool {
+        let statement = STATEMENT_SHARE.load(Ordering::Relaxed);
+        if statement != 0
+            && let Some(held) = &self.statement
+            && held.held.load(Ordering::Relaxed).saturating_add(bytes) > statement
+        {
+            return false;
+        }
+        let server = SERVER_SHARE.load(Ordering::Relaxed);
+        server == 0 || SERVER_HELD.load(Ordering::Relaxed).saturating_add(bytes) <= server
+    }
+
+    fn hold(&mut self, bytes: usize) {
+        self.used = self.used.saturating_add(bytes);
+        if self.limit != 0 {
+            SERVER_HELD.fetch_add(bytes, Ordering::Relaxed);
+            if let Some(held) = &self.statement {
+                held.held.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Forget the accumulated bytes (call after flushing a batch to disk).
-    pub(in crate::executor) const fn reset(&mut self) {
+    pub(in crate::executor) fn reset(&mut self) {
+        self.release();
         self.used = 0;
+    }
+
+    fn release(&self) {
+        if self.limit != 0 && self.used != 0 {
+            SERVER_HELD.fetch_sub(self.used, Ordering::Relaxed);
+            if let Some(held) = &self.statement {
+                held.held.fetch_sub(self.used, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Bytes currently accounted for.
     #[cfg(test)]
     pub(in crate::executor) const fn used(&self) -> usize {
         self.used
+    }
+}
+
+impl Drop for MemBudget {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl std::fmt::Debug for MemBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemBudget")
+            .field("used", &self.used)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
     }
 }
 

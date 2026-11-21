@@ -135,7 +135,8 @@ impl super::stream::RowSource for SpilledRows {
 /// recursive CTE's result can outgrow memory without being held in it.
 pub(super) struct BoundRowsBuilder {
     rows: Vec<Row>,
-    bytes: usize,
+    /// What the rows held take of the work memory and the shares.
+    budget: super::spill::MemBudget,
     count: usize,
     spill: Option<super::spill::SpillConfig>,
     writer: Option<super::spill::SpillWriter>,
@@ -147,11 +148,12 @@ static BOUND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 impl BoundRowsBuilder {
     /// An empty builder, spilling past the work memory when spill-to-disk is configured.
     pub(super) fn new() -> Self {
+        let spill = super::spill::spill_config();
         Self {
             rows: Vec::new(),
-            bytes: 0,
+            budget: super::spill::MemBudget::new(spill.as_ref().map_or(0, |c| c.threshold_bytes)),
             count: 0,
-            spill: super::spill::spill_config(),
+            spill,
             writer: None,
         }
     }
@@ -165,11 +167,9 @@ impl BoundRowsBuilder {
         if let Some(writer) = self.writer.as_mut() {
             return writer.write_row(&row);
         }
-        self.bytes = self.bytes.saturating_add(super::ops::row_bytes(&row));
+        let fits = self.budget.admit(&row);
         self.rows.push(row);
-        if let Some(config) = &self.spill
-            && self.bytes > config.threshold_bytes
-        {
+        if !fits && let Some(config) = &self.spill {
             let seq = BOUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = config
                 .dir
@@ -178,7 +178,7 @@ impl BoundRowsBuilder {
             for row in self.rows.drain(..) {
                 writer.write_row(&row)?;
             }
-            self.bytes = 0;
+            self.budget.reset();
             self.writer = Some(writer);
         }
         Ok(())
