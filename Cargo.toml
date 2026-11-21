@@ -64,7 +64,7 @@ stacker        = "0.1.24"
 regex          = "1"
 # XML well-formedness validation for the XML type (XMLPARSE / text::xml). Pure-Rust streaming
 # reader; MIT, deny.toml-compliant.
-quick-xml      = "0.37"
+quick-xml      = "0.41"
 
 # === Networking / Async (L2 only) ===
 tokio          = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time"] }

@@ -58,7 +58,10 @@ pub fn validate(input: &str, mode: XmlMode) -> Result<(), String> {
                     return Err("XML document must have a single root element".to_owned());
                 }
             },
-            Ok(Event::CData(_)) if mode == XmlMode::Document && depth == 0 => {
+            // An entity or character reference is character data too.
+            Ok(Event::CData(_) | Event::GeneralRef(_))
+                if mode == XmlMode::Document && depth == 0 =>
+            {
                 return Err("XML document must have a single root element".to_owned());
             },
             // Comments, processing instructions, the XML declaration, DOCTYPE, and CDATA inside an
@@ -98,6 +101,11 @@ mod tests {
         assert!(validate("a<b/>c", XmlMode::Document).is_err());
         assert!(validate("<a/><b/>", XmlMode::Document).is_err());
         assert!(validate("text", XmlMode::Document).is_err());
+        // An entity or character reference outside the root is character data there too.
+        assert!(validate("&amp;<a/>", XmlMode::Document).is_err());
+        assert!(validate("<a/>&#65;", XmlMode::Document).is_err());
+        assert!(validate("<a>&amp;&#65;</a>", XmlMode::Document).is_ok());
+        assert!(validate("&amp;<a/>", XmlMode::Content).is_ok());
     }
 
     #[test]
