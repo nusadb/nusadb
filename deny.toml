@@ -43,7 +43,9 @@ deny = [
 [advisories]
 # db-path / db-urls dihapus di cargo-deny 0.16; advisory DB di-fetch otomatis oleh action.
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained with no newer release; it is reached only through the sqllogictest test harness and is built into no shipped binary" },
+]
 
 [sources]
 unknown-registry = "deny"
