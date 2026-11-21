@@ -265,6 +265,33 @@ fn when_guard_skips_non_matching_rows() {
     assert_eq!(audit(&engine), vec![("big".to_owned(), 20)]);
 }
 
+/// A `WHEN` guard may not hold a subquery: it would read relations by name each time the trigger
+/// fires.
+#[test]
+fn a_when_guard_with_a_subquery_is_refused() {
+    let engine = BtreeEngine::new();
+    setup(&engine);
+    for when in [
+        "(SELECT count(*) FROM audit) > 0",
+        "EXISTS (SELECT 1 FROM audit)",
+        "new.val IN (SELECT n FROM audit)",
+    ] {
+        let sql = format!(
+            "CREATE TRIGGER guarded AFTER INSERT ON t FOR EACH ROW WHEN ({when}) \
+             INSERT INTO audit VALUES ('x', new.val)"
+        );
+        let refused = analyze(parse(&sql).expect("parse"), &EngineCatalog(&engine))
+            .expect_err("a subquery in WHEN");
+        assert_eq!(refused.sqlstate(), "0A000", "{when}");
+    }
+    // A guard naming a string that spells a query is only a string.
+    run(
+        &engine,
+        "CREATE TRIGGER plain AFTER INSERT ON t FOR EACH ROW WHEN (new.val > 0) \
+         INSERT INTO audit VALUES ('select from', new.val)",
+    );
+}
+
 #[test]
 fn statement_level_trigger_fires_once_per_statement() {
     let engine = BtreeEngine::new();

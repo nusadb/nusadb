@@ -1472,6 +1472,17 @@ fn analyze_create_trigger(
         dcl::require_table_privilege(catalog, &table, ast::Privilege::Trigger)?;
         table.schema
     };
+    // A subquery in WHEN would read relations by name each time the trigger fires, resolved where
+    // the firing statement runs; refused, as a CHECK or a DEFAULT refuses one.
+    if let Some(when) = &ct.when {
+        let expr = crate::parser::parse_expression(when)?;
+        // Every subquery an expression holds is a `Select` node of its tree.
+        if format!("{expr:?}").contains("Select {") {
+            return Err(Error::Unsupported(
+                "a trigger WHEN condition may not contain a subquery".to_owned(),
+            ));
+        }
+    }
     Ok(LogicalPlan::CreateTrigger(CreateTriggerPlan {
         // Where the table actually resolved: an unqualified name walks the temp schema and then
         // the search path, and the row belongs to wherever it landed. Filing it bare is what let a
