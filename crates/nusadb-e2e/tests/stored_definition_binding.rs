@@ -189,6 +189,33 @@ async fn a_policy_reads_what_its_names_meant_when_it_was_made() {
     );
 }
 
+/// A policy made under a path that puts another schema first reads that schema's table for every
+/// reader, whatever the reader's own path holds.
+#[tokio::test]
+async fn a_policy_binds_the_schema_its_path_gave_it() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT USAGE ON SCHEMA app TO alice",
+        "CREATE TABLE app.allow (who TEXT)",
+        "INSERT INTO app.allow VALUES ('alice')",
+        "CREATE TABLE allow (who TEXT)",
+        "INSERT INTO allow VALUES ('nobody')",
+        "CREATE TABLE app.doc (id INT)",
+        "INSERT INTO app.doc VALUES (1)",
+        "GRANT SELECT ON app.doc, app.allow, allow TO alice",
+        "ALTER TABLE app.doc ENABLE ROW LEVEL SECURITY",
+        "SET search_path = app, public",
+        "CREATE POLICY d ON doc FOR SELECT USING (current_user IN (SELECT who FROM allow))",
+        "RESET search_path",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(one(&mut db.alice, "SELECT id FROM app.doc").await, "1");
+    ok(&mut db.alice, "SET search_path = public, app").await;
+    assert_eq!(one(&mut db.alice, "SELECT id FROM app.doc").await, "1");
+}
+
 /// A SQL function a view calls resolves its body's names where it is called, as a body parsed at
 /// each call does; the arguments the view passes it are the view's own text, bound with it.
 #[tokio::test]
