@@ -285,3 +285,21 @@ async fn ctes_computed_before_the_query_run_in_the_order_they_are_declared() {
         "50,50"
     );
 }
+
+/// A recursion that makes no progress toward a base case is refused once its result passes the
+/// work memory (`53200`), long before the round backstop, and the session goes on.
+#[tokio::test]
+async fn a_recursion_that_never_ends_is_refused_at_the_work_memory() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE users (id INT)").await;
+    ok(root, "INSERT INTO users VALUES (1), (2), (3)").await;
+    ok(root, "SET work_mem = '1MB'").await;
+    wire_session::refused(
+        root,
+        "WITH RECURSIVE r AS (SELECT id FROM users UNION ALL SELECT id FROM r) SELECT count(*) FROM r",
+        "53200",
+    )
+    .await;
+    assert_eq!(one(root, "SELECT 1").await, "1");
+}

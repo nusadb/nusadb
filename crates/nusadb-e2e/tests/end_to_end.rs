@@ -7531,13 +7531,9 @@ fn non_recursive_cte_as_from_base() {
         ]
     );
 
-    // A non-terminating recursion (no progress toward a base case) is caught by the depth guard
-    // rather than looping forever.
-    assert!(run_try(
-        &engine,
-        "WITH RECURSIVE r AS (SELECT id FROM users UNION ALL SELECT id FROM r) SELECT id FROM r",
-    )
-    .is_err());
+    // A recursion that makes no progress toward a base case is refused rather than looping
+    // forever: see `a_recursion_that_never_ends_is_refused_at_the_work_memory` (cte_read_counts),
+    // which bounds it with a work memory instead of letting it run to the round backstop.
 }
 
 #[test]
