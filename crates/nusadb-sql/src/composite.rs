@@ -84,17 +84,41 @@ impl CompositeVal {
     /// Canonical text form: `(f1,f2,…)`, with a `NULL` field written as nothing.
     #[must_use]
     pub fn format(&self) -> String {
-        let mut out = String::from("(");
+        let mut out = String::with_capacity(self.text_len());
+        out.push('(');
         for (i, f) in self.fields.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            if !matches!(f, ast::Value::Null) {
-                out.push_str(&quote_field(&crate::display::value_text(f)));
+            match f {
+                ast::Value::Null => {},
+                ast::Value::Text(s) => push_field(&mut out, s),
+                other => push_field(&mut out, &crate::display::value_text(other)),
             }
         }
         out.push(')');
         out
+    }
+
+    /// [`format`](Self::format), or `None` when the text would be longer than `max` bytes: its
+    /// length is worked out before any of it is made. Each nesting level quotes the level inside
+    /// it, which can double its length, so a value built by nesting itself grows quickly.
+    #[must_use]
+    pub fn format_within(&self, max: usize) -> Option<String> {
+        (self.text_len() <= max).then(|| self.format())
+    }
+
+    /// The length of the canonical text form, in bytes.
+    fn text_len(&self) -> usize {
+        let fields = self.fields.iter().map(|f| match f {
+            ast::Value::Null => 0,
+            ast::Value::Text(s) => field_len(s),
+            other => field_len(&crate::display::value_text(other)),
+        });
+        fields.fold(
+            self.fields.len().saturating_sub(1) + 2,
+            usize::saturating_add,
+        )
     }
 
     /// Order two composites field by field.
@@ -150,17 +174,33 @@ impl CompositeVal {
     }
 }
 
-/// Quote a rendered field if any of its characters would otherwise be read as composite
-/// punctuation, doubling `"` and `\` inside. An empty field must be quoted — bare emptiness is how
-/// the text form spells `NULL`.
-fn quote_field(s: &str) -> String {
-    let needs_quotes = s.is_empty()
+/// The largest size limit of one value a statement makes (1 GiB); the server may set a smaller
+/// one.
+pub const MAX_TEXT: usize = (1 << 30) - 1;
+
+/// Whether a field's text is written quoted: when any of its characters would otherwise be read as
+/// composite punctuation, and when it is empty (bare emptiness is how the text form spells `NULL`).
+fn needs_quotes(s: &str) -> bool {
+    s.is_empty()
         || s.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '(' | ')' | ','));
-    if !needs_quotes {
-        return s.to_owned();
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '(' | ')' | ','))
+}
+
+/// The length of a field's text as [`push_field`] writes it.
+fn field_len(s: &str) -> usize {
+    if needs_quotes(s) {
+        s.len() + 2 + s.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
+    } else {
+        s.len()
     }
-    let mut out = String::with_capacity(s.len() + 2);
+}
+
+/// Append a field's text, quoted when it needs to be, with `"` and `\` doubled inside.
+fn push_field(out: &mut String, s: &str) {
+    if !needs_quotes(s) {
+        out.push_str(s);
+        return;
+    }
     out.push('"');
     for c in s.chars() {
         if c == '"' || c == '\\' {
@@ -169,7 +209,6 @@ fn quote_field(s: &str) -> String {
         out.push(c);
     }
     out.push('"');
-    out
 }
 
 /// Parse the canonical text form of a composite whose fields have the given types.
@@ -310,6 +349,32 @@ mod tests {
         FieldType::Scalar(ColumnType::Int),
         FieldType::Scalar(ColumnType::Text),
     ];
+
+    #[test]
+    fn a_nested_value_is_measured_before_it_is_made() {
+        // Each level quotes the one inside it, doubling its quotes: the length grows by about two
+        // each level, and the limit refuses the first level past it without making it.
+        let mut text = CompositeVal::new(vec![ast::Value::Int(1)]).format();
+        let mut levels = 0;
+        loop {
+            let nested = CompositeVal::new(vec![ast::Value::Text(text.clone())]);
+            let Some(next) = nested.format_within(4096) else {
+                assert!(nested.text_len() > 4096);
+                break;
+            };
+            assert_eq!(next.len(), nested.text_len());
+            assert!(next.len() > text.len());
+            text = next;
+            levels += 1;
+        }
+        assert!((5..20).contains(&levels), "{levels}");
+        assert_eq!(
+            CompositeVal::new(vec![ast::Value::Text(text)])
+                .format_within(usize::MAX)
+                .map(|t| t.len() > 4096),
+            Some(true)
+        );
+    }
 
     #[test]
     fn format_writes_null_as_nothing_and_quotes_what_needs_it() {

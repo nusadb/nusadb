@@ -207,6 +207,7 @@ use ops::*;
 use scan::*;
 pub use temp_leftovers::{DeadTemporarySchemas, purge_dead_temporary_schemas};
 
+pub use eval::set_max_value_bytes;
 pub use function::lookup_function_definition;
 pub use ops::{
     maintenance_work_mem, parse_work_mem, set_maintenance_work_mem, set_work_mem, work_mem,

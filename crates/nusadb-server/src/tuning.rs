@@ -47,6 +47,8 @@ pub(crate) struct DerivedKnobs {
     pub(crate) statement_share: usize,
     /// What the buffering stages of every running statement may hold together.
     pub(crate) server_share: usize,
+    /// The size limit of one value a statement makes.
+    pub(crate) max_value_bytes: usize,
     /// Default per-transaction uncommitted-write ceiling (`--max-txn-write-bytes`): a single
     /// transaction whose buffered writes exceed this is failed loudly instead of growing the
     /// process until the host OOM-kills every client. Derived as 25% of the budget, floored at
@@ -109,6 +111,9 @@ const COPY_MAX_CEILING: usize = 1 << 30; // 1 GiB
 /// Floor for the derived single-`COPY` buffer cap: below this a routine bulk load would be split
 /// needlessly, so a small budget clamps up to here rather than throttling normal loads.
 const COPY_MAX_FLOOR: usize = 64 << 20; // 64 MiB
+/// The size limit of one value is at least this, and at most 1 GiB.
+const MAX_VALUE_FLOOR: usize = 64 << 20;
+const MAX_VALUE_CEILING: usize = (1 << 30) - 1;
 
 /// Derive the memory knobs from `budget` (bytes) and the configured `max_connections`.
 ///
@@ -123,6 +128,9 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     let work_mem = (budget / 10).max(WORK_MEM_FLOOR);
     let statement_share = work_mem;
     let server_share = (budget / 100 * 40).max(statement_share);
+    // One value a statement makes is held with a copy or two while it is made and passed on, so an
+    // eighth of the budget leaves room for them; at most 1 GiB, at least 64 MiB.
+    let max_value_bytes = (budget / 8).clamp(MAX_VALUE_FLOOR, MAX_VALUE_CEILING);
     // The per-transaction write ceiling is a flat 25% of the budget (not divided per connection —
     // it bounds any *one* transaction), floored so a small budget does not reject normal work.
     let max_txn_write_bytes = (budget / 100 * 25).max(TXN_WRITE_FLOOR);
@@ -146,6 +154,7 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
         work_mem,
         statement_share,
         server_share,
+        max_value_bytes,
         max_txn_write_bytes,
         max_resident_bytes,
         max_copy_bytes,
@@ -443,6 +452,13 @@ mod tests {
 
     /// The connection count does not change what a stage gets: the server share bounds the
     /// statements together.
+    #[test]
+    fn the_value_limit_is_an_eighth_of_the_budget_up_to_1_gib() {
+        assert_eq!(derive(2 << 30, 25).max_value_bytes, 256 << 20);
+        assert_eq!(derive(24usize << 30, 25).max_value_bytes, MAX_VALUE_CEILING);
+        assert_eq!(derive(128 << 20, 25).max_value_bytes, MAX_VALUE_FLOOR);
+    }
+
     #[test]
     fn the_connection_count_does_not_divide_the_work_memory() {
         assert_eq!(derive(24usize << 30, 25), derive(24usize << 30, 400));

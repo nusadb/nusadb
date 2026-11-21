@@ -265,6 +265,9 @@ hash joins holds its build sides together within the share and spills the ones p
 files of every running statement together hold at most `--max-spill-bytes`, so a statement whose
 spill keeps growing is refused with `53400`, and its files deleted, while the disk still has room
 for the data directory. A spill file the disk has no room for fails the statement with `53100`.
+One value a statement makes (text by `||`, `concat`, `repeat`, `lpad` or `rpad`, a byte string by
+`||`, a row value) is at most an eighth of the budget, between 64 MiB and 1 GiB (1 GiB without a
+budget): a value that would be larger is refused with `54000` before it is made.
 
 ### CPU compatibility
 

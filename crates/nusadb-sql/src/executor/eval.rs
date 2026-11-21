@@ -449,7 +449,11 @@ fn eval_composite(op: &CompositeExpr, row: &Row) -> Result<ast::Value, Error> {
                             let nested = crate::composite::field_types(nested);
                             let parsed = crate::composite::parse(&text, &nested)
                                 .ok_or_else(|| malformed_composite(&text))?;
-                            ast::Value::Text(parsed.format())
+                            ast::Value::Text(
+                                parsed
+                                    .format_within(max_value_bytes())
+                                    .ok_or_else(composite_too_long)?,
+                            )
                         },
                         other => {
                             return Err(malformed_composite(&crate::display::value_text(&other)));
@@ -458,7 +462,11 @@ fn eval_composite(op: &CompositeExpr, row: &Row) -> Result<ast::Value, Error> {
                     None => cast_value(value, want.column_type())?,
                 });
             }
-            Ok(ast::Value::Text(CompositeVal::new(values).format()))
+            Ok(ast::Value::Text(
+                CompositeVal::new(values)
+                    .format_within(max_value_bytes())
+                    .ok_or_else(composite_too_long)?,
+            ))
         },
         // `'(a,b)'::T` — parse the text form against the field types, then re-emit the canonical
         // form. A `NULL` whole value passes through; a malformed literal is a loud error.
@@ -526,6 +534,60 @@ fn eval_composite(op: &CompositeExpr, row: &Row) -> Result<ast::Value, Error> {
 }
 
 /// A loud error for a malformed composite text form the executor could not parse.
+/// The size limit of one value a statement makes, in bytes (at most
+/// [`crate::composite::MAX_TEXT`]).
+static MAX_VALUE_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(crate::composite::MAX_TEXT);
+
+/// Set the size limit of one value a statement makes (`0`, or more than 1 GiB, sets 1 GiB): text,
+/// a byte string or a row value past it is refused with `54000` before it is made.
+pub fn set_max_value_bytes(bytes: usize) {
+    let bytes = if bytes == 0 {
+        crate::composite::MAX_TEXT
+    } else {
+        bytes.min(crate::composite::MAX_TEXT)
+    };
+    MAX_VALUE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The size limit of one value a statement makes.
+fn max_value_bytes() -> usize {
+    MAX_VALUE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refuse a value of `bytes` bytes a statement is about to make when it would pass the size limit
+/// of one value; checked before the value is made.
+fn within_value_limit(bytes: usize) -> Result<(), Error> {
+    let max = max_value_bytes();
+    if bytes > max {
+        return Err(Error::Coded {
+            message: format!("the value would exceed the maximum size of {max} bytes"),
+            sqlstate: "54000",
+        });
+    }
+    Ok(())
+}
+
+/// The bytes of the text or byte string a `||` operand contributes (other operands are small).
+const fn concat_operand_len(value: &ast::Value) -> usize {
+    match value {
+        ast::Value::Text(s) => s.len(),
+        ast::Value::Bytes(b) => b.len(),
+        _ => 0,
+    }
+}
+
+/// A row value whose text would pass the size limit of one value.
+fn composite_too_long() -> Error {
+    Error::Coded {
+        message: format!(
+            "row value exceeds the maximum size of {} bytes",
+            max_value_bytes()
+        ),
+        sqlstate: "54000",
+    }
+}
+
 fn malformed_composite(text: &str) -> Error {
     Error::InvalidParameterValue(format!("malformed composite value {text:?}"))
 }
@@ -823,10 +885,22 @@ fn eval_scalar_function(
         },
         (F::Replace, [Text(s), Text(from), Text(to)]) => Text(replace(s, from, to)),
         (F::Position, [Text(sub), Text(hay)]) => Int(position(sub, hay)),
-        (F::Lpad, [Text(s), Int(len)]) => Text(pad(s, *len, " ", PadSide::Left)),
-        (F::Lpad, [Text(s), Int(len), Text(fill)]) => Text(pad(s, *len, fill, PadSide::Left)),
-        (F::Rpad, [Text(s), Int(len)]) => Text(pad(s, *len, " ", PadSide::Right)),
-        (F::Rpad, [Text(s), Int(len), Text(fill)]) => Text(pad(s, *len, fill, PadSide::Right)),
+        (F::Lpad, [Text(s), Int(len)]) => {
+            within_value_limit(padded_len(s, *len, " "))?;
+            Text(pad(s, *len, " ", PadSide::Left))
+        },
+        (F::Lpad, [Text(s), Int(len), Text(fill)]) => {
+            within_value_limit(padded_len(s, *len, fill))?;
+            Text(pad(s, *len, fill, PadSide::Left))
+        },
+        (F::Rpad, [Text(s), Int(len)]) => {
+            within_value_limit(padded_len(s, *len, " "))?;
+            Text(pad(s, *len, " ", PadSide::Right))
+        },
+        (F::Rpad, [Text(s), Int(len), Text(fill)]) => {
+            within_value_limit(padded_len(s, *len, fill))?;
+            Text(pad(s, *len, fill, PadSide::Right))
+        },
         (F::LTrim, [Text(s)]) => Text(trim(s, None, TrimSide::Left)),
         (F::LTrim, [Text(s), Text(set)]) => Text(trim(s, Some(set), TrimSide::Left)),
         (F::RTrim, [Text(s)]) => Text(trim(s, None, TrimSide::Right)),
@@ -855,7 +929,11 @@ fn eval_scalar_function(
                 .map_or(ast::Value::Null, |c| Text(c.to_string()))
         },
         (F::Initcap, [Text(s)]) => Text(initcap(s)),
-        (F::Repeat, [Text(s), Int(n)]) => Text(s.repeat(usize::try_from(*n).unwrap_or(0))),
+        (F::Repeat, [Text(s), Int(n)]) => {
+            let n = usize::try_from(*n).unwrap_or(0);
+            within_value_limit(s.len().saturating_mul(n))?;
+            Text(s.repeat(n))
+        },
         // STRPOS(s, sub) is POSITION(sub IN s) with the haystack-first argument order.
         (F::Strpos, [Text(haystack), Text(needle)]) => Int(position(needle, haystack)),
         (F::Translate, [Text(s), Text(from), Text(to)]) => Text(translate(s, from, to)),
@@ -2899,7 +2977,11 @@ fn eval_concat(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     for arg in args {
         match eval(arg, row)? {
             ast::Value::Null => {},
-            value => out.push_str(&text_output(value)?),
+            value => {
+                let text = text_output(value)?;
+                within_value_limit(out.len().saturating_add(text.len()))?;
+                out.push_str(&text);
+            },
         }
     }
     Ok(ast::Value::Text(out))
@@ -4495,6 +4577,13 @@ fn position(sub: &str, hay: &str) -> i64 {
 /// Pad (or truncate) `s` to `target_len` characters using `fill`. A non-positive length yields the
 /// empty string; an input at least as long as the target is truncated to its first `target_len`
 /// characters; an empty `fill` cannot extend a short input, so it is returned unchanged.
+/// At most how many bytes [`pad`] makes: the text kept, and padding of the widest fill character.
+fn padded_len(s: &str, target_len: i64, fill: &str) -> usize {
+    let target = usize::try_from(target_len).unwrap_or(0);
+    let widest = fill.chars().map(char::len_utf8).max().unwrap_or(0);
+    s.len().saturating_add(target.saturating_mul(widest))
+}
+
 fn pad(s: &str, target_len: i64, fill: &str, side: PadSide) -> String {
     let target = usize::try_from(target_len).unwrap_or(0);
     let chars: Vec<char> = s.chars().collect();
@@ -6206,6 +6295,7 @@ fn apply_binary(
             // Array `||` over multidimensional operands could build a ragged result the metadata
             // functions assume is rectangular; reject it loudly (string `||` is unaffected).
             reject_multidim_operand(left, right, "array concatenation `||`")?;
+            within_value_limit(concat_operand_len(left).saturating_add(concat_operand_len(right)))?;
             apply_concat(left, right)
         },
         Op::JsonContains | Op::JsonContainedBy => {
@@ -8731,6 +8821,28 @@ mod tests {
         assert_eq!(pos("cd", "abcde"), Value::Int(3));
         assert_eq!(pos("zz", "abcde"), Value::Int(0));
         assert_eq!(pos("", "abc"), Value::Int(1)); // empty needle matches at 1
+    }
+
+    /// A value past the size limit of one value is refused before it is made: nothing of the
+    /// requested size is allocated here.
+    #[test]
+    fn a_value_past_the_size_limit_is_refused_before_it_is_made() {
+        let refused = |func, args| {
+            let err = eval(&scalar(func, args, ColumnType::Text), &vec![]).unwrap_err();
+            assert_eq!(err.sqlstate(), "54000", "{err}");
+        };
+        refused(ScalarFunc::Repeat, vec![txt("ab"), lit_int(600_000_000)]);
+        refused(ScalarFunc::Lpad, vec![txt("x"), lit_int(2_000_000_000)]);
+        refused(
+            ScalarFunc::Rpad,
+            vec![txt("x"), lit_int(600_000_000), txt("\u{e9}\u{e9}")],
+        );
+        assert!(super::within_value_limit(crate::composite::MAX_TEXT).is_ok());
+        assert!(super::within_value_limit(crate::composite::MAX_TEXT + 1).is_err());
+        assert_eq!(
+            run_text(ScalarFunc::Repeat, vec![txt("ab"), lit_int(3)]),
+            Value::Text("ababab".to_owned())
+        );
     }
 
     #[test]

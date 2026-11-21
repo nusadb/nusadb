@@ -17,8 +17,8 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze,
-    held_by_statements, parse, plan, set_memory_shares, set_spill_config, set_spill_limit,
-    spilled_bytes,
+    held_by_statements, parse, plan, set_max_value_bytes, set_memory_shares, set_spill_config,
+    set_spill_limit, spilled_bytes,
 };
 
 struct Cat<'a>(&'a dyn StorageEngine);
@@ -125,6 +125,31 @@ fn stages_spill_past_the_statement_and_the_server_share() {
     }
     assert_eq!(spilled_bytes(), 0);
     set_spill_limit(0);
+
+    // A value past the size limit of one value is refused with 54000, however it is made: a row
+    // value nesting itself, text doubling itself, a repeat, a pad.
+    set_max_value_bytes(1 << 20);
+    for query in [
+        "WITH RECURSIVE r(n, x) AS (SELECT 1, ROW(1) UNION ALL SELECT n + 1, ROW(x) FROM r \
+         WHERE n < 100) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, s) AS (SELECT 1, 'x'::text UNION ALL SELECT n + 1, s || s FROM r \
+         WHERE n < 100) SELECT max(n) FROM r",
+        "SELECT length(repeat('ab', 600000))",
+        "SELECT length(lpad('x', 2000000))",
+        "SELECT length(concat(repeat('a', 600000), repeat('b', 600000)))",
+    ] {
+        let refused = rows(engine, query).expect_err(query);
+        assert_eq!(refused.sqlstate(), "54000", "{query}: {refused}");
+    }
+    assert_eq!(
+        rows(engine, "SELECT length(repeat('ab', 400000))").unwrap(),
+        vec![vec![nusadb_sql::ast::Value::Int(800_000)]]
+    );
+    set_max_value_bytes(0);
+    assert_eq!(
+        rows(engine, "SELECT length(repeat('ab', 600000))").unwrap(),
+        vec![vec![nusadb_sql::ast::Value::Int(1_200_000)]]
+    );
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
 }

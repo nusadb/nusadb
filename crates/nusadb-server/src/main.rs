@@ -856,6 +856,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     let statement_share = knobs.statement_share.max(work_mem);
     let server_share = knobs.server_share.max(statement_share);
     nusadb_sql::set_memory_shares(statement_share, server_share);
+    nusadb_sql::set_max_value_bytes(knobs.max_value_bytes);
     let mut max_spill_bytes = 0;
     if let Some(dir) = prepare_spill_dir(args)? {
         sweep_stale_spill_files(dir.to_string_lossy().as_ref());
@@ -892,6 +893,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         work_mem,
         statement_share,
         server_share,
+        max_value_bytes = knobs.max_value_bytes,
         max_spill_bytes,
         max_txn_write_bytes,
         max_resident_bytes,
