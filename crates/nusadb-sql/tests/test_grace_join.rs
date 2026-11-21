@@ -16,9 +16,34 @@
 use nusadb_btree::BtreeEngine;
 use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
-    Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze, parse, plan,
-    set_spill_config, set_work_mem,
+    Catalog, Error, ExecutionResult, IndexInfo, Row, RowSink, Session, SpillConfig, analyze, parse,
+    plan, set_spill_config, set_work_mem,
 };
+
+/// Collects the rows a streamed statement passes on.
+#[derive(Default)]
+struct Collect(Vec<Row>);
+impl RowSink for Collect {
+    fn columns(&mut self, _columns: &[String]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn row(&mut self, row: &[nusadb_sql::ast::Value]) -> Result<(), Error> {
+        self.0.push(row.to_vec());
+        Ok(())
+    }
+}
+
+/// The rows of `sql` through the streamed path, as a sorted multiset.
+fn streamed(engine: &dyn StorageEngine, sql: &str) -> Vec<Row> {
+    let mut sink = Collect::default();
+    let logical = analyze(parse(sql).unwrap(), &Cat(engine)).unwrap();
+    Session::new(engine)
+        .execute_streaming(plan(logical), &mut sink)
+        .unwrap();
+    let mut rows = sink.0;
+    rows.sort_by_key(|r| format!("{r:?}"));
+    rows
+}
 
 /// The spill configuration and work memory are process-wide, so each test here holds this lock
 /// for its whole run; otherwise one test could reset them in the middle of the other.
@@ -143,6 +168,11 @@ fn grace_join_matches_in_memory_for_every_kind_then_resets() {
             rows(engine, &mut session, &sql),
             baseline,
             "{kind}: grace join (partitioned to disk) must match in-memory"
+        );
+        assert_eq!(
+            streamed(engine, &sql),
+            baseline,
+            "{kind}: streamed grace join (partitioned to disk) must match in-memory"
         );
     }
 

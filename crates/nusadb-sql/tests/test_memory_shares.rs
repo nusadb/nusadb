@@ -145,14 +145,14 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         "WITH RECURSIVE r(n, x) AS (SELECT 1, ROW(1) UNION ALL SELECT n + 1, ROW(x) FROM r \
          WHERE n < 100) SELECT max(n) FROM r",
         "WITH RECURSIVE r(n, s) AS (SELECT 1, 'x'::text UNION ALL SELECT n + 1, s || s FROM r \
-         WHERE n < 100) SELECT max(n) FROM r",
+         WHERE n < 24) SELECT max(n) FROM r",
         "SELECT length(repeat('ab', 600000))",
         "SELECT length(lpad('x', 2000000))",
         "SELECT length(concat(repeat('a', 600000), repeat('b', 600000)))",
         "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
-         jsonb_build_array(j, j) FROM r WHERE n < 100) SELECT max(n) FROM r",
+         jsonb_build_array(j, j) FROM r WHERE n < 22) SELECT max(n) FROM r",
         "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
-         jsonb_build_object('a', j, 'b', j) FROM r WHERE n < 100) SELECT max(n) FROM r",
+         jsonb_build_object('a', j, 'b', j) FROM r WHERE n < 20) SELECT max(n) FROM r",
     ] {
         let refused = rows(engine, query).expect_err(query);
         assert_eq!(refused.sqlstate(), "54000", "{query}: {refused}");

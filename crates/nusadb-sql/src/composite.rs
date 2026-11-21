@@ -355,19 +355,19 @@ mod tests {
         // Each level quotes the one inside it, doubling its quotes: the length grows by about two
         // each level, and the limit refuses the first level past it without making it.
         let mut text = CompositeVal::new(vec![ast::Value::Int(1)]).format();
-        let mut levels = 0;
-        loop {
+        let mut levels = None;
+        for level in 0..20 {
             let nested = CompositeVal::new(vec![ast::Value::Text(text.clone())]);
             let Some(next) = nested.format_within(4096) else {
                 assert!(nested.text_len() > 4096);
+                levels = Some(level);
                 break;
             };
             assert_eq!(next.len(), nested.text_len());
             assert!(next.len() > text.len());
             text = next;
-            levels += 1;
         }
-        assert!((5..20).contains(&levels), "{levels}");
+        assert!(levels.is_some_and(|l| (5..20).contains(&l)), "{levels:?}");
         assert_eq!(
             CompositeVal::new(vec![ast::Value::Text(text)])
                 .format_within(usize::MAX)

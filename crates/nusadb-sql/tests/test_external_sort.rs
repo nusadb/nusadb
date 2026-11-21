@@ -16,9 +16,30 @@
 use nusadb_btree::BtreeEngine;
 use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
-    Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze, parse, plan,
-    set_spill_config,
+    Catalog, Error, ExecutionResult, IndexInfo, Row, RowSink, Session, SpillConfig, analyze, parse,
+    plan, set_spill_config,
 };
+
+/// Collects the rows a streamed statement passes on, in order.
+#[derive(Default)]
+struct Collect(Vec<Row>);
+impl RowSink for Collect {
+    fn columns(&mut self, _columns: &[String]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn row(&mut self, row: &[nusadb_sql::ast::Value]) -> Result<(), Error> {
+        self.0.push(row.to_vec());
+        Ok(())
+    }
+}
+
+/// The rows of `sql` through the streamed path, which spills, in the order it passes them on.
+fn streamed(engine: &dyn StorageEngine, sql: &str) -> Result<Vec<Row>, Error> {
+    let mut sink = Collect::default();
+    let logical = analyze(parse(sql)?, &Cat(engine))?;
+    Session::new(engine).execute_streaming(plan(logical), &mut sink)?;
+    Ok(sink.0)
+}
 
 struct Cat<'a>(&'a dyn StorageEngine);
 impl Catalog for Cat<'_> {
@@ -131,14 +152,13 @@ fn a_sort_of_thousands_of_runs_merges_them_in_levels() {
         dir: dir.clone(),
         threshold_bytes: 64,
     }));
-    let spilled = ordered(engine, &mut session, sql);
+    let spilled = streamed(engine, sql).unwrap();
     // The rows go to disk: with nowhere to put them the sort fails.
     set_spill_config(Some(SpillConfig {
         dir: dir.join("missing"),
         threshold_bytes: 64,
     }));
-    let logical = analyze(parse(sql).unwrap(), &Cat(engine)).unwrap();
-    assert!(Session::new(engine).execute(plan(logical)).is_err());
+    assert!(streamed(engine, sql).is_err());
     set_spill_config(None);
     assert_eq!(spilled, baseline);
     assert_eq!(
