@@ -2105,15 +2105,19 @@ pub(crate) fn fold_value(
                 .as_mut()
                 .map_or(Ok(()), |deferred| deferred.push(&value));
         }
-        if seen_distinct(acc, &value) {
-            return Ok(());
-        }
-        // The value, its slot in a bucket, and the bucket's entry in the map.
-        let bytes = super::ops::value_bytes(&value) + DISTINCT_ENTRY_BYTES;
+        // One look in the map, whether the value is new or not.
         let bucket = acc
             .distinct_seen
             .entry(distinct_hash(&value))
             .or_insert_with(|| Vec::with_capacity(1));
+        if bucket
+            .iter()
+            .any(|seen| eval::compare(seen, &value) == std::cmp::Ordering::Equal)
+        {
+            return Ok(());
+        }
+        // The value, its slot in a bucket, and the bucket's entry in the map.
+        let bytes = super::ops::value_bytes(&value) + DISTINCT_ENTRY_BYTES;
         bucket.push(value.clone());
         acc.distinct_bytes = acc.distinct_bytes.saturating_add(bytes);
         // The folded values and the buffer of the ones deferred share the work memory.
