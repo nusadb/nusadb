@@ -919,18 +919,18 @@ fn apply_spill_limit(args: &Args, dir: &std::path::Path) -> u64 {
     limit
 }
 
-/// On Linux with the C library's allocator, keep at most four allocation arenas and give large
-/// blocks back as soon as they are freed. By default it makes one arena per thread up to eight per
-/// core, keeps what each one freed, and raises the size from which a block is mapped on its own as
-/// large blocks come and go, so many sessions running large statements at once keep far more
-/// memory than they hold. (A build with mimalloc does not need this.)
+/// On Linux with the C library's allocator, keep at most four allocation arenas. By default it makes
+/// one arena per thread, up to eight per core, and each keeps what it freed, so many sessions
+/// running large statements at once keep far more memory than they hold. The size from which a
+/// block is mapped on its own is left to the allocator: fixing it low would map, and then unmap,
+/// every block a growing hash table or sort buffer takes. (A build with mimalloc does not need
+/// this.)
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
 fn limit_system_allocator_arenas() {
     // SAFETY: `mallopt` only sets allocator parameters; it is called once, before any thread other
     // than this one exists.
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 4);
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
     }
 }
 
