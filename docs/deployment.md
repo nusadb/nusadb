@@ -273,8 +273,9 @@ hash joins holds its build sides together within the share and spills the ones p
 files of every running statement together hold at most `--max-spill-bytes`, so a statement whose
 spill keeps growing is refused with `53400`, and its files deleted, while the disk still has room
 for the data directory. A spill file the disk has no room for fails the statement with `53100`.
-One value a statement makes (text by `||`, `concat`, `repeat`, `lpad` or `rpad`, a byte string by
-`||`, a row value, a JSON document by `json_build_array` or `json_build_object`) is at most a
+One value a statement makes (text by `||`, `concat`, `repeat`, `lpad` or `rpad`, a byte string, an
+array or a JSON document by `||`, an array by `array_cat`, a row value, a JSON document by
+`json_build_array` or `json_build_object`) is at most a
 quarter of the budget, between 64 MiB and 1 GiB (1 GiB without a budget): 128 MiB with a 512 MiB
 budget, 256 MiB with 1 GiB, 512 MiB with 2 GiB, 1 GiB from 4 GiB. A value that would be larger is
 refused with `54000` before it is made. The values other functions build (an array or a document

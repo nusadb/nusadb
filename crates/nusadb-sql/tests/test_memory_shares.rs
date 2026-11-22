@@ -139,34 +139,7 @@ fn stages_spill_past_the_statement_and_the_server_share() {
     spill_limit_holds_at_what_the_files_hold(engine, expected.first().unwrap());
     set_spill_limit(0);
 
-    // A value past the size limit of one value is refused with 54000, however it is made: a row
-    // value nesting itself, text doubling itself, a repeat, a pad.
-    set_max_value_bytes(1 << 20);
-    for query in [
-        "WITH RECURSIVE r(n, x) AS (SELECT 1, ROW(1) UNION ALL SELECT n + 1, ROW(x) FROM r \
-         WHERE n < 100) SELECT max(n) FROM r",
-        "WITH RECURSIVE r(n, s) AS (SELECT 1, 'x'::text UNION ALL SELECT n + 1, s || s FROM r \
-         WHERE n < 24) SELECT max(n) FROM r",
-        "SELECT length(repeat('ab', 600000))",
-        "SELECT length(lpad('x', 2000000))",
-        "SELECT length(concat(repeat('a', 600000), repeat('b', 600000)))",
-        "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
-         jsonb_build_array(j, j) FROM r WHERE n < 22) SELECT max(n) FROM r",
-        "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
-         jsonb_build_object('a', j, 'b', j) FROM r WHERE n < 20) SELECT max(n) FROM r",
-    ] {
-        let refused = rows(engine, query).expect_err(query);
-        assert_eq!(refused.sqlstate(), "54000", "{query}: {refused}");
-    }
-    assert_eq!(
-        rows(engine, "SELECT length(repeat('ab', 400000))").unwrap(),
-        vec![vec![nusadb_sql::ast::Value::Int(800_000)]]
-    );
-    set_max_value_bytes(0);
-    assert_eq!(
-        rows(engine, "SELECT length(repeat('ab', 600000))").unwrap(),
-        vec![vec![nusadb_sql::ast::Value::Int(1_200_000)]]
-    );
+    values_past_the_size_limit_are_refused(engine);
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -198,4 +171,41 @@ fn spill_limit_holds_at_what_the_files_hold(engine: &dyn StorageEngine, expected
     let refused = rows(engine, sort).expect_err(sort);
     assert_eq!(refused.sqlstate(), "53400", "{sort}: {refused}");
     assert_eq!(spilled_bytes(), 0);
+}
+
+/// A value past the size limit of one value is refused with 54000, however it is made: a row value
+/// nesting itself, text, an array or a document doubling itself, a repeat, a pad.
+fn values_past_the_size_limit_are_refused(engine: &dyn StorageEngine) {
+    set_max_value_bytes(1 << 20);
+    for query in [
+        "WITH RECURSIVE r(n, x) AS (SELECT 1, ROW(1) UNION ALL SELECT n + 1, ROW(x) FROM r \
+         WHERE n < 100) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, s) AS (SELECT 1, 'x'::text UNION ALL SELECT n + 1, s || s FROM r \
+         WHERE n < 24) SELECT max(n) FROM r",
+        "SELECT length(repeat('ab', 600000))",
+        "SELECT length(lpad('x', 2000000))",
+        "SELECT length(concat(repeat('a', 600000), repeat('b', 600000)))",
+        "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
+         jsonb_build_array(j, j) FROM r WHERE n < 22) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, j) AS (SELECT 1, '1'::jsonb UNION ALL SELECT n + 1, \
+         jsonb_build_object('a', j, 'b', j) FROM r WHERE n < 20) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, a) AS (SELECT 1, ARRAY[1] UNION ALL SELECT n + 1, a || a FROM r \
+         WHERE n < 30) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, a) AS (SELECT 1, ARRAY[1] UNION ALL SELECT n + 1, array_cat(a, a) \
+         FROM r WHERE n < 30) SELECT max(n) FROM r",
+        "WITH RECURSIVE r(n, j) AS (SELECT 1, '[1]'::jsonb UNION ALL SELECT n + 1, j || j FROM r \
+         WHERE n < 30) SELECT max(n) FROM r",
+    ] {
+        let refused = rows(engine, query).expect_err(query);
+        assert_eq!(refused.sqlstate(), "54000", "{query}: {refused}");
+    }
+    assert_eq!(
+        rows(engine, "SELECT length(repeat('ab', 400000))").unwrap(),
+        vec![vec![nusadb_sql::ast::Value::Int(800_000)]]
+    );
+    set_max_value_bytes(0);
+    assert_eq!(
+        rows(engine, "SELECT length(repeat('ab', 600000))").unwrap(),
+        vec![vec![nusadb_sql::ast::Value::Int(1_200_000)]]
+    );
 }

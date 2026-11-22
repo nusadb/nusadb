@@ -568,11 +568,13 @@ fn within_value_limit(bytes: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The bytes of the text or byte string a `||` operand contributes (other operands are small).
-const fn concat_operand_len(value: &ast::Value) -> usize {
+/// The bytes a `||` operand contributes to the value it makes: those of a text, a JSON document or
+/// a byte string, and what the elements of an array take (other operands are small).
+fn concat_operand_len(value: &ast::Value) -> usize {
     match value {
-        ast::Value::Text(s) => s.len(),
+        ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
         ast::Value::Bytes(b) => b.len(),
+        ast::Value::Array(_) => super::ops::value_bytes(value),
         _ => 0,
     }
 }
@@ -3353,6 +3355,9 @@ fn eval_array_mutate(
                 "array append/search is not supported on multidimensional arrays".to_owned(),
             ));
         }
+    }
+    if func == F::ArrayCat {
+        within_value_limit(concat_operand_len(&a).saturating_add(concat_operand_len(&b)))?;
     }
     // Decode an array operand into its element vector; a NULL array is an empty vector.
     let as_items = |v: ast::Value| match v {
