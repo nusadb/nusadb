@@ -139,6 +139,50 @@ async fn a_view_advances_the_sequence_it_was_made_over() {
     assert_eq!(one(root, "SELECT currval('public.sq')").await, "22");
 }
 
+/// A sequence name in double quotes is bound like one without: the view keeps drawing from the
+/// sequence the name meant when it was made, after another role creates one of that name in the
+/// default schema. A quoted part of a qualified name is the name between its quotes.
+#[tokio::test]
+async fn a_quoted_sequence_name_in_a_view_is_bound_like_a_bare_one() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT CREATE, USAGE ON SCHEMA public TO alice",
+        "GRANT USAGE ON SCHEMA app TO alice",
+        "CREATE SEQUENCE app.\"Sq\" START 100",
+        "CREATE SEQUENCE \"Pub\" START 10",
+        "SET search_path = app, public",
+        "CREATE VIEW public.vq AS SELECT nextval('\"Sq\"') AS v",
+        "CREATE VIEW public.vp AS SELECT nextval('\"Pub\"') AS v",
+        "RESET search_path",
+        "GRANT SELECT ON public.vq, public.vp TO alice",
+        "GRANT USAGE ON SEQUENCE app.\"Sq\", \"Pub\" TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT v FROM vq").await, "100");
+    assert_eq!(one(&mut db.root, "SELECT v FROM vp").await, "10");
+    ok(&mut db.alice, "CREATE SEQUENCE public.\"Sq\" START 777").await;
+    ok(
+        &mut db.alice,
+        "GRANT USAGE ON SEQUENCE public.\"Sq\" TO PUBLIC",
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, "SELECT v FROM vq").await, "101");
+    assert_eq!(one(&mut db.root, "SELECT v FROM vq").await, "102");
+    assert_eq!(one(&mut db.alice, "SELECT v FROM vp").await, "11");
+    for (sql, want) in [
+        ("SELECT nextval('app.\"Sq\"')", "103"),
+        ("SELECT nextval('\"app\".\"Sq\"')", "104"),
+        ("SELECT currval('\"app\".\"Sq\"')", "104"),
+        ("SELECT nextval('\"Sq\"')", "777"),
+        ("SELECT nextval('public.\"Sq\"')", "778"),
+    ] {
+        assert_eq!(one(&mut db.root, sql).await, want, "{sql}");
+    }
+    refused(&mut db.root, "SELECT nextval('app.\"Nope\"')", "42704").await;
+}
+
 /// The relations a row-level security policy reads are bound when the policy is made: a session
 /// that puts a table of the name ahead on its own search path does not change who the policy
 /// admits. A policy an earlier release made reads the default schema's relations.

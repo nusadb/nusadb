@@ -2414,6 +2414,48 @@ pub(crate) fn qualified_display(schema: &str, name: &str) -> String {
     }
 }
 
+/// The parts of a sequence name as the text of a `nextval` / `currval` / `setval` argument writes
+/// it, split at the dots outside double quotes: a bare part as written, a quoted part as the text
+/// between its quotes, with `""` read as one `"`. `None` when the text is no such name: an empty
+/// part, an unclosed quote, or anything but a dot after a closing quote.
+pub(crate) fn sequence_name_parts(text: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        let mut part = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' if chars.next_if_eq(&'"').is_some() => part.push('"'),
+                    '"' => break,
+                    c => part.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|&c| c != '.') {
+                if c == '"' {
+                    return None;
+                }
+                part.push(c);
+            }
+        }
+        if part.is_empty() {
+            return None;
+        }
+        parts.push(part);
+        match chars.next() {
+            None => return Some(parts),
+            Some('.') => {},
+            Some(_) => return None,
+        }
+    }
+}
+
+/// `name` as a quoted identifier: in double quotes, each `"` in it doubled.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// Split a [`qualified_display`] key back into `(schema, name)`: `app.t` → `(Some("app"), "t")`, a
 /// bare name → `(None, name)` (the default `public` schema). The inverse holds only for identifiers
 /// without a literal dot — the same trade-off every dotted catalog key in the engine makes.

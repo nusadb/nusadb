@@ -1059,7 +1059,9 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
 /// The sequence key a `nextval`/`currval`/`setval` argument names. `'"app.q"'` names the sequence
 /// whose own name is `app.q`, filed in the default schema under that key; `'app.q'` names sequence
 /// `q` of schema `app`, so a default-schema sequence whose name merely holds that dot is not it.
-/// An unqualified name, quoted or not, finds the session's own temporary sequence first.
+/// A part in double quotes is the name between them (`'app."Sq"'` and `'"app"."Sq"'` name
+/// sequence `Sq` of schema `app`). An unqualified name, quoted or not, finds the session's own
+/// temporary sequence first.
 fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
     // The session's own temporary sequence of `name` (a temporary `SERIAL` column's), as a bare
     // table name finds its temporary table.
@@ -1072,11 +1074,24 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         }
         Ok(None)
     };
-    if let Some(quoted) = text
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        && !quoted.contains('"')
-    {
+    let parts = if text.contains('"') {
+        crate::analyzer::sequence_name_parts(text)
+    } else {
+        None
+    };
+    if let Some([schema, name]) = parts.as_deref() {
+        let key = crate::analyzer::qualified_display(schema, name);
+        // That schema's sequence of that name, never another schema's of the same key.
+        if let Some(txn) = super::eval::exec_txn()
+            && !super::filed_key_is(engine, txn, super::object_schema::SEQUENCE, &key, schema)?
+        {
+            return Err(Error::ObjectNotFound(format!(
+                "sequence \"{text}\" does not exist"
+            )));
+        }
+        return Ok(key);
+    }
+    if let Some([quoted]) = parts.as_deref() {
         if let Some(key) = own_temporary(quoted)? {
             return Ok(key);
         }

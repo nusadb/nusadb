@@ -884,18 +884,35 @@ fn analyze_sequence_function(
 /// The sequence an unqualified name in a `nextval` / `currval` / `setval` literal means, as a
 /// stored definition binds it: under a definition whose names are bound, the literal is rewritten to
 /// name the schema it was bound to; while one is being made, the schema it resolves to now (the
-/// session's temporary sequence first, then the search path) is recorded. A quoted or qualified
-/// literal, and a name computed at run time, are left as they are.
+/// session's temporary sequence first, then the search path) is recorded. A name in double quotes
+/// is the same sequence name without them (`'"Sq"'` names `Sq`, as `'Sq'` does), bound the same
+/// way. A qualified literal, and a name computed at run time, are left as they are.
 fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
-    let TypedExprKind::Literal(ast::Value::Text(name)) = &mut arg.kind else {
+    let TypedExprKind::Literal(ast::Value::Text(text)) = &mut arg.kind else {
         return Ok(());
     };
-    if name.contains('"') || name.contains('.') {
+    let quoted = text.contains('"');
+    let name = if quoted {
+        match super::sequence_name_parts(text).as_deref() {
+            Some([name]) => name.clone(),
+            _ => return Ok(()),
+        }
+    } else if text.contains('.') {
         return Ok(());
-    }
-    if let Some(schema) = catalog.bound_sequence(name) {
-        super::note_binding(|names| names.bind_sequence(name, &schema));
-        *name = format!("{schema}.{name}");
+    } else {
+        text.clone()
+    };
+    if let Some(schema) = catalog.bound_sequence(&name) {
+        super::note_binding(|names| names.bind_sequence(&name, &schema));
+        *text = if quoted {
+            format!(
+                "{}.{}",
+                super::quote_identifier(&schema),
+                super::quote_identifier(&name)
+            )
+        } else {
+            format!("{schema}.{name}")
+        };
         return Ok(());
     }
     if !super::recording_bindings_now() {
@@ -906,8 +923,8 @@ fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(
         .into_iter()
         .chain(catalog.search_path());
     for schema in schemas {
-        if catalog.sequence_in(&schema, name)? {
-            super::note_binding(|names| names.bind_sequence(name, &schema));
+        if catalog.sequence_in(&schema, &name)? {
+            super::note_binding(|names| names.bind_sequence(&name, &schema));
             break;
         }
     }
