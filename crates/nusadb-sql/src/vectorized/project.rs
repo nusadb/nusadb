@@ -46,6 +46,11 @@ impl ColumnarInt {
     /// Compile a `TypedExpr` into an integer-arithmetic plan, or `None` when any part is outside the
     /// supported shape (non-integer type, non-arithmetic op, or a non-`Int` literal).
     pub(super) fn compile(expr: &TypedExpr) -> Option<Self> {
+        crate::stack::grow_if_short(move || Self::compile_step(expr))
+    }
+
+    /// [`Self::compile`], with the stack to go on with.
+    fn compile_step(expr: &TypedExpr) -> Option<Self> {
         use ast::BinaryOp as Op;
         if !matches!(expr.ty.physical(), ColumnType::Int) {
             return None;

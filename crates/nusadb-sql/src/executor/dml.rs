@@ -7349,6 +7349,19 @@ fn collect_cascade_closure(
     visited: &mut HashSet<nusadb_core::TableId>,
     order: &mut Vec<nusadb_core::TableId>,
 ) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || {
+        collect_cascade_closure_step(table, engine, txn, visited, order)
+    })
+}
+
+/// [`collect_cascade_closure`], with the stack to go on with.
+fn collect_cascade_closure_step(
+    table: nusadb_core::TableId,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    visited: &mut HashSet<nusadb_core::TableId>,
+    order: &mut Vec<nusadb_core::TableId>,
+) -> Result<(), Error> {
     if !visited.insert(table) {
         return Ok(());
     }
