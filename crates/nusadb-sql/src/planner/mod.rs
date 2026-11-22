@@ -81,6 +81,11 @@ pub(crate) fn fold_constants(expr: TypedExpr) -> TypedExpr {
 #[must_use]
 pub fn plan_is_inline_point_get(plan: &PhysicalPlan) -> bool {
     fn bounded(op: &PhysicalOperator) -> bool {
+        crate::stack::grow_if_short(move || bounded_step(op))
+    }
+
+    /// [`bounded`], with the stack to go on with.
+    fn bounded_step(op: &PhysicalOperator) -> bool {
         match op {
             PhysicalOperator::Project { input, .. }
             | PhysicalOperator::Filter { input, .. }
@@ -540,6 +545,11 @@ mod tests {
 
     /// True if any node in the plan is a `Sort`.
     fn plan_has_sort(op: &PhysicalOperator) -> bool {
+        crate::stack::grow_if_short(move || plan_has_sort_step(op))
+    }
+
+    /// [`plan_has_sort`], with the stack to go on with.
+    fn plan_has_sort_step(op: &PhysicalOperator) -> bool {
         match op {
             PhysicalOperator::Sort { .. } => true,
             PhysicalOperator::Project { input, .. }

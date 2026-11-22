@@ -302,6 +302,11 @@ fn convert_partition_bound(
 /// Extract the literal value of a partition bound expression. Only a literal (optionally negated for
 /// a number) is supported; a non-constant bound is refused rather than silently mishandled.
 fn const_bound_value(expr: &ast::Expr) -> Result<ast::Value, Error> {
+    crate::stack::grow_if_short(move || const_bound_value_step(expr))
+}
+
+/// [`const_bound_value`], with the stack to go on with.
+fn const_bound_value_step(expr: &ast::Expr) -> Result<ast::Value, Error> {
     match expr {
         ast::Expr::Literal(v) => Ok(v.clone()),
         ast::Expr::Unary {

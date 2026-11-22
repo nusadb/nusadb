@@ -1367,6 +1367,11 @@ fn substitute_row_refs(stmt: &mut ast::Statement, refs: &RowRefs<'_>) -> Result<
 }
 
 fn sub_set_body(body: &mut ast::SelectBody, refs: &RowRefs<'_>) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || sub_set_body_step(body, refs))
+}
+
+/// [`sub_set_body`], with the stack to go on with.
+fn sub_set_body_step(body: &mut ast::SelectBody, refs: &RowRefs<'_>) -> Result<(), Error> {
     match body {
         ast::SelectBody::Select(select) => sub_select(select, refs),
         ast::SelectBody::SetOp { left, right, .. } => {
@@ -1466,11 +1471,16 @@ fn sub_opt(expr: Option<&mut ast::Expr>, refs: &RowRefs<'_>) -> Result<(), Error
     expr.map_or(Ok(()), |e| sub_expr(e, refs))
 }
 
+fn sub_expr(expr: &mut ast::Expr, refs: &RowRefs<'_>) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || sub_expr_step(expr, refs))
+}
+
+/// [`sub_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive arm per Expr variant; mirrors crate::params substitution"
 )]
-fn sub_expr(expr: &mut ast::Expr, refs: &RowRefs<'_>) -> Result<(), Error> {
+fn sub_expr_step(expr: &mut ast::Expr, refs: &RowRefs<'_>) -> Result<(), Error> {
     match expr {
         ast::Expr::QualifiedColumn { table, column } => {
             if let Some(bound) = refs.resolve(&table.to_ascii_lowercase(), column)? {

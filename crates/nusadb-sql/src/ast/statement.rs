@@ -169,6 +169,11 @@ pub fn point_get_candidate(stmt: &Statement) -> bool {
 /// the shape that can drive a unique-index point bound. Purely a cheap pre-filter so obvious
 /// range-only scans skip the pre-flight plan.
 fn has_eq_conjunct(filter: &Expr) -> bool {
+    crate::stack::grow_if_short(move || has_eq_conjunct_step(filter))
+}
+
+/// [`has_eq_conjunct`], with the stack to go on with.
+fn has_eq_conjunct_step(filter: &Expr) -> bool {
     match filter {
         Expr::Binary {
             left,
@@ -191,6 +196,11 @@ fn has_eq_conjunct(filter: &Expr) -> bool {
 /// everything else — subqueries, set-returning calls, unresolved (possibly user-defined)
 /// function calls — denies.
 fn pure_row_expr(expr: &Expr) -> bool {
+    crate::stack::grow_if_short(move || pure_row_expr_step(expr))
+}
+
+/// [`pure_row_expr`], with the stack to go on with.
+fn pure_row_expr_step(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Column(_) => true,
         Expr::Binary { left, right, .. } => pure_row_expr(left) && pure_row_expr(right),

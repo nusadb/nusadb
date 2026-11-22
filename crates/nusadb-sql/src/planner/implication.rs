@@ -43,6 +43,11 @@ pub(super) fn implies(query: &[&TypedExpr], index: &[TypedExpr]) -> bool {
 
 /// Whether `given` (true for a row) proves `needed` true for that row.
 fn expr_implies(given: &TypedExpr, needed: &TypedExpr, depth: usize) -> bool {
+    crate::stack::grow_if_short(move || expr_implies_step(given, needed, depth))
+}
+
+/// [`expr_implies`], with the stack to go on with.
+fn expr_implies_step(given: &TypedExpr, needed: &TypedExpr, depth: usize) -> bool {
     if given == needed {
         return true;
     }
@@ -265,6 +270,11 @@ impl<'a> Atom<'a> {
 
 /// Whether `expr` reads nothing from the row (a literal, possibly cast or negated).
 fn is_constant(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || is_constant_step(expr))
+}
+
+/// [`is_constant`], with the stack to go on with.
+fn is_constant_step(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Literal(_) => true,
         TypedExprKind::Cast(inner, _) | TypedExprKind::Unary { expr: inner, .. } => {

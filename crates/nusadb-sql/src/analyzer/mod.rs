@@ -1967,6 +1967,11 @@ pub(crate) fn expr_is_index_immutable(expr: &TypedExpr) -> bool {
 /// Whether every node of `expr` is deterministic for a given row (see [`expr_is_ivm_stable`]) and
 /// satisfies `ok`.
 fn expr_all(expr: &TypedExpr, ok: &dyn Fn(&TypedExpr) -> bool) -> bool {
+    crate::stack::grow_if_short(move || expr_all_step(expr, ok))
+}
+
+/// [`expr_all`], with the stack to go on with.
+fn expr_all_step(expr: &TypedExpr, ok: &dyn Fn(&TypedExpr) -> bool) -> bool {
     use crate::planner::TypedExprKind as K;
     let all = |e: &TypedExpr| expr_all(e, ok);
     if !ok(expr) {

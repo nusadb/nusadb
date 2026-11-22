@@ -129,11 +129,24 @@ pub(super) fn rewrite_window_items(
 /// window column (resolving + appending the [`WindowExpr`] to `windows`). Subqueries and aggregate
 /// arguments are *not* descended — a window inside a subquery is that block's own concern, and a
 /// window inside an aggregate argument is invalid SQL (rejected elsewhere).
+fn extract_windows(
+    expr: &mut ast::Expr,
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+    windows: &mut Vec<WindowExpr>,
+    aggregates: Option<&mut Vec<AggregateCall>>,
+) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || {
+        extract_windows_step(expr, scope, catalog, windows, aggregates)
+    })
+}
+
+/// [`extract_windows`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-expression-variant recursive walker; length tracks the AST"
 )]
-fn extract_windows(
+fn extract_windows_step(
     expr: &mut ast::Expr,
     scope: &[ScopedColumn],
     catalog: &dyn Catalog,

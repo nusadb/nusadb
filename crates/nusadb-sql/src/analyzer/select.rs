@@ -323,6 +323,15 @@ fn add_parent_rls(
     parent: &TableSchema,
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || add_parent_rls_step(tree, parent, catalog))
+}
+
+/// [`add_parent_rls`], with the stack to go on with.
+fn add_parent_rls_step(
+    tree: &mut SetOpTree<SelectPlan>,
+    parent: &TableSchema,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
     match tree {
         SetOpTree::Leaf(branch) => {
             let table = branch.table.as_ref().ok_or_else(|| {
@@ -360,6 +369,11 @@ fn branch_filter(
     parent: &TableSchema,
 ) -> Option<ast::Expr> {
     fn conjuncts<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
+        crate::stack::grow_if_short(move || conjuncts_step(expr, out));
+    }
+
+    /// [`conjuncts`], with the stack to go on with.
+    fn conjuncts_step<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
         if let ast::Expr::Binary {
             left,
             op: ast::BinaryOp::And,
@@ -561,6 +575,18 @@ fn collect_prune_constraints(
     base_qual: &str,
     out: &mut Vec<crate::PruneConstraint>,
 ) {
+    crate::stack::grow_if_short(move || {
+        collect_prune_constraints_step(filter, key_cols, base_qual, out);
+    });
+}
+
+/// [`collect_prune_constraints`], with the stack to go on with.
+fn collect_prune_constraints_step(
+    filter: &ast::Expr,
+    key_cols: &[String],
+    base_qual: &str,
+    out: &mut Vec<crate::PruneConstraint>,
+) {
     match filter {
         ast::Expr::Binary {
             left,
@@ -649,6 +675,11 @@ fn key_column_index(expr: &ast::Expr, key_cols: &[String], base_qual: &str) -> O
 /// A constant literal usable as a prune bound: a literal, or a negated numeric literal. `NULL` yields
 /// `None` (a `= NULL` predicate matches nothing but is handled by the ordinary filter, not pruning).
 fn prune_const(expr: &ast::Expr) -> Option<ast::Value> {
+    crate::stack::grow_if_short(move || prune_const_step(expr))
+}
+
+/// [`prune_const`], with the stack to go on with.
+fn prune_const_step(expr: &ast::Expr) -> Option<ast::Value> {
     match expr {
         ast::Expr::Literal(ast::Value::Null) => None,
         ast::Expr::Literal(v) => Some(v.clone()),
@@ -1815,6 +1846,11 @@ fn column_is_untyped(tree: &SetOpTree<SelectPlan>, idx: usize) -> bool {
 /// (see [`promote_temporal`]); a leaf whose column already has that type is left as is, and a bare
 /// `NULL` takes the type `ty`.
 fn promote_set_column(tree: &mut SetOpTree<SelectPlan>, idx: usize, ty: ColumnType) {
+    crate::stack::grow_if_short(move || promote_set_column_step(tree, idx, ty));
+}
+
+/// [`promote_set_column`], with the stack to go on with.
+fn promote_set_column_step(tree: &mut SetOpTree<SelectPlan>, idx: usize, ty: ColumnType) {
     match tree {
         SetOpTree::Leaf(plan) => {
             if let Some(p) = plan.projection.get_mut(idx)
@@ -3817,6 +3853,11 @@ pub(super) struct AggRebase<'a> {
 /// broken read; every other reference (a different level, or an ordinal that is not a group key) is
 /// left exactly as it was, so an arm this walker does not descend into simply stays as today.
 fn remap_grouped_outer_refs(expr: &mut TypedExpr, depth: usize, group_keys: &[TypedExpr]) {
+    crate::stack::grow_if_short(move || remap_grouped_outer_refs_step(expr, depth, group_keys));
+}
+
+/// [`remap_grouped_outer_refs`], with the stack to go on with.
+fn remap_grouped_outer_refs_step(expr: &mut TypedExpr, depth: usize, group_keys: &[TypedExpr]) {
     use TypedExprKind as K;
     match &mut expr.kind {
         K::OuterColumn { level, ordinal } => {
@@ -3985,11 +4026,19 @@ fn remap_grouped_outer_refs_in_plan(
     }
 }
 
+pub(super) fn rebase_onto_aggregation(
+    expr: &mut TypedExpr,
+    ctx: &mut AggRebase<'_>,
+) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || rebase_onto_aggregation_step(expr, ctx))
+}
+
+/// [`rebase_onto_aggregation`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one arm per TypedExprKind variant; length tracks the expression grammar"
 )]
-pub(super) fn rebase_onto_aggregation(
+fn rebase_onto_aggregation_step(
     expr: &mut TypedExpr,
     ctx: &mut AggRebase<'_>,
 ) -> Result<(), Error> {
@@ -4818,6 +4867,11 @@ pub(super) fn analyze_aggregate(
 /// nothing to bind to. A cast keeps the name of what it converts, and anything with no name of its
 /// own falls back to the placeholder.
 pub(super) fn projection_name(expr: &ast::Expr) -> String {
+    crate::stack::grow_if_short(move || projection_name_step(expr))
+}
+
+/// [`projection_name`], with the stack to go on with.
+fn projection_name_step(expr: &ast::Expr) -> String {
     match expr {
         // A call to a function this engine does not know by name carries the name as written,
         // in the same shape a column does.

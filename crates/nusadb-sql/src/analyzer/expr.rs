@@ -4010,6 +4010,15 @@ fn composite_type_of(
     scope: &[ScopedColumn],
     catalog: &dyn Catalog,
 ) -> Result<Option<Vec<(String, crate::composite::FieldType)>>, Error> {
+    crate::stack::grow_if_short(move || composite_type_of_step(expr, scope, catalog))
+}
+
+/// [`composite_type_of`], with the stack to go on with.
+fn composite_type_of_step(
+    expr: &ast::Expr,
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+) -> Result<Option<Vec<(String, crate::composite::FieldType)>>, Error> {
     if let ast::Expr::FieldAccess { base, field } = expr {
         let Some(fields) = composite_type_of(base, scope, catalog)? else {
             return Ok(None);
@@ -4034,6 +4043,15 @@ fn composite_type_of(
 /// column, or a `x::enum` cast. `None` otherwise. Used by comparison to coerce a text literal to the
 /// sibling's enum type and to reject comparing two different enum types.
 fn enum_type_of(
+    expr: &ast::Expr,
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+) -> Result<Option<String>, Error> {
+    crate::stack::grow_if_short(move || enum_type_of_step(expr, scope, catalog))
+}
+
+/// [`enum_type_of`], with the stack to go on with.
+fn enum_type_of_step(
     expr: &ast::Expr,
     scope: &[ScopedColumn],
     catalog: &dyn Catalog,

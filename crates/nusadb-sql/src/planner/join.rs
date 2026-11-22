@@ -141,6 +141,11 @@ pub(super) fn build_join(
 /// Flatten a predicate into its top-level `AND`-conjuncts. `AND` is associative
 /// and commutative under three-valued logic, so the order does not matter.
 pub(super) fn split_conjuncts(expr: TypedExpr, out: &mut Vec<TypedExpr>) {
+    crate::stack::grow_if_short(move || split_conjuncts_step(expr, out));
+}
+
+/// [`split_conjuncts`], with the stack to go on with.
+fn split_conjuncts_step(expr: TypedExpr, out: &mut Vec<TypedExpr>) {
     match expr.kind {
         TypedExprKind::Binary {
             left,
@@ -287,11 +292,16 @@ pub(super) fn column_side(expr: &TypedExpr, left_width: usize) -> Side {
 /// space when pushing it below the join. Only reached for a conjunct with no subquery (guarded at
 /// the call site), so the subquery/`OuterColumn` arms are inert; they leave any nested scope
 /// untouched, which is correct even if one ever slips through.
+pub(super) fn remap_columns(expr: &mut TypedExpr, shift: usize) {
+    crate::stack::grow_if_short(move || remap_columns_step(expr, shift));
+}
+
+/// [`remap_columns`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive recursion arm per expression variant"
 )]
-pub(super) fn remap_columns(expr: &mut TypedExpr, shift: usize) {
+fn remap_columns_step(expr: &mut TypedExpr, shift: usize) {
     match &mut expr.kind {
         TypedExprKind::Column(index) => *index = index.saturating_sub(shift),
         TypedExprKind::Literal(_)
@@ -406,14 +416,19 @@ pub(super) fn remap_columns(expr: &mut TypedExpr, shift: usize) {
 
 /// Gather every `Column` ordinal referenced anywhere in `expr`.
 #[allow(
-    clippy::too_many_lines,
-    reason = "one exhaustive recursion arm per expression variant"
-)]
-#[allow(
     clippy::redundant_pub_crate,
     reason = "re-exported crate-wide as `planner::collect_columns` for partition-key compilation"
 )]
 pub(crate) fn collect_columns(expr: &TypedExpr, out: &mut Vec<usize>) {
+    crate::stack::grow_if_short(move || collect_columns_step(expr, out));
+}
+
+/// [`collect_columns`], with the stack to go on with.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one exhaustive recursion arm per expression variant"
+)]
+fn collect_columns_step(expr: &TypedExpr, out: &mut Vec<usize>) {
     match &expr.kind {
         TypedExprKind::Column(index) => out.push(*index),
         // An `OuterColumn` indexes an enclosing query's row, not this join's input, so it is not a

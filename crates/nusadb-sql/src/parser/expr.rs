@@ -2126,6 +2126,11 @@ fn spine_bottoms_at_is_json_sentinel(expr: &sql::Expr) -> bool {
 /// with the [`ast::Expr::IsJson`] predicate over `operand` and re-associating the binary spine above
 /// it. Only reached after [`spine_bottoms_at_is_json_sentinel`] confirms a sentinel is present.
 fn build_is_json_spine(expr: sql::Expr, operand: Box<ast::Expr>) -> Result<ast::Expr, Error> {
+    crate::stack::grow_if_short(move || build_is_json_spine_step(expr, operand))
+}
+
+/// [`build_is_json_spine`], with the stack to go on with.
+fn build_is_json_spine_step(expr: sql::Expr, operand: Box<ast::Expr>) -> Result<ast::Expr, Error> {
     match expr {
         sql::Expr::Identifier(ident) if ident.quote_style.is_none() => {
             match IS_JSON_MODES.with(|c| c.borrow_mut().remove(&ident.value)) {

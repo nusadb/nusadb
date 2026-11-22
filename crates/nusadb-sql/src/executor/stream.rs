@@ -906,6 +906,11 @@ impl RowSource for HeldThenRest<'_> {
 
 /// Whether every operation of `tree` is `UNION ALL`.
 fn union_all_only(tree: &SetOpTree<PhysicalOperator>) -> bool {
+    crate::stack::grow_if_short(move || union_all_only_step(tree))
+}
+
+/// [`union_all_only`], with the stack to go on with.
+fn union_all_only_step(tree: &SetOpTree<PhysicalOperator>) -> bool {
     match tree {
         SetOpTree::Leaf(_) => true,
         SetOpTree::Node {

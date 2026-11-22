@@ -1281,6 +1281,11 @@ fn insert_select_can_stream(
 /// operations, …) it buffers via `execute_op`, so streaming them here would buy nothing and dodge
 /// the `work_mem` guard. Fails closed on operators outside the list.
 fn stream_safe_source(op: &PhysicalOperator, target: nusadb_core::TableId) -> bool {
+    crate::stack::grow_if_short(move || stream_safe_source_step(op, target))
+}
+
+/// [`stream_safe_source`], with the stack to go on with.
+fn stream_safe_source_step(op: &PhysicalOperator, target: nusadb_core::TableId) -> bool {
     use super::ops::contains_subquery;
     match op {
         // An index range streams from the engine's index cursor (drained before its own

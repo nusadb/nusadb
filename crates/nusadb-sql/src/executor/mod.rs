@@ -3705,8 +3705,10 @@ fn run_explain(
                     serde_json::json!({ "actual_rows": actual_rows, "total_time_ms": elapsed_ms }),
                 );
             }
-            let doc = plan_json_text(&serde_json::Value::Object(obj));
-            vec![vec![ast::Value::Text(doc)]]
+            let doc = serde_json::Value::Object(obj);
+            let text = plan_json_text(&doc);
+            drop_json_flat(doc);
+            vec![vec![ast::Value::Text(text)]]
         },
     };
     Ok(ExecutionResult::Rows {
@@ -3721,6 +3723,19 @@ fn run_explain(
 /// with the square of the plan's depth. A plan node takes two levels (its object and its children
 /// array), so every plan up to 32 nodes deep is indented in full.
 const PLAN_JSON_INDENT_LEVELS: usize = 64;
+
+/// Drop `doc` a level at a time: a plan document nests as deep as the plan, deeper than dropping
+/// it in one recursion would have stack for.
+fn drop_json_flat(doc: serde_json::Value) {
+    let mut pending = vec![doc];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Array(items) => pending.extend(items),
+            serde_json::Value::Object(fields) => pending.extend(fields.into_iter().map(|(_, v)| v)),
+            _ => {},
+        }
+    }
+}
 
 /// `doc` as pretty-printed JSON, two spaces per nesting level up to [`PLAN_JSON_INDENT_LEVELS`].
 fn plan_json_text(doc: &serde_json::Value) -> String {
@@ -3777,17 +3792,21 @@ fn plan_tree_json(lines: &[String]) -> serde_json::Value {
         children: Vec<usize>,
     }
 
+    // The object is put together from the values built below it: `json!` would serialize the
+    // children again, a walk over the whole subtree at every level.
     fn build(arena: &[Node], i: usize) -> serde_json::Value {
-        let Some(node) = arena.get(i) else {
-            return serde_json::Value::Null;
-        };
-        serde_json::json!({
-            "node": node.label,
-            "children": node
-                .children
-                .iter()
-                .map(|&c| build(arena, c))
-                .collect::<Vec<_>>(),
+        crate::stack::grow_if_short(|| {
+            let Some(node) = arena.get(i) else {
+                return serde_json::Value::Null;
+            };
+            let children = node.children.iter().map(|&c| build(arena, c)).collect();
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "node".to_owned(),
+                serde_json::Value::String(node.label.clone()),
+            );
+            object.insert("children".to_owned(), serde_json::Value::Array(children));
+            serde_json::Value::Object(object)
         })
     }
 
@@ -3854,6 +3873,15 @@ fn collect_scan_tables<'a>(
     found: &mut Option<&'a TableSchema>,
     count: &mut usize,
 ) {
+    crate::stack::grow_if_short(|| collect_scan_tables_step(op, found, count));
+}
+
+/// [`collect_scan_tables`], with the stack to go on with.
+fn collect_scan_tables_step<'a>(
+    op: &'a PhysicalOperator,
+    found: &mut Option<&'a TableSchema>,
+    count: &mut usize,
+) {
     match op {
         PhysicalOperator::SeqScan { table, .. }
         | PhysicalOperator::IndexScan { table, .. }
@@ -3903,12 +3931,25 @@ fn collect_scan_tables<'a>(
     }
 }
 
+/// The EXPLAIN text lines of `plan`, `depth` levels in.
+fn format_plan(
+    plan: &PhysicalPlan,
+    depth: usize,
+    ctx: Option<&cost::ScanStats>,
+    actuals: Option<&HashMap<usize, u64>>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<String> {
+    crate::stack::grow_if_short(|| format_plan_step(plan, depth, ctx, actuals, engine, txn))
+}
+
+/// [`format_plan`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
-    reason = "one exhaustive match arm per physical plan type — inherently long, but splitting it \
+    reason = "one exhaustive match arm per physical plan type, inherently long; splitting it \
               would scatter the EXPLAIN formatting across many tiny helpers with no clarity gain"
 )]
-fn format_plan(
+fn format_plan_step(
     plan: &PhysicalPlan,
     depth: usize,
     ctx: Option<&cost::ScanStats>,
@@ -4154,6 +4195,18 @@ fn format_set_tree(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) {
+    crate::stack::grow_if_short(|| format_set_tree_step(tree, depth, lines, actuals, engine, txn));
+}
+
+/// [`format_set_tree`], with the stack to go on with.
+fn format_set_tree_step(
+    tree: &SetOpTree<PhysicalOperator>,
+    depth: usize,
+    lines: &mut Vec<String>,
+    actuals: Option<&HashMap<usize, u64>>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) {
     let indent = "  ".repeat(depth);
     match tree {
         SetOpTree::Leaf(op) => lines.extend(format_op(op, depth, None, actuals, engine, txn)),
@@ -4171,11 +4224,24 @@ fn format_set_tree(
     }
 }
 
+/// The EXPLAIN text lines of `op` and the operators under it, `depth` levels in.
+fn format_op(
+    op: &PhysicalOperator,
+    depth: usize,
+    ctx: Option<&cost::ScanStats>,
+    actuals: Option<&HashMap<usize, u64>>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<String> {
+    crate::stack::grow_if_short(|| format_op_step(op, depth, ctx, actuals, engine, txn))
+}
+
+/// [`format_op`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-operator EXPLAIN formatter; length tracks the operator set"
 )]
-fn format_op(
+fn format_op_step(
     op: &PhysicalOperator,
     depth: usize,
     ctx: Option<&cost::ScanStats>,

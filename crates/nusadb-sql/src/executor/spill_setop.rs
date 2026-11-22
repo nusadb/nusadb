@@ -371,6 +371,17 @@ fn build_stream(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Peek, Error> {
+    crate::stack::grow_if_short(move || build_stream_step(tree, keys, config, engine, txn))
+}
+
+/// [`build_stream`], with the stack to go on with.
+fn build_stream_step(
+    tree: &SetOpTree<PhysicalOperator>,
+    keys: &[OrderByKey],
+    config: &super::spill::SpillConfig,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Peek, Error> {
     let src = match tree {
         SetOpTree::Leaf(op) => SetSource::Leaf(super::spill_sort::sorted_input(
             op, keys, config, engine, txn,

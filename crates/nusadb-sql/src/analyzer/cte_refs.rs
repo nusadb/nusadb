@@ -108,6 +108,11 @@ impl Reads<'_> {
     }
 
     fn set_body(&mut self, body: &ast::SelectBody) {
+        crate::stack::grow_if_short(move || self.set_body_step(body));
+    }
+
+    /// [`set_body`], with the stack to go on with.
+    fn set_body_step(&mut self, body: &ast::SelectBody) {
         match body {
             ast::SelectBody::Select(select) => self.select(select),
             ast::SelectBody::SetOp { left, right, .. } => {

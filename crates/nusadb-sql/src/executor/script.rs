@@ -878,6 +878,15 @@ fn bind_vars_set_body(
     ctx: &BindCtx,
     shadowed: &HashSet<String>,
 ) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || bind_vars_set_body_step(body, ctx, shadowed))
+}
+
+/// [`bind_vars_set_body`], with the stack to go on with.
+fn bind_vars_set_body_step(
+    body: &mut ast::SelectBody,
+    ctx: &BindCtx,
+    shadowed: &HashSet<String>,
+) -> Result<(), Error> {
     match body {
         ast::SelectBody::Select(select) => bind_vars_select(select, ctx, shadowed)?,
         ast::SelectBody::SetOp { left, right, .. } => {
@@ -1009,11 +1018,20 @@ fn bind_vars_opt(
     Ok(())
 }
 
+fn bind_vars_expr(
+    expr: &mut ast::Expr,
+    ctx: &BindCtx,
+    shadowed: &HashSet<String>,
+) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || bind_vars_expr_step(expr, ctx, shadowed))
+}
+
+/// [`bind_vars_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive arm per Expr variant; mirrors crate::params substitution"
 )]
-fn bind_vars_expr(
+fn bind_vars_expr_step(
     expr: &mut ast::Expr,
     ctx: &BindCtx,
     shadowed: &HashSet<String>,

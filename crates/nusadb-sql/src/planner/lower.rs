@@ -1732,6 +1732,11 @@ fn predicate_is_exactly_the_index_range(
 /// Flatten a predicate's top-level `AND` chain into its conjuncts (a non-`AND` node is one
 /// conjunct). Only the top level is split — an `OR` or any other node stays whole.
 fn collect_and_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
+    crate::stack::grow_if_short(move || collect_and_conjuncts_step(expr, out));
+}
+
+/// [`collect_and_conjuncts`], with the stack to go on with.
+fn collect_and_conjuncts_step<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
     if let TypedExprKind::Binary {
         left,
         op: ast::BinaryOp::And,
@@ -1900,6 +1905,11 @@ fn vector_knn_plan(
 /// Conservative: only literal/cast/unary/binary nodes over constants qualify; anything else (a column,
 /// outer column, function, subquery, …) is treated as non-constant, leaving the exact Sort path.
 fn is_constant_expr(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || is_constant_expr_step(expr))
+}
+
+/// [`is_constant_expr`], with the stack to go on with.
+fn is_constant_expr_step(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Literal(_) => true,
         TypedExprKind::Cast(inner, _) => is_constant_expr(inner),

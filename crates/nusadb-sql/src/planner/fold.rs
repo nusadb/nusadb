@@ -372,6 +372,11 @@ fn fold_vec(exprs: Vec<TypedExpr>) -> Vec<TypedExpr> {
 /// (possibly volatile or key-dependent), so evaluation can never read a row, run a subquery, or
 /// precompute a non-deterministic value.
 fn is_foldable_constant(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || is_foldable_constant_step(expr))
+}
+
+/// [`is_foldable_constant`], with the stack to go on with.
+fn is_foldable_constant_step(expr: &TypedExpr) -> bool {
     use TypedExprKind as K;
     match &expr.kind {
         K::Literal(_) => true,

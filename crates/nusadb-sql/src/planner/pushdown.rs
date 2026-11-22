@@ -180,6 +180,11 @@ fn pushdown_under_aggregate(op: &mut PhysicalOperator) {
 /// narrowing the aggregate's input. Anything else (joins, window, a second aggregate, scans)
 /// disqualifies the plan.
 fn find_aggregate_mut(op: &mut PhysicalOperator) -> Option<&mut PhysicalOperator> {
+    crate::stack::grow_if_short(move || find_aggregate_mut_step(op))
+}
+
+/// [`find_aggregate_mut`], with the stack to go on with.
+fn find_aggregate_mut_step(op: &mut PhysicalOperator) -> Option<&mut PhysicalOperator> {
     use PhysicalOperator as O;
     match op {
         O::ScalarAggregate { .. } | O::GroupAggregate { .. } | O::GroupingSetsAggregate { .. } => {
@@ -257,6 +262,11 @@ fn remap_expr_cb(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
 /// Whether the chain's `SeqScan` already carries a narrowed column list (a prior run of this
 /// pass — e.g. an inlined view body): the idempotence guard for both passes.
 fn scan_is_narrowed(op: &PhysicalOperator) -> bool {
+    crate::stack::grow_if_short(move || scan_is_narrowed_step(op))
+}
+
+/// [`scan_is_narrowed`], with the stack to go on with.
+fn scan_is_narrowed_step(op: &PhysicalOperator) -> bool {
     use PhysicalOperator as O;
     match op {
         O::SeqScan { columns, .. } => !columns.is_empty(),
@@ -274,6 +284,11 @@ fn scan_is_narrowed(op: &PhysicalOperator) -> bool {
 /// `Some(table.columns.len())` when `op` is one `SeqScan` reached only through
 /// row-preserving, table-ordinal-space operators; `None` otherwise.
 fn simple_scan_len(op: &PhysicalOperator) -> Option<usize> {
+    crate::stack::grow_if_short(move || simple_scan_len_step(op))
+}
+
+/// [`simple_scan_len`], with the stack to go on with.
+fn simple_scan_len_step(op: &PhysicalOperator) -> Option<usize> {
     use PhysicalOperator as O;
     match op {
         O::SeqScan { table, .. } => Some(table.columns.len()),
@@ -294,6 +309,11 @@ fn simple_scan_len(op: &PhysicalOperator) -> Option<usize> {
 /// Count the `Project`/`ProjectSet` operators in a simple-shape chain (each one starts a fresh
 /// column space). Only called on a chain `simple_scan_len` already accepted.
 fn project_count(op: &PhysicalOperator) -> usize {
+    crate::stack::grow_if_short(move || project_count_step(op))
+}
+
+/// [`project_count`], with the stack to go on with.
+fn project_count_step(op: &PhysicalOperator) -> usize {
     use PhysicalOperator as O;
     match op {
         O::Project { input, .. } | O::ProjectSet { input, .. } => 1 + project_count(input),
@@ -638,6 +658,11 @@ fn remap_expr_step(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
 
 /// Record the kept ordinals on the single `SeqScan` at the bottom of the chain.
 fn set_scan_columns(op: &mut PhysicalOperator, kept: Vec<usize>) {
+    crate::stack::grow_if_short(move || set_scan_columns_step(op, kept));
+}
+
+/// [`set_scan_columns`], with the stack to go on with.
+fn set_scan_columns_step(op: &mut PhysicalOperator, kept: Vec<usize>) {
     use PhysicalOperator as O;
     match op {
         O::SeqScan { columns, .. } => *columns = kept,
@@ -704,6 +729,11 @@ mod tests {
 
     /// Pull the `columns` recorded on the (single) `SeqScan` of a chain.
     fn scan_columns(op: &PhysicalOperator) -> &[usize] {
+        crate::stack::grow_if_short(move || scan_columns_step(op))
+    }
+
+    /// [`scan_columns`], with the stack to go on with.
+    fn scan_columns_step(op: &PhysicalOperator) -> &[usize] {
         use PhysicalOperator as O;
         match op {
             O::SeqScan { columns, .. } => columns,

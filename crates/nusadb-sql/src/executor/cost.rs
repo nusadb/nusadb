@@ -96,6 +96,11 @@ pub(crate) fn prefers_index_scan(rows: f64, selectivity: f64) -> bool {
 /// `ctx` is `None`) it falls back to default selectivities and passthrough
 /// cardinalities.
 pub(crate) fn estimate_rows(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
+    crate::stack::grow_if_short(move || estimate_rows_step(op, ctx))
+}
+
+/// [`estimate_rows`], with the stack to go on with.
+fn estimate_rows_step(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
     match op {
         // An index scan only returns rows that exist, so the table row count is a safe upper bound;
         // a bound-aware estimate is a refinement once histograms drive index selection.
@@ -209,6 +214,11 @@ pub(crate) fn estimate_rows(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f
 /// Upper-bound the row count of a set-operation tree by summing its leaves (the `UNION ALL` bound;
 /// `INTERSECT`/`EXCEPT`/distinct `UNION` only shrink the result). Used to size a set-op FROM source.
 fn estimate_set_op_rows(tree: &SetOpTree<PhysicalOperator>, ctx: Option<&ScanStats>) -> f64 {
+    crate::stack::grow_if_short(move || estimate_set_op_rows_step(tree, ctx))
+}
+
+/// [`estimate_set_op_rows`], with the stack to go on with.
+fn estimate_set_op_rows_step(tree: &SetOpTree<PhysicalOperator>, ctx: Option<&ScanStats>) -> f64 {
     match tree {
         SetOpTree::Leaf(op) => estimate_rows(op, ctx),
         SetOpTree::Node { left, right, .. } => {
@@ -224,6 +234,11 @@ fn estimate_set_op_rows(tree: &SetOpTree<PhysicalOperator>, ctx: Option<&ScanSta
 /// `left·right` shape a `HashJoin` avoids. Every operator adds cheap per-tuple CPU. EXPLAIN reports
 /// this, and the planner compares it to choose between alternative plans.
 pub(crate) fn estimate_cost(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
+    crate::stack::grow_if_short(move || estimate_cost_step(op, ctx))
+}
+
+/// [`estimate_cost`], with the stack to go on with.
+fn estimate_cost_step(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
     match op {
         // A `(VALUES ...)` / `(SELECT ... UNION ...)` source scans its rows, costed like a sequential
         // scan over the produced cardinality.
@@ -320,6 +335,11 @@ fn estimate_groups(
 /// Estimated selectivity (fraction of rows kept) of a boolean predicate, in
 /// `[0, 1]`.
 pub(crate) fn selectivity(pred: &TypedExpr, ctx: &ScanStats) -> f64 {
+    crate::stack::grow_if_short(move || selectivity_step(pred, ctx))
+}
+
+/// [`selectivity`], with the stack to go on with.
+fn selectivity_step(pred: &TypedExpr, ctx: &ScanStats) -> f64 {
     match &pred.kind {
         TypedExprKind::Literal(ast::Value::Bool(true)) => 1.0,
         TypedExprKind::Literal(ast::Value::Bool(false)) => 0.0,

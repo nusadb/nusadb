@@ -133,6 +133,11 @@ fn worker_count() -> usize {
 /// keeps the sequential path. Conservative by construction: growing it means re-proving
 /// thread purity, not just vectorizability.
 fn thread_pure_expr(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || thread_pure_expr_step(expr))
+}
+
+/// [`thread_pure_expr`], with the stack to go on with.
+fn thread_pure_expr_step(expr: &TypedExpr) -> bool {
     use TypedExprKind as K;
     match &expr.kind {
         K::Column(_) | K::Literal(_) => true,

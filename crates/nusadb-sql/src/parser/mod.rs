@@ -6468,11 +6468,16 @@ fn explain_option_truthy(opt: &sql::UtilityOption) -> bool {
     }
 }
 
+pub(super) fn convert_statement(stmt: sql::Statement) -> Result<ast::Statement, Error> {
+    crate::stack::grow_if_short(move || convert_statement_step(stmt))
+}
+
+/// [`convert_statement`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat per-statement dispatch; grows with the SQL surface, not with complexity"
 )]
-pub(super) fn convert_statement(stmt: sql::Statement) -> Result<ast::Statement, Error> {
+fn convert_statement_step(stmt: sql::Statement) -> Result<ast::Statement, Error> {
     match stmt {
         sql::Statement::CreateTable(ct) => convert_create_table(ct),
         sql::Statement::CreateIndex(ci) => {

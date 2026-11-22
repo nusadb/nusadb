@@ -75,6 +75,16 @@ fn join_scan_estimate(op: &PhysicalOperator, engine: &dyn StorageEngine) -> Opti
         has_join: &mut bool,
         max_rows: &mut u64,
     ) {
+        crate::stack::grow_if_short(move || walk_step(op, engine, has_join, max_rows));
+    }
+
+    /// [`walk`], with the stack to go on with.
+    fn walk_step(
+        op: &PhysicalOperator,
+        engine: &dyn StorageEngine,
+        has_join: &mut bool,
+        max_rows: &mut u64,
+    ) {
         match op {
             PhysicalOperator::SeqScan { table, .. } => {
                 if let Ok(n) = engine.approx_row_count(table.id) {
@@ -147,6 +157,13 @@ pub(super) fn estimated_group_state_bytes(
 /// operators (`Filter`/`Sort`/`Limit`/`Distinct`) only — a `Project` (or anything else that
 /// reshapes the row) returns `None`, because ordinals above it no longer index the scan.
 fn layout_preserved_scan(
+    op: &PhysicalOperator,
+) -> Option<(&nusadb_core::engine::TableSchema, &[usize])> {
+    crate::stack::grow_if_short(move || layout_preserved_scan_step(op))
+}
+
+/// [`layout_preserved_scan`], with the stack to go on with.
+fn layout_preserved_scan_step(
     op: &PhysicalOperator,
 ) -> Option<(&nusadb_core::engine::TableSchema, &[usize])> {
     match op {
@@ -646,6 +663,11 @@ fn scalar_subquery_value(rows: Vec<Row>) -> Result<ast::Value, Error> {
 /// Whether `expr` contains any (scalar/EXISTS/IN) subquery node, i.e. whether [`resolve_subqueries`]
 /// would change it. Lets [`resolved_expr`] skip the clone for the common subquery-free predicate.
 pub(crate) fn contains_subquery(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || contains_subquery_step(expr))
+}
+
+/// [`contains_subquery`], with the stack to go on with.
+fn contains_subquery_step(expr: &TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
     match &expr.kind {
         K::ScalarSubquery(_)
@@ -728,6 +750,11 @@ pub(crate) fn contains_subquery(expr: &TypedExpr) -> bool {
 /// with neither. Such a call inside a *subquery* is that subquery's own concern, so descent stops at
 /// subquery boundaries (mirroring [`contains_subquery`]).
 pub(crate) fn contains_sequence_call(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || contains_sequence_call_step(expr))
+}
+
+/// [`contains_sequence_call`], with the stack to go on with.
+fn contains_sequence_call_step(expr: &TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
     match &expr.kind {
         K::ScalarFunction { func, args } => {
@@ -826,12 +853,20 @@ pub(crate) fn contains_sequence_call(expr: &TypedExpr) -> bool {
 /// (a scan projection, `WHERE`, `UPDATE`) the call is left unresolved and the pure per-row evaluator
 /// rejects it loudly ([`eval::eval`]), rather than being resolved once and broadcast to every row
 /// (which would under-advance the sequence).
+pub(super) fn resolve_sequence_calls(
+    expr: &mut TypedExpr,
+    engine: &dyn StorageEngine,
+) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || resolve_sequence_calls_step(expr, engine))
+}
+
+/// [`resolve_sequence_calls`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-node-kind traversal mirroring resolve_subqueries; splitting it \
               would scatter the tree walk"
 )]
-pub(super) fn resolve_sequence_calls(
+fn resolve_sequence_calls_step(
     expr: &mut TypedExpr,
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
@@ -1224,6 +1259,11 @@ fn subquery_is_correlated(kind: &crate::planner::TypedExprKind) -> bool {
 /// Whether `expr`'s tree (descending into nested subquery plans) contains any
 /// [`TypedExprKind::OuterColumn`] — i.e. a correlated reference to an enclosing query.
 pub(crate) fn expr_has_outer_column(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || expr_has_outer_column_step(expr))
+}
+
+/// [`expr_has_outer_column`], with the stack to go on with.
+fn expr_has_outer_column_step(expr: &TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
     match &expr.kind {
         K::OuterColumn { .. } => true,
@@ -1320,6 +1360,11 @@ pub(crate) fn expr_has_outer_column(expr: &TypedExpr) -> bool {
 /// that refusal be lifted. Any *new* slot able to hold a correlated expression belongs in the
 /// chain below.
 pub(crate) fn plan_has_outer_column(plan: &crate::planner::SelectPlan) -> bool {
+    crate::stack::grow_if_short(move || plan_has_outer_column_step(plan))
+}
+
+/// [`plan_has_outer_column`], with the stack to go on with.
+fn plan_has_outer_column_step(plan: &crate::planner::SelectPlan) -> bool {
     let exprs = plan
         .projection
         .iter()
@@ -5741,6 +5786,11 @@ impl super::stream::RowSource for SortedDistinct {
 /// Walk the pipeline to find the `Project` that names the output columns.
 /// `Project` is always present (the planner unconditionally wraps the source).
 pub(super) fn output_columns(op: &PhysicalOperator) -> Vec<String> {
+    crate::stack::grow_if_short(move || output_columns_step(op))
+}
+
+/// [`output_columns`], with the stack to go on with.
+fn output_columns_step(op: &PhysicalOperator) -> Vec<String> {
     match op {
         PhysicalOperator::Project { columns, .. } => {
             columns.iter().map(|c| c.name.clone()).collect()
@@ -5785,6 +5835,11 @@ pub(super) fn output_columns(op: &PhysicalOperator) -> Vec<String> {
 /// same operators in the same order, so the two line up element-for-element. Each projected column's
 /// type is its already-resolved [`TypedExpr::ty`](crate::planner::TypedExpr).
 pub(super) fn output_column_types(op: &PhysicalOperator) -> Vec<ColumnType> {
+    crate::stack::grow_if_short(move || output_column_types_step(op))
+}
+
+/// [`output_column_types`], with the stack to go on with.
+fn output_column_types_step(op: &PhysicalOperator) -> Vec<ColumnType> {
     match op {
         PhysicalOperator::Project { columns, .. } => columns.iter().map(|c| c.expr.ty).collect(),
         // Parallel to `output_columns`: the set-returning function's appended columns carry their own

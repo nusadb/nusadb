@@ -103,6 +103,11 @@ pub(crate) fn execute(
 
 /// Whether `op` is an aggregate's output, possibly filtered (`HAVING`) or projected.
 fn sorts_aggregate_output(op: &PhysicalOperator) -> bool {
+    crate::stack::grow_if_short(move || sorts_aggregate_output_step(op))
+}
+
+/// [`sorts_aggregate_output`], with the stack to go on with.
+fn sorts_aggregate_output_step(op: &PhysicalOperator) -> bool {
     match op {
         PhysicalOperator::GroupAggregate { .. } | PhysicalOperator::ScalarAggregate { .. } => true,
         PhysicalOperator::Filter { input, .. } | PhysicalOperator::Project { input, .. } => {
@@ -116,11 +121,21 @@ fn sorts_aggregate_output(op: &PhysicalOperator) -> bool {
 /// expression is outside what the vectorized operators support (then the caller uses the row path).
 /// Supported: `SeqScan`, `Filter`, `Project`, `Limit`, `Sort`, `ScalarAggregate`,
 /// `GroupAggregate`, and `HashJoin` (inner equi-join) over subquery-free expressions.
+fn try_build(
+    op: &PhysicalOperator,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    est_scan_rows: Option<u64>,
+) -> Result<Option<Box<dyn Operator>>, Error> {
+    crate::stack::grow_if_short(move || try_build_step(op, engine, txn, est_scan_rows))
+}
+
+/// [`try_build`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "one arm per supported physical operator; flatter than dispatching to per-op helpers"
 )]
-fn try_build(
+fn try_build_step(
     op: &PhysicalOperator,
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -437,6 +452,11 @@ fn resolve_sort_agg_refs(
 /// `AggregateRef(i)` reads output ordinal `i`, exactly the row evaluator's `Column(i)` arm, so
 /// the two kinds rewrite freely (see the `Project`/`Sort` arms above).
 fn yields_aggregate_row(op: &PhysicalOperator) -> bool {
+    crate::stack::grow_if_short(move || yields_aggregate_row_step(op))
+}
+
+/// [`yields_aggregate_row`], with the stack to go on with.
+fn yields_aggregate_row_step(op: &PhysicalOperator) -> bool {
     match op {
         PhysicalOperator::GroupAggregate { .. } | PhysicalOperator::ScalarAggregate { .. } => true,
         PhysicalOperator::Sort { input, .. } | PhysicalOperator::Limit { input, .. } => {
@@ -450,6 +470,11 @@ fn yields_aggregate_row(op: &PhysicalOperator) -> bool {
 /// cannot resolve subqueries (those must run on the row path that pre-resolves them). Exhaustive, so
 /// a new expression kind forces an explicit decision here.
 fn expr_is_vectorizable(expr: &TypedExpr) -> bool {
+    crate::stack::grow_if_short(move || expr_is_vectorizable_step(expr))
+}
+
+/// [`expr_is_vectorizable`], with the stack to go on with.
+fn expr_is_vectorizable_step(expr: &TypedExpr) -> bool {
     use TypedExprKind as K;
     match &expr.kind {
         // Subqueries, set-returning calls, outer-column / aggregate references are resolved or

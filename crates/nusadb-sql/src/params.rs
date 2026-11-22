@@ -171,6 +171,11 @@ pub fn parameter_count(stmt: &ast::Statement) -> usize {
 }
 
 fn count_stmt(stmt: &ast::Statement, max: &mut usize) {
+    crate::stack::grow_if_short(move || count_stmt_step(stmt, max));
+}
+
+/// [`count_stmt`], with the stack to go on with.
+fn count_stmt_step(stmt: &ast::Statement, max: &mut usize) {
     match stmt {
         ast::Statement::Select(select) => count_select(select, max),
         ast::Statement::SetOperation(set) => count_set_body(&set.body, max),
@@ -239,6 +244,11 @@ fn count_merge(merge: &ast::Merge, max: &mut usize) {
 }
 
 fn count_set_body(body: &ast::SelectBody, max: &mut usize) {
+    crate::stack::grow_if_short(move || count_set_body_step(body, max));
+}
+
+/// [`count_set_body`], with the stack to go on with.
+fn count_set_body_step(body: &ast::SelectBody, max: &mut usize) {
     match body {
         ast::SelectBody::Select(select) => count_select(select, max),
         ast::SelectBody::SetOp { left, right, .. } => {
@@ -333,11 +343,16 @@ fn count_opt(expr: Option<&ast::Expr>, max: &mut usize) {
     }
 }
 
+fn count_expr(expr: &ast::Expr, max: &mut usize) {
+    crate::stack::grow_if_short(move || count_expr_step(expr, max));
+}
+
+/// [`count_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-expression-variant walker; length tracks the AST"
 )]
-fn count_expr(expr: &ast::Expr, max: &mut usize) {
+fn count_expr_step(expr: &ast::Expr, max: &mut usize) {
     match expr {
         ast::Expr::Parameter(n) => *max = (*max).max(n + 1),
         ast::Expr::Literal(_) | ast::Expr::Column(_) | ast::Expr::QualifiedColumn { .. } => {},
@@ -493,15 +508,20 @@ fn count_frame_bound(bound: &ast::WindowFrameBound, max: &mut usize) {
 /// Unlike [`substitute_values`] (which substitutes literal values), this splices whole argument
 /// expressions, so a function call composes like a macro. Placeholders nested inside a subquery are
 /// left untouched (a function body should keep its parameters at the top level).
-#[allow(
-    clippy::too_many_lines,
-    reason = "one exhaustive arm per Expr variant; mirrors substitute_expr"
-)]
 pub(crate) fn substitute_param_exprs(
     expr: &mut ast::Expr,
     args: &[ast::Expr],
     param_names: &[String],
 ) {
+    crate::stack::grow_if_short(move || substitute_param_exprs_step(expr, args, param_names));
+}
+
+/// [`substitute_param_exprs`], with the stack to go on with.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one exhaustive arm per Expr variant; mirrors substitute_expr"
+)]
+fn substitute_param_exprs_step(expr: &mut ast::Expr, args: &[ast::Expr], param_names: &[String]) {
     match expr {
         ast::Expr::Parameter(n) => {
             if let Some(arg) = args.get(*n) {
@@ -645,6 +665,11 @@ pub(crate) fn substitute_param_exprs(
 }
 
 fn substitute_stmt(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || substitute_stmt_step(stmt, params))
+}
+
+/// [`substitute_stmt`], with the stack to go on with.
+fn substitute_stmt_step(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Result<(), Error> {
     match stmt {
         ast::Statement::Select(select) => substitute_select(select, params),
         ast::Statement::SetOperation(set) => substitute_set_body(&mut set.body, params),
@@ -720,6 +745,11 @@ fn substitute_merge(merge: &mut ast::Merge, params: &[ast::Expr]) -> Result<(), 
 }
 
 fn substitute_set_body(body: &mut ast::SelectBody, params: &[ast::Expr]) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || substitute_set_body_step(body, params))
+}
+
+/// [`substitute_set_body`], with the stack to go on with.
+fn substitute_set_body_step(body: &mut ast::SelectBody, params: &[ast::Expr]) -> Result<(), Error> {
     match body {
         ast::SelectBody::Select(select) => substitute_select(select, params),
         ast::SelectBody::SetOp { left, right, .. } => {
@@ -818,11 +848,16 @@ fn substitute_opt(expr: Option<&mut ast::Expr>, params: &[ast::Expr]) -> Result<
     expr.map_or(Ok(()), |e| substitute_expr(e, params))
 }
 
+fn substitute_expr(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || substitute_expr_step(expr, params))
+}
+
+/// [`substitute_expr`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-expression-variant walker; length tracks the AST"
 )]
-fn substitute_expr(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
+fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
     match expr {
         ast::Expr::Parameter(n) => {
             let value = params.get(*n).cloned().ok_or_else(|| {
