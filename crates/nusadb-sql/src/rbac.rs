@@ -118,9 +118,23 @@ const FALSE: &str = "f";
 /// Whether the stored bytes of a catalog row may hold the text `needle`. A text value is stored as
 /// its own bytes, so a row without them cannot name it, and a lookup of one object skips decoding
 /// the rows of every other.
-fn may_name(bytes: &[u8], needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    needle.is_empty() || bytes.windows(needle.len()).any(|window| window == needle)
+pub(crate) fn may_name(bytes: &[u8], needle: &str) -> bool {
+    let Some((&first, rest)) = needle.as_bytes().split_first() else {
+        return true;
+    };
+    // Only the places that hold the first byte are compared.
+    let mut from = 0;
+    while let Some(found) = bytes
+        .get(from..)
+        .and_then(|tail| tail.iter().position(|&b| b == first))
+    {
+        let at = from + found + 1;
+        if bytes.get(at..at + rest.len()) == Some(rest) {
+            return true;
+        }
+        from = at;
+    }
+    false
 }
 
 /// Render a flag for storage.
@@ -3249,4 +3263,22 @@ pub fn denied(kind: ObjectKind, object: &str, privilege: Privilege) -> Error {
         privilege = privilege.as_str(),
         noun = kind.noun(),
     ))
+}
+
+#[cfg(test)]
+mod may_name_tests {
+    use super::may_name;
+
+    /// A row may name a text exactly when its bytes hold the text's bytes somewhere.
+    #[test]
+    fn a_row_may_name_a_text_only_when_it_holds_its_bytes() {
+        assert!(may_name(b"\x03table\x02v1\x05alice", "v1"));
+        assert!(may_name(b"vvv1", "v1"));
+        assert!(may_name(b"abc", "abc"));
+        assert!(may_name(b"abc", ""));
+        assert!(!may_name(b"abc", "abcd"));
+        assert!(!may_name(b"v2v3", "v1"));
+        assert!(!may_name(b"", "a"));
+        assert!(!may_name(b"aaab", "aac"));
+    }
 }

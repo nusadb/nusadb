@@ -4631,6 +4631,9 @@ fn load_view_def(
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, name) {
+            continue;
+        }
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice()
             && n == name
@@ -4653,6 +4656,9 @@ fn view_def_tid(
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, name) {
+            continue;
+        }
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if let [ast::Value::Text(n), _] = row.as_slice()
             && n == name
@@ -4676,6 +4682,9 @@ fn delete_view_def(
     let mut victims = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, name) {
+            continue;
+        }
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if matches!(row.first(), Some(ast::Value::Text(n)) if n == name) {
             victims.push(tid);
