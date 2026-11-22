@@ -519,3 +519,30 @@ fn a_stripped_superuser_is_not_served_its_cached_superuser_plan() {
         "a stripped superuser must be re-checked, not served the cached superuser plan"
     );
 }
+
+/// A plan of thousands of joined relations is as many levels deep. Storing it in the cache and
+/// serving it from there clones it, on a thread whose own stack, the smallest a statement may be
+/// given, holds far less than that clone.
+#[test]
+fn a_deep_plan_is_cached_and_served_on_a_small_stack() {
+    use std::fmt::Write as _;
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    run(engine, "CREATE TABLE tt (a INT)");
+    let mut sql = String::from("SELECT count(*) FROM tt t0");
+    for i in 1..4000 {
+        write!(sql, " JOIN tt t{i} ON t{i}.a = t{}.a", i - 1).expect("write");
+    }
+    let small = std::thread::Builder::new()
+        .stack_size(nusadb_sql::stack::MIN_STATEMENT_STACK_SIZE)
+        .spawn(move || {
+            let mut cache = PlanCache::new();
+            for _ in 0..2 {
+                let stmt = parse(&sql).expect("parse");
+                plan_cached(&mut cache, &sql, stmt, &EngineCatalog(engine), engine)
+                    .expect("planned");
+            }
+            cache.hits()
+        })
+        .expect("spawn");
+    assert_eq!(small.join().expect("the thread ended"), 1);
+}

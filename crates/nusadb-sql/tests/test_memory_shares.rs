@@ -203,6 +203,15 @@ fn values_past_the_size_limit_are_refused(engine: &dyn StorageEngine) {
         rows(engine, "SELECT length(repeat('ab', 400000))").unwrap(),
         vec![vec![nusadb_sql::ast::Value::Int(800_000)]]
     );
+    // Text in a JSON document counts as the string it becomes there, not as twice its length.
+    assert_eq!(
+        rows(
+            engine,
+            "SELECT length(json_build_array(repeat('x', 700000))::text)"
+        )
+        .unwrap(),
+        vec![vec![nusadb_sql::ast::Value::Int(700_004)]]
+    );
     set_max_value_bytes(0);
     assert_eq!(
         rows(engine, "SELECT length(repeat('ab', 600000))").unwrap(),
