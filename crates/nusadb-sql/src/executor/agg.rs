@@ -515,7 +515,8 @@ pub(crate) struct Acc {
     /// `json_object_agg`, the ordered-set and hypothetical-set aggregates), with the room the
     /// vectors collecting them grow by, held of the server's share (see [`Acc::collect`]).
     collected: super::spill::CollectHold,
-    /// The bytes those values take, without that room: the size of the value the aggregate makes.
+    /// The size of the value the aggregate makes of them: what they hold, without that room and
+    /// without their places in it beyond a number's size (see [`content_bytes`]).
     collected_size: usize,
     count: i64,
     sum: f64,
@@ -602,13 +603,24 @@ fn collected_bytes(value: &ast::Value) -> usize {
     super::ops::value_bytes(value) - std::mem::size_of::<ast::Value>()
 }
 
+/// The bytes one collected value adds to the size of the value an aggregate makes: what it holds
+/// (the bytes of a text or a byte string), and 8 for its place, a number's own size.
+fn content_bytes(value: &ast::Value) -> usize {
+    collected_bytes(value) + 8
+}
+
+/// [`content_bytes`] of each value of `row`.
+fn row_content_bytes(row: &[ast::Value]) -> usize {
+    row.iter().map(content_bytes).sum()
+}
+
 impl Acc {
     /// Count a value this aggregate collects: `size` bytes of the value it makes, `held` bytes more
     /// of memory (the value's own, and the room the vector collecting it grows by). What it collects
-    /// is its result, one value, and cannot go to disk: once the values take more than the size
-    /// limit of one value the aggregate is refused with `54000`, and once the server share has no
-    /// room for what it holds, with `53200`. The work memory and the statement share, which bound
-    /// the stages that can spill, do not bound it.
+    /// is its result, one value, and cannot go to disk: once the value it makes would be larger than
+    /// the size limit of one value the aggregate is refused with `54000`, and once the server share
+    /// has no room for what it holds, with `53200`. The work memory and the statement share, which
+    /// bound the stages that can spill, do not bound it.
     fn collect(&mut self, held: usize, size: usize) -> Result<(), Error> {
         let limit = super::eval::max_value_bytes();
         let collected = self.collected_size.saturating_add(size);
@@ -1260,10 +1272,9 @@ fn push_agg_sort_keys(acc: &mut Acc, call: &AggregateCall, row: &Row) -> Result<
         keys.push(eval_arg(&key.expr, row)?);
     }
     // The keys an ordered aggregate sorts its values by are held beside them.
-    let size = super::ops::row_bytes(&keys);
     acc.collect(
-        size - std::mem::size_of::<Row>() + push_growth(&acc.agg_sort_keys),
-        size,
+        super::ops::row_bytes(&keys) - std::mem::size_of::<Row>() + push_growth(&acc.agg_sort_keys),
+        row_content_bytes(&keys),
     )?;
     acc.agg_sort_keys.push(keys);
     Ok(())
@@ -2000,7 +2011,7 @@ pub(super) fn accumulate_row(
                     }
                     acc.collect(
                         collected_bytes(&value) + push_growth(&acc.array_items),
-                        super::ops::value_bytes(&value),
+                        content_bytes(&value),
                     )?;
                     acc.array_items.push(value);
                     push_agg_sort_keys(acc, call, row)?;
@@ -2029,7 +2040,7 @@ pub(super) fn accumulate_row(
                             + collected_bytes(&value)
                             + push_growth(&acc.object_keys)
                             + push_growth(&acc.array_items),
-                        super::ops::value_bytes(&key) + super::ops::value_bytes(&value),
+                        content_bytes(&key) + content_bytes(&value),
                     )?;
                     acc.object_keys.push(key);
                     acc.array_items.push(value);
@@ -2066,10 +2077,10 @@ pub(super) fn accumulate_row(
                     for key in &call.ordered_set_keys {
                         tuple.push(eval_arg(&key.expr, row)?);
                     }
-                    let size = super::ops::row_bytes(&tuple);
                     acc.collect(
-                        size - std::mem::size_of::<Row>() + push_growth(&acc.ordered_key_tuples),
-                        size,
+                        super::ops::row_bytes(&tuple) - std::mem::size_of::<Row>()
+                            + push_growth(&acc.ordered_key_tuples),
+                        row_content_bytes(&tuple),
                     )?;
                     acc.ordered_key_tuples.push(tuple);
                     acc.any_seen = true;
@@ -2397,7 +2408,7 @@ fn fold_distinct_value(
         F::StringAgg => {
             acc.collect(
                 collected_bytes(&value) + push_growth(&acc.array_items),
-                super::ops::value_bytes(&value),
+                content_bytes(&value),
             )?;
             acc.array_items.push(value);
             push_agg_sort_keys(acc, call, row)?;
@@ -2436,7 +2447,7 @@ fn fold_distinct_value(
         F::PercentileCont | F::PercentileDisc | F::Mode => {
             acc.collect(
                 collected_bytes(&value) + push_growth(&acc.ordered_values),
-                super::ops::value_bytes(&value),
+                content_bytes(&value),
             )?;
             acc.ordered_values.push(value);
         },

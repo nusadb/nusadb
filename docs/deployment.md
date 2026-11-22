@@ -263,8 +263,9 @@ strings, full-text values, XML, arrays and vectors as text is. What does not spi
 inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, and the
 result of a `UNION` (not `UNION ALL`) recursive CTE. An aggregate whose result is what it collects
 (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates) makes one
-value: the values it collects may take up to the size limit of one value, and past it the aggregate
-is refused with `54000`; what such aggregates of every running statement hold together, with the
+value: that value may be as large as the size limit of one value, counted by what its values hold
+(the bytes of a text or a byte string) and 8 bytes for each of them, and past it the aggregate is
+refused with `54000`; the memory such aggregates of every running statement hold together, with the
 room the vectors collecting their values grow by, answers to the server share, past which they are
 refused with `53200`. A stage holding a single row
 (an aggregate's result, or a value a statement returns) may hold that much too. A statement
