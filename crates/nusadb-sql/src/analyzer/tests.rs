@@ -2905,22 +2905,25 @@ fn an_overlay_answers_every_question_of_the_catalog() {
     }
 }
 
-/// A predicate leaks a row when it applies something not leakproof to the row's columns: a
-/// function, arithmetic, a cast that can fail, a pattern match or a subquery. Comparisons, the
-/// boolean connectives, `IN`, `BETWEEN` and `IS NULL` over columns and constants do not, and
-/// neither does anything over constants alone.
+/// The `WHERE` predicate the analyzer makes of `predicate` over `users`.
+fn users_filter(predicate: &str) -> crate::planner::TypedExpr {
+    let LogicalPlan::Select(p) = plan(
+        &format!("SELECT id FROM users WHERE {predicate}"),
+        &catalog(),
+    )
+    .unwrap() else {
+        panic!("expected a SELECT plan");
+    };
+    p.filter.unwrap()
+}
+
+/// A predicate leaks a row when anything in it is not leakproof, whatever it reads: a function,
+/// arithmetic, a cast that can fail, a pattern match or a subquery, over the row's columns or over
+/// constants alone, in any branch of a `CASE` or argument of a `COALESCE`. Comparisons, the
+/// boolean connectives, `IN`, `BETWEEN`, `IS NULL`, the casts that cannot fail and `CASE` and
+/// `COALESCE` over such parts do not.
 #[test]
 fn which_predicates_may_run_on_a_row_the_policies_hide() {
-    let filter = |predicate: &str| {
-        let LogicalPlan::Select(p) = plan(
-            &format!("SELECT id FROM users WHERE {predicate}"),
-            &catalog(),
-        )
-        .unwrap() else {
-            panic!("expected a SELECT plan");
-        };
-        p.filter.unwrap()
-    };
     for leakproof in [
         "id = 1",
         "id = 1 AND name = 'x'",
@@ -2930,13 +2933,13 @@ fn which_predicates_may_run_on_a_row_the_policies_hide() {
         "name IS NULL",
         "active IS TRUE",
         "id IS DISTINCT FROM age",
-        "1 / 0 = 1",
-        "id = abs(-4)",
         "CAST(id AS BIGINT) = 5",
         "COALESCE(age, 0) = 3",
+        "CASE WHEN id = 3 THEN name = 'x' ELSE true END",
+        "CASE name WHEN 'x' THEN true ELSE age IS NULL END",
     ] {
         assert!(
-            !super::expr_leaks_row(&filter(leakproof)),
+            !super::expr_leaks_row(&users_filter(leakproof)),
             "{leakproof} leaks"
         );
     }
@@ -2950,10 +2953,71 @@ fn which_predicates_may_run_on_a_row_the_policies_hide() {
         "id IN (SELECT 1)",
         "EXISTS (SELECT 1 WHERE users.id = 1)",
         "id = 1 AND lower(name) = 'x'",
+        "1 / 0 = 1",
+        "id = abs(-4)",
+        "id = length('abc')",
+        "CASE WHEN id = 3 THEN 1 / 0 = 1 ELSE true END",
+        "CASE name WHEN 'x' THEN 1 % 0 = 1 ELSE true END",
+        "COALESCE(CASE WHEN id = 3 THEN 1 / 0 END, 1) = 1",
+        "CASE WHEN id = 3 THEN CAST('abc' AS INT) = 1 ELSE true END",
+        "CASE WHEN id = 3 THEN 9223372036854775807 + 1 > 0 ELSE true END",
+        "id IN (abs(1), 2)",
+        "id = 1 OR lower('X') = 'x'",
+        "now() IS NOT NULL",
     ] {
         assert!(
-            super::expr_leaks_row(&filter(leaky)),
+            super::expr_leaks_row(&users_filter(leaky)),
             "{leaky} is leakproof"
         );
     }
+}
+
+/// The barrier folds a part over constants that evaluates to its value first, so a key written
+/// with one stays beside the policy, where an index scan can use it; one whose evaluation fails,
+/// and every conjunct that is not leakproof, run only where the policy and the leakproof
+/// conjuncts accepted the row, the conjuncts that call no routine and run no subquery before the
+/// ones that do.
+#[test]
+fn the_barrier_runs_what_may_leak_only_under_the_policy() {
+    let policy = users_filter("active");
+    let beside_only = super::security_barrier(policy.clone(), Some(users_filter("id = 2 + 3")));
+    assert_eq!(
+        beside_only,
+        super::and_exprs(policy.clone(), users_filter("id = 5")),
+        "{beside_only:?}"
+    );
+    // The guard: the policy, then each leakproof conjunct.
+    for (gated, guard) in [
+        ("1 / 0 = 1", policy.clone()),
+        ("id = abs(-4)", policy.clone()),
+        (
+            "1 / id > 0 AND id = 7",
+            super::and_exprs(policy.clone(), users_filter("id = 7")),
+        ),
+    ] {
+        let barrier = super::security_barrier(policy.clone(), Some(users_filter(gated)));
+        let case = match &barrier.kind {
+            TypedExprKind::Binary { left, .. } => left.as_ref(),
+            _ => &barrier,
+        };
+        let TypedExprKind::Case { branches, .. } = &case.kind else {
+            panic!("{gated} is not under the policy: {barrier:?}");
+        };
+        assert_eq!(branches[0].when, guard, "{gated}: {barrier:?}");
+    }
+    // A conjunct running a subquery runs after one that does not, whatever their order.
+    let barrier = super::security_barrier(
+        policy,
+        Some(users_filter("id IN (SELECT 1) AND 1 / id > 0")),
+    );
+    let TypedExprKind::Case { branches, .. } = &barrier.kind else {
+        panic!("{barrier:?}");
+    };
+    let TypedExprKind::Case {
+        branches: inner, ..
+    } = &branches[0].then.kind
+    else {
+        panic!("{barrier:?}");
+    };
+    assert_eq!(inner[0].when, users_filter("1 / id > 0"), "{barrier:?}");
 }

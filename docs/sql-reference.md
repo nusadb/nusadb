@@ -3361,19 +3361,32 @@ RESET ROLE;
 A policy may name its table in its predicates, whatever alias a statement gives the table.
 
 The policies decide on every row before anything the statement itself evaluates on it. A function
-the statement calls in its `WHERE` (or in a subquery there), a cast, arithmetic, and its select
-list, sort and grouping keys run only on rows the policies accept: they never see a row the
-policies hide, and an error such an expression would raise on a hidden row (a division by zero, a
-failed cast) is not raised. This holds for `SELECT` and for the `UPDATE` and `DELETE` that policies
-narrow, through views, CTEs, subqueries and `LATERAL`, in cursors and prepared statements, over both
-protocols. Only a leakproof condition may run beside the policies, before they have decided:
-comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list,
-`BETWEEN`, `IS [NOT] NULL`, `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, and `CASE`,
-`COALESCE` and widening casts over such parts, over columns and constants. Such a condition still
-narrows an index scan, so a lookup by key on a table with row-level security keeps its index. No
-function is leakproof, built-in or user-defined, unless it is applied to constants only. An upsert
-(`INSERT ... ON CONFLICT DO UPDATE`) whose conflicting row the `UPDATE` policies do not grant is
-refused with `42501` before its `WHERE` or `SET` is evaluated on that row.
+the statement calls in its `WHERE` (or in a subquery there), whatever its arguments, a cast,
+arithmetic, and its select list, sort and grouping keys run only on rows the policies accept: a
+function is never called for a row the policies hide, and an error the statement would raise on a
+hidden row (a division by zero, a failed cast, a value out of range) is not raised, also when the
+part that would raise reads no column of the row, as a branch of a `CASE` or `COALESCE` over
+constants. This holds for `SELECT` and for the `UPDATE` and `DELETE` that policies narrow, through
+views, CTEs, subqueries and `LATERAL`, in cursors and prepared statements, over both protocols.
+
+Only a leakproof condition may run beside the policies, before they have decided: a leakproof
+condition fails on no value and changes nothing. Leakproof are comparisons (`=`, `<>`, `<`, `<=`,
+`>`, `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list, `BETWEEN`, `IS [NOT] NULL`,
+`IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, `CASE`, `COALESCE` and widening casts,
+when every part of them is one of these, a column or a constant. No function is leakproof, built-in
+or user-defined, whatever its arguments, and neither is arithmetic or any other cast; a part over
+constants alone that evaluates without an error is replaced by its value first, so `id = 1 + 1`
+is leakproof. A leakproof condition still narrows an index scan, so a lookup by key on a table with
+row-level security keeps its index. Every other condition runs after the policies and the
+leakproof conditions, on the rows they accept: the ones that call no user-defined function and run
+no subquery first, then the others, each in the order written, and within each its `AND` and `OR`
+left to right and only as far as needed. So a function in such a condition is called once for each
+row it is reached on, and a part over constants that fails (`1/0`) raises its error only when it is
+evaluated on a row the policies accept, not before any row is read.
+
+An upsert (`INSERT ... ON CONFLICT DO UPDATE`) whose conflicting row the `UPDATE` policies do not
+grant is refused with `42501` before its `WHERE` or `SET` is evaluated on that row, even when its
+`WHERE` would have left the row as it is.
 
 A policy's predicates name relations the way a view's body does: the schema each unqualified name
 resolved to when the policy was created (or altered, for a clause `ALTER POLICY` replaces) is

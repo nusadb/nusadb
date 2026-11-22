@@ -1,8 +1,11 @@
 //! Row-level security as a security barrier: the policies decide on every row first, and what the
 //! statement itself evaluates (its WHERE, the functions it calls there, its subqueries, its select
 //! list, its sort and grouping keys, an upsert's WHERE and SET) runs only on rows they accept. A
-//! function the session calls never sees a hidden row, and nothing it would raise on one is
-//! raised. Leakproof predicates may still run beside the policies, so a point lookup keeps its index.
+//! function the session calls, whatever its arguments, is never called for a hidden row, and
+//! nothing the statement would raise on one is raised, also where the part that would raise or
+//! call reads no column. Only leakproof predicates (comparisons, the boolean connectives, `IN`,
+//! `BETWEEN`, `IS NULL`, `CASE` and `COALESCE` over such parts) run beside the policies, so a point
+//! lookup keeps its index.
 
 #![allow(
     clippy::unwrap_used,
@@ -201,6 +204,142 @@ async fn an_error_a_hidden_row_would_raise_is_not_raised() {
     }
     ok(alice, "UPDATE sec SET n = n WHERE 1 / n > 0").await;
     ok(alice, "DELETE FROM sec WHERE 1 / n > 100").await;
+}
+
+/// What reads no column is judged by what it does too: a branch over constants that would raise,
+/// in a `CASE` or `COALESCE` whose condition reads the row, runs only on a row the policies accept.
+#[tokio::test]
+async fn a_failing_part_over_constants_runs_only_on_rows_the_policies_accept() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    for extended in [false, true] {
+        for fails in [
+            "1 / 0 = 1",
+            "1 % 0 = 1",
+            "CAST('x' AS INT) = 1",
+            "9223372036854775807 + 1 > 0",
+            "abs(-9223372036854775807 - 1) > 0",
+            "repeat('x', 2000000000) = 'y'",
+        ] {
+            for (sql, want) in [
+                (
+                    format!(
+                        "SELECT id FROM sec WHERE CASE WHEN secret = 'HIDDEN2' THEN {fails} \
+                         ELSE true END ORDER BY id"
+                    ),
+                    "1|4",
+                ),
+                (
+                    format!(
+                        "SELECT id FROM sec WHERE CASE secret WHEN 'HIDDEN3' THEN {fails} \
+                         ELSE true END ORDER BY id"
+                    ),
+                    "1|4",
+                ),
+                (
+                    format!(
+                        "SELECT id FROM sec WHERE COALESCE(CASE WHEN n = 0 THEN NULL \
+                         ELSE true END, {fails}) ORDER BY id"
+                    ),
+                    "1|4",
+                ),
+                (
+                    format!("SELECT id FROM sec WHERE secret <> 'HIDDEN2' OR {fails} ORDER BY id"),
+                    "1|4",
+                ),
+                (
+                    format!("SELECT id FROM sec WHERE secret = 'HIDDEN2' AND {fails}"),
+                    "",
+                ),
+                (
+                    format!(
+                        "SELECT count(*) FROM (SELECT 1 AS one) t WHERE EXISTS (SELECT 1 FROM sec \
+                         WHERE CASE WHEN secret = 'HIDDEN3' THEN {fails} ELSE false END)"
+                    ),
+                    "0",
+                ),
+            ] {
+                let rows = run_as(alice, &sql, extended)
+                    .await
+                    .unwrap_or_else(|code| panic!("`{sql}` was refused with {code}"));
+                assert_eq!(joined(&rows), want, "{sql} (extended: {extended})");
+            }
+        }
+    }
+    ok(
+        alice,
+        "UPDATE sec SET n = n WHERE CASE WHEN n = 0 THEN 1 / 0 = 1 ELSE true END",
+    )
+    .await;
+    ok(
+        alice,
+        "DELETE FROM sec WHERE CASE WHEN n = 0 THEN 1 / 0 = 1 ELSE false END",
+    )
+    .await;
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM sec").await, "4");
+}
+
+/// A function called with constant arguments, or with none, is called for the rows the policies
+/// accept and the leakproof conditions keep, never for a hidden row.
+#[tokio::test]
+async fn a_function_with_constant_arguments_is_not_called_for_a_hidden_row() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    for sql in [
+        "CREATE TABLE calls (v TEXT)",
+        "CREATE FUNCTION tick() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO calls VALUES ('tick'); RETURN true; END $$",
+        "CREATE FUNCTION named(x TEXT) RETURNS TEXT LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO calls VALUES (x); RETURN x; END $$",
+        "CREATE VIEW secv AS SELECT * FROM sec",
+    ] {
+        ok(alice, sql).await;
+    }
+    // Alice is shown rows 1 (n = 1) and 4 (n = 4).
+    for extended in [false, true] {
+        for (sql, want, calls) in [
+            ("SELECT id FROM sec WHERE tick() ORDER BY id", "1|4", "2"),
+            ("SELECT id FROM sec WHERE n > 1 AND tick()", "4", "1"),
+            ("SELECT id FROM sec WHERE tick() AND n > 1", "4", "1"),
+            ("SELECT id FROM sec WHERE secret = named('x')", "", "2"),
+            (
+                "SELECT id FROM sec WHERE secret IN (named('a'), named('b'))",
+                "",
+                "4",
+            ),
+            (
+                "SELECT id FROM sec WHERE secret = 'visible1' OR tick() ORDER BY id",
+                "1|4",
+                "1",
+            ),
+            (
+                "SELECT id FROM sec WHERE CASE WHEN secret = 'HIDDEN2' THEN tick() \
+                 ELSE true END ORDER BY id",
+                "1|4",
+                "0",
+            ),
+            (
+                "SELECT id FROM sec WHERE COALESCE(CASE WHEN n = 0 THEN NULL ELSE true END, \
+                 tick()) ORDER BY id",
+                "1|4",
+                "0",
+            ),
+            ("SELECT id FROM secv WHERE tick() ORDER BY id", "1|4", "2"),
+        ] {
+            let rows = run_as(alice, sql, extended)
+                .await
+                .unwrap_or_else(|code| panic!("`{sql}` was refused with {code}"));
+            assert_eq!(joined(&rows), want, "{sql} (extended: {extended})");
+            assert_eq!(
+                one(alice, "SELECT count(*) FROM calls").await,
+                calls,
+                "{sql} (extended: {extended})"
+            );
+            ok(alice, "DELETE FROM calls").await;
+        }
+    }
+    ok(alice, "UPDATE sec SET n = n WHERE tick()").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM calls").await, "2");
 }
 
 #[tokio::test]

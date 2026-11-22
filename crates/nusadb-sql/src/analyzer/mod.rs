@@ -1733,26 +1733,25 @@ pub(crate) fn ivm_base_table(body: &SelectPlan) -> Option<IvmBase> {
 }
 
 /// Whether evaluating `expr` on a row may tell its caller more about the row than the value it
-/// yields: whether it applies to the row's columns anything that is not leakproof.
+/// yields: whether anything in it is not leakproof, whatever it reads.
 ///
-/// Leakproof are the operations that read values and fail on none: comparisons (`=`, `<>`, `<`,
-/// `<=`, `>`, `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list, `BETWEEN`, `IS [NOT] NULL`,
-/// `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, `CASE` and `COALESCE` over leakproof
-/// parts, and the widening casts that cannot fail. Every function, user-defined or built-in, every
-/// other cast and operator (arithmetic can overflow or divide by zero, a cast can reject a value),
-/// pattern matches and subqueries are not. A part that reads no column of the row (a constant, a
-/// parameter, a column of an outer query) leaks nothing about it, whatever it calls.
+/// Leakproof is what yields a value for every input, raising no error and changing nothing: a
+/// column, a constant or a column of an outer query; the comparisons (`=`, `<>`, `<`, `<=`, `>`,
+/// `>=`), `IS [NOT] DISTINCT FROM`, `IN` over a list, `BETWEEN`, `IS [NOT] NULL`,
+/// `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`, `AND`, `OR`, `NOT`, `CASE` and `COALESCE`, each only when
+/// every part of it is leakproof; and a cast that cannot fail ([`cast_cannot_fail`]) of a leakproof
+/// part. Nothing else is: no function, built-in or user-defined, whatever its arguments; no other
+/// operator (arithmetic can overflow or divide by zero); no other cast; no pattern match and no
+/// subquery. A part over constants alone is judged by what it does like any other: the lazy branch
+/// of a `CASE` that divides by zero, or calls a function, makes the `CASE` not leakproof.
 pub(crate) fn expr_leaks_row(expr: &TypedExpr) -> bool {
     crate::stack::grow_if_short(|| expr_leaks_row_step(expr))
 }
 
 fn expr_leaks_row_step(expr: &TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
-    if !expr_reads_row(expr) {
-        return false;
-    }
     match &expr.kind {
-        K::Column(_) => false,
+        K::Literal(_) | K::Column(_) | K::OuterColumn { .. } => false,
         K::Binary { left, op, right } => {
             !matches!(
                 op,
@@ -1819,17 +1818,15 @@ const fn cast_cannot_fail(from: ColumnType, to: ColumnType) -> bool {
     )
 }
 
-/// Whether `expr` reads a column of the row it is evaluated on (an outer query's column is a
-/// value fixed for the whole evaluation, not this row's).
-fn expr_reads_row(expr: &TypedExpr) -> bool {
+/// Whether `expr` calls a user-defined function or runs a subquery, the costly parts of a
+/// predicate, which a filter evaluates after its other conjuncts.
+fn calls_routine_or_subquery(expr: &TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
         match &node.kind {
-            // A subquery's own columns are not this row's; one it correlates with this row is read
-            // through the outer reference the subquery holds, which it may pass to anything.
-            K::Column(_)
-            | K::AggregateRef(_)
+            K::ScalarUdf { .. }
+            | K::NusaCall { .. }
             | K::ScalarSubquery(_)
             | K::Exists { .. }
             | K::InSubquery { .. }
@@ -1840,13 +1837,69 @@ fn expr_reads_row(expr: &TypedExpr) -> bool {
     false
 }
 
+/// `CASE WHEN when THEN then ELSE false END`: `then` evaluated only on a row `when` accepts.
+fn only_where(when: TypedExpr, then: TypedExpr) -> TypedExpr {
+    TypedExpr {
+        kind: crate::planner::TypedExprKind::Case {
+            operand: None,
+            branches: vec![TypedCaseBranch { when, then }],
+            default: Some(Box::new(TypedExpr {
+                kind: crate::planner::TypedExprKind::Literal(ast::Value::Bool(false)),
+                ty: ColumnType::Bool,
+            })),
+        },
+        ty: ColumnType::Bool,
+    }
+}
+
+/// `expr`, a condition a filter keeps a row by only when it is true, with each `AND` and `OR` at its
+/// top evaluated left to right and only as far as needed: `a AND b` as
+/// `CASE WHEN a THEN b ELSE false END`, `a OR b` as `CASE WHEN a THEN true ELSE b END`. The filter
+/// keeps the same rows (a null drops a row as false does), and a part the left side already decided
+/// is not evaluated.
+fn decided_left_to_right(expr: TypedExpr) -> TypedExpr {
+    crate::stack::grow_if_short(|| match expr.kind {
+        crate::planner::TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::And,
+            right,
+        } => only_where(decided_left_to_right(*left), decided_left_to_right(*right)),
+        crate::planner::TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::Or,
+            right,
+        } => TypedExpr {
+            kind: crate::planner::TypedExprKind::Case {
+                operand: None,
+                branches: vec![TypedCaseBranch {
+                    when: decided_left_to_right(*left),
+                    then: TypedExpr {
+                        kind: crate::planner::TypedExprKind::Literal(ast::Value::Bool(true)),
+                        ty: ColumnType::Bool,
+                    },
+                }],
+                default: Some(Box::new(decided_left_to_right(*right))),
+            },
+            ty: ColumnType::Bool,
+        },
+        kind => TypedExpr { kind, ty: expr.ty },
+    })
+}
+
 /// `policy`, the row-level security predicate of a table, with `user`, the predicate the statement
 /// gives over the same rows, as a security barrier: the policy decides on every row, and the
 /// conjuncts of `user` that may leak a row ([`expr_leaks_row`]) are evaluated only on a row the
-/// policy accepted, as `CASE WHEN policy THEN rest ELSE false END`, so a function the session calls
-/// in them never sees a row the policy hides, and nothing it could raise on one is raised. The
-/// leakproof conjuncts stay beside the policy, where an index scan can still use them; they reveal
-/// nothing about a row they are evaluated on.
+/// policy and the leakproof conjuncts accepted, so a function the session calls in them never sees
+/// a row the policy hides, and nothing they could raise on one is raised. Those conjuncts run one
+/// after another, each only on a row the ones before it accepted: the ones that call no
+/// user-defined function and run no subquery first, in their order, then the others in theirs;
+/// the `AND` and `OR` within each are evaluated left to right, as far as needed
+/// ([`decided_left_to_right`]). The leakproof conjuncts also stay beside the policy, where an
+/// index scan can still use them; they reveal nothing about a row they are evaluated on.
+///
+/// Each conjunct is folded first, as the planner folds a filter: a part over constants whose
+/// evaluation succeeds becomes its value, which reveals nothing; one whose evaluation fails stays
+/// as it is and leaves its conjunct to run under the policy.
 pub(super) fn security_barrier(policy: TypedExpr, user: Option<TypedExpr>) -> TypedExpr {
     let Some(user) = user else {
         return policy;
@@ -1865,26 +1918,25 @@ pub(super) fn security_barrier(policy: TypedExpr, user: Option<TypedExpr>) -> Ty
                 pending.push(*right);
                 pending.push(*left);
             },
-            kind => conjuncts.push(TypedExpr { kind, ty }),
+            kind => conjuncts.push(crate::planner::fold_constants(TypedExpr { kind, ty })),
         }
     }
     let (gated, beside): (Vec<TypedExpr>, Vec<TypedExpr>) =
         conjuncts.into_iter().partition(expr_leaks_row);
-    let mut combined = match gated.into_iter().reduce(and_exprs) {
+    let (costly, cheap): (Vec<TypedExpr>, Vec<TypedExpr>) =
+        gated.into_iter().partition(calls_routine_or_subquery);
+    // Innermost last: each gated conjunct runs only where everything before it accepted the row.
+    let mut gated = cheap
+        .into_iter()
+        .chain(costly)
+        .map(decided_left_to_right)
+        .rev();
+    let mut combined = match gated.next() {
         None => policy,
-        Some(rest) => TypedExpr {
-            kind: crate::planner::TypedExprKind::Case {
-                operand: None,
-                branches: vec![TypedCaseBranch {
-                    when: policy,
-                    then: rest,
-                }],
-                default: Some(Box::new(TypedExpr {
-                    kind: crate::planner::TypedExprKind::Literal(ast::Value::Bool(false)),
-                    ty: ColumnType::Bool,
-                })),
-            },
-            ty: ColumnType::Bool,
+        Some(last) => {
+            let rest = gated.fold(last, |rest, before| only_where(before, rest));
+            let guard = beside.iter().cloned().fold(policy, and_exprs);
+            only_where(guard, rest)
         },
     };
     for conjunct in beside {
