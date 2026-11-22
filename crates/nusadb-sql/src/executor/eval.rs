@@ -3672,7 +3672,7 @@ fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, E
         };
         let val = eval(val_expr, row)?;
         bound = bound
-            .saturating_add(key.len().saturating_mul(2))
+            .saturating_add(json_string_len(&key))
             .saturating_add(json_text_bound(&val));
         within_value_limit(bound)?;
         pairs.push((key, crate::json::value_to_json(&val)));
@@ -3680,13 +3680,27 @@ fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, E
     Ok(ast::Value::Json(crate::json::build_object(pairs)))
 }
 
-/// At most how many bytes `value` takes as an element of a JSON document being built: text and a
-/// document it cannot read as JSON become a JSON string, whose escaping can double them.
+/// At most how many bytes `value` takes as an element of a JSON document being built: text becomes
+/// a JSON string, counted with its escapes; a document it cannot read as JSON becomes one too, and
+/// its escaping can double it.
 fn json_text_bound(value: &ast::Value) -> usize {
     match value {
-        ast::Value::Text(s) | ast::Value::Json(s) => s.len().saturating_mul(2).saturating_add(4),
+        ast::Value::Text(s) => json_string_len(s),
+        ast::Value::Json(s) => s.len().saturating_mul(2).saturating_add(4),
         other => 64 + super::ops::value_heap_bytes_of(other).saturating_mul(2),
     }
+}
+
+/// The bytes of `s` as a JSON string: its two quotes, and each character that is escaped counted
+/// with its escape.
+fn json_string_len(s: &str) -> usize {
+    s.bytes().fold(2usize, |len, byte| {
+        len.saturating_add(match byte {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+    })
 }
 
 /// `json_build_array(v1, v2, ...)`: build a JSON array from the arguments in order. A NULL
@@ -8859,6 +8873,21 @@ mod tests {
         );
         assert!(super::within_value_limit(crate::composite::MAX_TEXT).is_ok());
         assert!(super::within_value_limit(crate::composite::MAX_TEXT + 1).is_err());
+        // Text in a JSON document is counted as the string it becomes there, escapes and all.
+        for text in [
+            "",
+            "plain",
+            "a \"quoted\" \\ path",
+            "tab\tline\nfeed\r",
+            "\u{1}\u{1f}\u{8}\u{c}",
+            "\u{e9}\u{7f}",
+        ] {
+            assert_eq!(
+                super::json_string_len(text),
+                serde_json::to_string(text).unwrap().len(),
+                "{text:?}"
+            );
+        }
         assert_eq!(
             run_text(ScalarFunc::Repeat, vec![txt("ab"), lit_int(3)]),
             Value::Text("ababab".to_owned())

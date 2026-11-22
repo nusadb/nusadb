@@ -106,6 +106,16 @@ fn stages_that_hold_their_input_answer_to_the_work_memory() {
         let err = run(engine, &mut session, sql).expect_err(sql);
         assert_eq!(err.sqlstate(), "54000", "{sql}: {err}");
     }
+    // The limit is on the size of the value an aggregate makes, not on the room the vector that
+    // collects its values grows by: 5000 values in a vector with room for 8192 fit a limit of 6000.
+    set_max_value_bytes(6000 * std::mem::size_of::<Value>());
+    let agg = |n: i64| format!("SELECT cardinality(array_agg(i)) FROM generate_series(1, {n}) i");
+    let Ok(ExecutionResult::Rows { rows, .. }) = run(engine, &mut session, &agg(5000)) else {
+        panic!("5000 values were not collected");
+    };
+    assert_eq!(rows, vec![vec![Value::Int(5000)]]);
+    let err = run(engine, &mut session, &agg(7000)).expect_err("7000 values");
+    assert_eq!(err.sqlstate(), "54000", "{err}");
     set_max_value_bytes(0);
     set_work_mem(64 << 10);
     // A subquery that needs one row holds no more than that.
