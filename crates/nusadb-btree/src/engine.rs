@@ -9560,10 +9560,12 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                     current: None,
                 },
             );
-            // Durable immediately (non-transactional create), under the sequence latch so the
-            // log order of sequence records matches the apply order; RAM is rolled back if the
-            // append fails, so memory never runs ahead of the log.
-            if let Err(e) = self.log_durable(
+            // Logged at once (non-transactional create), under the sequence latch so the log
+            // order of sequence records matches the apply order; RAM is rolled back if the append
+            // fails, so memory never runs ahead of the log. It is not synced on its own: what can
+            // let it escape is synced after it in the log (the creating transaction's commit, a
+            // value drawn from the sequence before it is handed out, the drop a rollback logs).
+            if let Err(e) = self.log(
                 &LoggedOp::SeqCreate {
                     id,
                     def: def.clone(),

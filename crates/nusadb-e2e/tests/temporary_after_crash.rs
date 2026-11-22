@@ -627,6 +627,10 @@ fn a_sequence_left_by_an_uncommitted_create_goes_with_its_dead_schema() {
         third.run("SELECT 1");
         third.run("BEGIN");
         third.run("CREATE TEMP TABLE y (id SERIAL)");
+        // A sequence's creation is logged at once and made durable by what is synced after it in
+        // the log: here another session's commit, so the crash below finds every creation above.
+        let mut fourth = Conn::new(&engine);
+        fourth.run("CREATE TABLE later (id INT)");
         let schema = c.session.temp_schema_name();
         let unrecorded = format!("{}.y_id_seq", third.session.temp_schema_name());
         for seq in [
