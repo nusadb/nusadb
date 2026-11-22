@@ -24,8 +24,10 @@ pub(super) fn note_stats_hash_agg() {
     STATS_HASH_AGG_RUNS.with(|c| c.set(c.get() + 1));
 }
 
-/// A grouped aggregate under a work memory: the input is collected up to the budget and, when it
-/// ends within it, folded by hash, which serves a small input fastest; an input that outgrows the
+/// A grouped aggregate under a work memory. When every aggregate keeps a state of a fixed size,
+/// the input is folded by hash as it streams, into the groups the work memory holds
+/// ([`folded_then_sorted`]). Otherwise the input is collected up to the budget and, when it ends
+/// within it, folded by hash, which serves a small input fastest; an input that outgrows the
 /// budget goes, the rows collected first, to the sort-based fold, which holds one group at a time.
 pub(super) fn bounded_group_aggregate<'a>(
     input: &PhysicalOperator,
@@ -36,6 +38,9 @@ pub(super) fn bounded_group_aggregate<'a>(
     txn: TxnId,
 ) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
     let child = super::stream::stream_op(input, engine, txn)?;
+    if calls.iter().all(keeps_fixed_size_state) {
+        return folded_then_sorted(child, group_keys, calls, config);
+    }
     match super::stream::hold_within(child, config.threshold_bytes, 1)? {
         super::stream::Held::All(held, budget) => {
             let mut source = super::stream::Materialized(held.into_iter());
@@ -61,6 +66,284 @@ pub(super) fn bounded_group_aggregate<'a>(
                 calls,
             )))
         },
+    }
+}
+
+/// What the groups of a hash fold on the vectorized path hold of the work memory and the shares,
+/// when spilling is configured: a group past them is refused ([`GroupBudget::admit`]), and the
+/// statement goes on the row path, which spills.
+pub(crate) struct GroupBudget {
+    budget: super::spill::MemBudget,
+    per_group: usize,
+}
+
+impl GroupBudget {
+    /// The budget for groups of `calls` aggregates, or `None` when spilling is not configured (the
+    /// groups are then held whatever their number).
+    pub(crate) fn new(calls: usize) -> Option<Self> {
+        super::spill::spill_config().map(|config| Self {
+            budget: super::spill::MemBudget::new(config.threshold_bytes),
+            per_group: group_state_bytes(calls),
+        })
+    }
+
+    /// Whether one more group of `key` fits.
+    pub(crate) fn admit(&mut self, key: &Row) -> bool {
+        self.budget
+            .admit_bytes(super::ops::row_bytes(key).saturating_add(self.per_group))
+    }
+
+    /// The refusal of a group that does not fit, which sends the statement to the row path.
+    pub(crate) fn refused() -> Error {
+        Error::Coded {
+            message: "the groups of an aggregate passed the work memory".to_owned(),
+            sqlstate: "53200",
+        }
+    }
+}
+
+/// Whether `call` keeps a state of the same size whatever rows it folds: a count, a sum, an
+/// average, a statistic or a boolean or bitwise fold, or the minimum or maximum of a type whose
+/// values hold no heap, none of them `DISTINCT`, ordered or ordered-set.
+pub(crate) fn keeps_fixed_size_state(call: &AggregateCall) -> bool {
+    use crate::ast::AggregateFunc as F;
+    if call.distinct
+        || !call.order_by.is_empty()
+        || !call.ordered_set_keys.is_empty()
+        || !call.hypothetical_args.is_empty()
+        || call.fraction.is_some()
+    {
+        return false;
+    }
+    match call.func {
+        F::Min | F::Max => call.arg.as_ref().is_some_and(|arg| {
+            matches!(
+                arg.ty.physical(),
+                ColumnType::Bool
+                    | ColumnType::SmallInt
+                    | ColumnType::Int
+                    | ColumnType::BigInt
+                    | ColumnType::Float
+                    | ColumnType::Real
+                    | ColumnType::Numeric { .. }
+                    | ColumnType::Date
+                    | ColumnType::Time
+                    | ColumnType::Timestamp
+                    | ColumnType::TimestampTz
+                    | ColumnType::Interval
+                    | ColumnType::Uuid
+            )
+        }),
+        F::Count
+        | F::Sum
+        | F::Avg
+        | F::BoolAnd
+        | F::BoolOr
+        | F::BitAnd
+        | F::BitOr
+        | F::BitXor
+        | F::Stddev
+        | F::StddevPop
+        | F::Variance
+        | F::VarPop
+        | F::Corr
+        | F::CovarPop
+        | F::CovarSamp
+        | F::RegrCount
+        | F::RegrAvgx
+        | F::RegrAvgy
+        | F::RegrSxx
+        | F::RegrSyy
+        | F::RegrSxy
+        | F::RegrSlope
+        | F::RegrIntercept => true,
+        _ => false,
+    }
+}
+
+/// The most a hash fold of aggregates of a fixed-size state holds of groups before it sorts the
+/// rows of the others (see [`folded_then_sorted`]).
+const HELD_GROUPS_BYTES: usize = 16 << 20;
+
+/// What such a fold keeps of its first rows, to sort them all should its groups fill first.
+const KEPT_ROWS_BYTES: usize = 16 << 20;
+
+/// After this many rows, such a fold whose rows opened a new group for more than half of them sorts
+/// every row instead.
+const EARLY_ROWS: usize = 8192;
+
+/// What holding one more group costs beside its key: its accumulators, its place among the
+/// groups and in their index.
+const fn group_state_bytes(calls: usize) -> usize {
+    calls * std::mem::size_of::<Acc>()
+        + std::mem::size_of::<(Vec<ast::Value>, Vec<Acc>)>()
+        + std::mem::size_of::<(u64, Vec<usize>)>()
+        + 2 * std::mem::size_of::<usize>()
+}
+
+/// The hash fold of [`bounded_group_aggregate`] for aggregates of a fixed-size state: each row of
+/// the streamed input is folded into its group, and a new group is made while the groups fit
+/// [`HELD_GROUPS_BYTES`], the work memory and the shares.
+///
+/// The first rows are kept beside the groups while they fit [`KEPT_ROWS_BYTES`]. Should the groups
+/// fill while those rows are still kept, or should more than half of the first [`EARLY_ROWS`] rows
+/// open a new group (the input repeats its groups little), the groups are let go and every row is
+/// sorted, spilling past the work memory, and folded a group at a time: the sort folds such an
+/// input faster than random places of memory do. Once the kept rows pass that
+/// size they are let go and the groups stay: when they fill, they go on folding their own rows, and
+/// the rows of every other group are sorted and folded from the sort, the held groups first in the
+/// output. A group is folded in one place only, so each result is the one a fold over the whole
+/// input gives, and the input is read once.
+fn folded_then_sorted<'a>(
+    mut child: Box<dyn super::stream::RowSource + '_>,
+    group_keys: &'a [TypedExpr],
+    calls: &'a [AggregateCall],
+    config: &super::spill::SpillConfig,
+) -> Result<Box<dyn super::stream::RowSource + 'a>, Error> {
+    let mut groups = GroupIndex::new();
+    let mut budget = super::spill::MemBudget::new(config.threshold_bytes.min(HELD_GROUPS_BYTES));
+    let per_group = group_state_bytes(calls.len());
+    let mut kept: Option<(Vec<Row>, super::spill::MemBudget)> = Some((
+        Vec::new(),
+        super::spill::MemBudget::new(config.threshold_bytes.min(KEPT_ROWS_BYTES)),
+    ));
+    let order = || -> Vec<crate::planner::OrderByKey> {
+        group_keys
+            .iter()
+            .map(|expr| crate::planner::OrderByKey {
+                expr: expr.clone(),
+                ascending: true,
+                nulls: ast::NullOrdering::Default,
+            })
+            .collect()
+    };
+    while let Some(row) = child.try_next()? {
+        let key = group_keys
+            .iter()
+            .map(|k| eval_arg(k, &row))
+            .collect::<Result<Vec<_>, _>>()?;
+        // An input that opens a new group for most of its first rows repeats its groups little:
+        // it is sorted from the start, as when its groups fill the memory held for them.
+        let repeats_little = kept
+            .as_ref()
+            .is_some_and(|(rows, _)| rows.len() == EARLY_ROWS && groups.len() > EARLY_ROWS / 2);
+        let found = if repeats_little {
+            Err(key)
+        } else {
+            groups.find_or_admit(key, calls.len(), |key| {
+                budget.admit_bytes(super::ops::row_bytes(key).saturating_add(per_group))
+            })
+        };
+        let Ok(at) = found else {
+            if let Some((rows, _kept_budget)) = kept.take() {
+                drop(groups);
+                drop(budget);
+                let mut all = super::stream::HeldThenRest::new(rows, row, child);
+                let sorted = super::spill_sort::sorted_rows(&mut all, &order(), config)?;
+                return Ok(Box::new(SortedGroups::over(
+                    sorted,
+                    std::borrow::Cow::Borrowed(group_keys),
+                    calls,
+                )));
+            }
+            let mut others = OtherGroups {
+                first: Some(row),
+                rest: child,
+                groups: &mut groups,
+                group_keys,
+                calls,
+            };
+            let sorted = super::spill_sort::sorted_rows(&mut others, &order(), config)?;
+            return Ok(Box::new(super::stream::Holding {
+                inner: Box::new(HeldThenSorted {
+                    held: finish_groups(groups, calls)?.into_iter(),
+                    sorted: SortedGroups::over(
+                        sorted,
+                        std::borrow::Cow::Borrowed(group_keys),
+                        calls,
+                    ),
+                }),
+                budget,
+            }));
+        };
+        if let Some(accs) = groups.accs_at(at) {
+            accumulate_row(accs, calls, &row)?;
+        }
+        if let Some((rows, kept_budget)) = &mut kept {
+            if kept_budget.admit(&row) {
+                rows.push(row);
+            } else {
+                kept = None;
+            }
+        }
+    }
+    drop(kept);
+    Ok(Box::new(super::stream::Holding {
+        inner: Box::new(super::stream::Materialized(
+            finish_groups(groups, calls)?.into_iter(),
+        )),
+        budget,
+    }))
+}
+
+/// The output rows of `groups`: each key followed by its aggregates' values.
+fn finish_groups(groups: GroupIndex, calls: &[AggregateCall]) -> Result<Vec<Row>, Error> {
+    let states = groups.into_states();
+    let mut out = Vec::with_capacity(states.len());
+    for (key, accs) in states {
+        let mut out_row = key;
+        for (acc, call) in accs.into_iter().zip(calls) {
+            out_row.push(finalize_aggregate(acc, call)?);
+        }
+        out.push(out_row);
+    }
+    Ok(out)
+}
+
+/// The rest of a hash fold's input once its groups fill the work memory: a row of a group held is
+/// folded into it, and every other row passed on.
+struct OtherGroups<'g, 'r, 'a> {
+    first: Option<Row>,
+    rest: Box<dyn super::stream::RowSource + 'r>,
+    groups: &'g mut GroupIndex,
+    group_keys: &'a [TypedExpr],
+    calls: &'a [AggregateCall],
+}
+
+impl super::stream::RowSource for OtherGroups<'_, '_, '_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        if let Some(row) = self.first.take() {
+            return Ok(Some(row));
+        }
+        while let Some(row) = self.rest.try_next()? {
+            let key = self
+                .group_keys
+                .iter()
+                .map(|k| eval_arg(k, &row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let Some(at) = self.groups.find(&key) else {
+                return Ok(Some(row));
+            };
+            if let Some(accs) = self.groups.accs_at(at) {
+                accumulate_row(accs, self.calls, &row)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The groups a hash fold held, then the ones its sort folded.
+struct HeldThenSorted<'a> {
+    held: std::vec::IntoIter<Row>,
+    sorted: SortedGroups<'a>,
+}
+
+impl super::stream::RowSource for HeldThenSorted<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        match self.held.next() {
+            Some(row) => Ok(Some(row)),
+            None => self.sorted.try_next(),
+        }
     }
 }
 
@@ -1415,6 +1698,45 @@ impl GroupIndex {
             bucket.push(at);
             at
         })
+    }
+
+    /// The position of `key`'s group, making it (with `calls_len` fresh accumulators) on first sight
+    /// when `admit` lets it in: `Err(key)` when it does not.
+    pub(crate) fn find_or_admit(
+        &mut self,
+        key: Vec<ast::Value>,
+        calls_len: usize,
+        admit: impl FnOnce(&Vec<ast::Value>) -> bool,
+    ) -> Result<usize, Vec<ast::Value>> {
+        let bucket = self.index.entry(group_key_hash(&key)).or_default();
+        let found = bucket.iter().copied().find(|&at| {
+            self.states
+                .get(at)
+                .is_some_and(|(k, _)| group_keys_equal(k, &key))
+        });
+        match found {
+            Some(at) => Ok(at),
+            None if admit(&key) => {
+                let at = self.states.len();
+                self.states.push((key, vec![Acc::default(); calls_len]));
+                bucket.push(at);
+                Ok(at)
+            },
+            None => Err(key),
+        }
+    }
+
+    /// The position of `key`'s group, if there is one.
+    pub(crate) fn find(&self, key: &[ast::Value]) -> Option<usize> {
+        self.index
+            .get(&group_key_hash(key))?
+            .iter()
+            .copied()
+            .find(|&at| {
+                self.states
+                    .get(at)
+                    .is_some_and(|(k, _)| group_keys_equal(k, key))
+            })
     }
 
     pub(crate) fn accs_at(&mut self, at: usize) -> Option<&mut Vec<Acc>> {

@@ -284,7 +284,13 @@ fn try_build_step(
             {
                 return Ok(Some(par));
             }
-            if crate::executor::spill_is_configured() {
+            // Under a spill budget, only aggregates of a fixed-size state, whose groups the
+            // operator counts against the work memory (see `GroupedAggregate`).
+            if crate::executor::spill_is_configured()
+                && !calls
+                    .iter()
+                    .all(crate::executor::agg::keeps_fixed_size_state)
+            {
                 return Ok(None);
             }
             let Some(child) = try_build(input, engine, txn, est_scan_rows)? else {

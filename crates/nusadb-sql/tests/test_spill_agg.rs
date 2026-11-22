@@ -109,3 +109,93 @@ fn spilling_group_by_matches_in_memory_then_resets() {
 
     set_spill_config(None);
 }
+
+/// A grouped aggregate whose aggregates keep a fixed-size state folds its input as it streams:
+/// the groups that fit the work memory are folded in memory, every other group is sorted and
+/// folded from the sort, and the answer is the in-memory one whatever share of the groups fits.
+#[test]
+fn groups_folded_in_memory_and_from_the_sort_give_the_in_memory_answer() {
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    exec(
+        engine,
+        &mut session,
+        "CREATE TABLE g (k INT, j TEXT, v INT, f FLOAT, b BOOLEAN)",
+    );
+    exec(
+        engine,
+        &mut session,
+        "INSERT INTO g SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE i % 400 END, \
+         'j' || (i % 3), i, i * 0.5, i % 5 = 0 FROM generate_series(1, 6000) AS i",
+    );
+    let sql = "SELECT k, j, count(*), count(v), sum(v), avg(v), min(v), max(v), min(f), \
+               stddev(f), bool_and(b), bool_or(b), bit_or(v) FILTER (WHERE v > 10) \
+               FROM g GROUP BY k, j";
+    set_spill_config(None);
+    let baseline = rows(engine, &mut session, sql);
+    assert!(baseline.len() > 1000, "{} groups", baseline.len());
+    let dir = std::env::temp_dir();
+    // A budget for none, a few, about half and all of the groups.
+    for threshold_bytes in [64, 64 << 10, 512 << 10, 64 << 20] {
+        set_spill_config(Some(SpillConfig {
+            dir: dir.clone(),
+            threshold_bytes,
+        }));
+        let mut fresh = Session::new(engine);
+        assert_eq!(
+            rows(engine, &mut fresh, sql),
+            baseline,
+            "budget {threshold_bytes}"
+        );
+    }
+    // An input whose first rows repeat a few groups and whose later rows bring many new ones: the
+    // first groups are held and keep folding, and the later ones are sorted.
+    exec(engine, &mut session, "CREATE TABLE late (k INT, v INT)");
+    exec(
+        engine,
+        &mut session,
+        "INSERT INTO late SELECT CASE WHEN i <= 30000 THEN i % 7 ELSE i END, i \
+         FROM generate_series(1, 40000) AS i",
+    );
+    set_spill_config(None);
+    let sql = "SELECT k, count(*), sum(v), min(v), max(v) FROM late GROUP BY k";
+    let baseline = rows(engine, &mut session, sql);
+    assert_eq!(baseline.len(), 10007);
+    for threshold_bytes in [256 << 10, 1 << 20, 4 << 20] {
+        set_spill_config(Some(SpillConfig {
+            dir: dir.clone(),
+            threshold_bytes,
+        }));
+        let mut fresh = Session::new(engine);
+        assert_eq!(
+            rows(engine, &mut fresh, sql),
+            baseline,
+            "budget {threshold_bytes}"
+        );
+    }
+    // A table large enough for the vectorized path: its groups fold there while they fit the work
+    // memory, and the statement goes to the row path, which spills, when they do not.
+    set_spill_config(None);
+    exec(engine, &mut session, "CREATE TABLE big (k INT, v INT)");
+    exec(
+        engine,
+        &mut session,
+        "INSERT INTO big SELECT i % 20000, i FROM generate_series(1, 60000) AS i",
+    );
+    let sql = "SELECT k, count(*), sum(v), min(v), max(v) FROM big GROUP BY k";
+    let baseline = rows(engine, &mut session, sql);
+    assert_eq!(baseline.len(), 20000);
+    for threshold_bytes in [64 << 10, 1 << 20, 256 << 20] {
+        set_spill_config(Some(SpillConfig {
+            dir: dir.clone(),
+            threshold_bytes,
+        }));
+        let mut fresh = Session::new(engine);
+        assert_eq!(
+            rows(engine, &mut fresh, sql),
+            baseline,
+            "budget {threshold_bytes}"
+        );
+    }
+    set_spill_config(None);
+}

@@ -12,9 +12,10 @@
 //! row order ⇒ the output multiset **and** the first-seen emission order are bit-identical to
 //! `run_group_aggregate_streamed` on every CPU.
 //!
-//! Spill parity: when spill-to-disk is configured the row path's bounded-memory **sort-based**
-//! group-by is authoritative, so the routing in [`super::try_build`] falls back before
-//! this operator is built; like the row path's streamed hash group-by, it holds O(groups) state.
+//! Spill parity: when spill-to-disk is configured, this operator runs only for aggregates whose
+//! state has a fixed size, and its groups answer to the work memory and the shares: a group past
+//! them refuses the batch path, and the statement runs on the row path, whose group-by spills.
+//! Without spill-to-disk, like the row path's streamed hash group-by, it holds O(groups) state.
 
 use std::sync::Arc;
 
@@ -23,7 +24,9 @@ use crate::ast;
 use crate::batch::convert::{rows_to_batch, value_at};
 use crate::batch::{Int64Array, RecordBatch, Schema};
 use crate::error::Error;
-use crate::executor::agg::{GroupIndex, finalize_aggregate, fold_count_star, fold_value};
+use crate::executor::agg::{
+    GroupBudget, GroupIndex, finalize_aggregate, fold_count_star, fold_value,
+};
 use crate::executor::row::Row;
 use crate::planner::{AggregateCall, TypedExpr, TypedExprKind};
 use crate::vectorized::Operator;
@@ -154,6 +157,9 @@ impl GroupedAggregate {
     )]
     fn fold_child(&mut self) -> Result<Vec<Row>, Error> {
         let mut groups = GroupIndex::new();
+        // Under a work memory the groups answer to it: one that does not fit sends the statement to
+        // the row path, which spills.
+        let mut budget = GroupBudget::new(self.calls.len());
         // Only a `STRING_AGG … ORDER BY`'s sort keys would read the row, and `columnar_call_shape`
         // excludes `ORDER BY`, so an empty row satisfies `fold_value`'s contract.
         let empty_row: Row = Vec::new();
@@ -192,7 +198,12 @@ impl GroupedAggregate {
                     .iter()
                     .map(|col| value_at(col.as_ref(), i))
                     .collect();
-                let at = groups.find_or_create(key, self.calls.len());
+                let at = match &mut budget {
+                    None => groups.find_or_create(key, self.calls.len()),
+                    Some(budget) => groups
+                        .find_or_admit(key, self.calls.len(), |key| budget.admit(key))
+                        .map_err(|_| GroupBudget::refused())?,
+                };
                 row_gid.push(at);
                 let Some(accs) = groups.accs_at(at) else {
                     continue;

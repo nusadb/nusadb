@@ -886,10 +886,21 @@ impl RowSource for Holding<'_> {
 
 /// The rows collected before a stage outgrew its budget, the row that did, then the rest of its
 /// input.
-struct HeldThenRest<'a> {
+pub(super) struct HeldThenRest<'a> {
     held: std::vec::IntoIter<Row>,
     next: Option<Row>,
     rest: Box<dyn RowSource + 'a>,
+}
+
+impl<'a> HeldThenRest<'a> {
+    /// `held`, then `next`, then what `rest` yields.
+    pub(super) fn new(held: Vec<Row>, next: Row, rest: Box<dyn RowSource + 'a>) -> Self {
+        Self {
+            held: held.into_iter(),
+            next: Some(next),
+            rest,
+        }
+    }
 }
 
 impl RowSource for HeldThenRest<'_> {

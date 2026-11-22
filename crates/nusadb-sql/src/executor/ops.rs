@@ -47,6 +47,8 @@ pub(super) fn run_select(
             // nothing has been emitted yet; the row path recomputes the identical rows (batch ==
             // row) and re-raises any genuine query error itself. The warn keeps the batch-path
             // failure observable instead of silently always slow-pathing a latent bug.
+            // What the batch path holds passed the work memory: the row path spills.
+            Err(error) if error.sqlstate() == "53200" => execute_op(op, engine, txn)?,
             Err(error) => {
                 tracing::warn!(error = %error, "vectorized batch execution failed; falling back to the row path");
                 execute_op(op, engine, txn)?
