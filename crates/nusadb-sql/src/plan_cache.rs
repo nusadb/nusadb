@@ -668,7 +668,7 @@ pub fn plan_cached(
             && index_listings_still_hold(catalog, entry)?
         {
             cache.hits += 1;
-            return Ok(entry.plan.clone());
+            return Ok(clone_plan(&entry.plan, sql));
         }
         // Stale: a referenced table changed schema, an inheritance/partition edge or bound moved,
         // or a privilege was revoked since this was planned.
@@ -704,11 +704,33 @@ pub fn plan_cached(
                 rls_checks: recorder.rls_checks.into_inner(),
                 inheritance_fingerprint,
                 index_listings: recorder.index_listings.into_inner(),
-                plan: physical.clone(),
+                plan: clone_plan(&physical, sql),
             },
         );
     }
     Ok(physical)
+}
+
+/// The stack one level of a plan takes, at most, when the plan is cloned.
+const CLONE_LEVEL: usize = if cfg!(debug_assertions) {
+    4 << 10
+} else {
+    1 << 10
+};
+
+/// The most stack a clone of a plan is given.
+const MAX_CLONE_ROOM: usize = 1 << 30;
+
+/// A copy of `plan`, made from the statement `sql`, on a stack it has room on.
+///
+/// The compiler derives the clone, so it checks no stack as it goes, and a plan can be thousands
+/// of levels deep (a relation joined to the next, one level each). A plan reaches at most one level
+/// deeper for every two bytes of its statement's text, so that bounds the stack the clone takes.
+fn clone_plan(plan: &PhysicalPlan, sql: &str) -> PhysicalPlan {
+    let room = (sql.len() / 2 + 64)
+        .saturating_mul(CLONE_LEVEL)
+        .min(MAX_CLONE_ROOM);
+    crate::stack::with_room(room, || plan.clone())
 }
 
 /// The plan-cache key: the session `search_path` followed by the SQL text. Two

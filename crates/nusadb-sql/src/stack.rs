@@ -191,6 +191,29 @@ fn grow_slow<R>(step: impl FnOnce() -> R) -> R {
     })
 }
 
+/// Run `walk` with `bytes` of stack free: in place when this thread has that much left (or where
+/// its stack's bounds cannot be read), otherwise on a further stack of that size on this thread.
+///
+/// For a walk that cannot check the stack as it goes, such as a clone the compiler derives, with
+/// `bytes` reckoned from the size of what it walks.
+pub fn with_room<R>(bytes: usize, walk: impl FnOnce() -> R) -> R {
+    let here = here();
+    if FLOOR.with(Cell::get) == usize::MAX {
+        read_own(here);
+    }
+    match LOW.with(Cell::get) {
+        usize::MAX => walk(),
+        low if here.saturating_sub(low) >= bytes => walk(),
+        _ => {
+            let size = bytes.saturating_add(MARGIN);
+            stacker::grow(size, move || {
+                let _restore = RestoreFloor::switch(read_bounds(self::here(), Some(size)));
+                walk()
+            })
+        },
+    }
+}
+
 /// Clears [`IN_STATEMENT`] again when the outermost [`with_statement_stack`] ends, however it ends.
 struct InStatement;
 
@@ -311,6 +334,37 @@ mod tests {
             .spawn(|| walk(20_000))
             .unwrap();
         assert_eq!(small.join().unwrap(), 20_000);
+    }
+
+    /// A walk that checks nothing: one frame of about a kilobyte per level.
+    fn unchecked(depth: usize) -> usize {
+        if depth == 0 {
+            return 0;
+        }
+        let pad = std::hint::black_box([0u8; 1024]);
+        let below = unchecked(depth - 1);
+        std::hint::black_box(pad);
+        below + 1
+    }
+
+    #[test]
+    fn a_walk_given_room_runs_on_a_stack_that_has_it() {
+        let small = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                // Far more than the thread's own stack holds, given as room it needs.
+                let deep = with_room(64 << 20, || unchecked(4000));
+                // Room the thread has: in place, a few frames below the caller.
+                let outer = stacker::remaining_stack().unwrap_or(0);
+                let near = with_room(16 << 10, || {
+                    outer.abs_diff(stacker::remaining_stack().unwrap_or(0))
+                });
+                (deep, near)
+            })
+            .unwrap();
+        let (deep, near) = small.join().unwrap();
+        assert_eq!(deep, 4000);
+        assert!(near < 16 << 10, "{near}");
     }
 
     #[test]
