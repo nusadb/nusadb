@@ -551,7 +551,7 @@ pub fn set_max_value_bytes(bytes: usize) {
 }
 
 /// The size limit of one value a statement makes.
-fn max_value_bytes() -> usize {
+pub(super) fn max_value_bytes() -> usize {
     MAX_VALUE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 

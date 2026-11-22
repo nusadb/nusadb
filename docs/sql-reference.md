@@ -3497,7 +3497,7 @@ on the message text.
 | `53200` | out of memory | a stage past `work_mem` that cannot spill, a transaction past `--max-txn-write-bytes`, or the resident-memory limit; the message names the limit and the flag that raises it |
 | `53400` | configuration limit exceeded | a statement whose spill files would pass `--max-spill-bytes` (its files are deleted) |
 | `53300` | too many connections | only with `--reject-excess-connections`; back off and retry |
-| `54000` | program limit exceeded | the request must get smaller, among others a value a statement makes past the size limit of one value (an eighth of the memory budget, at most 1 GiB) |
+| `54000` | program limit exceeded | the request must get smaller, among others a value a statement makes, or an aggregate collects, past the size limit of one value (a quarter of the memory budget, at most 1 GiB) |
 | `54001` | statement too complex | stack depth limit exceeded, or a statement, routine body or value nested past its bound |
 | `55P02` | parameter cannot be changed | `server_version` and the other read-only settings |
 | `57014` | query cancelled | `statement_timeout` or a client cancel |

@@ -664,19 +664,24 @@ fn format_work_mem_renders_the_largest_clean_unit_and_round_trips() {
 fn set_work_mem_governs_the_statement_budget() {
     let engine = setup();
     let mut session = super::Session::new(&engine);
-    // Seed a row wide enough to blow a 1kB budget — inserted while the budget is still unlimited.
+    // Seed two rows wide enough to blow a 1kB budget, inserted while the budget is still
+    // unlimited. A stage of one row may hold up to the size limit of one value, so it takes two.
     let wide = "x".repeat(4096);
-    session_run(
-        &mut session,
-        &engine,
-        &format!("INSERT INTO users VALUES (1, '{wide}', 1, 1.0, TRUE)"),
-    )
-    .unwrap();
+    for id in [1, 2] {
+        session_run(
+            &mut session,
+            &engine,
+            &format!("INSERT INTO users VALUES ({id}, '{wide}', 1, 1.0, TRUE)"),
+        )
+        .unwrap();
+    }
 
     session_run(&mut session, &engine, "SET work_mem = '1kB'").unwrap();
-    // Per-stage budget: scanning the wide row materializes far more than 1kB.
+    session_run(&mut session, &engine, "SELECT * FROM users WHERE id = 1")
+        .expect("a stage of one row holds it past the work memory");
+    // Per-stage budget: scanning the wide rows materializes far more than 1kB.
     let err = session_run(&mut session, &engine, "SELECT * FROM users")
-        .expect_err("a 1kB session budget must trip on a 4kB row");
+        .expect_err("a 1kB session budget must trip on two 4kB rows");
     assert!(
         matches!(err, Error::Core(CoreError::OutOfMemory(_))),
         "expected OutOfMemory, got {err:?}"

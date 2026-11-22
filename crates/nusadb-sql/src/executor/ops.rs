@@ -1770,14 +1770,26 @@ fn enforce_top_n_budget(budget: usize, retained_bytes: usize) -> Result<(), Erro
     Ok(())
 }
 
+/// What one row may hold beside its largest value: the room of its other columns.
+const ONE_ROW_ALLOWANCE: usize = 1 << 20;
+
 /// Enforce the work-memory budget against a materialized stage. A no-op when the budget is
 /// unset (the default). Reads the statement-effective budget so `SET work_mem` is honoured.
+///
+/// A stage of one row may hold one value as large as the size limit of one value admits, so it is
+/// held up to that limit (and [`ONE_ROW_ALLOWANCE`] for its other columns) where that is above the
+/// work memory: an aggregate's result, or a value a statement returns.
 pub(super) fn enforce_work_mem(rows: &[Row]) -> Result<(), Error> {
     let budget = effective_work_mem();
     if budget != 0 {
         let used = rows_bytes(rows);
-        if used > budget {
-            return Err(work_mem_exceeded(budget, used));
+        let limit = if rows.len() == 1 {
+            budget.max(super::eval::max_value_bytes().saturating_add(ONE_ROW_ALLOWANCE))
+        } else {
+            budget
+        };
+        if used > limit {
+            return Err(work_mem_exceeded(limit, used));
         }
     }
     Ok(())

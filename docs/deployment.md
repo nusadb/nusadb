@@ -199,7 +199,8 @@ The other three limits bound what a single client can do to the server:
 
 | Limit | Flag | Past it |
 | --- | --- | --- |
-| one executor stage (sort, aggregate, join, CTE) | `--work-mem` | spills to the spill directory for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once; otherwise (the inner side of a nested-loop or lateral join, an `IN` / `ANY` / `ALL` subquery's set, a `UNION` recursive CTE, a collecting aggregate) fails with `53200` and a message naming the limit and the flag |
+| one executor stage (sort, aggregate, join, CTE) | `--work-mem` | spills to the spill directory for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once; otherwise (the inner side of a nested-loop or lateral join, an `IN` / `ANY` / `ALL` subquery's set, a `UNION` recursive CTE) fails with `53200` and a message naming the limit and the flag |
+| one value a statement makes, or one aggregate collects | derived from `--mem-budget` | fails with `54000` (see below) |
 | one transaction's uncommitted writes | `--max-txn-write-bytes` | the transaction fails with `53200` |
 | one `COPY ... FROM STDIN` | `--copy-max-bytes` | the load is aborted; split it or raise the flag |
 
@@ -252,24 +253,34 @@ use, their stages spill early, and the stages that cannot spill are refused with
 memory is given back.
 
 The work memory counts what a stage holds: the bytes of its values and the room their allocations
-were made with, what holding each row costs, the keys a sort evaluates beside its rows, and the hash
-table or index an in-memory `DISTINCT`, window or hash join builds over them. What a statement
-holds beyond its share at its peak is the allocator's own overhead, the buffers it reads and writes
-spill files with, and the rows passing between its stages; a crowd of statements holds that much
-per statement beyond the server share. Every stage counts every value with the bytes it holds, byte
+were made with, what holding each row costs, a fixed size for each key a sort evaluates beside its
+rows, and the hash table or index an in-memory `DISTINCT`, window or hash join builds over them.
+What a statement holds beyond its share at its peak is the allocator's own overhead, the buffers it
+reads and writes spill files with, the rows passing between its stages, and the bytes of the
+evaluated keys and function-built values that are not counted yet (see the end of this section); a
+crowd of statements holds that much per statement beyond the server share. Every stage counts every value with the bytes it holds, byte
 strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
-inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, the result
-of a `UNION` (not `UNION ALL`) recursive CTE, and an aggregate whose result is what it collects
-(`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates). A statement
+inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, and the
+result of a `UNION` (not `UNION ALL`) recursive CTE. An aggregate whose result is what it collects
+(`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates) makes one
+value: it may collect up to the size limit of one value, counted by the room its values take, and is
+refused with `54000` past it; what such aggregates of every running statement collect together
+answers to the server share, past which they are refused with `53200`. A stage holding a single row
+(an aggregate's result, or a value a statement returns) may hold that much too. A statement
 holds the work memory of the stages it runs at once within its statement share, so a chain of
 hash joins holds its build sides together within the share and spills the ones past it. The spill
 files of every running statement together hold at most `--max-spill-bytes`, so a statement whose
 spill keeps growing is refused with `53400`, and its files deleted, while the disk still has room
 for the data directory. A spill file the disk has no room for fails the statement with `53100`.
 One value a statement makes (text by `||`, `concat`, `repeat`, `lpad` or `rpad`, a byte string by
-`||`, a row value, a JSON document by `json_build_array` or `json_build_object`) is at most an
-eighth of the budget, between 64 MiB and 1 GiB (1 GiB without a budget): a value that would be
-larger is refused with `54000` before it is made.
+`||`, a row value, a JSON document by `json_build_array` or `json_build_object`) is at most a
+quarter of the budget, between 64 MiB and 1 GiB (1 GiB without a budget): 128 MiB with a 512 MiB
+budget, 256 MiB with 1 GiB, 512 MiB with 2 GiB, 1 GiB from 4 GiB. A value that would be larger is
+refused with `54000` before it is made. The values other functions build (an array or a document
+built from a value given to them, the text of a large array) are not held to that limit yet, and
+neither are the keys a sort, a window, a `GROUP BY` or a hash join computes from an expression
+rather than reading a column: these are counted against the work memory and the shares at a fixed
+size per value, not at the bytes they hold.
 
 ### CPU compatibility
 

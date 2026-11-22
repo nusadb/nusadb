@@ -318,29 +318,29 @@ fn collected_bytes(value: &ast::Value) -> usize {
 }
 
 impl Acc {
-    /// Count `bytes` more of the values this aggregate collects: past the statement's work memory
-    /// the aggregate is refused with `53200`, since what it collects is its result and cannot go
-    /// to disk.
+    /// Count `bytes` more of the values this aggregate collects. What it collects is its result, one
+    /// value, and cannot go to disk: past the size limit of one value the aggregate is refused with
+    /// `54000`, and once the server share has no room for it, with `53200`. The work memory and the
+    /// statement share, which bound the stages that can spill, do not bound it.
     fn collect(&mut self, bytes: usize) -> Result<(), Error> {
-        let budget = super::ops::effective_work_mem();
-        if budget == 0 || self.collected.admit(bytes, budget) {
+        let limit = super::eval::max_value_bytes();
+        if self.collected.admit(bytes, limit) {
             return Ok(());
         }
         let held = self.collected.held().saturating_add(bytes);
-        Err(Error::Core(nusadb_core::Error::OutOfMemory(
-            if held > budget {
-                format!(
-                    "query work_mem of {budget} bytes exceeded ({held} bytes collected by one \
-                     aggregate); aggregate fewer rows per group or raise work_mem (SET work_mem / \
-                     --work-mem)"
-                )
-            } else {
-                format!(
-                    "the memory the running statements share is in use ({held} bytes collected \
-                     by one aggregate); run the statement again later, or raise --mem-budget"
-                )
-            },
-        )))
+        if held > limit {
+            return Err(Error::Coded {
+                message: format!(
+                    "an aggregate would collect more than the maximum size of one value, {limit} \
+                     bytes ({held} bytes collected); aggregate fewer rows per group"
+                ),
+                sqlstate: "54000",
+            });
+        }
+        Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
+            "the memory the running statements share is in use ({held} bytes collected by one \
+             aggregate); run the statement again later, or raise --mem-budget"
+        ))))
     }
 
     /// An accumulator for a fold that meets its rows in reverse: among equal MIN/MAX values the

@@ -128,9 +128,9 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     let work_mem = (budget / 10).max(WORK_MEM_FLOOR);
     let statement_share = work_mem;
     let server_share = (budget / 100 * 40).max(statement_share);
-    // One value a statement makes is held with a copy or two while it is made and passed on, so an
-    // eighth of the budget leaves room for them; at most 1 GiB, at least 64 MiB.
-    let max_value_bytes = (budget / 8).clamp(MAX_VALUE_FLOOR, MAX_VALUE_CEILING);
+    // One value a statement makes is held with a copy or two while it is made and passed on, so a
+    // quarter of the budget leaves room for them; at most 1 GiB, at least 64 MiB.
+    let max_value_bytes = (budget / 4).clamp(MAX_VALUE_FLOOR, MAX_VALUE_CEILING);
     // The per-transaction write ceiling is a flat 25% of the budget (not divided per connection —
     // it bounds any *one* transaction), floored so a small budget does not reject normal work.
     let max_txn_write_bytes = (budget / 100 * 25).max(TXN_WRITE_FLOOR);
@@ -450,11 +450,13 @@ mod tests {
         assert!(free_disk_bytes(&dir.join("no such directory here")).is_none());
     }
 
-    /// The connection count does not change what a stage gets: the server share bounds the
-    /// statements together.
+    /// The size limit of one value is a quarter of the budget, at least 64 MiB and at most 1 GiB.
     #[test]
-    fn the_value_limit_is_an_eighth_of_the_budget_up_to_1_gib() {
-        assert_eq!(derive(2 << 30, 25).max_value_bytes, 256 << 20);
+    fn the_value_limit_is_a_quarter_of_the_budget_up_to_1_gib() {
+        assert_eq!(derive(512 << 20, 25).max_value_bytes, 128 << 20);
+        assert_eq!(derive(1 << 30, 25).max_value_bytes, 256 << 20);
+        assert_eq!(derive(2 << 30, 25).max_value_bytes, 512 << 20);
+        assert_eq!(derive(4usize << 30, 25).max_value_bytes, MAX_VALUE_CEILING);
         assert_eq!(derive(24usize << 30, 25).max_value_bytes, MAX_VALUE_CEILING);
         assert_eq!(derive(128 << 20, 25).max_value_bytes, MAX_VALUE_FLOOR);
     }
