@@ -233,6 +233,44 @@ async fn a_policy_reads_what_its_names_meant_when_it_was_made() {
     );
 }
 
+/// A policy without a binding record, as an earlier release left it, reads the relations of the
+/// default schema, not the ones a reader's path puts first: each check is a statement the reading
+/// session has not answered before, so the policy is evaluated for it.
+#[tokio::test]
+async fn a_policy_without_a_record_reads_the_default_schema() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA mine",
+        "GRANT CREATE, USAGE ON SCHEMA mine TO alice",
+        "CREATE TABLE acl (who TEXT)",
+        "INSERT INTO acl VALUES ('owner')",
+        "CREATE TABLE guarded (id INT, secret TEXT)",
+        "INSERT INTO guarded VALUES (1, 's1')",
+        "GRANT SELECT ON guarded, acl TO alice",
+        "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY g ON guarded FOR SELECT USING (current_user IN (SELECT who FROM acl))",
+        "DELETE FROM nusadb_policy_bindings",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE mine.acl (who TEXT)",
+        "INSERT INTO mine.acl VALUES ('alice')",
+        "SET search_path = mine, public",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) FROM public.guarded").await,
+        "0"
+    );
+    ok(&mut db.root, "INSERT INTO acl VALUES ('alice')").await;
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) AS n FROM public.guarded").await,
+        "1"
+    );
+}
+
 /// A policy made under a path that puts another schema first reads that schema's table for every
 /// reader, whatever the reader's own path holds.
 #[tokio::test]

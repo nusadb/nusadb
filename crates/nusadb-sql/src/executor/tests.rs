@@ -6124,3 +6124,22 @@ fn a_materialized_view_is_created_only_over_the_views_its_body_was_analyzed_over
     let (_, rows) = rows_of(run("SELECT x FROM m").unwrap());
     assert_eq!(rows, vec![vec![Value::Int(1)]]);
 }
+
+/// What a stage holds is counted by the room its values and rows were allocated with: a vector by
+/// its elements, a row by every slot it was allocated for, not only the ones in use.
+#[test]
+fn a_value_and_a_row_are_counted_by_what_they_were_allocated_with() {
+    let vector = Value::Vector(vec![0.5_f32; 1000]);
+    assert!(
+        super::ops::value_bytes(&vector) >= 1000 * std::mem::size_of::<f32>(),
+        "{}",
+        super::ops::value_bytes(&vector)
+    );
+    let mut row: super::Row = Vec::with_capacity(64);
+    row.push(Value::Int(1));
+    assert!(
+        super::ops::row_bytes(&row) >= 64 * std::mem::size_of::<Value>(),
+        "{}",
+        super::ops::row_bytes(&row)
+    );
+}

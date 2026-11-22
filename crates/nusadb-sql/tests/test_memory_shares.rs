@@ -136,6 +136,7 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
     }
     assert_eq!(spilled_bytes(), 0);
+    spill_limit_holds_at_what_the_files_hold(engine, expected.first().unwrap());
     set_spill_limit(0);
 
     // A value past the size limit of one value is refused with 54000, however it is made: a row
@@ -168,4 +169,33 @@ fn stages_spill_past_the_statement_and_the_server_share() {
     );
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The limit holds at what the files hold, not at a multiple of it: a statement whose files reach
+/// more than the limit, though less than twice it, is refused. What a sort's files hold at most is
+/// watched from another thread while it runs.
+fn spill_limit_holds_at_what_the_files_hold(engine: &dyn StorageEngine, expected: &[Row]) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let watched = Arc::new(AtomicU64::new(0));
+    let running = Arc::new(AtomicBool::new(true));
+    let watcher = {
+        let (watched, running) = (watched.clone(), running.clone());
+        std::thread::spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                watched.fetch_max(spilled_bytes(), Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let sort = QUERIES.first().copied().unwrap();
+    assert_eq!(rows(engine, sort).unwrap(), expected, "{sort}");
+    running.store(false, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let most = watched.load(Ordering::Relaxed);
+    assert!(most > 4 << 20, "the sort spilled {most} bytes");
+    set_spill_limit(most - 1);
+    let refused = rows(engine, sort).expect_err(sort);
+    assert_eq!(refused.sqlstate(), "53400", "{sort}: {refused}");
+    assert_eq!(spilled_bytes(), 0);
 }

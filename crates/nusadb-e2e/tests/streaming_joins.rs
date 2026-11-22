@@ -256,4 +256,20 @@ async fn an_uncorrelated_function_in_from_joins_like_a_table() {
     )
     .await;
     assert_eq!(volatile, "50");
+    // A routine of the session's may change what it returns, or change something: it runs again
+    // for each left row too.
+    for sql in [
+        "CREATE TABLE calls (n INT)",
+        "CREATE FUNCTION counted() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO calls VALUES (1); RETURN 7; END $$",
+    ] {
+        ok(root, sql).await;
+    }
+    let routine = one(
+        root,
+        "SELECT sum(s.c) FROM generate_series(1, 5) a, LATERAL (SELECT counted() AS c) s",
+    )
+    .await;
+    assert_eq!(routine, "35");
+    assert_eq!(one(root, "SELECT count(*) FROM calls").await, "5");
 }
