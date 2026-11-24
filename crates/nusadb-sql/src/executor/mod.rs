@@ -1062,6 +1062,22 @@ pub fn execute_in_txn_as_streaming_with_cursors(
         return execute_in_txn_as_streaming_with_settings(plan, engine, txn, user, settings, sink);
     }
     session_ctx::set_session_user_with_settings(user, settings);
+    // A cursor statement runs as a statement of its own: on a statement's stack, its stages against
+    // one statement share, the large values it reads back counted against it.
+    crate::stack::with_statement_stack(move || {
+        cursor_plan(plan, engine, txn, store, in_transaction_block, sink)
+    })
+}
+
+/// The cursor statements of [`execute_in_txn_as_streaming_with_cursors`].
+fn cursor_plan(
+    plan: PhysicalPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    store: &mut CursorStore,
+    in_transaction_block: bool,
+    sink: &mut dyn RowSink,
+) -> Result<StreamOutcome, Error> {
     match plan {
         PhysicalPlan::DeclareCursor {
             name, hold, query, ..
@@ -1714,6 +1730,8 @@ impl Cursor {
                 .clone_row(idx)?
                 .ok_or_else(|| Error::Internal(format!("cursor row {idx} is out of range")))?;
             out.push(row);
+            // The rows it collects are the fetching statement's, large values among them.
+            crate::memory::poll()?;
             idx += visited.step;
         }
         Ok(out)

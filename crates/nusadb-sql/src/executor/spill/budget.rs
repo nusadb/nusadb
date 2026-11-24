@@ -52,7 +52,8 @@ thread_local! {
 }
 
 /// Run the stages of a statement on this thread against one statement share until the returned
-/// guard drops. A stage made meanwhile keeps its own hold on the share for as long as it lives.
+/// guard drops. A stage made meanwhile keeps its own hold on the share for as long as it lives. The
+/// large blocks the statement allocates meanwhile count against it ([`crate::memory`]).
 #[allow(
     clippy::redundant_pub_crate,
     reason = "the statement entry outside the executor enters it; the module itself is private"
@@ -62,7 +63,9 @@ pub(crate) fn enter_statement() -> EnteredStatement {
         cell.borrow_mut()
             .replace(Arc::new(StatementMemory::default()))
     });
-    EnteredStatement
+    EnteredStatement {
+        _large_blocks: crate::memory::enter(),
+    }
 }
 
 /// Leaves the statement [`enter_statement`] entered.
@@ -71,7 +74,9 @@ pub(crate) fn enter_statement() -> EnteredStatement {
     reason = "returned to the statement entry outside the executor; the module itself is private"
 )]
 #[derive(Debug)]
-pub(crate) struct EnteredStatement;
+pub(crate) struct EnteredStatement {
+    _large_blocks: crate::memory::Entered,
+}
 
 impl Drop for EnteredStatement {
     fn drop(&mut self) {
@@ -125,7 +130,11 @@ impl MemBudget {
             // The shares are asked only when the bytes would be added to them, once a chunk: what
             // the other stages hold changes the counters in chunks too.
             let publishes = (self.used - self.published).saturating_add(bytes) >= PUBLISH_CHUNK;
-            if after > self.limit || (publishes && after > STAGE_FLOOR && !self.shares_allow(bytes))
+            // A statement past its share of large values spills what it holds, as it would past
+            // its work memory.
+            if after > self.limit
+                || (publishes && after > STAGE_FLOOR && !self.shares_allow(bytes))
+                || crate::memory::poll().is_err()
             {
                 return false;
             }

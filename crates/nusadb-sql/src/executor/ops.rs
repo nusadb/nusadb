@@ -1780,7 +1780,9 @@ const ONE_ROW_ALLOWANCE: usize = 1 << 20;
 ///
 /// A stage of one row may hold one value as large as the size limit of one value admits, so it is
 /// held up to that limit (and [`ONE_ROW_ALLOWANCE`] for its other columns) where that is above the
-/// work memory: an aggregate's result, or a value a statement returns.
+/// work memory: an aggregate's result, or a value a statement returns. Such a row is held in large
+/// blocks, which count against the statement however many stages hold one ([`crate::memory`]), so
+/// the stage is also refused once the statement holds more than its share of them.
 pub(super) fn enforce_work_mem(rows: &[Row]) -> Result<(), Error> {
     let budget = effective_work_mem();
     if budget != 0 {
@@ -1794,7 +1796,7 @@ pub(super) fn enforce_work_mem(rows: &[Row]) -> Result<(), Error> {
             return Err(work_mem_exceeded(limit, used));
         }
     }
-    Ok(())
+    crate::memory::within_share().map_err(super::eval::large_values_refused)
 }
 
 /// The rows of `op` for a stage that holds all of them and cannot spill (the inner side of a
@@ -4767,8 +4769,19 @@ fn materialize_recursive_union_all(
     let mut accumulated_bytes = 0_usize;
     let mut iterations = 0;
     loop {
+        // The rows of one round are the working table the next round reads: held whole, so they
+        // answer to the work memory, one row as much as many.
+        let round = rows_bytes(&working);
+        if budget != 0 && round > budget {
+            return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
+                "recursive CTE exceeded work_mem of {budget} bytes ({round} bytes produced by one \
+                 round); add a termination condition, a more selective query, or raise work_mem \
+                 (SET work_mem / --work-mem)"
+            ))));
+        }
+        crate::memory::within_share().map_err(super::eval::large_values_refused)?;
+        accumulated_bytes += round;
         for row in &working {
-            accumulated_bytes += row_bytes(row);
             accumulated.push(row.clone())?;
         }
         if !spills && budget != 0 && accumulated_bytes > budget {

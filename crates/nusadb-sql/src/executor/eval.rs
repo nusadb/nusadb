@@ -19,6 +19,7 @@
     reason = "exact `== 0.0` is the canonical division-by-zero guard"
 )]
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
@@ -149,16 +150,19 @@ fn invoke_nusa_function(
 /// Read an `OuterColumn` from the bound outer-row stack: `level = 1` is the innermost enclosing
 /// row. Returns `NULL` defensively if the stack is shorter than `level` or the ordinal is out of
 /// range (an analyzer/executor bug rather than a user error).
-fn outer_column(level: usize, ordinal: usize) -> ast::Value {
+fn outer_column(level: usize, ordinal: usize) -> Result<ast::Value, Error> {
     OUTER_ROWS.with(|stack| {
         let stack = stack.borrow();
-        level
+        let Some(value) = level
             .checked_sub(1)
             .and_then(|back| stack.len().checked_sub(1)?.checked_sub(back))
             .and_then(|frame| stack.get(frame))
             .and_then(|row| row.get(ordinal))
-            .cloned()
-            .unwrap_or(ast::Value::Null)
+        else {
+            return Ok(ast::Value::Null);
+        };
+        room_for_value(large_heap_bytes(value))?;
+        Ok(value.clone())
     })
 }
 
@@ -183,6 +187,43 @@ fn json_predicate_holds(text: &str, item_type: ast::JsonItemType, unique_keys: b
     type_ok && (!unique_keys || crate::json::has_unique_keys_recursive(text) == Some(true))
 }
 
+/// An operand of a binary operator: a constant or a column of `row` read in place, anything else
+/// evaluated.
+fn operand<'a>(expr: &'a TypedExpr, row: &'a Row) -> Result<Cow<'a, ast::Value>, Error> {
+    match &expr.kind {
+        TypedExprKind::Literal(value) => Ok(Cow::Borrowed(value)),
+        TypedExprKind::Column(index) => row
+            .get(*index)
+            .map(Cow::Borrowed)
+            .ok_or(Error::MalformedTuple { offset: *index }),
+        _ => eval(expr, row).map(Cow::Owned),
+    }
+}
+
+/// Refuse `53200` when the statement has no room for a copy of `value` (only a large value is
+/// counted).
+pub(super) fn room_for_copy(value: &ast::Value) -> Result<(), Error> {
+    room_for_value(large_heap_bytes(value))
+}
+
+/// The heap bytes of `value` when it is text, a document, a byte string or an array large enough to
+/// be counted as a large value; `0` otherwise.
+fn large_heap_bytes(value: &ast::Value) -> usize {
+    let bytes = match value {
+        ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
+        ast::Value::Bytes(b) => b.len(),
+        ast::Value::Array(items) => items
+            .len()
+            .saturating_mul(std::mem::size_of::<ast::Value>()),
+        _ => return 0,
+    };
+    if bytes < crate::memory::LARGE_BLOCK {
+        0
+    } else {
+        super::ops::value_heap_bytes_of(value)
+    }
+}
+
 /// Evaluate `expr` against `row`. The row must have one entry per column of
 /// the operator's source schema; the expression's `Column(i)` nodes index
 /// directly into it.
@@ -194,19 +235,23 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
     crate::stack::check()?;
     match &expr.kind {
         TypedExprKind::Literal(v) => Ok(v.clone()),
-        TypedExprKind::Column(index) => row
-            .get(*index)
-            .cloned()
-            .ok_or(Error::MalformedTuple { offset: *index }),
-        TypedExprKind::OuterColumn { level, ordinal } => Ok(outer_column(*level, *ordinal)),
+        TypedExprKind::Column(index) => {
+            let value = row
+                .get(*index)
+                .ok_or(Error::MalformedTuple { offset: *index })?;
+            // A copy of a large value counts against the statement like a value it makes.
+            room_for_value(large_heap_bytes(value))?;
+            Ok(value.clone())
+        },
+        TypedExprKind::OuterColumn { level, ordinal } => outer_column(*level, *ordinal),
         // A set-returning function yields multiple rows and is expanded by the `ProjectSet` operator;
         // it must never reach the scalar evaluator.
         TypedExprKind::SetReturning { .. } => Err(Error::Internal(
             "set-returning function cannot be evaluated as a scalar value".to_owned(),
         )),
         TypedExprKind::Binary { left, op, right } => {
-            let l = eval(left, row)?;
-            let r = eval(right, row)?;
+            let l = operand(left, row)?;
+            let r = operand(right, row)?;
             apply_binary(*op, &l, &r, expr.ty)
         },
         TypedExprKind::Unary { op, expr: inner } => {
@@ -462,6 +507,8 @@ fn eval_composite(op: &CompositeExpr, row: &Row) -> Result<ast::Value, Error> {
                     None => cast_value(value, want.column_type())?,
                 });
             }
+            // The text is made beside the fields it is made from.
+            room_for_value(values.iter().map(large_heap_bytes).sum())?;
             Ok(ast::Value::Text(
                 CompositeVal::new(values)
                     .format_within(max_value_bytes())
@@ -556,7 +603,8 @@ pub(super) fn max_value_bytes() -> usize {
 }
 
 /// Refuse a value of `bytes` bytes a statement is about to make when it would pass the size limit
-/// of one value; checked before the value is made.
+/// of one value (`54000`), or when the statement, beside the large values it already holds, has no
+/// room for it (`53200`); checked before the value is made.
 fn within_value_limit(bytes: usize) -> Result<(), Error> {
     let max = max_value_bytes();
     if bytes > max {
@@ -565,7 +613,18 @@ fn within_value_limit(bytes: usize) -> Result<(), Error> {
             sqlstate: "54000",
         });
     }
-    Ok(())
+    room_for_value(bytes)
+}
+
+/// Refuse `53200` when the statement, beside the large values it already holds, has no room for
+/// `bytes` more ([`crate::memory::room_for`]).
+pub(super) fn room_for_value(bytes: usize) -> Result<(), Error> {
+    crate::memory::room_for(bytes).map_err(large_values_refused)
+}
+
+/// The refusal of a statement past what it, or every running statement, may hold in large values.
+pub(super) fn large_values_refused(refused: crate::memory::Refused) -> Error {
+    Error::from(refused)
 }
 
 /// The bytes a `||` operand contributes to the value it makes: those of a text, a JSON document or
@@ -3343,12 +3402,12 @@ fn eval_array_mutate(
     let [a_expr, b_expr] = args else {
         return Ok(ast::Value::Null);
     };
-    let a = eval(a_expr, row)?;
-    let b = eval(b_expr, row)?;
+    let a = operand(a_expr, row)?;
+    let b = operand(b_expr, row)?;
     // The standard does not define element append / search over multiple dimensions — raise rather
     // than guess. Reject a multidimensional operand loudly instead of returning a silently wrong result.
-    for operand in [&a, &b] {
-        if let ast::Value::Array(items) = operand
+    for value in [&*a, &*b] {
+        if let ast::Value::Array(items) = value
             && array_is_multidim(items)
         {
             return Err(Error::Unsupported(
@@ -3358,7 +3417,26 @@ fn eval_array_mutate(
     }
     if func == F::ArrayCat {
         within_value_limit(concat_operand_len(&a).saturating_add(concat_operand_len(&b)))?;
+        // Made once at its size from the operands read in place; a NULL operand adds nothing.
+        let items = |v: &ast::Value| match v {
+            ast::Value::Array(items) => Some(items.len()),
+            ast::Value::Null => Some(0),
+            _ => None,
+        };
+        return Ok(match (items(&a), items(&b)) {
+            (Some(left), Some(right)) => {
+                let mut out = Vec::with_capacity(left.saturating_add(right));
+                for value in [&*a, &*b] {
+                    if let ast::Value::Array(items) = value {
+                        out.extend(items.iter().cloned());
+                    }
+                }
+                ast::Value::Array(out)
+            },
+            _ => ast::Value::Null,
+        });
     }
+    let (a, b) = (a.into_owned(), b.into_owned());
     // Decode an array operand into its element vector; a NULL array is an empty vector.
     let as_items = |v: ast::Value| match v {
         ast::Value::Array(items) => Some(items),
@@ -3374,13 +3452,6 @@ fn eval_array_mutate(
             items.insert(0, a);
             ast::Value::Array(items)
         }),
-        F::ArrayCat => match (as_items(a), as_items(b)) {
-            (Some(mut items), Some(rest)) => {
-                items.extend(rest);
-                ast::Value::Array(items)
-            },
-            _ => ast::Value::Null,
-        },
         // ARRAY_POSITION: 1-based index of the first element equal to `b`, or NULL.
         F::ArrayPosition => match a {
             ast::Value::Array(items) => items
@@ -7186,7 +7257,12 @@ fn apply_concat(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Err
         return json_concat_op(left, right);
     }
     Ok(match (left, right) {
-        (Text(a), Text(b)) => Text(format!("{a}{b}")),
+        (Text(a), Text(b)) => {
+            let mut out = String::with_capacity(a.len().saturating_add(b.len()));
+            out.push_str(a);
+            out.push_str(b);
+            Text(out)
+        },
         // One text side coerces the other scalar to its text output — the
         // analyzer's `check_concat` admits exactly the textout-able scalar set.
         (Text(a), other) if !matches!(other, Array(_) | Bytes(_)) => {
@@ -7204,7 +7280,8 @@ fn apply_concat(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Err
         },
         // Array concatenation: merge two arrays, or append/prepend a single element.
         (Array(a), Array(b)) => {
-            let mut out = a.clone();
+            let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+            out.extend(a.iter().cloned());
             out.extend(b.iter().cloned());
             Array(out)
         },
@@ -7442,13 +7519,17 @@ fn containment_op(op: ast::BinaryOp, left: &ast::Value, right: &ast::Value) -> a
 /// # Errors
 /// [`Error::InvalidValue`] when the text is not valid JSON — the reference engine rejects it too, so
 /// reporting it beats silently yielding NULL.
-fn json_operand(value: &ast::Value) -> Result<String, Error> {
+fn json_operand(value: &ast::Value) -> Result<Cow<'_, str>, Error> {
     match value {
-        ast::Value::Json(doc) => Ok(doc.clone()),
-        ast::Value::Text(s) => crate::json::canonicalize(s).ok_or_else(|| Error::InvalidValue {
-            ty: ColumnType::Json,
-            value: s.clone(),
-        }),
+        ast::Value::Json(doc) => Ok(Cow::Borrowed(doc)),
+        ast::Value::Text(s) => {
+            crate::json::canonicalize(s)
+                .map(Cow::Owned)
+                .ok_or_else(|| Error::InvalidValue {
+                    ty: ColumnType::Json,
+                    value: s.clone(),
+                })
+        },
         // The analyzer admits only JSON and TEXT on either side of a JSON `||`, so this is
         // unreachable from SQL; report it rather than inventing a document.
         _ => Err(Error::FunctionArgs(
@@ -7464,16 +7545,27 @@ fn json_operand(value: &ast::Value) -> Result<String, Error> {
 /// Propagates a text operand that is not valid JSON ([`json_operand`]).
 fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Error> {
     let (a, b) = (json_operand(left)?, json_operand(right)?);
+    // Both documents are read whole before they are joined, and what they are read into takes up
+    // to about this many times their text.
+    room_for_value(
+        a.len()
+            .saturating_add(b.len())
+            .saturating_mul(JSON_READ_FACTOR),
+    )?;
     crate::json::concat(&a, &b).map_or_else(
         || {
             Err(Error::InvalidValue {
                 ty: ColumnType::Json,
-                value: a.clone(),
+                value: a.clone().into_owned(),
             })
         },
         |doc| Ok(ast::Value::Json(doc)),
     )
 }
+
+/// About how many times its text a JSON document takes once read: a number of an array, two bytes
+/// of text, is one 32-byte value.
+const JSON_READ_FACTOR: usize = 16;
 
 /// Evaluate `json @? jsonpath` — whether the right jsonpath returns any item for the left JSON
 /// value, as `BOOL`. A `NULL` operand yields `NULL`; an unsupported or invalid path is a loud

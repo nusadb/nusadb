@@ -1,0 +1,197 @@
+//! What one statement may hold in large values at once. With the counting allocator installed, as
+//! the server installs it, every heap block of a megabyte or more a statement allocates counts
+//! against its share until the block is freed or the statement ends: a value it makes, the copies
+//! and operands it is made from, the rows its stages hold. A statement past its share is refused
+//! with `53200` whichever way it holds them, and the next statement starts from nothing.
+//!
+//! The shares are process-wide, so this lives in its own test binary, runs its cases in one test,
+//! and resets them before returning.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness asserts via unwrap/panic"
+)]
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::{StorageEngine, TableSchema};
+use nusadb_sql::ast::Value;
+use nusadb_sql::memory::{self, Counted};
+use nusadb_sql::{
+    Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze, parse, plan,
+    set_max_value_bytes, set_spill_config, set_work_mem,
+};
+
+#[global_allocator]
+static ALLOCATOR: Counted<std::alloc::System> = Counted(std::alloc::System);
+
+struct Cat<'a>(&'a dyn StorageEngine);
+impl Catalog for Cat<'_> {
+    nusadb_test_utils::catalog_answers_as_superuser!(nusadb_sql);
+    fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+        self.0.lookup_table(name).map_err(Into::into)
+    }
+    fn list_indexes(&self, _: &str) -> Result<Vec<IndexInfo>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+fn run(
+    engine: &dyn StorageEngine,
+    session: &mut Session,
+    sql: &str,
+) -> Result<ExecutionResult, Error> {
+    let logical = analyze(parse(sql)?, &Cat(engine))?;
+    session.execute(plan(logical))
+}
+
+fn rows(engine: &dyn StorageEngine, session: &mut Session, sql: &str) -> Result<Vec<Row>, Error> {
+    match run(engine, session, sql)? {
+        ExecutionResult::Rows { rows, .. } => Ok(rows),
+        other => panic!("expected rows from {sql}, got {other:?}"),
+    }
+}
+
+/// `n` bytes of the letter `c`.
+fn wide(c: char, n: usize) -> String {
+    format!("repeat('{c}', {n})")
+}
+
+const MB: usize = 1_000_000;
+
+#[test]
+fn a_statement_holds_its_share_of_large_values_at_most() {
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    // One value may be 40 MiB; a statement, and every statement together, may hold 64 MiB.
+    set_max_value_bytes(40 << 20);
+    memory::set_large_block_shares(64 << 20, 64 << 20);
+    three_values_at_once_are_refused(engine, &mut session);
+    two_values_fit(engine, &mut session);
+    a_cursor_reads_its_rows_back_within_the_share(engine, &mut session);
+    a_recursive_round_answers_to_the_work_memory(engine, &mut session);
+    // Without shares nothing is refused.
+    memory::set_large_block_shares(0, 0);
+    let (a, b, c) = (wide('a', 30 * MB), wide('b', 30 * MB), wide('c', 30 * MB));
+    assert_eq!(
+        rows(
+            engine,
+            &mut session,
+            &format!(
+                "SELECT length(x) + length(y) + length(z) FROM (SELECT {a} x, {b} y, {c} z) s"
+            )
+        )
+        .unwrap(),
+        vec![vec![Value::Int(90_000_000)]]
+    );
+    set_max_value_bytes(0);
+}
+
+/// Each of these holds three values of 30 MB at once, in a different way.
+fn three_values_at_once_are_refused(engine: &dyn StorageEngine, session: &mut Session) {
+    let (a, b, c) = (wide('a', 30 * MB), wide('b', 30 * MB), wide('c', 30 * MB));
+    for query in [
+        // Three wide columns of one row.
+        format!("SELECT length(x) + length(y) + length(z) FROM (SELECT {a} x, {b} y, {c} z) s"),
+        // Three copies of one value.
+        format!(
+            "SELECT length(x) + length(y) + length(z) FROM (SELECT t x, t y, t z FROM \
+             (SELECT {a} t) s) s2"
+        ),
+        // Three materialized CTEs, each of one wide row.
+        format!(
+            "WITH p AS MATERIALIZED (SELECT {a} t), q AS MATERIALIZED (SELECT {b} t), \
+             r AS MATERIALIZED (SELECT {c} t) SELECT length(p.t) + length(q.t) + length(r.t) \
+             FROM p, q, r"
+        ),
+        // A UNION of three wide rows.
+        format!("SELECT sum(length(t)) FROM (SELECT {a} t UNION SELECT {b} UNION SELECT {c}) u"),
+        // A sort of three wide rows.
+        format!(
+            "SELECT length(t) FROM (SELECT repeat(v.c, {}) t FROM (VALUES ('a'), ('b'), ('c')) \
+             v(c) ORDER BY 1) s",
+            30 * MB
+        ),
+        // Scalar subqueries of the select list.
+        format!("SELECT length((SELECT {a})) + length((SELECT {b})) + length((SELECT {c}))"),
+    ] {
+        let refused = rows(engine, session, &query).expect_err(&query);
+        assert_eq!(refused.sqlstate(), "53200", "{query}: {refused}");
+        // What it held went with it: the next statement starts from nothing.
+        assert_eq!(memory::held_by_statements(), 0, "{query}");
+    }
+}
+
+/// Two values fit beside the copy a function reads of one; a value past the size limit of one value
+/// is still `54000`; a value a statement returns is no longer its own once the statement is done.
+fn two_values_fit(engine: &dyn StorageEngine, session: &mut Session) {
+    assert_eq!(
+        rows(
+            engine,
+            session,
+            &format!(
+                "SELECT length(x) + length(y) FROM (SELECT {} x, {} y) s",
+                wide('a', 20 * MB),
+                wide('b', 20 * MB)
+            )
+        )
+        .unwrap(),
+        vec![vec![Value::Int(40_000_000)]]
+    );
+    let too_large = rows(
+        engine,
+        session,
+        &format!("SELECT length({})", wide('x', 50 * MB)),
+    )
+    .unwrap_err();
+    assert_eq!(too_large.sqlstate(), "54000", "{too_large}");
+    let returned = rows(engine, session, &format!("SELECT {}", wide('a', 30 * MB))).unwrap();
+    assert_eq!(memory::held_by_statements(), 0);
+    drop(returned);
+}
+
+/// A cursor's rows read back are the reading statement's: its query spills them, one at a time,
+/// and `FETCH` reads them back.
+fn a_cursor_reads_its_rows_back_within_the_share(
+    engine: &dyn StorageEngine,
+    session: &mut Session,
+) {
+    let dir = std::env::temp_dir().join(format!("nusadb-large-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    set_spill_config(Some(SpillConfig {
+        dir: dir.clone(),
+        threshold_bytes: 1 << 20,
+    }));
+    run(engine, session, "BEGIN").unwrap();
+    run(
+        engine,
+        session,
+        &format!(
+            "DECLARE cur CURSOR FOR SELECT repeat(v.c, {}) FROM (VALUES ('a'), ('b'), ('c')) v(c)",
+            30 * MB
+        ),
+    )
+    .unwrap();
+    let refused = rows(engine, session, "FETCH ALL FROM cur").unwrap_err();
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    run(engine, session, "ROLLBACK").unwrap();
+    set_spill_config(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A recursive CTE holds each round's rows whole, so they answer to the work memory, one wide row as
+/// much as many: a text doubled by every round is refused once a round makes more.
+fn a_recursive_round_answers_to_the_work_memory(engine: &dyn StorageEngine, session: &mut Session) {
+    set_work_mem(16 << 20);
+    let refused = rows(
+        engine,
+        session,
+        "WITH RECURSIVE r(t, n) AS (SELECT 'abcd'::text, 1 UNION ALL SELECT t || t, n + 1 FROM r \
+         WHERE n < 30) SELECT max(n), max(length(t)) FROM r",
+    )
+    .unwrap_err();
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    assert!(refused.to_string().contains("recursive CTE"), "{refused}");
+    set_work_mem(0);
+}

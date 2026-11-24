@@ -633,6 +633,8 @@ impl Acc {
                 sqlstate: "54000",
             });
         }
+        // What it collects is held in blocks of its own, which count against the statement.
+        super::eval::room_for_value(held)?;
         if !self.collected.admit(held) {
             let held = self.collected.held().saturating_add(held);
             return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(

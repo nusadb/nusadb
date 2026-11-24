@@ -91,12 +91,17 @@ impl Env {
 
     /// The expression variable `name` is bound to, or `None` if no such variable is in scope: its
     /// value as a literal, except that a typed variable is bound by [`column_value`].
-    fn bound(&self, name: &str) -> Option<ast::Expr> {
-        let value = self.values.get(name)?;
-        Some(match self.types.get(name) {
+    ///
+    /// The literal is a copy of the value, counted against the statement like a value it makes.
+    fn bound(&self, name: &str) -> Result<Option<ast::Expr>, Error> {
+        let Some(value) = self.values.get(name) else {
+            return Ok(None);
+        };
+        super::eval::room_for_copy(value)?;
+        Ok(Some(match self.types.get(name) {
             Some(&ty) => column_value(value, ty),
             None => ast::Expr::Literal(value.clone()),
-        })
+        }))
     }
 }
 
@@ -222,6 +227,7 @@ pub(super) fn run_block(
     // `$1`..`$n` (the same as a function body). A caller with no named parameters passes an empty
     // slice, leaving only the positional binding.
     for (name, value) in param_names.iter().zip(params) {
+        super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
     exec_block(block, &mut env, params, engine, txn)?;
@@ -260,6 +266,7 @@ pub(super) fn run_function_block(
     // Seed the parameters by name so the body may reference them as `n` as well as positionally as
     // `$1`..`$n` (the positional form is bound from `params` by the embedded-SQL path).
     for (name, value) in param_names.iter().zip(params) {
+        super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
     match exec_block(block, &mut env, params, engine, txn)? {
@@ -325,6 +332,8 @@ fn exec_one(
     txn: TxnId,
 ) -> Result<Flow, Error> {
     crate::stack::check()?;
+    // The values its variables hold count against the statement that runs the body.
+    crate::memory::poll()?;
     match stmt {
         ScriptStmt::Declare { name, default } => {
             let value = match default {
@@ -1041,7 +1050,7 @@ fn bind_vars_expr_step(
             // A bare identifier that names a table column in scope is a column reference, not a
             // variable — leave it for the analyzer to resolve (the column shadows the variable).
             if !shadowed.contains(name)
-                && let Some(bound) = ctx.env.bound(name)
+                && let Some(bound) = ctx.env.bound(name)?
             {
                 *expr = bound;
             }

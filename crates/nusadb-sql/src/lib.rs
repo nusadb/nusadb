@@ -31,6 +31,7 @@ pub mod json;
 pub mod jsonb;
 pub mod macaddr;
 pub mod macaddr8;
+pub mod memory;
 pub mod notice;
 pub mod numeric;
 pub mod numeric_ln;

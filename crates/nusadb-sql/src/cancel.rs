@@ -86,10 +86,15 @@ impl Drop for CancelGuard {
 /// Return [`Error::Cancelled`] if the current statement's cancel token has been tripped, else `Ok`.
 /// Called at executor check points (scan/loop boundaries). A no-op when no token is installed.
 ///
+/// The same check points stop a statement that holds more than its share of large values
+/// ([`crate::memory::poll`]): a stage that copies such values as it goes is refused at its next one.
+///
 /// # Errors
-/// [`Error::Cancelled`] when the current statement has been cancelled.
+/// [`Error::Cancelled`] when the current statement has been cancelled; an out-of-memory error when
+/// it holds more than its share of large values.
 #[inline]
 pub fn check() -> Result<(), Error> {
+    crate::memory::poll()?;
     CURRENT.with(|c| {
         if c.borrow()
             .as_ref()

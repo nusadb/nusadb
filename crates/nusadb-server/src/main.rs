@@ -9,10 +9,18 @@ use std::sync::Arc;
 
 /// Process-wide allocator. With `--features mimalloc` the whole server runs on mimalloc
 /// (faster, lower-fragmentation for the engine's allocation churn); otherwise the platform
-/// system allocator is used. Feature-gated so the default build pulls in no C allocator.
+/// system allocator is used. Feature-gated so the default build pulls in no C allocator. Either
+/// way the large blocks running statements allocate are counted, so one statement cannot hold more
+/// large values at once than its share ([`nusadb_sql::memory`]).
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: nusadb_sql::memory::Counted<mimalloc::MiMalloc> =
+    nusadb_sql::memory::Counted(mimalloc::MiMalloc);
+
+#[cfg(not(feature = "mimalloc"))]
+#[global_allocator]
+static GLOBAL: nusadb_sql::memory::Counted<std::alloc::System> =
+    nusadb_sql::memory::Counted(std::alloc::System);
 
 use std::time::Duration;
 
@@ -857,6 +865,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     let server_share = knobs.server_share.max(statement_share);
     nusadb_sql::set_memory_shares(statement_share, server_share);
     nusadb_sql::set_max_value_bytes(knobs.max_value_bytes);
+    nusadb_sql::memory::set_large_block_shares(knobs.large_value_share, knobs.large_value_share);
     let mut max_spill_bytes = 0;
     if let Some(dir) = prepare_spill_dir(args)? {
         sweep_stale_spill_files(dir.to_string_lossy().as_ref());
@@ -894,6 +903,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         statement_share,
         server_share,
         max_value_bytes = knobs.max_value_bytes,
+        large_value_share = knobs.large_value_share,
         max_spill_bytes,
         max_txn_write_bytes,
         max_resident_bytes,

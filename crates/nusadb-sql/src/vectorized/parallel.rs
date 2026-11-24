@@ -576,9 +576,14 @@ fn spawn_worker<'scope, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     work: impl FnOnce() -> T + Send + 'scope,
 ) -> Result<std::thread::ScopedJoinHandle<'scope, T>, Error> {
+    // What it allocates counts against the statement it runs part of.
+    let statement = crate::memory::lend();
     std::thread::Builder::new()
         .stack_size(crate::stack::statement_stack_size())
-        .spawn_scoped(scope, work)
+        .spawn_scoped(scope, move || {
+            let _statement = statement.join();
+            work()
+        })
         .map_err(|e| Error::Internal(format!("a worker did not start: {e}")))
 }
 

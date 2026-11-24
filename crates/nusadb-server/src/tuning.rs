@@ -49,6 +49,10 @@ pub(crate) struct DerivedKnobs {
     pub(crate) server_share: usize,
     /// The size limit of one value a statement makes.
     pub(crate) max_value_bytes: usize,
+    /// What one statement, and every running statement together, may hold in large values: the
+    /// values they make, the copies and operands those are made from, and the rows of their stages
+    /// that hold such values (every heap block of a megabyte or more they allocate).
+    pub(crate) large_value_share: usize,
     /// Default per-transaction uncommitted-write ceiling (`--max-txn-write-bytes`): a single
     /// transaction whose buffered writes exceed this is failed loudly instead of growing the
     /// process until the host OOM-kills every client. Derived as 25% of the budget, floored at
@@ -131,6 +135,9 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     // One value a statement makes is held with a copy or two while it is made and passed on, so a
     // quarter of the budget leaves room for them; at most 1 GiB, at least 64 MiB.
     let max_value_bytes = (budget / 4).clamp(MAX_VALUE_FLOOR, MAX_VALUE_CEILING);
+    // Half the budget, and room for at least two values of the limit: a value and what it is made
+    // from, or a value a stage holds while the next is made.
+    let large_value_share = (budget / 2).max(max_value_bytes.saturating_mul(2));
     // The per-transaction write ceiling is a flat 25% of the budget (not divided per connection —
     // it bounds any *one* transaction), floored so a small budget does not reject normal work.
     let max_txn_write_bytes = (budget / 100 * 25).max(TXN_WRITE_FLOOR);
@@ -155,6 +162,7 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
         statement_share,
         server_share,
         max_value_bytes,
+        large_value_share,
         max_txn_write_bytes,
         max_resident_bytes,
         max_copy_bytes,
@@ -459,6 +467,22 @@ mod tests {
         assert_eq!(derive(4usize << 30, 25).max_value_bytes, MAX_VALUE_CEILING);
         assert_eq!(derive(24usize << 30, 25).max_value_bytes, MAX_VALUE_CEILING);
         assert_eq!(derive(128 << 20, 25).max_value_bytes, MAX_VALUE_FLOOR);
+    }
+
+    /// What statements may hold in large values is half the budget, and at least two values of the
+    /// limit.
+    #[test]
+    fn the_large_value_share_is_half_the_budget() {
+        assert_eq!(derive(512 << 20, 25).large_value_share, 256 << 20);
+        assert_eq!(derive(1 << 30, 25).large_value_share, 512 << 20);
+        assert_eq!(derive(2 << 30, 25).large_value_share, 1 << 30);
+        assert_eq!(derive(24usize << 30, 25).large_value_share, 12usize << 30);
+        assert_eq!(derive(128 << 20, 25).large_value_share, 2 * MAX_VALUE_FLOOR);
+        for budget in [64usize << 20, 256 << 20, 3 << 30, 5 << 30] {
+            let k = derive(budget, 25);
+            assert!(k.large_value_share >= 2 * k.max_value_bytes, "{budget}");
+            assert!(k.large_value_share >= budget / 2, "{budget}");
+        }
     }
 
     #[test]
