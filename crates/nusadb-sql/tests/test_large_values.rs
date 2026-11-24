@@ -176,6 +176,20 @@ fn a_cursor_reads_its_rows_back_within_the_share(
     let refused = rows(engine, session, "FETCH ALL FROM cur").unwrap_err();
     assert_eq!(refused.sqlstate(), "53200", "{refused}");
     run(engine, session, "ROLLBACK").unwrap();
+    // A sort whose runs each hold one wide row reads one row of each run back to merge them:
+    // those rows are the statement's too.
+    let refused = rows(
+        engine,
+        session,
+        &format!(
+            "SELECT count(*) FROM (SELECT DISTINCT repeat(v.c, {}) t FROM (VALUES ('a'), ('b'), \
+             ('c')) v(c)) s",
+            30 * MB
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    assert_eq!(memory::held_by_statements(), 0);
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
 }

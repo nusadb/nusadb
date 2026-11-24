@@ -236,9 +236,16 @@ fn read_row_from(reader: &mut BufReader<File>) -> Result<Option<Row>, Error> {
         Err(e) => return Err(io_error(e)),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
+    // The record and the row read from it count against the statement that reads them back.
+    room_to_read(len.saturating_mul(2))?;
     let mut bytes = vec![0u8; len];
     reader.read_exact(&mut bytes).map_err(io_error)?;
     Ok(Some(codec::decode_row(&unseal(bytes)?)?))
+}
+
+/// Refuse `53200` when the statement has no room for `bytes` more of a large record read back.
+fn room_to_read(bytes: usize) -> Result<(), Error> {
+    crate::memory::room_for(bytes).map_err(Error::from)
 }
 
 /// A record as written, opened when spill files are sealed.
@@ -292,6 +299,7 @@ impl SpillReader {
             Err(e) => return Err(io_error(e)),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
+        room_to_read(len)?;
         let mut bytes = vec![0u8; len];
         self.reader.read_exact(&mut bytes).map_err(io_error)?;
         Ok(Some(unseal(bytes)?))
