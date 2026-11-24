@@ -3438,8 +3438,8 @@ fn dispatch_plan(
         PhysicalPlan::CreateMaterializedView(p) => run_create_materialized_view(p, engine, txn),
         PhysicalPlan::CreateView(p) => run_create_view(&p, engine, txn),
         PhysicalPlan::DropView(p) => {
-            check_drop_view(&p, engine, txn)?;
-            run_drop_view(&p, engine, txn)
+            let found = check_drop_view(&p, engine, txn)?;
+            drop_view(&p, engine, txn, Readers::Check, found)
         },
         PhysicalPlan::CreateEnum(p) => run_create_enum(&p, engine, txn),
         PhysicalPlan::DropType(p) => run_drop_type(&p, engine, txn),
@@ -4720,10 +4720,22 @@ fn delete_view_def(
     catalog: &str,
     name: &str,
 ) -> Result<bool, Error> {
+    let rows = view_def_rows(engine, txn, catalog, name)?;
+    delete_catalog_rows(engine, txn, &rows)
+}
+
+/// Where every row of `catalog` that holds the view `name` is, in one pass over it: the table and
+/// the rows (none when the catalog does not exist).
+fn view_def_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    name: &str,
+) -> Result<CatalogRows, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
-        return Ok(false);
+        return Ok(CatalogRows::default());
     };
-    let mut victims = Vec::new();
+    let mut tids = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
         if !crate::rbac::may_name(&bytes, name) {
@@ -4731,14 +4743,35 @@ fn delete_view_def(
         }
         let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
         if matches!(row.first(), Some(ast::Value::Text(n)) if n == name) {
-            victims.push(tid);
+            tids.push(tid);
         }
     }
-    let deleted = !victims.is_empty();
-    for tid in victims {
-        engine.delete(txn, cat.id, tid)?;
+    Ok(CatalogRows {
+        table: Some(cat.id),
+        tids,
+    })
+}
+
+/// Rows of one catalog table ([`view_def_rows`]).
+#[derive(Debug, Default)]
+struct CatalogRows {
+    table: Option<nusadb_core::TableId>,
+    tids: Vec<nusadb_core::engine::Tid>,
+}
+
+/// Delete `rows`, returning whether there were any.
+fn delete_catalog_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    rows: &CatalogRows,
+) -> Result<bool, Error> {
+    let Some(table) = rows.table else {
+        return Ok(false);
+    };
+    for &tid in &rows.tids {
+        engine.delete(txn, table, tid)?;
     }
-    Ok(deleted)
+    Ok(!rows.tids.is_empty())
 }
 
 /// The **scannable** indexes of table `name` under `txn`'s snapshot, as planner
@@ -8202,7 +8235,11 @@ fn refresh_rows(
 ///
 /// Only the statement a session wrote is checked. A `CASCADE` from a table or a schema drops the
 /// dependent views through [`run_drop_view`] on that owner's authority, whoever owns them.
-fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+fn check_drop_view(
+    p: &DropViewPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<ViewFound>, Error> {
     let (schema, name) = p.schema.as_ref().map_or_else(
         || ownership::relation_of(&p.name),
         |schema| ownership::relation_in(schema, &p.name),
@@ -8212,15 +8249,46 @@ fn check_drop_view(p: &DropViewPlan, engine: &dyn StorageEngine, txn: TxnId) -> 
     } else {
         Relation::View
     };
-    match relation_named(engine, txn, schema, name)? {
-        None => Ok(()),
-        Some(held) if held == wanted => ownership::require_view(engine, txn, &p.name, held, "drop"),
+    // A name of the default schema without a dot is looked up under its own key, the key the drop
+    // reads too: what is found here is kept for it ([`ViewFound`]), in the order
+    // [`relation_named`] looks.
+    let found = if p.name.contains('.') || schema != nusadb_core::PUBLIC_SCHEMA {
+        None
+    } else {
+        let matview = load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
+        let view_rows = if matview {
+            CatalogRows::default()
+        } else {
+            view_def_rows(engine, txn, VIEW_CATALOG, &p.name)?
+        };
+        Some(ViewFound { matview, view_rows })
+    };
+    let held = match &found {
+        Some(found) if found.matview => Some(Relation::MaterializedView),
+        Some(found) if !found.view_rows.tids.is_empty() => Some(Relation::View),
+        _ => relation_named(engine, txn, schema, name)?,
+    };
+    match held {
+        None => Ok(found),
+        Some(held) if held == wanted => {
+            ownership::require_view(engine, txn, &p.name, held, "drop")?;
+            Ok(found)
+        },
         Some(_) => Err(Error::WrongObjectType(format!(
             "\"{}\" is not {}",
             p.name,
             wanted.with_article()
         ))),
     }
+}
+
+/// What the check of a `DROP VIEW` found under a name of the default schema: whether a
+/// materialized view is recorded under it, and the rows of the view catalog that hold a view of
+/// the name. The drop that follows in the same statement reads them from here rather than again.
+#[derive(Debug)]
+struct ViewFound {
+    matview: bool,
+    view_rows: CatalogRows,
 }
 
 /// Refuse to drop `what` while a materialized view reads `relation`, as recorded when the view was
@@ -8312,6 +8380,7 @@ fn drop_dependent_materialized_views(
             engine,
             txn,
             Readers::Dropped,
+            None,
         )?;
     }
     Ok(())
@@ -8350,7 +8419,7 @@ fn run_drop_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    drop_view(p, engine, txn, Readers::Check)
+    drop_view(p, engine, txn, Readers::Check, None)
 }
 
 /// Forget what the materialized view `name` keeps under its name: its definition, the
@@ -8426,6 +8495,7 @@ fn drop_view(
     engine: &dyn StorageEngine,
     txn: TxnId,
     readers: Readers,
+    found: Option<ViewFound>,
 ) -> Result<ExecutionResult, Error> {
     match &p.schema {
         Some(schema) => temp_schemas::check_pinned(engine, txn, schema)?,
@@ -8439,11 +8509,15 @@ fn drop_view(
     };
     // Only a materialized view has a backing table: a table that merely carries the name is never
     // taken by a view's drop.
-    let matview = p
-        .schema
-        .as_deref()
-        .is_none_or(|schema| schema == nusadb_core::PUBLIC_SCHEMA)
-        && load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some();
+    let matview = match &found {
+        Some(found) => found.matview,
+        None => {
+            p.schema
+                .as_deref()
+                .is_none_or(|schema| schema == nusadb_core::PUBLIC_SCHEMA)
+                && load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some()
+        },
+    };
     if matview && p.materialized != Some(false) {
         drop_materialized_view(p, engine, txn, readers)?;
         return Ok(ExecutionResult::MaterializedViewDropped);
@@ -8465,10 +8539,13 @@ fn drop_view(
     } else {
         None
     };
-    if view_here
-        && readers == Readers::Check
-        && load_view_def(engine, txn, VIEW_CATALOG, &p.name)?.is_some()
-    {
+    // The rows of the view: as the check found them, or read once here.
+    let view_rows = match found {
+        Some(found) => found.view_rows,
+        None if view_here => view_def_rows(engine, txn, VIEW_CATALOG, &p.name)?,
+        None => CatalogRows::default(),
+    };
+    if view_here && readers == Readers::Check && !view_rows.tids.is_empty() {
         lock_view(
             engine,
             txn,
@@ -8484,7 +8561,7 @@ fn drop_view(
         )?;
     }
     // No backing table — it may be a non-materialized view (catalog entry only).
-    let removed = view_here && delete_view_def(engine, txn, VIEW_CATALOG, &p.name)?;
+    let removed = view_here && delete_catalog_rows(engine, txn, &view_rows)?;
     if view_here {
         object_schema::forget(engine, txn, object_schema::VIEW, &p.name)?;
         // Forget any explicit column-name list (no-op if the view declared none).
