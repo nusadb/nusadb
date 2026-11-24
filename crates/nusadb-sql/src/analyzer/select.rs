@@ -345,7 +345,7 @@ fn add_parent_rls_step(
                 &scope,
                 catalog,
             )?;
-            branch.filter = Some(super::security_barrier(policy, branch.filter.take()));
+            branch.filter = Some(super::security_barrier(policy, branch.filter.take())?);
             Ok(())
         },
         SetOpTree::Node { left, right, .. } => {
@@ -1316,7 +1316,7 @@ fn apply_rls(
         &policy_scope,
         catalog,
     )?;
-    Ok(Some(super::security_barrier(policy, filter)))
+    Ok(Some(super::security_barrier(policy, filter)?))
 }
 
 /// Build the row predicate that selects which rows a non-superuser may touch on `table` for a

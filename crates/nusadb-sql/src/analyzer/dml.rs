@@ -1223,7 +1223,7 @@ pub(super) fn analyze_update(
                 &policy_scope,
                 catalog,
             )?;
-            filter = Some(security_barrier(using, filter));
+            filter = Some(security_barrier(using, filter)?);
             Some(build_rls_check_predicate(
                 &access.schema,
                 &access.name,
@@ -1380,7 +1380,7 @@ pub(super) fn analyze_delete(
             &policy_scope,
             catalog,
         )?;
-        filter = Some(security_barrier(policy, filter));
+        filter = Some(security_barrier(policy, filter)?);
     }
     Ok(DeletePlan {
         table,

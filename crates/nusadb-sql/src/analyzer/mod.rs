@@ -1900,10 +1900,25 @@ fn decided_left_to_right(expr: TypedExpr) -> TypedExpr {
 /// Each conjunct is folded first, as the planner folds a filter: a part over constants whose
 /// evaluation succeeds becomes its value, which reveals nothing; one whose evaluation fails stays
 /// as it is and leaves its conjunct to run under the policy.
-pub(super) fn security_barrier(policy: TypedExpr, user: Option<TypedExpr>) -> TypedExpr {
+///
+/// A sequence or advisory lock function in `user` is refused here, before any row is read: it is
+/// only supported where it is evaluated once, and under the barrier whether a row would reach it
+/// depends on rows the policy hides.
+pub(super) fn security_barrier(
+    policy: TypedExpr,
+    user: Option<TypedExpr>,
+) -> Result<TypedExpr, Error> {
     let Some(user) = user else {
-        return policy;
+        return Ok(policy);
     };
+    if crate::executor::ops::contains_sequence_call(&user) {
+        return Err(Error::Unsupported(
+            "a sequence function (nextval, currval, setval) or an advisory lock function is only \
+             supported where it is evaluated once, a SELECT without FROM or a VALUES row; it cannot \
+             be used in the WHERE of a statement over a table with row-level security"
+                .to_owned(),
+        ));
+    }
     let mut conjuncts = Vec::new();
     let mut pending = vec![user];
     while let Some(expr) = pending.pop() {
@@ -1942,7 +1957,7 @@ pub(super) fn security_barrier(policy: TypedExpr, user: Option<TypedExpr>) -> Ty
     for conjunct in beside {
         combined = and_exprs(combined, conjunct);
     }
-    combined
+    Ok(combined)
 }
 
 /// Whether a typed expression is stable enough to maintain incrementally: it always yields

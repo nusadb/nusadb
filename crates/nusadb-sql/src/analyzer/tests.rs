@@ -2980,7 +2980,8 @@ fn which_predicates_may_run_on_a_row_the_policies_hide() {
 #[test]
 fn the_barrier_runs_what_may_leak_only_under_the_policy() {
     let policy = users_filter("active");
-    let beside_only = super::security_barrier(policy.clone(), Some(users_filter("id = 2 + 3")));
+    let beside_only =
+        super::security_barrier(policy.clone(), Some(users_filter("id = 2 + 3"))).unwrap();
     assert_eq!(
         beside_only,
         super::and_exprs(policy.clone(), users_filter("id = 5")),
@@ -2995,7 +2996,7 @@ fn the_barrier_runs_what_may_leak_only_under_the_policy() {
             super::and_exprs(policy.clone(), users_filter("id = 7")),
         ),
     ] {
-        let barrier = super::security_barrier(policy.clone(), Some(users_filter(gated)));
+        let barrier = super::security_barrier(policy.clone(), Some(users_filter(gated))).unwrap();
         let case = match &barrier.kind {
             TypedExprKind::Binary { left, .. } => left.as_ref(),
             _ => &barrier,
@@ -3009,7 +3010,8 @@ fn the_barrier_runs_what_may_leak_only_under_the_policy() {
     let barrier = super::security_barrier(
         policy,
         Some(users_filter("id IN (SELECT 1) AND 1 / id > 0")),
-    );
+    )
+    .unwrap();
     let TypedExprKind::Case { branches, .. } = &barrier.kind else {
         panic!("{barrier:?}");
     };

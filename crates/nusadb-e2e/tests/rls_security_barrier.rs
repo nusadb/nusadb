@@ -363,6 +363,30 @@ async fn an_update_or_delete_evaluates_nothing_of_its_own_on_a_hidden_row() {
     assert_eq!(hidden_seen(alice).await, "0");
 }
 
+/// A sequence or advisory lock function in the `WHERE` of a statement over a table with row-level
+/// security is refused before any row is read: whether a row reaches it then depends on nothing,
+/// neither on the rows the policies hide nor on those they show.
+#[tokio::test]
+async fn a_sequence_function_in_where_is_refused_whatever_rows_reach_it() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    ok(alice, "CREATE SEQUENCE s").await;
+    for sql in [
+        "SELECT id FROM sec WHERE secret LIKE 'vis%' AND nextval('s') > 0",
+        "SELECT id FROM sec WHERE secret LIKE 'zzz%' AND nextval('s') > 0",
+        "SELECT id FROM sec WHERE id = 2 AND nextval('s') > 0",
+        "SELECT id FROM sec WHERE who = 'nobody' AND currval('s') > 0",
+        "SELECT id FROM sec WHERE id = 99 AND setval('s', 5) > 0",
+        "SELECT id FROM sec WHERE nusadb_try_advisory_lock(1) AND id = 2",
+        "UPDATE sec SET n = n WHERE secret LIKE 'nomatch%' AND nextval('s') > 0",
+        "DELETE FROM sec WHERE id = 3 AND nextval('s') > 0",
+    ] {
+        refused(alice, sql, "0A000").await;
+    }
+    // Nothing was drawn.
+    assert_eq!(one(alice, "SELECT nextval('s')").await, "1");
+}
+
 #[tokio::test]
 async fn an_upsert_onto_a_hidden_row_is_refused_before_its_where_or_set_runs() {
     let mut db = setup().await;
