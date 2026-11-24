@@ -3494,7 +3494,7 @@ on the message text.
 | `42P03` | duplicate cursor | `CLOSE` the open cursor, or pick another name |
 | `44000` | row violates a view's `WITH CHECK OPTION` | |
 | `53100` | disk full | a spill file the disk had no room for |
-| `53200` | out of memory | a stage past `work_mem` that cannot spill, a transaction past `--max-txn-write-bytes`, or the resident-memory limit; the message names the limit and the flag that raises it |
+| `53200` | out of memory | a stage past `work_mem` that cannot spill, a transaction past `--max-txn-write-bytes`, the resident-memory limit, or a statement past its share of large values (half the memory budget); the message names the limit and the flag that raises it |
 | `53400` | configuration limit exceeded | a statement whose spill files would pass `--max-spill-bytes` (its files are deleted) |
 | `53300` | too many connections | only with `--reject-excess-connections`; back off and retry |
 | `54000` | program limit exceeded | the request must get smaller, among others a value a statement makes, or an aggregate collects, past the size limit of one value (a quarter of the memory budget, at most 1 GiB) |

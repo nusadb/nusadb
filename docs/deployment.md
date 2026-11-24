@@ -199,8 +199,9 @@ The other three limits bound what a single client can do to the server:
 
 | Limit | Flag | Past it |
 | --- | --- | --- |
-| one executor stage (sort, aggregate, join, CTE) | `--work-mem` | spills to the spill directory for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once; otherwise (the inner side of a nested-loop or lateral join, an `IN` / `ANY` / `ALL` subquery's set, a `UNION` recursive CTE) fails with `53200` and a message naming the limit and the flag |
+| one executor stage (sort, aggregate, join, CTE) | `--work-mem` | spills to the spill directory for sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once; otherwise (the inner side of a nested-loop or lateral join, an `IN` / `ANY` / `ALL` subquery's set, a `UNION` recursive CTE, the rows one round of a recursive CTE makes) fails with `53200` and a message naming the limit and the flag |
 | one value a statement makes, or one aggregate collects | derived from `--mem-budget` | fails with `54000` (see below) |
+| the large values one statement holds, and every running statement together | derived from `--mem-budget` | fails with `53200` (see below) |
 | one transaction's uncommitted writes | `--max-txn-write-bytes` | the transaction fails with `53200` |
 | one `COPY ... FROM STDIN` | `--copy-max-bytes` | the load is aborted; split it or raise the flag |
 
@@ -256,9 +257,9 @@ The work memory counts what a stage holds: the bytes of its values and the room 
 were made with, what holding each row costs, a fixed size for each key a sort evaluates beside its
 rows, and the hash table or index an in-memory `DISTINCT`, window or hash join builds over them.
 What a statement holds beyond its share at its peak is the allocator's own overhead, the buffers it
-reads and writes spill files with, the rows passing between its stages, and the bytes of the
-evaluated keys and function-built values that are not counted yet (see the end of this section); a
-crowd of statements holds that much per statement beyond the server share. Every stage counts every value with the bytes it holds, byte
+reads and writes spill files with, the rows passing between its stages, its large values (below),
+and the bytes of the evaluated keys and function-built values that are not counted yet (see the end
+of this section). Every stage counts every value with the bytes it holds, byte
 strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
 inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, and the
 result of a `UNION` (not `UNION ALL`) recursive CTE. An aggregate whose result is what it collects
@@ -268,7 +269,8 @@ value: that value may be as large as the size limit of one value, counted by wha
 refused with `54000`; the memory such aggregates of every running statement hold together, with the
 room the vectors collecting their values grow by, answers to the server share, past which they are
 refused with `53200`. A stage holding a single row
-(an aggregate's result, or a value a statement returns) may hold that much too. A statement
+(an aggregate's result, or a value a statement returns) may hold that much too, within the share of
+large values below. A statement
 holds the work memory of the stages it runs at once within its statement share, so a chain of
 hash joins holds its build sides together within the share and spills the ones past it. The spill
 files of every running statement together hold at most `--max-spill-bytes`, so a statement whose
@@ -283,7 +285,22 @@ refused with `54000` before it is made. The values other functions build (an arr
 built from a value given to them, the text of a large array) are not held to that limit yet, and
 neither are the keys a sort, a window, a `GROUP BY` or a hash join computes from an expression
 rather than reading a column: these are counted against the work memory and the shares at a fixed
-size per value, not at the bytes they hold.
+size per value, not at the bytes they hold. To make a larger value, raise the budget, which the
+limit is a quarter of: `--mem-budget`, or the memory limit of the container it is derived from.
+
+Each heap block of a megabyte or more that a statement allocates counts against the large values it
+holds until the block is freed or the statement ends: the values it makes, the copies and operands
+they are made from, the rows of its stages that hold such values, the rows it reads back from a
+spill file or a cursor, the variables of the routines it runs. One statement, and every running
+statement together, hold at most half of the budget so, and at least two values of the size limit:
+256 MiB with a 512 MiB budget, 512 MiB with 1 GiB, 1 GiB with 2 GiB, 2 GiB with 4 GiB. A value that
+would take a statement past it is refused with `53200` before it is made, and a statement that holds
+more than its half through copies is refused with `53200` at its next stage. In all, one statement
+holds at most that half of the budget in large values, plus its work memory in each stage (a tenth
+of the budget) within its statement share (a tenth), its share of the spill directory, and the
+overhead above. Each round of a recursive CTE holds the rows it makes whole, so they answer to the
+work memory too, one wide row as much as many: a recursion whose rounds make more is refused with
+`53200`. The budget is logged at start-up with what it sets (`large_value_share`).
 
 ### CPU compatibility
 
