@@ -61,6 +61,8 @@ static TOTAL_SHARE: AtomicUsize = AtomicUsize::new(0);
 /// How many running statements hold more than their own share now: while none does, [`poll`] costs
 /// one load.
 static OVER: AtomicUsize = AtomicUsize::new(0);
+/// The most every running statement held together since [`take_peak`] last read it.
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// The account of the statement this thread runs.
@@ -229,6 +231,12 @@ pub fn held_by_statement() -> usize {
 #[must_use]
 pub fn held_by_statements() -> usize {
     HELD.load(Ordering::Relaxed)
+}
+
+/// The most every running statement held together in counted blocks since the last call, which
+/// starts the next count from what they hold now.
+pub fn take_peak() -> usize {
+    PEAK.swap(HELD.load(Ordering::Relaxed), Ordering::Relaxed)
 }
 
 /// Count the large blocks this thread allocates against a statement until the returned guard drops.
@@ -420,7 +428,8 @@ fn note_alloc(addr: usize, size: usize) {
     let generation = account.generation.load(Ordering::Relaxed);
     if insert(addr, size, owner(current, generation)) {
         let before = account.held.fetch_add(size, Ordering::Relaxed);
-        HELD.fetch_add(size, Ordering::Relaxed);
+        let total = HELD.fetch_add(size, Ordering::Relaxed).saturating_add(size);
+        PEAK.fetch_max(total, Ordering::Relaxed);
         crossed(before, before.saturating_add(size));
     }
     unlock();

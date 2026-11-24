@@ -128,6 +128,29 @@ fn three_values_at_once_are_refused(engine: &dyn StorageEngine, session: &mut Se
         // What it held went with it: the next statement starts from nothing.
         assert_eq!(memory::held_by_statements(), 0, "{query}");
     }
+    // A copy is refused before it is taken: the statement never held more than its share.
+    let _ = memory::take_peak();
+    let copies = format!(
+        "SELECT length(x) + length(y) + length(z) FROM (SELECT t x, t y, t z FROM (SELECT {a} t) s) \
+         s2"
+    );
+    assert_eq!(
+        rows(engine, session, &copies).unwrap_err().sqlstate(),
+        "53200"
+    );
+    let peak = memory::take_peak();
+    assert!(peak <= 64 << 20, "{peak} bytes held at once");
+    // A join of a CTE with itself copies its row into each side as it reads them, which nothing
+    // asks room for: the join is refused at its next check, before it copies both into the row it
+    // makes, so the statement holds the CTE's row and the two it read and no more.
+    let _ = memory::take_peak();
+    let joined = format!("WITH w AS (SELECT {a} t) SELECT length(x.t) + length(y.t) FROM w x, w y");
+    assert_eq!(
+        rows(engine, session, &joined).unwrap_err().sqlstate(),
+        "53200"
+    );
+    let peak = memory::take_peak();
+    assert!(peak <= 95 * MB, "{peak} bytes held at once");
 }
 
 /// Two values fit beside the copy a function reads of one; a value past the size limit of one value
@@ -171,6 +194,23 @@ fn a_cursor_reads_its_rows_back_within_the_share(
         threshold_bytes: 1 << 20,
     }));
     run(engine, session, "BEGIN").unwrap();
+    // A row is written to the spill file as one record made beside it: two rows held and the record of
+    // one do not fit the share, so the cursor is refused before it makes the record.
+    let _ = memory::take_peak();
+    let refused = run(
+        engine,
+        session,
+        &format!(
+            "DECLARE wide CURSOR FOR SELECT repeat(v.c, {}) FROM (VALUES ('a'), ('b'), ('c')) v(c)",
+            30 * MB
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    let peak = memory::take_peak();
+    assert!(peak <= 64 << 20, "{peak} bytes held at once");
+    run(engine, session, "ROLLBACK").unwrap();
+    run(engine, session, "BEGIN").unwrap();
     run(
         engine,
         session,
@@ -183,8 +223,10 @@ fn a_cursor_reads_its_rows_back_within_the_share(
     let refused = rows(engine, session, "FETCH ALL FROM cur").unwrap_err();
     assert_eq!(refused.sqlstate(), "53200", "{refused}");
     run(engine, session, "ROLLBACK").unwrap();
-    // A sort whose runs each hold one wide row reads one row of each run back to merge them:
-    // those rows are the statement's too.
+    // A sort whose runs each hold one wide row writes each row to its run as one record made
+    // beside it, and reads one row of each run back to merge them: the records and those rows are
+    // the statement's too, and it is refused before it holds more than its share.
+    let _ = memory::take_peak();
     let refused = rows(
         engine,
         session,
@@ -196,7 +238,25 @@ fn a_cursor_reads_its_rows_back_within_the_share(
     )
     .unwrap_err();
     assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    let peak = memory::take_peak();
+    assert!(peak <= 64 << 20, "{peak} bytes held at once");
     assert_eq!(memory::held_by_statements(), 0);
+    // A CTE computed once spills its rows as they come, each as one record made beside the rows it
+    // holds: the statement is refused before it makes the record that would take it past its share.
+    let _ = memory::take_peak();
+    let refused = rows(
+        engine,
+        session,
+        &format!(
+            "WITH w AS MATERIALIZED (SELECT repeat(v.c, {}) t FROM (VALUES ('a'), ('b'), ('c')) \
+             v(c)) SELECT count(*) FROM w",
+            30 * MB
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    let peak = memory::take_peak();
+    assert!(peak <= 64 << 20, "{peak} bytes held at once");
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -204,6 +264,13 @@ fn a_cursor_reads_its_rows_back_within_the_share(
 /// A recursive CTE holds each round's rows whole, so they answer to the work memory, one wide row as
 /// much as many: a text doubled by every round is refused once a round makes more.
 fn a_recursive_round_answers_to_the_work_memory(engine: &dyn StorageEngine, session: &mut Session) {
+    // Its result spills, so what refuses it is the round.
+    let dir = std::env::temp_dir().join(format!("nusadb-large-round-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    set_spill_config(Some(SpillConfig {
+        dir: dir.clone(),
+        threshold_bytes: 16 << 20,
+    }));
     set_work_mem(16 << 20);
     let refused = rows(
         engine,
@@ -213,6 +280,8 @@ fn a_recursive_round_answers_to_the_work_memory(engine: &dyn StorageEngine, sess
     )
     .unwrap_err();
     assert_eq!(refused.sqlstate(), "53200", "{refused}");
-    assert!(refused.to_string().contains("recursive CTE"), "{refused}");
+    assert!(refused.to_string().contains("one round"), "{refused}");
     set_work_mem(0);
+    set_spill_config(None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
