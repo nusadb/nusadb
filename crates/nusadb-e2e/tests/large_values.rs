@@ -77,7 +77,7 @@ async fn routines_and_cursors_hold_their_share_of_large_values_at_most() {
     ok(&mut conn, "BEGIN").await;
     ok(
         &mut conn,
-        "DECLARE cur CURSOR FOR SELECT repeat(v.c, 30000000) FROM (VALUES ('a'), ('b'), ('c')) \
+        "DECLARE cur CURSOR FOR SELECT repeat(v.c, 20000000) FROM (VALUES ('a'), ('b'), ('c')) \
          v(c)",
     )
     .await;

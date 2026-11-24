@@ -88,7 +88,7 @@ fn a_statement_holds_its_share_of_large_values_at_most() {
     set_max_value_bytes(0);
 }
 
-/// Each of these holds three values of 30 MB at once, in a different way.
+/// Each of these holds more large values at once than its share, each in another way.
 fn three_values_at_once_are_refused(engine: &dyn StorageEngine, session: &mut Session) {
     let (a, b, c) = (wide('a', 30 * MB), wide('b', 30 * MB), wide('c', 30 * MB));
     for query in [
@@ -115,6 +115,13 @@ fn three_values_at_once_are_refused(engine: &dyn StorageEngine, session: &mut Se
         ),
         // Scalar subqueries of the select list.
         format!("SELECT length((SELECT {a})) + length((SELECT {b})) + length((SELECT {c}))"),
+        // Two documents joined by ||: both are read whole and the document they make is written out
+        // beside them.
+        format!(
+            "SELECT length((to_jsonb({}) || to_jsonb({}))::text)",
+            wide('a', 12 * MB),
+            wide('b', 12 * MB)
+        ),
     ] {
         let refused = rows(engine, session, &query).expect_err(&query);
         assert_eq!(refused.sqlstate(), "53200", "{query}: {refused}");
@@ -169,7 +176,7 @@ fn a_cursor_reads_its_rows_back_within_the_share(
         session,
         &format!(
             "DECLARE cur CURSOR FOR SELECT repeat(v.c, {}) FROM (VALUES ('a'), ('b'), ('c')) v(c)",
-            30 * MB
+            20 * MB
         ),
     )
     .unwrap();

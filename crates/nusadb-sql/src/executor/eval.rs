@@ -7545,8 +7545,14 @@ fn json_operand(value: &ast::Value) -> Result<Cow<'_, str>, Error> {
 /// Propagates a text operand that is not valid JSON ([`json_operand`]).
 fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Error> {
     let (a, b) = (json_operand(left)?, json_operand(right)?);
-    // Both documents are read whole before they are joined.
-    room_for_value(json_read_bytes(&a).saturating_add(json_read_bytes(&b)))?;
+    // Both documents are read whole before they are joined, and the document they make is written
+    // out beside them.
+    room_for_value(
+        json_read_bytes(&a)
+            .saturating_add(json_read_bytes(&b))
+            .saturating_add(a.len())
+            .saturating_add(b.len()),
+    )?;
     crate::json::concat(&a, &b).map_or_else(
         || {
             Err(Error::InvalidValue {

@@ -105,6 +105,7 @@ impl SpillWriter {
     /// # Errors
     /// [`Error::Core`] wrapping the underlying I/O error.
     pub(in crate::executor) fn write_row(&mut self, row: &[ast::Value]) -> Result<(), Error> {
+        room_to_write(row)?;
         let bytes = codec::encode_row(row)?;
         self.write_bytes(&bytes).map(|_| ())
     }
@@ -248,6 +249,16 @@ fn room_to_read(bytes: usize) -> Result<(), Error> {
     crate::memory::room_for(bytes).map_err(Error::from)
 }
 
+/// Refuse `53200` when the statement has no room for the record a large `row` is written as: it is
+/// made whole beside the row before it goes to the file.
+fn room_to_write(row: &[ast::Value]) -> Result<(), Error> {
+    room_to_read(
+        row.iter()
+            .map(crate::executor::ops::value_heap_bytes_of)
+            .sum(),
+    )
+}
+
 /// A record as written, opened when spill files are sealed.
 fn unseal(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     match seal::active() {
@@ -340,6 +351,7 @@ impl RandomSpillWriter {
     /// # Errors
     /// [`Error::Core`] wrapping the underlying I/O error.
     pub(in crate::executor) fn write_row(&mut self, row: &[ast::Value]) -> Result<(), Error> {
+        room_to_write(row)?;
         let bytes = codec::encode_row(row)?;
         let written = self.data.write_bytes(&bytes)?;
         self.offsets.charge.add(8)?;
