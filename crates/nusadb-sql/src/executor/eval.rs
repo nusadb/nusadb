@@ -7545,13 +7545,8 @@ fn json_operand(value: &ast::Value) -> Result<Cow<'_, str>, Error> {
 /// Propagates a text operand that is not valid JSON ([`json_operand`]).
 fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Error> {
     let (a, b) = (json_operand(left)?, json_operand(right)?);
-    // Both documents are read whole before they are joined, and what they are read into takes up
-    // to about this many times their text.
-    room_for_value(
-        a.len()
-            .saturating_add(b.len())
-            .saturating_mul(JSON_READ_FACTOR),
-    )?;
+    // Both documents are read whole before they are joined.
+    room_for_value(json_read_bytes(&a).saturating_add(json_read_bytes(&b)))?;
     crate::json::concat(&a, &b).map_or_else(
         || {
             Err(Error::InvalidValue {
@@ -7563,9 +7558,26 @@ fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, E
     )
 }
 
-/// About how many times its text a JSON document takes once read: a number of an array, two bytes
-/// of text, is one 32-byte value.
-const JSON_READ_FACTOR: usize = 16;
+/// At most about how many bytes a JSON document takes once read: its text, and a value of
+/// [`JSON_VALUE_BYTES`] for each element or member it can hold (one per `,`, `:`, `[` and `{` of the
+/// text, counted only for a document large enough to matter).
+fn json_read_bytes(doc: &str) -> usize {
+    if doc.len() < JSON_COUNTED_FROM {
+        return doc.len();
+    }
+    let places = doc
+        .bytes()
+        .filter(|b| matches!(b, b',' | b':' | b'[' | b'{'))
+        .count();
+    doc.len()
+        .saturating_add(places.saturating_mul(JSON_VALUE_BYTES))
+}
+
+/// What one element or member of a JSON document takes once read.
+const JSON_VALUE_BYTES: usize = 32;
+
+/// The size from which [`json_read_bytes`] counts a document's elements.
+const JSON_COUNTED_FROM: usize = 64 << 10;
 
 /// Evaluate `json @? jsonpath` — whether the right jsonpath returns any item for the left JSON
 /// value, as `BOOL`. A `NULL` operand yields `NULL`; an unsupported or invalid path is a loud
@@ -8989,6 +9001,13 @@ mod tests {
             run_text(ScalarFunc::Repeat, vec![txt("ab"), lit_int(3)]),
             Value::Text("ababab".to_owned())
         );
+        // A JSON document read for `||` counts a value for each element it holds: a long string is
+        // its text, a long array of numbers far more than its text.
+        let string = serde_json::to_string(&"x".repeat(200_000)).unwrap();
+        assert_eq!(super::json_read_bytes(&string), string.len());
+        let numbers = serde_json::to_string(&vec![1; 100_000]).unwrap();
+        assert!(super::json_read_bytes(&numbers) >= 100_000 * super::JSON_VALUE_BYTES);
+        assert_eq!(super::json_read_bytes("[1,2]"), 5);
     }
 
     #[test]
