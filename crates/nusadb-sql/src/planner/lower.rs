@@ -1922,11 +1922,21 @@ fn is_constant_expr_step(expr: &TypedExpr) -> bool {
 }
 
 /// Whether a lateral join input has to run again for each left row: it reads a row of an enclosing
-/// query (the left row among them), or calls something whose value may differ between runs.
+/// query (the left row among them), calls a built-in whose value may differ between calls
+/// (`random()`, `nextval`, ...), or returns what a routine or another volatile call makes, which may
+/// differ for each left row. One whose `WHERE` alone calls such a function is read once, like a
+/// table with a filter: the filter runs on its rows once, not again for every left row.
 fn lateral_input_reruns(plan: &SelectPlan) -> bool {
     if crate::executor::ops::plan_has_outer_column(plan) {
         return true;
     }
-    let rendered = format!("{plan:?}");
+    if crate::executor::rendered_plan_varies_per_call(&format!("{plan:?}")) {
+        return true;
+    }
+    let outputs = SelectPlan {
+        filter: None,
+        ..plan.clone()
+    };
+    let rendered = format!("{outputs:?}");
     crate::executor::rendered_plan_is_volatile(&rendered) || rendered.contains("NusaCall")
 }

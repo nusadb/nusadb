@@ -1988,6 +1988,32 @@ fn plan_is_volatile(rendered: &str) -> bool {
         .any(|marker| rendered.contains(marker))
 }
 
+/// The built-ins among [`VOLATILE_PLAN_MARKERS`] whose value can change from one call to the next
+/// within a statement. The others are fixed for the statement (`now()`, `current_user`, ...), and a
+/// user-defined function, like a table, is read as often as the plan reads it.
+const PER_CALL_PLAN_MARKERS: [&str; 11] = [
+    "SequenceNext",
+    "SequenceCurrent",
+    "SequenceSet",
+    "TryAdvisoryLock",
+    "AdvisoryUnlock",
+    "AdvisoryUnlockAll",
+    "ClockTimestamp",
+    "Random",
+    "Setseed",
+    "UuidGenerateV4",
+    "UuidGenerateV7",
+];
+
+/// Whether a plan's `Debug` rendering names a built-in whose value can change from one call to the
+/// next within a statement ([`PER_CALL_PLAN_MARKERS`]): what makes an input that reads no enclosing
+/// row run again for each row it is joined to.
+pub(crate) fn rendered_plan_varies_per_call(rendered: &str) -> bool {
+    PER_CALL_PLAN_MARKERS
+        .iter()
+        .any(|marker| rendered.contains(marker))
+}
+
 /// Whether a plan's `Debug` rendering names any volatile scalar function: also what keeps a CTE
 /// written `AS NOT MATERIALIZED` computed once when its body is volatile. The rendering names every
 /// `ScalarFunc` the plan holds, so a false positive only computes a CTE once that could have been

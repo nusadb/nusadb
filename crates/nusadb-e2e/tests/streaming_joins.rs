@@ -272,4 +272,22 @@ async fn an_uncorrelated_function_in_from_joins_like_a_table() {
     .await;
     assert_eq!(routine, "35");
     assert_eq!(one(root, "SELECT count(*) FROM calls").await, "5");
+    // A routine in the WHERE of an input that reads no left row filters its rows once, like the
+    // filter of a table: once per row of the input, not again for every left row.
+    ok(root, "DELETE FROM calls").await;
+    ok(root, "CREATE TABLE four (id INT)").await;
+    ok(root, "INSERT INTO four VALUES (1), (2), (3), (4)").await;
+    ok(
+        root,
+        "CREATE FUNCTION passes() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO calls VALUES (1); RETURN true; END $$",
+    )
+    .await;
+    let filtered = one(
+        root,
+        "SELECT count(*) FROM generate_series(1, 3) a, LATERAL (SELECT id FROM four WHERE passes()) s",
+    )
+    .await;
+    assert_eq!(filtered, "12");
+    assert_eq!(one(root, "SELECT count(*) FROM calls").await, "4");
 }
