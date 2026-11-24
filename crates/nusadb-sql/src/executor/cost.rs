@@ -868,6 +868,36 @@ mod tests {
         assert!(super::estimate_cost(&filtered, Some(&ctx)) > scan_cost);
     }
 
+    /// A plan as deep as a long chain of stages is estimated on a thread with little stack: the
+    /// walk goes on, on a further stack, where this one runs short.
+    #[test]
+    fn a_deep_plan_is_estimated_on_a_short_stack() {
+        let small = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let s = schema();
+                let st = stats_for(&[1, 2, 3, 4], &[Some(1), None, Some(2), None]);
+                let ctx = ScanStats::new(&s, &st);
+                let mut op = PhysicalOperator::SeqScan {
+                    table: s.clone(),
+                    columns: Vec::new(),
+                };
+                for _ in 0..20_000 {
+                    op = PhysicalOperator::Filter {
+                        input: Box::new(op),
+                        predicate: binary(col(0), ast::BinaryOp::Gt, lit(0)),
+                    };
+                }
+                let rows = estimate_rows(&op, Some(&ctx));
+                // Dropping a plan this deep is another walk, which this test is not about.
+                std::mem::forget(op);
+                rows
+            })
+            .unwrap();
+        let rows = small.join().unwrap();
+        assert!(rows.is_finite() && rows >= 0.0, "{rows}");
+    }
+
     #[test]
     fn missing_stats_fall_back_to_defaults() {
         let s = schema();

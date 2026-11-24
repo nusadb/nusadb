@@ -7,8 +7,8 @@
 //! an explicit `ORDER BY`, SQL leaves the order unspecified, and the sort-based path may legitimately
 //! differ from the hash-based path — so those are not part of the oracle.)
 //!
-//! `spill_config` is process-wide, so this lives in its own test binary (run sequentially) and
-//! resets the config to `None` before returning.
+//! `spill_config` is process-wide, so this lives in its own test binary, its tests run one at a time
+//! ([`SERIAL`]), and each resets the config to `None` before returning.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,6 +23,9 @@ use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze, parse, plan,
     set_spill_config,
 };
+
+/// The tests of this binary set the process-wide spill configuration, so they run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Cat<'a>(&'a dyn StorageEngine);
 impl Catalog for Cat<'_> {
@@ -51,6 +54,9 @@ fn rows(engine: &dyn StorageEngine, session: &mut Session, sql: &str) -> Vec<Row
 
 #[test]
 fn spilling_group_by_matches_in_memory_then_resets() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
     let mut session = Session::new(engine);
 
@@ -115,6 +121,9 @@ fn spilling_group_by_matches_in_memory_then_resets() {
 /// folded from the sort, and the answer is the in-memory one whatever share of the groups fits.
 #[test]
 fn groups_folded_in_memory_and_from_the_sort_give_the_in_memory_answer() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
     let mut session = Session::new(engine);
     exec(
@@ -186,6 +195,42 @@ fn groups_folded_in_memory_and_from_the_sort_give_the_in_memory_answer() {
     let baseline = rows(engine, &mut session, sql);
     assert_eq!(baseline.len(), 20000);
     for threshold_bytes in [64 << 10, 1 << 20, 256 << 20] {
+        set_spill_config(Some(SpillConfig {
+            dir: dir.clone(),
+            threshold_bytes,
+        }));
+        let mut fresh = Session::new(engine);
+        assert_eq!(
+            rows(engine, &mut fresh, sql),
+            baseline,
+            "budget {threshold_bytes}"
+        );
+    }
+    set_spill_config(None);
+}
+
+/// The held groups of such a fold go on meeting rows after the groups of the others have filled the
+/// memory: those rows are folded into the group held for them, never sorted into a second row of it.
+#[test]
+fn held_groups_fold_their_rows_after_the_others_fill_the_memory() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
+    let mut session = Session::new(engine);
+    let dir = std::env::temp_dir();
+    exec(engine, &mut session, "CREATE TABLE recur (k INT, v INT)");
+    exec(
+        engine,
+        &mut session,
+        "INSERT INTO recur SELECT CASE WHEN i <= 30000 OR i % 5 = 0 THEN i % 7 ELSE i END, i \
+         FROM generate_series(1, 60000) AS i",
+    );
+    set_spill_config(None);
+    let sql = "SELECT k, count(*), sum(v), min(v), max(v) FROM recur GROUP BY k";
+    let baseline = rows(engine, &mut session, sql);
+    assert_eq!(baseline.len(), 24007);
+    for threshold_bytes in [256 << 10, 1 << 20, 4 << 20] {
         set_spill_config(Some(SpillConfig {
             dir: dir.clone(),
             threshold_bytes,
