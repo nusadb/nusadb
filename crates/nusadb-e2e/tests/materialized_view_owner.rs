@@ -1283,6 +1283,36 @@ async fn a_column_dropped_with_cascade_names_each_object_it_takes() {
     assert_eq!(list(&mut conn, "SELECT count(*) FROM mc2").await, "0");
 }
 
+/// A view of another schema carries its own name after the schema's, so a view an earlier release
+/// made over a table of that name in the default schema cannot be told from one over the view: it
+/// keeps its rows and is not refreshed. Without the namesake view it is recorded over the table.
+#[tokio::test]
+async fn a_view_of_another_schema_carries_the_name_of_an_earlier_views_table() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA x",
+        "CREATE TABLE v (n INT)",
+        "CREATE TABLE w (n INT)",
+        "CREATE VIEW x.v AS SELECT 1 AS n",
+        "CREATE MATERIALIZED VIEW mv_v AS SELECT n FROM v",
+        "CREATE MATERIALIZED VIEW mv_w AS SELECT n FROM w",
+        // As an earlier release left them: nothing recorded.
+        "DELETE FROM nusadb_matview_tables",
+    ] {
+        ok(root, sql).await;
+    }
+    let settled = nusadb_sql::settle_materialized_views(&*db.engine).unwrap();
+    assert_eq!(settled.recorded, ["mv_w"]);
+    assert_eq!(
+        settled.unresolved,
+        [(
+            "mv_v".to_owned(),
+            "\"v\" is carried by 2 relations".to_owned()
+        )]
+    );
+}
+
 /// A view an earlier release made over a partitioned table, or a table others inherit from, is
 /// recorded over it as the database opens though partitions and children were made after the view:
 /// they are read through the table, not named by the body.
