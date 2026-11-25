@@ -408,6 +408,7 @@ fn insert(
     view: nusadb_core::TableId,
     recorded: &[Recorded],
 ) -> Result<(), Error> {
+    let mut rows = Vec::with_capacity(recorded.len());
     for entry in recorded {
         let schema = match entry {
             Recorded::Table(table) => table.schema.as_str(),
@@ -421,8 +422,24 @@ fn insert(
             ast::Value::Text(name.to_owned()),
             table,
         ];
-        let tid = engine.insert(txn, catalog.table, &row::encode(&row, &CATALOG_SCHEMA)?)?;
-        index_row(engine, txn, catalog, tid, view, entry)?;
+        rows.push(row::encode(&row, &CATALOG_SCHEMA)?);
+    }
+    // The rows of one view in one write, each index's entries in another: the rows, their places
+    // and the entries are those row-by-row inserts make.
+    let tids = engine.insert_batch(txn, catalog.table, &rows)?;
+    if let Some(index) = catalog.by_view {
+        let key = super::catalog_index_key(&[id_value(view)?])?;
+        let entries = tids.iter().map(|tid| (key.clone(), *tid)).collect();
+        engine.index_insert_batch(txn, index, entries)?;
+    }
+    if let Some(index) = catalog.by_read {
+        let mut entries = Vec::with_capacity(tids.len());
+        for (entry, tid) in recorded.iter().zip(&tids) {
+            let (table, name) = entry.read_key()?;
+            let key = super::catalog_index_key(&[table, ast::Value::Text(name.to_owned())])?;
+            entries.push((key, *tid));
+        }
+        engine.index_insert_batch(txn, index, entries)?;
     }
     Ok(())
 }
@@ -1048,10 +1065,7 @@ pub struct SettledMatviews {
 /// Propagates storage errors; the transaction is rolled back, so nothing changed and such a
 /// view's `REFRESH` stays refused until a later open records it.
 pub fn settle_materialized_views(engine: &dyn StorageEngine) -> Result<SettledMatviews, Error> {
-    if engine
-        .lookup_table_in(nusadb_core::PUBLIC_SCHEMA, MATVIEW_CATALOG)?
-        .is_none()
-    {
+    if !has_matviews(engine)? {
         return Ok(SettledMatviews::default());
     }
     let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
@@ -1065,6 +1079,13 @@ pub fn settle_materialized_views(engine: &dyn StorageEngine) -> Result<SettledMa
             Err(e)
         },
     }
+}
+
+/// Whether the database has materialized views to settle (their catalog exists).
+fn has_matviews(engine: &dyn StorageEngine) -> Result<bool, Error> {
+    Ok(engine
+        .lookup_table_in(nusadb_core::PUBLIC_SCHEMA, MATVIEW_CATALOG)?
+        .is_some())
 }
 
 /// [`settle_materialized_views`] inside `txn`.
@@ -1123,46 +1144,62 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
     // The default schema alone, as the earlier release's `REFRESH` resolved the body. A `REFRESH`
     // from now on resolves it the same way, through the relations recorded.
     let path = vec![nusadb_core::PUBLIC_SCHEMA.to_owned()];
-    for (name, definition, view) in pending {
-        let mut entries = vec![itself(view, &name)];
-        super::store_matview_search_path(engine, txn, &name, &path)?;
-        let resolved =
-            match resolve_earlier(engine, txn, &name, &definition, view, &path, &relations)? {
-                Ok((tables, _)) if leading_back(engine, txn, view, &tables)?.is_some() => {
-                    Err("its body reads the view itself".to_owned())
+    // The bodies read views, and nothing here changes the view catalog: it is read once for all.
+    super::with_view_definitions(engine, txn, || {
+        for (name, definition, view) in pending {
+            let mut entries = vec![itself(view, &name)];
+            super::store_matview_search_path(engine, txn, &name, &path)?;
+            let resolved =
+                match resolve_earlier(engine, txn, &name, &definition, view, &path, &relations)? {
+                    Ok((tables, _)) if leading_back(engine, txn, view, &tables)?.is_some() => {
+                        Err("its body reads the view itself".to_owned())
+                    },
+                    other => other,
+                };
+            match resolved {
+                Ok((tables, views)) => {
+                    entries.extend(tables.into_iter().map(Recorded::Table));
+                    entries.extend(views.into_iter().map(Recorded::View));
+                    settled.recorded.push(name);
                 },
-                other => other,
-            };
-        match resolved {
-            Ok((tables, views)) => {
-                entries.extend(tables.into_iter().map(Recorded::Table));
-                entries.extend(views.into_iter().map(Recorded::View));
-                settled.recorded.push(name);
-            },
-            Err(reason) => {
-                entries.push(Recorded::Unresolved(reason.clone()));
-                settled.unresolved.push((name, reason));
-            },
+                Err(reason) => {
+                    entries.push(Recorded::Unresolved(reason.clone()));
+                    settled.unresolved.push((name, reason));
+                },
+            }
+            insert(engine, txn, &catalog, view, &entries)?;
         }
-        insert(engine, txn, &catalog, view, &entries)?;
-    }
+        Ok(())
+    })?;
     Ok(settled)
 }
 
-/// The relation names of the database: of every table as `(schema, name)`, every schema included,
-/// and the key of every plain view.
+/// The relation names of the database: the schemas of the tables of each name, every schema
+/// included, and how many plain view keys spell each name.
 struct Relations {
-    tables: Vec<(String, String)>,
-    views: Vec<String>,
+    tables: std::collections::HashMap<String, Vec<String>>,
+    views: std::collections::HashMap<String, usize>,
 }
 
 impl Relations {
     fn read(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
-        let tables = engine.list_tables_qualified_as_of(txn)?;
-        let views = super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])?
+        let mut tables: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+            tables.entry(name).or_default().push(schema);
+        }
+        // A key spells its whole text, and what follows each dot in it: a default-schema view
+        // whose own name holds a dot spells that name too.
+        let mut views: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for key in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])?
             .into_iter()
             .filter_map(|row| row.into_iter().next())
-            .collect();
+        {
+            for (dot, _) in key.match_indices('.') {
+                *views.entry(key[dot + 1..].to_owned()).or_default() += 1;
+            }
+            *views.entry(key).or_default() += 1;
+        }
         Ok(Self { tables, views })
     }
 
@@ -1178,25 +1215,15 @@ impl Relations {
         view: nusadb_core::TableId,
     ) -> Result<usize, Error> {
         let mut tables = 0;
-        for (schema, table) in self.tables.iter().filter(|(_, table)| table == name) {
+        for schema in self.tables.get(name).into_iter().flatten() {
             if engine
-                .lookup_table_as_of_in(txn, schema, table)?
+                .lookup_table_as_of_in(txn, schema, name)?
                 .is_some_and(|found| found.id < view)
             {
                 tables += 1;
             }
         }
-        let views = self
-            .views
-            .iter()
-            .filter(|key| {
-                *key == name
-                    || key
-                        .strip_suffix(name)
-                        .is_some_and(|rest| rest.ends_with('.'))
-            })
-            .count();
-        Ok(tables + views)
+        Ok(tables + self.views.get(name).copied().unwrap_or(0))
     }
 }
 

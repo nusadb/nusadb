@@ -5133,6 +5133,18 @@ pub fn lookup_view_definition(
     txn: TxnId,
     name: &str,
 ) -> Result<Option<String>, Error> {
+    let read = VIEW_DEFINITIONS.with(|held| {
+        held.borrow()
+            .as_ref()
+            .filter(|(of, _)| *of == txn)
+            .map(|(_, definitions)| definitions.get(name).cloned())
+    });
+    if let Some(found) = read {
+        return Ok(found.map(|(definition, tid)| {
+            LAST_VIEW_ROW.with(|last| *last.borrow_mut() = Some((txn, name.to_owned(), tid)));
+            definition
+        }));
+    }
     let Some(cat) = engine.lookup_table_as_of(txn, VIEW_CATALOG)? else {
         return Ok(None);
     };
@@ -5148,6 +5160,52 @@ pub fn lookup_view_definition(
         }
     }
     Ok(None)
+}
+
+/// The definition of every view of a transaction with the place of its row, keyed by name: the
+/// first row of each name in catalog order, the one a scan for the name finds.
+type ViewDefinitions = HashMap<String, (String, nusadb_core::engine::Tid)>;
+
+thread_local! {
+    /// The view definitions [`with_view_definitions`] read for a transaction, which
+    /// [`lookup_view_definition`] answers from for that transaction instead of scanning the view
+    /// catalog.
+    static VIEW_DEFINITIONS: std::cell::RefCell<Option<(TxnId, ViewDefinitions)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the view catalog `txn` sees read once, so that every view `f` reads in `txn` on
+/// this thread is found without another scan of it. `f` must not change the view catalog in `txn`.
+///
+/// # Errors
+/// Propagates storage/decode errors, and `f`'s.
+pub(super) fn with_view_definitions<R>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    f: impl FnOnce() -> Result<R, Error>,
+) -> Result<R, Error> {
+    /// Puts back what the thread held before, however `f` ends.
+    struct Restore(Option<(TxnId, ViewDefinitions)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            VIEW_DEFINITIONS.with(|held| *held.borrow_mut() = before);
+        }
+    }
+    let mut definitions = ViewDefinitions::new();
+    if let Some(cat) = engine.lookup_table_as_of(txn, VIEW_CATALOG)? {
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((tid, bytes)) = scan.try_next()? {
+            let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+            if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice() {
+                definitions
+                    .entry(n.clone())
+                    .or_insert_with(|| (def.clone(), tid));
+            }
+        }
+    }
+    let _restore = Restore(VIEW_DEFINITIONS.with(|held| held.replace(Some((txn, definitions)))));
+    f()
 }
 
 thread_local! {

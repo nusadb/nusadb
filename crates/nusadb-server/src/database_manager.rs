@@ -2429,12 +2429,16 @@ fn settle_incremental_views(engine: &BtreeEngine, db: &str) {
 fn settle_materialized_views(engine: &BtreeEngine, db: &str) {
     match nusadb_sql::settle_materialized_views(engine) {
         Ok(settled) => {
-            for view in &settled.recorded {
+            // One line for them all: an upgraded database may hold thousands.
+            if !settled.recorded.is_empty() {
                 tracing::info!(
                     db,
-                    "materialized view {view}, made by an earlier release, is recorded with the \
-                     relations its body reads; REFRESH reads those and no other relation of their \
-                     names"
+                    views = settled.recorded.len(),
+                    "{} materialized view(s) made by an earlier release are recorded with the \
+                     relations their bodies read; REFRESH reads those and no other relation of \
+                     their names: {}",
+                    settled.recorded.len(),
+                    settled.recorded.join(", ")
                 );
             }
             for (view, reason) in &settled.unresolved {
