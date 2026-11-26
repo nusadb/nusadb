@@ -36,7 +36,7 @@ the database.
 | `--drain-timeout` | `30` | On Ctrl-C or SIGTERM (the signal `docker stop` and Kubernetes send), wait this long for in-flight connections to finish before aborting them, then exit cleanly. `0` waits indefinitely. |
 | `--mem-budget` | `0` | Total memory budget in bytes. `0` detects it: on Linux the smaller of host RAM and the cgroup limit, so a container limit is honoured; on macOS and Windows the physical memory. On a platform where it cannot be read, `0` means no budget. The budget derives the limits below, and the server logs it with the values it derived at start-up. |
 | `--max-resident-bytes` | derived | Bound on each database's page cache: clean pages are evicted and changed pages spill past it, and an insert or update is refused only once what cannot leave memory reaches it (see [Table data](#table-data-a-page-cache-over-the-checkpoint-image)). Derived from the memory budget (floor 256 MiB); unlimited when no budget is known. |
-| `--work-mem` | `0` | Memory of one executor stage: a sort, an aggregate, a join's build side, a CTE's rows. Past it the stage spills to the spill directory, or, where it cannot, is refused with `53200` and a message naming the limit. `0` derives it from the budget (a tenth of it: about 2.4 GiB on a 24 GiB host, about 205 MiB in a 2 GiB container), or uses 32 MiB when there is none. The stages of one statement together hold at most the statement share (the work memory), and those of every running statement together at most the server share (40% of the budget); past either share a stage spills, or, where it cannot, is refused with `53200`. |
+| `--work-mem` | `0` | Memory of one executor stage: a sort, an aggregate, a join's build side, a CTE's rows. Past it the stage spills to the spill directory, or, where it cannot, is refused with `53200` and a message naming the limit. `0` derives it from the budget (a tenth of it: about 2.4 GiB on a 24 GiB host, about 205 MiB in a 2 GiB container), or uses 32 MiB when there is none. The stages of one statement together hold at most the statement share (the work memory), those of every running statement together at most the stages share (15% of the budget as they count it, which takes about 40% of it in heap), and with the aggregates that collect their result at most the server share (40% of the budget); past a share a stage spills, or, where it cannot, is refused with `53200`. |
 | `--spill-dir` | `<data-dir>/tmp` | Directory for transient spill files, created at start-up readable by the server's user only. Sorts, `DISTINCT`, `DISTINCT ON`, `GROUP BY` (grouping sets included), `DISTINCT` aggregates, window functions, set operations, hash joins, `UNION ALL` recursive CTEs and CTEs computed once spill to it past `--work-mem`. Each statement removes its files when it ends, however it ends; files left by a crash are removed at the next start. |
 | `--max-spill-bytes` | `0` | What the spill files of every running statement may hold on disk together. A statement whose spill would grow past it is refused with `53400`, and its files are deleted. `0` derives it: a quarter of the space free on the spill directory's filesystem at start-up (no limit where the platform does not report free space). |
 | `--maintenance-work-mem` | `0` | Bytes of index entries a `CREATE INDEX` buffers before flushing a sorted batch. `0` uses a built-in bound. |
@@ -248,10 +248,14 @@ from the physical memory `GlobalMemoryStatusEx` reports. The server logs the bud
 derived (`RAM-aware auto-tuning applied`). Where the memory cannot be read, each executor stage
 keeps the default 32 MiB of work memory and spills to `<data-dir>/tmp`, and the other ceilings are
 unlimited unless their flags set them. There is no switch that turns spilling off; `--spill-dir`
-moves it, and `--work-mem` moves the point where it starts. The server share keeps what many
-sessions running large statements at once hold together within 40% of the budget: once it is in
-use, their stages spill early, and the stages that cannot spill are refused with `53200` until
-memory is given back.
+moves it, and `--work-mem` moves the point where it starts. The stages share keeps what the stages
+of many sessions running large statements at once hold together at 15% of the budget as the stages
+count it: what they count runs two to three times larger in heap (the allocator's rounding, and the
+blocks it keeps as a stage spills and fills again), so that is about 40% of the budget. Once it is
+in use, their stages spill early, and the stages that cannot spill are refused with `53200` until
+memory is given back. One statement on an idle server still has its whole work memory, a tenth of
+the budget. The aggregates that collect their result answer to the server share, 40% of the
+budget, with the stages.
 
 The work memory counts what a stage holds: the bytes of its values and the room their allocations
 were made with, what holding each row costs, a fixed size for each key a sort evaluates beside its
@@ -260,7 +264,7 @@ What a statement holds beyond its share at its peak is the allocator's own overh
 reads and writes spill files with, the rows passing between its stages, its large values (below),
 and the bytes of the evaluated keys and function-built values that are not counted yet (see the end
 of this section). Every stage counts every value with the bytes it holds, byte
-strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement's or the server's share: the
+strings, full-text values, XML, arrays and vectors as text is. What does not spill is refused with `53200` as soon as it passes the work memory, or the statement share or the stages share: the
 inner side of a nested-loop or lateral join, the set of an `IN`, `ANY` or `ALL` subquery, and the
 result of a `UNION` (not `UNION ALL`) recursive CTE. An aggregate whose result is what it collects
 (`array_agg`, `json_agg`, `string_agg`, `json_object_agg`, the ordered-set aggregates) makes one
@@ -281,21 +285,31 @@ array or a JSON document by `||`, an array by `array_cat`, a row value, a JSON d
 `json_build_array` or `json_build_object`) is at most a
 quarter of the budget, between 64 MiB and 1 GiB (1 GiB without a budget): 128 MiB with a 512 MiB
 budget, 256 MiB with 1 GiB, 512 MiB with 2 GiB, 1 GiB from 4 GiB. A value that would be larger is
-refused with `54000` before it is made. The values other functions build (an array or a document
-built from a value given to them, the text of a large array) are not held to that limit yet, and
-neither are the keys a sort, a window, a `GROUP BY` or a hash join computes from an expression
-rather than reading a column: these are counted against the work memory and the shares at a fixed
-size per value, not at the bytes they hold. To make a larger value, raise the budget, which the
+refused with `54000` before it is made. The values other functions build (an array built
+from a value given to them, the text of a large array) are not held to that limit yet, and neither
+are the keys a sort, a window, a `GROUP BY` or a hash join computes from an expression rather than
+reading a column: these are counted against the work memory and the shares at a fixed size per
+value, not at the bytes they hold. A JSON document read whole is read into a tree of small blocks,
+far larger than its text for small members (an array of objects of two small members takes about 60
+times its text): by `||`, by the JSON builders, `to_json`, `row_to_json` and the JSON aggregates, by
+`jsonb_set` and `jsonb_insert`, by the operators and functions that read a document, by a cast of
+text to JSON. Its tree is counted against the share of large values below while it is held, at its
+size found from the text before it is read, and a document whose tree would take the statement past
+the share is refused with `53200`. The builders and aggregates write their document one value at a
+time, so they hold the tree of one value at once. To make a larger value, raise the budget, which the
 limit is a quarter of: `--mem-budget`, or the memory limit of the container it is derived from.
 
 Each heap block of a megabyte or more that a statement allocates counts against the large values it
 holds until the block is freed or the statement ends: the values it makes, the copies and operands
 they are made from, the rows of its stages that hold such values, the rows it reads back from a
-spill file or a cursor, the variables of the routines it runs. One statement, and every running
+spill file or a cursor, the variables of the routines it runs, the write buffers of its
+transaction; and so do the trees of the JSON documents it reads, above. One statement, and every running
 statement together, hold at most half of the budget so, and at least two values of the size limit:
 256 MiB with a 512 MiB budget, 512 MiB with 1 GiB, 1 GiB with 2 GiB, 2 GiB with 4 GiB. A value that
 would take a statement past it is refused with `53200` before it is made, and a statement that holds
-more than its half through copies is refused with `53200` at its next stage. In all, one statement
+more than its half through copies is refused with `53200` at its next stage; the message names the
+memory held in such large blocks. A statement that changes very many rows holds its transaction's
+write buffers in large blocks too, and can be refused by the share before `--max-txn-write-bytes`. In all, one statement
 holds at most that half of the budget in large values, plus its work memory in each stage (a tenth
 of the budget) within its statement share (a tenth), its share of the spill directory, and the
 overhead above. Each round of a recursive CTE holds the rows it makes whole, so they answer to the
