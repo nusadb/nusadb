@@ -646,15 +646,18 @@ fn hold_tree_beside(
     .map_err(large_values_refused)
 }
 
-/// [`hold_tree`] for the tree the document `value` holds is read into (a JSON value, or text read
-/// as one); nothing for any other value.
-fn hold_document(value: Option<&ast::Value>) -> Result<crate::memory::Held, Error> {
+/// The tree the document `value` holds is read into (a JSON value, or text read as one); nothing
+/// for any other value.
+fn document_tree(value: Option<&ast::Value>) -> crate::json::TreeSize {
     match value {
-        Some(ast::Value::Json(doc) | ast::Value::Text(doc)) => {
-            hold_tree(crate::json::tree_size(doc))
-        },
-        _ => Ok(crate::memory::Held::nothing()),
+        Some(ast::Value::Json(doc) | ast::Value::Text(doc)) => crate::json::tree_size(doc),
+        _ => crate::json::TreeSize::default(),
     }
+}
+
+/// [`hold_tree`] for the tree of the document `value` holds ([`document_tree`]).
+fn hold_document(value: Option<&ast::Value>) -> Result<crate::memory::Held, Error> {
+    hold_tree(document_tree(value))
 }
 
 /// Append the canonical JSON text of `value` to `out`, counting the tree it is read into while it
@@ -763,11 +766,11 @@ enum TrimSide {
 
 /// The trees a JSON function reads its arguments into while it runs, counted while they are held
 /// ([`hold_tree`]): the document it reads whole, and the value `jsonb_set` / `jsonb_insert` place in
-/// it.
+/// it, asked for together as they are held together.
 fn documents_read(
     func: ast::ScalarFunc,
     vals: &[ast::Value],
-) -> Result<(crate::memory::Held, crate::memory::Held), Error> {
+) -> Result<crate::memory::Held, Error> {
     use ast::ScalarFunc as F;
     match func {
         F::JsonTypeof
@@ -780,18 +783,14 @@ fn documents_read(
         | F::JsonExtractPathText
         | F::JsonbPathQueryFirst
         | F::JsonbPathQueryArray
-        | F::JsonArrayLength => Ok((hold_document(vals.first())?, crate::memory::Held::nothing())),
-        F::JsonbSet | F::JsonbInsert => Ok((
-            hold_document(vals.first())?,
-            hold_tree(
+        | F::JsonArrayLength => hold_document(vals.first()),
+        F::JsonbSet | F::JsonbInsert => hold_tree(
+            document_tree(vals.first()).and(
                 vals.get(2)
                     .map_or_else(Default::default, crate::json::value_tree_size),
-            )?,
-        )),
-        _ => Ok((
-            crate::memory::Held::nothing(),
-            crate::memory::Held::nothing(),
-        )),
+            ),
+        ),
+        _ => Ok(crate::memory::Held::nothing()),
     }
 }
 
@@ -3419,10 +3418,7 @@ fn eval_jsonb_set_lax(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error
         return Ok(Value::Null);
     };
     // The document is read whole into a tree, and the value placed in it too.
-    let _trees = (
-        hold_document(Some(&target))?,
-        hold_tree(crate::json::value_tree_size(&new))?,
-    );
+    let _trees = hold_tree(document_tree(Some(&target)).and(crate::json::value_tree_size(&new)))?;
     // A non-NULL new_value behaves exactly like jsonb_set.
     if !matches!(new, Value::Null) {
         return Ok(json_set(&target, path_items, &new, create_missing));
@@ -6531,8 +6527,9 @@ fn apply_binary(
         },
         Op::JsonContains | Op::JsonContainedBy => {
             reject_multidim_operand(left, right, "array containment `@>`/`<@`")?;
-            // Two documents are both read whole; arrays are compared as they are.
-            let _trees = (hold_document(Some(left))?, hold_document(Some(right))?);
+            // Two documents are both read whole, asked for together; arrays are compared as they
+            // are.
+            let _trees = hold_tree(document_tree(Some(left)).and(document_tree(Some(right))))?;
             Ok(containment_op(op, left, right))
         },
         Op::JsonGet | Op::JsonGetText | Op::JsonGetPath | Op::JsonGetPathText => {

@@ -326,6 +326,7 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
     };
     let aggregated = "(SELECT jsonb_agg(jsonb_build_object('a', i, 'b', i)) d FROM \
                       generate_series(1, 100000) i)";
+    let numbers = |n: usize| format!("(SELECT jsonb_agg(i) d FROM generate_series(1, {n}) i)");
     for query in [
         doubling(objects, "j || j"),
         doubling("'[1,2]'::jsonb", "jsonb_build_array(j, j)"),
@@ -343,6 +344,17 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
         format!("SELECT d -> 0 FROM {aggregated} s"),
         format!("SELECT jsonb_array_length(d) FROM {aggregated} s"),
         format!("SELECT count(*) FROM jsonb_array_elements((SELECT d FROM {aggregated} s))"),
+        // A builder reads each value it is given into a tree as it writes it (the text of what it
+        // makes is written out without reading it again).
+        format!("SELECT length(jsonb_build_array(d)::text) FROM {aggregated} s"),
+        format!("SELECT length(jsonb_build_object('k', d)::text) FROM {aggregated} s"),
+        format!("SELECT length(to_jsonb(d)::text) FROM {aggregated} s"),
+        // Two documents compared are held at once, and asked for together.
+        format!("SELECT d @> d FROM {numbers} s", numbers = numbers(400_000)),
+        format!(
+            "SELECT jsonb_array_length(jsonb_set(d, '{{0}}', d)) FROM {numbers} s",
+            numbers = numbers(400_000)
+        ),
     ] {
         let _ = memory::take_peak();
         let refused = rows(engine, session, &query).expect_err(&query);
@@ -351,7 +363,24 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
         assert!(peak <= 64 << 20, "{query}: {peak} bytes held at once");
         assert_eq!(memory::held_by_statements(), 0, "{query}");
     }
-    // Within the share they answer, and the aggregate writes its document without a tree of it.
+    // Within the share they answer. A tree's large blocks (here the vector of a long array) are
+    // counted once, as they are made: the statement never holds more than its share.
+    let _ = memory::take_peak();
+    assert_eq!(
+        rows(
+            engine,
+            session,
+            &format!(
+                "SELECT jsonb_array_length(d || '[1]') FROM {numbers} s",
+                numbers = numbers(300_000)
+            )
+        )
+        .unwrap(),
+        vec![vec![Value::Int(300_001)]]
+    );
+    let peak = memory::take_peak();
+    assert!(peak <= 64 << 20, "{peak} bytes held at once");
+    // The aggregate writes its document without a tree of it.
     assert_eq!(
         rows(engine, session, &summed(20_000)).unwrap(),
         vec![vec![Value::Int(360_000)]]
