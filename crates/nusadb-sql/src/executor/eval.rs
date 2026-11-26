@@ -664,6 +664,13 @@ fn hold_document(value: Option<&ast::Value>) -> Result<crate::memory::Held, Erro
 /// is written ([`crate::json::value_tree_size`]): a document is built one value at a time, so
 /// only one of them is read into a tree at once.
 pub(super) fn append_json(value: &ast::Value, out: &mut String) -> Result<(), Error> {
+    if let ast::Value::Text(text) = value {
+        // A string is escaped straight into the document, into room made for it once (and for the
+        // separator or bracket after it): no tree of it and no copy.
+        out.reserve(json_string_len(text).saturating_add(1));
+        crate::json::append_string(text, out);
+        return Ok(());
+    }
     let _tree = hold_tree(crate::json::value_tree_size(value))?;
     crate::json::append_text(&crate::json::value_to_json(value), out);
     Ok(())

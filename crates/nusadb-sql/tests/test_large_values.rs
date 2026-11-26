@@ -363,26 +363,58 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
         assert!(peak <= 64 << 20, "{query}: {peak} bytes held at once");
         assert_eq!(memory::held_by_statements(), 0, "{query}");
     }
-    // Within the share they answer. A tree's large blocks (here the vector of a long array) are
+    documents_within_the_share_are_answered(engine, session, aggregated, &numbers(300_000));
+}
+
+/// Documents whose trees fit the share are answered, and the statement never holds more than its
+/// share while it reads and builds them.
+fn documents_within_the_share_are_answered(
+    engine: &dyn StorageEngine,
+    session: &mut Session,
+    aggregated: &str,
+    numbers: &str,
+) {
+    // A tree's large blocks (here the vector of a long array) are
     // counted once, as they are made: the statement never holds more than its share.
     let _ = memory::take_peak();
     assert_eq!(
         rows(
             engine,
             session,
-            &format!(
-                "SELECT jsonb_array_length(d || '[1]') FROM {numbers} s",
-                numbers = numbers(300_000)
-            )
+            &format!("SELECT jsonb_array_length(d || '[1]') FROM {numbers} s")
         )
         .unwrap(),
         vec![vec![Value::Int(300_001)]]
     );
     let peak = memory::take_peak();
     assert!(peak <= 64 << 20, "{peak} bytes held at once");
+    // A text given to a builder is escaped straight into the document it makes: the statement holds
+    // the text and the document, and no copy of either.
+    for query in [
+        format!(
+            "SELECT length(jsonb_build_array({})::text)",
+            wide('x', 25 * MB)
+        ),
+        format!("SELECT length(to_jsonb({})::text)", wide('x', 25 * MB)),
+    ] {
+        let _ = memory::take_peak();
+        let answered = rows(engine, session, &query).unwrap();
+        let peak = memory::take_peak();
+        assert!(peak <= 64 << 20, "{query}: {peak} bytes held at once");
+        assert!(
+            matches!(answered.first().and_then(|row| row.first()), Some(Value::Int(n)) if *n >= 25_000_002),
+            "{query}: {answered:?}"
+        );
+    }
     // The aggregate writes its document without a tree of it.
     assert_eq!(
-        rows(engine, session, &summed(20_000)).unwrap(),
+        rows(
+            engine,
+            session,
+            "SELECT length(('[' || string_agg('{\"a\":1,\"b\":2}', ',') || ']')::jsonb::text) \
+             FROM generate_series(1, 20000)"
+        )
+        .unwrap(),
         vec![vec![Value::Int(360_000)]]
     );
     assert_eq!(

@@ -386,6 +386,42 @@ pub fn append_text(v: &J, out: &mut String) {
     write_canonical(v, out);
 }
 
+/// Append `s` to `out` as a JSON string, escaped as [`string_literal`] escapes it, without a copy
+/// of `s` or of its escaped text.
+pub fn append_string(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let mut from = 0;
+    for (at, byte) in s.bytes().enumerate() {
+        let named = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0..=0x1f => "",
+            _ => continue,
+        };
+        // Every byte escaped is ASCII, so the text before it ends on a character boundary.
+        out.push_str(s.get(from..at).unwrap_or_default());
+        if named.is_empty() {
+            out.push_str("\\u00");
+            for digit in [byte >> 4, byte & 0x0f] {
+                out.push(char::from(
+                    HEX.get(usize::from(digit)).copied().unwrap_or(b'0'),
+                ));
+            }
+        } else {
+            out.push_str(named);
+        }
+        from = at + 1;
+    }
+    out.push_str(s.get(from..).unwrap_or_default());
+    out.push('"');
+}
+
 /// The members of an object built from `pairs`, in the order its canonical text writes them.
 ///
 /// Keys come in `jsonb` order, and of a key given more than once its last value, as a map built from
@@ -2428,6 +2464,32 @@ mod tests {
             block(too_deep.len()),
             "the empty arrays read before it gave up hold nothing"
         );
+    }
+
+    /// A string escaped straight into a document is what the parser's own writer makes of it.
+    #[test]
+    fn a_string_is_escaped_as_the_writer_escapes_it() {
+        let mut every_byte: String = (0u8..0x80).map(char::from).collect();
+        every_byte.push_str("\u{e9}\u{1f600}\u{7f}\u{2028}");
+        for text in [
+            "",
+            "plain",
+            "a \"quoted\" \\ path",
+            "tab\tline\nfeed\r\u{8}\u{c}",
+            "\u{1}\u{1f}\u{0}",
+            every_byte.as_str(),
+            "\"\"\"",
+            "ends with \\",
+        ] {
+            let mut out = String::from("x");
+            append_string(text, &mut out);
+            assert_eq!(
+                out,
+                format!("x{}", serde_json::to_string(text).unwrap()),
+                "{text:?}"
+            );
+            assert_eq!(out[1..], string_literal(text));
+        }
     }
 
     /// An object built from pairs writes its keys in canonical order and keeps the last value of a
