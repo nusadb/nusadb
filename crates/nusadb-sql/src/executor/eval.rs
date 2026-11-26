@@ -9132,6 +9132,31 @@ mod tests {
         assert_eq!(tree.members, 100_000);
     }
 
+    /// `array_cat` reads a NULL operand as an empty array: the other array is the result.
+    #[test]
+    fn array_cat_reads_a_null_operand_as_an_empty_array() {
+        let ty = ColumnType::Array(nusadb_core::engine::ArrayElem::Int);
+        let array = |items: &[i64]| {
+            lit(
+                Value::Array(items.iter().map(|&i| Value::Int(i)).collect()),
+                ty,
+            )
+        };
+        let cat = |a, b| eval(&scalar(ScalarFunc::ArrayCat, vec![a, b], ty), &vec![]).unwrap();
+        assert_eq!(
+            cat(array(&[1, 2]), lit(Value::Null, ty)),
+            Value::Array(vec![Value::Int(1), Value::Int(2)])
+        );
+        assert_eq!(
+            cat(lit(Value::Null, ty), array(&[3])),
+            Value::Array(vec![Value::Int(3)])
+        );
+        assert_eq!(
+            cat(array(&[4]), array(&[5])),
+            Value::Array(vec![Value::Int(4), Value::Int(5)])
+        );
+    }
+
     #[test]
     fn lpad_rpad_pad_truncate_and_cycle_fill() {
         // Pad to width with default space; cycle a multi-char fill; truncate when too long.

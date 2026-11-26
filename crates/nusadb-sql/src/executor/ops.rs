@@ -6518,3 +6518,27 @@ mod eager_build_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stage_share_tests {
+    #![allow(clippy::unwrap_used, reason = "unit test asserts via unwrap")]
+
+    use crate::ast::Value;
+
+    /// A materialized stage is refused once its statement holds more than its share of large
+    /// values, whatever the stage itself holds: here the statement holds twice its share, counted
+    /// before the share was set, and the stage holds one small row.
+    #[test]
+    fn a_stage_is_refused_once_its_statement_is_past_its_share_of_large_values() {
+        let _statement = crate::memory::enter();
+        // No share is set while it is counted, so nothing is refused and nothing is allocated.
+        let held = crate::memory::hold(2 << 30, 0).unwrap();
+        // A share this large refuses nothing another test holds meanwhile.
+        crate::memory::set_large_block_shares(1 << 30, 0);
+        let stage = super::enforce_work_mem(&[vec![Value::Int(1)]]);
+        crate::memory::set_large_block_shares(0, 0);
+        drop(held);
+        assert_eq!(stage.unwrap_err().sqlstate(), "53200");
+        assert!(super::enforce_work_mem(&[vec![Value::Int(1)]]).is_ok());
+    }
+}

@@ -290,4 +290,17 @@ async fn an_uncorrelated_function_in_from_joins_like_a_table() {
     .await;
     assert_eq!(filtered, "12");
     assert_eq!(one(root, "SELECT count(*) FROM calls").await, "4");
+    // A built-in whose value changes per call, in the WHERE of an input that reads no left row,
+    // runs again for each left row: each left row meets rows of its own.
+    let counts = ok(
+        root,
+        "SELECT count(*) FROM generate_series(1, 20) a, LATERAL (SELECT id FROM \
+         generate_series(1, 200) id WHERE random() < 0.5) s GROUP BY a",
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect::<std::collections::HashSet<_>>();
+    assert!(counts.len() > 1, "{counts:?}");
 }

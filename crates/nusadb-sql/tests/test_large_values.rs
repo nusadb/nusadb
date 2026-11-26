@@ -260,6 +260,24 @@ fn a_cursor_reads_its_rows_back_within_the_share(
     assert!(peak <= 64 << 20, "{peak} bytes held at once");
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
+    // A cursor's rows kept in memory are copied for each FETCH, and the copies are the fetching
+    // statement's: it is refused as soon as they pass its share, here smaller than when the cursor
+    // was declared, before it collects the rest.
+    run(engine, session, "BEGIN").unwrap();
+    run(
+        engine,
+        session,
+        &format!(
+            "DECLARE kept CURSOR FOR SELECT repeat(v.c, {}) FROM (VALUES ('a'), ('b')) v(c)",
+            30 * MB
+        ),
+    )
+    .unwrap();
+    memory::set_large_block_shares(40 << 20, 40 << 20);
+    let refused = rows(engine, session, "FETCH ALL FROM kept").unwrap_err();
+    memory::set_large_block_shares(64 << 20, 64 << 20);
+    assert_eq!(refused.sqlstate(), "53200", "{refused}");
+    run(engine, session, "ROLLBACK").unwrap();
 }
 
 /// A recursive CTE holds each round's rows whole, so they answer to the work memory, one wide row as
