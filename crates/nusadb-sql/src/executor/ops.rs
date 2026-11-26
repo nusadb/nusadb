@@ -3565,6 +3565,8 @@ fn eval_set_returning_pairs(
         message: format!("cannot call {}() on a non-object", func.name()),
         sqlstate: "22023", // invalid_parameter_value
     };
+    // The document is read whole into a tree while its members are walked.
+    let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
     match func {
         Srf::JsonEach => Ok(crate::json::each(&doc)
             .ok_or_else(refuse)?
@@ -3649,30 +3651,39 @@ fn eval_set_returning(
         }),
         // JSON_ARRAY_ELEMENTS(json) → each element as JSON; a NULL/non-array yields no rows.
         Srf::JsonArrayElements => Ok(match first {
-            ast::Value::Json(doc) => crate::json::array_elements(&doc)
-                .unwrap_or_default()
-                .into_iter()
-                .map(ast::Value::Json)
-                .collect(),
+            ast::Value::Json(doc) => {
+                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                crate::json::array_elements(&doc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(ast::Value::Json)
+                    .collect()
+            },
             _ => Vec::new(),
         }),
         // JSONB_OBJECT_KEYS(json) → each top-level key as TEXT; a NULL/non-object yields no rows.
         Srf::JsonObjectKeys => Ok(match first {
-            ast::Value::Json(doc) => crate::json::object_keys(&doc)
-                .unwrap_or_default()
-                .into_iter()
-                .map(ast::Value::Text)
-                .collect(),
+            ast::Value::Json(doc) => {
+                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                crate::json::object_keys(&doc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(ast::Value::Text)
+                    .collect()
+            },
             _ => Vec::new(),
         }),
         // JSONB_ARRAY_ELEMENTS_TEXT(json) → each element as TEXT (a JSON null becomes SQL NULL); a
         // NULL/non-array document yields no rows.
         Srf::JsonArrayElementsText => Ok(match first {
-            ast::Value::Json(doc) => crate::json::array_elements_text(&doc)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|e| e.map_or(ast::Value::Null, ast::Value::Text))
-                .collect(),
+            ast::Value::Json(doc) => {
+                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                crate::json::array_elements_text(&doc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| e.map_or(ast::Value::Null, ast::Value::Text))
+                    .collect()
+            },
             _ => Vec::new(),
         }),
         // STRING_TO_TABLE(s, sep) → one TEXT row per split piece; a NULL argument yields no rows.
@@ -3727,6 +3738,7 @@ fn eval_set_returning(
             let (ast::Value::Json(doc), ast::Value::Text(path)) = (first, path) else {
                 return Ok(Vec::new());
             };
+            let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
             let matches = crate::json::path_query(&doc, &path)
                 .map_err(|why| eval::jsonpath_error("jsonb_path_query", why, &doc, &path))?;
             Ok(matches.into_iter().map(ast::Value::Json).collect())

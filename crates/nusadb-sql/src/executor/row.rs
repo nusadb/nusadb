@@ -580,7 +580,10 @@ fn encode_value(value: &ast::Value, ty: ColumnType, out: &mut Vec<u8>) -> Result
         // value is parsed + canonicalized (and rejected if it is not valid JSON).
         (ast::Value::Json(s), ColumnType::Json) => put_json_text(s, out)?,
         (ast::Value::Text(s), ColumnType::Json) => {
-            let canon = crate::json::canonicalize(s).ok_or_else(|| invalid(ty, s))?;
+            let canon = {
+                let _tree = super::eval::hold_tree(crate::json::tree_size(s))?;
+                crate::json::canonicalize(s).ok_or_else(|| invalid(ty, s))?
+            };
             put_json_text(&canon, out)?;
         },
         // FULL-TEXT / XML: length-prefixed text. A native value is already canonical (full-text) or

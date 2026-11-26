@@ -113,6 +113,64 @@ pub fn within_share() -> Result<(), Refused> {
     check(0)
 }
 
+/// Count `held` bytes kept in blocks too small to count one by one as one large block, while the
+/// guard returned lives.
+///
+/// What the statement this thread runs is about to hold that way (a document read into a tree of
+/// small blocks), with `beside` bytes it is about to hold in large blocks that are counted as they
+/// are made, is refused like blocks of that size ([`room_for`]) when the statement, or every running
+/// statement, has no room for them. Less than [`LARGE_BLOCK`] in all is neither refused nor counted.
+pub fn hold(held: usize, beside: usize) -> Result<Held, Refused> {
+    let asked = held.saturating_add(beside);
+    if asked < LARGE_BLOCK {
+        return Ok(Held(None));
+    }
+    check(asked)?;
+    let current = CURRENT.try_with(Cell::get).unwrap_or(NONE);
+    let Some(account) = ACCOUNT.get(current) else {
+        return Ok(Held(None));
+    };
+    if held == 0 {
+        return Ok(Held(None));
+    }
+    lock();
+    let generation = account.generation.load(Ordering::Relaxed);
+    let before = account.held.fetch_add(held, Ordering::Relaxed);
+    let total = HELD.fetch_add(held, Ordering::Relaxed).saturating_add(held);
+    PEAK.fetch_max(total, Ordering::Relaxed);
+    crossed(before, before.saturating_add(held));
+    unlock();
+    Ok(Held(Some((held, owner(current, generation)))))
+}
+
+/// What [`hold`] counts, until it drops.
+#[derive(Debug)]
+#[must_use = "the bytes are counted only while the guard lives"]
+pub struct Held(Option<(usize, u64)>);
+
+impl Held {
+    /// A guard that counts nothing.
+    pub const fn nothing() -> Self {
+        Self(None)
+    }
+
+    /// The bytes it counts.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.0.map_or(0, |(bytes, _)| bytes)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((bytes, owner)) = self.0.take() {
+            lock();
+            release(bytes, owner);
+            unlock();
+        }
+    }
+}
+
 /// Whether the statement this thread runs still holds no more than its own share.
 ///
 /// What a stage asks as it goes (the cooperative checks of [`crate::cancel::check`], a spilling

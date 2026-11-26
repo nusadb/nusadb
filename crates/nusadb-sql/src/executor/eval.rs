@@ -627,6 +627,76 @@ pub(super) fn large_values_refused(refused: crate::memory::Refused) -> Error {
     Error::from(refused)
 }
 
+/// Count the tree a JSON document or value is about to be read into, while the guard returned lives
+/// ([`crate::memory::hold`]): its small blocks are held, its large ones counted as they are made;
+/// `53200` when the statement has no room for them.
+pub(super) fn hold_tree(tree: crate::json::TreeSize) -> Result<crate::memory::Held, Error> {
+    hold_tree_beside(tree, 0)
+}
+
+/// [`hold_tree`] for a tree read while a value of `beside` bytes more is made from it.
+fn hold_tree_beside(
+    tree: crate::json::TreeSize,
+    beside: usize,
+) -> Result<crate::memory::Held, Error> {
+    crate::memory::hold(
+        tree.bytes.saturating_sub(tree.large),
+        tree.large.saturating_add(beside),
+    )
+    .map_err(large_values_refused)
+}
+
+/// [`hold_tree`] for the tree the document `value` holds is read into (a JSON value, or text read
+/// as one); nothing for any other value.
+fn hold_document(value: Option<&ast::Value>) -> Result<crate::memory::Held, Error> {
+    match value {
+        Some(ast::Value::Json(doc) | ast::Value::Text(doc)) => {
+            hold_tree(crate::json::tree_size(doc))
+        },
+        _ => Ok(crate::memory::Held::nothing()),
+    }
+}
+
+/// Append the canonical JSON text of `value` to `out`, counting the tree it is read into while it
+/// is written ([`crate::json::value_tree_size`]): a document is built one value at a time, so
+/// only one of them is read into a tree at once.
+pub(super) fn append_json(value: &ast::Value, out: &mut String) -> Result<(), Error> {
+    let _tree = hold_tree(crate::json::value_tree_size(value))?;
+    crate::json::append_text(&crate::json::value_to_json(value), out);
+    Ok(())
+}
+
+/// The canonical text of a JSON array of `values`, built one value at a time ([`append_json`]).
+pub(super) fn json_array_text<'a>(
+    values: impl IntoIterator<Item = &'a ast::Value>,
+) -> Result<String, Error> {
+    let mut out = String::from("[");
+    for (i, value) in values.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        append_json(value, &mut out)?;
+    }
+    out.push(']');
+    Ok(out)
+}
+
+/// The canonical text of a JSON object of `pairs`, built one value at a time ([`append_json`]): keys
+/// in their canonical order, of a key given twice its last value.
+pub(super) fn json_object_text(pairs: Vec<(String, &ast::Value)>) -> Result<String, Error> {
+    let mut out = String::from("{");
+    for (i, (key, value)) in crate::json::members_in_order(pairs).into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::json::string_literal(&key));
+        out.push(':');
+        append_json(value, &mut out)?;
+    }
+    out.push('}');
+    Ok(out)
+}
+
 /// The bytes a `||` operand contributes to the value it makes: those of a text, a JSON document or
 /// a byte string, and what the elements of an array take (other operands are small).
 fn concat_operand_len(value: &ast::Value) -> usize {
@@ -689,6 +759,40 @@ enum TrimSide {
     Left,
     Right,
     Both,
+}
+
+/// The trees a JSON function reads its arguments into while it runs, counted while they are held
+/// ([`hold_tree`]): the document it reads whole, and the value `jsonb_set` / `jsonb_insert` place in
+/// it.
+fn documents_read(
+    func: ast::ScalarFunc,
+    vals: &[ast::Value],
+) -> Result<(crate::memory::Held, crate::memory::Held), Error> {
+    use ast::ScalarFunc as F;
+    match func {
+        F::JsonTypeof
+        | F::JsonbStripNulls
+        | F::JsonbPretty
+        | F::JsonbExists
+        | F::JsonbPathExists
+        | F::JsonbPathMatch
+        | F::JsonExtractPath
+        | F::JsonExtractPathText
+        | F::JsonbPathQueryFirst
+        | F::JsonbPathQueryArray
+        | F::JsonArrayLength => Ok((hold_document(vals.first())?, crate::memory::Held::nothing())),
+        F::JsonbSet | F::JsonbInsert => Ok((
+            hold_document(vals.first())?,
+            hold_tree(
+                vals.get(2)
+                    .map_or_else(Default::default, crate::json::value_tree_size),
+            )?,
+        )),
+        _ => Ok((
+            crate::memory::Held::nothing(),
+            crate::memory::Held::nothing(),
+        )),
+    }
 }
 
 /// Evaluate a scalar built-in function. Most functions are NULL-strict: every
@@ -878,6 +982,7 @@ fn eval_scalar_function(
         }
         vals.push(v);
     }
+    let _trees = documents_read(func, &vals)?;
     Ok(match (func, vals.as_slice()) {
         (F::Length, [Text(s)]) => Int(char_len(s)),
         // Over a BIT string, LENGTH and BIT_LENGTH are the bit count; OCTET_LENGTH is the byte count.
@@ -1224,11 +1329,15 @@ fn eval_scalar_function(
         (F::JsonbPathQueryArray, [ast::Value::Json(s) | Text(s), Text(path)]) => {
             let matches = crate::json::path_query(s, path)
                 .map_err(|why| jsonpath_error("jsonb_path_query_array", why, s, path))?;
-            let items = matches
-                .iter()
-                .filter_map(|m| crate::json::parse(m))
-                .collect();
-            ast::Value::Json(crate::json::build_array(items))
+            let mut out = String::from("[");
+            for found in matches.iter().filter_map(|m| crate::json::parse(m)) {
+                if out.len() > 1 {
+                    out.push(',');
+                }
+                crate::json::append_text(&found, &mut out);
+            }
+            out.push(']');
+            ast::Value::Json(out)
         },
         (F::JsonArrayLength, [ast::Value::Json(s) | Text(s)]) => {
             crate::json::array_length(s).map_or(ast::Value::Null, Int)
@@ -3309,6 +3418,11 @@ fn eval_jsonb_set_lax(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error
     let Value::Bool(create_missing) = create else {
         return Ok(Value::Null);
     };
+    // The document is read whole into a tree, and the value placed in it too.
+    let _trees = (
+        hold_document(Some(&target))?,
+        hold_tree(crate::json::value_tree_size(&new))?,
+    );
     // A non-NULL new_value behaves exactly like jsonb_set.
     if !matches!(new, Value::Null) {
         return Ok(json_set(&target, path_items, &new, create_missing));
@@ -3599,7 +3713,8 @@ fn eval_to_json(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
         ));
     };
     let value = eval(arg, row)?;
-    let json = crate::json::to_text(&crate::json::value_to_json(&value));
+    let mut json = String::new();
+    append_json(&value, &mut json)?;
     Ok(ast::Value::Json(json))
 }
 
@@ -3625,15 +3740,11 @@ fn eval_row_to_json(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> 
             },
             other => crate::display::value_text(&other),
         };
-        let value = crate::json::value_to_json(&eval(val_expr, row)?);
+        let value = eval(val_expr, row)?;
         let sep = if i == 0 { "" } else { "," };
         // Writing to a String is infallible.
-        let _ = write!(
-            out,
-            "{sep}{}:{}",
-            crate::json::string_literal(&key),
-            crate::json::to_text(&value)
-        );
+        let _ = write!(out, "{sep}{}:", crate::json::string_literal(&key));
+        append_json(&value, &mut out)?;
     }
     out.push('}');
     Ok(ast::Value::Json(out))
@@ -3706,9 +3817,9 @@ fn json_object_from_pairs(items: &[ast::Value]) -> Result<ast::Value, Error> {
                 "null value not allowed for object key".to_owned(),
             ));
         }
-        pairs.push((text_output(key.clone())?, crate::json::value_to_json(value)));
+        pairs.push((text_output(key.clone())?, value));
     }
-    Ok(ast::Value::Json(crate::json::build_object(pairs)))
+    Ok(ast::Value::Json(json_object_text(pairs)?))
 }
 
 /// `JSON_OBJECT(keys, values)` — a JSON object from parallel key/value text arrays (equal length).
@@ -3725,13 +3836,14 @@ fn json_object_from_kv(keys: &[ast::Value], vals: &[ast::Value]) -> Result<ast::
                 "null value not allowed for object key".to_owned(),
             ));
         }
-        pairs.push((text_output(key.clone())?, crate::json::value_to_json(value)));
+        pairs.push((text_output(key.clone())?, value));
     }
-    Ok(ast::Value::Json(crate::json::build_object(pairs)))
+    Ok(ast::Value::Json(json_object_text(pairs)?))
 }
 
 fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
-    let mut pairs = Vec::with_capacity(args.len() / 2);
+    let mut keys = Vec::with_capacity(args.len() / 2);
+    let mut vals = Vec::with_capacity(args.len() / 2);
     // The document is checked against the size limit of one value before it is made.
     let mut bound = 2usize;
     for pair in args.chunks_exact(2) {
@@ -3751,9 +3863,12 @@ fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, E
             .saturating_add(json_string_len(&key))
             .saturating_add(json_text_bound(&val));
         within_value_limit(bound)?;
-        pairs.push((key, crate::json::value_to_json(&val)));
+        keys.push(key);
+        vals.push(val);
     }
-    Ok(ast::Value::Json(crate::json::build_object(pairs)))
+    Ok(ast::Value::Json(json_object_text(
+        keys.into_iter().zip(&vals).collect(),
+    )?))
 }
 
 /// At most how many bytes `value` takes as an element of a JSON document being built: text becomes
@@ -3789,9 +3904,9 @@ fn eval_json_build_array(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Er
         let value = eval(arg, row)?;
         bound = bound.saturating_add(json_text_bound(&value));
         within_value_limit(bound)?;
-        items.push(crate::json::value_to_json(&value));
+        items.push(value);
     }
-    Ok(ast::Value::Json(crate::json::build_array(items)))
+    Ok(ast::Value::Json(json_array_text(&items)?))
 }
 
 /// `LEFT(s, n)` — first `n` characters; a negative `n` drops the last `|n|` characters.
@@ -5236,9 +5351,12 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
         (ast::Value::Numeric(d), ColumnType::Float) => Ok(ast::Value::Float(d.to_f64())),
         (ast::Value::Numeric(d), ColumnType::Text) => Ok(ast::Value::Text(d.format())),
         // JSON: text -> json (parse + canonicalize), json -> text (canonical).
-        (ast::Value::Text(s), ColumnType::Json) => crate::json::canonicalize(s)
-            .map(ast::Value::Json)
-            .ok_or_else(|| invalid_cast(s, ColumnType::Json)),
+        (ast::Value::Text(s), ColumnType::Json) => {
+            let _tree = hold_tree(crate::json::tree_size(s))?;
+            crate::json::canonicalize(s)
+                .map(ast::Value::Json)
+                .ok_or_else(|| invalid_cast(s, ColumnType::Json))
+        },
         // `json::text` renders the spaced display form (`{"a": 1}`), like the standard jsonb output.
         (ast::Value::Json(s), ColumnType::Text) => {
             Ok(ast::Value::Text(crate::json::display_form(s)))
@@ -6302,7 +6420,10 @@ fn apply_binary(
         },
         // JSON `-` (delete a key / array index / key list) shares the `-` operator with arithmetic;
         // the JSON document on the left is what tells them apart.
-        Op::Minus if matches!(left, ast::Value::Json(_)) => json_delete_op(left, right),
+        Op::Minus if matches!(left, ast::Value::Json(_)) => {
+            let _tree = hold_document(Some(left))?;
+            json_delete_op(left, right)
+        },
         // Geometric point arithmetic (`+`/`-` vector add/sub, `*`/`/` complex mult/div); a geometry
         // operand distinguishes it from numeric arithmetic.
         Op::Plus | Op::Minus | Op::Multiply | Op::Divide
@@ -6410,13 +6531,20 @@ fn apply_binary(
         },
         Op::JsonContains | Op::JsonContainedBy => {
             reject_multidim_operand(left, right, "array containment `@>`/`<@`")?;
+            // Two documents are both read whole; arrays are compared as they are.
+            let _trees = (hold_document(Some(left))?, hold_document(Some(right))?);
             Ok(containment_op(op, left, right))
         },
         Op::JsonGet | Op::JsonGetText | Op::JsonGetPath | Op::JsonGetPathText => {
+            let _tree = hold_document(Some(left))?;
             Ok(json_op(op, left, right))
         },
-        Op::JsonDeletePath => json_delete_path_op(left, right),
+        Op::JsonDeletePath => {
+            let _tree = hold_document(Some(left))?;
+            json_delete_path_op(left, right)
+        },
         Op::JsonExists | Op::JsonExistsAny | Op::JsonExistsAll => {
+            let _tree = hold_document(Some(left))?;
             Ok(json_exists_op(op, left, right))
         },
         Op::VectorDistance => {
@@ -6445,11 +6573,17 @@ fn apply_binary(
         // `@@` overloads on the left operand: a JSON document is a jsonpath predicate check, a
         // full-text operand is a `tsvector`/`tsquery` match.
         Op::TsMatch => match left {
-            ast::Value::Json(_) => json_path_match_op(left, right),
+            ast::Value::Json(_) => {
+                let _tree = hold_document(Some(left))?;
+                json_path_match_op(left, right)
+            },
             _ => ts_match_op(left, right),
         },
         // `@?` — does the right jsonpath return any item for the left JSON value?
-        Op::JsonPathExists => json_path_exists_op(left, right),
+        Op::JsonPathExists => {
+            let _tree = hold_document(Some(left))?;
+            json_path_exists_op(left, right)
+        },
         // `~=` geometric same-as.
         Op::GeomSameAs => Ok(geom_same_as_op(left, right)),
         // `?||` / `?-|` / `?#` geometric predicates.
@@ -7523,6 +7657,7 @@ fn json_operand(value: &ast::Value) -> Result<Cow<'_, str>, Error> {
     match value {
         ast::Value::Json(doc) => Ok(Cow::Borrowed(doc)),
         ast::Value::Text(s) => {
+            let _tree = hold_tree(crate::json::tree_size(s))?;
             crate::json::canonicalize(s)
                 .map(Cow::Owned)
                 .ok_or_else(|| Error::InvalidValue {
@@ -7545,13 +7680,13 @@ fn json_operand(value: &ast::Value) -> Result<Cow<'_, str>, Error> {
 /// Propagates a text operand that is not valid JSON ([`json_operand`]).
 fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, Error> {
     let (a, b) = (json_operand(left)?, json_operand(right)?);
-    // Both documents are read whole before they are joined, and the document they make is written
-    // out beside them.
-    room_for_value(
-        json_read_bytes(&a)
-            .saturating_add(json_read_bytes(&b))
-            .saturating_add(a.len())
-            .saturating_add(b.len()),
+    // Both documents are read whole into trees before they are joined, the outer array or object of
+    // the one grown by the members of the other; the document they make is written out beside them.
+    let (a_tree, b_tree) = (crate::json::tree_size(&a), crate::json::tree_size(&b));
+    let joined = crate::json::join_size(&a_tree, &b_tree);
+    let _trees = hold_tree_beside(
+        a_tree.and(b_tree).and(joined),
+        crate::json::joined_text_bytes(&a, &b),
     )?;
     crate::json::concat(&a, &b).map_or_else(
         || {
@@ -7563,27 +7698,6 @@ fn json_concat_op(left: &ast::Value, right: &ast::Value) -> Result<ast::Value, E
         |doc| Ok(ast::Value::Json(doc)),
     )
 }
-
-/// At most about how many bytes a JSON document takes once read: its text, and a value of
-/// [`JSON_VALUE_BYTES`] for each element or member it can hold (one per `,`, `:`, `[` and `{` of the
-/// text, counted only for a document large enough to matter).
-fn json_read_bytes(doc: &str) -> usize {
-    if doc.len() < JSON_COUNTED_FROM {
-        return doc.len();
-    }
-    let places = doc
-        .bytes()
-        .filter(|b| matches!(b, b',' | b':' | b'[' | b'{'))
-        .count();
-    doc.len()
-        .saturating_add(places.saturating_mul(JSON_VALUE_BYTES))
-}
-
-/// What one element or member of a JSON document takes once read.
-const JSON_VALUE_BYTES: usize = 32;
-
-/// The size from which [`json_read_bytes`] counts a document's elements.
-const JSON_COUNTED_FROM: usize = 64 << 10;
 
 /// Evaluate `json @? jsonpath` — whether the right jsonpath returns any item for the left JSON
 /// value, as `BOOL`. A `NULL` operand yields `NULL`; an unsupported or invalid path is a loud
@@ -9007,13 +9121,15 @@ mod tests {
             run_text(ScalarFunc::Repeat, vec![txt("ab"), lit_int(3)]),
             Value::Text("ababab".to_owned())
         );
-        // A JSON document read for `||` counts a value for each element it holds: a long string is
-        // its text, a long array of numbers far more than its text.
+        // A JSON document read whole is counted by the tree it is read into: a long string about
+        // its text, an array of small numbers far more than its text.
         let string = serde_json::to_string(&"x".repeat(200_000)).unwrap();
-        assert_eq!(super::json_read_bytes(&string), string.len());
+        let tree = crate::json::tree_size(&string);
+        assert!((200_000..200_100).contains(&tree.bytes), "{tree:?}");
         let numbers = serde_json::to_string(&vec![1; 100_000]).unwrap();
-        assert!(super::json_read_bytes(&numbers) >= 100_000 * super::JSON_VALUE_BYTES);
-        assert_eq!(super::json_read_bytes("[1,2]"), 5);
+        let tree = crate::json::tree_size(&numbers);
+        assert!(tree.bytes >= 100_000 * 64, "{tree:?}");
+        assert_eq!(tree.members, 100_000);
     }
 
     #[test]

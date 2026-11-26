@@ -71,6 +71,7 @@ fn a_statement_holds_its_share_of_large_values_at_most() {
     two_values_fit(engine, &mut session);
     a_cursor_reads_its_rows_back_within_the_share(engine, &mut session);
     a_recursive_round_answers_to_the_work_memory(engine, &mut session);
+    documents_read_into_trees_are_counted(engine, &mut session);
     // Without shares nothing is refused.
     memory::set_large_block_shares(0, 0);
     let (a, b, c) = (wide('a', 30 * MB), wide('b', 30 * MB), wide('c', 30 * MB));
@@ -284,4 +285,75 @@ fn a_recursive_round_answers_to_the_work_memory(engine: &dyn StorageEngine, sess
     set_work_mem(0);
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A JSON document read whole is read into a tree of small blocks far larger than its text; the tree
+/// counts against the statement while it is held. Documents doubled by `||`, by the builders and by
+/// `jsonb_set` are refused once their trees would take the statement past its share, and so is a
+/// document read whole by a cast or an operator; an aggregate writes its document one value at a
+/// time and answers.
+fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &mut Session) {
+    let doubling = |start: &str, step: &str| {
+        format!(
+            "WITH RECURSIVE r(j, n) AS (SELECT {start}, 1 UNION ALL SELECT {step}, n + 1 FROM r \
+             WHERE n < 40) SELECT max(n) FROM r"
+        )
+    };
+    let objects = r#"'[{"a":1,"b":2}]'::jsonb"#;
+    let summed = |rows: usize| {
+        format!(
+            "SELECT length(('[' || string_agg('{{\"a\":1,\"b\":2}}', ',') || ']')::jsonb::text) \
+             FROM generate_series(1, {rows})"
+        )
+    };
+    let aggregated = "(SELECT jsonb_agg(jsonb_build_object('a', i, 'b', i)) d FROM \
+                      generate_series(1, 100000) i)";
+    for query in [
+        doubling(objects, "j || j"),
+        doubling("'[1,2]'::jsonb", "jsonb_build_array(j, j)"),
+        doubling("'[1,2]'::json", "json_build_array(j, j)"),
+        doubling(
+            r#"'{"a":1,"b":2}'::jsonb"#,
+            "jsonb_build_object('x', j, 'y', j)",
+        ),
+        doubling(
+            r#"'{"a":1,"b":2}'::jsonb"#,
+            "jsonb_set(jsonb_set(j, '{a}', j), '{b}', j)",
+        ),
+        doubling(objects, "row_to_json(ROW(j, j))::jsonb"),
+        summed(200_000),
+        format!("SELECT d -> 0 FROM {aggregated} s"),
+        format!("SELECT jsonb_array_length(d) FROM {aggregated} s"),
+        format!("SELECT count(*) FROM jsonb_array_elements((SELECT d FROM {aggregated} s))"),
+    ] {
+        let _ = memory::take_peak();
+        let refused = rows(engine, session, &query).expect_err(&query);
+        assert_eq!(refused.sqlstate(), "53200", "{query}: {refused}");
+        let peak = memory::take_peak();
+        assert!(peak <= 64 << 20, "{query}: {peak} bytes held at once");
+        assert_eq!(memory::held_by_statements(), 0, "{query}");
+    }
+    // Within the share they answer, and the aggregate writes its document without a tree of it.
+    assert_eq!(
+        rows(engine, session, &summed(20_000)).unwrap(),
+        vec![vec![Value::Int(360_000)]]
+    );
+    assert_eq!(
+        rows(
+            engine,
+            session,
+            &format!("SELECT length(d::text) FROM {aggregated} s")
+        )
+        .unwrap(),
+        vec![vec![Value::Int(2_577_790)]]
+    );
+    assert_eq!(
+        rows(
+            engine,
+            session,
+            "SELECT jsonb_build_array(j, j) -> 1 -> 0 FROM (SELECT '[{\"a\":1}]'::jsonb j) s"
+        )
+        .unwrap(),
+        vec![vec![Value::Json(r#"{"a":1}"#.to_owned())]]
+    );
 }

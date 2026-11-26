@@ -894,8 +894,8 @@ pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<a
                 } else {
                     sort_agg_values(acc.array_items, acc.agg_sort_keys, &call.order_by)
                 };
-                let json = items.iter().map(crate::json::value_to_json).collect();
-                ast::Value::Json(crate::json::build_array(json))
+                // Written one value at a time, each read into a tree only while it is written.
+                ast::Value::Json(eval::json_array_text(&items)?)
             } else {
                 ast::Value::Null
             }
@@ -908,9 +908,9 @@ pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<a
                     .object_keys
                     .iter()
                     .zip(acc.array_items.iter())
-                    .map(|(k, v)| (crate::display::value_text(k), crate::json::value_to_json(v)))
+                    .map(|(k, v)| (crate::display::value_text(k), v))
                     .collect();
-                ast::Value::Json(crate::json::build_object(pairs))
+                ast::Value::Json(eval::json_object_text(pairs)?)
             } else {
                 ast::Value::Null
             }

@@ -57,6 +57,316 @@ fn normalize_numbers(value: &mut J) {
     }
 }
 
+/// What reading a JSON document into a tree ([`parse`]) takes: see [`tree_size`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeSize {
+    /// The heap bytes of the tree at most, each block with what the allocator takes beside it.
+    pub bytes: usize,
+    /// The part of [`bytes`](Self::bytes) in blocks of [`crate::memory::LARGE_BLOCK`] or more,
+    /// which the counting allocator counts by itself as they are made.
+    pub large: usize,
+    /// The elements or members of the outermost array or object (`0` for a scalar).
+    pub members: usize,
+    /// What the outermost value is.
+    pub outer: Outer,
+}
+
+/// The outermost value of a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Outer {
+    /// A string, number, `true`, `false` or `null`.
+    #[default]
+    Scalar,
+    /// An array.
+    Array,
+    /// An object.
+    Object,
+}
+
+impl TreeSize {
+    /// The size of `self` and `other` held together.
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            large: self.large.saturating_add(other.large),
+            members: self.members.saturating_add(other.members),
+            outer: self.outer,
+        }
+    }
+
+    /// Count a block of `bytes` (as [`block`] gives it).
+    const fn add(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if bytes >= crate::memory::LARGE_BLOCK {
+            self.large = self.large.saturating_add(bytes);
+        }
+    }
+
+    /// A tree of one block of `bytes`.
+    const fn of_block(bytes: usize) -> Self {
+        let mut size = Self {
+            bytes: 0,
+            large: 0,
+            members: 0,
+            outer: Outer::Scalar,
+        };
+        size.add(bytes);
+        size
+    }
+}
+
+/// The bytes one element takes in the vector of the array that holds it, or one member's value in
+/// the node of the map that holds it.
+const SLOT: usize = std::mem::size_of::<J>();
+
+/// What the allocator takes for a block beyond the bytes asked for, and the size it rounds them to.
+const BLOCK_ROOM: usize = 16;
+
+/// The bytes a heap block of `bytes` takes (none for an empty string or vector, which allocate
+/// nothing).
+#[must_use]
+pub const fn block(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes
+            .div_ceil(BLOCK_ROOM)
+            .saturating_mul(BLOCK_ROOM)
+            .saturating_add(BLOCK_ROOM)
+    }
+}
+
+/// The members one node of an object's map (the standard library's B-tree) holds at most, and at
+/// least once the node has been split.
+const NODE_MEMBERS: usize = 11;
+const NODE_MEMBERS_SPLIT: usize = 5;
+
+/// One node of an object's map: the keys and values of its members, its parent link and counts. A
+/// node with children also holds a link to each.
+const LEAF_NODE: usize = 16 + NODE_MEMBERS * (std::mem::size_of::<String>() + SLOT);
+const INNER_NODE: usize = LEAF_NODE + (NODE_MEMBERS + 1) * std::mem::size_of::<usize>();
+
+/// How deep [`parse`] reads: past this many nested arrays and objects it gives up (the parser's
+/// recursion limit), so a deeper document is never read whole.
+const PARSE_DEPTH: usize = 127;
+
+/// The longest text a number takes once read: a literal with an exponent is written out in full,
+/// which the decimal it is read into keeps to at most a few hundred digits.
+const NUMBER_TEXT: usize = 320;
+
+/// Below this length a document is not scanned: its tree is counted at [`TREE_BYTES_PER_BYTE`]
+/// times its length, which stays below a large block ([`crate::memory::LARGE_BLOCK`]).
+const TREE_SCANNED_FROM: usize = 4 << 10;
+
+/// The most tree bytes one byte of JSON text reads into: an object of one empty key is four bytes
+/// (`{"":`) for a whole node.
+const TREE_BYTES_PER_BYTE: usize = block(LEAF_NODE).div_ceil(4);
+
+/// The tree bytes of an object of `members` members: one node while they fit it, else the nodes a
+/// map of that many members splits into at most.
+const fn object_bytes(members: usize) -> usize {
+    if members == 0 {
+        0
+    } else if members <= NODE_MEMBERS {
+        block(LEAF_NODE)
+    } else {
+        let leaves = members.div_ceil(NODE_MEMBERS_SPLIT);
+        let inner = leaves.div_ceil(NODE_MEMBERS_SPLIT + 1).saturating_add(1);
+        leaves
+            .saturating_mul(block(LEAF_NODE))
+            .saturating_add(inner.saturating_mul(block(INNER_NODE)))
+    }
+}
+
+/// The tree bytes of the vector of an array of `elements` elements: it grows by doubling, from
+/// four.
+fn array_bytes(elements: usize) -> usize {
+    if elements == 0 {
+        return 0;
+    }
+    let room = elements
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .max(4);
+    block(room.saturating_mul(SLOT))
+}
+
+/// An array or object [`tree_size`] is inside.
+struct Open {
+    object: bool,
+    /// The separators met in it so far.
+    commas: usize,
+    /// Whether any element or member has started.
+    any: bool,
+}
+
+impl Open {
+    const fn members(&self) -> usize {
+        if self.any {
+            self.commas.saturating_add(1)
+        } else {
+            0
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        if self.object {
+            object_bytes(self.members())
+        } else {
+            array_bytes(self.members())
+        }
+    }
+}
+
+/// Where the string whose text starts at `start` ends: at its closing quote, past every escaped
+/// character, or past the end of a text that never closes it.
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start;
+    while let Some(&b) = bytes.get(at) {
+        match b {
+            b'\\' => at += 2,
+            b'"' => break,
+            _ => at += 1,
+        }
+    }
+    at
+}
+
+/// Where the number starting at `at` ends (its last byte), and whether it has an exponent.
+fn number_end(bytes: &[u8], mut at: usize) -> (usize, bool) {
+    let mut exponent = false;
+    while let Some(&b) = bytes.get(at + 1) {
+        match b {
+            b'0'..=b'9' | b'.' | b'+' | b'-' => at += 1,
+            b'e' | b'E' => {
+                exponent = true;
+                at += 1;
+            },
+            _ => break,
+        }
+    }
+    (at, exponent)
+}
+
+/// What [`parse`] allocates at most to read `text` into a tree, found without reading it.
+///
+/// It counts the vector of each array, the nodes of each object's map, the bytes of each string, key
+/// and number, each block with what the allocator takes beside it. A text shorter than
+/// `TREE_SCANNED_FROM` is counted from its length alone, at the most any text of that length can
+/// take.
+#[must_use]
+pub fn tree_size(text: &str) -> TreeSize {
+    let bytes = text.as_bytes();
+    if bytes.len() < TREE_SCANNED_FROM {
+        let outer = match text.trim_start().as_bytes().first() {
+            Some(b'[') => Outer::Array,
+            Some(b'{') => Outer::Object,
+            _ => Outer::Scalar,
+        };
+        return TreeSize {
+            bytes: bytes.len().saturating_mul(TREE_BYTES_PER_BYTE),
+            large: 0,
+            members: bytes.len().div_ceil(2),
+            outer,
+        };
+    }
+    let mut total = TreeSize::default();
+    // The vector of the largest array: while it grows to its final room it is held twice for a
+    // moment, at half that room and at its whole.
+    let mut largest = 0usize;
+    let mut open: Vec<Open> = Vec::new();
+    let mut at = 0usize;
+    while let Some(&byte) = bytes.get(at) {
+        // Whatever starts a value marks the array or object it is in as holding one.
+        if matches!(
+            byte,
+            b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+        ) && let Some(inner) = open.last_mut()
+        {
+            inner.any = true;
+        }
+        match byte {
+            b'"' => {
+                let start = at + 1;
+                at = string_end(bytes, start);
+                total.add(block(at.min(bytes.len()) - start));
+            },
+            b'{' | b'[' => {
+                if open.len() == PARSE_DEPTH {
+                    // The parser gives up here: it holds no more than what is counted so far, and
+                    // the text it then falls back to.
+                    total.add(largest / 2);
+                    total.add(block(bytes.len()));
+                    return total;
+                }
+                if open.is_empty() {
+                    total.outer = if byte == b'{' {
+                        Outer::Object
+                    } else {
+                        Outer::Array
+                    };
+                }
+                open.push(Open {
+                    object: byte == b'{',
+                    commas: 0,
+                    any: false,
+                });
+            },
+            b'}' | b']' => {
+                if let Some(closed) = open.pop() {
+                    total.add(closed.bytes());
+                    if !closed.object {
+                        largest = largest.max(closed.bytes());
+                    }
+                    if open.is_empty() {
+                        total.members = closed.members();
+                    }
+                }
+            },
+            b',' => {
+                if let Some(inner) = open.last_mut() {
+                    inner.commas = inner.commas.saturating_add(1);
+                }
+            },
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                let exponent;
+                (at, exponent) = number_end(bytes, at);
+                let len = at + 1 - start;
+                total.add(block(if exponent { len.max(NUMBER_TEXT) } else { len }));
+            },
+            _ => {},
+        }
+        at += 1;
+    }
+    // An array or object never closed (a text that does not parse) is counted as far as it goes.
+    for unclosed in &open {
+        total.add(unclosed.bytes());
+    }
+    total.add(largest / 2);
+    if let Some(outer) = open.first() {
+        total.members = outer.members();
+    }
+    total
+}
+
+/// What [`concat()`] allocates beside the trees of the two documents it joins.
+///
+/// That is the map of the first object grown by the members of the second (whose nodes are freed as
+/// they are taken), or the vector of the joined array.
+#[must_use]
+pub fn join_size(a: &TreeSize, b: &TreeSize) -> TreeSize {
+    let joined = match (a.outer, b.outer) {
+        (Outer::Object, Outer::Object) => object_bytes(a.members.saturating_add(b.members)),
+        (Outer::Array, Outer::Array) => array_bytes(a.members.saturating_add(b.members)),
+        (Outer::Array, _) => array_bytes(a.members.saturating_add(1)),
+        (_, Outer::Array) => array_bytes(b.members.saturating_add(1)),
+        _ => array_bytes(2),
+    };
+    TreeSize::of_block(joined)
+}
+
 /// Serialize a [`serde_json::Value`] back to canonical (compact) text.
 ///
 /// Object keys are emitted in the reference engine's `jsonb` order — shorter keys first, then
@@ -67,6 +377,30 @@ fn normalize_numbers(value: &mut J) {
 pub fn to_text(v: &J) -> String {
     let mut out = String::new();
     write_canonical(v, &mut out);
+    out
+}
+
+/// Append the canonical text of `v` to `out`, as [`to_text`] writes it: a document is built one
+/// element at a time this way, each read into a tree only while it is written.
+pub fn append_text(v: &J, out: &mut String) {
+    write_canonical(v, out);
+}
+
+/// The members of an object built from `pairs`, in the order its canonical text writes them.
+///
+/// Keys come in `jsonb` order, and of a key given more than once its last value, as a map built from
+/// the pairs keeps it.
+#[must_use]
+pub fn members_in_order<V>(mut pairs: Vec<(String, V)>) -> Vec<(String, V)> {
+    // A stable sort keeps the pairs of one key in the order given; the last of them is kept.
+    pairs.sort_by(|a, b| crate::jsonb::key_order(&a.0, &b.0));
+    let mut out: Vec<(String, V)> = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        match out.last_mut() {
+            Some(last) if last.0 == pair.0 => *last = pair,
+            _ => out.push(pair),
+        }
+    }
     out
 }
 
@@ -219,7 +553,17 @@ fn key_present(v: &J, key: &str) -> bool {
 /// `3 || [1,2]` is `[3,1,2]`, and `1 || 2` is `[1,2]`. `None` if either side is invalid JSON.
 #[must_use]
 pub fn concat(a: &str, b: &str) -> Option<String> {
-    Some(to_text(&concat_values(parse(a)?, parse(b)?)))
+    let joined = concat_values(parse(a)?, parse(b)?);
+    let mut out = String::with_capacity(joined_text_bytes(a, b));
+    write_canonical(&joined, &mut out);
+    Some(out)
+}
+
+/// The room [`concat()`] makes for the text of the document it writes: the canonical texts it joins
+/// and the brackets and separator it adds. Two objects that share keys write less.
+#[must_use]
+pub const fn joined_text_bytes(a: &str, b: &str) -> usize {
+    a.len().saturating_add(b.len()).saturating_add(3)
 }
 
 fn concat_values(a: J, b: J) -> J {
@@ -629,6 +973,56 @@ pub fn value_to_json(v: &crate::ast::Value) -> J {
         },
         V::Array(items) => J::Array(items.iter().map(value_to_json).collect()),
         other => J::String(crate::display::value_text(other)),
+    }
+}
+
+/// What the tree [`value_to_json`] makes of `v` takes at most: a document's tree ([`tree_size`]),
+/// the text of a string or a number, and the elements of an array.
+#[must_use]
+pub fn value_tree_size(v: &crate::ast::Value) -> TreeSize {
+    use crate::ast::Value as V;
+    let one = |bytes: usize| TreeSize::of_block(block(bytes));
+    match v {
+        V::Null | V::Bool(_) => TreeSize::default(),
+        // The digits of a 64-bit integer.
+        V::Int(_) => one(20),
+        // A float is written without an exponent: short in the usual range, up to a few hundred
+        // digits outside it.
+        V::Float(f) => {
+            if (1e-6..1e15).contains(&f.abs()) || *f == 0.0 {
+                one(32)
+            } else {
+                one(NUMBER_TEXT)
+            }
+        },
+        V::Text(s) => one(s.len()),
+        // A document the parser does not read falls back to a string of its text.
+        V::Json(s) => {
+            let tree = tree_size(s);
+            if tree.bytes >= block(s.len()) {
+                tree
+            } else {
+                one(s.len())
+            }
+        },
+        V::Numeric(d) => one(usize::from(d.scale).max(40).saturating_add(4)),
+        V::Array(items) => items.iter().fold(
+            TreeSize::of_block(block(items.len().saturating_mul(SLOT))),
+            |sum, item| sum.and(value_tree_size(item)),
+        ),
+        // Every other value is written as a string: a temporal value, a UUID or another scalar is
+        // short, a value of a variable length takes a few bytes for each of its own.
+        V::Tsvector(s) | V::Tsquery(s) | V::Xml(s) | V::Enum { label: s, .. } => {
+            one(s.len().saturating_mul(2).saturating_add(64))
+        },
+        V::Bytes(b) => one(b.len().saturating_mul(4).saturating_add(64)),
+        V::Bit(bits) => one(bits.len().saturating_add(64)),
+        V::Vector(items) => one(items.len().saturating_mul(32).saturating_add(64)),
+        V::Geometry(
+            crate::geometry::GeomVal::Path { points, .. }
+            | crate::geometry::GeomVal::Polygon { points },
+        ) => one(points.len().saturating_mul(64).saturating_add(64)),
+        _ => one(256),
     }
 }
 
@@ -1975,6 +2369,95 @@ fn value_contains(a: &J, b: &J) -> bool {
 )]
 mod tests {
     use super::*;
+
+    /// The tree of a document is counted from its text by what each array, object, string and
+    /// number takes; a short text by its length; a text past the depth the parser reads as what was
+    /// read before it gave up.
+    #[test]
+    fn a_documents_tree_is_counted_from_its_text() {
+        let objects = format!("[{}]", vec![r#"{"a":1,"b":2}"#; 4096].join(","));
+        let tree = tree_size(&objects);
+        // One node per object, two keys and two numbers of one byte, a vector of 4096 slots.
+        let each = block(LEAF_NODE) + 4 * block(1);
+        assert_eq!(
+            tree.bytes,
+            4096 * each + block(4096 * SLOT) + block(4096 * SLOT) / 2
+        );
+        assert_eq!(tree.members, 4096);
+        let nested = format!("[{}]", vec!["[[[1]]]"; 2048].join(","));
+        assert_eq!(
+            tree_size(&nested).bytes,
+            2048 * (3 * block(4 * SLOT) + block(1)) + block(2048 * SLOT) * 3 / 2
+        );
+        // A wide object splits into nodes of at least five members each.
+        let wide = format!(
+            "{{{}}}",
+            (0..2000)
+                .map(|i| format!("\"k{i:04}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let tree = tree_size(&wide);
+        assert_eq!(tree.members, 2000);
+        assert!(tree.bytes >= 400 * block(LEAF_NODE), "{tree:?}");
+        // A long string is about its text; escapes are part of it.
+        let string = format!("[\"{}\\\"{}\"]", "x".repeat(5000), "y".repeat(5000));
+        assert_eq!(
+            tree_size(&string).bytes,
+            block(string.len() - 4) + block(4 * SLOT) * 3 / 2
+        );
+        // A number with an exponent is written out in full once read.
+        let exponents = format!("[{}]", vec!["1e-250"; 1000].join(","));
+        assert_eq!(
+            tree_size(&exponents).bytes,
+            1000 * block(NUMBER_TEXT) + block(1024 * SLOT) * 3 / 2
+        );
+        // Empty containers, true, false and null allocate nothing beyond their slot.
+        let many = format!("[{}]", vec!["{},[],true,false,null"; 1000].join(","));
+        assert_eq!(tree_size(&many).bytes, block(8192 * SLOT) * 3 / 2);
+        // A short text is counted at the most any text of its length takes.
+        assert_eq!(tree_size("[1,2]").bytes, 5 * TREE_BYTES_PER_BYTE);
+        const { assert!(TREE_SCANNED_FROM * TREE_BYTES_PER_BYTE < crate::memory::LARGE_BLOCK) };
+        // The parser reads 127 levels and gives up past them; so does the count.
+        let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        assert!(parse(&deep(PARSE_DEPTH)).is_some());
+        assert!(parse(&deep(PARSE_DEPTH + 1)).is_none());
+        let too_deep = format!("{}{}", deep(PARSE_DEPTH + 1), " ".repeat(TREE_SCANNED_FROM));
+        assert_eq!(
+            tree_size(&too_deep).bytes,
+            block(too_deep.len()),
+            "the empty arrays read before it gave up hold nothing"
+        );
+    }
+
+    /// An object built from pairs writes its keys in canonical order and keeps the last value of a
+    /// key given twice, as a map built from the pairs does.
+    #[test]
+    fn an_objects_members_are_ordered_as_its_map_holds_them() {
+        let pairs = vec![
+            ("bb".to_owned(), 1),
+            ("a".to_owned(), 2),
+            ("bb".to_owned(), 3),
+            ("c".to_owned(), 4),
+            ("a".to_owned(), 5),
+        ];
+        let map: serde_json::Map<String, J> = pairs
+            .iter()
+            .map(|(k, v)| (k.clone(), J::from(*v)))
+            .collect();
+        let expected = to_text(&J::Object(map));
+        let ordered = members_in_order(pairs);
+        let written = format!(
+            "{{{}}}",
+            ordered
+                .iter()
+                .map(|(k, v)| format!("{}:{v}", string_literal(k)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(written, expected);
+        assert_eq!(written, r#"{"a":5,"c":4,"bb":3}"#);
+    }
 
     /// A `&&` or `||` chain of many thousands of comparisons is one node: the predicate parses and
     /// evaluates without recursing once per operand. Nesting (`!`, parenthesized groups) is bounded,
