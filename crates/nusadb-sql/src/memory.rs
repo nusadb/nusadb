@@ -203,15 +203,17 @@ impl From<Refused> for crate::error::Error {
         } = refused;
         Self::Core(nusadb_core::Error::OutOfMemory(if shared {
             format!(
-                "the large values the running statements hold would pass their share of {share} \
-                 bytes ({held} bytes held, {asked} more asked); run the statement again later, or \
-                 raise --mem-budget"
+                "the memory the running statements hold in large blocks (values, rows, documents \
+                 and write buffers of a megabyte or more) would pass their share of {share} bytes \
+                 ({held} bytes held, {asked} more asked); run the statement again later, or raise \
+                 --mem-budget"
             )
         } else {
             format!(
-                "the large values this statement holds would pass its share of {share} bytes \
-                 ({held} bytes held, {asked} more asked); make fewer large values at once, or \
-                 raise --mem-budget"
+                "the memory this statement holds in large blocks (values, rows, documents and \
+                 write buffers of a megabyte or more) would pass its share of {share} bytes \
+                 ({held} bytes held, {asked} more asked); make fewer large values at once, change \
+                 fewer rows in one statement, or raise --mem-budget"
             )
         }))
     }
@@ -649,6 +651,30 @@ mod tests {
         let before = held_by_statements();
         note_free(0x7100_0000);
         assert_eq!(held_by_statements(), before);
+    }
+
+    /// A refusal names what was counted: every block of a megabyte or more, a value's, a row's, a
+    /// document's or a transaction's write buffer, not the values alone.
+    #[test]
+    fn a_refusal_names_the_large_blocks_it_counts() {
+        for shared in [false, true] {
+            let text = crate::error::Error::from(Refused {
+                held: 7,
+                asked: 8,
+                share: 9,
+                shared,
+            })
+            .to_string();
+            assert!(text.contains("in large blocks"), "{text}");
+            assert!(
+                text.contains("write buffers of a megabyte or more"),
+                "{text}"
+            );
+            assert!(
+                text.contains("share of 9 bytes (7 bytes held, 8 more asked)"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
