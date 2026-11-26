@@ -216,7 +216,7 @@ pub use row::Row;
 pub(crate) use spill::enter_statement;
 pub use spill::{
     SpillConfig, held_by_statements, set_memory_shares, set_spill_config, set_spill_encryption,
-    set_spill_limit, spilled_bytes,
+    set_spill_limit, set_stages_share, spilled_bytes,
 };
 
 /// Whether spill-to-disk is configured for this process. Crate-visible so the vectorized

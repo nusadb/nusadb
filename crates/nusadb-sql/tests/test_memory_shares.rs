@@ -18,7 +18,7 @@ use nusadb_core::{StorageEngine, TableSchema};
 use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, Session, SpillConfig, analyze,
     held_by_statements, parse, plan, set_max_value_bytes, set_memory_shares, set_spill_config,
-    set_spill_limit, set_work_mem, spilled_bytes,
+    set_spill_limit, set_stages_share, set_work_mem, spilled_bytes,
 };
 
 struct Cat<'a>(&'a dyn StorageEngine);
@@ -100,6 +100,27 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         }
         assert_eq!(held_by_statements(), 0, "a statement left memory held");
     }
+    // A small stages share sends every stage to disk too, and holds back no aggregate that
+    // collects its result, which answers to the server share alone.
+    set_memory_shares(0, 0);
+    set_stages_share(4 << 20);
+    set_spill_config(config(&missing));
+    for query in QUERIES {
+        assert!(
+            rows(engine, query).is_err(),
+            "{query} did not spill under the stages share"
+        );
+    }
+    set_spill_config(config(&dir));
+    for (query, want) in QUERIES.iter().zip(&expected) {
+        assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
+    }
+    set_work_mem(256 << 20);
+    let collected = "SELECT length(string_agg(s, ',')) FROM src";
+    rows(engine, collected).unwrap_or_else(|e| panic!("{collected}: {e}"));
+    set_work_mem(0);
+    set_stages_share(0);
+    assert_eq!(held_by_statements(), 0, "a statement left memory held");
     // An aggregate whose result is what it collects cannot spill: past a share it is refused.
     set_spill_config(config(&dir));
     let collect = "SELECT length(string_agg(s, ',')) FROM src";

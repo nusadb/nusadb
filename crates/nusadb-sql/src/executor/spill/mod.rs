@@ -27,7 +27,7 @@ mod seal;
     reason = "the statement entry outside the executor enters a statement's share"
 )]
 pub(crate) use budget::enter_statement;
-pub use budget::{held_by_statements, set_memory_shares};
+pub use budget::{held_by_statements, set_memory_shares, set_stages_share};
 pub use context::{SpillConfig, set_spill_config};
 pub use file::{set_spill_limit, spilled_bytes};
 pub use seal::set_spill_encryption;

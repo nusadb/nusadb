@@ -11,10 +11,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::executor::ops::row_bytes;
 use crate::executor::row::Row;
 
-/// The bytes the buffering stages of every running statement hold together, and the share of the
-/// server's memory they may hold (`0`: no share is set).
+/// The bytes the buffering stages and the collecting aggregates of every running statement hold
+/// together, and the share of the server's memory they may hold (`0`: no share is set).
 static SERVER_HELD: AtomicUsize = AtomicUsize::new(0);
 static SERVER_SHARE: AtomicUsize = AtomicUsize::new(0);
+/// The bytes the buffering stages of every running statement hold together, and what they may
+/// hold (`0`: no share is set): less than the server share, as what a stage counts takes more heap
+/// than what an aggregate collects does.
+static STAGES_HELD: AtomicUsize = AtomicUsize::new(0);
+static STAGES_SHARE: AtomicUsize = AtomicUsize::new(0);
 /// The bytes the buffering stages of one statement may hold together (`0`: no share is set).
 static STATEMENT_SHARE: AtomicUsize = AtomicUsize::new(0);
 
@@ -31,6 +36,14 @@ const STAGE_FLOOR: usize = 1 << 20;
 pub fn set_memory_shares(statement: usize, server: usize) {
     STATEMENT_SHARE.store(statement, Ordering::Relaxed);
     SERVER_SHARE.store(server, Ordering::Relaxed);
+}
+
+/// Set what the buffering stages of every running statement may hold together (`0` sets none).
+///
+/// It is within the server share ([`set_memory_shares`]), which the collecting aggregates hold
+/// too. Past it a stage spills as it would past its own work memory.
+pub fn set_stages_share(stages: usize) {
+    STAGES_SHARE.store(stages, Ordering::Relaxed);
 }
 
 /// The bytes the buffering stages of every running statement hold now.
@@ -90,6 +103,9 @@ impl Drop for EnteredStatement {
 /// statement's and the server's shares.
 pub(in crate::executor) struct MemBudget {
     used: usize,
+    /// Whether it is a buffering stage's, which answers to the stages share too, not a collecting
+    /// aggregate's.
+    stage: bool,
     /// How much of `used` the statement's and the server's counters hold: a stage adds to them
     /// in chunks of [`PUBLISH_CHUNK`], not per row, and counts the rest itself.
     published: usize,
@@ -106,6 +122,7 @@ impl MemBudget {
     pub(in crate::executor) fn new(limit: usize) -> Self {
         Self {
             used: 0,
+            stage: true,
             published: 0,
             limit,
             statement: CURRENT.with(|cell| cell.borrow().clone()),
@@ -153,6 +170,13 @@ impl MemBudget {
         {
             return false;
         }
+        let stages = STAGES_SHARE.load(Ordering::Relaxed);
+        if self.stage
+            && stages != 0
+            && STAGES_HELD.load(Ordering::Relaxed).saturating_add(more) > stages
+        {
+            return false;
+        }
         let server = SERVER_SHARE.load(Ordering::Relaxed);
         server == 0 || SERVER_HELD.load(Ordering::Relaxed).saturating_add(more) <= server
     }
@@ -162,6 +186,9 @@ impl MemBudget {
         let more = self.used - self.published;
         if self.limit != 0 && more >= PUBLISH_CHUNK {
             SERVER_HELD.fetch_add(more, Ordering::Relaxed);
+            if self.stage {
+                STAGES_HELD.fetch_add(more, Ordering::Relaxed);
+            }
             if let Some(held) = &self.statement {
                 held.held.fetch_add(more, Ordering::Relaxed);
             }
@@ -178,6 +205,9 @@ impl MemBudget {
     fn release(&mut self) {
         if self.published != 0 {
             SERVER_HELD.fetch_sub(self.published, Ordering::Relaxed);
+            if self.stage {
+                STAGES_HELD.fetch_sub(self.published, Ordering::Relaxed);
+            }
             if let Some(held) = &self.statement {
                 held.held.fetch_sub(self.published, Ordering::Relaxed);
             }
@@ -211,6 +241,7 @@ impl CollectHold {
         self.0
             .get_or_insert_with(|| MemBudget {
                 statement: None,
+                stage: false,
                 ..MemBudget::new(usize::MAX)
             })
             .admit_bytes(bytes)

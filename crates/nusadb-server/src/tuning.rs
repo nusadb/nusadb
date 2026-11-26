@@ -15,7 +15,8 @@
 //!
 //! ```text
 //!   work_mem          =  10% budget   (one stage; also the statement share)
-//!   server share      =  40% budget   (every running statement's stages together)
+//!   stages share      =  15% budget   (every running statement's stages together, as counted)
+//!   server share      =  40% budget   (those stages and the collecting aggregates together)
 //!   engine pages + version store + overhead   ≈  the rest
 //! ```
 //!
@@ -24,6 +25,15 @@
 //! together stays within the server share; a stage that cannot spill is refused with `53200` past
 //! its work memory. The page cache evicts on its own. One statement on an idle host may hold a
 //! tenth of the budget, which keeps ordinary large sorts, joins and windows in memory.
+//!
+//! The shares are of what the stages count: their rows, keys and groups at the size they estimate
+//! for each. The heap those take runs larger, by the allocator's own rounding and what it keeps
+//! around the blocks freed as a stage spills and fills again: measured at about 2.7 times what was
+//! counted for a sort of function-built text keys under the glibc allocator, and about 2.1 times
+//! under the macOS one. So the stages share is [`STAGES_SHARE_PERCENT`] of the budget as counted,
+//! which holds about 40% of it in heap, and several statements sorting at once stay within the
+//! budget. What a collecting aggregate (`array_agg`, `json_agg`, `string_agg`) counts is close to
+//! what its values hold, so it answers to the server share only.
 //! (The removed predecessor engine also took a write-buffer flush threshold and a footprint cap from this
 //! budget; the btree engine has no such knobs — its version-store reclamation is the purge
 //! scheduler, wired at the composition root.)
@@ -45,7 +55,10 @@ pub(crate) struct DerivedKnobs {
     pub(crate) work_mem: usize,
     /// What the buffering stages of one statement may hold together.
     pub(crate) statement_share: usize,
-    /// What the buffering stages of every running statement may hold together.
+    /// What the buffering stages of every running statement may hold together, as they count it.
+    pub(crate) stages_share: usize,
+    /// What the buffering stages and the collecting aggregates of every running statement may hold
+    /// together.
     pub(crate) server_share: usize,
     /// The size limit of one value a statement makes.
     pub(crate) max_value_bytes: usize,
@@ -81,6 +94,10 @@ pub(crate) struct DerivedKnobs {
     /// `--copy-max-bytes` (including `0` for unbounded) overrides it.
     pub(crate) max_copy_bytes: usize,
 }
+
+/// What the buffering stages of every running statement may hold together, as they count it, in
+/// percent of the budget: about 40% of it in heap (see the module documentation).
+const STAGES_SHARE_PERCENT: usize = 15;
 
 /// Floor for the per-query work-memory cap: below this, sort/agg/join become impractically spill-
 /// bound, so a very small budget × many connections clamps here (and over-commits the work pool —
@@ -122,16 +139,18 @@ const MAX_VALUE_CEILING: usize = (1 << 30) - 1;
 /// Derive the memory knobs from `budget` (bytes) and the configured `max_connections`.
 ///
 /// Uses the percentages in the module-level allocation model: the per-stage `work_mem` and the
-/// statement share are `10% budget`, floored at [`WORK_MEM_FLOOR`]; the server share is `40% budget`
-/// (at least one statement share); the per-transaction write ceiling is `25% budget`, floored at
-/// [`TXN_WRITE_FLOOR`]. The connection count does not enter: the server share bounds what the
+/// statement share are `10% budget`, floored at [`WORK_MEM_FLOOR`]; the stages share is
+/// [`STAGES_SHARE_PERCENT`] of the budget and the server share `40% budget` (each at least one
+/// statement share); the per-transaction write ceiling is `25% budget`, floored at
+/// [`TXN_WRITE_FLOOR`]. The connection count does not enter: the shares bound what the
 /// connections' statements hold together, however many there are.
 #[must_use]
 pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     let _ = max_connections;
     let work_mem = (budget / 10).max(WORK_MEM_FLOOR);
     let statement_share = work_mem;
-    let server_share = (budget / 100 * 40).max(statement_share);
+    let stages_share = (budget / 100 * STAGES_SHARE_PERCENT).max(statement_share);
+    let server_share = (budget / 100 * 40).max(stages_share);
     // One value a statement makes is held with a copy or two while it is made and passed on, so a
     // quarter of the budget leaves room for them; at most 1 GiB, at least 64 MiB.
     let max_value_bytes = (budget / 4).clamp(MAX_VALUE_FLOOR, MAX_VALUE_CEILING);
@@ -160,6 +179,7 @@ pub(crate) fn derive(budget: usize, max_connections: usize) -> DerivedKnobs {
     DerivedKnobs {
         work_mem,
         statement_share,
+        stages_share,
         server_share,
         max_value_bytes,
         large_value_share,
@@ -401,13 +421,17 @@ mod tests {
 
     #[test]
     fn derivation_respects_the_allocation_model() {
-        // At 1 GiB a stage and a statement hold a tenth of the budget, all statements together 40%.
+        // At 1 GiB a stage and a statement hold a tenth of the budget, the stages of all
+        // statements together 15% as counted (about 40% in heap), and with the collecting
+        // aggregates 40%.
         let budget = 1 << 30; // 1 GiB
         let k = derive(budget, 25);
         assert_eq!(k.work_mem, budget / 10);
         assert_eq!(k.statement_share, k.work_mem);
+        assert_eq!(k.stages_share, budget / 100 * 15);
+        assert!(k.stages_share > k.statement_share);
+        assert!(k.stages_share < 2 * k.statement_share);
         assert_eq!(k.server_share, budget / 100 * 40);
-        assert!(k.server_share >= 3 * k.statement_share);
         assert!(!work_pool_overcommits(k, budget));
     }
 
@@ -490,6 +514,7 @@ mod tests {
         assert_eq!(derive(24usize << 30, 25), derive(24usize << 30, 400));
         let big = derive(24usize << 30, 25);
         assert_eq!(big.work_mem, (24usize << 30) / 10);
+        assert_eq!(big.stages_share, (24usize << 30) / 100 * 15);
         assert_eq!(big.server_share, (24usize << 30) / 100 * 40);
     }
 

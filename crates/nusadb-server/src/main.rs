@@ -862,8 +862,10 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
     };
     nusadb_sql::set_work_mem(work_mem);
     let statement_share = knobs.statement_share.max(work_mem);
-    let server_share = knobs.server_share.max(statement_share);
+    let stages_share = knobs.stages_share.max(statement_share);
+    let server_share = knobs.server_share.max(stages_share);
     nusadb_sql::set_memory_shares(statement_share, server_share);
+    nusadb_sql::set_stages_share(stages_share);
     nusadb_sql::set_max_value_bytes(knobs.max_value_bytes);
     nusadb_sql::memory::set_large_block_shares(knobs.large_value_share, knobs.large_value_share);
     let mut max_spill_bytes = 0;
@@ -901,6 +903,7 @@ fn apply_memory_config(args: &Args) -> Result<MemoryCeilings, Box<dyn std::error
         budget,
         work_mem,
         statement_share,
+        stages_share,
         server_share,
         max_value_bytes = knobs.max_value_bytes,
         large_value_share = knobs.large_value_share,
