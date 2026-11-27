@@ -341,16 +341,15 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
         ),
         doubling(objects, "row_to_json(ROW(j, j))::jsonb"),
         summed(200_000),
-        format!("SELECT d -> 0 FROM {aggregated} s"),
-        format!("SELECT jsonb_array_length(d) FROM {aggregated} s"),
-        format!("SELECT count(*) FROM jsonb_array_elements((SELECT d FROM {aggregated} s))"),
+        // A reader that needs the whole document reads it whole.
+        format!("SELECT d #> '{{0,a}}' FROM {aggregated} s"),
+        format!("SELECT jsonb_strip_nulls(d) -> 0 FROM {aggregated} s"),
         // A builder reads each value it is given into a tree as it writes it (the text of what it
         // makes is written out without reading it again).
         format!("SELECT length(jsonb_build_array(d)::text) FROM {aggregated} s"),
         format!("SELECT length(jsonb_build_object('k', d)::text) FROM {aggregated} s"),
         format!("SELECT length(to_jsonb(d)::text) FROM {aggregated} s"),
-        // Two documents compared are held at once, and asked for together.
-        format!("SELECT d @> d FROM {numbers} s", numbers = numbers(400_000)),
+        // Two documents held at once are asked for together.
         format!(
             "SELECT jsonb_array_length(jsonb_set(d, '{{0}}', d)) FROM {numbers} s",
             numbers = numbers(400_000)
@@ -364,6 +363,91 @@ fn documents_read_into_trees_are_counted(engine: &dyn StorageEngine, session: &m
         assert_eq!(memory::held_by_statements(), 0, "{query}");
     }
     documents_within_the_share_are_answered(engine, session, aggregated, &numbers(300_000));
+    documents_read_by_items_are_answered(engine, session, aggregated);
+}
+
+/// A reader that needs only part of a document whose whole tree would pass the share reads its
+/// elements or members one at a time, and answers as over the whole, within the share.
+fn documents_read_by_items_are_answered(
+    engine: &dyn StorageEngine,
+    session: &mut Session,
+    aggregated: &str,
+) {
+    let objects = "(SELECT jsonb_object_agg('k' || i, jsonb_build_object('a', i)) d FROM \
+                   generate_series(1, 100000) i)";
+    for (query, want) in [
+        (
+            format!(
+                "SELECT jsonb_array_length(d), d -> 5 ->> 'a', d ->> -1, d @> '[{{\"a\":7}}]', \
+                 '[{{\"b\":-1}}]' <@ d, d ? 'a', jsonb_typeof(d) FROM {aggregated} s"
+            ),
+            vec![
+                Value::Int(100_000),
+                Value::Text("6".to_owned()),
+                Value::Text("{\"a\": 100000, \"b\": 100000}".to_owned()),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Text("array".to_owned()),
+            ],
+        ),
+        (
+            format!(
+                "SELECT d -> 'k77' ->> 'a', d ? 'k5', d @> '{{\"k9\":{{\"a\":9}}}}', \
+                 jsonb_typeof(d) FROM {objects} s"
+            ),
+            vec![
+                Value::Text("77".to_owned()),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Text("object".to_owned()),
+            ],
+        ),
+        (
+            format!("SELECT count(*) FROM jsonb_array_elements((SELECT d FROM {aggregated} s))"),
+            vec![Value::Int(100_000)],
+        ),
+        (
+            format!("SELECT count(*) FROM jsonb_each((SELECT d FROM {objects} s))"),
+            vec![Value::Int(100_000)],
+        ),
+        (
+            format!("SELECT min(k) FROM jsonb_object_keys((SELECT d FROM {objects} s)) k"),
+            vec![Value::Text("k1".to_owned())],
+        ),
+    ] {
+        let _ = memory::take_peak();
+        assert_eq!(
+            rows(engine, session, &query).unwrap(),
+            vec![want],
+            "{query}"
+        );
+        let peak = memory::take_peak();
+        assert!(peak <= 64 << 20, "{query}: {peak} bytes held at once");
+    }
+    // An element too large for the share on its own is refused as it is read: a document of one
+    // such element, stored while no share was set.
+    memory::set_large_block_shares(0, 0);
+    run(engine, session, "CREATE TABLE nested (d jsonb)").unwrap();
+    run(
+        engine,
+        session,
+        &format!("INSERT INTO nested SELECT jsonb_build_array(d) FROM {aggregated} s"),
+    )
+    .unwrap();
+    memory::set_large_block_shares(64 << 20, 64 << 20);
+    for query in [
+        "SELECT d -> 0 -> 0 FROM nested",
+        "SELECT count(*) FROM jsonb_array_elements((SELECT d FROM nested))",
+    ] {
+        let refused = rows(engine, session, query).expect_err(query);
+        assert_eq!(refused.sqlstate(), "53200", "{query}: {refused}");
+    }
+    assert_eq!(
+        rows(engine, session, "SELECT jsonb_array_length(d) FROM nested").unwrap(),
+        vec![vec![Value::Int(1)]]
+    );
+    run(engine, session, "DROP TABLE nested").unwrap();
 }
 
 /// Documents whose trees fit the share are answered, and the statement never holds more than its

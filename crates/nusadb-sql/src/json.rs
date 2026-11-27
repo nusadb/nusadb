@@ -367,6 +367,145 @@ pub fn join_size(a: &TreeSize, b: &TreeSize) -> TreeSize {
     TreeSize::of_block(joined)
 }
 
+/// The elements of a document's outer array, or the members of its outer object, read one at a time.
+///
+/// They are read from the text without reading the document into a tree: each is the text of a key
+/// (with its quotes, for an object's member) and the text of a value. The text must be a valid
+/// document, as a stored JSON value is; a scalar document has no items.
+#[derive(Debug, Clone)]
+pub struct Items<'a> {
+    text: &'a str,
+    at: usize,
+    object: bool,
+    done: bool,
+}
+
+/// The outer value of `text` and its [`Items`]; `None` for text that does not start with an array
+/// or an object.
+#[must_use]
+pub fn items(text: &str) -> Option<(Outer, Items<'_>)> {
+    let start = text.len() - text.trim_start().len();
+    let outer = match text.as_bytes().get(start)? {
+        b'[' => Outer::Array,
+        b'{' => Outer::Object,
+        _ => return None,
+    };
+    Some((
+        outer,
+        Items {
+            text,
+            at: start + 1,
+            object: outer == Outer::Object,
+            done: false,
+        },
+    ))
+}
+
+impl Items<'_> {
+    fn skip_space(&mut self) {
+        while self
+            .text
+            .as_bytes()
+            .get(self.at)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.at += 1;
+        }
+    }
+
+    /// The end of the value starting at `self.at`: the first `,` or closing bracket outside
+    /// strings and nested values.
+    fn value_end(&self) -> usize {
+        let bytes = self.text.as_bytes();
+        let mut at = self.at;
+        let mut depth = 0usize;
+        while let Some(&byte) = bytes.get(at) {
+            match byte {
+                b'"' => {
+                    at = string_end(bytes, at + 1);
+                },
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' | b',' if depth == 0 => return at,
+                b']' | b'}' => depth -= 1,
+                _ => {},
+            }
+            at += 1;
+        }
+        bytes.len()
+    }
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = (Option<&'a str>, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        self.skip_space();
+        let bytes = self.text.as_bytes();
+        if matches!(bytes.get(self.at), None | Some(b']' | b'}')) {
+            self.done = true;
+            return None;
+        }
+        let key = if self.object {
+            let start = self.at;
+            let end = string_end(bytes, start + 1).min(bytes.len());
+            let key = self.text.get(start..=end.min(bytes.len() - 1))?;
+            self.at = end + 1;
+            self.skip_space();
+            if bytes.get(self.at) != Some(&b':') {
+                self.done = true;
+                return None;
+            }
+            self.at += 1;
+            self.skip_space();
+            Some(key)
+        } else {
+            None
+        };
+        let end = self.value_end();
+        let value = self.text.get(self.at..end)?.trim_end();
+        self.at = end;
+        if bytes.get(self.at) == Some(&b',') {
+            self.at += 1;
+        } else {
+            self.done = true;
+        }
+        Some((key, value))
+    }
+}
+
+/// The text of the key literal `literal` (a JSON string with its quotes), or `None` if it is not one.
+#[must_use]
+pub fn key_text(literal: &str) -> Option<String> {
+    serde_json::from_str(literal).ok()
+}
+
+/// What `->>` gives for the value `v`: see [`get_field_text`].
+#[must_use]
+pub fn value_text_of(v: &J) -> Option<String> {
+    scalar_text_opt(v)
+}
+
+/// Whether `a` contains `b` as `@>` decides it: see [`contains`].
+#[must_use]
+pub fn value_contains_value(a: &J, b: &J) -> bool {
+    value_contains(a, b)
+}
+
+/// Whether `key` is present in `v` as `?` decides it: see [`has_key`].
+#[must_use]
+pub fn key_present_in(v: &J, key: &str) -> bool {
+    key_present(v, key)
+}
+
+/// Resolve the possibly negative `index` among `len` elements, as `->` does.
+#[must_use]
+pub fn index_among(index: i64, len: usize) -> Option<usize> {
+    resolve_index(index, len)
+}
+
 /// Serialize a [`serde_json::Value`] back to canonical (compact) text.
 ///
 /// Object keys are emitted in the reference engine's `jsonb` order — shorter keys first, then

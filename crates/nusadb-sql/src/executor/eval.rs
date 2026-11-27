@@ -660,6 +660,252 @@ fn hold_document(value: Option<&ast::Value>) -> Result<crate::memory::Held, Erro
     hold_tree(document_tree(value))
 }
 
+/// One element or member of a document read on its own into a tree, counted while it is held.
+fn item_tree(text: &str) -> Result<Option<(crate::memory::Held, serde_json::Value)>, Error> {
+    let held = hold_tree(crate::json::tree_size(text))?;
+    Ok(crate::json::parse(text).map(|tree| (held, tree)))
+}
+
+/// The elements of the outer array of `doc`, one at a time; `None` when it is not an array.
+fn array_items(doc: &str) -> Option<crate::json::Items<'_>> {
+    match crate::json::items(doc)? {
+        (crate::json::Outer::Array, items) => Some(items),
+        _ => None,
+    }
+}
+
+/// The members of the outer object of `doc`, one at a time; `None` when it is not an object.
+fn object_items(doc: &str) -> Option<crate::json::Items<'_>> {
+    match crate::json::items(doc)? {
+        (crate::json::Outer::Object, items) => Some(items),
+        _ => None,
+    }
+}
+
+/// What `->` (or `->>` with `text`) answers for an element or member read on its own.
+fn item_value(text: &str, as_text: bool) -> Result<ast::Value, Error> {
+    let Some((_held, tree)) = item_tree(text)? else {
+        return Ok(ast::Value::Null);
+    };
+    Ok(if as_text {
+        crate::json::value_text_of(&tree).map_or(ast::Value::Null, ast::Value::Text)
+    } else {
+        ast::Value::Json(crate::json::to_text(&tree))
+    })
+}
+
+/// What an operator that needs only part of a document answers when the document's whole tree would
+/// take the statement past its share: it reads the document's outer elements or members one at a
+/// time ([`crate::json::items`]), each counted as it is read, and answers as when it reads the
+/// whole. `None` for an operator that needs the document whole.
+fn read_by_items(
+    op: ast::BinaryOp,
+    left: &ast::Value,
+    right: &ast::Value,
+) -> Option<Result<ast::Value, Error>> {
+    use ast::BinaryOp as Op;
+    let ast::Value::Json(doc) = left else {
+        return None;
+    };
+    Some(match (op, right) {
+        (Op::JsonGet | Op::JsonGetText, ast::Value::Text(key)) => {
+            let found = object_items(doc).and_then(|mut members| {
+                members.find(|(name, _)| {
+                    name.and_then(crate::json::key_text).as_deref() == Some(key.as_str())
+                })
+            });
+            found.map_or(Ok(ast::Value::Null), |(_, value)| {
+                item_value(value, op == Op::JsonGetText)
+            })
+        },
+        (Op::JsonGet | Op::JsonGetText, ast::Value::Int(index)) => {
+            let Some(len) = array_items(doc).map(Iterator::count) else {
+                return Some(Ok(ast::Value::Null));
+            };
+            let found = crate::json::index_among(*index, len)
+                .and_then(|at| array_items(doc).and_then(|mut elements| elements.nth(at)));
+            found.map_or(Ok(ast::Value::Null), |(_, value)| {
+                item_value(value, op == Op::JsonGetText)
+            })
+        },
+        (Op::JsonExists, ast::Value::Text(key)) => Ok(ast::Value::Bool(
+            crate::json::items(doc).is_some_and(|(outer, mut items)| match outer {
+                crate::json::Outer::Object => items.any(|(name, _)| {
+                    name.and_then(crate::json::key_text).as_deref() == Some(key.as_str())
+                }),
+                _ => items.any(|(_, value)| {
+                    value.starts_with('"')
+                        && crate::json::key_text(value).as_deref() == Some(key.as_str())
+                }),
+            }),
+        )),
+        (Op::JsonContains, ast::Value::Json(contained) | ast::Value::Text(contained)) => {
+            contains_by_items(doc, contained)
+        },
+        _ => return None,
+    })
+}
+
+/// `doc @> contained` read element by element (see [`read_by_items`]): the contained document is
+/// read whole, the container one element or member at a time.
+fn contains_by_items(doc: &str, contained: &str) -> Result<ast::Value, Error> {
+    use serde_json::Value as J;
+    let _held = hold_tree(crate::json::tree_size(contained))?;
+    let Some(wanted) = crate::json::parse(contained) else {
+        return Ok(ast::Value::Null);
+    };
+    let Some((outer, items)) = crate::json::items(doc) else {
+        return Ok(ast::Value::Null);
+    };
+    let found = match (outer, &wanted) {
+        (crate::json::Outer::Array, J::Array(wanted)) => {
+            let mut met = vec![false; wanted.len()];
+            let mut left = wanted.len();
+            for (_, element) in items {
+                if left == 0 {
+                    break;
+                }
+                let Some((_tree, element)) = item_tree(element)? else {
+                    return Ok(ast::Value::Null);
+                };
+                for (seen, want) in met.iter_mut().zip(wanted) {
+                    if !*seen && crate::json::value_contains_value(&element, want) {
+                        *seen = true;
+                        left -= 1;
+                    }
+                }
+            }
+            left == 0
+        },
+        (crate::json::Outer::Array, scalar) => {
+            let mut any = false;
+            for (_, element) in items {
+                let Some((_tree, element)) = item_tree(element)? else {
+                    return Ok(ast::Value::Null);
+                };
+                if crate::json::value_contains_value(&element, scalar) {
+                    any = true;
+                    break;
+                }
+            }
+            any
+        },
+        (crate::json::Outer::Object, J::Object(wanted)) => {
+            let mut met = 0usize;
+            for (name, value) in items {
+                let Some(name) = name.and_then(crate::json::key_text) else {
+                    return Ok(ast::Value::Null);
+                };
+                if let Some(want) = wanted.get(&name) {
+                    let Some((_tree, value)) = item_tree(value)? else {
+                        return Ok(ast::Value::Null);
+                    };
+                    if crate::json::value_contains_value(&value, want) {
+                        met += 1;
+                    }
+                }
+            }
+            met == wanted.len()
+        },
+        (crate::json::Outer::Object, _) => false,
+        (crate::json::Outer::Scalar, _) => return Ok(ast::Value::Null),
+    };
+    Ok(ast::Value::Bool(found))
+}
+
+/// What `jsonb_array_length` and `jsonb_typeof` answer for a document too large to read whole (see
+/// [`read_by_items`]); `None` for every other function.
+fn function_by_items(
+    func: ast::ScalarFunc,
+    vals: &[ast::Value],
+) -> Option<Result<ast::Value, Error>> {
+    let Some(ast::Value::Json(doc)) = vals.first() else {
+        return None;
+    };
+    match func {
+        ast::ScalarFunc::JsonArrayLength => Some(Ok(array_items(doc)
+            .map_or(ast::Value::Null, |elements| {
+                ast::Value::Int(i64::try_from(elements.count()).unwrap_or(i64::MAX))
+            }))),
+        ast::ScalarFunc::JsonTypeof => Some(Ok(match crate::json::items(doc) {
+            Some((crate::json::Outer::Array, _)) => ast::Value::Text("array".to_owned()),
+            Some((crate::json::Outer::Object, _)) => ast::Value::Text("object".to_owned()),
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
+/// The rows `jsonb_array_elements` (`as_text`: `jsonb_array_elements_text`) makes of a document too
+/// large to read whole, one element read at a time; none when it is not an array.
+pub(super) fn elements_by_items(doc: &str, as_text: bool) -> Result<Vec<ast::Value>, Error> {
+    use serde_json::Value as J;
+    let mut out = Vec::new();
+    for (_, element) in array_items(doc).into_iter().flatten() {
+        let Some((_tree, element)) = item_tree(element)? else {
+            return Ok(Vec::new());
+        };
+        out.push(if as_text {
+            match element {
+                J::Null => ast::Value::Null,
+                J::String(s) => ast::Value::Text(s),
+                other => ast::Value::Text(crate::json::to_text(&other)),
+            }
+        } else {
+            ast::Value::Json(crate::json::to_text(&element))
+        });
+    }
+    Ok(out)
+}
+
+/// The keys `jsonb_object_keys` makes of a document too large to read whole; none when it is not
+/// an object.
+pub(super) fn keys_by_items(doc: &str) -> Vec<ast::Value> {
+    let mut keys: Vec<String> = object_items(doc)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, _)| name.and_then(crate::json::key_text))
+        .collect();
+    keys.sort_by(|a, b| crate::jsonb::key_order(a, b));
+    keys.into_iter().map(ast::Value::Text).collect()
+}
+
+/// The members `jsonb_each` (`as_text`: `jsonb_each_text`) makes of a document too large to read
+/// whole, one value read at a time; `None` when it is not an object.
+pub(super) fn members_by_items(
+    doc: &str,
+    as_text: bool,
+) -> Result<Option<Vec<(ast::Value, ast::Value)>>, Error> {
+    use serde_json::Value as J;
+    let Some(members) = object_items(doc) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (name, value) in members {
+        let (Some(name), Some((_tree, value))) =
+            (name.and_then(crate::json::key_text), item_tree(value)?)
+        else {
+            return Ok(None);
+        };
+        let value = if as_text {
+            match value {
+                J::Null => ast::Value::Null,
+                J::String(s) => ast::Value::Text(s),
+                other => ast::Value::Text(crate::json::to_text(&other)),
+            }
+        } else {
+            ast::Value::Json(crate::json::to_text(&value))
+        };
+        out.push((name, value));
+    }
+    out.sort_by(|a, b| crate::jsonb::key_order(&a.0, &b.0));
+    Ok(Some(
+        out.into_iter()
+            .map(|(k, v)| (ast::Value::Text(k), v))
+            .collect(),
+    ))
+}
+
 /// Append the canonical JSON text of `value` to `out`, counting the tree it is read into while it
 /// is written ([`crate::json::value_tree_size`]): a document is built one value at a time, so
 /// only one of them is read into a tree at once.
@@ -988,7 +1234,10 @@ fn eval_scalar_function(
         }
         vals.push(v);
     }
-    let _trees = documents_read(func, &vals)?;
+    let _trees = match documents_read(func, &vals) {
+        Ok(held) => held,
+        Err(refused) => return function_by_items(func, &vals).unwrap_or(Err(refused)),
+    };
     Ok(match (func, vals.as_slice()) {
         (F::Length, [Text(s)]) => Int(char_len(s)),
         // Over a BIT string, LENGTH and BIT_LENGTH are the bit count; OCTET_LENGTH is the byte count.
@@ -6535,21 +6784,32 @@ fn apply_binary(
         Op::JsonContains | Op::JsonContainedBy => {
             reject_multidim_operand(left, right, "array containment `@>`/`<@`")?;
             // Two documents are both read whole, asked for together; arrays are compared as they
-            // are.
-            let _trees = hold_tree(document_tree(Some(left)).and(document_tree(Some(right))))?;
-            Ok(containment_op(op, left, right))
+            // are. A container too large to read whole is read element by element.
+            match hold_tree(document_tree(Some(left)).and(document_tree(Some(right)))) {
+                Ok(_trees) => Ok(containment_op(op, left, right)),
+                Err(refused) => {
+                    let (container, contained) = if op == Op::JsonContains {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    read_by_items(Op::JsonContains, container, contained).unwrap_or(Err(refused))
+                },
+            }
         },
         Op::JsonGet | Op::JsonGetText | Op::JsonGetPath | Op::JsonGetPathText => {
-            let _tree = hold_document(Some(left))?;
-            Ok(json_op(op, left, right))
+            match hold_document(Some(left)) {
+                Ok(_tree) => Ok(json_op(op, left, right)),
+                Err(refused) => read_by_items(op, left, right).unwrap_or(Err(refused)),
+            }
         },
         Op::JsonDeletePath => {
             let _tree = hold_document(Some(left))?;
             json_delete_path_op(left, right)
         },
-        Op::JsonExists | Op::JsonExistsAny | Op::JsonExistsAll => {
-            let _tree = hold_document(Some(left))?;
-            Ok(json_exists_op(op, left, right))
+        Op::JsonExists | Op::JsonExistsAny | Op::JsonExistsAll => match hold_document(Some(left)) {
+            Ok(_tree) => Ok(json_exists_op(op, left, right)),
+            Err(refused) => read_by_items(op, left, right).unwrap_or(Err(refused)),
         },
         Op::VectorDistance => {
             vector_distance_op("<=>", crate::vector::cosine_distance, left, right)
@@ -9134,6 +9394,146 @@ mod tests {
         let tree = crate::json::tree_size(&numbers);
         assert!(tree.bytes >= 100_000 * 64, "{tree:?}");
         assert_eq!(tree.members, 100_000);
+    }
+
+    /// A document read element by element, as the readers that need only part of it do once its whole
+    /// tree would pass the statement's share, answers exactly as the same reader over the whole.
+    #[test]
+    fn a_document_read_by_items_answers_as_read_whole() {
+        let docs: Vec<String> = [
+            r#"[{"a":1,"b":2},{"a":3,"b":[4,5]},{"a":"x,y]}","c":null},7,"s\"t",true,null,[],{}]"#,
+            r#"{"a":1,"bb":{"x":[1,2,{"y":"]"}]},"c":"q\\\"","dd":null,"e":[1,"two",3.5],"":0}"#,
+            r"[1,2,3,4]",
+            r"[]",
+            r"{}",
+            r#"[[1,[2]],[[3]],"[4]",{"k":"v"}]"#,
+            r#"{"k":"v","k2":{"k":"v"},"n":-1.25e2}"#,
+            "\"scalar\"",
+            "42",
+        ]
+        .iter()
+        .map(|d| crate::json::canonicalize(d).unwrap())
+        .collect();
+        let keys = [
+            "a", "bb", "c", "dd", "e", "", "k", "k2", "n", "missing", "x,y]}", "two", "v",
+        ];
+        let indexes = [0, 1, 2, 3, 7, 8, 9, 100, -1, -2, -9, -10];
+        let contained: Vec<String> = [
+            r#"[{"a":1}]"#,
+            r#"[{"b":[4]}]"#,
+            r"[7,true]",
+            r"[[]]",
+            r#"{"a":1}"#,
+            r#"{"bb":{"x":[1]}}"#,
+            r#"{"e":["two"]}"#,
+            r#"{"missing":1}"#,
+            r"7",
+            r#""s\"t""#,
+            r"[]",
+            r"{}",
+            r"[1,4]",
+            r"[[1]]",
+            r#"{"k2":{"k":"v"}}"#,
+        ]
+        .iter()
+        .map(|d| crate::json::canonicalize(d).unwrap())
+        .collect();
+        for doc in &docs {
+            answers_alike(doc, &keys, &indexes, &contained);
+        }
+    }
+
+    /// Every reader of `doc` read by items answers as when it reads the whole.
+    fn answers_alike(doc: &str, keys: &[&str], indexes: &[i64], contained: &[String]) {
+        use super::{
+            contains_by_items, elements_by_items, function_by_items, json_op, keys_by_items,
+            members_by_items, read_by_items,
+        };
+        let json = Value::Json(doc.to_owned());
+        for op in [BinaryOp::JsonGet, BinaryOp::JsonGetText] {
+            for &key in keys {
+                let right = Value::Text(key.to_owned());
+                if let Some(read) = read_by_items(op, &json, &right) {
+                    assert_eq!(
+                        read.unwrap(),
+                        json_op(op, &json, &right),
+                        "{doc} {op:?} {key}"
+                    );
+                }
+            }
+            for &index in indexes {
+                let right = Value::Int(index);
+                if let Some(read) = read_by_items(op, &json, &right) {
+                    assert_eq!(
+                        read.unwrap(),
+                        json_op(op, &json, &right),
+                        "{doc} {op:?} {index}"
+                    );
+                }
+            }
+        }
+        for &key in keys {
+            let right = Value::Text(key.to_owned());
+            if let Some(read) = read_by_items(BinaryOp::JsonExists, &json, &right) {
+                assert_eq!(
+                    read.unwrap(),
+                    Value::Bool(crate::json::has_key(doc, key)),
+                    "{doc} ? {key}"
+                );
+            }
+        }
+        for want in contained {
+            let read = contains_by_items(doc, want).unwrap();
+            let whole = crate::json::contains(doc, want).map_or(Value::Null, Value::Bool);
+            if crate::json::items(doc).is_some() {
+                assert_eq!(read, whole, "{doc} @> {want}");
+            }
+        }
+        for func in [ScalarFunc::JsonArrayLength, ScalarFunc::JsonTypeof] {
+            if let Some(read) = function_by_items(func, std::slice::from_ref(&json)) {
+                let whole = if func == ScalarFunc::JsonArrayLength {
+                    crate::json::array_length(doc).map_or(Value::Null, Value::Int)
+                } else {
+                    crate::json::type_name(doc).map_or(Value::Null, |t| Value::Text(t.to_owned()))
+                };
+                assert_eq!(read.unwrap(), whole, "{doc} {func:?}");
+            }
+        }
+        let elements = crate::json::array_elements(doc).unwrap_or_default();
+        assert_eq!(
+            elements_by_items(doc, false).unwrap(),
+            elements.into_iter().map(Value::Json).collect::<Vec<_>>(),
+            "{doc}"
+        );
+        let texts = crate::json::array_elements_text(doc).unwrap_or_default();
+        assert_eq!(
+            elements_by_items(doc, true).unwrap(),
+            texts
+                .into_iter()
+                .map(|t| t.map_or(Value::Null, Value::Text))
+                .collect::<Vec<_>>(),
+            "{doc}"
+        );
+        let keys_whole = crate::json::object_keys(doc).unwrap_or_default();
+        assert_eq!(
+            keys_by_items(doc),
+            keys_whole.into_iter().map(Value::Text).collect::<Vec<_>>(),
+            "{doc}"
+        );
+        let each = crate::json::each(doc).map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::Text(k), Value::Json(v)))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(members_by_items(doc, false).unwrap(), each, "{doc}");
+        let each_text = crate::json::each_text(doc).map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::Text(k), v.map_or(Value::Null, Value::Text)))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(members_by_items(doc, true).unwrap(), each_text, "{doc}");
     }
 
     /// `array_cat` reads a NULL operand as an empty array: the other array is the result.

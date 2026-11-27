@@ -3565,8 +3565,17 @@ fn eval_set_returning_pairs(
         message: format!("cannot call {}() on a non-object", func.name()),
         sqlstate: "22023", // invalid_parameter_value
     };
-    // The document is read whole into a tree while its members are walked.
-    let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+    // The document is read whole into a tree while its members are walked; one too large for that is
+    // read one member at a time.
+    let _tree = match eval::hold_tree(crate::json::tree_size(&doc)) {
+        Ok(held) => held,
+        Err(refused) => {
+            if !matches!(func, Srf::JsonEach | Srf::JsonEachText) {
+                return Err(refused);
+            }
+            return eval::members_by_items(&doc, func == Srf::JsonEachText)?.ok_or_else(refuse);
+        },
+    };
     match func {
         Srf::JsonEach => Ok(crate::json::each(&doc)
             .ok_or_else(refuse)?
@@ -3652,7 +3661,10 @@ fn eval_set_returning(
         // JSON_ARRAY_ELEMENTS(json) → each element as JSON; a NULL/non-array yields no rows.
         Srf::JsonArrayElements => Ok(match first {
             ast::Value::Json(doc) => {
-                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
+                    // One element at a time when the whole would pass the statement's share.
+                    return eval::elements_by_items(&doc, false);
+                };
                 crate::json::array_elements(&doc)
                     .unwrap_or_default()
                     .into_iter()
@@ -3664,7 +3676,10 @@ fn eval_set_returning(
         // JSONB_OBJECT_KEYS(json) → each top-level key as TEXT; a NULL/non-object yields no rows.
         Srf::JsonObjectKeys => Ok(match first {
             ast::Value::Json(doc) => {
-                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
+                    // One element at a time when the whole would pass the statement's share.
+                    return Ok(eval::keys_by_items(&doc));
+                };
                 crate::json::object_keys(&doc)
                     .unwrap_or_default()
                     .into_iter()
@@ -3677,7 +3692,10 @@ fn eval_set_returning(
         // NULL/non-array document yields no rows.
         Srf::JsonArrayElementsText => Ok(match first {
             ast::Value::Json(doc) => {
-                let _tree = eval::hold_tree(crate::json::tree_size(&doc))?;
+                let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
+                    // One element at a time when the whole would pass the statement's share.
+                    return eval::elements_by_items(&doc, true);
+                };
                 crate::json::array_elements_text(&doc)
                     .unwrap_or_default()
                     .into_iter()
