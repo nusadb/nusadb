@@ -295,7 +295,10 @@ times its text): by `||`, by the JSON builders, `to_json`, `row_to_json` and the
 `jsonb_set` and `jsonb_insert`, by the operators and functions that read a document, by a cast of
 text to JSON. Its tree is counted against the share of large values below while it is held, at its
 size found from the text before it is read, and a document whose tree would take the statement past
-the share is refused with `53200`. The builders and aggregates write their document one value at a
+the share is refused with `53200`, except by the readers that need only part of it: `->` and `->>`
+by key or index, `?` with one key, `@>` and `<@`, `jsonb_array_length`, `jsonb_typeof`,
+`jsonb_array_elements`, `jsonb_each` and `jsonb_object_keys` (and their `_text` forms) read such a
+document one outer element or member at a time, each counted as it is read. The builders and aggregates write their document one value at a
 time, so they hold the tree of one value at once. To make a larger value, raise the budget, which the
 limit is a quarter of: `--mem-budget`, or the memory limit of the container it is derived from.
 
