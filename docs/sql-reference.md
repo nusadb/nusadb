@@ -2868,7 +2868,8 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 `nusadb_triggers (name, table, timing, events, for_each, when, action, enabled, schema)`,
 `nusadb_policies (table, name, command, roles, using, check, permissive, schema)`,
 `nusadb_procedures (name, param_count, out_params, body)`, `nusadb_functions (name, param_count,
-param_names, body, language, return_type)`, `nusadb_matviews (name, def)`,
+param_names, body, language, return_type)`, `nusadb_matviews (name, def, schema)` (`schema` is
+`public` for every materialized view, the schema they all live in),
 `nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
 `nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
 `information_schema`. The `nusadb_` prefix is reserved for any other role in the names of tables,

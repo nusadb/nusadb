@@ -1,6 +1,7 @@
 //! What `information_schema` says of materialized views, plain views and vector columns: a
-//! materialized view is listed in `information_schema.tables` as `MATERIALIZED VIEW`, and a vector
-//! column reports its dimension as its declared length.
+//! materialized view is listed in `information_schema.tables` as `MATERIALIZED VIEW`, a vector
+//! column reports its dimension as its declared length, and `nusadb_matviews` names each
+//! materialized view's schema.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,7 +13,7 @@
 
 mod wire_session;
 
-use wire_session::{Conn, Db, ok, one};
+use wire_session::{Conn, DENIED, Db, ok, one, refused};
 
 async fn setup(root: &mut Conn) {
     ok(
@@ -85,4 +86,66 @@ async fn a_vector_columns_dimension_is_its_declared_length() {
         one(root, reflect).await,
         "vt.id:integer:-:-,vt.emb:vector:4:-,vt.name:character varying:7:-"
     );
+}
+
+/// `nusadb_matviews` has a `schema` column, `public` for every materialized view, the schema they
+/// all live in; the catalog's stored rows keep their two columns.
+#[tokio::test]
+async fn the_materialized_view_catalog_names_each_views_schema() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    // Never written to: not there, as before.
+    refused(root, "SELECT * FROM nusadb_matviews", "42P01").await;
+    setup(root).await;
+    ok(root, "CREATE MATERIALIZED VIEW mv_two AS SELECT 2 AS a").await;
+    let rows = ok(root, "SELECT * FROM nusadb_matviews ORDER BY name").await;
+    let got: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{}|{}|{}",
+                r[0].as_deref().unwrap(),
+                r[1].as_deref().unwrap().starts_with("SELECT "),
+                r[2].as_deref().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(got, ["mv_c|true|public", "mv_two|true|public"]);
+    for sql in [
+        "SELECT schema, name FROM public.nusadb_matviews WHERE name = 'mv_two'",
+        "SELECT m.schema, m.name FROM nusadb_matviews AS m WHERE m.name = 'mv_two'",
+        "SELECT m.schema, m.name FROM (VALUES (1)) AS v(x) JOIN nusadb_matviews m ON m.name = 'mv_two'",
+        "WITH x AS (SELECT schema, name FROM nusadb_matviews) SELECT * FROM x WHERE name = 'mv_two'",
+        "SELECT schema, name FROM (SELECT * FROM nusadb_matviews) q WHERE name = 'mv_two'",
+    ] {
+        let rows = ok(root, sql).await;
+        assert_eq!(rows.len(), 1, "`{sql}`");
+        let pair: Vec<&str> = rows[0].iter().map(|v| v.as_deref().unwrap()).collect();
+        assert_eq!(pair, ["public", "mv_two"], "`{sql}`");
+    }
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM nusadb_matviews WHERE name IN (SELECT name FROM \
+             nusadb_matviews WHERE schema = 'public')"
+        )
+        .await,
+        "2"
+    );
+    // A source of UPDATE ... FROM reads it the same way.
+    ok(
+        root,
+        "UPDATE c SET name = m.schema FROM nusadb_matviews m WHERE m.name = 'mv_two'",
+    )
+    .await;
+    // Only a superuser reads it, as any nusadb_* catalog.
+    refused(&mut db.alice, "SELECT * FROM nusadb_matviews", DENIED).await;
+    refused(
+        &mut db.alice,
+        "SELECT schema FROM public.nusadb_matviews",
+        DENIED,
+    )
+    .await;
+    // No other schema holds it.
+    refused(root, "SELECT * FROM app.nusadb_matviews", "42P01").await;
 }

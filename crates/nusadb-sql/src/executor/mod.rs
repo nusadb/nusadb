@@ -4575,7 +4575,7 @@ fn format_op_step(
 
 /// Engine-scoped system catalog of materialized views' defining SQL, so `REFRESH` can recompute
 /// them. A two-text-column table (`name`, `def`) created lazily — no treaty change.
-const MATVIEW_CATALOG: &str = "nusadb_matviews";
+pub(crate) const MATVIEW_CATALOG: &str = "nusadb_matviews";
 
 /// Engine-scoped system catalog of non-materialized views' defining SQL, inlined by the analyzer on
 /// read. Same shape as [`MATVIEW_CATALOG`].
