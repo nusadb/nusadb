@@ -2974,47 +2974,45 @@ fn recognize_reset(sql: &str) -> Option<Result<ast::Statement, Error>> {
     })))
 }
 
-/// Recognize `REFRESH MATERIALIZED VIEW <name>`. sqlparser 0.51 has no `REFRESH` keyword, so
-/// parse the fixed shape ourselves. Case-insensitive; tolerant of whitespace and a trailing `;`. The
-/// view name is folded like any identifier (unquoted → lowercase, `"quoted"` preserved) so it
-/// matches the backing table created by `CREATE MATERIALIZED VIEW`.
+/// Recognize `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <name> [WITH [NO] DATA]`, which the generic
+/// parser does not take. The name is read by the generic tokenizer, so it may be schema-qualified
+/// and either part quoted (`public."mv"`), folded like any identifier. `WITH DATA` is the default
+/// and accepted; `CONCURRENTLY` and `WITH NO DATA` are refused as unsupported. Any other statement
+/// falls through (`None`).
 fn recognize_refresh(sql: &str) -> Option<Result<ast::Statement, Error>> {
     let trimmed = sql.trim();
-    if !trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("refresh"))
-    {
-        return None;
+    let first = trimmed
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .next()?;
+    if !first.eq_ignore_ascii_case("refresh") {
+        return None; // e.g. an identifier merely starting with "refresh"
     }
-    let mut words = trimmed.trim_end_matches(';').split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("refresh") {
-        return None; // an identifier merely starting with "refresh"
-    }
-    match (words.next(), words.next()) {
-        (Some(m), Some(v))
-            if m.eq_ignore_ascii_case("materialized") && v.eq_ignore_ascii_case("view") => {},
-        _ => {
-            return Some(unsupported(
-                "REFRESH must be `REFRESH MATERIALIZED VIEW <name>`",
-            ));
-        },
-    }
-    let Some(raw) = words.next() else {
-        return Some(unsupported(
-            "REFRESH MATERIALIZED VIEW requires a view name",
-        ));
-    };
-    if words.next().is_some() {
-        return Some(unsupported(
-            "REFRESH MATERIALIZED VIEW takes a single view name",
-        ));
-    }
-    let name = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        raw[1..raw.len() - 1].to_owned()
-    } else {
-        raw.to_ascii_lowercase()
-    };
-    Some(Ok(ast::Statement::RefreshMaterializedView(name)))
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let parsed = (|| {
+        let mut parser = Parser::new(&dialect)
+            .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+            .try_with_sql(trimmed)
+            .map_err(syntax)?;
+        parser.expect_keyword(Keyword::REFRESH).map_err(syntax)?;
+        if !parser.parse_keywords(&[Keyword::MATERIALIZED, Keyword::VIEW]) {
+            return unsupported("REFRESH must be `REFRESH MATERIALIZED VIEW <name>`");
+        }
+        if parser.parse_keyword(Keyword::CONCURRENTLY) {
+            return unsupported("REFRESH MATERIALIZED VIEW CONCURRENTLY");
+        }
+        let object = parser.parse_object_name(false).map_err(syntax)?;
+        if parser.parse_keyword(Keyword::WITH) {
+            if parser.parse_keywords(&[Keyword::NO, Keyword::DATA]) {
+                return unsupported("REFRESH MATERIALIZED VIEW ... WITH NO DATA");
+            }
+            parser.expect_keyword(Keyword::DATA).map_err(syntax)?;
+        }
+        expect_statement_end(&mut parser)?;
+        let (schema, name) = table_ref_name(&object)?;
+        Ok(ast::Statement::RefreshMaterializedView { schema, name })
+    })();
+    Some(parsed)
 }
 
 /// Recognize `ALTER MATERIALIZED VIEW [IF EXISTS] <name> RENAME TO <new>`, which the generic parser
@@ -3058,10 +3056,12 @@ fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> 
     Some(parsed)
 }
 
-/// Recognize `DROP MATERIALIZED VIEW [IF EXISTS] <name>` — sqlparser 0.51 has no `MATERIALIZED`
-/// object kind, so it rejects this spelling after `DROP`. A materialized view's backing store is an
-/// ordinary table, so this routes to the same [`ast::DropView`] the generic `DROP VIEW` produces.
-/// Returns `None` for any other statement (including plain `DROP VIEW`) so it falls through.
+/// Recognize `DROP MATERIALIZED VIEW [IF EXISTS] <name> [, ...] [CASCADE | RESTRICT]`; sqlparser
+/// 0.51 has no `MATERIALIZED` object kind, so it rejects this spelling after `DROP`. A materialized
+/// view's backing store is an ordinary table, so this routes to the same [`ast::DropView`] the
+/// generic `DROP VIEW` produces; a list of names becomes an [`ast::Statement::Batch`] of drops, one
+/// per name in order, as `DROP VIEW a, b` does. Returns `None` for any other statement (including
+/// plain `DROP VIEW`) so it falls through.
 fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
     let trimmed = sql.trim();
     let mut words = trimmed.trim_end_matches(';').split_whitespace();
@@ -3093,23 +3093,31 @@ fn recognize_drop_matview(sql: &str) -> Option<Result<ast::Statement, Error>> {
             .expect_keywords(&[Keyword::DROP, Keyword::MATERIALIZED, Keyword::VIEW])
             .map_err(syntax)?;
         let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-        let object = parser.parse_object_name(false).map_err(syntax)?;
-        if parser.consume_token(&Token::Comma) {
-            return unsupported("DROP MATERIALIZED VIEW requires a single view name");
-        }
+        let objects = parser
+            .parse_comma_separated(|p| p.parse_object_name(false))
+            .map_err(syntax)?;
         let cascade = parser.parse_keyword(Keyword::CASCADE);
         if !cascade {
             let _ = parser.parse_keyword(Keyword::RESTRICT);
         }
         expect_statement_end(&mut parser)?;
-        let (schema, name) = table_ref_name(&object)?;
-        Ok(ast::Statement::DropView(ast::DropView {
-            schema,
-            name,
-            if_exists,
-            materialized: true,
-            cascade,
-        }))
+        let mut drops = objects
+            .iter()
+            .map(|object| {
+                let (schema, name) = table_ref_name(object)?;
+                Ok(ast::Statement::DropView(ast::DropView {
+                    schema,
+                    name,
+                    if_exists,
+                    materialized: true,
+                    cascade,
+                }))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(match drops.len() {
+            1 => drops.remove(0),
+            _ => ast::Statement::Batch(drops),
+        })
     })();
     Some(parsed)
 }

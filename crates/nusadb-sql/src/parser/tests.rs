@@ -1287,6 +1287,99 @@ fn drop_view_plain_and_if_exists() {
     assert!(d.if_exists);
 }
 
+/// `REFRESH MATERIALIZED VIEW` reads its name like any other statement does: a qualifier, quoted
+/// parts and a trailing `WITH DATA` are accepted, and the forms it cannot run are refused.
+#[test]
+fn refresh_materialized_view_reads_a_qualified_name() {
+    let refreshed = |sql: &str| match ok(sql) {
+        ast::Statement::RefreshMaterializedView { schema, name } => (schema, name),
+        other => panic!("expected RefreshMaterializedView for {sql:?}, got {other:?}"),
+    };
+    let public = Some("public".to_owned());
+    assert_eq!(
+        refreshed("REFRESH MATERIALIZED VIEW mv"),
+        (None, "mv".to_owned())
+    );
+    assert_eq!(
+        refreshed("refresh materialized view MV;"),
+        (None, "mv".to_owned())
+    );
+    assert_eq!(
+        refreshed("REFRESH MATERIALIZED VIEW public.mv"),
+        (public.clone(), "mv".to_owned())
+    );
+    assert_eq!(
+        refreshed("REFRESH MATERIALIZED VIEW \"public\".\"Mv\""),
+        (public.clone(), "Mv".to_owned())
+    );
+    assert_eq!(
+        refreshed("REFRESH MATERIALIZED VIEW PUBLIC.MV WITH DATA"),
+        (public, "mv".to_owned())
+    );
+    assert_eq!(
+        refreshed("REFRESH MATERIALIZED VIEW \"a.b\""),
+        (None, "a.b".to_owned())
+    );
+    for sql in [
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+        "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+        "REFRESH TABLE mv",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Unsupported(_))),
+            "{sql:?} should be refused as unsupported"
+        );
+    }
+    for sql in [
+        "REFRESH MATERIALIZED VIEW",
+        "REFRESH MATERIALIZED VIEW a b",
+        "REFRESH MATERIALIZED VIEW a, b",
+        "REFRESH MATERIALIZED VIEW a WITH",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax(_))),
+            "{sql:?} should be a syntax error, got {:?}",
+            parse(sql)
+        );
+    }
+}
+
+/// `DROP MATERIALIZED VIEW` takes a list of names, each read as one name, and runs one drop per
+/// name in order.
+#[test]
+fn drop_materialized_view_takes_a_list() {
+    let ast::Statement::Batch(drops) =
+        ok("DROP MATERIALIZED VIEW IF EXISTS a, public.\"B\", s.c CASCADE")
+    else {
+        panic!("expected a batch of drops");
+    };
+    let names: Vec<(Option<String>, String, bool, bool, bool)> = drops
+        .into_iter()
+        .map(|d| match d {
+            ast::Statement::DropView(d) => {
+                (d.schema, d.name, d.if_exists, d.materialized, d.cascade)
+            },
+            other => panic!("expected DropView, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (None, "a".to_owned(), true, true, true),
+            (Some("public".to_owned()), "B".to_owned(), true, true, true),
+            (Some("s".to_owned()), "c".to_owned(), true, true, true),
+        ]
+    );
+    let ast::Statement::DropView(d) = ok("DROP MATERIALIZED VIEW public.a RESTRICT") else {
+        panic!("expected a single DropView");
+    };
+    assert_eq!(
+        (d.schema.as_deref(), d.name.as_str()),
+        (Some("public"), "a")
+    );
+    assert!(d.materialized && !d.cascade);
+}
+
 // --- CREATE / DROP SCHEMA ---------------------------------------------
 
 #[test]

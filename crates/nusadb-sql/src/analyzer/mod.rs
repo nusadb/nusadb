@@ -1069,11 +1069,12 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             if_exists: df.if_exists,
         })),
         // REFRESH MATERIALIZED VIEW: recompute the named view at execution.
-        ast::Statement::RefreshMaterializedView(name) => {
+        ast::Statement::RefreshMaterializedView { schema, name } => {
             // Belt-and-suspenders: a `nusadb_*` name can never be a matview (creation is guarded),
             // so refuse here too rather than rely on the executor's not-a-matview rejection.
             enforce_system_catalog(&name, catalog)?;
-            Ok(LogicalPlan::RefreshMaterializedView(name))
+            refreshed_view_key(schema.as_deref(), &name, catalog)
+                .map(LogicalPlan::RefreshMaterializedView)
         },
         // CREATE/DROP POLICY: validate the policy against its table, then persist it.
         ast::Statement::Grant(g) => dcl::analyze_grant(g, catalog).map(LogicalPlan::Grant),
@@ -2522,6 +2523,39 @@ fn lookup_table_ref(
         });
     }
     Ok(found)
+}
+
+/// The catalog key of the materialized view `REFRESH MATERIALIZED VIEW [schema.]name` names.
+///
+/// The name resolves as a `SELECT` resolves it: an explicit qualifier names that schema, and a bare
+/// name the session's temporary table of that name, else the first schema of the search path
+/// holding one, else a plain view. A materialized view lives in the default schema and is keyed by
+/// its bare name, so the relation found there is handed on by that name, and the executor tells a
+/// materialized view from a plain table. A relation found in any other schema is not a materialized
+/// view (`42809`), and a name that resolves to nothing is `42P01`.
+fn refreshed_view_key(
+    schema: Option<&str>,
+    name: &str,
+    catalog: &dyn Catalog,
+) -> Result<String, Error> {
+    let not_matview = |shown: &str| {
+        Error::WrongObjectType(format!(
+            "`{shown}` is not a materialized view (no stored definition to refresh)"
+        ))
+    };
+    if let Some(table) = lookup_table_ref(schema, name, catalog)? {
+        return if table.schema == nusadb_core::PUBLIC_SCHEMA {
+            Ok(table.name)
+        } else {
+            Err(not_matview(&qualified_display(&table.schema, &table.name)))
+        };
+    }
+    if select::view_lookup_key(schema, name, catalog)?.is_some() {
+        return Err(not_matview(&qualified_display_opt(schema, name)));
+    }
+    Err(Error::TableNotFound {
+        name: qualified_display_opt(schema, name),
+    })
 }
 
 /// [`lookup_table_ref`] without noting the table for [`resolving_tables`].

@@ -293,9 +293,14 @@ pub enum Statement {
     CreateFunction(CreateFunction),
     /// `DROP FUNCTION [IF EXISTS] name`. Custom-parsed.
     DropFunction(DropFunction),
-    /// `REFRESH MATERIALIZED VIEW name` — recompute the view's stored rows. Recognized by a
-    /// custom parser pass (sqlparser has no `REFRESH` keyword).
-    RefreshMaterializedView(String),
+    /// `REFRESH MATERIALIZED VIEW [schema.]name`: recompute the view's stored rows. Recognized by
+    /// a custom parser pass (sqlparser has no `REFRESH` statement).
+    RefreshMaterializedView {
+        /// The explicit schema qualifier, if any; `None` resolves through the search path.
+        schema: Option<String>,
+        /// The view name, folded.
+        name: String,
+    },
     /// `CREATE POLICY ...` — a row-level-security policy. Recognized by a custom parser pass
     /// (sqlparser 0.51 does not model RLS policies).
     CreatePolicy(CreatePolicy),

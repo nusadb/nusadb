@@ -1445,7 +1445,7 @@ DROP VIEW big_orders;
 
 CREATE MATERIALIZED VIEW daily AS
   SELECT date_trunc('day', placed) AS d, count(*) AS n FROM orders GROUP BY 1;
-REFRESH MATERIALIZED VIEW daily;
+REFRESH MATERIALIZED VIEW public.daily;
 ALTER MATERIALIZED VIEW daily RENAME TO daily_orders;
 -- DROP TABLE orders is now refused (2BP01); DROP TABLE orders CASCADE drops daily_orders too
 
@@ -1563,6 +1563,16 @@ not. A view created by an earlier release is judged by what it reads under the d
 A materialized view holds the result of its last `REFRESH`. Incremental maintenance is opt-in with
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
+
+A materialized view lives in the default schema: `CREATE MATERIALIZED VIEW` takes no other
+qualifier (`0A000`). `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` take its name bare or
+as `public.name`, either part quoted. A bare name resolves as it does in a `SELECT`: the session's
+temporary table of that name, else the first schema of the `search_path` holding a relation of the
+name. A name that resolves to a table or a plain view is refused with `42809`, and one that
+resolves to nothing with `42P01`. `REFRESH` accepts `WITH DATA`, which is what it does anyway;
+`CONCURRENTLY` and `WITH NO DATA` are refused (`0A000`). `DROP MATERIALIZED VIEW [IF EXISTS] a, b
+[CASCADE | RESTRICT]` drops the views in order in one transaction; without `IF EXISTS` a missing
+name refuses the whole statement and nothing is dropped.
 
 A materialized view reads the tables and views its body named when it was created, directly or
 through a view, which are recorded with the view: a table (another materialized view included) by
@@ -3665,7 +3675,9 @@ Recognised and refused with `0A000` and a clear message rather than half-impleme
 - full-text configurations other than `simple`, `english`, and `indonesian`, and full-text prefix matching;
 - `IGNORE NULLS` / `RESPECT NULLS` on window functions;
 - a `DEFAULT` or `COLLATE` on a domain;
-- `LANGUAGE` other than `SQL` for functions and procedures.
+- `LANGUAGE` other than `SQL` for functions and procedures;
+- a materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW ... CONCURRENTLY`
+  or `... WITH NO DATA`.
 
 A statement runs on a stack of its own size (16 MiB unless the server is started with
 `--statement-stack-size`). Everything a statement nests or recurses through counts against it
