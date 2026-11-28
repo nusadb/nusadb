@@ -1,5 +1,6 @@
 //! What `information_schema` says of materialized views, plain views and vector columns: a
-//! materialized view is listed in `information_schema.tables` as `MATERIALIZED VIEW`.
+//! materialized view is listed in `information_schema.tables` as `MATERIALIZED VIEW`, and a vector
+//! column reports its dimension as its declared length.
 
 #![allow(
     clippy::unwrap_used,
@@ -62,5 +63,26 @@ async fn a_materialized_view_is_listed_as_one() {
         )
         .await,
         "BASE TABLE"
+    );
+}
+
+/// A `VECTOR(n)` column reports `vector` and its dimension in `character_maximum_length`, the
+/// length a type is declared with.
+#[tokio::test]
+async fn a_vector_columns_dimension_is_its_declared_length() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(
+        root,
+        "CREATE TABLE vt (id INT, emb VECTOR(4), name VARCHAR(7))",
+    )
+    .await;
+    let reflect = "SELECT string_agg(table_name || '.' || column_name || ':' || data_type || ':' \
+                   || coalesce(CAST(character_maximum_length AS TEXT), '-') || ':' || \
+                   coalesce(CAST(numeric_precision AS TEXT), '-'), ',' ORDER BY table_name, \
+                   ordinal_position) FROM information_schema.columns WHERE table_name = 'vt'";
+    assert_eq!(
+        one(root, reflect).await,
+        "vt.id:integer:-:-,vt.emb:vector:4:-,vt.name:character varying:7:-"
     );
 }

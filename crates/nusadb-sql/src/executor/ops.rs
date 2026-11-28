@@ -4562,10 +4562,18 @@ pub(crate) const fn info_schema_data_type(ty: ColumnType) -> &'static str {
     }
 }
 
-/// `character_maximum_length` for a `VARCHAR(n)` / `CHAR(n)` column; `None` for every other type.
+/// `character_maximum_length`: the declared length of a `VARCHAR(n)` / `CHAR(n)` column, and the
+/// dimension of a `VECTOR(n)` one; `None` for every other type.
+///
+/// A vector's dimension is the count of its components, the length the type is declared with, as
+/// a string's length is the count of its characters; this column is the standard's place for the
+/// declared length of a type with one (a bit string's count of bits too). `numeric_precision`
+/// would read as a number's digits, so tools that show `(precision, scale)` would show a vector as
+/// a number.
 const fn char_max_length(ty: ColumnType) -> Option<u32> {
     match ty {
         ColumnType::VarChar(n) | ColumnType::Char(n) => Some(n),
+        ColumnType::Vector(n) if n > 0 => Some(n),
         _ => None,
     }
 }
