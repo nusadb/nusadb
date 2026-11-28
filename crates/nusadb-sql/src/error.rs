@@ -773,6 +773,7 @@ impl Error {
 fn invalid_value_message(ty: ColumnType, value: &str) -> String {
     match ty {
         ColumnType::Numeric { .. } => format!("invalid input syntax for type numeric: {value:?}"),
+        ColumnType::Vector(_) => format!("invalid input syntax for type vector: {value:?}"),
         _ => format!("invalid {ty:?} value: {value:?}"),
     }
 }

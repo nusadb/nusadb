@@ -426,6 +426,16 @@ created on, in its schema: a table of the same name elsewhere, a temporary one i
 use it, and dropping that table leaves it in place. The graph of an index on a permanent table is
 saved so a restart loads it; on a temporary table it stays in memory only, like the table's rows.
 
+The functions `l2_distance`, `cosine_distance`, `inner_product` and `l1_distance` compute the same
+distances (`inner_product` the dot product itself), and `vector_dims` and `vector_norm` take one
+vector. A quoted literal stands for a vector wherever one goes, as `'[1,0,0]'` does in the example:
+beside a vector of a declared dimension it takes that dimension, and anywhere else, or cast to
+`vector` without one (`'[1,0,0]'::vector`), the dimension it spells. A literal of another dimension
+than the vector it meets is refused with `22P02` naming both (`expected 3 dimensions, not 2`), one
+that does not read as a vector with `22P02` (`invalid input syntax for type vector`), and two
+vectors of declared, different dimensions with `42804`. A `NULL` argument makes the distance
+`NULL`.
+
 ### Enumerated and composite types
 
 ```sql

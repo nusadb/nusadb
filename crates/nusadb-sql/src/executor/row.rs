@@ -835,14 +835,20 @@ fn parse_one_array_element(chars: &mut std::iter::Peekable<std::str::Chars>) -> 
     }
 }
 
+/// The error for a vector of `got` components given where a `VECTOR(dim)` goes: an invalid value
+/// (`22P02`) that names both dimensions.
+pub(crate) fn vector_dimension_mismatch(dim: u32, got: usize) -> Error {
+    Error::Coded {
+        message: format!("expected {dim} dimensions, not {got}"),
+        sqlstate: "22P02",
+    }
+}
+
 /// Encode a vector: `[count u32]` then each component as a little-endian `f32`. The number
 /// of components must equal the column's declared dimension `dim` (a mismatch is a typed error).
 fn encode_vector(v: &[f32], dim: u32, out: &mut Vec<u8>) -> Result<(), Error> {
     if v.len() as u64 != u64::from(dim) {
-        return Err(Error::InvalidValue {
-            ty: ColumnType::Vector(dim),
-            value: format!("{}-dimensional vector", v.len()),
-        });
+        return Err(vector_dimension_mismatch(dim, v.len()));
     }
     out.extend_from_slice(&dim.to_le_bytes());
     for &x in v {

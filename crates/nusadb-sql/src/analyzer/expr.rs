@@ -2868,12 +2868,39 @@ fn analyze_vector_function(
             args.len()
         )));
     };
-    let a = analyze_expr_agg(a_expr, scope, catalog, None, aggregates.as_deref_mut())?;
-    let b = analyze_expr_agg(b_expr, scope, catalog, None, aggregates)?;
-    // Both must be same-dimension VECTORs; a bare NULL is allowed (typed from its sibling, else Bool).
-    let ok = matches!((a.ty, b.ty), (ColumnType::Vector(x), ColumnType::Vector(y)) if x == y)
-        || is_null_literal(&a)
-        || is_null_literal(&b);
+    // A bare NULL takes its sibling's type, so it is analyzed after it; a text literal takes the
+    // type of the vector it is used with, or the vector it spells (`vector_literal`).
+    let (a_null, b_null) = (is_bare_null(a_expr), is_bare_null(b_expr));
+    if a_null && b_null {
+        return Err(Error::AmbiguousNull {
+            context: format!("{name}() arguments"),
+        });
+    }
+    let a = (!a_null)
+        .then(|| analyze_expr_agg(a_expr, scope, catalog, None, aggregates.as_deref_mut()))
+        .transpose()?;
+    let b = (!b_null)
+        .then(|| analyze_expr_agg(b_expr, scope, catalog, None, aggregates))
+        .transpose()?;
+    let vector_of = |t: &Option<TypedExpr>| {
+        t.as_ref()
+            .filter(|t| !matches!(t.kind, TypedExprKind::Literal(_)))
+            .map(|t| t.ty)
+    };
+    let (a_anchor, b_anchor) = (vector_of(&b), vector_of(&a));
+    let a = a.map(|a| vector_literal(a, a_anchor));
+    let b = b.map(|b| vector_literal(b, b_anchor));
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => {
+            let b = analyze_null(Some(a.ty))?;
+            (a, b)
+        },
+        (None, Some(b)) => (analyze_null(Some(b.ty))?, b),
+        (None, None) => unreachable!("two bare NULLs are refused above"),
+    };
+    // Both must be VECTORs of one dimension (or one of any dimension, checked when it runs).
+    let ok = vector_dimensions_agree(a.ty, b.ty);
     if !ok {
         return Err(Error::TypeMismatch {
             context: format!("{name}() arguments"),
@@ -3219,7 +3246,16 @@ fn analyze_vector_unary(
             args.len()
         )));
     };
-    let a = analyze_expr_agg(a_expr, scope, catalog, None, aggregates)?;
+    let a = vector_literal(
+        analyze_expr_agg(
+            a_expr,
+            scope,
+            catalog,
+            Some(ColumnType::Vector(0)),
+            aggregates,
+        )?,
+        None,
+    );
     if !matches!(a.ty, ColumnType::Vector(_)) && !is_null_literal(&a) {
         return Err(Error::TypeMismatch {
             context: format!("{name}() argument"),
@@ -4007,6 +4043,14 @@ pub(super) fn analyze_cast(
     // and the executor handles the conversion. A bare `NULL` casts cleanly
     // because the target type itself supplies the hint.
     let inner = analyze_expr_agg(expr, scope, catalog, Some(target), aggregates)?;
+    // A cast to `VECTOR` without a dimension takes the dimension of the literal it casts:
+    // `'[1,0,0]'::vector` is a `VECTOR(3)`.
+    let target = match (&inner.kind, target) {
+        (TypedExprKind::Literal(ast::Value::Text(text)), ColumnType::Vector(0)) => {
+            ColumnType::Vector(literal_vector_dimension(text))
+        },
+        _ => target,
+    };
     Ok(TypedExpr {
         kind: TypedExprKind::Cast(Box::new(inner), try_cast),
         // The integer width is kept (`SMALLINT`/`INT`/`BIGINT`) so a narrowing cast enforces its
@@ -4014,6 +4058,43 @@ pub(super) fn analyze_cast(
         // check. Every other declared width collapses to its physical type.
         ty: super::expr_type(target),
     })
+}
+
+/// The dimension of the vector a text literal spells (`'[1,0,0]'` is 3), or `0`, a vector of any
+/// dimension, when it spells none: the cast of an empty or malformed literal then reports the
+/// literal when it runs.
+fn literal_vector_dimension(text: &str) -> u32 {
+    crate::vector::parse(text)
+        .and_then(|v| u32::try_from(v.len()).ok())
+        .unwrap_or(0)
+}
+
+/// Give a bare text literal standing where a `VECTOR` goes its vector type: `anchor`, the type of
+/// the vector it is used with, when that has a dimension, else the vector the literal spells. The
+/// distance functions and operators take a literal this way, as an assignment does. Any other
+/// operand is returned unchanged.
+fn vector_literal(operand: TypedExpr, anchor: Option<ColumnType>) -> TypedExpr {
+    let TypedExprKind::Literal(ast::Value::Text(text)) = &operand.kind else {
+        return operand;
+    };
+    let ty = match anchor {
+        Some(ColumnType::Vector(dim)) if dim > 0 => ColumnType::Vector(dim),
+        _ => ColumnType::Vector(literal_vector_dimension(text)),
+    };
+    TypedExpr {
+        kind: TypedExprKind::Cast(Box::new(operand), false),
+        ty,
+    }
+}
+
+/// Whether two vector types may meet in one call or comparison: the same dimension, or one of them
+/// a vector of any dimension (`VECTOR(0)`, a cast whose dimension only the value tells), which is
+/// then checked against the other when it runs.
+const fn vector_dimensions_agree(a: ColumnType, b: ColumnType) -> bool {
+    match (a, b) {
+        (ColumnType::Vector(x), ColumnType::Vector(y)) => x == y || x == 0 || y == 0,
+        _ => false,
+    }
 }
 
 /// The declared fields of the composite type an expression denotes, or `None` if the expression is
@@ -6061,7 +6142,9 @@ pub(super) fn check_vector_distance(
     right: ColumnType,
 ) -> Result<ColumnType, Error> {
     match (left, right) {
-        (ColumnType::Vector(a), ColumnType::Vector(b)) if a == b => Ok(ColumnType::Float),
+        (ColumnType::Vector(_), ColumnType::Vector(_)) if vector_dimensions_agree(left, right) => {
+            Ok(ColumnType::Float)
+        },
         _ => Err(Error::TypeMismatch {
             context: format!("`{operator}` vector distance"),
             expected: left,

@@ -5786,10 +5786,7 @@ fn check_vector_dim(got: usize, dim: u32) -> Result<(), Error> {
     if dim == 0 || got as u64 == u64::from(dim) {
         Ok(())
     } else {
-        Err(Error::InvalidValue {
-            ty: ColumnType::Vector(dim),
-            value: format!("{got}-dimensional vector"),
-        })
+        Err(super::row::vector_dimension_mismatch(dim, got))
     }
 }
 
