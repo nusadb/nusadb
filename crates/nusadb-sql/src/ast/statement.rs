@@ -65,6 +65,17 @@ pub struct VacuumOptions {
     pub analyze: bool,
 }
 
+/// One table a `VACUUM` names, with the columns its `ANALYZE` clause names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacuumTable {
+    /// The explicit schema qualifier, if any; `None` resolves through the search path.
+    pub schema: Option<String>,
+    /// The table name, folded.
+    pub name: String,
+    /// The column list, folded; empty when none is given.
+    pub columns: Vec<String>,
+}
+
 /// A table-level lock mode for `LOCK TABLE`. NusaDB's lock manager supports the two
 /// extremes of the standard table-lock lattice; `ACCESS EXCLUSIVE` is the default when none is given.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -422,9 +433,15 @@ pub enum Statement {
     ShowTables,
     /// `SHOW COLUMNS FROM table` — list a table's columns (catalog introspection).
     ShowColumns(Option<String>, String),
-    /// `VACUUM [FULL] [ANALYZE]` — reclaim dead row versions across all tables; `ANALYZE` also
-    /// recomputes statistics for every table. The bare, table-less form (any options) is supported.
-    Vacuum(VacuumOptions),
+    /// `VACUUM [FULL] [ANALYZE] [table [(columns)], ...]`: reclaim dead row versions across all
+    /// tables; `ANALYZE` also recomputes statistics for every table. Reclamation is cluster-wide,
+    /// so the named tables are only resolved, each of them, as a check that they exist.
+    Vacuum {
+        /// The options.
+        options: VacuumOptions,
+        /// The tables named, in order; empty for the bare form.
+        tables: Vec<VacuumTable>,
+    },
     /// `REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } name`: rebuild the target's indexes
     /// that an earlier release built over `CHAR(n)` columns, so their entries are in the form this
     /// release writes (see `executor::char_canon`). Any other index is always consistent and is

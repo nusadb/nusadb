@@ -1352,7 +1352,12 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             dcl::require_table_metadata_access(catalog, &schema)?;
             Ok(LogicalPlan::ShowColumns(schema))
         },
-        ast::Statement::Vacuum(options) => Ok(LogicalPlan::Vacuum(options)),
+        ast::Statement::Vacuum { options, tables } => {
+            for table in &tables {
+                resolve_vacuumed_table(table, catalog)?;
+            }
+            Ok(LogicalPlan::Vacuum(options))
+        },
         ast::Statement::Reindex(target) => Ok(LogicalPlan::Reindex(target)),
         ast::Statement::Cluster => Ok(LogicalPlan::Cluster),
         ast::Statement::Checkpoint => Ok(LogicalPlan::Checkpoint),
@@ -2556,6 +2561,37 @@ fn refreshed_view_key(
     Err(Error::TableNotFound {
         name: qualified_display_opt(schema, name),
     })
+}
+
+/// Check a table a `VACUUM` names: it resolves as in `ANALYZE` (an explicit qualifier names that
+/// schema, a bare name resolves through the search path), and each column its `ANALYZE` clause
+/// names is one of its columns, named once. A name that resolves to a plain view is passed over
+/// with a warning, as there is nothing to vacuum; one that resolves to nothing is `42P01`.
+/// Reclamation itself is cluster-wide, so nothing else is taken from the table.
+fn resolve_vacuumed_table(table: &ast::VacuumTable, catalog: &dyn Catalog) -> Result<(), Error> {
+    enforce_system_catalog(&table.name, catalog)?;
+    let Some(found) = lookup_table_ref(table.schema.as_deref(), &table.name, catalog)? else {
+        let shown = qualified_display_opt(table.schema.as_deref(), &table.name);
+        if select::view_lookup_key(table.schema.as_deref(), &table.name, catalog)?.is_some() {
+            crate::notice::raise(
+                crate::notice::Severity::Warning,
+                "01000",
+                format!("skipping \"{shown}\": only a table can be vacuumed"),
+            );
+            return Ok(());
+        }
+        return Err(Error::TableNotFound { name: shown });
+    };
+    let mut seen = HashSet::new();
+    for column in &table.columns {
+        if !seen.insert(column.as_str()) {
+            return Err(Error::DuplicateColumn {
+                name: column.clone(),
+            });
+        }
+        find_column(&found.columns, column, &found.name)?;
+    }
+    Ok(())
 }
 
 /// [`lookup_table_ref`] without noting the table for [`resolving_tables`].

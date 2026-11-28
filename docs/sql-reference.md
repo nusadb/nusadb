@@ -2717,6 +2717,7 @@ ANALYZE customers;        -- refresh planner statistics for one table
 ANALYZE;                  -- every table
 VACUUM;                   -- reclaim row versions no snapshot can see
 VACUUM (FULL, ANALYZE) orders;
+VACUUM ANALYZE "Orders", app.items (sku);
 REINDEX TABLE orders;     -- check every index of the table against its rows (see below)
 CLUSTER orders;           -- accepted for compatibility; rows are already clustered by row id, so it is a no-op
 CREATE EXTENSION IF NOT EXISTS vector;   -- accepted for compatibility; installs nothing, every type is built in
@@ -2774,7 +2775,14 @@ remove one of the rows and run it again.
 
 A background worker re-analyzes tables whose statistics have gone stale, so `ANALYZE` by hand
 matters mainly right after a large load. Version reclamation also runs in the background;
-`VACUUM` triggers it now. `CHECKPOINT` refuses while any transaction is in flight, including one on
+`VACUUM` triggers it now. Reclamation covers every table at once, so a table list
+(`VACUUM [FULL] [ANALYZE] a, b` or `VACUUM (FULL, ANALYZE) a, b`) only names tables that must
+exist: each name, quoted, schema-qualified or bare as in `ANALYZE`, resolves through the
+`search_path` or is refused with `42P01`, and a column list (`VACUUM ANALYZE t (a, b)`, which needs
+`ANALYZE`) names columns of the table. A name that resolves to a view is passed over with a
+`WARNING`. The options are `FULL` and `ANALYZE`, in the parenthesized form with an optional boolean
+value (`VACUUM (ANALYZE true, FULL off)`); any other option, such as `VERBOSE` or `FREEZE`, is
+refused with `0A000` naming it. `CHECKPOINT` refuses while any transaction is in flight, including one on
 the connection that issues it; see [deployment](deployment.md#checkpoints-backup-and-restore).
 
 ---
@@ -3672,7 +3680,9 @@ disk. See [deployment](deployment.md) for what still has to fit in memory.
 
 ## Not accepted
 
-Recognised and refused with `0A000` and a clear message rather than half-implemented:
+A statement of a kind the engine does not run is refused with `0A000` naming that kind, for example
+`unsupported SQL construct: DISCARD ALL`. These are recognised and refused with `0A000` and a clear
+message rather than half-implemented:
 
 - `LIST` partitioning over several columns;
 - `EXCLUDE` constraints with an operator other than `=` or `&&`, and ones on a partitioned table;

@@ -5065,59 +5065,182 @@ fn show_variable() {
     );
 }
 
+/// A table a `VACUUM` names, as `(schema, name, columns)`.
+type VacuumedTable = (Option<String>, String, Vec<String>);
+
+/// The options of a parsed `VACUUM`, and its tables.
+fn vacuum(sql: &str) -> (ast::VacuumOptions, Vec<VacuumedTable>) {
+    match ok(sql) {
+        ast::Statement::Vacuum { options, tables } => (
+            options,
+            tables
+                .into_iter()
+                .map(|t| (t.schema, t.name, t.columns))
+                .collect(),
+        ),
+        other => panic!("expected Vacuum for {sql:?}, got {other:?}"),
+    }
+}
+
 #[test]
 fn vacuum_parses_bare_case_insensitive_and_explained() {
     let default = ast::VacuumOptions::default();
-    assert!(matches!(ok("VACUUM"), ast::Statement::Vacuum(o) if o == default));
-    assert!(matches!(ok("vacuum"), ast::Statement::Vacuum(o) if o == default));
-    assert!(matches!(ok("  VACUUM ;  "), ast::Statement::Vacuum(o) if o == default));
+    for sql in ["VACUUM", "vacuum", "  VACUUM ;  "] {
+        assert_eq!(vacuum(sql), (default, Vec::new()), "{sql:?}");
+    }
     let ast::Statement::Explain(inner, _) = ok("EXPLAIN VACUUM") else {
         panic!("expected Explain");
     };
-    assert!(matches!(*inner, ast::Statement::Vacuum(o) if o == default));
+    assert!(
+        matches!(*inner, ast::Statement::Vacuum { options, ref tables } if options == default && tables.is_empty())
+    );
+    let ast::Statement::Explain(inner, _) = ok("explain vacuum \"Orders\"") else {
+        panic!("expected Explain");
+    };
+    assert!(
+        matches!(*inner, ast::Statement::Vacuum { ref tables, .. } if tables[0].name == "Orders")
+    );
 }
 
 #[test]
 fn vacuum_parses_full_and_analyze_options() {
     use ast::VacuumOptions as V;
-    assert!(
-        matches!(ok("VACUUM FULL"), ast::Statement::Vacuum(o) if o == V { full: true, analyze: false })
+    let both = V {
+        full: true,
+        analyze: true,
+    };
+    assert_eq!(
+        vacuum("VACUUM FULL").0,
+        V {
+            full: true,
+            analyze: false
+        }
     );
-    assert!(
-        matches!(ok("VACUUM ANALYZE"), ast::Statement::Vacuum(o) if o == V { full: false, analyze: true })
+    assert_eq!(
+        vacuum("VACUUM ANALYZE").0,
+        V {
+            full: false,
+            analyze: true
+        }
     );
-    assert!(
-        matches!(ok("VACUUM FULL ANALYZE"), ast::Statement::Vacuum(o) if o == V { full: true, analyze: true })
+    assert_eq!(
+        vacuum("VACUUM ANALYSE").0,
+        V {
+            full: false,
+            analyze: true
+        }
     );
-    // Parenthesized form, any order.
-    assert!(
-        matches!(ok("VACUUM (ANALYZE, FULL)"), ast::Statement::Vacuum(o) if o == V { full: true, analyze: true })
+    assert_eq!(vacuum("VACUUM FULL ANALYZE").0, both);
+    // Parenthesized form, any order, with an optional boolean value.
+    assert_eq!(vacuum("VACUUM (ANALYZE, FULL)").0, both);
+    assert_eq!(vacuum("VACUUM (analyze true, full on)").0, both);
+    assert_eq!(
+        vacuum("VACUUM (FULL 1, ANALYZE 'off')").0,
+        V {
+            full: true,
+            analyze: false
+        }
     );
-    // An unknown *option* (parenthesized form) is rejected, not silently accepted.
-    assert!(parse("VACUUM (NONSENSE)").is_err());
+    assert_eq!(vacuum("VACUUM (FULL false)").0, V::default());
+    // An option this engine does not have is refused as unsupported, naming it.
+    for (sql, named) in [
+        ("VACUUM (NONSENSE)", "VACUUM option NONSENSE"),
+        ("VACUUM (VERBOSE) t", "VACUUM option VERBOSE"),
+        ("VACUUM (ANALYZE, PARALLEL 4) t", "VACUUM option PARALLEL"),
+        ("VACUUM VERBOSE t", "VACUUM VERBOSE"),
+        ("VACUUM FULL FREEZE", "VACUUM FREEZE"),
+        (
+            "VACUUM t (a)",
+            "a VACUUM column list without the ANALYZE option",
+        ),
+    ] {
+        match parse(sql) {
+            Err(Error::Unsupported(what)) => assert_eq!(what, named, "{sql:?}"),
+            other => panic!("{sql:?} should be refused as unsupported, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        parse("VACUUM (FULL maybe)"),
+        Err(Error::InvalidParameterValue(_))
+    ));
 }
 
 #[test]
-fn vacuum_accepts_a_table_qualified_form() {
+fn vacuum_reads_qualified_quoted_and_listed_tables() {
     use ast::VacuumOptions as V;
-    // `VACUUM <table>` (and with options) is accepted rather than rejected, so migration tools and
-    // ORM health-checks do not fail; NusaDB reclaims cluster-wide, so the named table is covered by
-    // the global vacuum. A bare word after VACUUM is a table name, not an unknown option.
-    assert!(
-        matches!(ok("VACUUM t"), ast::Statement::Vacuum(o) if o == V { full: false, analyze: false })
+    let name = |schema: Option<&str>, table: &str, columns: &[&str]| {
+        (
+            schema.map(str::to_owned),
+            table.to_owned(),
+            columns.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        vacuum("VACUUM t"),
+        (V::default(), vec![name(None, "t", &[])])
     );
-    assert!(
-        matches!(ok("VACUUM ANALYZE users"), ast::Statement::Vacuum(o) if o == V { full: false, analyze: true })
+    assert_eq!(
+        vacuum("VACUUM \"Orders\"").1,
+        vec![name(None, "Orders", &[])]
     );
-    assert!(
-        matches!(ok("VACUUM FULL ANALYZE a, b"), ast::Statement::Vacuum(o) if o == V { full: true, analyze: true })
+    assert_eq!(
+        vacuum("VACUUM MixedCase").1,
+        vec![name(None, "mixedcase", &[])]
     );
-    assert!(
-        matches!(ok("VACUUM (FULL) app.orders"), ast::Statement::Vacuum(o) if o == V { full: true, analyze: false })
+    assert_eq!(
+        vacuum("VACUUM \"public\".\"orders\"").1,
+        vec![name(Some("public"), "orders", &[])]
     );
-    // Genuinely malformed trailers still fall through and are rejected (no silent garbage-accept).
-    assert!(parse("VACUUM t (").is_err());
-    assert!(parse("VACUUM t WHERE x").is_err());
+    let (options, tables) = vacuum("VACUUM (FULL, ANALYZE) public.\"orders\", app.o2");
+    assert_eq!(
+        options,
+        V {
+            full: true,
+            analyze: true
+        }
+    );
+    assert_eq!(
+        tables,
+        vec![
+            name(Some("public"), "orders", &[]),
+            name(Some("app"), "o2", &[])
+        ]
+    );
+    assert_eq!(
+        vacuum("VACUUM ANALYZE \"Orders\" (a, \"B\"), x").1,
+        vec![name(None, "Orders", &["a", "B"]), name(None, "x", &[])]
+    );
+    // A quoted keyword is a table name, not an option.
+    assert_eq!(vacuum("VACUUM \"full\"").1, vec![name(None, "full", &[])]);
+    // Malformed trailers are syntax errors.
+    for sql in [
+        "VACUUM t (",
+        "VACUUM t WHERE x",
+        "VACUUM t,",
+        "VACUUM (FULL",
+        "VACUUM ()",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax(_))),
+            "{sql:?} should be a syntax error, got {:?}",
+            parse(sql)
+        );
+    }
+}
+
+/// A statement the generic grammar reads but this engine does not run is refused as unsupported,
+/// naming the kind of statement.
+#[test]
+fn an_unsupported_statement_is_named_by_its_kind() {
+    for (sql, kind) in [
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("CREATE COLLATION c1 (locale = 'C')", "CREATE COLLATION"),
+    ] {
+        match parse(sql) {
+            Err(Error::Unsupported(what)) => assert_eq!(what, kind, "{sql:?}"),
+            other => panic!("{sql:?} should be refused as unsupported, got {other:?}"),
+        }
+    }
 }
 
 #[test]

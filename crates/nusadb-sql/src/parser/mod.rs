@@ -617,10 +617,10 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     // overflow the stack when the tree is analyzed, evaluated, or dropped, aborting the whole
     // process. This is a flat token scan, so it cannot itself recurse.
     reject_excessive_nesting(sql)?;
-    // `VACUUM` is not in the generic tokenizer's statement grammar, so recognize
-    // the bare, table-less form (and `EXPLAIN VACUUM`) ourselves first.
-    if let Some(stmt) = recognize_vacuum(sql) {
-        return Ok(stmt);
+    // `VACUUM` (and `EXPLAIN VACUUM`) is read here in full: the generic grammar's `VACUUM` is
+    // another dialect's.
+    if let Some(result) = recognize_vacuum(sql) {
+        return result;
     }
     // `REINDEX ...` is likewise not modelled as a statement by the generic tokenizer; recognize it
     // here and accept it as a no-op (see `recognize_reindex`).
@@ -2434,48 +2434,150 @@ fn strip_is_json(tokens: &mut Vec<TokenWithSpan>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Recognize the bare `VACUUM` statement (and `EXPLAIN VACUUM`), which the
-/// generic tokenizer does not model. Case-insensitive and tolerant of
-/// surrounding/interior whitespace and a trailing semicolon. Argument forms like
-/// `VACUUM <table>` are not recognized here and fall through to the generic
-/// parser (which rejects them as unsupported).
-fn recognize_vacuum(sql: &str) -> Option<ast::Statement> {
-    // Cheap guard before any allocation: VACUUM is rare, so skip the normalize for every other
-    // statement. Only `VACUUM …` / `EXPLAIN VACUUM` reach the allocating path.
+/// Recognize `VACUUM` and `EXPLAIN VACUUM`, case-insensitive and tolerant of whitespace and a
+/// trailing `;`:
+///
+/// ```text
+/// VACUUM [ ( option [value] [, ...] ) ] [ table [ ( column [, ...] ) ] [, ...] ]
+/// VACUUM [ FULL ] [ ANALYZE ] [ table [ ( column [, ...] ) ] [, ...] ]
+/// ```
+///
+/// A table name is read by the generic tokenizer, so it may be schema-qualified, quoted and of any
+/// case, as in `ANALYZE` and `REINDEX`. The options are `FULL` and `ANALYZE` (`ANALYSE`), each with
+/// an optional boolean value in the parenthesized form. Any other option (`VERBOSE`, `FREEZE`,
+/// `PARALLEL`, ...) is refused as unsupported, naming it, and so is a column list without
+/// `ANALYZE`. Returns `None` for any other statement.
+fn recognize_vacuum(sql: &str) -> Option<Result<ast::Statement, Error>> {
     let trimmed = sql.trim();
-    let starts_vacuum = trimmed
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("vacuum"));
-    let starts_explain = trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("explain"));
-    if !starts_vacuum && !starts_explain {
-        return None;
-    }
-    let normalized = trimmed
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    // Strip an optional `explain ` prefix, then require `vacuum`, then parse its options
-    // (`FULL`/`ANALYZE`, bare or parenthesized). Anything else falls through to the generic parser.
-    let (is_explain, rest) = normalized
-        .strip_prefix("explain ")
-        .map_or((false, normalized.as_str()), |rest| (true, rest));
-    let after = rest.strip_prefix("vacuum")?;
-    // `vacuum` must be a whole word: the tail is empty or begins with a space (the normalizer
-    // collapses runs to single spaces) or `(`, so a glued token like `vacuumfull` is not VACUUM.
-    if !(after.is_empty() || after.starts_with(' ') || after.starts_with('(')) {
-        return None;
-    }
-    let options = parse_vacuum_options(after)?;
-    let vacuum = ast::Statement::Vacuum(options);
-    Some(if is_explain {
-        ast::Statement::Explain(Box::new(vacuum), ast::ExplainOptions::default())
+    let mut words = trimmed.split(|c: char| c.is_whitespace() || c == ';' || c == '(');
+    let first = words.next()?;
+    let is_explain = first.eq_ignore_ascii_case("explain");
+    let vacuum_word = if is_explain {
+        words.find(|w| !w.is_empty())?
     } else {
-        vacuum
-    })
+        first
+    };
+    if !vacuum_word.eq_ignore_ascii_case("vacuum") {
+        return None;
+    }
+    let body = if is_explain {
+        trimmed.get(first.len()..)?.trim_start()
+    } else {
+        trimmed
+    };
+    let vacuum = parse_vacuum(body);
+    Some(vacuum.map(|vacuum| {
+        if is_explain {
+            ast::Statement::Explain(Box::new(vacuum), ast::ExplainOptions::default())
+        } else {
+            vacuum
+        }
+    }))
+}
+
+/// Parse `body`, a statement starting with the `VACUUM` keyword (see [`recognize_vacuum`]).
+fn parse_vacuum(body: &str) -> Result<ast::Statement, Error> {
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(body)
+        .map_err(syntax)?;
+    parser.expect_keyword(Keyword::VACUUM).map_err(syntax)?;
+    let mut options = ast::VacuumOptions::default();
+    if parser.consume_token(&Token::LParen) {
+        loop {
+            let option = parser.parse_identifier().map_err(syntax)?.value;
+            let full = option.eq_ignore_ascii_case("full");
+            if !full
+                && !option.eq_ignore_ascii_case("analyze")
+                && !option.eq_ignore_ascii_case("analyse")
+            {
+                return unsupported(&format!("VACUUM option {}", option.to_ascii_uppercase()));
+            }
+            let on = match parser.peek_token().token {
+                Token::Comma | Token::RParen | Token::EOF => true,
+                _ => vacuum_option_value(&option, &parser.next_token().token)?,
+            };
+            if full {
+                options.full = on;
+            } else {
+                options.analyze = on;
+            }
+            if !parser.consume_token(&Token::Comma) {
+                parser.expect_token(&Token::RParen).map_err(syntax)?;
+                break;
+            }
+        }
+    } else {
+        // The unparenthesized options, in the reference grammar's order; a quoted word is a name.
+        while let Token::Word(word) = parser.peek_token().token {
+            if word.quote_style.is_some() {
+                break;
+            }
+            match word.keyword {
+                Keyword::FULL => options.full = true,
+                Keyword::ANALYZE => options.analyze = true,
+                Keyword::FREEZE | Keyword::VERBOSE => {
+                    return unsupported(&format!("VACUUM {}", word.value.to_ascii_uppercase()));
+                },
+                _ if word.value.eq_ignore_ascii_case("analyse") => options.analyze = true,
+                _ => break,
+            }
+            parser.next_token();
+        }
+    }
+    let tables = if matches!(parser.peek_token().token, Token::EOF | Token::SemiColon) {
+        Vec::new()
+    } else {
+        parser
+            .parse_comma_separated(|p| {
+                let name = p.parse_object_name(false)?;
+                let columns = if p.consume_token(&Token::LParen) {
+                    let columns = p.parse_comma_separated(Parser::parse_identifier)?;
+                    p.expect_token(&Token::RParen)?;
+                    columns
+                } else {
+                    Vec::new()
+                };
+                Ok((name, columns))
+            })
+            .map_err(syntax)?
+    };
+    expect_statement_end(&mut parser)?;
+    let tables = tables
+        .into_iter()
+        .map(|(name, columns)| {
+            let (schema, name) = table_ref_name(&name)?;
+            Ok(ast::VacuumTable {
+                schema,
+                name,
+                columns: columns.iter().map(fold_ident).collect(),
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    if !options.analyze && tables.iter().any(|t| !t.columns.is_empty()) {
+        return unsupported("a VACUUM column list without the ANALYZE option");
+    }
+    Ok(ast::Statement::Vacuum { options, tables })
+}
+
+/// The boolean value given to the parenthesized `VACUUM` option `option`.
+fn vacuum_option_value(option: &str, value: &Token) -> Result<bool, Error> {
+    let text = match value {
+        Token::Word(w) => w.value.to_ascii_lowercase(),
+        Token::Number(n, _) => n.clone(),
+        Token::SingleQuotedString(s) => s.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    match text.as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => Err(Error::InvalidParameterValue(format!(
+            "VACUUM option {} requires a Boolean value",
+            option.to_ascii_uppercase()
+        ))),
+    }
 }
 
 /// Recognize `REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] name` (with an
@@ -2642,64 +2744,6 @@ fn recognize_two_phase(sql: &str) -> Option<Result<ast::Statement, Error>> {
         1 => ast::Statement::CommitPrepared(gid),
         _ => ast::Statement::RollbackPrepared(gid),
     }))
-}
-
-/// Parse the text after the `VACUUM` keyword into [`ast::VacuumOptions`]. Accepts an empty tail, a
-/// space-separated `full`/`analyze` list or a parenthesized `(full, analyze)` list, each optionally
-/// followed by a comma-separated table list (`VACUUM ANALYZE t`, `VACUUM (FULL) a, b`). The table
-/// list is accepted but not per-table applied: NusaDB's reclamation is cluster-wide, so `VACUUM t`
-/// runs the same global vacuum (which includes `t`) — the point is to accept the maintenance command
-/// that migration tools and ORMs emit rather than reject it and break their scripts. Returns `None`
-/// for an unrecognized option or a non-identifier table token, so anything genuinely malformed still
-/// falls through to the generic parser and is rejected (no silent accept of garbage).
-fn parse_vacuum_options(after: &str) -> Option<ast::VacuumOptions> {
-    let trimmed = after.trim();
-    let mut options = ast::VacuumOptions::default();
-    // Split the option list (parenthesized, or leading bare `full`/`analyze` keywords) from an
-    // optional trailing table list, and validate each; a non-identifier token means this is not a
-    // `VACUUM` we understand, so it falls through to the generic parser (which rejects it).
-    if let Some(rest) = trimmed.strip_prefix('(') {
-        let (inner, tail) = rest.split_once(')')?;
-        for token in inner.replace(',', " ").split_whitespace() {
-            match token {
-                "full" => options.full = true,
-                "analyze" => options.analyze = true,
-                _ => return None,
-            }
-        }
-        if !vacuum_table_list_is_valid(tail.trim()) {
-            return None;
-        }
-    } else {
-        // Bare form: leading `full`/`analyze` are options; the first other token starts the tables.
-        let mut table_tokens: Vec<&str> = Vec::new();
-        for token in trimmed.split_whitespace() {
-            match token {
-                "full" if table_tokens.is_empty() => options.full = true,
-                "analyze" if table_tokens.is_empty() => options.analyze = true,
-                _ => table_tokens.push(token),
-            }
-        }
-        if !vacuum_table_list_is_valid(&table_tokens.join(" ")) {
-            return None;
-        }
-    }
-    Some(options)
-}
-
-/// Whether an (optional) trailing `VACUUM` table list is empty or a comma-separated list of plain,
-/// optionally schema-qualified identifiers. NusaDB reclaims cluster-wide rather than per table, so
-/// the list is only validated and then discarded — accepting `VACUUM t` (which the global vacuum
-/// covers) instead of rejecting the maintenance command tools emit.
-fn vacuum_table_list_is_valid(tables: &str) -> bool {
-    tables.is_empty()
-        || tables.split(',').all(|name| {
-            let name = name.trim();
-            !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-        })
 }
 
 /// Recognize `LOCK [TABLE] name [, ...] [IN {ACCESS SHARE | ACCESS EXCLUSIVE} MODE]`.
@@ -6895,10 +6939,29 @@ fn convert_statement_step(stmt: sql::Statement) -> Result<ast::Statement, Error>
         sql::Statement::CreateExtension(ce) => Ok(ast::Statement::CreateExtension {
             name: ce.name.value,
         }),
-        _ => unsupported(
-            "only CREATE/DROP TABLE, INSERT, SELECT, UPDATE, DELETE, EXPLAIN, transaction \
-             control (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/SET/SHOW) are supported",
-        ),
+        other => unsupported(&statement_kind(&other)),
+    }
+}
+
+/// The kind of a statement the engine does not run, for its `0A000` message: the leading keywords
+/// of the statement as the generic parser renders it (`DISCARD ALL`, `CREATE COLLATION`), at most
+/// four of them, stopping at the first word that is not a keyword (a name).
+fn statement_kind(stmt: &sql::Statement) -> String {
+    let text = stmt.to_string();
+    let kind: Vec<&str> = text
+        .split_whitespace()
+        .take_while(|word| {
+            word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                && sqlparser::keywords::ALL_KEYWORDS
+                    .binary_search(word)
+                    .is_ok()
+        })
+        .take(4)
+        .collect();
+    if kind.is_empty() {
+        "this statement".to_owned()
+    } else {
+        kind.join(" ")
     }
 }
 
