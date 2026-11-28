@@ -61,6 +61,11 @@ impl SpillCharge {
         self.0 += bytes;
         Ok(())
     }
+
+    /// Take over what `other` holds, so it is given back once, by `self`.
+    fn absorb(&mut self, mut other: Self) {
+        self.0 += std::mem::take(&mut other.0);
+    }
 }
 
 impl Drop for SpillCharge {
@@ -376,7 +381,7 @@ impl RandomSpillWriter {
         self.data.handed_off = true;
         self.offsets.handed_off = true;
         let mut charge = std::mem::take(&mut self.data.charge);
-        charge.0 += std::mem::take(&mut self.offsets.charge).0;
+        charge.absorb(std::mem::take(&mut self.offsets.charge));
         Ok(RandomSpill {
             _charge: charge,
             data_path: self.data.path.clone(),

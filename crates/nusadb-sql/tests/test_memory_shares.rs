@@ -157,12 +157,53 @@ fn stages_spill_past_the_statement_and_the_server_share() {
         assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
     }
     assert_eq!(spilled_bytes(), 0);
+    rows_read_back_by_position_give_back_what_they_held(engine, &dir, &expected);
     spill_limit_holds_at_what_the_files_hold(engine, expected.first().unwrap());
     set_spill_limit(0);
 
     values_past_the_size_limit_are_refused(engine);
     set_spill_config(None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A cursor's rows and a window's shifted rows spilled past the work memory are read back by
+/// position from a pair of files; once they are gone, the spill files hold nothing, and later
+/// statements still spill.
+fn rows_read_back_by_position_give_back_what_they_held(
+    engine: &dyn StorageEngine,
+    dir: &std::path::Path,
+    expected: &[Vec<Row>],
+) {
+    let mut session = Session::new(engine);
+    for sql in [
+        "BEGIN",
+        "DECLARE c CURSOR FOR SELECT id, s FROM src ORDER BY id",
+        "FETCH 1 FROM c",
+    ] {
+        run(engine, &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert!(spilled_bytes() > 0, "the cursor's rows did not spill");
+    run(engine, &mut session, "COMMIT").unwrap();
+    assert_eq!(
+        spilled_bytes(),
+        0,
+        "a closed cursor left spill files counted"
+    );
+
+    let shifted =
+        "SELECT count(l), max(l) FROM (SELECT lag(s, id % 3) OVER (ORDER BY id) AS l FROM src) x";
+    let spilled = rows(engine, shifted).unwrap();
+    assert_eq!(spilled_bytes(), 0, "{shifted} left spill files counted");
+    set_spill_config(None);
+    assert_eq!(rows(engine, shifted).unwrap(), spilled, "{shifted}");
+    set_spill_config(Some(SpillConfig {
+        dir: dir.to_path_buf(),
+        threshold_bytes: 1 << 20,
+    }));
+    for (query, want) in QUERIES.iter().zip(expected) {
+        assert_eq!(&rows(engine, query).unwrap(), want, "{query}");
+    }
+    assert_eq!(spilled_bytes(), 0);
 }
 
 /// The limit holds at what the files hold, not at a multiple of it: a statement whose files reach
