@@ -4578,8 +4578,7 @@ fn write_segment_list(archive: &Path, names: &[String], covered_lsn: u64) -> Res
         text.push_str(name);
         text.push('\n');
     }
-    std::fs::write(&scratch, text)?;
-    File::open(&scratch)?.sync_all()?;
+    crate::crypt::write_fresh(&scratch, text.as_bytes())?;
     std::fs::rename(&scratch, &list)?;
     sync_dir(archive)
 }
@@ -7094,8 +7093,18 @@ fn archive_image(image: &Path, to: &Path) -> Result<()> {
 fn copy_file(from: &Path, to: &Path) -> Result<()> {
     let scratch = to.with_extension("tmp");
     std::fs::copy(from, &scratch)?;
-    File::open(&scratch)?.sync_all()?;
+    sync_file(&scratch)?;
     std::fs::rename(&scratch, to)?;
+    Ok(())
+}
+
+/// Make the contents of the file at `path` durable. The file is opened for writing: a handle
+/// opened for reading cannot be flushed on every platform.
+fn sync_file(path: &Path) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
     Ok(())
 }
 
@@ -7318,8 +7327,7 @@ impl PendingFork {
             "cut={}\nsealed={}\nsuperseded={}\n",
             self.cut, self.sealed, self.superseded
         );
-        std::fs::write(&scratch, body)?;
-        File::open(&scratch)?.sync_all()?;
+        crate::crypt::write_fresh(&scratch, body.as_bytes())?;
         std::fs::rename(&scratch, &marker)?;
         sync_dir(archive)
     }

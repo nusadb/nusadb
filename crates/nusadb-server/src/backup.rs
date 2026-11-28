@@ -268,7 +268,7 @@ fn build(
         if from.exists() {
             let to = partial.join("global").join(file);
             std::fs::copy(&from, &to)?;
-            std::fs::File::open(&to)?.sync_all()?;
+            sync_file(&to)?;
         }
     }
     // Every file is durable; now the directories that name them, deepest first.
@@ -278,7 +278,7 @@ fn build(
     sync_dir(&partial.join("global"))?;
     let path = partial.join("BACKUP");
     std::fs::write(&path, manifest)?;
-    std::fs::File::open(&path)?.sync_all()?;
+    sync_file(&path)?;
     sync_dir(partial)
 }
 
@@ -371,6 +371,15 @@ pub(crate) fn prune_archives(root: &Path, retain: Duration) -> usize {
         }
     }
     failed
+}
+
+/// Make the contents of the file at `path` durable. The file is opened for writing: a handle
+/// opened for reading cannot be flushed on every platform.
+fn sync_file(path: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
 /// Make a directory's entries durable, where the platform lets a directory be synced.
