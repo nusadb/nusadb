@@ -35,7 +35,8 @@ impl Metrics {
         self.connections_active.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Record an executed query; `ok` is false when the server returned an error to the client.
+    /// Record a statement the server answered, over either protocol; `ok` is false when it answered
+    /// with an error.
     pub(crate) fn query(&self, ok: bool) {
         self.queries_total.fetch_add(1, Ordering::Relaxed);
         if !ok {
@@ -55,13 +56,13 @@ impl Metrics {
         self.connections_active.load(Ordering::Relaxed)
     }
 
-    /// Total simple queries executed since start.
+    /// Total statements executed since start, over the simple and the extended protocol.
     #[must_use]
     pub fn queries_total(&self) -> u64 {
         self.queries_total.load(Ordering::Relaxed)
     }
 
-    /// Total queries that returned an error to the client.
+    /// Total statements that returned an error to the client.
     #[must_use]
     pub fn query_errors_total(&self) -> u64 {
         self.query_errors_total.load(Ordering::Relaxed)
@@ -92,13 +93,13 @@ impl Metrics {
         metric(
             "nusadb_queries_total",
             "counter",
-            "Total simple queries executed.",
+            "Total statements executed, over the simple and the extended protocol.",
             self.queries_total(),
         );
         metric(
             "nusadb_query_errors_total",
             "counter",
-            "Total queries that returned an error to the client.",
+            "Total statements that returned an error to the client.",
             self.query_errors_total(),
         );
         out

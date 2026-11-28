@@ -1097,7 +1097,7 @@ where
                     // reply is a bare command tag; any actual notification arrives asynchronously via
                     // the `select!` above. NOTIFY inside a transaction is queued in `pending_notify`
                     // and flushed on COMMIT below (transactional NOTIFY).
-                    handle_pubsub(
+                    let ok = handle_pubsub(
                         &mut conn,
                         key.pid,
                         &database,
@@ -1106,6 +1106,9 @@ where
                         stmt,
                     )
                     .await?;
+                    if let Some(m) = &metrics {
+                        m.query(ok);
+                    }
                 } else {
                     // Classify a transaction-control statement before the SQL text is moved into the
                     // streaming call, and note whether a transaction was actually open: a COMMIT of an
@@ -1329,6 +1332,11 @@ where
                             conn.write_frame(&msg.encode()?).await?;
                         },
                         Err((msg, code)) => {
+                            // The statement is answered here, with its error: the pipeline's
+                            // Execute of it is skipped.
+                            if let Some(m) = &metrics {
+                                m.query(false);
+                            }
                             fail_coded(&mut conn, &mut failed, &msg, &code).await?;
                         },
                     },
@@ -1775,6 +1783,7 @@ fn pubsub_statement(sql: &str) -> Option<nusadb_sql::ast::Statement> {
 /// COMMIT, discarded on ROLLBACK); inside a failed transaction it is rejected, like any other command.
 /// `LISTEN`/`UNLISTEN` take effect immediately (a minor deviation from the reference engine, which also undoes them on
 /// rollback) — they have no external side effect a rollback must take back.
+/// Returns whether the statement succeeded, for the statement counters.
 async fn handle_pubsub<S>(
     conn: &mut Connection<S>,
     pid: u32,
@@ -1782,7 +1791,7 @@ async fn handle_pubsub<S>(
     phase: NotifyPhase,
     pending: &mut PendingNotifications,
     stmt: nusadb_sql::ast::Statement,
-) -> io::Result<()>
+) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1823,13 +1832,15 @@ where
         },
         _ => unreachable!("handle_pubsub called with a non-pubsub statement"),
     };
+    let ok = outcome.is_ok();
     let frame = match outcome {
         Ok(tag) => BackendMessage::CommandComplete {
             tag: tag.to_owned(),
         },
         Err((message, code)) => error_response_coded(&message, code),
     };
-    conn.write_frame(&frame.encode()?).await
+    conn.write_frame(&frame.encode()?).await?;
+    Ok(ok)
 }
 
 /// The overall-format byte of a `CopyInResponse` / `CopyOutResponse`: `1` for a binary stream,
@@ -6749,9 +6760,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(stmt) = pubsub_statement(piece) {
-        let ok = !(matches!(stmt, nusadb_sql::ast::Statement::Notify { .. })
-            && matches!(batch.txn_state, TxnState::Failed { .. }));
-        handle_pubsub(
+        return handle_pubsub(
             batch.conn,
             batch.pid,
             batch.database,
@@ -6759,8 +6768,7 @@ where
             batch.pending_notify,
             stmt,
         )
-        .await?;
-        return Ok(ok);
+        .await;
     }
     let was_active = matches!(batch.txn_state, TxnState::Active { .. });
     let old_state = *batch.txn_state;
