@@ -2073,7 +2073,19 @@ fn analyze_select_scoped(
     let (distinct, distinct_on_exprs) = match sel.distinct.take() {
         None => (false, Vec::new()),
         Some(ast::Distinct::All) => (true, Vec::new()),
-        Some(ast::Distinct::On(exprs)) => (false, exprs),
+        // A bare name that names an output column means that column, as in `ORDER BY`.
+        Some(ast::Distinct::On(exprs)) => (
+            false,
+            exprs
+                .into_iter()
+                .map(|expr| match &expr {
+                    ast::Expr::Column(name) => output_column(name, &sel.projection)
+                        .first()
+                        .map_or_else(|| expr.clone(), |found| (*found).clone()),
+                    _ => expr,
+                })
+                .collect(),
+        ),
     };
     // A data-modifying CTE's target may not be read elsewhere in this statement: forbid
     // every such target for the rest of this block's analysis (CTE siblings and the body, including
@@ -3764,8 +3776,9 @@ pub(super) fn expand_grouping(group_by: &ast::GroupBy) -> Result<GroupingSpec, E
 /// `GROUP BY lower(name)`) is accepted — the aggregation operator evaluates each key per row, and
 /// the projection's matching sub-expression collapses to the key via [`rebase_onto_aggregation`].
 /// A bare integer literal is a **positional** reference to the Nth output column (`GROUP BY 1`, like
-/// `ORDER BY 1`), resolved to that projection expression before analysis. Any other bare constant is
-/// rejected: it is not a meaningful grouping.
+/// `ORDER BY 1`), resolved to that projection expression before analysis. A bare name that is not a
+/// column of the `FROM` clause names an output column ([`output_column_group_key`]). Any other bare
+/// constant is rejected: it is not a meaningful grouping.
 pub(super) fn intern_group_key(
     expr: &ast::Expr,
     projection: &[ast::SelectItem],
@@ -3777,6 +3790,9 @@ pub(super) fn intern_group_key(
     // position — so `SELECT 5, count(*) ... GROUP BY 1` still reports grouping by a constant).
     let effective = match expr {
         ast::Expr::Literal(ast::Value::Int(n)) => positional_group_key(*n, projection)?,
+        ast::Expr::Column(name) => {
+            output_column_group_key(name, projection, scope)?.unwrap_or(expr)
+        },
         other => other,
     };
     let typed = analyze_expr(effective, scope, catalog, None)?;
@@ -3791,6 +3807,51 @@ pub(super) fn intern_group_key(
     }
     group_keys.push(typed);
     Ok(group_keys.len() - 1)
+}
+
+/// The expressions of the output columns named `name`: each select-list item's alias, or for an
+/// item without one the name it reports ([`projection_name`]). A wildcard's columns are the
+/// `FROM` clause's own, so they are not looked at.
+fn output_column<'a>(name: &str, projection: &'a [ast::SelectItem]) -> Vec<&'a ast::Expr> {
+    projection
+        .iter()
+        .filter_map(|item| match item {
+            ast::SelectItem::Expr { expr, alias } => {
+                let named = alias
+                    .as_deref()
+                    .map_or_else(|| projection_name(expr) == name, |alias| alias == name);
+                named.then_some(expr)
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The output column a bare `GROUP BY name` means, as the reference engine reads it: a column of
+/// the `FROM` clause of that name wins, so `None` then; otherwise the select-list expression of the
+/// output column named `name`. Two output columns of that name with different expressions are
+/// ambiguous (`42702`). A name inside an expression (`GROUP BY b + 1`) is never an output column.
+fn output_column_group_key<'a>(
+    name: &str,
+    projection: &'a [ast::SelectItem],
+    scope: &[ScopedColumn],
+) -> Result<Option<&'a ast::Expr>, Error> {
+    if scope
+        .iter()
+        .any(|c| c.def.name == name && !c.qualified_only)
+    {
+        return Ok(None);
+    }
+    let found = output_column(name, projection);
+    let Some(first) = found.first() else {
+        return Ok(None);
+    };
+    if found.iter().any(|other| other != first) {
+        return Err(Error::AmbiguousColumn(format!(
+            "GROUP BY \"{name}\" is ambiguous"
+        )));
+    }
+    Ok(Some(first))
 }
 
 /// Resolve a positional `GROUP BY <n>` to the expression of the Nth (1-based) output column. A

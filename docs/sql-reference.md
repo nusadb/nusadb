@@ -2011,7 +2011,7 @@ statement reads through.
 ```sql
 SELECT country, date_trunc('month', joined) AS month, count(*)
 FROM   customers
-GROUP BY GROUPING SETS ((country), (date_trunc('month', joined)), ());   -- repeat the expression, not the alias
+GROUP BY GROUPING SETS ((country), month, ());
 
 SELECT country, count(*) FROM customers GROUP BY ROLLUP (country);
 
@@ -2023,6 +2023,15 @@ SELECT count(*) FILTER (WHERE spend > 100)             AS big,
        rank(500) WITHIN GROUP (ORDER BY spend)          AS where_500_would_rank
 FROM   customers;
 ```
+
+A `GROUP BY` key, in a plain list, `GROUPING SETS`, `ROLLUP` or `CUBE`, may be a position
+(`GROUP BY 1`), an expression, or the name of an output column: its alias, or the name an item
+without one reports (`lower(email)` reports `lower`). A column of the `FROM` clause of the same name
+wins over an output column, and a name inside an expression (`GROUP BY month + 1`) is never an
+output column; two output columns of the name with different expressions are ambiguous (`42702`).
+A position or output column that is a constant is refused, as grouping by a constant groups
+nothing. `DISTINCT ON` reads an output column's name first, as `ORDER BY` does. `HAVING` and
+`WHERE` read only the columns of the `FROM` clause.
 
 ### Set-returning functions
 
