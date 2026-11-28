@@ -5112,19 +5112,23 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
     }
 }
 
-/// For `INSERT`/`VALUES`: coerce a bare string literal into an integer / float / boolean / numeric
-/// column.
+/// Coerce a bare string literal assigned to an integer / float / boolean / numeric column: a value
+/// of `INSERT ... VALUES`, of `UPDATE ... SET` (with or without `FROM`), of `ON CONFLICT DO UPDATE
+/// SET`, of a `MERGE` arm's `UPDATE SET` or `INSERT VALUES`, and of a write to a view through its
+/// `INSTEAD OF` trigger.
 ///
 /// Those types accept a text value only as an unknown literal, and for them a cast is exactly the
-/// assignment — they carry no length or padding, unlike a `BIT(n)` / `CHAR(n)` cast — so
-/// `INSERT INTO t(int_col) VALUES ('123')` stores `123` and `VALUES ('xyz')` loud-rejects at
-/// evaluation. NUMERIC is included so a `'NaN'` (or any string) literal lands as a real `Numeric`
-/// in the row, not a stray `Text`: the tuple codec parses it either way, but a text-typed row value
-/// would encode a *text* index key that never matches the `Numeric` key a query builds. Every other
-/// column type keeps its own assignment path: a `BIT`/temporal/range/… column already accepts a text
-/// literal through [`assignable`] with its own length/parse rules, which a cast here would wrongly
-/// relax. A non-literal operand or any other target is unchanged.
-pub(super) fn coerce_insert_literal(typed: TypedExpr, column: ColumnType) -> TypedExpr {
+/// assignment (they carry no length or padding, unlike a `BIT(n)` / `CHAR(n)` cast), so
+/// `INSERT INTO t(int_col) VALUES ('123')` and `UPDATE t SET int_col = '123'` store `123`, and
+/// `'xyz'` loud-rejects at evaluation as the cast's invalid-representation error (`22P02`). NUMERIC
+/// is included so a `'NaN'` (or any string) literal lands as a real `Numeric` in the row, not a
+/// stray `Text`: the tuple codec parses it either way, but a text-typed row value would encode a
+/// *text* index key that never matches the `Numeric` key a query builds. Every other column type
+/// keeps its own assignment path: a `BIT`/temporal/range/… column already accepts a text literal
+/// through [`assignable`] with its own length/parse rules, which a cast here would wrongly relax. A
+/// non-literal operand (a text column, `'a' || 'b'`, `'5'::text`, a parameter) or any other target
+/// is unchanged, so it stays a type mismatch where it was one.
+pub(super) fn coerce_assigned_literal(typed: TypedExpr, column: ColumnType) -> TypedExpr {
     if matches!(&typed.kind, TypedExprKind::Literal(ast::Value::Text(_)))
         && matches!(
             column.physical(),

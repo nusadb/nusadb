@@ -247,7 +247,10 @@ fn analyze_on_conflict(
                 "DEFAULT in ON CONFLICT DO UPDATE SET".to_owned(),
             ));
         };
-        let value = analyze_expr(expr, &scope, catalog, Some(column.ty))?;
+        let value = super::expr::coerce_assigned_literal(
+            analyze_expr(expr, &scope, catalog, Some(column.ty))?,
+            column.ty,
+        );
         check_assignable(column, &value)?;
         reject_conflict_subquery(&value)?;
         typed.push((index, value));
@@ -783,7 +786,7 @@ pub(super) fn analyze_insert_value(
     // evaluation. (A genuinely TEXT-typed value into a non-text column still stays a real mismatch;
     // bit / temporal / … columns already accept a text literal through their own length-checked
     // assignment path, so they are left untouched here.)
-    let typed = super::expr::coerce_insert_literal(typed, column.ty);
+    let typed = super::expr::coerce_assigned_literal(typed, column.ty);
     check_assignable(column, &typed)?;
     Ok(typed)
 }
@@ -1196,8 +1199,12 @@ pub(super) fn analyze_update(
             continue;
         };
         // A `NULL` for a `NOT NULL` column is refused by the executor, after the row's `BEFORE`
-        // triggers, which may replace it.
-        let value = analyze_expr(expr, &scope, catalog, Some(column.ty))?;
+        // triggers, which may replace it. A bare string literal takes the column's type, as in
+        // `INSERT`.
+        let value = super::expr::coerce_assigned_literal(
+            analyze_expr(expr, &scope, catalog, Some(column.ty))?,
+            column.ty,
+        );
         check_assignable(column, &value)?;
         assignments.push(Assignment {
             column: index,
@@ -1532,7 +1539,10 @@ fn analyze_merge_when(
                         table: table.name.clone(),
                         column: col_idx.to_string(),
                     })?;
-                let value = analyze_expr(val, scope, catalog, Some(column.ty))?;
+                let value = super::expr::coerce_assigned_literal(
+                    analyze_expr(val, scope, catalog, Some(column.ty))?,
+                    column.ty,
+                );
                 check_assignable(column, &value)?;
                 values.push(value);
             }
@@ -1567,7 +1577,10 @@ fn analyze_merge_matched_action(
                     typed.push(Assignment::default_of(index, column.ty));
                     continue;
                 };
-                let value = analyze_expr(expr, scope, catalog, Some(column.ty))?;
+                let value = super::expr::coerce_assigned_literal(
+                    analyze_expr(expr, scope, catalog, Some(column.ty))?,
+                    column.ty,
+                );
                 check_assignable(column, &value)?;
                 typed.push(Assignment {
                     column: index,
@@ -1661,7 +1674,10 @@ pub(super) fn analyze_instead_of_insert(
                     let typed = match cell {
                         // A per-cell DEFAULT on a view is a NULL (views carry no defaults).
                         None => null_for(ty),
-                        Some(expr) => super::analyze_expr(&expr, &[], catalog, Some(ty))?,
+                        Some(expr) => super::expr::coerce_assigned_literal(
+                            super::analyze_expr(&expr, &[], catalog, Some(ty))?,
+                            ty,
+                        ),
                     };
                     if let Some(slot) = full.get_mut(pos) {
                         *slot = typed;
@@ -1737,7 +1753,10 @@ pub(super) fn analyze_instead_of_update(
                 "DEFAULT in an UPDATE of a view with an INSTEAD OF trigger".to_owned(),
             ));
         };
-        let value = super::analyze_expr(expr, &scope, catalog, Some(ty))?;
+        let value = super::expr::coerce_assigned_literal(
+            super::analyze_expr(expr, &scope, catalog, Some(ty))?,
+            ty,
+        );
         assignments.push((pos, value));
     }
     let returning = analyze_returning(

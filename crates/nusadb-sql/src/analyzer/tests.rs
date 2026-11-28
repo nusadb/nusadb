@@ -1895,9 +1895,30 @@ fn update_duplicate_assignment_is_rejected() {
 
 #[test]
 fn update_type_mismatch_is_rejected() {
+    for sql in [
+        "UPDATE users SET id = name",
+        "UPDATE users SET id = 'x' || 'y'",
+        "UPDATE users SET id = '5'::text",
+    ] {
+        assert!(
+            matches!(plan(sql, &catalog()), Err(Error::TypeMismatch { .. })),
+            "{sql}"
+        );
+    }
+}
+
+/// A quoted literal assigned in `UPDATE ... SET` takes the column's type, as in `INSERT`: the plan
+/// casts it, and a literal that does not read as the type is refused when the cast runs.
+#[test]
+fn update_assigns_a_quoted_literal_as_the_column_type() {
+    let LogicalPlan::Update(p) = plan("UPDATE users SET id = 'x'", &catalog()).unwrap() else {
+        panic!("expected Update plan");
+    };
+    assert_eq!(p.assignments[0].value.ty, ColumnType::Int);
     assert!(matches!(
-        plan("UPDATE users SET id = 'x'", &catalog()),
-        Err(Error::TypeMismatch { .. }),
+        &p.assignments[0].value.kind,
+        TypedExprKind::Cast(inner, false)
+            if matches!(inner.kind, TypedExprKind::Literal(crate::ast::Value::Text(_)))
     ));
 }
 

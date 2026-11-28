@@ -5410,11 +5410,22 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
         },
         // From Text — a value that does not parse as the target is a data exception (a runtime value
         // error), not a static type mismatch, so it carries the invalid-representation code.
-        (ast::Value::Text(s), ColumnType::Int) => s
-            .trim()
-            .parse::<i64>()
-            .map(ast::Value::Int)
-            .map_err(|_| invalid_cast(s, ColumnType::Int)),
+        // A text that spells an integer too large for any integer column is out of range (`22003`),
+        // not malformed.
+        (ast::Value::Text(s), ColumnType::Int) => {
+            s.trim().parse::<i64>().map(ast::Value::Int).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                ) {
+                    Error::NumericOutOfRange(format!(
+                        "value \"{s}\" is out of range for type bigint"
+                    ))
+                } else {
+                    invalid_cast(s, ColumnType::Int)
+                }
+            })
+        },
         (ast::Value::Text(s), ColumnType::Float) => s
             .trim()
             .parse::<f64>()
