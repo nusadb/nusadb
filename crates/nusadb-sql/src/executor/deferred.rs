@@ -1735,7 +1735,7 @@ fn production_lines(text: &str) -> Vec<&str> {
 }
 
 /// Every `.rs` file under `dir`, recursively, except test files (`tests.rs`, anything under a
-/// `tests` directory), as `(path, text)`.
+/// `tests` directory), as `(path, text)`, the path in [`scan_name`] form.
 #[cfg(test)]
 fn source_files(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1756,9 +1756,16 @@ fn source_files(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
             && name != "tests.rs"
             && let Ok(text) = std::fs::read_to_string(&path)
         {
-            out.push((path.display().to_string(), text));
+            out.push((scan_name(&path), text));
         }
     }
+}
+
+/// `path` with `/` between its parts on every platform, so a scan matches a file by a suffix such
+/// as `executor/mod.rs` wherever the sources are.
+#[cfg(test)]
+fn scan_name(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -2055,6 +2062,20 @@ mod tests {
     /// skip the deferred checks (a commit or prepare) or leave the queue out of step (a rollback
     /// or savepoint). The allowed exceptions are the wrappers themselves and the prepare that
     /// follows the deferred checks.
+    /// A path is matched by a `/`-separated suffix, so a path spelt with the other separator is
+    /// read with `/` in its place.
+    #[test]
+    fn a_scanned_path_is_named_with_forward_slashes() {
+        assert_eq!(
+            scan_name(std::path::Path::new(r"src\executor\mod.rs")),
+            "src/executor/mod.rs"
+        );
+        assert_eq!(
+            scan_name(&std::path::Path::new("src").join("executor").join("mod.rs")),
+            "src/executor/mod.rs"
+        );
+    }
+
     #[test]
     fn transaction_boundaries_go_through_the_wrappers() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
