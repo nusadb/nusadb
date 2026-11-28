@@ -1,8 +1,9 @@
 //! `CREATE TABLE new (LIKE src INCLUDING ...)` names every index and index-backed constraint it
 //! copies after the new table, never after the source: `<new>_pkey`, `<new>_<columns>_key`,
 //! `<new>_<columns>_idx` and `<new>_<columns>_excl`, with a number after the label when the name is
-//! taken. A copied `CHECK` named after the source is named after the new table; one the user named
-//! keeps its name.
+//! taken. A copied `CHECK` with a name the engine chose for the source (`<src>_check`,
+//! `<src>_check<N>`) is named after the new table; one the user named keeps its name, whatever it
+//! starts with.
 
 #![allow(
     clippy::unwrap_used,
@@ -216,4 +217,43 @@ async fn a_like_clause_beside_another_element_is_refused_as_unsupported() {
     ] {
         refused(root, sql, "0A000").await;
     }
+}
+
+/// A `CHECK` the user named keeps its name in the copy even when the name starts with the source's,
+/// so it is dropped by that name; one the engine named for the source is named after the copy,
+/// numbered as the engine numbers them.
+#[tokio::test]
+async fn a_check_the_user_named_keeps_its_name() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(
+        root,
+        "CREATE TABLE za (id INT PRIMARY KEY, n INT CHECK (n > 0), m INT CHECK (m > -10), \
+         CONSTRAINT za_user CHECK (n < 1000), CONSTRAINT za_checked CHECK (m < 100), CONSTRAINT \
+         za_check_m CHECK (m <> 7))",
+    )
+    .await;
+    ok(root, "ALTER TABLE za ADD CHECK (n <> 5)").await;
+    ok(root, "CREATE TABLE zb (LIKE za INCLUDING ALL)").await;
+    let checks = one(
+        root,
+        "SELECT string_agg(constraint_name, ',' ORDER BY constraint_name) FROM \
+         information_schema.table_constraints WHERE table_name = 'zb' AND constraint_type = \
+         'CHECK' AND constraint_name NOT LIKE 'nusadb_%'",
+    )
+    .await;
+    assert_eq!(
+        checks,
+        "za_check_m,za_checked,za_user,zb_check,zb_check1,zb_check2"
+    );
+    // Each kept name names the copy's constraint, which the copy enforces until it is dropped.
+    refused(root, "INSERT INTO zb VALUES (1, 1000, 1)", "23514").await;
+    ok(root, "ALTER TABLE zb DROP CONSTRAINT za_user").await;
+    ok(root, "INSERT INTO zb VALUES (1, 1000, 1)").await;
+    ok(root, "ALTER TABLE zb DROP CONSTRAINT za_checked").await;
+    ok(root, "ALTER TABLE zb DROP CONSTRAINT za_check_m").await;
+    ok(root, "ALTER TABLE zb DROP CONSTRAINT zb_check1").await;
+    // The source keeps every one of its own.
+    refused(root, "ALTER TABLE za DROP CONSTRAINT zb_check1", "42704").await;
+    ok(root, "ALTER TABLE za DROP CONSTRAINT za_user").await;
 }

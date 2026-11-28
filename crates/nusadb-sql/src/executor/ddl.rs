@@ -1520,8 +1520,8 @@ fn overlap_err(partition: &str, existing: &str) -> Error {
 /// each predicate is valid as-is, and the constraint names are per-table, so reusing them cannot
 /// collide.
 ///
-/// Per [`ast::LikeOptions`]: user `CHECK` constraints are copied (`CONSTRAINTS`), one named after
-/// the source renamed after the new table and one the user named keeping its name
+/// Per [`ast::LikeOptions`]: user `CHECK` constraints are copied (`CONSTRAINTS`), one the engine
+/// named for the source renamed after the new table and one the user named keeping its name
 /// ([`LikeNames::after_new_table`]); `PRIMARY KEY`, `UNIQUE` and `EXCLUDE` constraints
 /// and secondary indexes are re-declared under names chosen for the new table ([`LikeNames`]),
 /// never the source's, whatever the source is called now (`INDEXES`); column defaults are copied
@@ -1758,16 +1758,19 @@ impl<'a> LikeNames<'a> {
         })
     }
 
-    /// The name for a copied `CHECK` constraint of `src` named `name`: one named after the source
-    /// (`<src>_...`, as the constraints a `CREATE TABLE` names itself are) is named after the new
-    /// table instead, with a number added when this table holds the name already; a name of the
-    /// user's own is kept. Now taken.
+    /// The name for a copied `CHECK` constraint of `src` named `name`: one of the shape the engine
+    /// gives a check it names itself (`<src>_check`, `<src>_check<N>`) is named after the new table
+    /// instead, with a number added when this table holds the name already; any other name is the
+    /// user's own and is kept, whatever it starts with. Now taken.
     fn after_new_table(&mut self, name: &str, src: &TableSchema) -> String {
         let source = format!(
             "{}_",
             crate::analyzer::qualified_display(&src.schema, &src.name)
         );
-        let Some(rest) = name.strip_prefix(&source) else {
+        let Some(rest) = name
+            .strip_prefix(&source)
+            .filter(|rest| is_generated_check_suffix(rest))
+        else {
             return name.to_owned();
         };
         let stem = format!("{}_{rest}", self.base);
@@ -1813,6 +1816,14 @@ impl<'a> LikeNames<'a> {
             pass += 1;
         }
     }
+}
+
+/// Whether `rest`, what follows `<table>_` in a `CHECK` constraint's name, is the part the engine
+/// writes when it names a check itself: `check`, then the number that tells it from the table's
+/// other checks, if any.
+fn is_generated_check_suffix(rest: &str) -> bool {
+    rest.strip_prefix("check")
+        .is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The word an index key stands for in a name chosen for it: a column's name, the name of the
