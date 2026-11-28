@@ -2081,6 +2081,44 @@ pub(super) fn scan_text_catalog(
     Ok(out)
 }
 
+/// Every row of the system catalog `catalog` visible to `txn`, as stored, or none when the catalog
+/// has never been written to.
+///
+/// # Errors
+/// Propagates the engine's lookup and scan errors.
+pub(super) fn scan_catalog_tuples(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+) -> Result<Vec<nusadb_core::engine::SharedTuple>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
+/// The first column of a stored row of the text catalog `catalog`, read in place: the name the row
+/// is about.
+///
+/// # Errors
+/// A row whose first column is not a present text value, which no catalog this build writes holds:
+/// the statement is refused rather than judged against a partial catalog, as
+/// [`scan_text_catalog`] refuses it.
+pub(super) fn catalog_key<'a>(tuple: &'a [u8], catalog: &str) -> Result<&'a str, Error> {
+    row::leading_text(tuple).ok_or_else(|| Error::Coded {
+        message: format!(
+            "system catalog {catalog} holds a row this build cannot decode; the statement is \
+             refused rather than judged against a partial catalog"
+        ),
+        sqlstate: crate::error::INTERNAL_ERROR,
+    })
+}
+
 /// Whether a stored SQL fragment refers to `column` as a whole identifier, rather than as part of a
 /// longer name.
 ///

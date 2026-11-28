@@ -284,6 +284,15 @@ pub(crate) fn coerce_enum(
     }
 }
 
+/// The first column of a stored tuple when it is a present text value, read in place without
+/// decoding the rest of the row; `None` when it is `NULL` or not a well-formed text value.
+pub(crate) fn leading_text(bytes: &[u8]) -> Option<&str> {
+    match bytes.first() {
+        Some(&TAG_PRESENT) => read_text_field(bytes, 1).ok().map(|(text, _)| text),
+        _ => None,
+    }
+}
+
 /// Decode a stored tuple back into a [`Row`].
 pub(crate) fn decode(bytes: &[u8], schema: &[ColumnType]) -> Result<Row, Error> {
     let mut row = Vec::with_capacity(schema.len());
@@ -1325,13 +1334,35 @@ pub(crate) fn array_elem_checked(items: &[ast::Value]) -> Result<ArrayElem, Erro
 #[cfg(test)]
 mod tests {
     use super::{
-        ArrayTextError, TAG_ARRAY, TAG_PRESENT, array_elem_checked, decode, encode,
+        ArrayTextError, TAG_ARRAY, TAG_PRESENT, array_elem_checked, decode, encode, leading_text,
         parse_array_text_checked,
     };
     use crate::ast::Value;
     use crate::error::Error;
     use nusadb_core::ColumnType;
     use nusadb_core::engine::ArrayElem;
+
+    /// The first column of a stored row is read in place when it is present text, and refused
+    /// otherwise: `NULL`, another type, or a row cut short.
+    #[test]
+    fn the_leading_text_of_a_row_is_its_first_text_column() {
+        let both = [ColumnType::Text, ColumnType::Text];
+        let row = encode(
+            &[
+                Value::Text("mv_one".to_owned()),
+                Value::Text("SELECT 1".to_owned()),
+            ],
+            &both,
+        )
+        .unwrap();
+        assert_eq!(leading_text(&row), Some("mv_one"));
+        let null = encode(&[Value::Null, Value::Text("x".to_owned())], &both).unwrap();
+        assert_eq!(leading_text(&null), None);
+        let number = encode(&[Value::Int(7)], &[ColumnType::Int]).unwrap();
+        assert_eq!(leading_text(&number), None);
+        assert_eq!(leading_text(row.get(..4).unwrap()), None);
+        assert_eq!(leading_text(&[]), None);
+    }
 
     #[test]
     fn array_elem_checked_requires_homogeneous_elements() {

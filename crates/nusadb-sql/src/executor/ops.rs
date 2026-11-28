@@ -4462,18 +4462,18 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
 /// holds no rows and is listed in `information_schema.views`.
 fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let tables = engine.list_tables_qualified_as_of(txn)?;
-    let matviews: std::collections::HashSet<String> =
-        super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[2])?
-            .into_iter()
-            .filter_map(|row| row.into_iter().next())
-            .collect();
+    let catalog_rows = super::ddl::scan_catalog_tuples(engine, txn, super::MATVIEW_CATALOG)?;
+    let mut matviews = NameSet::with_capacity(catalog_rows.len());
+    for tuple in &catalog_rows {
+        matviews.insert(super::ddl::catalog_key(tuple, super::MATVIEW_CATALOG)?);
+    }
     let mut rows = Vec::with_capacity(tables.len());
-    for (schema, name) in &tables {
+    for (schema, name) in tables {
         // Skip system tables (nusadb_* prefix) from the engine's list.
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
             continue;
         }
-        let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(name) {
+        let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(&name) {
             "MATERIALIZED VIEW"
         } else {
             "BASE TABLE"
@@ -4482,12 +4482,56 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
             ast::Value::Text("nusadb".to_owned()),
             // The table's real namespace, not a blanket `public`: a schema-qualified table
             // (`dev.t`) reports `dev`, letting driver/GUI catalog introspection place it correctly.
-            ast::Value::Text(schema.clone()),
-            ast::Value::Text(name.clone()),
+            ast::Value::Text(schema),
+            ast::Value::Text(name),
             ast::Value::Text(kind.to_owned()),
         ]);
     }
     Ok(rows)
+}
+
+/// A set of names borrowed from catalog rows, asked whether it holds a name. The first byte and the
+/// length of every name in it are kept as bits too, so most names it does not hold are told so
+/// without being hashed.
+struct NameSet<'a> {
+    names: std::collections::HashSet<&'a str>,
+    /// Bit `b` of word `b / 64`: a name in the set starts with byte `b`.
+    first: [u64; 4],
+    /// Bit `n % 64`: a name in the set is `n` bytes long.
+    lengths: u64,
+}
+
+impl<'a> NameSet<'a> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            names: std::collections::HashSet::with_capacity(capacity),
+            first: [0; 4],
+            lengths: 0,
+        }
+    }
+
+    fn insert(&mut self, name: &'a str) {
+        let (word, bit) = Self::first_bit(name);
+        if let Some(slot) = self.first.get_mut(word) {
+            *slot |= bit;
+        }
+        self.lengths |= 1 << (name.len() % 64);
+        self.names.insert(name);
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        let (word, bit) = Self::first_bit(name);
+        self.first.get(word).is_some_and(|slot| slot & bit != 0)
+            && self.lengths & (1 << (name.len() % 64)) != 0
+            && self.names.contains(name)
+    }
+
+    /// The word and the bit of `first` that stand for `name`'s first byte (the empty name has its
+    /// own, byte 0's).
+    fn first_bit(name: &str) -> (usize, u64) {
+        let byte = name.as_bytes().first().copied().unwrap_or(0);
+        (usize::from(byte / 64), 1 << (byte % 64))
+    }
 }
 
 /// `information_schema.columns`: one row per column of every user table.
@@ -6603,5 +6647,29 @@ mod stage_share_tests {
         drop(held);
         assert_eq!(stage.unwrap_err().sqlstate(), "53200");
         assert!(super::enforce_work_mem(&[vec![Value::Int(1)]]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod name_set_tests {
+    use super::NameSet;
+
+    /// The set answers exactly what it holds, whatever the first byte and the length of a name,
+    /// lengths a multiple of 64 apart and the empty name included.
+    #[test]
+    fn a_name_set_holds_exactly_what_was_put_in() {
+        let long = "x".repeat(70);
+        let names = ["m1", "", "é", "zz", long.as_str()];
+        let mut set = NameSet::with_capacity(names.len());
+        for name in names {
+            set.insert(name);
+        }
+        for name in names {
+            assert!(set.contains(name), "{name:?}");
+        }
+        let six = "x".repeat(6);
+        for other in ["m2", "t1", "m", "é1", "zzz", "Zz", six.as_str(), "x"] {
+            assert!(!set.contains(other), "{other:?}");
+        }
     }
 }
