@@ -2851,7 +2851,8 @@ SELECT * FROM information_schema.nusadb_comments;     -- COMMENT ON comments
 SELECT * FROM nusadb_databases;       -- every database in this server
 SELECT * FROM nusadb_prepared_xacts;  -- prepared transactions (transaction, gid, prepared, owner, database)
 SELECT * FROM nusadb_triggers;        -- likewise nusadb_roles, nusadb_policies, nusadb_procedures,
-                                      -- nusadb_functions, nusadb_matviews
+                                      -- nusadb_functions, nusadb_matviews, nusadb_rls,
+                                      -- nusadb_role_members
 
 SELECT version(), current_user, current_database(), current_schema();
 SELECT nusadb_typeof(1.5), nusadb_typeof(now());
@@ -2871,8 +2872,14 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 param_names, body, language, return_type)`, `nusadb_matviews (name, def, schema)` (`schema` is
 `public` for every materialized view, the schema they all live in),
 `nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
+`nusadb_rls (table, schema)`, `nusadb_role_members (role, member, admin)`,
 `nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
-`information_schema`. The `nusadb_` prefix is reserved for any other role in the names of tables,
+`information_schema`. `nusadb_rls` holds one row for each table whose row-level security is
+enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
+dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
+in every schema. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`
+made: `member` is a member of `role`, and `admin` is `t` when it was granted `WITH ADMIN OPTION`,
+else `f`. The `nusadb_` prefix is reserved for any other role in the names of tables,
 views, sequences and indexes too, including the index of a primary key, unique or exclusion
 constraint: creating one so named is refused with `42501`. A sequence name that is already taken
 answers as any other taken name does (`42P07`, or a notice and nothing done with `IF NOT EXISTS`),
