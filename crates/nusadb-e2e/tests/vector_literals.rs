@@ -187,6 +187,18 @@ async fn a_literal_that_does_not_fit_is_refused_saying_why() {
             "22P02",
             "a vector must have at least 1 dimension",
         ),
+        // The literal is read as the statement is analyzed, so it is refused where no row is read
+        // and where nothing runs.
+        (
+            "SELECT '[]'::vector FROM items WHERE false",
+            "22P02",
+            "a vector must have at least 1 dimension",
+        ),
+        (
+            "EXPLAIN SELECT id FROM items ORDER BY emb <-> '[]'::vector LIMIT 1",
+            "22P02",
+            "a vector must have at least 1 dimension",
+        ),
         (
             "INSERT INTO items VALUES (9, '[1,2,3]')",
             "22P02",
@@ -313,6 +325,19 @@ async fn the_nearest_neighbour_search_checks_a_vector_known_when_it_runs() {
                         "`{sql}` (indexed: {indexed}, extended: {extended})"
                     );
                 }
+            }
+            // The query vector is checked against the column before any row is: a search that
+            // compares no row, as no row passes its filter, refuses it too.
+            for op in ["<->", "<=>", "<#>", "<+>"] {
+                let sql = format!(
+                    "SELECT id FROM items WHERE id < 0 ORDER BY emb {op} ('[1,1' || ',1]')::vector \
+                     LIMIT 2"
+                );
+                assert_eq!(
+                    answer(root, &sql, extended).await,
+                    "ERR 22023",
+                    "`{sql}` (indexed: {indexed}, extended: {extended})"
+                );
             }
             // The column's dimension, known only when it runs, answers as the literal does.
             let known = searches("('[300,0' || ',0,1]')::vector");
