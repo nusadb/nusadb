@@ -799,6 +799,36 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
     crate::stack::with_statement_stack(|| analyze_on_stack(stmt, catalog))
 }
 
+/// Read the literals a statement prepared for later runs assigns, as analyzing it reads them.
+///
+/// An `INSERT`, `UPDATE` or `MERGE` that assigns a quoted literal that does not read as its
+/// column's type is refused now, as every run of it would be, whatever its `$n` placeholders are
+/// bound to. The placeholders stand for `NULL` here; an error of any other class is left to the
+/// run, where their values are known.
+///
+/// # Errors
+/// The data exception (SQLSTATE class `22`, such as `22P02` or `22003`) that analyzing the
+/// statement raises.
+pub fn check_prepared_literals(
+    statement: &ast::Statement,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
+    if !matches!(
+        statement,
+        ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Merge(_)
+    ) {
+        return Ok(());
+    }
+    let nulls = vec![ast::Value::Null; crate::params::parameter_count(statement)];
+    let Ok(bound) = crate::params::substitute_values(statement.clone(), &nulls) else {
+        return Ok(());
+    };
+    match analyze(bound, catalog) {
+        Err(error) if error.code().starts_with("22") => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// [`analyze`], on the statement's stack.
 fn analyze_on_stack(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     // Pin the session time zone before any expression is analyzed: constant evaluation during
@@ -1385,7 +1415,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         },
         ast::Statement::Prepare { name, statement } => {
             // The body is stored un-analyzed (its `$n` types are only known at EXECUTE); count its
-            // placeholders so EXECUTE can check the argument arity.
+            // placeholders so EXECUTE can check the argument arity. A literal it assigns is read
+            // now, as every run reads it.
+            check_prepared_literals(&statement, catalog)?;
             let param_count = crate::params::parameter_count(&statement);
             Ok(LogicalPlan::Prepare {
                 name,

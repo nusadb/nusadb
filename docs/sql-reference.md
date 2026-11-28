@@ -2579,7 +2579,11 @@ DEALLOCATE by_country;       -- or DEALLOCATE ALL
 ```
 
 A prepared statement lives for the connection and survives transaction ends. Only a runnable
-query may be prepared (`SELECT`, set operation, `INSERT`, `UPDATE`, `DELETE`). Executing an
+query may be prepared (`SELECT`, set operation, `INSERT`, `UPDATE`, `DELETE`). A quoted literal an
+`INSERT`, `UPDATE` or `MERGE` assigns to a column is read as the column's type when the statement is
+prepared, by `PREPARE` or by a driver's `Parse`, so one that does not read is refused then, as every
+run would refuse it: `PREPARE p AS UPDATE t SET n = 'x' WHERE id = $1` on an integer `n` is
+`22P02`, and nothing is stored under `p`. A value bound to `$n` is read when the statement runs. Executing an
 unknown or deallocated name is `26000`; the wrong number of arguments is `42883`;
 `EXECUTE ... USING` is not accepted.
 
@@ -3649,7 +3653,7 @@ trigger. So `UPDATE t SET id = '6'` stores the integer `6` in an integer column,
 as the value it is: `22P02` for `'xyz'` or `'1.5'` into an integer column and `'maybe'` into a
 boolean one, `22003` for a number past what `BIGINT` or the column's `NUMERIC` precision holds. The
 literal is read as the statement is analyzed, so a statement that would write no row is refused
-too.
+too, and so is one being prepared ([Prepared statements](#prepared-statements)).
 Only a literal is converted: an
 expression of type `TEXT`, such as a text column, `'a' || 'b'`, `'5'::text` or `COALESCE('5', '6')`,
 assigned to a column of another type is refused with `42804`. A parameter bound as text is a

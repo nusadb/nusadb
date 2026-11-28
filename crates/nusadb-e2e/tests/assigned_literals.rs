@@ -2,7 +2,8 @@
 //! `INSERT ... VALUES`, `UPDATE ... SET` with or without `FROM`, `ON CONFLICT DO UPDATE SET`, a
 //! `MERGE` arm's `UPDATE SET` and `INSERT VALUES`, and a write to a view through its `INSTEAD OF`
 //! trigger. A literal that does not read as the type is refused as the value it is (`22P02`,
-//! `22003`); an expression typed as text stays a type mismatch (`42804`).
+//! `22003`), when the statement is analyzed and when it is prepared; an expression typed as text
+//! stays a type mismatch (`42804`).
 
 #![allow(
     clippy::unwrap_used,
@@ -14,7 +15,8 @@
 
 mod wire_session;
 
-use wire_session::{Conn, Db, ok, one, run_as};
+use nusadb_wire::{BackendMessage, FrontendMessage};
+use wire_session::{Conn, Db, next, ok, one, run, run_as, send};
 
 const MISMATCH: &str = "42804";
 const BAD_TEXT: &str = "22P02";
@@ -304,4 +306,120 @@ async fn a_literal_is_read_before_any_row_is() {
         // A literal that reads as the type is fine with no row to write.
         ok_as(root, "UPDATE t SET id = '7' WHERE false", extended).await;
     }
+}
+
+/// A statement prepared with `PREPARE` reads the literals it assigns when it is prepared: one that
+/// does not read as its column's type is refused then, and nothing is stored under the name.
+#[tokio::test]
+async fn prepare_reads_an_assigned_literal() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    for (sql, code) in [
+        (
+            "PREPARE p AS UPDATE t SET n = 'bad' WHERE id = $1",
+            BAD_TEXT,
+        ),
+        (
+            "PREPARE p AS UPDATE t SET b = 'maybe' WHERE id = $1",
+            BAD_TEXT,
+        ),
+        (
+            "PREPARE p(int) AS UPDATE t SET n = '123456' WHERE id = $1",
+            OUT_OF_RANGE,
+        ),
+        (
+            "PREPARE p AS INSERT INTO t (id, s) VALUES ($1, 'x')",
+            BAD_TEXT,
+        ),
+        (
+            "PREPARE p AS INSERT INTO t (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET f = 'zz'",
+            BAD_TEXT,
+        ),
+    ] {
+        refused_as(root, sql, code, false).await;
+        refused_as(root, "EXECUTE p(1)", "26000", false).await;
+    }
+    // A literal that reads as the type is prepared, and runs with each value bound.
+    ok(
+        root,
+        "PREPARE p AS UPDATE t SET n = '2.5', s = $2 WHERE id = $1",
+    )
+    .await;
+    ok(root, "EXECUTE p(1, 9)").await;
+    assert_eq!(one(root, "SELECT n FROM t WHERE id = 1").await, "2.50");
+    assert_eq!(one(root, "SELECT s FROM t WHERE id = 1").await, "9");
+    // An error a bound value decides is still the run's.
+    ok(root, "PREPARE q AS UPDATE t SET s = $1 WHERE id = 1").await;
+    refused_as(root, "EXECUTE q('x')", BAD_TEXT, false).await;
+}
+
+/// What a `Parse` alone is answered with: `None` for `ParseComplete`, else the error's SQLSTATE.
+async fn parse_alone(conn: &mut Conn, name: &str, sql: &str) -> Option<String> {
+    send(
+        conn,
+        FrontendMessage::Parse {
+            name: name.to_owned(),
+            sql: sql.to_owned(),
+            param_types: Vec::new(),
+        },
+    )
+    .await;
+    send(conn, FrontendMessage::Sync).await;
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::Error { code, .. } => refused = Some(code),
+            BackendMessage::ReadyForQuery(_) => return refused,
+            _ => {},
+        }
+    }
+}
+
+/// A statement given by the extended protocol's `Parse` reads the literals it assigns then, as
+/// `PREPARE` does: one that does not read is refused at `Parse`, before any `Bind`, and fails an
+/// open block; a statement whose literals read is parsed as before.
+#[tokio::test]
+async fn parse_reads_an_assigned_literal() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    ok(root, "CREATE TABLE src (k INT, v TEXT)").await;
+    for (sql, code) in [
+        ("UPDATE t SET n = 'bad' WHERE id = $1", Some(BAD_TEXT)),
+        ("update t SET b = 'maybe' WHERE id = $1", Some(BAD_TEXT)),
+        (
+            "INSERT INTO t (id, big) VALUES ($1, '1e30')",
+            Some(BAD_TEXT),
+        ),
+        (
+            "UPDATE t SET n = '123456' WHERE id = $1",
+            Some(OUT_OF_RANGE),
+        ),
+        (
+            "MERGE INTO t USING src ON t.id = src.k WHEN MATCHED THEN UPDATE SET r = 'q'",
+            Some(BAD_TEXT),
+        ),
+        ("UPDATE t SET n = '2.5' WHERE id = $1", None),
+        ("UPDATE t SET txt = 'anything' WHERE id = $1", None),
+        ("SELECT 'bad' FROM t WHERE id = $1", None),
+        ("UPDATE nosuch SET n = 'bad'", None),
+    ] {
+        assert_eq!(
+            parse_alone(root, "s", sql).await.as_deref(),
+            code,
+            "`{sql}`"
+        );
+    }
+    // In a block, the refusal fails the block, as a refused statement does.
+    ok(root, "BEGIN").await;
+    assert_eq!(
+        parse_alone(root, "", "UPDATE t SET n = 'bad' WHERE id = $1")
+            .await
+            .as_deref(),
+        Some(BAD_TEXT)
+    );
+    assert_eq!(run(root, "SELECT 1").await.unwrap_err(), "25P02");
+    ok(root, "ROLLBACK").await;
+    assert_eq!(one(root, "SELECT count(*) FROM t").await, "1");
 }
