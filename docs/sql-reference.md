@@ -3627,7 +3627,9 @@ A quoted literal assigned to a column takes the column's type wherever a stateme
 trigger. So `UPDATE t SET id = '6'` stores the integer `6` in an integer column, as
 `INSERT INTO t (id) VALUES ('6')` does. A literal that does not read as the column's type is refused
 as the value it is: `22P02` for `'xyz'` or `'1.5'` into an integer column and `'maybe'` into a
-boolean one, `22003` for a number past what `BIGINT` or the column's `NUMERIC` precision holds.
+boolean one, `22003` for a number past what `BIGINT` or the column's `NUMERIC` precision holds. The
+literal is read as the statement is analyzed, so a statement that would write no row is refused
+too.
 Only a literal is converted: an
 expression of type `TEXT`, such as a text column, `'a' || 'b'`, `'5'::text` or `COALESCE('5', '6')`,
 assigned to a column of another type is refused with `42804`. A parameter bound as text is a

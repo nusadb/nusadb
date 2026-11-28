@@ -587,10 +587,11 @@ fn insert_arity_mismatch_is_rejected() {
 #[test]
 fn insert_string_literal_coerces_and_bad_type_is_rejected() {
     // A string literal is unknown-typed and adopts the INT column, so it type-checks; an unparseable
-    // value loud-rejects at *evaluation* (invalid_text_representation), not as a compile-time
-    // mismatch — matching the reference engine's implicit-coercion behavior.
+    // value is refused as the value it is (invalid_text_representation, 22P02) when the statement
+    // is analyzed, not as a type mismatch, matching the reference engine's implicit coercion.
     assert!(plan("INSERT INTO users (id) VALUES ('123')", &catalog()).is_ok());
-    assert!(plan("INSERT INTO users (id) VALUES ('not an int')", &catalog()).is_ok());
+    let refused = plan("INSERT INTO users (id) VALUES ('not an int')", &catalog()).unwrap_err();
+    assert_eq!(refused.sqlstate(), "22P02");
     // A genuinely non-text, non-numeric value into an INT column stays a real type mismatch.
     assert!(matches!(
         plan("INSERT INTO users (id) VALUES (TRUE)", &catalog()),
@@ -1908,10 +1909,12 @@ fn update_type_mismatch_is_rejected() {
 }
 
 /// A quoted literal assigned in `UPDATE ... SET` takes the column's type, as in `INSERT`: the plan
-/// casts it, and a literal that does not read as the type is refused when the cast runs.
+/// casts it, and a literal that does not read as the type is refused as the statement is analyzed.
 #[test]
 fn update_assigns_a_quoted_literal_as_the_column_type() {
-    let LogicalPlan::Update(p) = plan("UPDATE users SET id = 'x'", &catalog()).unwrap() else {
+    let refused = plan("UPDATE users SET id = 'x'", &catalog()).unwrap_err();
+    assert_eq!(refused.sqlstate(), "22P02");
+    let LogicalPlan::Update(p) = plan("UPDATE users SET id = '5'", &catalog()).unwrap() else {
         panic!("expected Update plan");
     };
     assert_eq!(p.assignments[0].value.ty, ColumnType::Int);

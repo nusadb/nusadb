@@ -250,7 +250,7 @@ fn analyze_on_conflict(
         let value = super::expr::coerce_assigned_literal(
             analyze_expr(expr, &scope, catalog, Some(column.ty))?,
             column.ty,
-        );
+        )?;
         check_assignable(column, &value)?;
         reject_conflict_subquery(&value)?;
         typed.push((index, value));
@@ -786,7 +786,7 @@ pub(super) fn analyze_insert_value(
     // evaluation. (A genuinely TEXT-typed value into a non-text column still stays a real mismatch;
     // bit / temporal / … columns already accept a text literal through their own length-checked
     // assignment path, so they are left untouched here.)
-    let typed = super::expr::coerce_assigned_literal(typed, column.ty);
+    let typed = super::expr::coerce_assigned_literal(typed, column.ty)?;
     check_assignable(column, &typed)?;
     Ok(typed)
 }
@@ -1204,7 +1204,7 @@ pub(super) fn analyze_update(
         let value = super::expr::coerce_assigned_literal(
             analyze_expr(expr, &scope, catalog, Some(column.ty))?,
             column.ty,
-        );
+        )?;
         check_assignable(column, &value)?;
         assignments.push(Assignment {
             column: index,
@@ -1542,7 +1542,7 @@ fn analyze_merge_when(
                 let value = super::expr::coerce_assigned_literal(
                     analyze_expr(val, scope, catalog, Some(column.ty))?,
                     column.ty,
-                );
+                )?;
                 check_assignable(column, &value)?;
                 values.push(value);
             }
@@ -1580,7 +1580,7 @@ fn analyze_merge_matched_action(
                 let value = super::expr::coerce_assigned_literal(
                     analyze_expr(expr, scope, catalog, Some(column.ty))?,
                     column.ty,
-                );
+                )?;
                 check_assignable(column, &value)?;
                 typed.push(Assignment {
                     column: index,
@@ -1677,7 +1677,7 @@ pub(super) fn analyze_instead_of_insert(
                         Some(expr) => super::expr::coerce_assigned_literal(
                             super::analyze_expr(&expr, &[], catalog, Some(ty))?,
                             ty,
-                        ),
+                        )?,
                     };
                     if let Some(slot) = full.get_mut(pos) {
                         *slot = typed;
@@ -1756,7 +1756,7 @@ pub(super) fn analyze_instead_of_update(
         let value = super::expr::coerce_assigned_literal(
             super::analyze_expr(expr, &scope, catalog, Some(ty))?,
             ty,
-        );
+        )?;
         assignments.push((pos, value));
     }
     let returning = analyze_returning(

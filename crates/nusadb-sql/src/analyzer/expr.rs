@@ -5201,28 +5201,37 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
 /// Those types accept a text value only as an unknown literal, and for them a cast is exactly the
 /// assignment (they carry no length or padding, unlike a `BIT(n)` / `CHAR(n)` cast), so
 /// `INSERT INTO t(int_col) VALUES ('123')` and `UPDATE t SET int_col = '123'` store `123`, and
-/// `'xyz'` loud-rejects at evaluation as the cast's invalid-representation error (`22P02`). NUMERIC
+/// `'xyz'` is refused with the cast's invalid-representation error (`22P02`). NUMERIC
 /// is included so a `'NaN'` (or any string) literal lands as a real `Numeric` in the row, not a
 /// stray `Text`: the tuple codec parses it either way, but a text-typed row value would encode a
 /// *text* index key that never matches the `Numeric` key a query builds. Every other column type
 /// keeps its own assignment path: a `BIT`/temporal/range/… column already accepts a text literal
 /// through [`assignable`] with its own length/parse rules, which a cast here would wrongly relax. A
-/// non-literal operand (a text column, `'a' || 'b'`, `'5'::text`, a parameter) or any other target
-/// is unchanged, so it stays a type mismatch where it was one.
-pub(super) fn coerce_assigned_literal(typed: TypedExpr, column: ColumnType) -> TypedExpr {
-    if matches!(&typed.kind, TypedExprKind::Literal(ast::Value::Text(_)))
-        && matches!(
-            column.physical(),
-            ColumnType::Int | ColumnType::Float | ColumnType::Bool | ColumnType::Numeric { .. }
-        )
-    {
-        TypedExpr {
-            kind: TypedExprKind::Cast(Box::new(typed), false),
-            ty: column.physical(),
-        }
-    } else {
-        typed
+/// non-literal operand (a text column, `'a' || 'b'`, `'5'::text`) or any other target is
+/// unchanged, so it stays a type mismatch where it was one; a parameter bound as text arrives as a
+/// literal and is assigned as one.
+///
+/// The literal is read as the type here, so one that does not read as it is refused as the
+/// statement is analyzed, before any row is read, even by a statement that would write no row.
+pub(super) fn coerce_assigned_literal(
+    typed: TypedExpr,
+    column: ColumnType,
+) -> Result<TypedExpr, Error> {
+    let TypedExprKind::Literal(ast::Value::Text(text)) = &typed.kind else {
+        return Ok(typed);
+    };
+    let ty = column.physical();
+    if !matches!(
+        ty,
+        ColumnType::Int | ColumnType::Float | ColumnType::Bool | ColumnType::Numeric { .. }
+    ) {
+        return Ok(typed);
     }
+    crate::executor::eval::cast_value(ast::Value::Text(text.clone()), ty)?;
+    Ok(TypedExpr {
+        kind: TypedExprKind::Cast(Box::new(typed), false),
+        ty,
+    })
 }
 
 /// Coerce a bare `TEXT` literal argument to a function's declared parameter type when the reference

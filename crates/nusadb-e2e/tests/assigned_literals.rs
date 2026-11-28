@@ -270,3 +270,38 @@ async fn a_parameter_bound_as_text_is_assigned_as_in_insert() {
         Some(BAD_TEXT)
     );
 }
+
+/// A literal that does not read as the column's type is refused as the statement is analyzed, so
+/// even a statement that writes no row is refused.
+#[tokio::test]
+async fn a_literal_is_read_before_any_row_is() {
+    for extended in [false, true] {
+        let mut db = Db::new().await;
+        let root = &mut db.root;
+        setup(root).await;
+        ok(root, "CREATE TABLE src (k INT, v TEXT)").await;
+        for (sql, code) in [
+            ("UPDATE t SET id = 'xyz' WHERE false", BAD_TEXT),
+            ("UPDATE t SET b = 'maybe' WHERE id = 42", BAD_TEXT),
+            ("UPDATE t SET n = '123456' WHERE false", OUT_OF_RANGE),
+            ("UPDATE t SET s = 'q' FROM src WHERE src.k = t.id", BAD_TEXT),
+            (
+                "MERGE INTO t USING src ON t.id = src.k WHEN MATCHED THEN UPDATE SET s = 'q'",
+                BAD_TEXT,
+            ),
+            (
+                "MERGE INTO t USING src ON t.id = src.k WHEN NOT MATCHED THEN INSERT (id) VALUES \
+                 ('x')",
+                BAD_TEXT,
+            ),
+            (
+                "INSERT INTO t (id) SELECT 2 WHERE false ON CONFLICT (id) DO UPDATE SET s = 'zz'",
+                BAD_TEXT,
+            ),
+        ] {
+            refused_as(root, sql, code, extended).await;
+        }
+        // A literal that reads as the type is fine with no row to write.
+        ok_as(root, "UPDATE t SET id = '7' WHERE false", extended).await;
+    }
+}
