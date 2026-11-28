@@ -1,7 +1,7 @@
 //! What `information_schema` says of materialized views, plain views and vector columns: a
 //! materialized view is listed in `information_schema.tables` as `MATERIALIZED VIEW`, a vector
-//! column reports its dimension as its declared length, and `nusadb_matviews` names each
-//! materialized view's schema.
+//! column reports its dimension as its declared length, `nusadb_matviews` names each materialized
+//! view's schema, and `SHOW COLUMNS` refuses a plain view naming the view alone.
 
 #![allow(
     clippy::unwrap_used,
@@ -13,7 +13,8 @@
 
 mod wire_session;
 
-use wire_session::{Conn, DENIED, Db, ok, one, refused};
+use nusadb_wire::{BackendMessage, FrontendMessage};
+use wire_session::{Conn, DENIED, Db, next, ok, one, refused, send};
 
 async fn setup(root: &mut Conn) {
     ok(
@@ -148,4 +149,65 @@ async fn the_materialized_view_catalog_names_each_views_schema() {
     .await;
     // No other schema holds it.
     refused(root, "SELECT * FROM app.nusadb_matviews", "42P01").await;
+}
+
+/// The SQLSTATE and message `sql` is refused with.
+async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::Error { code, message } => refused = Some((code, message)),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` was not refused"))
+}
+
+/// `SHOW COLUMNS` lists the columns of a table or a materialized view; a plain view is not one it
+/// lists, so it is refused as a relation that is not there (`42P01`), naming the view and nothing
+/// it reads, whatever the role holds on the view or on its table.
+#[tokio::test]
+async fn show_columns_refuses_a_plain_view_naming_the_view_alone() {
+    let mut db = Db::new().await;
+    setup(&mut db.root).await;
+    let check = |code: &str, message: &str, sql: &str| {
+        assert_eq!(code, "42P01", "`{sql}`: {message}");
+        assert!(message.contains("v_c"), "`{sql}` said {message:?}");
+        assert!(
+            !message.contains("public.c") && !message.contains("`c`"),
+            "`{sql}` named the view's table: {message:?}"
+        );
+    };
+    for grant in [
+        "",
+        "GRANT SELECT ON c TO alice",
+        "GRANT SELECT ON v_c TO alice",
+    ] {
+        if !grant.is_empty() {
+            ok(&mut db.root, grant).await;
+        }
+        for sql in [
+            "SHOW COLUMNS FROM v_c",
+            "SHOW COLUMNS FROM public.v_c",
+            "DESCRIBE v_c",
+        ] {
+            for conn in [&mut db.root, &mut db.alice] {
+                let (code, message) = refusal(conn, sql).await;
+                check(&code, &message, sql);
+            }
+        }
+    }
+    // A materialized view answers as a table does, to a role with a privilege on it.
+    assert_eq!(ok(&mut db.root, "SHOW COLUMNS FROM mv_c").await.len(), 3);
+    refused(&mut db.alice, "SHOW COLUMNS FROM mv_c", DENIED).await;
+    ok(&mut db.root, "GRANT SELECT ON mv_c TO alice").await;
+    assert_eq!(ok(&mut db.alice, "SHOW COLUMNS FROM mv_c").await.len(), 3);
 }

@@ -2889,7 +2889,10 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 `character_maximum_length`, the column that holds the length a type is declared with, as it holds
 `VARCHAR(n)`'s.
 
-`SHOW COLUMNS` returns `column`, `type` and `nullable`. The `nusadb_*` catalogs are plain tables:
+`SHOW COLUMNS` returns `column`, `type` and `nullable` for a table or a materialized view, to a
+role that holds some privilege on it. A plain view is not a relation it lists: `SHOW COLUMNS FROM`
+a view is refused with `42P01`, naming the view and nothing it reads, for every role; a view's
+columns are the ones `SELECT * FROM view LIMIT 0` describes. The `nusadb_*` catalogs are plain tables:
 `nusadb_roles (name, superuser, login, createdb, createrole, inherit)`,
 `nusadb_triggers (name, table, timing, events, for_each, when, action, enabled, schema)`,
 `nusadb_policies (table, name, command, roles, using, check, permissive, schema)`,
