@@ -4428,28 +4428,37 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     Ok(rows)
 }
 
-/// `information_schema.tables`: one row per user table or view.
+/// `information_schema.tables`: one row per user table, `table_type` `BASE TABLE`, and per
+/// materialized view, `table_type` `MATERIALIZED VIEW`. A materialized view's rows are held in a
+/// table of its name in the default schema, which the materialized-view catalog names; a plain view
+/// holds no rows and is listed in `information_schema.views`.
 fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let tables = engine.list_tables_qualified_as_of(txn)?;
+    let matviews: std::collections::HashSet<String> =
+        super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[2])?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect();
     let mut rows = Vec::with_capacity(tables.len());
     for (schema, name) in &tables {
         // Skip system tables (nusadb_* prefix) from the engine's list.
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
             continue;
         }
+        let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(name) {
+            "MATERIALIZED VIEW"
+        } else {
+            "BASE TABLE"
+        };
         rows.push(vec![
             ast::Value::Text("nusadb".to_owned()),
-            // The table's real namespace, not a blanket `public` — so a schema-qualified table
+            // The table's real namespace, not a blanket `public`: a schema-qualified table
             // (`dev.t`) reports `dev`, letting driver/GUI catalog introspection place it correctly.
             ast::Value::Text(schema.clone()),
             ast::Value::Text(name.clone()),
-            ast::Value::Text("BASE TABLE".to_owned()),
+            ast::Value::Text(kind.to_owned()),
         ]);
     }
-    // Views: non-materialized views are stored in `nusadb_views`; materialized views have a backing
-    // table (listed above) but also appear in `nusadb_matviews`. We can't distinguish them here
-    // without a catalog scan, so omit a dedicated views entry — the engine's list_tables already
-    // includes materialized-view backing tables as BASE TABLE, which is correct for now.
     Ok(rows)
 }
 

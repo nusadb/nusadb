@@ -2857,6 +2857,9 @@ SELECT version(), current_user, current_database(), current_schema();
 SELECT nusadb_typeof(1.5), nusadb_typeof(now());
 ```
 
+`information_schema.tables` lists each table with `table_type` `BASE TABLE` and each materialized
+view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.views`.
+
 `SHOW COLUMNS` returns `column`, `type` and `nullable`. The `nusadb_*` catalogs are plain tables:
 `nusadb_roles (name, superuser, login, createdb, createrole, inherit)`,
 `nusadb_triggers (name, table, timing, events, for_each, when, action, enabled, schema)`,
