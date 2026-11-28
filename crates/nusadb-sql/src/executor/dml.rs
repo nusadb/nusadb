@@ -7839,13 +7839,26 @@ pub(super) fn project_row(
     returning.iter().map(|p| eval::eval(&p.expr, row)).collect()
 }
 
+/// Apply `assignments` to `row`. Every value is computed from the row as it was before the update
+/// and only then written, so the assignments are simultaneous: `SET a = b, b = a` swaps the two
+/// columns, and `SET a = a + 1, b = a` gives `b` the old `a`.
 pub(super) fn apply_assignments(
     assignments: &[Assignment],
     table: &TableSchema,
     mut row: Row,
 ) -> Result<Row, Error> {
-    for assignment in assignments {
+    // One assignment reads the row before it writes it, so it needs no staging.
+    if let [assignment] = assignments {
         let value = eval::eval(&assignment.value, &row)?;
+        column_at(table, assignment.column)?;
+        set_at(&mut row, assignment.column, value)?;
+        return Ok(row);
+    }
+    let values = assignments
+        .iter()
+        .map(|assignment| eval::eval(&assignment.value, &row))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (assignment, value) in assignments.iter().zip(values) {
         column_at(table, assignment.column)?;
         set_at(&mut row, assignment.column, value)?;
     }

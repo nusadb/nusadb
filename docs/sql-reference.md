@@ -1810,6 +1810,13 @@ refuses it with `42804`, while a column that takes a text value, such as a date/
 is read as that type, so `SELECT 1, NULL UNION SELECT 2, '2024-02-02'` into a `DATE` column also
 works). Cast the `NULL` (`NULL::BIGINT`) to give it a type.
 
+Every expression of a `SET` list reads the row as it was before the statement changed it, so the
+assignments take effect together: `UPDATE t SET a = b, b = a` swaps the two columns, and `SET a =
+a + 1, b = a` gives `b` the old `a`. This holds for `UPDATE`, `UPDATE ... FROM`, `ON CONFLICT DO
+UPDATE` and `MERGE ... THEN UPDATE`, and what sees the new row (a `BEFORE UPDATE` trigger's `NEW`,
+a generated column, a row-level security `WITH CHECK`, the partition the row moves to) sees the
+values so computed.
+
 `SET column = DEFAULT` in an `UPDATE` or a `MERGE ... THEN UPDATE` assigns the column's default:
 its expression, the next value of its sequence, NULL for a column without one, and for a generated
 column (the only value it may be set to) its computed value. Through an auto-updatable view it
