@@ -865,6 +865,7 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     // `LIKE src {INCLUDING | EXCLUDING} <option>`: sqlparser cannot parse the option list in the
     // parenthesized form, so strip it here and re-attach the collected options after parsing.
     let like_options = strip_like_including(&mut tokens)?;
+    refuse_like_beside_other_elements(&tokens)?;
     // `ON CONFLICT (cols) WHERE pred`: sqlparser has no grammar for the inference predicate, so
     // carry it in a marker the `ON CONFLICT` conversion takes back out.
     unique_index::rewrite_conflict_where(&mut tokens);
@@ -1014,6 +1015,78 @@ fn strip_like_including(
         stripped = true;
     }
     Ok(if stripped { Some(options) } else { None })
+}
+
+/// Refuse a `CREATE TABLE` whose element list holds a `LIKE` clause beside another element (a
+/// column, a constraint or a second `LIKE`): only a list that is one `LIKE` clause is read, and
+/// the generic parser would report the rest as a syntax error at the comma.
+fn refuse_like_beside_other_elements(tokens: &[TokenWithSpan]) -> Result<(), Error> {
+    let m: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let word = |t: Option<&&Token>, w: &str| matches!(t, Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    if !word(m.first(), "create") {
+        return Ok(());
+    }
+    let Some(table) = (1..=3).find(|&i| word(m.get(i), "table")) else {
+        return Ok(());
+    };
+    let mut at = table + 1;
+    if word(m.get(at), "if") && word(m.get(at + 1), "not") && word(m.get(at + 2), "exists") {
+        at += 3;
+    }
+    // The table's name: words joined by dots.
+    while matches!(m.get(at), Some(Token::Word(_))) {
+        at += 1;
+        if matches!(m.get(at), Some(Token::Period)) {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    if !matches!(m.get(at), Some(Token::LParen)) {
+        return Ok(());
+    }
+    let mut depth = 0usize;
+    let mut elements = 0usize;
+    let mut likes = 0usize;
+    let mut element_start = true;
+    for t in m.iter().skip(at) {
+        match t {
+            Token::LParen => {
+                depth += 1;
+                if depth == 1 {
+                    continue;
+                }
+            },
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            },
+            Token::Comma if depth == 1 => {
+                element_start = true;
+                continue;
+            },
+            _ => {},
+        }
+        if element_start && depth == 1 {
+            elements += 1;
+            if word(Some(t), "like") {
+                likes += 1;
+            }
+        }
+        element_start = false;
+    }
+    if likes > 0 && elements > 1 {
+        return unsupported(
+            "CREATE TABLE with a LIKE clause beside another column, constraint or LIKE clause",
+        );
+    }
+    Ok(())
 }
 
 /// Re-attach stripped `LIKE ... INCLUDING/EXCLUDING` options to the parsed `CREATE TABLE`. Valid

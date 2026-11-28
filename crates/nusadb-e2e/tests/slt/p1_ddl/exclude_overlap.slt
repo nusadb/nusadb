@@ -460,8 +460,8 @@ INSERT INTO rn2 VALUES (1, '[1,5)')
 statement error key .k, validity.=
 INSERT INTO rn2 VALUES (1, '[2,3)')
 
-# LIKE ... INCLUDING ALL copies a user's same-named index and the constraint, without a clash;
-# the copy keeps enforcing.
+# LIKE ... INCLUDING ALL copies a user's same-named index and the constraint, each named after the
+# copy (<table>_<columns>_idx, <table>_<columns>_excl), without a clash; the copy keeps enforcing.
 statement ok
 CREATE TABLE lsrc (k int, r int4range)
 
@@ -477,16 +477,16 @@ CREATE TABLE ldst (LIKE lsrc INCLUDING ALL)
 statement ok
 INSERT INTO ldst VALUES (1, '[1,5)')
 
-statement error exclusion constraint "ldst_x"
+statement error exclusion constraint "ldst_k_r_excl"
 INSERT INTO ldst VALUES (1, '[3,4)')
 
 statement ok
-ALTER TABLE ldst DROP CONSTRAINT ldst_x
+ALTER TABLE ldst DROP CONSTRAINT ldst_k_r_excl
 
 query T
 SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_name = 'ldst'
 ----
-ldst_x
+ldst_k_idx
 
 # A LIKE copy of a constraint that owns its index gets its own index, dropped with it.
 statement ok
@@ -498,10 +498,10 @@ CREATE TABLE ldst2 (LIKE lsrc2 INCLUDING ALL)
 query T
 SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_name = 'ldst2'
 ----
-ldst2_x
+ldst2_k_r_excl
 
 statement ok
-ALTER TABLE ldst2 DROP CONSTRAINT ldst2_x
+ALTER TABLE ldst2 DROP CONSTRAINT ldst2_k_r_excl
 
 query I
 SELECT count(*) FROM information_schema.statistics WHERE table_name = 'ldst2'

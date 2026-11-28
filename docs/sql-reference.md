@@ -556,11 +556,22 @@ the copy reads the definition of every column. The bare `LIKE` copies columns wi
 widths and `NOT NULL`. The options add more:
 `INCLUDING DEFAULTS` (a `SERIAL` column's default keeps drawing from the source's sequence, with the
 inserting role's privileges on it; an identity column is not a default and is not copied by it),
-`INCLUDING CONSTRAINTS` (user `CHECK`s), `INCLUDING INDEXES` (primary key, unique constraints and
-secondary indexes, renamed onto the new table), `INCLUDING IDENTITY` (an identity column, `ALWAYS` or
+`INCLUDING CONSTRAINTS` (user `CHECK`s), `INCLUDING INDEXES` (primary key, unique and exclusion
+constraints and secondary indexes), `INCLUDING IDENTITY` (an identity column, `ALWAYS` or
 `BY DEFAULT`, with a fresh sequence of its own),
 `INCLUDING GENERATED`, and `INCLUDING ALL` for everything. `COMMENTS`, `STATISTICS`, `STORAGE`
 and `COMPRESSION` are accepted with nothing to copy. Foreign keys are never copied.
+
+A copied key or index is named after the new table, never after the source, whatever the source is
+called now: `<table>_pkey`, `<table>_<columns>_key` for a unique constraint, `<table>_<columns>_idx`
+for an index and `<table>_<columns>_excl` for an exclusion constraint, where `<columns>` are the key's
+columns joined by `_` (an expression stands for the name of the function it calls, or `expr`). When
+an index or constraint holds the name already, a number follows the label (`archive2_pkey1`). Outside
+the default schema the names start with the schema, as the ones `CREATE TABLE` gives its own keys
+do (`app.archive2_pkey`). Names are not shortened. A copied `CHECK` named after the source
+(`orders_check1`) is named after the new table (`archive2_check1`); one named by the user keeps its
+name. `LIKE` must be the only element of the column list: beside a column, a constraint or a second
+`LIKE` it is refused with `0A000`.
 
 `CREATE UNLOGGED TABLE` is accepted; the table is stored like any other. The keyword elsewhere
 trades crash durability for write speed, and this engine's write-ahead log is its only durable

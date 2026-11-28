@@ -703,13 +703,13 @@ async fn legacy_marker_named_function_and_check_keep_their_meaning() {
     ok(&mut c, "CREATE TABLE oc_like (LIKE oc INCLUDING ALL)").await;
     assert_eq!(
         scalar(&mut c, kinds).await,
-        "oc:oc_check1:CHECK,oc_like:oc_check1:CHECK"
+        "oc:oc_check1:CHECK,oc_like:oc_like_check1:CHECK"
     );
     assert_eq!(
         scalar(
             &mut c,
             "SELECT count(*) FROM information_schema.check_constraints \
-             WHERE constraint_name = 'oc_check1'"
+             WHERE constraint_name IN ('oc_check1', 'oc_like_check1')"
         )
         .await,
         "2"

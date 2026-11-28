@@ -1520,10 +1520,12 @@ fn overlap_err(partition: &str, existing: &str) -> Error {
 /// each predicate is valid as-is, and the constraint names are per-table, so reusing them cannot
 /// collide.
 ///
-/// Per [`ast::LikeOptions`]: user `CHECK` constraints keep their original names (`CONSTRAINTS`);
-/// `PRIMARY KEY` / `UNIQUE` constraints and secondary indexes are re-declared under the new
-/// table's name — a leading `<src>_` in the name is swapped for `<new>_`, the reference engine's
-/// visible renaming (`INDEXES`); column defaults are copied per class — a plain `DEFAULT` and a
+/// Per [`ast::LikeOptions`]: user `CHECK` constraints are copied (`CONSTRAINTS`), one named after
+/// the source renamed after the new table and one the user named keeping its name
+/// ([`LikeNames::after_new_table`]); `PRIMARY KEY`, `UNIQUE` and `EXCLUDE` constraints
+/// and secondary indexes are re-declared under names chosen for the new table ([`LikeNames`]),
+/// never the source's, whatever the source is called now (`INDEXES`); column defaults are copied
+/// per class: a plain `DEFAULT` and a
 /// `SERIAL` sentinel under `DEFAULTS` (the serial keeps pointing at the SOURCE's sequence, exactly
 /// like the reference engine), a `GENERATED ... AS IDENTITY` column under `IDENTITY` with a FRESH
 /// backing sequence, and a `GENERATED ALWAYS AS (...) STORED` expression under `GENERATED` (it
@@ -1546,18 +1548,13 @@ fn copy_like_metadata(
     let Some(src) = engine.lookup_table_as_of(txn, source)? else {
         return Ok(());
     };
-    // The reference engine's visible renaming: a PK/UNIQUE/index named after the source table is
-    // re-derived from the new table's name; any other name is kept (a clash errors loudly).
-    let renamed = |name: &str| -> String {
-        name.strip_prefix(&format!("{}_", src.name))
-            .map_or_else(|| name.to_owned(), |rest| format!("{}_{rest}", def.name))
-    };
+    let mut names = LikeNames::new(def, engine, txn)?;
     let mut backing = std::collections::HashSet::new();
     // The indexes the source's exclusion constraints own; the copied constraints make their own.
     let mut exclusion_indexes = std::collections::HashSet::new();
-    // The exclusion constraints to copy, registered after the user's indexes are copied: a copied
-    // index then keeps its name, and a constraint whose own index name it takes owns none.
-    let mut exclusions: Vec<(String, String)> = Vec::new();
+    // The exclusion constraints to copy, as the labels of their elements and their stored form,
+    // registered (and named) after the indexes are copied.
+    let mut exclusions: Vec<(Vec<String>, String)> = Vec::new();
     for c in engine.list_constraints_as_of(txn, src.id)? {
         if let Some(index) = c.index {
             backing.insert(index);
@@ -1572,7 +1569,13 @@ fn copy_like_metadata(
                 if options.indexes
                     && let Some(spec) = super::exclusion::stored_spec(&c)
                 {
-                    exclusions.push((renamed(&c.name), spec.to_owned()));
+                    let decl = crate::parser::parse_exclusion_spec(spec)?;
+                    let labels: Vec<String> = decl
+                        .elements
+                        .iter()
+                        .map(|element| index_key_label(&element.expr))
+                        .collect();
+                    exclusions.push((labels, spec.to_owned()));
                 }
             },
             nusadb_core::ConstraintKind::Check => {
@@ -1580,17 +1583,28 @@ fn copy_like_metadata(
                 if (synthetic || options.constraints)
                     && let Some(bytes) = &c.expr
                 {
-                    engine.add_check_constraint(txn, id, &c.name, bytes)?;
+                    let name = if synthetic {
+                        c.name.clone()
+                    } else {
+                        names.after_new_table(&c.name, &src)
+                    };
+                    engine.add_check_constraint(txn, id, &name, bytes)?;
+                    names.taken.insert(name);
                 }
             },
             nusadb_core::ConstraintKind::PrimaryKey | nusadb_core::ConstraintKind::Unique
                 if options.indexes =>
             {
                 index_key::require_key_types(&src, &c.columns, &[])?;
+                let name = if c.kind == nusadb_core::ConstraintKind::PrimaryKey {
+                    names.choose(&[], "pkey")?
+                } else {
+                    names.choose(&c.columns, "key")?
+                };
                 engine.add_unique_constraint(
                     txn,
                     id,
-                    &renamed(&c.name),
+                    &name,
                     &c.columns,
                     c.kind == nusadb_core::ConstraintKind::PrimaryKey,
                     c.nulls_not_distinct,
@@ -1612,10 +1626,23 @@ fn copy_like_metadata(
                 continue;
             }
             index_key::require_key_types(&src, &index.columns, &index.key_exprs)?;
+            let labels: Vec<String> = if index.key_exprs.is_empty() {
+                index.columns.clone()
+            } else {
+                index
+                    .key_exprs
+                    .iter()
+                    .map(|sql| {
+                        crate::parser::parse_expression(sql)
+                            .map_or_else(|_| "expr".to_owned(), |expr| index_key_label(&expr))
+                    })
+                    .collect()
+            };
+            let name = names.choose(&labels, "idx")?;
             engine.create_index(
                 txn,
                 &nusadb_core::engine::IndexDef {
-                    name: renamed(&index.name),
+                    name,
                     table: id,
                     ..index
                 },
@@ -1624,8 +1651,9 @@ fn copy_like_metadata(
     }
     if !exclusions.is_empty() {
         let schema = reread_table_by_id(id, def, engine, txn)?;
-        for (name, spec) in &exclusions {
-            super::exclusion::register(&schema, name, spec, engine, txn)?;
+        for (labels, spec) in &exclusions {
+            let name = names.choose(labels, "excl")?;
+            super::exclusion::register(&schema, &name, spec, engine, txn)?;
         }
     }
     if options.defaults || options.identity || options.generated {
@@ -1691,6 +1719,113 @@ fn copy_like_metadata(
         }
     }
     Ok(())
+}
+
+/// The names a `CREATE TABLE ... (LIKE src INCLUDING ...)` gives the indexes and the index-backed
+/// constraints it copies, chosen for the new table as the reference engine chooses them:
+/// `<table>_pkey`, `<table>_<columns>_key`, `<table>_<columns>_idx` and `<table>_<columns>_excl`,
+/// with a number after the label (`<table>_pkey1`, `_pkey2`, ...) when the name is taken by an
+/// index or constraint already. `<table>` is the base `CREATE TABLE` gives its own constraints
+/// (schema-qualified outside the default schema), and `<columns>` the key's columns joined by `_`,
+/// an expression standing for its function's name, or `expr` ([`index_key_label`]). Names are not
+/// shortened, as no identifier is.
+struct LikeNames<'a> {
+    /// The base the names start with.
+    base: String,
+    /// The names this table has been given so far.
+    taken: std::collections::HashSet<String>,
+    engine: &'a dyn StorageEngine,
+}
+
+impl<'a> LikeNames<'a> {
+    /// The chooser for the table `def` being created.
+    fn new(
+        def: &nusadb_core::TableDef,
+        engine: &'a dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Self, Error> {
+        let table = engine.lookup_table_as_of_in(txn, &def.schema, &def.name)?;
+        let mut taken = std::collections::HashSet::new();
+        if let Some(table) = table {
+            for c in engine.list_constraints_as_of(txn, table.id)? {
+                taken.insert(c.name);
+            }
+        }
+        Ok(Self {
+            base: crate::analyzer::qualified_display(&def.schema, &def.name),
+            taken,
+            engine,
+        })
+    }
+
+    /// The name for a copied `CHECK` constraint of `src` named `name`: one named after the source
+    /// (`<src>_...`, as the constraints a `CREATE TABLE` names itself are) is named after the new
+    /// table instead, with a number added when this table holds the name already; a name of the
+    /// user's own is kept. Now taken.
+    fn after_new_table(&mut self, name: &str, src: &TableSchema) -> String {
+        let source = format!(
+            "{}_",
+            crate::analyzer::qualified_display(&src.schema, &src.name)
+        );
+        let Some(rest) = name.strip_prefix(&source) else {
+            return name.to_owned();
+        };
+        let stem = format!("{}_{rest}", self.base);
+        let mut candidate = stem.clone();
+        let mut pass = 0u32;
+        while self.taken.contains(&candidate) {
+            pass += 1;
+            candidate = format!("{stem}{pass}");
+        }
+        self.taken.insert(candidate.clone());
+        candidate
+    }
+
+    /// A free name for a key over `labels` with the suffix `label`, now taken.
+    fn choose(&mut self, labels: &[String], label: &str) -> Result<String, Error> {
+        let mut parts = Vec::with_capacity(labels.len());
+        for name in labels {
+            // A label repeated within one key is told apart by a number, as the reference does.
+            let mut part = name.clone();
+            let mut n = 0;
+            while parts.contains(&part) {
+                n += 1;
+                part = format!("{name}{n}");
+            }
+            parts.push(part);
+        }
+        let stem = if parts.is_empty() {
+            self.base.clone()
+        } else {
+            format!("{}_{}", self.base, parts.join("_"))
+        };
+        let mut pass = 0u32;
+        loop {
+            let candidate = if pass == 0 {
+                format!("{stem}_{label}")
+            } else {
+                format!("{stem}_{label}{pass}")
+            };
+            if !self.taken.contains(&candidate) && self.engine.lookup_index(&candidate)?.is_none() {
+                self.taken.insert(candidate.clone());
+                return Ok(candidate);
+            }
+            pass += 1;
+        }
+    }
+}
+
+/// The word an index key stands for in a name chosen for it: a column's name, the name of the
+/// function an expression calls (through any cast), or `expr` for any other expression.
+fn index_key_label(expr: &ast::Expr) -> String {
+    match expr {
+        ast::Expr::Column(name) | ast::Expr::FunctionCall { name, .. } => name.clone(),
+        ast::Expr::QualifiedColumn { column, .. } => column.clone(),
+        ast::Expr::ScalarFunction { func, .. } => func.name().to_owned(),
+        ast::Expr::Aggregate { func, .. } => func.name().to_owned(),
+        ast::Expr::Cast { expr, .. } => index_key_label(expr),
+        _ => "expr".to_owned(),
+    }
 }
 
 /// `ALTER TABLE … RENAME TO` is refused while an object that can only find the table by re-reading

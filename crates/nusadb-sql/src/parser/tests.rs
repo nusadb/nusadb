@@ -1380,6 +1380,36 @@ fn drop_materialized_view_takes_a_list() {
     assert!(d.materialized && !d.cascade);
 }
 
+/// A `LIKE` clause must be the whole column list; `LIKE` inside an element is an operator.
+#[test]
+fn create_table_like_is_the_whole_column_list() {
+    for sql in [
+        "CREATE TABLE t (LIKE a, LIKE b)",
+        "CREATE TABLE t (LIKE a INCLUDING ALL, x INT)",
+        "CREATE TABLE t (x INT, LIKE a)",
+        "CREATE TEMP TABLE IF NOT EXISTS s.t (LIKE a, PRIMARY KEY (id))",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Unsupported(_))),
+            "{sql:?} should be refused as unsupported, got {:?}",
+            parse(sql)
+        );
+    }
+    for sql in [
+        "CREATE TABLE t (LIKE a INCLUDING ALL)",
+        "CREATE TABLE t (a TEXT CHECK (a LIKE 'x%'), b INT)",
+        "CREATE TABLE t (a TEXT, CHECK (a LIKE 'x%'))",
+        "CREATE TABLE t (\"like\" INT, b INT)",
+        "CREATE TABLE t AS SELECT 'a' LIKE 'b' AS m",
+    ] {
+        assert!(
+            parse(sql).is_ok(),
+            "{sql:?} should parse, got {:?}",
+            parse(sql)
+        );
+    }
+}
+
 // --- CREATE / DROP SCHEMA ---------------------------------------------
 
 #[test]
