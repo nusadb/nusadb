@@ -64,8 +64,8 @@ pub enum Access {
     /// statement not listed under [`Definition`](Self::Definition) is this.
     Data,
     /// It touches only catalog entries: a drop, a rename, a grant or revoke, a comment, a lock, a
-    /// plain view's definition, the owner of the schema, or `ANALYZE` and `REINDEX SCHEMA`, which
-    /// pass over another session's tables. A superuser may, as with any object.
+    /// plain view's definition, the owner of the schema, or `ANALYZE`, `VACUUM` and `REINDEX
+    /// SCHEMA`, which pass over another session's tables. A superuser may, as with any object.
     Definition,
 }
 
@@ -84,7 +84,8 @@ pub fn statement_access(stmt: &ast::Statement) -> Access {
         | S::Revoke(_)
         | S::CommentOn(_)
         | S::LockTable { .. }
-        | S::Analyze(_) => Access::Definition,
+        | S::Analyze(_)
+        | S::Vacuum { .. } => Access::Definition,
         S::Reindex(target) => reindex_access(target),
         S::AlterTable(at) => match at.action {
             ast::AlterTableAction::RenameColumn { .. }
@@ -113,6 +114,7 @@ pub fn plan_access(plan: &PhysicalPlan) -> Access {
         | P::LockTable { .. }
         | P::Analyze(_)
         | P::AnalyzeAll
+        | P::Vacuum(_)
         | P::CreateView(_)
         | P::AlterTable(
             AlterTablePlan::RenameTable { .. }
@@ -827,6 +829,8 @@ mod tests {
             "COMMENT ON TABLE s.t IS 'x'",
             "LOCK TABLE s.t",
             "ANALYZE s.t",
+            "VACUUM s.t",
+            "VACUUM (FULL, ANALYZE) s.t (a)",
             "REINDEX SCHEMA s",
             "CREATE VIEW v AS SELECT a FROM s.t",
         ] {
@@ -902,6 +906,10 @@ mod tests {
                 },
             }),
             PhysicalPlan::AnalyzeAll,
+            PhysicalPlan::Vacuum(ast::VacuumOptions {
+                full: false,
+                analyze: true,
+            }),
         ];
         for plan in &definition {
             assert_eq!(plan_access(plan), Access::Definition, "{plan:?}");

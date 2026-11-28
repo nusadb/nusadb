@@ -842,8 +842,9 @@ memory only:
 - A superuser may change what is there in the catalog, as it may for any object: `DROP TABLE`,
   `DROP INDEX`, `DROP SCHEMA ... CASCADE`,
   `ALTER TABLE ... RENAME [COLUMN]`, `ALTER SCHEMA ... OWNER TO`, `GRANT` and `REVOKE` on the
-  objects, the schema and `ALL TABLES IN SCHEMA`, `COMMENT ON`, `LOCK TABLE`, `ANALYZE` (which
-  leaves another session's tables alone), `REINDEX SCHEMA` (which passes over them), and a view
+  objects, the schema and `ALL TABLES IN SCHEMA`, `COMMENT ON`, `LOCK TABLE`, `ANALYZE` and
+  `VACUUM` in every form (which leave another session's tables alone), `REINDEX SCHEMA` (which
+  passes over them), and a view
   over a table there, which is refused with `0A000` when it is read. An index name is looked up
   in its schema as through the search path: a superuser finds an index of another session's
   temporary table by its bare name only when its `search_path` names that schema (`42704`

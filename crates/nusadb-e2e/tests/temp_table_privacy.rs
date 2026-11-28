@@ -3,8 +3,8 @@
 //! Another session reaches nothing in a session's temporary schema unless it is a superuser: a role
 //! that is not one is refused as for a schema it has no access to (`42501`), and passes over it in
 //! its `search_path`. A superuser is refused (`0A000`) every statement that reads or writes the
-//! rows there or changes how they are stored, but may drop, rename, grant, comment on, lock or
-//! analyze what is there, or define a view over it, as with any object. That holds over both
+//! rows there or changes how they are stored, but may drop, rename, grant, comment on, lock,
+//! analyze or vacuum what is there, or define a view over it, as with any object. That holds over both
 //! protocols, by a qualified name, through `search_path`, through a view, and through a permanent
 //! table that a temporary table inherits from. The session's own use is unchanged, and it goes on
 //! after a superuser dropped or renamed its tables.
@@ -90,6 +90,8 @@ const DEFINITION_STATEMENTS: &[&str] = &[
     "GRANT SELECT ON {t} TO alice",
     "REVOKE SELECT ON {t} FROM alice",
     "ANALYZE {t}",
+    "VACUUM {t}",
+    "VACUUM ANALYZE {t}",
     "CREATE VIEW v AS SELECT a FROM {t}",
     "CREATE TABLE refers (a INT REFERENCES {t} (a))",
 ];
@@ -606,9 +608,10 @@ async fn schema_dropped(root: &mut Conn, schema: &str) {
     panic!("the temporary schema {schema} outlived its session");
 }
 
-/// A superuser may drop, rename, grant, revoke, comment on, lock and analyze another session's
-/// temporary objects, and define a view over them, over either protocol; the owning session sees
-/// the change, and the rows stay its own. A role that is not a superuser may do none of it.
+/// A superuser may drop, rename, grant, revoke, comment on, lock, analyze and vacuum another
+/// session's temporary objects, and define a view over them, over either protocol; the owning
+/// session sees the change, and the rows stay its own. A role that is not a superuser may do none
+/// of it.
 #[tokio::test]
 async fn a_superuser_may_change_the_catalog_entries_of_another_sessions_temporary_objects() {
     let db = Db::new().await;
@@ -632,6 +635,10 @@ async fn a_superuser_may_change_the_catalog_entries_of_another_sessions_temporar
         ("ALTER SCHEMA {s} OWNER TO alice", Ok("1")),
         ("ANALYZE {t}", Ok("1")),
         ("ANALYZE {t} (a)", Ok("1")),
+        ("VACUUM {t}", Ok("1")),
+        ("VACUUM FULL {t}", Ok("1")),
+        ("VACUUM ANALYZE {t}", Ok("1")),
+        ("VACUUM (ANALYZE) {t} (a)", Ok("1")),
         ("REINDEX SCHEMA {s}", Ok("1")),
         ("CREATE VIEW peek AS SELECT a FROM {t}", Ok("1")),
     ];
@@ -700,8 +707,10 @@ async fn a_superusers_lock_holds_and_the_rows_stay_refused() {
     refused(&mut own, "INSERT INTO ta VALUES (2)", "40001").await;
     ok(&mut root, "COMMIT").await;
     ok(&mut own, "INSERT INTO ta VALUES (2)").await;
-    // `ANALYZE` passes over the rows: it takes no statistics of the table, its owner does.
+    // `ANALYZE` and `VACUUM ANALYZE` pass over the rows: they take no statistics of the table, its
+    // owner does.
     ok(&mut root, &format!("ANALYZE {schema}.ta")).await;
+    ok(&mut root, &format!("VACUUM ANALYZE {schema}.ta")).await;
     let id = db
         .engine
         .lookup_table_in(&schema, "ta")
