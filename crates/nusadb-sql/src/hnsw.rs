@@ -138,7 +138,7 @@ impl Metric {
     ///
     /// This is the metric's definition. The index's own internal wrapper turns the mismatch into
     /// `+∞` so such a pair is never chosen as a neighbour; an exact scan wants the `None` instead, so
-    /// it can skip the row rather than rank it as infinitely far.
+    /// it can refuse the pair rather than rank it as infinitely far.
     #[must_use]
     pub fn exact_distance(self, a: &[f32], b: &[f32]) -> Option<f64> {
         match self {

@@ -433,8 +433,13 @@ beside a vector of a declared dimension it takes that dimension, and anywhere el
 `vector` without one (`'[1,0,0]'::vector`), the dimension it spells. A literal of another dimension
 than the vector it meets is refused with `22P02` naming both (`expected 3 dimensions, not 2`), one
 that does not read as a vector with `22P02` (`invalid input syntax for type vector`), and two
-vectors of declared, different dimensions with `42804`. A `NULL` argument makes the distance
-`NULL`.
+vectors of declared, different dimensions with `42804`. No vector has zero dimensions: `'[]'`, or
+any value of no components read as a vector, is refused with `22P02` (`a vector must have at least
+1 dimension`). A vector whose dimension only its value tells, such as a cast of a text column
+(`q::vector`), is checked when it runs: a distance between it and a vector of another dimension is
+refused with `22023`, in a nearest-neighbour search (`ORDER BY emb <-> q::vector LIMIT k`) too,
+with or without an index, and assigning it to a column of another dimension with `22P02`. A `NULL`
+argument makes the distance `NULL`.
 
 ### Enumerated and composite types
 

@@ -5668,6 +5668,9 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
         },
         (ast::Value::Text(s), ColumnType::Vector(dim)) => {
             let v = crate::vector::parse(s).ok_or_else(|| invalid_cast(s, target))?;
+            if v.is_empty() {
+                return Err(super::row::empty_vector());
+            }
             check_vector_dim(v.len(), dim).map(|()| ast::Value::Vector(v))
         },
         (ast::Value::Vector(v), ColumnType::Text) => Ok(ast::Value::Text(crate::vector::format(v))),

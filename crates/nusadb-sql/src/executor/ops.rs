@@ -3340,9 +3340,10 @@ fn exact_vector_knn(
 ) -> Result<Vec<Row>, Error> {
     let rows = super::scan::scan_rows(target.table, engine, txn)?;
     let mut scored: Vec<(f64, Row)> = Vec::new();
-    // A row whose vector is NULL (or the wrong dimension) has no distance. `ORDER BY` puts such rows
-    // last rather than dropping them, and this operator stands in for exactly that `Sort` + `Limit` —
-    // so they are kept aside and used to fill `k` once every comparable row is placed.
+    // A row whose vector is NULL has no distance. `ORDER BY` puts such rows last rather than
+    // dropping them, and this operator stands in for exactly that `Sort` + `Limit`, so they are kept
+    // aside and used to fill `k` once every comparable row is placed. A vector of another dimension
+    // than the query's is refused, as the distance it stands for is.
     let mut unscorable: Vec<Row> = Vec::new();
     for row in rows {
         if !row_passes(filter, &row)? {
@@ -3351,7 +3352,7 @@ fn exact_vector_knn(
         match row.get(target.column_ordinal) {
             Some(ast::Value::Vector(v)) => match target.metric.exact_distance(query, v) {
                 Some(dist) => scored.push((dist, row)),
-                None => unscorable.push(row),
+                None => return Err(knn_dimension_mismatch(v.len(), query.len())),
             },
             _ => unscorable.push(row),
         }
@@ -3363,6 +3364,34 @@ fn exact_vector_knn(
     }
     out.truncate(k);
     Ok(out)
+}
+
+/// The error a nearest-neighbour search refuses a query vector of `query` components with, beside
+/// vectors of `stored` components: the one the distance operators and functions give (`22023`).
+fn knn_dimension_mismatch(stored: usize, query: usize) -> Error {
+    Error::InvalidParameterValue(format!(
+        "vector distance requires equal dimensions, got {stored} and {query}"
+    ))
+}
+
+/// Refuse a query vector whose dimension is not the searched column's. Its dimension may be known
+/// only when the query runs (a cast of a text value), so it is checked here, as the distance the
+/// search stands for checks it, before any index or scan is consulted.
+///
+/// # Errors
+/// `22023` ([`knn_dimension_mismatch`]) for a vector of another dimension.
+fn check_knn_dimension(target: &KnnTarget<'_>, query: &[f32]) -> Result<(), Error> {
+    let declared = target
+        .table
+        .columns
+        .get(target.column_ordinal)
+        .map(|column| column.ty);
+    match declared {
+        Some(ColumnType::Vector(dim)) if usize::try_from(dim).ok() != Some(query.len()) => Err(
+            knn_dimension_mismatch(usize::try_from(dim).unwrap_or(usize::MAX), query.len()),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Search a cached HNSW index for the `k` nearest rows that pass the optional filter. The
@@ -3419,6 +3448,7 @@ fn run_vector_knn(
     let ast::Value::Vector(query_vec) = eval::eval(query, &Vec::new())? else {
         return Ok(Vec::new());
     };
+    check_knn_dimension(target, &query_vec)?;
     let k = usize::try_from(k).unwrap_or(usize::MAX);
     if k == 0 {
         return Ok(Vec::new());
@@ -3438,11 +3468,9 @@ fn run_vector_knn(
     else {
         return exact_vector_knn(target, &query_vec, k, filter, engine, txn);
     };
-    // A query whose dimension does not match the index falls back to exact (which simply finds no
-    // comparable rows); the analyzer already enforces matching dimensions for `<=>`, so this is a
-    // defensive guard rather than an expected path.
+    // An index of another dimension than the query's cannot rank it: refused as above.
     if entry.dim != query_vec.len() {
-        return exact_vector_knn(target, &query_vec, k, filter, engine, txn);
+        return Err(knn_dimension_mismatch(entry.dim, query_vec.len()));
     }
     // Over-fetch candidates when filtering so enough survive the post-filter to fill `k`.
     let want = if filter.is_some() {
@@ -3531,9 +3559,9 @@ fn run_vector_knn(
     // A selective filter can starve the over-fetched candidate set; an exact filtered scan then
     // guarantees the true k nearest matching rows rather than under-returning.
     // A short result means the graph did not hold enough comparable rows: either a selective filter
-    // starved the over-fetched candidate set, or rows with a NULL / wrong-dimension vector were never
-    // indexed. The exact scan resolves both — it applies the filter itself and places the unindexable
-    // rows last, the way the `Sort` + `Limit` this replaces would have.
+    // starved the over-fetched candidate set, or rows with a NULL vector were never indexed. The
+    // exact scan resolves both: it applies the filter itself and places the unindexable rows last,
+    // the way the `Sort` + `Limit` this replaces would have.
     if knn.len() < k {
         return exact_vector_knn(target, &query_vec, k, filter, engine, txn);
     }

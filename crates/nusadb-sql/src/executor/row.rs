@@ -844,6 +844,15 @@ pub(crate) fn vector_dimension_mismatch(dim: u32, got: usize) -> Error {
     }
 }
 
+/// The error for a vector of no components, read where a vector goes: no vector type has zero
+/// dimensions, so `[]` is none (`22P02`).
+pub(crate) fn empty_vector() -> Error {
+    Error::Coded {
+        message: "a vector must have at least 1 dimension".to_owned(),
+        sqlstate: "22P02",
+    }
+}
+
 /// Encode a vector: `[count u32]` then each component as a little-endian `f32`. The number
 /// of components must equal the column's declared dimension `dim` (a mismatch is a typed error).
 fn encode_vector(v: &[f32], dim: u32, out: &mut Vec<u8>) -> Result<(), Error> {

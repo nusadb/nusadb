@@ -2888,8 +2888,8 @@ fn analyze_vector_function(
             .map(|t| t.ty)
     };
     let (a_anchor, b_anchor) = (vector_of(&b), vector_of(&a));
-    let a = a.map(|a| vector_literal(a, a_anchor));
-    let b = b.map(|b| vector_literal(b, b_anchor));
+    let a = a.map(|a| vector_literal(a, a_anchor)).transpose()?;
+    let b = b.map(|b| vector_literal(b, b_anchor)).transpose()?;
     let (a, b) = match (a, b) {
         (Some(a), Some(b)) => (a, b),
         (Some(a), None) => {
@@ -3255,7 +3255,7 @@ fn analyze_vector_unary(
             aggregates,
         )?,
         None,
-    );
+    )?;
     if !matches!(a.ty, ColumnType::Vector(_)) && !is_null_literal(&a) {
         return Err(Error::TypeMismatch {
             context: format!("{name}() argument"),
@@ -4047,7 +4047,7 @@ pub(super) fn analyze_cast(
     // `'[1,0,0]'::vector` is a `VECTOR(3)`.
     let target = match (&inner.kind, target) {
         (TypedExprKind::Literal(ast::Value::Text(text)), ColumnType::Vector(0)) => {
-            ColumnType::Vector(literal_vector_dimension(text))
+            ColumnType::Vector(literal_vector_dimension(text)?)
         },
         _ => target,
     };
@@ -4060,36 +4060,47 @@ pub(super) fn analyze_cast(
     })
 }
 
-/// The dimension of the vector a text literal spells (`'[1,0,0]'` is 3), or `0`, a vector of any
-/// dimension, when it spells none: the cast of an empty or malformed literal then reports the
-/// literal when it runs.
-fn literal_vector_dimension(text: &str) -> u32 {
-    crate::vector::parse(text)
-        .and_then(|v| u32::try_from(v.len()).ok())
-        .unwrap_or(0)
+/// The dimension of the vector a text literal spells (`'[1,0,0]'` is 3), or `0`, a vector whose
+/// dimension only the value tells, when it spells none: the cast of a malformed literal then
+/// reports the literal when it runs.
+///
+/// # Errors
+/// `22P02` for a literal that spells a vector of no components (`'[]'`): no vector has zero
+/// dimensions, so it is none, and never one that meets a vector of any dimension.
+fn literal_vector_dimension(text: &str) -> Result<u32, Error> {
+    match crate::vector::parse(text) {
+        Some(v) if v.is_empty() => Err(crate::executor::row::empty_vector()),
+        Some(v) => Ok(u32::try_from(v.len()).unwrap_or(0)),
+        None => Ok(0),
+    }
 }
 
 /// Give a bare text literal standing where a `VECTOR` goes its vector type: `anchor`, the type of
 /// the vector it is used with, when that has a dimension, else the vector the literal spells. The
 /// distance functions and operators take a literal this way, as an assignment does. Any other
 /// operand is returned unchanged.
-fn vector_literal(operand: TypedExpr, anchor: Option<ColumnType>) -> TypedExpr {
+///
+/// # Errors
+/// `22P02` for a literal of no components, as [`literal_vector_dimension`].
+fn vector_literal(operand: TypedExpr, anchor: Option<ColumnType>) -> Result<TypedExpr, Error> {
     let TypedExprKind::Literal(ast::Value::Text(text)) = &operand.kind else {
-        return operand;
+        return Ok(operand);
     };
+    let spelled = literal_vector_dimension(text)?;
     let ty = match anchor {
         Some(ColumnType::Vector(dim)) if dim > 0 => ColumnType::Vector(dim),
-        _ => ColumnType::Vector(literal_vector_dimension(text)),
+        _ => ColumnType::Vector(spelled),
     };
-    TypedExpr {
+    Ok(TypedExpr {
         kind: TypedExprKind::Cast(Box::new(operand), false),
         ty,
-    }
+    })
 }
 
 /// Whether two vector types may meet in one call or comparison: the same dimension, or one of them
-/// a vector of any dimension (`VECTOR(0)`, a cast whose dimension only the value tells), which is
-/// then checked against the other when it runs.
+/// a vector whose dimension only the value tells (`VECTOR(0)`, a cast of a text value), which is
+/// then checked against the other when it runs: by the distance itself, by the nearest-neighbour
+/// search that stands for it (`22023`), or by the column it is assigned to (`22P02`).
 const fn vector_dimensions_agree(a: ColumnType, b: ColumnType) -> bool {
     match (a, b) {
         (ColumnType::Vector(x), ColumnType::Vector(y)) => x == y || x == 0 || y == 0,
