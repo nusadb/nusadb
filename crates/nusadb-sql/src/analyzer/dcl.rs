@@ -670,8 +670,15 @@ pub(super) fn analyze_drop_role(
             )));
         }
     }
+    // A role named twice in the list is one role, dropped once.
+    let mut names: Vec<String> = Vec::with_capacity(d.names.len());
+    for name in d.names {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     Ok(DropRolePlan {
-        names: d.names,
+        names,
         if_exists: d.if_exists,
     })
 }

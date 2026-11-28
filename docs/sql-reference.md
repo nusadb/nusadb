@@ -1497,6 +1497,11 @@ CREATE DATABASE app;                    -- a separate physical database; connect
 DROP DATABASE app;
 ```
 
+A `DROP` of tables, views, materialized views, indexes, sequences, schemas or roles takes a list of
+names (`DROP TABLE a, b`) and drops them in one transaction: without `IF EXISTS` a missing name
+refuses the whole statement and nothing is dropped. Two names in the list that resolve to one
+object, such as `DROP TABLE t, public.t` or a name given twice, drop it once.
+
 Schema names starting with `nusadb_` are kept for the system, sessions' temporary schemas among
 them: `CREATE SCHEMA` refuses such a name with `42939`, for a superuser too and with `IF NOT EXISTS`
 as well. The prefix is matched as written, so a quoted `"NUSADB_x"` is an ordinary name. A `CREATE

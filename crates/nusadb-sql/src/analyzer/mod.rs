@@ -831,15 +831,21 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             analyze_drop_table(dt, catalog).map(LogicalPlan::DropTable)
         },
         // The multi-object DDL desugar (`DROP TABLE a, b`): analyze each child in order. Every
-        // child resolves against the same pre-statement catalog snapshot — exactly how the
-        // standard treats the list (a duplicate name simply drops-then-misses at execution,
-        // surfaced by the second child's IF EXISTS handling).
-        ast::Statement::Batch(stmts) => Ok(LogicalPlan::Batch(
-            stmts
-                .into_iter()
-                .map(|s| analyze(s, catalog))
-                .collect::<Result<Vec<_>, _>>()?,
-        )),
+        // child resolves against the same pre-statement catalog snapshot, as the standard treats
+        // the list, so two names that resolve to one object name it once and it is dropped once.
+        ast::Statement::Batch(stmts) => {
+            let mut plans: Vec<LogicalPlan> = Vec::with_capacity(stmts.len());
+            for stmt in stmts {
+                let plan = analyze(stmt, catalog)?;
+                if !plans
+                    .iter()
+                    .any(|earlier| drops_the_same_object(earlier, &plan))
+                {
+                    plans.push(plan);
+                }
+            }
+            Ok(LogicalPlan::Batch(plans))
+        },
         // CREATE INDEX is recognized by the parser today but cannot be
         // executed end-to-end yet — the analyzer needs the catalog hooks
         // tracked as task + to validate the target table and
@@ -2592,6 +2598,23 @@ fn resolve_vacuumed_table(table: &ast::VacuumTable, catalog: &dyn Catalog) -> Re
         find_column(&found.columns, column, &found.name)?;
     }
     Ok(())
+}
+
+/// Whether two drops of one `DROP` list drop the same object: the names they were given resolve to
+/// it alike (`t`, `public.t` and `T` name one table where `t` resolves to `public`).
+fn drops_the_same_object(a: &LogicalPlan, b: &LogicalPlan) -> bool {
+    match (a, b) {
+        (LogicalPlan::DropTable(a), LogicalPlan::DropTable(b)) => {
+            a.schema == b.schema && a.table == b.table
+        },
+        (LogicalPlan::DropView(a), LogicalPlan::DropView(b)) => {
+            a.schema == b.schema && a.name == b.name
+        },
+        (LogicalPlan::DropIndex(a), LogicalPlan::DropIndex(b)) => a.name == b.name,
+        (LogicalPlan::DropSequence(a), LogicalPlan::DropSequence(b)) => a.name == b.name,
+        (LogicalPlan::DropSchema(a), LogicalPlan::DropSchema(b)) => a.name == b.name,
+        _ => false,
+    }
 }
 
 /// [`lookup_table_ref`] without noting the table for [`resolving_tables`].
