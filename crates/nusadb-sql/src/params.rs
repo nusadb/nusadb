@@ -53,6 +53,44 @@ pub fn bind_parameters_typed(
     Ok(stmt)
 }
 
+/// The type a parameter declared with type tag `tag` (§9.2 of the wire protocol) takes.
+///
+/// That is the type its value is bound as when the statement is described without values, or
+/// `None` for a tag that leaves the type to where the parameter is used (none, an array, a vector,
+/// a range, a geometric value, or an unknown tag).
+#[must_use]
+pub const fn declared_type(tag: u8) -> Option<nusadb_core::ColumnType> {
+    use nusadb_core::ColumnType as T;
+    Some(match tag {
+        0x01 => T::Bool,
+        0x02 => T::Int,
+        0x03 => T::Float,
+        0x04 => T::Numeric {
+            precision: 0,
+            scale: 0,
+        },
+        0x05 => T::Text,
+        0x06 => T::Bytes,
+        0x07 => T::Date,
+        0x08 => T::Time,
+        0x09 => T::TimeTz,
+        0x0A => T::Timestamp,
+        0x0B => T::TimestampTz,
+        0x0C => T::Interval,
+        0x0D => T::Uuid,
+        0x0E => T::Json,
+        0x11 => T::Macaddr,
+        0x12 => T::Inet,
+        0x13 => T::Cidr,
+        0x14 | 0x15 => T::VarBit(None),
+        0x17 => T::Macaddr8,
+        0x19 => T::Tsvector,
+        0x1A => T::Tsquery,
+        0x1B => T::Xml,
+        _ => return None,
+    })
+}
+
 /// One wire-format parameter as the expression that replaces its placeholder.
 fn bind_param(index: usize, raw: Option<&[u8]>, tag: u8) -> Result<ast::Expr, Error> {
     use nusadb_core::ColumnType as T;

@@ -44,6 +44,7 @@ use crate::planner::{
 mod cte_refs;
 mod dcl;
 mod ddl;
+mod describe_mode;
 mod dml;
 mod expr;
 mod select;
@@ -841,6 +842,24 @@ fn pad_fixed_char_output(plan: &mut SelectPlan) {
 /// Analyze a parsed [`ast::Statement`] into a typed [`LogicalPlan`].
 pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     crate::stack::with_statement_stack(|| analyze_on_stack(stmt, catalog))
+}
+
+/// Analyze and plan `stmt`, whose `$n` parameters have no values, to describe it.
+///
+/// Returns the type of each parameter (declared as `declared`, else given by where it is used,
+/// `None` where nothing types it) and the plan, whose output shape is the statement's.
+///
+/// # Errors
+/// Any analysis error, as for [`analyze`].
+pub fn describe_statement(
+    stmt: ast::Statement,
+    catalog: &dyn Catalog,
+    declared: Vec<Option<ColumnType>>,
+) -> Result<(Vec<Option<ColumnType>>, crate::planner::PhysicalPlan), Error> {
+    let count = crate::params::parameter_count(&stmt);
+    let (analyzed, mut types) = describe_mode::describing(declared, || analyze(stmt, catalog));
+    types.resize(count, None);
+    Ok((types, crate::planner::plan(analyzed?)))
 }
 
 /// Read the literals a statement `PREPARE` stores for later runs assigns, as analyzing it reads

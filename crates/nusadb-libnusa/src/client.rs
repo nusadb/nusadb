@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use nusadb_wire::auth::scram;
 use nusadb_wire::{BackendMessage, Connection, FrontendMessage, PROTOCOL_VERSION};
+
+/// The protocol minor revision this client requests: 1.3, whose replies it decodes.
+const CLIENT_PROTOCOL_MINOR: u16 = 3;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -352,7 +355,8 @@ impl Client {
     async fn handshake(&mut self) -> Result<()> {
         self.send(FrontendMessage::Startup {
             major: PROTOCOL_VERSION.0,
-            minor: PROTOCOL_VERSION.1,
+            // The revision whose replies this client decodes, whatever the server's.
+            minor: CLIENT_PROTOCOL_MINOR,
             user: self.config.user.clone(),
             database: self.config.database.clone(),
         })

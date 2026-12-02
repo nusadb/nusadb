@@ -50,6 +50,7 @@ pub(crate) fn current_temp_schema() -> Option<String> {
     session_ctx::current_temp_schema()
 }
 pub use clock::{pin_transaction_start, wall_clock_micros};
+pub use describe::{ColumnOrigin, plan_column_origins};
 pub use function::{routine_key, routine_search_path};
 pub use procedure::lookup_procedure_def;
 pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};
@@ -159,6 +160,7 @@ mod comment;
 mod dcl;
 mod ddl;
 pub mod deferred;
+mod describe;
 mod dml;
 mod dml_join;
 mod exclusion;
@@ -449,6 +451,29 @@ pub trait RowSink {
     /// # Errors
     /// Any sink-side error (propagated to abort the statement).
     fn columns(&mut self, columns: &[String]) -> Result<(), Error>;
+
+    /// Whether the sink reports where each output column comes from: when it does, the statement
+    /// announces its columns through [`columns_described`](RowSink::columns_described), which costs
+    /// a catalog read. Default `false`.
+    fn wants_origins(&self) -> bool {
+        false
+    }
+
+    /// Announce the output columns with their types and their sources ([`ColumnOrigin`]), when
+    /// [`wants_origins`](RowSink::wants_origins) says so. `origins` lines up with `names`; the
+    /// default ignores it and delegates to [`columns_typed`](RowSink::columns_typed).
+    ///
+    /// # Errors
+    /// Any sink-side error (propagated to abort the statement).
+    fn columns_described(
+        &mut self,
+        names: &[String],
+        types: &[ColumnType],
+        origins: &[Option<ColumnOrigin>],
+    ) -> Result<(), Error> {
+        let _ = origins;
+        self.columns_typed(names, types)
+    }
 
     /// Announce the output columns **with their resolved types**. `names` and `types` line
     /// up element-for-element (`types` from [`describe_column_types`]). The default ignores the types
@@ -981,7 +1006,17 @@ pub fn execute_in_txn_as_streaming(
     }
     // Capture the row shape before the plan is consumed so a replayed RETURNING set is typed.
     let types = describe_column_types(&plan);
-    replay_into_sink(execute_in_txn(plan, engine, txn)?, &types, sink)
+    let origins = if sink.wants_origins() {
+        Some(describe::plan_column_origins(&plan, engine, txn)?)
+    } else {
+        None
+    };
+    replay_into_sink(
+        execute_in_txn(plan, engine, txn)?,
+        &types,
+        origins.as_deref(),
+        sink,
+    )
 }
 
 /// Like [`execute_in_txn_as_streaming`], but also pins the connection's `SET` variables.
@@ -1018,7 +1053,17 @@ pub fn execute_in_txn_as_streaming_with_settings(
     }
     // Capture the row shape before the plan is consumed so a replayed RETURNING set is typed.
     let types = describe_column_types(&plan);
-    replay_into_sink(execute_in_txn(plan, engine, txn)?, &types, sink)
+    let origins = if sink.wants_origins() {
+        Some(describe::plan_column_origins(&plan, engine, txn)?)
+    } else {
+        None
+    };
+    replay_into_sink(
+        execute_in_txn(plan, engine, txn)?,
+        &types,
+        origins.as_deref(),
+        sink,
+    )
 }
 
 /// Whether `plan` is a cursor statement (`DECLARE`/`FETCH`/`CLOSE`), which needs a per-connection
@@ -1287,6 +1332,7 @@ pub fn describe_prepared_execute(
 fn replay_into_sink(
     result: ExecutionResult,
     types: &[ColumnType],
+    origins: Option<&[Option<ColumnOrigin>]>,
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
     match result {
@@ -1295,7 +1341,12 @@ fn replay_into_sink(
             rows,
             command,
         } => {
-            if types.len() == columns.len() {
+            if let Some(origins) = origins
+                && types.len() == columns.len()
+                && origins.len() == columns.len()
+            {
+                sink.columns_described(&columns, types, origins)?;
+            } else if types.len() == columns.len() {
                 sink.columns_typed(&columns, types)?;
             } else {
                 sink.columns(&columns)?;
@@ -2510,7 +2561,7 @@ impl<'engine> Session<'engine> {
         }
         // Capture the row shape before the plan is consumed so a replayed RETURNING set is typed.
         let types = describe_column_types(&plan);
-        replay_into_sink(self.execute(plan)?, &types, sink)
+        replay_into_sink(self.execute(plan)?, &types, None, sink)
     }
 
     /// Stream a `SELECT`'s rows into `sink` under the session's transaction context (auto-commit
@@ -3273,7 +3324,12 @@ fn stream_select_rows_on_stack(
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
     let columns = output_columns(op);
-    sink.columns_typed(&columns, &output_column_types(op))?;
+    if sink.wants_origins() {
+        let origins = describe::query_column_origins(op, engine, txn)?;
+        sink.columns_described(&columns, &output_column_types(op), &origins)?;
+    } else {
+        sink.columns_typed(&columns, &output_column_types(op))?;
+    }
     let mut source = stream::stream_op(op, engine, txn)?;
     let mut count = 0;
     while let Some(row) = source.try_next()? {

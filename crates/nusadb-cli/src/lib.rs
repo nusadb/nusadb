@@ -5,6 +5,9 @@ use std::fmt::Write as _;
 use std::io;
 
 use nusadb_wire::{BackendMessage, Connection, FrontendMessage, PROTOCOL_VERSION};
+
+/// The protocol minor revision the shell requests: 1.3, whose replies it decodes.
+const CLIENT_PROTOCOL_MINOR: u16 = 3;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 fn unexpected_eof() -> io::Error {
@@ -67,7 +70,8 @@ where
     conn.write_frame(
         &FrontendMessage::Startup {
             major: PROTOCOL_VERSION.0,
-            minor: PROTOCOL_VERSION.1,
+            // The shell asks for the revision whose replies it decodes, whatever the server's.
+            minor: CLIENT_PROTOCOL_MINOR,
             user: user.to_owned(),
             database: database.to_owned(),
         }
@@ -389,6 +393,10 @@ where
             BackendMessage::RowDescriptionTyped { columns } => {
                 result.columns = columns.into_iter().map(|(name, _type_tag)| name).collect();
             },
+            // Protocol 1.4 column metadata, which this shell does not ask for: take the names.
+            BackendMessage::RowDescriptionMeta { columns } => {
+                result.columns = columns.into_iter().map(|column| column.name).collect();
+            },
             BackendMessage::DataRow { values } => result.rows.push(values),
             BackendMessage::CommandComplete { tag } => result.tag = Some(tag),
             BackendMessage::Error { code, message } => {
@@ -407,6 +415,7 @@ where
             | BackendMessage::BindComplete
             | BackendMessage::CloseComplete
             | BackendMessage::ParameterDescription { .. }
+            | BackendMessage::ParameterDescriptionTyped { .. }
             | BackendMessage::NoData
             | BackendMessage::PortalSuspended
             | BackendMessage::ParameterStatus { .. }

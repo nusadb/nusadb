@@ -79,6 +79,40 @@ const T_COPY_OUT_DONE: u8 = b'c';
 const T_NOTIFICATION_RESPONSE: u8 = b'A';
 /// A notice from the statement being run (protocol 1.3).
 const T_NOTICE_RESPONSE: u8 = b'N';
+/// Column metadata with each column's source, nullability, type modifier and identity flag
+/// (protocol 1.4), sent in place of `RowDescriptionTyped`.
+const T_ROW_DESCRIPTION_META: u8 = b'm';
+
+/// [`ColumnMeta::flags`]: the column's nullability is not known (an expression, say).
+pub const NULLABILITY_UNKNOWN: u8 = 0;
+/// [`ColumnMeta::flags`]: the column is declared `NOT NULL` and no outer join can null it.
+pub const NULLABILITY_NOT_NULL: u8 = 1;
+/// [`ColumnMeta::flags`]: the column may hold `NULL`.
+pub const NULLABILITY_NULLABLE: u8 = 2;
+/// [`ColumnMeta::flags`]: the mask of the nullability bits.
+pub const NULLABILITY_MASK: u8 = 0b11;
+/// [`ColumnMeta::flags`]: the column takes its values from a sequence it owns (an identity
+/// column, a `SERIAL` one).
+pub const FLAG_IDENTITY: u8 = 0b100;
+
+/// One column of a [`BackendMessage::RowDescriptionMeta`] (protocol 1.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnMeta {
+    /// Output column name.
+    pub name: String,
+    /// The column's type tag, as in `RowDescriptionTyped` (§9.2).
+    pub type_tag: u8,
+    /// The type's declared length, precision or dimension (§9.5); `-1` when it has none.
+    pub type_modifier: i32,
+    /// The nullability (bits `0..2`, one of the `NULLABILITY_*` values) and [`FLAG_IDENTITY`].
+    pub flags: u8,
+    /// The schema of the table the column is read from; empty when it is not a table's column.
+    pub schema: String,
+    /// The table the column is read from; empty when it is not a table's column.
+    pub table: String,
+    /// The table column it is read from; empty when it is not a table's column.
+    pub column: String,
+}
 
 /// What a [`FrontendMessage::Describe`] or [`FrontendMessage::Close`] targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,6 +528,13 @@ pub enum BackendMessage {
         /// Output columns, in order: `(name, type_tag)`.
         columns: Vec<(String, u8)>,
     },
+    /// Column metadata with each column's source table and column, nullability, type modifier
+    /// and identity flag (protocol 1.4). Sent in place of the other row descriptions when the
+    /// connection negotiated `minor >= 4`.
+    RowDescriptionMeta {
+        /// Output columns, in order.
+        columns: Vec<ColumnMeta>,
+    },
     /// One result row; each field is `Some(bytes)` or `None` for SQL `NULL`.
     DataRow {
         /// Field values, one per column.
@@ -509,6 +550,13 @@ pub enum BackendMessage {
     ParameterDescription {
         /// Number of parameters the statement takes.
         count: u16,
+    },
+    /// Extended query: the parameters of a described statement with the type tag of each
+    /// (protocol 1.4): the `ParameterDescription` frame with one tag byte per parameter after the
+    /// count, `0x00` where nothing types the parameter.
+    ParameterDescriptionTyped {
+        /// One type tag per parameter, in order (§9.2).
+        types: Vec<u8>,
     },
     /// Extended query: a described statement/portal produces no result rows.
     NoData,
@@ -641,6 +689,22 @@ impl BackendMessage {
                 }
                 T_ROW_DESCRIPTION_TYPED
             },
+            Self::RowDescriptionMeta { columns } => {
+                put_u16_count(&mut p, columns.len())?;
+                for column in columns {
+                    put_str(&mut p, &column.name)?;
+                    p.put_u8(column.type_tag);
+                    let mut body = BytesMut::new();
+                    body.put_i32(column.type_modifier);
+                    body.put_u8(column.flags);
+                    put_str(&mut body, &column.schema)?;
+                    put_str(&mut body, &column.table)?;
+                    put_str(&mut body, &column.column)?;
+                    put_u16_count(&mut p, body.len())?;
+                    p.put_slice(&body);
+                }
+                T_ROW_DESCRIPTION_META
+            },
             Self::DataRow { values } => {
                 put_fields(&mut p, values)?;
                 T_DATA_ROW
@@ -650,6 +714,11 @@ impl BackendMessage {
             Self::CloseComplete => T_CLOSE_COMPLETE,
             Self::ParameterDescription { count } => {
                 p.put_u16(*count);
+                T_PARAMETER_DESCRIPTION
+            },
+            Self::ParameterDescriptionTyped { types } => {
+                put_u16_count(&mut p, types.len())?;
+                p.put_slice(types);
                 T_PARAMETER_DESCRIPTION
             },
             Self::NoData => T_NO_DATA,
@@ -756,15 +825,27 @@ impl BackendMessage {
                 }
                 Ok(Self::RowDescriptionTyped { columns })
             },
+            T_ROW_DESCRIPTION_META => Ok(Self::RowDescriptionMeta {
+                columns: decode_column_meta(&mut p)?,
+            }),
             T_DATA_ROW => Ok(Self::DataRow {
                 values: get_fields(&mut p, T_DATA_ROW)?,
             }),
             T_PARSE_COMPLETE => Ok(Self::ParseComplete),
             T_BIND_COMPLETE => Ok(Self::BindComplete),
             T_CLOSE_COMPLETE => Ok(Self::CloseComplete),
-            T_PARAMETER_DESCRIPTION => Ok(Self::ParameterDescription {
-                count: get_u16(&mut p, T_PARAMETER_DESCRIPTION)?,
-            }),
+            T_PARAMETER_DESCRIPTION => {
+                let count = get_u16(&mut p, T_PARAMETER_DESCRIPTION)?;
+                // Protocol 1.4 follows the count with one type tag per parameter.
+                if p.has_remaining() {
+                    if p.remaining() != usize::from(count) {
+                        return Err(WireError::TruncatedPayload(T_PARAMETER_DESCRIPTION));
+                    }
+                    Ok(Self::ParameterDescriptionTyped { types: p.to_vec() })
+                } else {
+                    Ok(Self::ParameterDescription { count })
+                }
+            },
             T_NO_DATA => Ok(Self::NoData),
             T_PORTAL_SUSPENDED => Ok(Self::PortalSuspended),
             T_COPY_IN_RESPONSE => Ok(Self::CopyInResponse {
@@ -831,6 +912,36 @@ fn put_fields(buf: &mut BytesMut, fields: &[Option<Vec<u8>>]) -> Result<(), Wire
     Ok(())
 }
 
+/// Decode the columns of a `RowDescriptionMeta` (protocol 1.4).
+fn decode_column_meta(p: &mut Bytes) -> Result<Vec<ColumnMeta>, WireError> {
+    let n = get_u16(p, T_ROW_DESCRIPTION_META)? as usize;
+    // Each column takes at least its name's length, a tag and a body length.
+    if n > p.remaining() / 7 {
+        return Err(WireError::TruncatedPayload(T_ROW_DESCRIPTION_META));
+    }
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = get_str(p, T_ROW_DESCRIPTION_META)?;
+        let type_tag = get_u8(p, T_ROW_DESCRIPTION_META)?;
+        let len = get_u16(p, T_ROW_DESCRIPTION_META)? as usize;
+        if p.remaining() < len {
+            return Err(WireError::TruncatedPayload(T_ROW_DESCRIPTION_META));
+        }
+        // Fields a later revision appends to the body are passed over.
+        let mut body = p.split_to(len);
+        columns.push(ColumnMeta {
+            name,
+            type_tag,
+            type_modifier: get_i32(&mut body, T_ROW_DESCRIPTION_META)?,
+            flags: get_u8(&mut body, T_ROW_DESCRIPTION_META)?,
+            schema: get_str(&mut body, T_ROW_DESCRIPTION_META)?,
+            table: get_str(&mut body, T_ROW_DESCRIPTION_META)?,
+            column: get_str(&mut body, T_ROW_DESCRIPTION_META)?,
+        });
+    }
+    Ok(columns)
+}
+
 /// Decode the field list written by [`put_fields`].
 fn get_fields(buf: &mut Bytes, ty: u8) -> Result<Vec<Option<Vec<u8>>>, WireError> {
     let n = get_u16(buf, ty)? as usize;
@@ -871,6 +982,13 @@ fn get_u32(buf: &mut Bytes, ty: u8) -> Result<u32, WireError> {
         return Err(WireError::TruncatedPayload(ty));
     }
     Ok(buf.get_u32())
+}
+
+fn get_i32(buf: &mut Bytes, ty: u8) -> Result<i32, WireError> {
+    if buf.remaining() < 4 {
+        return Err(WireError::TruncatedPayload(ty));
+    }
+    Ok(buf.get_i32())
 }
 
 fn get_str(buf: &mut Bytes, ty: u8) -> Result<String, WireError> {

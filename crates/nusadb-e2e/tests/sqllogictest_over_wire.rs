@@ -170,6 +170,10 @@ impl sqllogictest::DB for WireConnection {
                         columns = c.len();
                         tags = c.iter().map(|(_, tag)| *tag).collect();
                     },
+                    BackendMessage::RowDescriptionMeta { columns: c } => {
+                        columns = c.len();
+                        tags = c.iter().map(|column| column.type_tag).collect();
+                    },
                     BackendMessage::DataRow { values } => rows.push(
                         values
                             .into_iter()

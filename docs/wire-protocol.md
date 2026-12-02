@@ -1,14 +1,18 @@
 # Nusa Wire Protocol — Normative Specification
 
-> Status: `PROTOCOL_VERSION 1.3` (`major.minor = 1.3`). The 1.0 surface is frozen; 1.1, 1.2 and 1.3
-> are additive minor revisions. 1.1 adds one backend message, `RowDescriptionTyped` (§9/§16), sent
+> Status: `PROTOCOL_VERSION 1.4` (`major.minor = 1.4`). The 1.0 surface is frozen; 1.1, 1.2, 1.3
+> and 1.4 are additive minor revisions. 1.1 adds one backend message, `RowDescriptionTyped` (§9/§16), sent
 > only when a connection negotiates `minor >= 1`; a `minor = 0` connection sees the exact 1.0 byte
 > stream (§2). 1.2 additionally encodes an `ARRAY` column's *element* type in its 1-byte type tag
 > (`0x80 | element_tag`, §9.2) for a connection negotiating `minor >= 2`, so a client decodes the
 > elements at their real type; a `minor < 2` connection keeps the plain `ARRAY` tag (`0x0F`). 1.3
 > adds one backend message, `NoticeResponse` (§9.4/§16), sent only when a connection negotiates
-> `minor >= 3`; a `minor < 3` connection never receives one. All earlier layouts are unchanged, so
-> old drivers do not break.
+> `minor >= 3`; a `minor < 3` connection never receives one. 1.4 adds one backend message,
+> `RowDescriptionMeta` (§9.5/§16), which describes each result column with its source table and
+> column, nullability, type modifier and identity flag; follows a `ParameterDescription`'s count
+> with each parameter's type tag (§10.5); and has `Describe` of a statement report the row it
+> returns (§10.1), all only for a connection negotiating `minor >= 4`. A `minor < 4` connection sees
+> exactly the 1.3 byte stream. All earlier layouts are unchanged, so old drivers do not break.
 > This document is the normative contract between a NusaDB server (`nusadb-wire`) and any
 > client/driver. It is the freeze point that lets driver development proceed in parallel
 > with engine work: as long as the engine keeps emitting these frames in these layouts, drivers do
@@ -53,7 +57,7 @@ byte and sub-code are NusaDB's own. Do not assume a third-party database driver 
 
 - Magic. Every `Startup` payload begins with the 4-byte magic `PROTOCOL_MAGIC = 0x4E55_5341`,
   ASCII `"NUSA"`. A server that reads any other value MUST reject the connection (`BadMagic`).
-- Version. `PROTOCOL_VERSION = (major, minor) = (1, 3)`. The `Startup` message carries the
+- Version. `PROTOCOL_VERSION = (major, minor) = (1, 4)`. The `Startup` message carries the
   client's requested `major:u16` and `minor:u16`.
   - Major identifies an incompatible change. The server rejects a `Startup` whose `major`
     differs from its own (it replies with an `Error` and closes — see §6).
@@ -61,7 +65,9 @@ byte and sub-code are NusaDB's own. Do not assume a third-party database driver 
     `min(client_minor, server_minor)` for the connection and stores it (it is no longer
     ignored). A client requesting `minor >= 1` opts into the 1.1 additions (typed
     `RowDescriptionTyped`, §9); `minor >= 2` additionally opts into element-typed `ARRAY` tags (§9.2);
-    `minor >= 3` additionally opts into `NoticeResponse` (§9.4).
+    `minor >= 3` additionally opts into `NoticeResponse` (§9.4); `minor >= 4` additionally opts
+    into `RowDescriptionMeta` (§9.5), typed `ParameterDescription` (§10.5) and the row shape of a
+    described statement (§10.1).
     A client requesting `minor = 0` — or any client talking to a 1.0
     server, which ignores the field — sees the exact 1.0 byte stream. A 1.1-aware client need not
     know the server's minor in advance: the 1.1 additions are self-describing (a distinct
@@ -292,9 +298,9 @@ The server responds with a sequence ending in `ReadyForQuery`:
   1. Column metadata, in order. At effective `minor = 0`: `RowDescription` (`T`):
      `[ count:u16 ][ column_name:Str ]*` — output column names. At effective `minor >= 1` (1.1):
      `RowDescriptionTyped` (`y`): `[ count:u16 ]( [ column_name:Str ][ type_tag:u8 ] )*` — each column
-     also carries a 1-byte type tag (§9.2). The two are distinct message bytes, so a client tells
-     them apart without knowing the negotiated minor; a 1.1 client MUST handle both (`y` when the
-     server is 1.1, `T` when it is 1.0).
+     also carries a 1-byte type tag (§9.2). At effective `minor >= 4` (1.4): `RowDescriptionMeta`
+     (`m`, §9.5). They are distinct message bytes, so a client tells them apart without knowing the
+     negotiated minor; a 1.1 client MUST handle both `y` and `T`, and a 1.4 client all three.
   2. zero or more `DataRow` (`D`): a `Fields` list (§4.3), one field per column, text format
      (§11) by default.
   3. `CommandComplete` (`C`): `[ tag:Str ]` — e.g. `SELECT 3`.
@@ -473,6 +479,43 @@ A connection at `minor < 3` never receives a `NoticeResponse`: its byte stream i
 was before notices existed, and the notices are dropped. A client SHOULD surface notices to its user
 (a log line, a callback) and MUST NOT treat one as an error.
 
+### 9.5 Column metadata (protocol 1.4)
+On a connection that negotiated effective `minor >= 4`, every statement that describes its result
+columns (a query, `RETURNING`, `FETCH`, `EXECUTE`, `SHOW`, a `CALL` with output parameters, and
+`Describe` of a portal or statement) sends `RowDescriptionMeta` in place of `RowDescription` /
+`RowDescriptionTyped`:
+
+Backend → `RowDescriptionMeta` (`m`):
+
+```
+[ count:u16 ]
+repeated count times:
+    [ column_name:Str ]
+    [ type_tag:u8 ]                 // as in RowDescriptionTyped (§9.2), element-typed arrays included
+    [ meta_len:u16 ]                // the length of the bytes below
+    [ type_modifier:i32 ]           // -1 when the type has none
+    [ flags:u8 ]                    // bits 0-1 nullability, bit 2 identity
+    [ schema:Str ][ table:Str ][ column:Str ]   // the source table column; empty when none
+```
+
+A client reads `meta_len` bytes for the fields after the tag and parses the fields it knows; a later
+revision may append fields there, which an older client passes over.
+
+- `type_modifier`: `NUMERIC(p, s)` is `(p << 16) | s`; `VARCHAR(n)`, `CHAR(n)`, `BIT(n)`,
+  `BIT VARYING(n)` are `n`; `VECTOR(n)` is its dimension; any other type, a type declared without
+  one (`NUMERIC`, `VARCHAR`), a `TIMESTAMP(p)` (its precision is not kept) and an array (its
+  elements carry none) are `-1`.
+- nullability (`flags & 0b11`): `0` unknown, `1` not null (a source column declared `NOT NULL`,
+  a primary key's included, that no outer join can pad), `2` nullable.
+- identity (`flags & 0b100`): the source column takes its values from a sequence it owns (a
+  `GENERATED ... AS IDENTITY` or `SERIAL` column).
+- source: an output column that reads a table column as it is (through filters, joins, grouping,
+  sorting, a common table expression) carries that table's schema, name and column; an expression,
+  a constant, an aggregate, a set operation's column, a column of a common table expression computed
+  once on its own (`MATERIALIZED`, or one that writes), `SHOW`'s and a `CALL`'s carry empty strings
+  and unknown nullability. A view's column carries the column of the table the view reads.
+  A `FETCH`'s and an `EXECUTE`'s described columns carry types but no source.
+
 ## 10. Extended query (prepared statements)
 
 The extended-query protocol separates parse, bind, and execute, enabling prepared statements,
@@ -505,7 +548,15 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
    one.
 3. `Describe` asks for metadata without running the statement (no side effects):
    - `target = 'S'` (Statement): server replies `ParameterDescription` (number of `$n`
-     placeholders) then `NoData` (row shape is reported per-portal).
+     placeholders) then `NoData` (row shape is reported per-portal). At effective `minor >= 4`
+     the statement is analyzed without parameter values: the server replies
+     `ParameterDescription` with each parameter's type tag (§10.5), then `RowDescriptionMeta`
+     (§9.5) when the statement returns rows whose shape the analysis settles, else `NoData`. A
+     parameter is typed by its declared tag, else by where it is used (the column it is compared
+     with or assigned to, the parameter of the routine it is passed to: `SELECT f($1, $2)` with
+     `f(a INT, b INT)` types both as `INT`); one nothing types gets `0x00`. A statement the
+     analysis cannot settle (it fails, or reads a cursor or a prepared statement) describes as
+     `NoData`, and its error, if any, comes at `Execute`. `Parse` itself still does no analysis.
    - `target = 'P'` (Portal): server replies `RowDescription` (row-returning) or `NoData`.
      A portal over `FETCH` is described with the columns of the cursor it reads, so the cursor
      must already be declared; `DECLARE`, `MOVE` and `CLOSE` describe as `NoData`. A portal over a
@@ -576,6 +627,15 @@ Each is bound by the type `Parse` declared for its placeholder:
 A tag outside §9.2 is refused with `22023`. `NULL` is the `Fields` NULL marker whatever the declared
 type. Inference keeps clients that declare no types working, but it reads a numeric-looking value
 meant for a `TEXT` column as a number; clients SHOULD declare their parameters' types.
+
+### 10.5 Parameter types (protocol 1.4)
+At effective `minor >= 4`, `ParameterDescription` follows its count with one type tag per
+parameter: `[ count:u16 ][ type_tag:u8 ]*count`, the tags as in §9.2 (`0x80 | element` for an array
+parameter whose element type is known), `0x00` for a parameter nothing types. A `minor < 4`
+connection receives the count alone. A client tells the two apart by the bytes after the count.
+
+A `NULL` passed to a routine parameter takes the parameter's declared type at every minor, so a
+portal bound with `NULL`s (`SELECT f($1, $2)` with both bound `NULL`) describes and executes.
 
 ## 11. Value formats
 
@@ -857,7 +917,7 @@ error.
 | `1`  | ParseComplete         | —                                                               |
 | `2`  | BindComplete          | —                                                               |
 | `3`  | CloseComplete         | —                                                               |
-| `t`  | ParameterDescription  | `count:u16`                                                     |
+| `t`  | ParameterDescription  | `count:u16`, then at `minor >= 4` `type_tag:u8` per parameter³  |
 | `n`  | NoData                | —                                                               |
 | `z`  | PortalSuspended       | —                                                               |
 | `G`  | CopyInResponse        | `overall_format:u8 (0 text, 1 binary), columns:u16`            |
@@ -866,6 +926,7 @@ error.
 | `c`  | CopyDone              | —                                                               |
 | `A`  | NotificationResponse  | `pid:u32, channel:Str, payload:Str`                             |
 | `N`  | NoticeResponse²       | `severity:Str, code:Str(5), message:Str`                        |
+| `m`  | RowDescriptionMeta³   | `count:u16, (column_name:Str, type_tag:u8, meta_len:u16, type_modifier:i32, flags:u8, schema:Str, table:Str, column:Str)*` |
 
 > Type bytes overlap across directions by design (`K`, `C`, `D`, `d`, `c`, `E`). A decoder always
 > knows its direction, so there is no ambiguity. `p`/`r` are SASL inbound; `S` is Startup inbound
@@ -878,6 +939,9 @@ error.
 > ² `NoticeResponse` (`N`) is protocol 1.3: sent only on a connection that negotiated effective
 > `minor >= 3`, ahead of the completion of the statement that raised it (§9.4). A `minor < 3`
 > connection never receives it.
+>
+> ³ Protocol 1.4: `RowDescriptionMeta` (`m`) and the type tags of `ParameterDescription` are sent
+> only on a connection that negotiated effective `minor >= 4` (§9.5, §10.5).
 
 ## 17. Limits & DoS guards (server defaults)
 

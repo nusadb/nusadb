@@ -207,8 +207,14 @@ pub(super) const fn is_temporal_or_uuid(ty: ColumnType) -> bool {
     )
 }
 
-pub(super) const fn is_bare_null(expr: &ast::Expr) -> bool {
-    matches!(expr, ast::Expr::Literal(ast::Value::Null))
+pub(super) fn is_bare_null(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(ast::Value::Null) => true,
+        // A parameter of a statement described without values, which nothing declared a type
+        // for, takes its type from where it is used, as a NULL does.
+        ast::Expr::Parameter(n) => super::describe_mode::untyped_parameter(*n),
+        _ => false,
+    }
 }
 
 pub(super) const fn is_null_literal(typed: &TypedExpr) -> bool {

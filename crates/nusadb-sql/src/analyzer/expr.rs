@@ -124,10 +124,17 @@ pub(super) fn analyze_expr_agg(
         },
         // A `$n` placeholder must be replaced by `bind_parameters` before analysis (extended
         // query protocol); one reaching here was never bound.
-        ast::Expr::Parameter(n) => Err(Error::UndefinedParameter(format!(
-            "parameter ${} was not bound (use a prepared statement with Bind)",
-            n + 1
-        ))),
+        ast::Expr::Parameter(n) => super::describe_mode::parameter_type(*n, hint)
+            .map(|ty| TypedExpr {
+                kind: TypedExprKind::Literal(ast::Value::Null),
+                ty,
+            })
+            .ok_or_else(|| {
+                Error::UndefinedParameter(format!(
+                    "parameter ${} was not bound (use a prepared statement with Bind)",
+                    n + 1
+                ))
+            }),
         ast::Expr::QualifiedColumn { table, column } => {
             let (kind, ty) = resolve_scoped_or_outer(scope, Some(table), column)?;
             Ok(TypedExpr { kind, ty })
@@ -1081,12 +1088,14 @@ fn analyze_sql_function(
             });
         }
         let mut typed_args = Vec::with_capacity(args.len());
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
+            // A declared parameter type types an argument that has none of its own (a NULL).
+            let hint = func.param_types.get(i).copied().flatten();
             typed_args.push(analyze_expr_agg(
                 arg,
                 scope,
                 catalog,
-                None,
+                hint,
                 aggregates.as_deref_mut(),
             )?);
         }
@@ -1142,7 +1151,23 @@ fn analyze_sql_function(
             )));
         };
         let mut inlined = expr;
-        crate::params::substitute_param_exprs(&mut inlined, args, &func.param_names);
+        // An argument with no type of its own (a NULL, or a parameter being described) takes the
+        // declared type of its parameter, so the body types as the signature says.
+        let args: Vec<ast::Expr> = args
+            .iter()
+            .enumerate()
+            .map(
+                |(i, arg)| match func.param_types.get(i).copied().flatten() {
+                    Some(target) if is_bare_null(arg) => ast::Expr::Cast {
+                        expr: Box::new(arg.clone()),
+                        target,
+                        try_cast: false,
+                    },
+                    _ => arg.clone(),
+                },
+            )
+            .collect();
+        crate::params::substitute_param_exprs(&mut inlined, &args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
         analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
     })()

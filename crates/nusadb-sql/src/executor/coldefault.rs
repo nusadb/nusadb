@@ -63,6 +63,14 @@ pub(super) fn serial_prefixed_sequence(default_sql: &str) -> Option<&str> {
     default_sql.strip_prefix(SERIAL_PREFIX)
 }
 
+/// Whether `default_sql` makes its column draw from a sequence of its own: a `SERIAL` column's or
+/// an identity column's.
+pub(super) fn draws_from_own_sequence(default_sql: &str) -> bool {
+    serial_prefixed_sequence(default_sql).is_some()
+        || identity_always_sequence(default_sql).is_some()
+        || identity_by_default_sequence(default_sql).is_some()
+}
+
 /// The catalog default-text for a `GENERATED ALWAYS AS (<expr>) STORED` column.
 #[must_use]
 pub(crate) fn generated_default_sql(expr_sql: &str) -> String {

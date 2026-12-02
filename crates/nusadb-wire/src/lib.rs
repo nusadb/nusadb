@@ -25,7 +25,7 @@ pub use auth::AuthStore;
 pub use cluster::{ClusterError, DatabaseCluster, SingleDatabase, is_valid_database_name};
 pub use error::WireError;
 pub use frame::Frame;
-pub use messages::{BackendMessage, DescribeTarget, FrontendMessage, TxnStatus};
+pub use messages::{BackendMessage, ColumnMeta, DescribeTarget, FrontendMessage, TxnStatus};
 pub use metrics::Metrics;
 pub use server::{
     Connection, ServerConfig, handle_client, handle_client_with, serve,
@@ -52,7 +52,34 @@ pub const PROTOCOL_MAGIC: u32 = 0x4E55_5341;
 /// as text; a `minor < 2` connection keeps the plain `ARRAY` tag (`0x0F`). **1.3** adds the
 /// [`NoticeResponse`](messages::BackendMessage::NoticeResponse) message, sent only when the
 /// connection negotiated `minor >= 3`, ahead of the completion of the statement that raised it.
-pub const PROTOCOL_VERSION: (u16, u16) = (1, 3);
+/// **1.4** describes result columns with
+/// [`RowDescriptionMeta`](messages::BackendMessage::RowDescriptionMeta) (each column's source
+/// table and column, nullability, type modifier and identity flag), answers `Describe` of a
+/// statement with the types of its parameters
+/// ([`ParameterDescriptionTyped`](messages::BackendMessage::ParameterDescriptionTyped)) and the
+/// row it returns, all only when the connection negotiated `minor >= 4`.
+pub const PROTOCOL_VERSION: (u16, u16) = (1, 4);
+
+/// The type modifier a `RowDescriptionMeta` column carries for `ty` (protocol 1.4).
+///
+/// `NUMERIC(p,s)` is `(p << 16) | s`; `VARCHAR(n)`, `CHAR(n)`, `BIT(n)` and `BIT VARYING(n)` are
+/// their length and `VECTOR(n)` its dimension; `-1` for a type declared without one, and for every
+/// other type.
+#[must_use]
+pub fn type_modifier(ty: nusadb_core::ColumnType) -> i32 {
+    use nusadb_core::ColumnType;
+    match ty {
+        ColumnType::Numeric { precision, scale } if precision > 0 => {
+            (i32::from(precision) << 16) | i32::from(scale)
+        },
+        ColumnType::VarChar(n)
+        | ColumnType::Char(n)
+        | ColumnType::Bit(n)
+        | ColumnType::VarBit(Some(n))
+        | ColumnType::Vector(n) => i32::try_from(n).unwrap_or(-1),
+        _ => -1,
+    }
+}
 
 /// The high bit marking an element-typed `ARRAY` tag (protocol 1.2).
 ///

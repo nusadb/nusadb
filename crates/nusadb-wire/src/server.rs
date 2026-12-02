@@ -794,6 +794,9 @@ where
     // `minor >= 3` receives the notices a statement raises (protocol 1.3), each a `NoticeResponse`
     // ahead of the statement's completion. An older client never sees one.
     let notices_enabled = client_minor.min(PROTOCOL_VERSION.1) >= 3;
+    // `minor >= 4` describes result columns with their source, nullability, type modifier and
+    // identity flag, and a described statement with its parameter types and row (protocol 1.4).
+    let column_meta = client_minor.min(PROTOCOL_VERSION.1) >= 4;
 
     // Register this connection's cancel token and hand the client its key. The token is
     // checked by the executor; the registration deregisters on drop at connection end.
@@ -862,6 +865,9 @@ where
             nusadb_sql::CONNECTION_SESSION_USER_SETTING.to_owned(),
             user.clone(),
         );
+        if column_meta {
+            store.insert(COLUMN_META_SETTING.to_owned(), String::new());
+        }
     }
     // Per-connection plan cache: reuses a planned read query when the same SQL is issued again
     // and none of its tables changed schema. Scoped to this connection (hence this user), so a cached
@@ -1267,7 +1273,7 @@ where
                 }
                 match target {
                     DescribeTarget::Statement => {
-                        if let Some((sql, _)) = statements.get(&name) {
+                        if let Some((sql, declared)) = statements.get(&name) {
                             // Report the real number of `$n` placeholders, not a hard-coded 0.
                             // A statement that fails to parse describes as 0 params — its parse
                             // error surfaces later at Execute. Row metadata stays per-portal (NoData).
@@ -1298,11 +1304,35 @@ where
                                     }
                                 },
                             };
-                            conn.write_frame(
-                                &BackendMessage::ParameterDescription { count }.encode()?,
-                            )
-                            .await?;
-                            conn.write_frame(&BackendMessage::NoData.encode()?).await?;
+                            if column_meta {
+                                // Protocol 1.4: each parameter's type, then the row the
+                                // statement returns, when analysis without values settles them.
+                                let (types, row) = describe_statement(
+                                    &engine,
+                                    sql,
+                                    declared,
+                                    count,
+                                    &stores,
+                                    &effective_user(&user, &settings),
+                                    &settings.lock().map(|g| g.clone()).unwrap_or_default(),
+                                    *txn_state,
+                                )
+                                .await;
+                                conn.write_frame(
+                                    &BackendMessage::ParameterDescriptionTyped { types }.encode()?,
+                                )
+                                .await?;
+                                let msg = row.map_or(BackendMessage::NoData, |columns| {
+                                    BackendMessage::RowDescriptionMeta { columns }
+                                });
+                                conn.write_frame(&msg.encode()?).await?;
+                            } else {
+                                conn.write_frame(
+                                    &BackendMessage::ParameterDescription { count }.encode()?,
+                                )
+                                .await?;
+                                conn.write_frame(&BackendMessage::NoData.encode()?).await?;
+                            }
                         } else {
                             let msg = format!("unknown prepared statement {name:?}");
                             fail_coded(&mut conn, &mut failed, &msg, INVALID_SQL_STATEMENT_NAME)
@@ -1319,17 +1349,33 @@ where
                         &effective_user(&user, &settings),
                         &settings.lock().map(|g| g.clone()).unwrap_or_default(),
                         *txn_state,
+                        column_meta,
                     )
                     .await
                     {
-                        Ok((columns, _types)) if columns.is_empty() => {
+                        Ok((columns, _types, _)) if columns.is_empty() => {
                             conn.write_frame(&BackendMessage::NoData.encode()?).await?;
                         },
-                        Ok((columns, types)) => {
+                        Ok((columns, types, origins)) => {
                             // At protocol minor >= 1 emit the typed metadata when types are known
                             // (a Describe-before-Execute resolves them from the plan); otherwise the
-                            // classic names-only RowDescription (byte-identical to 1.0).
-                            let msg = if typed_row_description && columns.len() == types.len() {
+                            // classic names-only RowDescription (byte-identical to 1.0). At minor
+                            // >= 4, the column metadata of protocol 1.4.
+                            let msg = if column_meta {
+                                BackendMessage::RowDescriptionMeta {
+                                    columns: columns
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, name)| {
+                                            described_column(
+                                                name,
+                                                types.get(i).copied(),
+                                                origins.get(i).and_then(Option::as_ref),
+                                            )
+                                        })
+                                        .collect(),
+                                }
+                            } else if typed_row_description && columns.len() == types.len() {
                                 BackendMessage::RowDescriptionTyped {
                                     columns: columns
                                         .into_iter()
@@ -2447,9 +2493,124 @@ fn notice_messages(enabled: bool) -> Vec<BackendMessage> {
         .collect()
 }
 
+/// `Describe` of a prepared statement at protocol 1.4: the type tag of each of its `count`
+/// parameters and the metadata of the row it returns, from an analysis of the statement without
+/// parameter values (in the open block's transaction, else a short one rolled back). A parameter
+/// the statement does not type keeps the tag its `Parse` declared, else `0x00`. A statement whose
+/// shape the analysis cannot settle (it fails, or names a cursor or prepared statement) describes
+/// as no rows; its error, if any, is reported when it is executed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the statement's context (engine, text, declared tags, count, stores, role, settings, \
+              transaction)"
+)]
+async fn describe_statement(
+    engine: &Arc<dyn StorageEngine>,
+    sql: &str,
+    declared: &[u8],
+    count: u16,
+    stores: &SessionStores,
+    acting_user: &str,
+    settings: &HashMap<String, String>,
+    state: TxnState,
+) -> (Vec<u8>, Option<Vec<crate::messages::ColumnMeta>>) {
+    let fallback: Vec<u8> = (0..usize::from(count))
+        .map(|i| declared.get(i).copied().unwrap_or(0))
+        .collect();
+    let txn_state = match state {
+        TxnState::Active { txn, .. } => Some(txn),
+        TxnState::Failed { .. } => return (fallback, None),
+        TxnState::Auto => None,
+    };
+    let engine = Arc::clone(engine);
+    let in_flight = stores.in_flight.clone();
+    let acting_user = acting_user.to_owned();
+    let settings = settings.clone();
+    let sql = sql.to_owned();
+    let declared = declared.to_vec();
+    let described = tokio::task::spawn_blocking(move || {
+        let _busy = in_flight.enter();
+        let stmt = parse(&sql).ok()?;
+        let (txn, owned) = match txn_state {
+            Some(txn) => (txn, false),
+            None => (engine.begin(IsolationLevel::default()).ok()?, true),
+        };
+        let _unwind = owned.then(|| RollbackOnUnwind::new(engine.as_ref(), txn));
+        let declared_types: Vec<Option<nusadb_core::ColumnType>> = declared
+            .iter()
+            .map(|tag| nusadb_sql::params::declared_type(*tag))
+            .collect();
+        let catalog = EngineCatalog::new(engine.as_ref(), txn, &acting_user, &settings);
+        let described = nusadb_sql::describe_statement(stmt, &catalog, declared_types)
+            .ok()
+            .map(|(params, physical)| {
+                let columns = describe_columns(&physical);
+                let types = describe_column_types(&physical);
+                let origins = if matches!(
+                    physical,
+                    nusadb_sql::PhysicalPlan::FetchCursor { .. }
+                        | nusadb_sql::PhysicalPlan::Execute { .. }
+                ) {
+                    None
+                } else {
+                    nusadb_sql::plan_column_origins(&physical, engine.as_ref(), txn).ok()
+                };
+                (params, columns, types, origins)
+            });
+        if owned {
+            let _ = deferred::rollback(&*engine, txn);
+        }
+        described
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((params, columns, types, origins)) = described else {
+        return (fallback, None);
+    };
+    let tags = fallback
+        .iter()
+        .enumerate()
+        .map(|(i, declared)| {
+            params
+                .get(i)
+                .copied()
+                .flatten()
+                .map_or(*declared, |ty| type_tag_for(ty, true))
+        })
+        .collect();
+    let Some(origins) = origins.filter(|_| !columns.is_empty() && columns.len() == types.len())
+    else {
+        return (tags, None);
+    };
+    let row = columns
+        .iter()
+        .zip(&types)
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            described_column(name, Some(*ty), origins.get(i).and_then(Option::as_ref))
+        })
+        .collect();
+    (tags, Some(row))
+}
+
+/// The output shape a `Describe` reports: column names, their types (empty when unknown), and,
+/// when the connection asked for them (protocol 1.4), each column's source.
+type DescribedShape = (
+    Vec<String>,
+    Vec<nusadb_core::ColumnType>,
+    Vec<Option<nusadb_sql::ColumnOrigin>>,
+);
+
 /// Compute a portal's output column names **without executing it**: parse → bind → analyze →
 /// plan, then read the plan's output shape. `Describe(Portal)` must report row metadata without
-/// running the statement, so its side effects are deferred to `Execute`.
+/// running the statement, so its side effects are deferred to `Execute`. With `with_origins` the
+/// shape also says where each column comes from.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the portal's context (engine, portals, stores, name, role, settings, transaction) plus \
+              whether column sources are wanted"
+)]
 async fn describe_portal(
     engine: &Arc<dyn StorageEngine>,
     portals: &HashMap<String, Portal>,
@@ -2458,12 +2619,13 @@ async fn describe_portal(
     acting_user: &str,
     settings: &HashMap<String, String>,
     state: TxnState,
-) -> Result<(Vec<String>, Vec<nusadb_core::ColumnType>), Failure> {
+    with_origins: bool,
+) -> Result<DescribedShape, Failure> {
     let (sql, params) = match portals.get(name) {
         // A portal already executed (its rows are cached) reuses the executed column names. Types are
         // not cached, so a Describe after Execute falls back to the untyped form (empty type list).
         Some(p) => match &p.result {
-            Some(result) => return Ok((result.columns.clone(), Vec::new())),
+            Some(result) => return Ok((result.columns.clone(), Vec::new(), Vec::new())),
             None => (p.sql.clone(), p.params.clone()),
         },
         // A protocol-level client mistake, not an engine fault — see `INVALID_CURSOR_NAME`.
@@ -2504,7 +2666,7 @@ async fn describe_portal(
                         | nusadb_sql::ast::Statement::PrepareTransaction(_)
                 ) =>
             {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok((Vec::new(), Vec::new(), Vec::new()));
             },
             TxnState::Failed { .. } => {
                 return Err(nusadb_sql::Error::TransactionAborted(
@@ -2527,19 +2689,26 @@ async fn describe_portal(
                 ..
             } = &physical
             {
-                return stores.cursors()?.describe(name);
+                let (columns, types) = stores.cursors()?.describe(name)?;
+                return Ok((columns, types, Vec::new()));
             }
             // An `EXECUTE` returns the rows of a statement stored by an earlier `PREPARE`.
             let prepared_shape = {
                 let prepared = stores.prepared()?;
                 nusadb_sql::describe_prepared_execute(&physical, &prepared, &catalog)?
             };
-            if let Some(shape) = prepared_shape {
-                return Ok(shape);
+            if let Some((columns, types)) = prepared_shape {
+                return Ok((columns, types, Vec::new()));
             }
+            let origins = if with_origins {
+                nusadb_sql::plan_column_origins(&physical, engine.as_ref(), txn)?
+            } else {
+                Vec::new()
+            };
             Ok((
                 describe_columns(&physical),
                 describe_column_types(&physical),
+                origins,
             ))
         });
         if owned {
@@ -3054,6 +3223,10 @@ enum SinkTx {
     Inline,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one negotiated protocol revision or the flush state, read independently"
+)]
 struct ChannelSink {
     /// Messages buffered until [`SINK_CHUNK`] is reached (then flushed as one channel send) or
     /// the statement ends (then returned to the async side with the outcome).
@@ -3065,6 +3238,9 @@ struct ChannelSink {
     /// When the connection negotiated protocol `minor >= 2`, an `ARRAY` column's tag carries its
     /// element type (protocol 1.2). Implies `typed`.
     array_elements: bool,
+    /// When the connection negotiated protocol `minor >= 4`, columns are described by
+    /// `RowDescriptionMeta` (protocol 1.4). Implies `array_elements`.
+    meta: bool,
     /// Whether any chunk has been handed to the channel — that is, whether output has passed the
     /// point where this side can still take it back. Read by the auto-commit retry: what is merely
     /// *buffered* can be discarded and produced again, what has been sent cannot.
@@ -3123,9 +3299,38 @@ impl ChannelSink {
 
 impl RowSink for ChannelSink {
     fn columns(&mut self, columns: &[String]) -> Result<(), nusadb_sql::Error> {
+        if self.meta {
+            let described = columns
+                .iter()
+                .map(|name| described_column(name, None, None))
+                .collect();
+            return self.send(BackendMessage::RowDescriptionMeta { columns: described });
+        }
         self.send(BackendMessage::RowDescription {
             columns: columns.to_vec(),
         })
+    }
+
+    fn wants_origins(&self) -> bool {
+        self.meta
+    }
+
+    fn columns_described(
+        &mut self,
+        names: &[String],
+        types: &[nusadb_core::ColumnType],
+        origins: &[Option<nusadb_sql::ColumnOrigin>],
+    ) -> Result<(), nusadb_sql::Error> {
+        if !self.meta || names.len() != types.len() || names.len() != origins.len() {
+            return self.columns_typed(names, types);
+        }
+        let columns = names
+            .iter()
+            .zip(types)
+            .zip(origins)
+            .map(|((name, ty), origin)| described_column(name, Some(*ty), origin.as_ref()))
+            .collect();
+        self.send(BackendMessage::RowDescriptionMeta { columns })
     }
 
     fn columns_typed(
@@ -3133,6 +3338,14 @@ impl RowSink for ChannelSink {
         names: &[String],
         types: &[nusadb_core::ColumnType],
     ) -> Result<(), nusadb_sql::Error> {
+        if self.meta && names.len() == types.len() {
+            let columns = names
+                .iter()
+                .zip(types)
+                .map(|(name, ty)| described_column(name, Some(*ty), None))
+                .collect();
+            return self.send(BackendMessage::RowDescriptionMeta { columns });
+        }
         if self.typed && names.len() == types.len() {
             let columns = names
                 .iter()
@@ -3148,6 +3361,40 @@ impl RowSink for ChannelSink {
     fn row(&mut self, row: &[Value]) -> Result<(), nusadb_sql::Error> {
         let values = row.iter().map(|v| value_to_field(v.clone())).collect();
         self.send(BackendMessage::DataRow { values })
+    }
+}
+
+/// One column of a `RowDescriptionMeta` (protocol 1.4): its name, the type tag and type modifier
+/// of `ty` (`UNKNOWN` and none without a type), and what `origin` says of its source table column,
+/// nullability and identity (unknown, empty and no without one).
+fn described_column(
+    name: &str,
+    ty: Option<nusadb_core::ColumnType>,
+    origin: Option<&nusadb_sql::ColumnOrigin>,
+) -> crate::messages::ColumnMeta {
+    use crate::messages::{FLAG_IDENTITY, NULLABILITY_NOT_NULL, NULLABILITY_NULLABLE};
+    // A table column's declared type carries its length or precision; an expression's own type
+    // carries what the expression has.
+    let declared = origin.map(|o| o.declared).or(ty);
+    let mut flags = 0;
+    if let Some(origin) = origin {
+        flags |= if origin.nullable {
+            NULLABILITY_NULLABLE
+        } else {
+            NULLABILITY_NOT_NULL
+        };
+        if origin.identity {
+            flags |= FLAG_IDENTITY;
+        }
+    }
+    crate::messages::ColumnMeta {
+        name: name.to_owned(),
+        type_tag: ty.map_or(0, |ty| type_tag_for(ty, true)),
+        type_modifier: declared.map_or(-1, crate::type_modifier),
+        flags,
+        schema: origin.map(|o| o.schema.clone()).unwrap_or_default(),
+        table: origin.map(|o| o.table.clone()).unwrap_or_default(),
+        column: origin.map(|o| o.column.clone()).unwrap_or_default(),
     }
 }
 
@@ -3389,6 +3636,7 @@ fn run_statement_streaming(
         tx,
         typed,
         array_elements,
+        meta: array_elements && column_meta_negotiated(settings),
         flushed: false,
     };
     // Everything past the control statements runs as the assumed role when `SET ROLE` set one, so
@@ -3444,6 +3692,7 @@ fn run_show_streaming(
         tx,
         typed,
         array_elements,
+        meta: array_elements && column_meta_negotiated(settings),
         flushed: false,
     };
     let pushed = show_result(name, &snapshot).and_then(|r| push_result_rows(r, &mut sink));
@@ -3464,7 +3713,13 @@ fn push_result_rows(
     let ExecutionResult::Rows { columns, rows, .. } = result else {
         return Ok(());
     };
-    sink.columns(&columns)?;
+    if sink.meta {
+        // A setting's value is text.
+        let types = vec![nusadb_core::ColumnType::Text; columns.len()];
+        sink.columns_typed(&columns, &types)?;
+    } else {
+        sink.columns(&columns)?;
+    }
     for row in &rows {
         sink.row(row)?;
     }
@@ -5261,6 +5516,17 @@ const ASSUMED_ROLE_SETTING: &str = "nusadb.assumed_role";
 /// `NOTIFY`, which `PREPARE TRANSACTION` then refuses. Set by the connection loop, cleared at
 /// `BEGIN`; the leading NUL keeps it out of reach of `SET`.
 const TXN_PUBSUB_SETTING: &str = "\u{0}txn_pubsub";
+
+/// Reserved settings key present when the connection negotiated protocol `minor >= 4`, so the
+/// statement paths describe result columns with `RowDescriptionMeta`.
+const COLUMN_META_SETTING: &str = "\u{0}column_meta";
+
+/// Whether the connection negotiated protocol `minor >= 4` (see [`COLUMN_META_SETTING`]).
+fn column_meta_negotiated(settings: &std::sync::Mutex<HashMap<String, String>>) -> bool {
+    settings
+        .lock()
+        .is_ok_and(|store| store.contains_key(COLUMN_META_SETTING))
+}
 
 /// The role this connection currently acts as, if `SET ROLE` switched it.
 fn assumed_role(settings: &std::sync::Mutex<HashMap<String, String>>) -> Option<String> {
@@ -7188,6 +7454,7 @@ mod timeout_tests {
             tx: SinkTx::Inline,
             typed: false,
             array_elements: false,
+            meta: false,
             flushed: false,
         };
         assert!(sink.reset_if_unsent(), "nothing has been sent yet");
@@ -7220,6 +7487,7 @@ mod timeout_tests {
             tx: SinkTx::Pool(tx),
             typed: false,
             array_elements: false,
+            meta: false,
             flushed: false,
         };
 

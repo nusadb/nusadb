@@ -51,6 +51,7 @@ pub mod vector;
 pub mod vectorized;
 pub mod xml;
 
+pub use analyzer::describe_statement;
 pub use analyzer::{
     Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, ProcedureDef, PruneConstraint,
     PruneOp, SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
@@ -93,6 +94,7 @@ pub use executor::{
     show_session_variable, spilled_bytes, stamp_transaction_start, statement_tz_offset_secs,
     view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
+pub use executor::{ColumnOrigin, plan_column_origins};
 
 /// The bootstrap database superuser, which bypasses row-level security.
 ///
