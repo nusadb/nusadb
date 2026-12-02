@@ -1142,13 +1142,28 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             if_exists: dp.if_exists,
         })),
         ast::Statement::Call(call) => {
-            // Arguments bind `$1..$n` before the body is analyzed, so they must be constants.
+            let found = catalog.lookup_procedure(call.schema.as_deref(), &call.name)?;
+            // Arguments bind `$1..$n` before the body is analyzed, so they must be constants. A
+            // statement described without values passes a `NULL` for each of its parameters,
+            // which takes the type of the procedure parameter it is passed to.
             let args = call
                 .args
                 .iter()
-                .map(const_value)
+                .enumerate()
+                .map(|(i, arg)| match arg {
+                    ast::Expr::Parameter(n) => {
+                        let declared = found
+                            .as_ref()
+                            .and_then(|f| f.params.get(i))
+                            .and_then(|(_, _, ty)| *ty);
+                        match describe_mode::parameter_type(*n, declared) {
+                            Some(_) => Ok(ast::Value::Null),
+                            None => const_value(arg),
+                        }
+                    },
+                    _ => const_value(arg),
+                })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let found = catalog.lookup_procedure(call.schema.as_deref(), &call.name)?;
             if let Some(found) = &found {
                 dcl::require_routine_execute(
                     catalog,

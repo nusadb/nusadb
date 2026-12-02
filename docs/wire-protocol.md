@@ -554,9 +554,11 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
      (§9.5) when the statement returns rows whose shape the analysis settles, else `NoData`. A
      parameter is typed by its declared tag, else by where it is used (the column it is compared
      with or assigned to, the parameter of the routine it is passed to: `SELECT f($1, $2)` with
-     `f(a INT, b INT)` types both as `INT`); one nothing types gets `0x00`. A statement the
-     analysis cannot settle (it fails, or reads a cursor or a prepared statement) describes as
-     `NoData`, and its error, if any, comes at `Execute`. `Parse` itself still does no analysis.
+     `f(a INT, b INT)` types both as `INT`, and `CALL p($1, NULL)` types `$1` by `p`'s parameter
+     and describes the row of `p`'s `OUT` and `INOUT` parameters); one nothing types gets `0x00`.
+     A statement the analysis cannot settle (it fails, or reads a cursor or a prepared statement)
+     describes as `NoData`, and its error, if any, comes at `Execute`. `Parse` itself still does
+     no analysis.
    - `target = 'P'` (Portal): server replies `RowDescription` (row-returning) or `NoData`.
      A portal over `FETCH` is described with the columns of the cursor it reads, so the cursor
      must already be declared; `DECLARE`, `MOVE` and `CLOSE` describe as `NoData`. A portal over a

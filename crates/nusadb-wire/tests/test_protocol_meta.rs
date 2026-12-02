@@ -316,6 +316,50 @@ async fn a_statement_is_described_with_its_parameter_types_and_row() {
             .as_slice()
         )
     );
+    // A CALL describes its parameters by the procedure's and its row by the output parameters.
+    let made = run(
+        &mut x,
+        "CREATE PROCEDURE pio(IN a INT, INOUT x NUMERIC(10,2), OUT y TEXT) AS \
+         $$ BEGIN x := x + a; y := 'z'; END $$",
+    )
+    .await;
+    assert!(
+        !made
+            .iter()
+            .any(|m| matches!(m, BackendMessage::Error { .. })),
+        "{made:?}"
+    );
+    send(
+        &mut x,
+        FrontendMessage::Parse {
+            name: "c".to_owned(),
+            sql: "CALL pio($1, $2, NULL)".to_owned(),
+            param_types: Vec::new(),
+        },
+    )
+    .await;
+    send(
+        &mut x,
+        FrontendMessage::Describe {
+            target: DescribeTarget::Statement,
+            name: "c".to_owned(),
+        },
+    )
+    .await;
+    send(&mut x, FrontendMessage::Sync).await;
+    let out = reply(&mut x).await;
+    assert_eq!(
+        out.get(1),
+        Some(&BackendMessage::ParameterDescriptionTyped {
+            types: vec![0x02, 0x04]
+        }),
+        "{out:?}"
+    );
+    let row: Vec<(String, u8)> = meta_of(&out)
+        .into_iter()
+        .map(|c| (c.name, c.type_tag))
+        .collect();
+    assert_eq!(row, [("x".to_owned(), 0x04), ("y".to_owned(), 0x05)]);
 }
 
 #[tokio::test]
