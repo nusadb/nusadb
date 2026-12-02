@@ -791,9 +791,22 @@ async fn legacy_marker_named_function_and_check_keep_their_meaning() {
     .await;
     assert_eq!(error_code(&out).as_deref(), Some("42939"), "{out:?}");
 
-    // Dropping it works, with or without its argument list.
-    ok(&mut c, "DROP VIEW ov").await;
-    ok(&mut c, "DROP PROCEDURE op").await;
+    // The checks, the routines and the view that call it hold it; once they are gone, dropping
+    // it works.
+    let out = q(&mut c, "DROP FUNCTION __nusadb_exclude").await;
+    assert_eq!(error_code(&out).as_deref(), Some("2BP01"), "{out:?}");
+    for sql in [
+        "DROP VIEW ov",
+        "DROP PROCEDURE op",
+        "DROP PROCEDURE mk",
+        "DROP TRIGGER mk_tg ON lp_src",
+        "DROP FUNCTION mk_tf",
+        "DROP TABLE lp1",
+        "DROP TABLE lp2",
+        "DROP TABLE oc_like",
+    ] {
+        ok(&mut c, sql).await;
+    }
     ok(
         &mut c,
         "DROP FUNCTION __nusadb_exclude(text, text, int4range, text)",

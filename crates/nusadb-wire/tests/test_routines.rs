@@ -517,3 +517,164 @@ async fn a_function_a_stored_definition_calls_is_not_dropped_from_under_it() {
         ok(&[])
     );
 }
+
+#[tokio::test]
+async fn a_function_is_held_however_a_definition_spells_its_name() {
+    let (engine, mut su) = setup().await;
+    // How the function is named at CREATE, and how the definition calls it: `<n>` is a lowercase
+    // name, `<N>` the same name in upper case, `<m>` a mixed-case name made in quotes.
+    let spellings = [
+        ("<n>", "<n>"),
+        ("<n>", "\"<n>\""),
+        ("<n>", "public.<n>"),
+        ("<n>", "\"public\".\"<n>\""),
+        ("<n>", "<N>"),
+        ("\"<m>\"", "\"<m>\""),
+        ("<n>", "\"<n>\"  "),
+        ("<n>", "public . \"<n>\" "),
+    ];
+    let kinds: [(&str, &[&str]); 12] = [
+        (
+            "policy using",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "ALTER TABLE <t> ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY p_<t> ON <t> USING (<c>(v) > 0)",
+            ],
+        ),
+        (
+            "policy check",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "ALTER TABLE <t> ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY p_<t> ON <t> FOR INSERT WITH CHECK (<c>(v) > 0)",
+            ],
+        ),
+        ("view", &["CREATE VIEW w_<t> AS SELECT <c>(1) AS x"]),
+        (
+            "materialized view",
+            &["CREATE MATERIALIZED VIEW w_<t> AS SELECT <c>(1) AS x"],
+        ),
+        (
+            "default",
+            &["CREATE TABLE <t> (id INT, d INT DEFAULT <c>(5))"],
+        ),
+        (
+            "generated",
+            &["CREATE TABLE <t> (v INT, g INT GENERATED ALWAYS AS (<c>(v)) STORED)"],
+        ),
+        ("check", &["CREATE TABLE <t> (v INT CHECK (<c>(v) > 0))"]),
+        (
+            "domain check",
+            &["CREATE DOMAIN d_<t> AS INT CHECK (<c>(VALUE) > 0)"],
+        ),
+        (
+            "trigger when",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "CREATE FUNCTION tf_<t>() RETURNS trigger LANGUAGE nusascript AS \
+                 $$ BEGIN RETURN NEW; END $$",
+                "CREATE TRIGGER tg_<t> BEFORE INSERT ON <t> FOR EACH ROW \
+                 WHEN (<c>(NEW.v) > 0) EXECUTE FUNCTION tf_<t>()",
+            ],
+        ),
+        (
+            "sql function",
+            &["CREATE FUNCTION b_<t>(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1+<cq>(v)'"],
+        ),
+        (
+            "script function",
+            &[
+                "CREATE FUNCTION b_<t>(v INT) RETURNS INT LANGUAGE nusascript AS \
+               $$ BEGIN RETURN <c>/* a comment */(v); END $$",
+            ],
+        ),
+        (
+            "procedure",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "CREATE PROCEDURE b_<t>(v INT) LANGUAGE SQL AS \
+                 'INSERT INTO <t> VALUES (<cq>(v))'",
+            ],
+        ),
+    ];
+    for (k, (kind, stmts)) in kinds.iter().enumerate() {
+        for (i, (created, call)) in spellings.iter().enumerate() {
+            let n = format!("qf{k}_{i}");
+            let fill = |text: &str| {
+                text.replace("<n>", &n)
+                    .replace("<N>", &n.to_uppercase())
+                    .replace("<m>", &format!("Mq{k}_{i}"))
+            };
+            let (created, call) = (fill(created), fill(call));
+            let t = format!("t{k}_{i}");
+            let create = format!(
+                "CREATE FUNCTION {created}(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'"
+            );
+            assert_eq!(run(&mut su, &create).await, ok(&[]), "{create}");
+            for stmt in *stmts {
+                let sql = stmt
+                    .replace("<t>", &t)
+                    .replace("<cq>", &call.replace('\'', "''"))
+                    .replace("<c>", &call);
+                assert_eq!(run(&mut su, &sql).await, ok(&[]), "{kind}: {sql}");
+            }
+            let drop = format!("DROP FUNCTION {created}(INT)");
+            assert_eq!(run(&mut su, &drop).await, err("2BP01"), "{kind}: {drop}");
+        }
+    }
+    // The function a trigger runs, spelled in quotes and in another case.
+    for sql in [
+        "CREATE TABLE trg (v INT)",
+        "CREATE FUNCTION \"TrgQ\"() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN RETURN NEW; END $$",
+        "CREATE TRIGGER trg_q BEFORE INSERT ON trg FOR EACH ROW EXECUTE FUNCTION \"TrgQ\"()",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut su, "DROP FUNCTION \"TrgQ\"()").await, err("2BP01"));
+    // A policy calling a quoted name keeps it, so no other role can plant one in its place.
+    for sql in [
+        "CREATE ROLE planter LOGIN",
+        "CREATE ROLE reader LOGIN",
+        "GRANT CREATE ON SCHEMA public TO planter",
+        "CREATE FUNCTION gate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE TABLE guarded (id INT, v INT)",
+        "INSERT INTO guarded VALUES (1, 1), (2, -5)",
+        "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY gp ON guarded USING (\"gate\"(v) > 0)",
+        "GRANT SELECT ON guarded TO reader",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut su, "DROP FUNCTION gate(INT)").await, err("2BP01"));
+    let mut planter = connect(&engine, "planter").await;
+    assert_eq!(
+        run(
+            &mut planter,
+            "CREATE FUNCTION gate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'"
+        )
+        .await,
+        err("42723")
+    );
+    let mut reader = connect(&engine, "reader").await;
+    assert_eq!(
+        run(&mut reader, "SELECT id, v FROM guarded ORDER BY id").await,
+        ok(&["1|1"])
+    );
+    // Functions dropped together do not hold each other, and a body may call its own function.
+    for sql in [
+        "CREATE FUNCTION inner_f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE FUNCTION outer_f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT inner_f(a)'",
+        "CREATE FUNCTION self_f(a INT) RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN IF a > 0 THEN RETURN self_f(a - 1); END IF; RETURN 0; END $$",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut su, "DROP FUNCTION inner_f").await, err("2BP01"));
+    assert_eq!(
+        run(&mut su, "DROP FUNCTION inner_f, outer_f").await,
+        ok(&[])
+    );
+    assert_eq!(run(&mut su, "DROP FUNCTION self_f").await, ok(&[]));
+}

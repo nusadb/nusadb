@@ -3169,8 +3169,12 @@ fn drop_members(
             )?;
         }
     }
+    let spared = super::function::Spared {
+        functions: &[],
+        schema: Some(schema),
+    };
     for function in &members.functions {
-        super::function::refuse_if_called(engine, txn, schema, function)?;
+        super::function::refuse_if_called(engine, txn, schema, function, &spared)?;
         crate::notice::notice(format!("drop cascades to function {schema}.{function}()"));
         super::function::delete_function_row(engine, txn, schema, function)?;
         let key = super::function::routine_key(schema, function);

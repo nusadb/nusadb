@@ -9454,7 +9454,7 @@ fn first_enum_dependent(
     Ok(None)
 }
 
-const DOMAIN_CATALOG: &str = "nusadb_domains";
+pub(super) const DOMAIN_CATALOG: &str = "nusadb_domains";
 
 /// A user-defined domain resolved from [`DOMAIN_CATALOG`]: its base type (as SQL text), whether it
 /// forbids `NULL`, and its `CHECK` predicates (each over the `VALUE` placeholder).
