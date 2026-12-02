@@ -363,7 +363,7 @@ impl Envelope {
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(io_at("read", path)(e)),
         }
     }
 
@@ -428,12 +428,13 @@ pub fn create_fresh(path: &Path) -> Result<std::fs::File> {
     match std::fs::remove_file(path) {
         Ok(()) => {},
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_at("remove", path)(e)),
     }
-    Ok(std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?)
+        .open(path)
+        .map_err(io_at("create", path))
 }
 
 /// Write `bytes` to `path` as a new file of its own ([`create_fresh`]) and make them durable.
@@ -442,9 +443,96 @@ pub fn create_fresh(path: &Path) -> Result<std::fs::File> {
 /// I/O errors.
 pub fn write_fresh(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create_fresh(path)?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    file.sync_all()?;
+    std::io::Write::write_all(&mut file, bytes).map_err(io_at("write", path))?;
+    file.sync_all().map_err(io_at("sync", path))?;
     Ok(())
+}
+
+/// An I/O error that names the operation and the file or directory it failed on. It keeps the
+/// kind of the error it wraps, and the wrapped error, with the operating system's error code,
+/// stays its source: whatever decides by the kind decides as before.
+#[derive(Debug)]
+struct FileError {
+    op: &'static str,
+    path: PathBuf,
+    to: Option<PathBuf>,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nusadb-btree: {} {}", self.op, self.path.display())?;
+        if let Some(to) = &self.to {
+            write!(f, " to {}", to.display())?;
+        }
+        write!(f, ": {}", self.source)
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// `source` as an I/O error of the same kind naming `op` and the paths it failed on. An error
+/// that already names its file is returned as it is.
+fn at_paths(
+    op: &'static str,
+    path: &Path,
+    to: Option<&Path>,
+    source: std::io::Error,
+) -> std::io::Error {
+    if let Some(inner) = source.get_ref()
+        && inner.is::<FileError>()
+    {
+        return source;
+    }
+    std::io::Error::new(
+        source.kind(),
+        FileError {
+            op,
+            path: path.to_path_buf(),
+            to: to.map(Path::to_path_buf),
+            source,
+        },
+    )
+}
+
+/// The engine's error for an I/O error of `op` on `path`, naming both, as in
+/// `.map_err(io_at("rename", &path))`.
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "made only to be handed to map_err at run time; a const maker buys nothing"
+)]
+pub(crate) fn io_at(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
+    move |source| Error::Io(at_paths(op, path, None, source))
+}
+
+/// [`io_at`] for an operation that goes from `from` to `to`: a rename, a copy or a link.
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "made only to be handed to map_err at run time; a const maker buys nothing"
+)]
+pub(crate) fn io_from_to(
+    op: &'static str,
+    from: &Path,
+    to: &Path,
+) -> impl FnOnce(std::io::Error) -> Error {
+    move |source| Error::Io(at_paths(op, from, Some(to), source))
+}
+
+/// [`io_at`] for an engine error: an I/O error is named as there, any other error is returned
+/// as it is.
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "made only to be handed to map_err at run time; a const maker buys nothing"
+)]
+pub(crate) fn err_at(op: &'static str, path: &Path) -> impl FnOnce(Error) -> Error {
+    move |error| match error {
+        Error::Io(source) => Error::Io(at_paths(op, path, None, source)),
+        other => other,
+    }
 }
 
 /// Write `bytes` to `path` atomically, through a scratch file of its own.
@@ -453,10 +541,13 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     scratch.push(".tmp");
     let scratch = PathBuf::from(scratch);
     write_fresh(&scratch, bytes)?;
-    std::fs::rename(&scratch, path)?;
+    std::fs::rename(&scratch, path).map_err(io_from_to("rename", &scratch, path))?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        std::fs::File::open(dir)
+            .map_err(io_at("open the directory", dir))?
+            .sync_all()
+            .map_err(io_at("sync the directory", dir))?;
         #[cfg(not(unix))]
         let _ = dir;
     }
@@ -768,7 +859,7 @@ pub fn is_envelope(path: &Path) -> bool {
 /// # Errors
 /// I/O errors.
 pub(crate) fn copy_envelope(from: &Path, to: &Path) -> Result<()> {
-    let bytes = std::fs::read(from)?;
+    let bytes = std::fs::read(from).map_err(io_at("read", from))?;
     write_atomically(to, &bytes)
 }
 
@@ -991,5 +1082,41 @@ mod tests {
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(MasterKey::from_file(&path).is_ok());
+    }
+
+    #[test]
+    fn a_file_error_names_what_failed_and_keeps_the_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let to = dir.path().join("to");
+        let os = std::fs::File::open(&missing).unwrap_err();
+        let code = os.raw_os_error();
+        assert!(code.is_some());
+        let Error::Io(error) = io_from_to("rename", &missing, &to)(os) else {
+            panic!("an I/O error stays one");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let text = error.to_string();
+        for part in [
+            "rename".to_owned(),
+            missing.display().to_string(),
+            to.display().to_string(),
+        ] {
+            assert!(text.contains(part.as_str()), "{text}");
+        }
+        let cause = std::error::Error::source(&error).expect("the error it wraps");
+        let cause = cause
+            .downcast_ref::<std::io::Error>()
+            .expect("an I/O error");
+        assert_eq!(cause.raw_os_error(), code);
+        // An error that names its file already is left as it is, and any other error too.
+        let Error::Io(again) = err_at("sync", &to)(Error::Io(error)) else {
+            panic!("an I/O error stays one");
+        };
+        assert_eq!(again.to_string(), text);
+        assert!(matches!(
+            err_at("sync", &to)(Error::ReadOnly("standby".to_owned())),
+            Error::ReadOnly(_)
+        ));
     }
 }

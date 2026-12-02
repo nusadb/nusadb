@@ -50,7 +50,7 @@ use nusadb_core::{
 };
 use nusadb_wal::{WalRecord, WalWriter};
 
-use crate::crypt::{DataKey, KeyCheck, MasterKey};
+use crate::crypt::{DataKey, KeyCheck, MasterKey, err_at, io_at, io_from_to};
 use crate::keytree::{self, KeyTree};
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
 use crate::store::{PageFile, PagedStore};
@@ -2246,7 +2246,7 @@ impl BtreeEngine {
                 Err(hole) => return Err(mid_log_hole_error(path, &hole)),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io_at("read", path)(e)),
         }
         engine.replay(&records)?;
         engine.last_applied_txn = AtomicU64::new(highest_ended_txn(&records));
@@ -2257,14 +2257,20 @@ impl BtreeEngine {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(path)?;
-        file.set_len(last_good)?;
-        file.sync_all()?;
+            .open(path)
+            .map_err(io_at("open", path))?;
+        file.set_len(last_good).map_err(io_at("truncate", path))?;
+        file.sync_all().map_err(io_at("sync", path))?;
         // Duplicate the file descriptor once here, at open, and share it behind an `Arc`; each
         // commit then clones the `Arc` (a reference-count bump) instead of the descriptor.
-        let sync = Arc::new(file.try_clone()?);
+        let sync = Arc::new(
+            file.try_clone()
+                .map_err(io_at("duplicate the handle of", path))?,
+        );
         let mut writer_file = file;
-        writer_file.seek(std::io::SeekFrom::End(0))?;
+        writer_file
+            .seek(std::io::SeekFrom::End(0))
+            .map_err(io_at("seek in", path))?;
         let mut writer = WalWriter::resume(writer_file, nusadb_core::Lsn(last_lsn + 1));
         if let Some(seal) = log_seal {
             writer = writer.with_seal(seal);
@@ -2789,7 +2795,7 @@ impl BtreeEngine {
         if let Some(dir) = out_wal.parent()
             && !dir.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
         }
         let _target_lock = lock_database(out_wal)?;
         if out_wal.exists() || ckpt_path(out_wal).exists() {
@@ -2879,7 +2885,14 @@ impl BtreeEngine {
             &image_segment_names(&base_image)?,
             &pages_dir(scratch),
         )?;
-        std::fs::copy(base_image, ckpt_path(scratch))?;
+        let image = ckpt_path(scratch);
+        if cfg!(windows) {
+            // A copy with attributes of its own: the checkpoint below renames its new image over
+            // this one, which Windows refuses for a read-only file.
+            copy_through_handles(&base_image, &image)?;
+        } else {
+            std::fs::copy(&base_image, &image).map_err(io_from_to("copy", &base_image, &image))?;
+        }
         let log_seal = archive_key.map(DataKey::log_seal);
         let chain = assemble_log(
             archive,
@@ -2973,7 +2986,8 @@ impl BtreeEngine {
         fork.complete(archive)?;
         // Publish: the pages, then the image (with them, the database), then the empty log.
         if pages_dir(scratch).exists() {
-            std::fs::rename(pages_dir(scratch), pages_dir(out_wal))?;
+            let (from, to) = (pages_dir(scratch), pages_dir(out_wal));
+            std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
             // The pages must be in place durably before the image that names them is.
             if let Some(dir) = out_wal.parent() {
                 sync_dir(dir)?;
@@ -2982,17 +2996,20 @@ impl BtreeEngine {
         // The key envelope and the format file before the image, so the published database
         // never lacks them.
         if archive_key.is_some() {
-            std::fs::rename(
+            let (from, to) = (
                 crate::crypt::envelope_path(scratch),
                 crate::crypt::envelope_path(out_wal),
-            )?;
+            );
+            std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
         }
-        std::fs::rename(
+        let (from, to) = (
             crate::format::format_path(scratch),
             crate::format::format_path(out_wal),
-        )?;
-        std::fs::rename(ckpt_path(scratch), ckpt_path(out_wal))?;
-        std::fs::rename(scratch, out_wal)?;
+        );
+        std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
+        let (from, to) = (ckpt_path(scratch), ckpt_path(out_wal));
+        std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
+        std::fs::rename(scratch, out_wal).map_err(io_from_to("rename", scratch, out_wal))?;
         if let Some(dir) = out_wal.parent() {
             sync_dir(dir)?;
         }
@@ -4539,7 +4556,7 @@ fn link_segments(from: &Path, names: &[String], to: &Path) -> Result<()> {
     if names.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(to)?;
+    std::fs::create_dir_all(to).map_err(io_at("create the directory", to))?;
     for name in names {
         let target = crate::store::segment_path(to, name);
         if target.exists() {
@@ -4561,7 +4578,7 @@ fn link_segments(from: &Path, names: &[String], to: &Path) -> Result<()> {
 /// one an image is about to name. Both are written only while that image is not archived yet:
 /// an image already there keeps the list that was written for it.
 fn archive_segments(dir: &Path, names: &[String], archive: &Path, covered_lsn: u64) -> Result<()> {
-    std::fs::create_dir_all(archive)?;
+    std::fs::create_dir_all(archive).map_err(io_at("create the directory", archive))?;
     if archive.join(format!("{covered_lsn:020}.ckpt")).exists() {
         return Ok(());
     }
@@ -4579,7 +4596,7 @@ fn write_segment_list(archive: &Path, names: &[String], covered_lsn: u64) -> Res
         text.push('\n');
     }
     crate::crypt::write_fresh(&scratch, text.as_bytes())?;
-    std::fs::rename(&scratch, &list)?;
+    std::fs::rename(&scratch, &list).map_err(io_from_to("rename", &scratch, &list))?;
     sync_dir(archive)
 }
 
@@ -4588,7 +4605,7 @@ fn write_segment_list(archive: &Path, names: &[String], covered_lsn: u64) -> Res
 fn image_segment_names(image: &Path) -> Result<Vec<String>> {
     use std::io::Read;
     // A sealed image names its segments in the clear, so no key is needed.
-    let mut file = File::open(image)?;
+    let mut file = File::open(image).map_err(io_at("open", image))?;
     let mut header = [0u8; CKPT_V3_HEADER_LEN];
     if file.read_exact(&mut header).is_ok()
         && header.get(0..4) == Some(CKPT_MAGIC.as_slice())
@@ -4715,7 +4732,8 @@ pub fn lock_database(wal: &Path) -> Result<File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&path)?;
+        .open(&path)
+        .map_err(io_at("open", &path))?;
     let started = Instant::now();
     let mut outcome = file.try_lock();
     while matches!(outcome, Err(std::fs::TryLockError::WouldBlock))
@@ -4735,7 +4753,7 @@ pub fn lock_database(wal: &Path) -> Result<File> {
                 path.display()
             ),
         ))),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_at("lock", &path)(e)),
     }
 }
 
@@ -4808,12 +4826,6 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
     }
     let mut stats = PruneStats::default();
     let (images, segments) = list_archive_readonly(archive)?;
-    let archived_at = |path: &Path| -> Result<u64> {
-        let modified = std::fs::metadata(path)?.modified()?;
-        Ok(modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
-    };
     let mut base = None;
     for &lsn in &images {
         if archived_at(&archive.join(format!("{lsn:020}.ckpt")))? <= keep_from {
@@ -4822,13 +4834,15 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
     }
     if let Some(base) = base {
         for &lsn in images.iter().filter(|&&lsn| lsn < base) {
-            std::fs::remove_file(archive.join(format!("{lsn:020}.ckpt")))?;
+            let image = archive.join(format!("{lsn:020}.ckpt"));
+            std::fs::remove_file(&image).map_err(io_at("remove", &image))?;
             let _ = std::fs::remove_file(archive.join(format!("{lsn:020}.segments")));
             stats.images += 1;
         }
         // A log segment `<lsn>.log` holds the records up to `lsn`; the base image holds them all.
         for &lsn in segments.iter().filter(|&&lsn| lsn <= base) {
-            std::fs::remove_file(archive.join(format!("{lsn:020}.log")))?;
+            let segment = archive.join(format!("{lsn:020}.log"));
+            std::fs::remove_file(&segment).map_err(io_at("remove", &segment))?;
             stats.logs += 1;
         }
         sync_dir(archive)?;
@@ -4838,7 +4852,7 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&pages) {
         for entry in entries {
-            let path = entry?.path();
+            let path = entry.map_err(io_at("read the directory", &pages))?.path();
             if let Some(name) = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -4855,8 +4869,8 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
     // archiving its image left; it names nothing a restore can reach.
     let mut keep: HashSet<String> = HashSet::new();
     let (remaining, _) = list_archive_readonly(archive)?;
-    for entry in std::fs::read_dir(archive)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(archive).map_err(io_at("read the directory", archive))? {
+        let path = entry.map_err(io_at("read the directory", archive))?.path();
         let Some(lsn) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -4869,7 +4883,8 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        keep.extend(std::fs::read_to_string(&path)?.lines().map(str::to_owned));
+        let list = std::fs::read_to_string(&path).map_err(io_at("read", &path))?;
+        keep.extend(list.lines().map(str::to_owned));
     }
     for lsn in remaining {
         // An image archived before segment lists were kept: read its names from the image.
@@ -4881,7 +4896,7 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
     }
     for (name, path) in files {
         if !keep.contains(&name) {
-            std::fs::remove_file(path)?;
+            std::fs::remove_file(&path).map_err(io_at("remove", &path))?;
             stats.page_segments += 1;
         }
     }
@@ -4889,18 +4904,30 @@ pub fn prune_archive(archive: &Path, keep_from: u64) -> Result<PruneStats> {
         sync_dir(&pages)?;
     }
     // Histories a restore set aside, once older than the window.
-    for entry in std::fs::read_dir(archive)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(archive).map_err(io_at("read the directory", archive))? {
+        let path = entry.map_err(io_at("read the directory", archive))?.path();
         let superseded = path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("superseded-"));
         if superseded && path.is_dir() && archived_at(&path)? <= keep_from {
-            std::fs::remove_dir_all(&path)?;
+            std::fs::remove_dir_all(&path).map_err(io_at("remove the directory", &path))?;
             stats.superseded += 1;
         }
     }
     Ok(stats)
+}
+
+/// When the file or directory at `path` was archived, in milliseconds since the Unix epoch: the
+/// time it was last modified.
+fn archived_at(path: &Path) -> Result<u64> {
+    let metadata = std::fs::metadata(path).map_err(io_at("read the metadata of", path))?;
+    let modified = metadata
+        .modified()
+        .map_err(io_at("read the modification time of", path))?;
+    Ok(modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
 }
 
 /// What [`BtreeEngine::backup_into`] copied.
@@ -4944,7 +4971,8 @@ fn open_spill_file(wal: &Path) -> Result<File> {
         .truncate(true)
         .read(true)
         .write(true)
-        .open(&path)?;
+        .open(&path)
+        .map_err(io_at("create", &path))?;
     #[cfg(unix)]
     let _ = std::fs::remove_file(&path);
     Ok(file)
@@ -4987,7 +5015,7 @@ fn read_checkpoint_image(path: &Path, key: Option<&DataKey>) -> Result<ImageCont
                 pages: None,
             });
         },
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_at("open", path)(e)),
     };
     let corrupt = |what: &str| {
         Error::Io(std::io::Error::new(
@@ -5001,7 +5029,10 @@ fn read_checkpoint_image(path: &Path, key: Option<&DataKey>) -> Result<ImageCont
             ),
         ))
     };
-    let len = file.metadata()?.len();
+    let len = file
+        .metadata()
+        .map_err(io_at("read the metadata of", path))?
+        .len();
     let mut prefix = [0u8; 8];
     if file.read_exact(&mut prefix).is_err() || prefix[0..4] != *CKPT_MAGIC {
         return Err(corrupt("bad magic"));
@@ -5042,7 +5073,8 @@ fn read_checkpoint_image(path: &Path, key: Option<&DataKey>) -> Result<ImageCont
         _ => {},
     }
     let mut header = vec![0u8; header_len];
-    file.seek(SeekFrom::Start(0))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(io_at("seek in", path))?;
     file.read_exact(&mut header)
         .map_err(|_| corrupt("truncated header"))?;
     let (checksummed, crc_bytes) = header.split_at(checksummed_len);
@@ -5089,7 +5121,7 @@ fn read_checkpoint_image(path: &Path, key: Option<&DataKey>) -> Result<ImageCont
         None
     };
     let mut body = Vec::new();
-    file.read_to_end(&mut body)?;
+    file.read_to_end(&mut body).map_err(io_at("read", path))?;
     let seal = key.map(|key| key.image_seal(covered_lsn));
     let prefix = nusadb_wal::recover_sealed_prefix(&body, seal.as_ref()).map_err(|hole| {
         if hole.forged {
@@ -5764,7 +5796,7 @@ impl BtreeEngine {
                 let previous = previous.open()?;
                 self.store.reattach(previous)?;
             }
-            return Err(e.into());
+            return Err(io_from_to("rename", tmp, named)(e));
         }
         #[cfg(unix)]
         let pages = early;
@@ -5924,7 +5956,7 @@ impl BtreeEngine {
         let Some(name) = &plan.new_name else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
         // The directory's own entry must be durable before an image can name what is in it.
         if let Some(parent) = dir.parent() {
             sync_dir(parent)?;
@@ -5940,7 +5972,8 @@ impl BtreeEngine {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&path)?,
+                .open(&path)
+                .map_err(io_at("create", &path))?,
         );
         let checksums = match self.data_key.as_deref() {
             Some(key) => self.store.write_sealed_pages_to(
@@ -5949,13 +5982,16 @@ impl BtreeEngine {
                 &crate::node::clear_undo_links,
                 key,
                 name,
-            )?,
+            ),
             None => self
                 .store
-                .write_pages_to(&mut out, &ids, &crate::node::clear_undo_links)?,
-        };
-        let file = out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-        file.sync_all()?;
+                .write_pages_to(&mut out, &ids, &crate::node::clear_undo_links),
+        }
+        .map_err(err_at("write", &path))?;
+        let file = out
+            .into_inner()
+            .map_err(|e| io_at("write", &path)(e.into_error()))?;
+        file.sync_all().map_err(io_at("sync", &path))?;
         sync_dir(dir)?;
         for (&n, crc) in plan.to_write.iter().zip(checksums) {
             if let Some(slot) = plan.checksums.get_mut(n) {
@@ -6161,7 +6197,7 @@ impl BtreeEngine {
         if let Some(dir) = out_wal.parent()
             && !dir.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
         }
         // Pin the segments first, then link (or copy) the image: whichever image is newest by
         // then, its segments stay until the pin is released.
@@ -6179,18 +6215,23 @@ impl BtreeEngine {
         match std::fs::remove_file(&scratch) {
             Ok(()) => {},
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io_at("remove", &scratch)(e)),
         }
         let copied: Result<BackupInfo> = (|| {
             // An image is only ever replaced by a rename, never rewritten, so a hard link is a
             // stable copy of whichever image is current, and holds no handle a checkpoint's rename
             // could trip over (a platform may refuse to replace an open file). Across file
             // systems the image is copied instead.
-            if std::fs::hard_link(ckpt_path(&wal), &scratch).is_err() {
-                let mut image = File::open(ckpt_path(&wal))?;
-                let mut out = File::create(&scratch)?;
-                std::io::copy(&mut image, &mut out)?;
-                out.sync_all()?;
+            let live_image = ckpt_path(&wal);
+            if std::fs::hard_link(&live_image, &scratch).is_err() {
+                let mut image = File::open(&live_image).map_err(io_at("open", &live_image))?;
+                let mut out = File::create(&scratch).map_err(io_at("create", &scratch))?;
+                std::io::copy(&mut image, &mut out).map_err(io_from_to(
+                    "copy",
+                    &live_image,
+                    &scratch,
+                ))?;
+                out.sync_all().map_err(io_at("sync", &scratch))?;
             }
             let contents = read_checkpoint_image(&scratch, self.data_key.as_deref())?;
             let names = match &contents.pages {
@@ -6208,7 +6249,8 @@ impl BtreeEngine {
                 )?;
             }
             crate::format::write_format(out_wal, self.data_format())?;
-            std::fs::rename(&scratch, ckpt_path(out_wal))?;
+            let image = ckpt_path(out_wal);
+            std::fs::rename(&scratch, &image).map_err(io_from_to("rename", &scratch, &image))?;
             if let Some(dir) = out_wal.parent().filter(|d| !d.as_os_str().is_empty()) {
                 sync_dir(dir)?;
             }
@@ -6534,30 +6576,37 @@ impl BtreeEngine {
                 std::io::BufWriter::with_capacity(1 << 20, crate::crypt::create_fresh(&tmp)?);
             match self.data_key.as_deref() {
                 Some(key) => {
-                    write_sealed_directory(&mut file, covered_lsn, page_count, &live, &plan, key)?;
+                    write_sealed_directory(&mut file, covered_lsn, page_count, &live, &plan, key)
+                        .map_err(err_at("write", &tmp))?;
                 },
-                None => write_segment_directory(&mut file, covered_lsn, page_count, &live, &plan)?,
+                None => write_segment_directory(&mut file, covered_lsn, page_count, &live, &plan)
+                    .map_err(err_at("write", &tmp))?,
             }
-            let file = file.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+            let file = file
+                .into_inner()
+                .map_err(|e| io_at("write", &tmp)(e.into_error()))?;
             let mut writer = WalWriter::new(file);
             if let Some(key) = &self.data_key {
                 writer = writer.with_seal(key.image_seal(covered_lsn));
             }
             Self::emit_image(cat, &seqs, synthetic_txn, stamp, &unowned, &mut |record| {
-                writer.append(record).map(|_| ())
+                writer
+                    .append(record)
+                    .map(|_| ())
+                    .map_err(err_at("write", &tmp))
             })?;
             // The prepared transactions follow the committed state, each as its prepare
             // records: replay keeps them prepared, or applies them once a later commit marker
             // names them.
             for p in parked {
                 for record in p.records() {
-                    writer.append(&record)?;
+                    writer.append(&record).map_err(err_at("write", &tmp))?;
                 }
             }
             // Drain the writer's append buffer to the file, then fsync — the image is durable
             // before its rename can make it authoritative.
-            writer.flush()?;
-            writer.get_mut().sync_all()?;
+            writer.flush().map_err(err_at("write", &tmp))?;
+            writer.get_mut().sync_all().map_err(io_at("sync", &tmp))?;
             Ok(())
         })();
         if let Err(e) = written {
@@ -6585,15 +6634,17 @@ impl BtreeEngine {
         // records stay past the watermark. With an archive configured, the segment about to be
         // truncated and the image just published are kept there first: a failure here leaves
         // image plus full log, which the next open reads correctly, and nothing is archived twice.
-        wal.writer.flush()?;
+        wal.writer.flush().map_err(err_at("write", &wal.path))?;
         if let Some(archive) = &self.wal_archive {
             archive_segments(&dir, &names, archive, covered_lsn)?;
             archive_checkpoint(archive, &wal.path, &named, covered_lsn)?;
         }
-        let file = wal.writer.get_mut();
-        file.set_len(0)?;
-        file.seek(std::io::SeekFrom::Start(0))?;
-        file.sync_all()?;
+        let log = &mut *wal;
+        let file = log.writer.get_mut();
+        file.set_len(0).map_err(io_at("truncate", &log.path))?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(io_at("seek in", &log.path))?;
+        file.sync_all().map_err(io_at("sync", &log.path))?;
         // Segments neither this image nor the one it replaced reads from are garbage now, unless
         // a backup is copying them.
         let backups = self.backups.lock().map_err(|_| poisoned())?;
@@ -6693,7 +6744,7 @@ pub fn seed_standby_with_key(
     if let Some(dir) = out_wal.parent()
         && !dir.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
     }
     let _target_lock = lock_database(out_wal)?;
     if out_wal.exists() || ckpt_path(out_wal).exists() {
@@ -6760,7 +6811,7 @@ fn adopt_archive(dir: &Path, wal: &Path, key: Option<&DataKey>) -> Result<()> {
                     dir.display()
                 )));
             }
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
             crate::crypt::copy_envelope(&crate::crypt::envelope_path(wal), &archived)
         },
         (None, Some(_)) => Err(refuse(format!(
@@ -6777,8 +6828,8 @@ fn adopt_archive(dir: &Path, wal: &Path, key: Option<&DataKey>) -> Result<()> {
 fn list_archive_readonly(dir: &Path) -> Result<(Vec<u64>, Vec<u64>)> {
     let mut images = Vec::new();
     let mut segments = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(dir).map_err(io_at("read the directory", dir))? {
+        let path = entry.map_err(io_at("read the directory", dir))?.path();
         let lsn = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -7066,9 +7117,12 @@ fn image_commit_time(records: &[WalRecord]) -> Option<u64> {
 /// after archiving, or one that found nothing new to fold) and is left alone. Everything is
 /// durable before this returns, so the truncation that follows never outruns the archive.
 fn archive_checkpoint(dir: &Path, log: &Path, image: &Path, covered_lsn: u64) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir).map_err(io_at("create the directory", dir))?;
     let segment = dir.join(format!("{covered_lsn:020}.log"));
-    if std::fs::metadata(log)?.len() > 0 && !segment.exists() {
+    let logged = std::fs::metadata(log)
+        .map_err(io_at("read the metadata of", log))?
+        .len();
+    if logged > 0 && !segment.exists() {
         // The log is about to be truncated in place, so the segment must be a copy, never a
         // link to it.
         copy_file(log, &segment)?;
@@ -7092,9 +7146,30 @@ fn archive_image(image: &Path, to: &Path) -> Result<()> {
 /// never seen half written.
 fn copy_file(from: &Path, to: &Path) -> Result<()> {
     let scratch = to.with_extension("tmp");
-    std::fs::copy(from, &scratch)?;
-    sync_file(&scratch)?;
-    std::fs::rename(&scratch, to)?;
+    if cfg!(windows) {
+        copy_through_handles(from, &scratch)?;
+    } else {
+        std::fs::copy(from, &scratch).map_err(io_from_to("copy", from, &scratch))?;
+        sync_file(&scratch)?;
+    }
+    std::fs::rename(&scratch, to).map_err(io_from_to("rename", &scratch, to))?;
+    Ok(())
+}
+
+/// Copy the bytes of `from` into a new file at `to` ([`crate::crypt::create_fresh`]), durable
+/// before this returns: read through a handle that shares the file with every other handle on it,
+/// the log writer's included, and written and synced through the new file's own handle.
+///
+/// This is how Windows copies. The system's copy call, which `std::fs::copy` makes there, is
+/// documented to need a source that no handle has open for writing (the live log always has
+/// one), and it gives the copy the attributes of its source: a read-only source (an archive kept
+/// read-only) makes a read-only copy that Windows then refuses to open for writing or to have
+/// renamed over. A copy made here has the attributes of a new file.
+fn copy_through_handles(from: &Path, to: &Path) -> Result<()> {
+    let mut source = File::open(from).map_err(io_at("open", from))?;
+    let mut copy = crate::crypt::create_fresh(to)?;
+    std::io::copy(&mut source, &mut copy).map_err(io_from_to("copy", from, to))?;
+    copy.sync_all().map_err(io_at("sync", to))?;
     Ok(())
 }
 
@@ -7103,15 +7178,20 @@ fn copy_file(from: &Path, to: &Path) -> Result<()> {
 fn sync_file(path: &Path) -> Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
-        .open(path)?
-        .sync_all()?;
+        .open(path)
+        .map_err(io_at("open", path))?
+        .sync_all()
+        .map_err(io_at("sync", path))?;
     Ok(())
 }
 
 /// Make a directory's entries durable, where the platform lets a directory be synced.
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
+    File::open(dir)
+        .map_err(io_at("open the directory", dir))?
+        .sync_all()
+        .map_err(io_at("sync the directory", dir))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -7121,8 +7201,8 @@ fn sync_dir(dir: &Path) -> Result<()> {
 fn list_archive(dir: &Path) -> Result<(Vec<u64>, Vec<u64>)> {
     let mut images = Vec::new();
     let mut segments = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(dir).map_err(io_at("read the directory", dir))? {
+        let path = entry.map_err(io_at("read the directory", dir))?.path();
         let lsn = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -7229,7 +7309,7 @@ fn assemble_log(
             hole.at
         ))
     };
-    let mut file = File::create(out)?;
+    let mut file = File::create(out).map_err(io_at("create", out))?;
     let mut end = base;
     let mut reached = false;
     let mut live_last = 0;
@@ -7249,7 +7329,7 @@ fn assemble_log(
         {
             break;
         }
-        let bytes = std::fs::read(&source)?;
+        let bytes = std::fs::read(&source).map_err(io_at("read", &source))?;
         let is_live = live_log.is_some_and(|live| live == source);
         let Some(span) = log_span(&bytes, target, seal).map_err(|hole| corrupt(&source, hole))?
         else {
@@ -7273,14 +7353,15 @@ fn assemble_log(
         // Only the valid prefix: a torn tail is what recovery would discard anyway, and kept
         // in the middle of the chain it would read as a hole.
         let good = usize::try_from(span.good_bytes).unwrap_or(bytes.len());
-        std::io::Write::write_all(&mut file, bytes.get(..good).unwrap_or(&bytes))?;
+        std::io::Write::write_all(&mut file, bytes.get(..good).unwrap_or(&bytes))
+            .map_err(io_at("write", out))?;
         end = end.max(span.last);
         if span.reaches_target {
             reached = true;
             break;
         }
     }
-    file.sync_all()?;
+    file.sync_all().map_err(io_at("sync", out))?;
     if let RecoveryTarget::Lsn(bound) = target
         && end >= bound
     {
@@ -7291,7 +7372,7 @@ fn assemble_log(
     if let Some(live) = live_log
         && live_last == 0
     {
-        let bytes = std::fs::read(live)?;
+        let bytes = std::fs::read(live).map_err(io_at("read", live))?;
         if let Some(span) = log_span(&bytes, target, seal).map_err(|hole| corrupt(live, hole))? {
             live_last = span.last;
         }
@@ -7328,7 +7409,7 @@ impl PendingFork {
             self.cut, self.sealed, self.superseded
         );
         crate::crypt::write_fresh(&scratch, body.as_bytes())?;
-        std::fs::rename(&scratch, &marker)?;
+        std::fs::rename(&scratch, &marker).map_err(io_from_to("rename", &scratch, &marker))?;
         sync_dir(archive)
     }
 
@@ -7350,24 +7431,26 @@ impl PendingFork {
         let mut records = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)?;
+            .open(&path)
+            .map_err(io_at("open", &path))?;
         let line = format!(
             "{}cut={} sealed={}\n",
             if torn { "\n" } else { "" },
             self.cut,
             self.sealed
         );
-        std::io::Write::write_all(&mut records, line.as_bytes())?;
-        records.sync_all()?;
+        std::io::Write::write_all(&mut records, line.as_bytes()).map_err(io_at("write", &path))?;
+        records.sync_all().map_err(io_at("sync", &path))?;
         sync_dir(archive)
     }
 
     /// The marker left in `archive`, if any.
     fn read(archive: &Path) -> Result<Option<Self>> {
-        let text = match std::fs::read_to_string(Self::marker(archive)) {
+        let marker = Self::marker(archive);
+        let text = match std::fs::read_to_string(&marker) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io_at("read", &marker)(e)),
         };
         let field = |key: &str| {
             text.lines()
@@ -7404,14 +7487,17 @@ impl PendingFork {
             .chain(segments.iter().map(|l| (*l, "log")))
         {
             if lsn > self.cut && lsn != self.sealed {
-                std::fs::create_dir_all(&superseded)?;
+                std::fs::create_dir_all(&superseded)
+                    .map_err(io_at("create the directory", &superseded))?;
                 let name = format!("{lsn:020}.{ext}");
-                std::fs::rename(archive.join(&name), superseded.join(&name))?;
+                let (from, to) = (archive.join(&name), superseded.join(&name));
+                std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
                 // The image's segment list goes with it; its segments stay in the archive's
                 // pages directory, which the lists of the images kept still refer to.
                 let list = format!("{lsn:020}.segments");
                 if ext == "ckpt" && archive.join(&list).exists() {
-                    std::fs::rename(archive.join(&list), superseded.join(&list))?;
+                    let (from, to) = (archive.join(&list), superseded.join(&list));
+                    std::fs::rename(&from, &to).map_err(io_from_to("rename", &from, &to))?;
                 }
                 moved = true;
             }
@@ -7425,10 +7511,11 @@ impl PendingFork {
 
     /// Remove the marker: the fork is done.
     fn clear(archive: &Path) -> Result<()> {
-        match std::fs::remove_file(Self::marker(archive)) {
+        let marker = Self::marker(archive);
+        match std::fs::remove_file(&marker) {
             Ok(()) => sync_dir(archive),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(io_at("remove", &marker)(e)),
         }
     }
 }
@@ -7470,10 +7557,11 @@ struct ForkRecord {
 /// Every fork recorded in `archive`, oldest first; a line that does not parse is skipped. Two
 /// records naming one sealed image with different cuts contradict each other and are refused.
 fn fork_records(archive: &Path) -> Result<Vec<ForkRecord>> {
-    let text = match std::fs::read_to_string(archive.join(FORKS_FILE)) {
+    let path = archive.join(FORKS_FILE);
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_at("read", &path)(e)),
     };
     let records: Vec<ForkRecord> = text
         .lines()

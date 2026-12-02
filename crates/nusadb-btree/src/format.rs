@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 
 use nusadb_core::{Error, Result};
 
+use crate::crypt::{io_at, io_from_to};
+
 /// The newest data format this release reads and writes.
 pub const FORMAT_VERSION: u32 = ENCRYPTED_FORMAT_VERSION;
 
@@ -132,7 +134,7 @@ pub fn read_format(wal: &Path) -> Result<Option<u32>> {
                 wal.exists() || beside(wal, ".ckpt").exists() || beside(wal, ".pages").exists();
             Ok(existing.then_some(1))
         },
-        Err(e) => Err(e.into()),
+        Err(e) => Err(io_at("read", &path)(e)),
     }
 }
 
@@ -241,7 +243,7 @@ pub(crate) fn check_archive(archive: &Path) -> Result<()> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_at("read", &path)(e)),
     };
     let Some((version, writer)) = parse(&text) else {
         return Err(invalid(format!(
@@ -269,10 +271,11 @@ pub(crate) fn check_archive(archive: &Path) -> Result<()> {
 /// As [`check_archive`].
 pub(crate) fn archive_format(archive: &Path) -> Result<u32> {
     check_archive(archive)?;
-    match std::fs::read_to_string(archive_format_path(archive)) {
+    let path = archive_format_path(archive);
+    match std::fs::read_to_string(&path) {
         Ok(text) => Ok(parse(&text).map_or(1, |(version, _)| version)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(io_at("read", &path)(e)),
     }
 }
 
@@ -283,7 +286,7 @@ pub(crate) fn archive_format(archive: &Path) -> Result<u32> {
 /// As [`check_archive`], or an I/O error writing the file.
 pub(crate) fn stamp_archive(archive: &Path, version: u32) -> Result<()> {
     check_archive(archive)?;
-    std::fs::create_dir_all(archive)?;
+    std::fs::create_dir_all(archive).map_err(io_at("create the directory", archive))?;
     let path = archive_format_path(archive);
     let text = format_text(version);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
@@ -304,10 +307,13 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
     scratch.push(".tmp");
     let scratch = PathBuf::from(scratch);
     crate::crypt::write_fresh(&scratch, text.as_bytes())?;
-    std::fs::rename(&scratch, &path)?;
+    std::fs::rename(&scratch, &path).map_err(io_from_to("rename", &scratch, &path))?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        std::fs::File::open(dir)
+            .map_err(io_at("open the directory", dir))?
+            .sync_all()
+            .map_err(io_at("sync the directory", dir))?;
         #[cfg(not(unix))]
         let _ = dir;
     }

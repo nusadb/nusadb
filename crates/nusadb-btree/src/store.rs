@@ -228,7 +228,7 @@ impl PageFile {
             segments: vec![Segment {
                 path: path.to_path_buf(),
                 name: None,
-                file: File::open(path)?,
+                file: File::open(path).map_err(crate::crypt::io_at("open", path))?,
                 base: offset,
                 slots,
                 slot_bytes: PAGE_SIZE as u64,
@@ -275,10 +275,14 @@ impl PageFile {
                         ),
                     ))
                 } else {
-                    e.into()
+                    crate::crypt::io_at("open", &path)(e)
                 }
             })?;
-            let slots = file.metadata()?.len() / slot_bytes;
+            let slots = file
+                .metadata()
+                .map_err(crate::crypt::io_at("read the metadata of", &path))?
+                .len()
+                / slot_bytes;
             segments.push(Segment {
                 path,
                 name: Some(name.clone()),
@@ -421,7 +425,7 @@ impl PageFileSpec {
         let mut segments = Vec::with_capacity(self.segments.len());
         for (path, name, base, slots, slot_bytes) in self.segments {
             segments.push(Segment {
-                file: File::open(&path)?,
+                file: File::open(&path).map_err(crate::crypt::io_at("open", &path))?,
                 path,
                 name,
                 base,
