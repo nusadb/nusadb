@@ -495,11 +495,10 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
 1. `Parse` stores SQL under a statement name (empty `name` = the unnamed statement). The server
    replies `ParseComplete`. `param_types` declares each placeholder's type as a §9.2 type tag, in
    order (`$1` first). It MAY be empty or shorter than the number of placeholders; a placeholder
-   with no tag, or tag `0x00`, has its type inferred from its value text (§10.4). An `INSERT`,
-   `UPDATE` or `MERGE` that assigns a quoted literal is analyzed at `Parse`: a literal that does
-   not read as its column's type is refused there (`22P02`, `22003`) as any extended-query error
-   is (§10.2), and inside a transaction block it fails the block. Any other mistake in the SQL is
-   reported when the statement is described or executed.
+   with no tag, or tag `0x00`, has its type inferred from its value text (§10.4). `Parse` does
+   not analyze the SQL: a mistake in it, such as a quoted literal that does not read as the type
+   of the column it is assigned to (`22P02`, `22003`), is reported when its portal is described or
+   executed, as any extended-query error is (§10.2).
 2. `Bind` creates a portal from a statement plus parameter values and result-format codes. The
    server replies `BindComplete`. `params` is a `Fields` list (§4.3); each present field is the
    parameter's value in text format (§10.4). An empty `portal`/`statement` name is the unnamed

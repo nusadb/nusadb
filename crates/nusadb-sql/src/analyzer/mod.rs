@@ -799,7 +799,8 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
     crate::stack::with_statement_stack(|| analyze_on_stack(stmt, catalog))
 }
 
-/// Read the literals a statement prepared for later runs assigns, as analyzing it reads them.
+/// Read the literals a statement `PREPARE` stores for later runs assigns, as analyzing it reads
+/// them.
 ///
 /// An `INSERT`, `UPDATE` or `MERGE` that assigns a quoted literal that does not read as its
 /// column's type is refused now, as every run of it would be, whatever its `$n` placeholders are
@@ -809,10 +810,7 @@ pub fn analyze(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<LogicalPla
 /// # Errors
 /// The data exception (SQLSTATE class `22`, such as `22P02` or `22003`) that analyzing the
 /// statement raises.
-pub fn check_prepared_literals(
-    statement: &ast::Statement,
-    catalog: &dyn Catalog,
-) -> Result<(), Error> {
+fn check_prepared_literals(statement: &ast::Statement, catalog: &dyn Catalog) -> Result<(), Error> {
     if !matches!(
         statement,
         ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Merge(_)

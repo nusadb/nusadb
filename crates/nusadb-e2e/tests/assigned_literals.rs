@@ -2,8 +2,8 @@
 //! `INSERT ... VALUES`, `UPDATE ... SET` with or without `FROM`, `ON CONFLICT DO UPDATE SET`, a
 //! `MERGE` arm's `UPDATE SET` and `INSERT VALUES`, and a write to a view through its `INSTEAD OF`
 //! trigger. A literal that does not read as the type is refused as the value it is (`22P02`,
-//! `22003`), when the statement is analyzed and when it is prepared; an expression typed as text
-//! stays a type mismatch (`42804`).
+//! `22003`), when the statement is analyzed, when `PREPARE` prepares it and, over the extended
+//! protocol, when it runs; an expression typed as text stays a type mismatch (`42804`).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,7 +15,7 @@
 
 mod wire_session;
 
-use nusadb_wire::{BackendMessage, FrontendMessage};
+use nusadb_wire::{BackendMessage, DescribeTarget, FrontendMessage};
 use wire_session::{Conn, Db, next, ok, one, run, run_as, send};
 
 const MISMATCH: &str = "42804";
@@ -354,40 +354,80 @@ async fn prepare_reads_an_assigned_literal() {
     refused_as(root, "EXECUTE q('x')", BAD_TEXT, false).await;
 }
 
-/// What a `Parse` alone is answered with: `None` for `ParseComplete`, else the error's SQLSTATE.
-async fn parse_alone(conn: &mut Conn, name: &str, sql: &str) -> Option<String> {
-    send(
-        conn,
-        FrontendMessage::Parse {
-            name: name.to_owned(),
-            sql: sql.to_owned(),
-            param_types: Vec::new(),
-        },
-    )
-    .await;
+/// `Parse` of `sql` as the unnamed statement.
+fn parse_message(sql: &str) -> FrontendMessage {
+    FrontendMessage::Parse {
+        name: String::new(),
+        sql: sql.to_owned(),
+        param_types: Vec::new(),
+    }
+}
+
+/// `Bind` of the unnamed statement to the unnamed portal with the text values `params`.
+fn bind_message(params: &[&str]) -> FrontendMessage {
+    FrontendMessage::Bind {
+        portal: String::new(),
+        statement: String::new(),
+        params: params.iter().map(|p| Some(p.as_bytes().to_vec())).collect(),
+        result_formats: Vec::new(),
+    }
+}
+
+/// `Describe` of the unnamed portal.
+const fn describe_message() -> FrontendMessage {
+    FrontendMessage::Describe {
+        target: DescribeTarget::Portal,
+        name: String::new(),
+    }
+}
+
+/// `Execute` of the unnamed portal, every row.
+const fn execute_message() -> FrontendMessage {
+    FrontendMessage::Execute {
+        portal: String::new(),
+        max_rows: 0,
+    }
+}
+
+/// The replies to `messages` and a `Sync`, in order, up to `ReadyForQuery`: `parse`, `bind` and
+/// `complete` for `ParseComplete`, `BindComplete` and `CommandComplete`, `error <SQLSTATE>` for a
+/// refusal.
+async fn replies(conn: &mut Conn, messages: Vec<FrontendMessage>) -> Vec<String> {
+    for message in messages {
+        send(conn, message).await;
+    }
     send(conn, FrontendMessage::Sync).await;
-    let mut refused = None;
+    let mut out = Vec::new();
     loop {
         match next(conn).await {
-            BackendMessage::Error { code, .. } => refused = Some(code),
-            BackendMessage::ReadyForQuery(_) => return refused,
+            BackendMessage::ParseComplete => out.push("parse".to_owned()),
+            BackendMessage::BindComplete => out.push("bind".to_owned()),
+            BackendMessage::CommandComplete { .. } => out.push("complete".to_owned()),
+            BackendMessage::Error { code, .. } => out.push(format!("error {code}")),
+            BackendMessage::ReadyForQuery(_) => return out,
             _ => {},
         }
     }
 }
 
-/// A statement given by the extended protocol's `Parse` reads the literals it assigns then, as
-/// `PREPARE` does: one that does not read is refused at `Parse`, before any `Bind`, and fails an
-/// open block; a statement whose literals read is parsed as before.
+/// The extended protocol's `Parse` only stores a statement: a literal it assigns that does not read
+/// as its column's type is refused when the statement runs, after `ParseComplete` and
+/// `BindComplete`, with the code the simple protocol refuses the same statement with, and when its
+/// portal is described. A `Parse` alone answers `ParseComplete` and leaves an open block as it was.
 #[tokio::test]
-async fn parse_reads_an_assigned_literal() {
+async fn the_extended_protocol_reads_an_assigned_literal_when_it_runs() {
     let mut db = Db::new().await;
     let root = &mut db.root;
     setup(root).await;
     ok(root, "CREATE TABLE src (k INT, v TEXT)").await;
+    ok(root, "INSERT INTO src VALUES (1, 'a')").await;
     for (sql, code) in [
         ("UPDATE t SET n = 'bad' WHERE id = $1", Some(BAD_TEXT)),
         ("update t SET b = 'maybe' WHERE id = $1", Some(BAD_TEXT)),
+        (
+            "/* c */ UPDATE t SET n = 'bad' WHERE id = $1",
+            Some(BAD_TEXT),
+        ),
         (
             "INSERT INTO t (id, big) VALUES ($1, '1e30')",
             Some(BAD_TEXT),
@@ -400,26 +440,61 @@ async fn parse_reads_an_assigned_literal() {
             "MERGE INTO t USING src ON t.id = src.k WHEN MATCHED THEN UPDATE SET r = 'q'",
             Some(BAD_TEXT),
         ),
+        ("UPDATE nosuch SET n = 'bad'", Some("42P01")),
         ("UPDATE t SET n = '2.5' WHERE id = $1", None),
         ("UPDATE t SET txt = 'anything' WHERE id = $1", None),
         ("SELECT 'bad' FROM t WHERE id = $1", None),
-        ("UPDATE nosuch SET n = 'bad'", None),
     ] {
+        let params: &[&str] = if sql.contains("$1") { &["2"] } else { &[] };
         assert_eq!(
-            parse_alone(root, "s", sql).await.as_deref(),
-            code,
+            replies(root, vec![parse_message(sql)]).await,
+            ["parse"],
             "`{sql}`"
         );
+        let ran = replies(
+            root,
+            vec![parse_message(sql), bind_message(params), execute_message()],
+        )
+        .await;
+        let simple = sql.replace("$1", "2");
+        if let Some(code) = code {
+            assert_eq!(ran, ["parse", "bind", &format!("error {code}")], "`{sql}`");
+            refused_as(root, &simple, code, false).await;
+            let described = replies(
+                root,
+                vec![
+                    parse_message(sql),
+                    bind_message(params),
+                    describe_message(),
+                    execute_message(),
+                ],
+            )
+            .await;
+            assert_eq!(
+                described,
+                ["parse", "bind", &format!("error {code}")],
+                "`{sql}`"
+            );
+        } else {
+            assert_eq!(ran, ["parse", "bind", "complete"], "`{sql}`");
+            ok(root, &simple).await;
+        }
     }
-    // In a block, the refusal fails the block, as a refused statement does.
+    // In a block, a `Parse` alone refuses nothing; the run refuses the literal and fails the block.
     ok(root, "BEGIN").await;
+    let bad = "UPDATE t SET n = 'bad' WHERE id = $1";
+    assert_eq!(replies(root, vec![parse_message(bad)]).await, ["parse"]);
+    ok(root, "UPDATE t SET s = 2 WHERE id = 1").await;
     assert_eq!(
-        parse_alone(root, "", "UPDATE t SET n = 'bad' WHERE id = $1")
-            .await
-            .as_deref(),
-        Some(BAD_TEXT)
+        replies(
+            root,
+            vec![parse_message(bad), bind_message(&["1"]), execute_message()]
+        )
+        .await,
+        ["parse", "bind", &format!("error {BAD_TEXT}")]
     );
     assert_eq!(run(root, "SELECT 1").await.unwrap_err(), "25P02");
     ok(root, "ROLLBACK").await;
+    assert_eq!(one(root, "SELECT s FROM t WHERE id = 1").await, "1");
     assert_eq!(one(root, "SELECT count(*) FROM t").await, "1");
 }

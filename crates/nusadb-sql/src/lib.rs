@@ -53,7 +53,7 @@ pub mod xml;
 
 pub use analyzer::{
     Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, PruneConstraint, PruneOp,
-    SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze, check_prepared_literals,
+    SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
 };
 pub use batch::{
     Array, ArrayRef, BinaryArray, BooleanArray, DateArray, DecimalArray, Field, Float64Array,

@@ -24,9 +24,9 @@ use nusadb_sql::ast::{OwnedKind, Value};
 use nusadb_sql::executor::deferred;
 use nusadb_sql::{
     Catalog, ExecutionResult, INTERNAL_ERROR, IndexInfo, RowSink, RowsCommand, StreamOutcome,
-    analyze, bind_parameters_typed, check_prepared_literals, describe_column_types,
-    describe_columns, execute_in_txn_as_streaming_with_settings, execute_in_txn_as_with_settings,
-    parameter_count, parse, plan, show_session_variable,
+    analyze, bind_parameters_typed, describe_column_types, describe_columns,
+    execute_in_txn_as_streaming_with_settings, execute_in_txn_as_with_settings, parameter_count,
+    parse, plan, show_session_variable,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1214,26 +1214,6 @@ where
                 param_types,
             } => {
                 if failed {
-                    continue;
-                }
-                // A literal the statement assigns is read now, as `PREPARE` reads it, so one that
-                // does not read as its column's type is refused before any `Bind`.
-                if may_assign_a_literal(&sql)
-                    && let Err((msg, code)) = check_parsed_literals(
-                        &engine,
-                        &sql,
-                        &effective_user(&user, &settings),
-                        &settings.lock().map(|g| g.clone()).unwrap_or_default(),
-                        *txn_state,
-                    )
-                    .await
-                {
-                    if let Some(m) = &metrics {
-                        m.query(false);
-                    }
-                    fail_coded(&mut conn, &mut failed, &msg, &code).await?;
-                    // Like any refused statement, it fails an open block.
-                    *txn_state = txn_state.aborted();
                     continue;
                 }
                 statements.insert(name, (sql, param_types));
@@ -2452,63 +2432,6 @@ fn notice_messages(enabled: bool) -> Vec<BackendMessage> {
             message: n.message,
         })
         .collect()
-}
-
-/// Whether the text of a statement given by `Parse` may assign a quoted literal: it holds one, and
-/// it starts as an `INSERT`, `UPDATE` or `MERGE`. Only such a statement is analyzed at `Parse`
-/// ([`check_parsed_literals`]); a cheap test on the text, so every other `Parse` costs nothing more.
-fn may_assign_a_literal(sql: &str) -> bool {
-    let word: String = sql
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect();
-    sql.contains('\'')
-        && ["insert", "update", "merge"]
-            .iter()
-            .any(|kind| word.eq_ignore_ascii_case(kind))
-}
-
-/// Read the literals the statement `sql` assigns as `PREPARE` reads them
-/// ([`check_prepared_literals`]), in the open block's transaction, else in a short one that is
-/// rolled back: a literal that does not read as its column's type is refused at `Parse`, as every
-/// run of the statement would be. A statement that does not parse, and any statement in a failed
-/// block, is left to `Execute`, as before.
-async fn check_parsed_literals(
-    engine: &Arc<dyn StorageEngine>,
-    sql: &str,
-    acting_user: &str,
-    settings: &HashMap<String, String>,
-    state: TxnState,
-) -> Result<(), Failure> {
-    if matches!(state, TxnState::Failed { .. }) {
-        return Ok(());
-    }
-    let engine = Arc::clone(engine);
-    let sql = sql.to_owned();
-    let acting_user = acting_user.to_owned();
-    let settings = settings.clone();
-    tokio::task::spawn_blocking(move || {
-        let Ok(stmt) = parse(&sql) else {
-            return Ok(());
-        };
-        let (txn, owned) = match state {
-            TxnState::Active { txn, .. } => (txn, false),
-            _ => (engine.begin(IsolationLevel::default())?, true),
-        };
-        let _unwind = owned.then(|| RollbackOnUnwind::new(engine.as_ref(), txn));
-        let catalog = EngineCatalog::new(engine.as_ref(), txn, &acting_user, &settings);
-        let result = check_prepared_literals(&stmt, &catalog);
-        if owned {
-            let _ = deferred::rollback(&*engine, txn);
-        }
-        result
-    })
-    .await
-    .map_or_else(
-        |_join| Err(("internal error".to_owned(), INTERNAL_ERROR.into())),
-        |result| result.map_err(|e: nusadb_sql::Error| (e.to_string(), e.code())),
-    )
 }
 
 /// Compute a portal's output column names **without executing it**: parse → bind → analyze →

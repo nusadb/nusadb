@@ -642,7 +642,7 @@ The endpoint is unauthenticated, so bind it to a private address.
 | `nusadb_connections_total` | counter | connections accepted since start |
 | `nusadb_connections_active` | gauge | connections currently open |
 | `nusadb_queries_total` | counter | statements executed, over the simple and the extended protocol: each statement of a query string, `LISTEN`, `NOTIFY` and `COPY` included, and an extended-protocol statement once however many `Execute` messages fetch its rows |
-| `nusadb_query_errors_total` | counter | those of them that returned an error, one refused when it is parsed or when its portal is described included |
+| `nusadb_query_errors_total` | counter | those of them that returned an error, one refused when its portal is described included |
 | `nusadb_database_stopped{database="..."}` | gauge | `1` once that database has stopped after a storage error, `0` while it serves; listed for each database opened since start |
 | `nusadb_backup_last_success_timestamp_seconds` | gauge | when the last scheduled backup completed (`0` before the first) |
 | `nusadb_backup_last_duration_seconds` | gauge | how long the last completed backup took |
