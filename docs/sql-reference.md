@@ -2685,15 +2685,23 @@ ROLLBACK;
 
 SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE;   -- session default
 
+BEGIN READ ONLY;                                   -- or START TRANSACTION READ ONLY
+SET TRANSACTION READ ONLY;                         -- at any point of the open transaction
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;   -- session default
+
 PREPARE TRANSACTION 'gid';      -- two-phase commit: keep the transaction, prepared
 COMMIT PREPARED 'gid';          -- from any connection, outside a transaction block
 ROLLBACK PREPARED 'gid';
 ```
 
 The default isolation level is `READ COMMITTED`. A statement outside `BEGIN` runs in its own
-transaction. `SET TRANSACTION` configures the open transaction and must come before its first
-statement (`25001` after it); outside a transaction it is refused (`25P01`).
-`SET SESSION CHARACTERISTICS AS TRANSACTION` sets the default for transactions begun later.
+transaction. `SET TRANSACTION` configures the open transaction: an isolation level, and a switch
+back to `READ WRITE`, must come before its first statement (`25001` after it), while `READ ONLY`
+can be set at any point; outside a transaction it is refused (`25P01`).
+`SET SESSION CHARACTERISTICS AS TRANSACTION` sets the default for transactions begun later. A
+read-only transaction refuses every write with `25006`, including the writes of the functions,
+procedures and triggers it runs; what it allows is listed in
+[transactions](transactions.md#read-only-transactions).
 After an error inside a transaction, every further statement is refused with `25P02` until
 `ROLLBACK` (or `ROLLBACK TO SAVEPOINT`). `ROLLBACK TO SAVEPOINT` or `RELEASE SAVEPOINT` of a name the
 transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
@@ -3505,6 +3513,7 @@ SET statement_timeout = '30s';         -- a bare number is milliseconds; 0 disab
 SET max_autocommit_retries = 50;       -- 0 turns the server-side retry off; capped at 100
 SET hnsw_ef_search = 100;
 SET default_transaction_isolation = 'serializable';
+SET default_transaction_read_only = on;
 SET TIME ZONE '+07';                   -- session zone: UTC/GMT or a fixed offset
 SET client_min_messages = warning;     -- client message threshold
 SET myapp.tenant = '7';                -- application variables need a class prefix
@@ -3522,6 +3531,8 @@ RESET ALL;
 | `max_autocommit_retries` | how many times a single auto-commit statement is retried on `40001` |
 | `hnsw_ef_search` | candidate list size for vector index search; higher is more accurate and slower |
 | `default_transaction_isolation` | isolation level for the next transactions in this session |
+| `default_transaction_read_only` | whether the next transactions in this session are read-only (`on` / `off`, also `true`, `yes`, `1`) |
+| `transaction_read_only` | the open transaction's access mode; `SET` inside a transaction is `SET TRANSACTION READ ONLY` / `READ WRITE`, it does nothing outside one and cannot be `RESET` |
 | `timezone` (also `SET TIME ZONE`) | the session time zone: `UTC`, `GMT`, or a fixed offset; see [Dates, times and intervals](#dates-times-and-intervals) |
 | `client_min_messages` | client message threshold (`debug5`..`error`); the engine sends no sub-error messages, so any level is honoured |
 | `client_encoding`, `datestyle`, `standard_conforming_strings` | accepted and echoed back; the engine is UTF-8, ISO dates |
@@ -3566,6 +3577,7 @@ on the message text.
 | `23505` | unique violation | |
 | `23514` | check violation | also a row that fits no partition, or the wrong partition |
 | `25001` | active transaction | `SET TRANSACTION` after the first query |
+| `25006` | read-only transaction | a write in a `READ ONLY` transaction |
 | `25P01` | no active transaction | `SAVEPOINT`, or `DECLARE` without `WITH HOLD`, outside `BEGIN` |
 | `25P02` | transaction aborted | `ROLLBACK`, then start again |
 | `26000` | unknown prepared statement | `PREPARE` it again |
@@ -3774,7 +3786,6 @@ message rather than half-implemented:
 - `SET NAMES`, and an IANA region name as the session time zone;
 - locale collations (only `"C"` / `"POSIX"`);
 - `COPY` to or from a file or program (only `STDIN` / `STDOUT`);
-- `BEGIN READ ONLY` / `SET TRANSACTION READ ONLY` over a connection;
 - full-text configurations other than `simple`, `english`, and `indonesian`, and full-text prefix matching;
 - `IGNORE NULLS` / `RESPECT NULLS` on window functions;
 - a `DEFAULT` or `COLLATE` on a domain;

@@ -364,7 +364,29 @@ pub(super) fn builtin_guc_static_default(name: &str) -> Option<&'static str> {
         // A `$user` schema does not exist here, so name resolution simply falls through to `public`
         // (its effective behavior), while the reported value matches the reference engine.
         "search_path" => "\"$user\", public",
+        "default_transaction_read_only" | "transaction_read_only" => "off",
         _ => return None,
+    })
+}
+
+/// Read the value of a boolean parameter as `on` or `off`: `on`, `off`, `true`, `false`, `yes`,
+/// `no`, `1` and `0`, and any unambiguous prefix of the words, in any case.
+///
+/// # Errors
+/// `22023` for any other value.
+pub fn canonicalize_bool_setting(name: &str, value: &str) -> Result<&'static str, Error> {
+    let folded = value.trim().to_ascii_lowercase();
+    let is_prefix_of = |word: &str, min: usize| folded.len() >= min && word.starts_with(&folded);
+    if folded == "1" || is_prefix_of("true", 1) || is_prefix_of("yes", 1) || folded == "on" {
+        return Ok("on");
+    }
+    if folded == "0" || is_prefix_of("false", 1) || is_prefix_of("no", 1) || is_prefix_of("off", 2)
+    {
+        return Ok("off");
+    }
+    Err(Error::Coded {
+        message: format!("parameter \"{name}\" requires a Boolean value"),
+        sqlstate: "22023", // invalid_parameter_value
     })
 }
 
@@ -410,6 +432,8 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
                 | "timezone"
                 | "transaction_isolation"
                 | "default_transaction_isolation"
+                | "transaction_read_only"
+                | "default_transaction_read_only"
         );
     if recognized {
         return Ok(());

@@ -59,7 +59,8 @@ statement*, which is a different instruction:
 | --- | --- | --- |
 | `25P02` | a statement already failed, so the transaction is aborted and every later statement is refused | `ROLLBACK` (or roll back to a `SAVEPOINT` taken before the failure), then start again |
 | `25P01` | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` outside a transaction block | open a transaction first; there is no savepoint scope without one |
-| `25001` | `SET TRANSACTION ISOLATION LEVEL` after the transaction has already run a query, or `COMMIT PREPARED` / `ROLLBACK PREPARED` inside a transaction block | issue it before the transaction's first statement, or outside the block |
+| `25001` | `SET TRANSACTION ISOLATION LEVEL` or `SET TRANSACTION READ WRITE` after the transaction has already run a query, `SET TRANSACTION READ WRITE` inside a savepoint of a read-only transaction, or `COMMIT PREPARED` / `ROLLBACK PREPARED` inside a transaction block | issue it before the transaction's first statement, or outside the block |
+| `25006` | a write in a read-only transaction (see [Read-only transactions](#read-only-transactions)) | run it in a read-write transaction |
 
 Two things the server does **not** treat as errors, which a client should not code around:
 
@@ -80,9 +81,6 @@ Over the wire the transaction is then aborted (`25P02`) as described above; an e
 keeps it open, and a `ROLLBACK TO SAVEPOINT` in either case lands on a state the failed statement
 never touched.
 
-(`25006`, *read-only transaction*, is defined but not reachable over the wire: `BEGIN READ ONLY`
-and `SET TRANSACTION READ ONLY` are refused up front with `0A000` — see the note below.)
-
 ## Isolation levels over the wire
 
 The default is `READ COMMITTED`. All four standard levels are supported end-to-end, requested any
@@ -96,13 +94,47 @@ SET default_transaction_isolation = 'serializable';                   -- session
 ```
 
 `SET TRANSACTION ISOLATION LEVEL` after the transaction has already run a query is refused with
-`25001`: it must be set before the transaction runs any query. `BEGIN READ ONLY` /
-`SET TRANSACTION READ ONLY` are refused loudly over the wire for now (the wire layer does not yet
-enforce access modes; an error is safer than silently granting a writable "read-only"
-transaction).
+`25001`: it must be set before the transaction runs any query.
 
 Higher isolation means more class-`40` aborts under contention, and the retry loop above is what
 makes SERIALIZABLE practical.
+
+## Read-only transactions
+
+A transaction is read-only when it is begun that way, when `SET TRANSACTION READ ONLY` makes it
+so, or when the session's default says so:
+
+```sql
+BEGIN READ ONLY;                                       -- also START TRANSACTION READ ONLY
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY;
+BEGIN; SET TRANSACTION READ ONLY; ...                  -- at any point of the transaction
+SET transaction_read_only = on;                        -- the same, as a parameter
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;  -- session default
+SET default_transaction_read_only = on;                -- session default (parameter)
+SHOW transaction_read_only;                            -- on | off
+```
+
+A read-only transaction refuses with `25006` every statement that would write: `INSERT`,
+`UPDATE`, `DELETE`, `MERGE` and `COPY FROM`, unless the table is a temporary one;
+`SELECT ... FOR UPDATE` / `FOR SHARE` of a table that is not temporary; `nextval()` and
+`setval()`; and every statement that defines or changes an object, a privilege or a role
+(`CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE`, `TRUNCATE`,
+`REFRESH MATERIALIZED VIEW`, `CREATE DATABASE`), a temporary table's included. A write made by a
+function, a procedure, a trigger or a `DO` block is refused the same way, and so is a
+data-modifying `WITH`. Reads, `EXPLAIN`, `LOCK TABLE`, `ANALYZE`, `VACUUM`, `REINDEX`,
+`CHECKPOINT`, `SET`, `SHOW`, cursors, `PREPARE` / `EXECUTE` of a statement that reads,
+`LISTEN` / `NOTIFY`, `PREPARE TRANSACTION`, and `CALL` / `DO` of a body that only reads are allowed.
+The check is made when a statement runs, so a statement prepared or planned while the transaction
+(or the session) was writable is refused once it runs read-only.
+
+`SET TRANSACTION READ WRITE` turns a read-only transaction writable again only before its first
+query; after it, and inside a savepoint taken while the transaction was read-only, it is refused
+with `25001`. The access mode set inside a savepoint ends with it: `ROLLBACK TO` or `RELEASE` of the
+savepoint brings back the mode the savepoint was taken in. Outside a transaction block,
+`SET transaction_read_only` has no transaction to set and does nothing; it cannot be `RESET`
+(`0A000`). `DEFERRABLE` is not accepted (`42601`): the engine has no wait for a snapshot that is
+safe from serialization failures, so a `SERIALIZABLE READ ONLY` transaction starts at once and can
+still be refused with `40001`.
 
 ## Savepoints
 

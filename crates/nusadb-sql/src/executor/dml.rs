@@ -2782,6 +2782,7 @@ fn copy_from_body(
     txn: TxnId,
 ) -> Result<usize, Error> {
     let table = lookup_copy_table(copy, engine, txn)?;
+    super::read_only::check_table_write("COPY FROM", &table, engine, txn)?;
     super::claim_write_target(engine, txn, table.id)?;
     let columns = resolve_copy_columns(copy, &table)?;
     let target_types: Vec<ColumnType> = columns

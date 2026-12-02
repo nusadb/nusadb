@@ -1170,6 +1170,13 @@ fn eval_sequence_call(
             )));
         },
     };
+    if matches!(
+        func,
+        ast::ScalarFunc::SequenceNext | ast::ScalarFunc::SequenceSet
+    ) && let Some(txn) = eval::exec_txn()
+    {
+        super::read_only::check_command(&format!("{}()", func.name()), engine, txn)?;
+    }
     let name = sequence_key(engine, &name)?;
     let id = engine
         .lookup_sequence(&name)?
@@ -1949,6 +1956,7 @@ fn execute_op_inner(
             order_by,
             lock_cap,
         } => {
+            super::read_only::check_row_lock(table, *mode, engine, txn)?;
             // `FOR UPDATE` / `FOR SHARE`: take a row lock on every base row that satisfies the
             // predicate, then return the pipeline's rows, each read as the version that was locked
             // (see below). One `LockRows` covers one table (an inheritance parent nests one per
@@ -2619,6 +2627,7 @@ pub(super) fn run_once(
     use crate::planner::PhysicalPlan;
     let mut guards = Vec::with_capacity(ctes.len());
     for cte in ctes {
+        super::read_only::check_plan(&cte.plan, engine, txn)?;
         let result = match &cte.plan {
             PhysicalPlan::Insert(p) => super::dml::run_insert(p, engine, txn)?,
             PhysicalPlan::Update(p) => super::dml::run_update(p, engine, txn)?,

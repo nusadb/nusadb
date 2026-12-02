@@ -21,7 +21,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use nusadb_core::{IsolationLevel, StorageEngine, TableSchema, TxnId};
 use nusadb_sql::ast::{OwnedKind, Value};
-use nusadb_sql::executor::deferred;
+use nusadb_sql::executor::{deferred, read_only};
 use nusadb_sql::{
     Catalog, ExecutionResult, INTERNAL_ERROR, IndexInfo, RowSink, RowsCommand, StreamOutcome,
     analyze, bind_parameters_typed, describe_column_types, describe_columns,
@@ -996,7 +996,7 @@ where
                     // transactions back for a checkpoint, take it on the blocking pool rather
                     // than parking this reactor thread.
                     let mut snapshot = settings_snapshot(&settings, &database);
-                    stamp_transaction_state(&mut snapshot, *txn_state);
+                    stamp_transaction_state(engine.as_ref(), &mut snapshot, *txn_state);
                     let (copy, gate) =
                         if copy.query.is_some() || matches!(txn_state, TxnState::Failed { .. }) {
                             (copy, None)
@@ -1026,6 +1026,17 @@ where
                         // The COPY access gate refuses on privilege / RLS / reserved-namespace
                         // grounds — an access-control refusal (`42501`), not an engine fault.
                         Err((msg, "42501".into()))
+                    } else if matches!(copy.direction, nusadb_sql::ast::CopyDirection::From)
+                        && copy.schema.as_deref() != Some(temp_schema_name.as_str())
+                        && copy_txn.map_or_else(
+                            || session_read_only(&snapshot),
+                            |txn| read_only::is_read_only(engine.as_ref(), txn),
+                        )
+                    {
+                        // A read-only transaction loads only into a temporary table: refused
+                        // before the client starts sending data.
+                        let refused = read_only::refusal("COPY FROM");
+                        Err((refused.to_string(), refused.code()))
                     } else {
                         match copy.direction {
                             nusadb_sql::ast::CopyDirection::From => {
@@ -1943,7 +1954,7 @@ where
         // the pre-upload fast-fail check still bites — there is no window between "allowed" and
         // "written" for a concurrent change to slip through. Inside a transaction block that is
         // the block's transaction, left open for the block to commit or roll back.
-        let (txn, owned) = copy_transaction(engine.as_ref(), open_txn)?;
+        let (txn, owned) = copy_transaction(engine.as_ref(), open_txn, &settings)?;
         let _unwind = owned.then(|| RollbackOnUnwind::new(engine.as_ref(), txn));
         if let Some(msg) = copy_access_verdict(
             engine.as_ref(),
@@ -2032,13 +2043,15 @@ async fn copy_in_column_count(
 fn copy_transaction(
     engine: &dyn StorageEngine,
     open_txn: Option<TxnId>,
+    settings: &HashMap<String, String>,
 ) -> Result<(TxnId, bool), Failure> {
     open_txn
         .map_or_else(
             || {
-                engine
-                    .begin(IsolationLevel::default())
-                    .map(|txn| (txn, true))
+                engine.begin(IsolationLevel::default()).map(|txn| {
+                    read_only::set_read_only(engine, txn, session_read_only(settings));
+                    (txn, true)
+                })
             },
             |txn| {
                 deferred::new_statement();
@@ -2072,7 +2085,7 @@ where
         // Check and render in one transaction, so the rows streamed out are exactly the ones the
         // access check was evaluated against. Inside a transaction block that is the block's
         // transaction, so the rows include what the block wrote and it stays open.
-        let (txn, owned) = copy_transaction(engine.as_ref(), open_txn)?;
+        let (txn, owned) = copy_transaction(engine.as_ref(), open_txn, &settings)?;
         let _unwind = owned.then(|| RollbackOnUnwind::new(engine.as_ref(), txn));
         // The table form's SELECT-privilege check is raised here because table COPY never reaches the
         // analyzer. The query form (`COPY (<query>) TO STDOUT`) DOES go through analysis — which
@@ -3249,9 +3262,13 @@ fn run_statement_streaming(
     let mut stmt = stmt;
     // CREATE/DROP DATABASE are cluster operations handled by the server, not the engine.
     // They produce a command tag (no rows), like a transaction-control statement.
-    if let Some(result) =
-        intercept_database_stmt(cluster, database, in_transaction_block(&state), &stmt)
-    {
+    if let Some(result) = intercept_database_stmt(
+        cluster,
+        database,
+        in_transaction_block(&state),
+        effective_read_only(engine, state, settings),
+        &stmt,
+    ) {
         return StreamedRun::Done((
             result
                 .map(|r| command_tag(&r))
@@ -3342,13 +3359,13 @@ fn run_statement_streaming(
     // Session-variable control over-wire: handled against this connection's GUC store.
     match stmt {
         Statement::SetVariable(sv) => {
-            let result = apply_set_variable(settings, sv, in_transaction_block(&state));
+            let (result, new_state) = set_variable_txn(engine, settings, sv, state);
             return StreamedRun::Done((
                 result
                     .map(|r| command_tag(&r))
                     .map_err(|e| (e.to_string(), e.code())),
                 Vec::new(),
-                state,
+                new_state,
                 plan_cache,
             ));
         },
@@ -3356,7 +3373,7 @@ fn run_statement_streaming(
         // per-connection session to run it), then report the `SHOW` tag.
         Statement::Show(name) => {
             let (result, tail) =
-                run_show_streaming(&name, settings, state, tx, typed, array_elements);
+                run_show_streaming(engine, &name, settings, state, tx, typed, array_elements);
             return StreamedRun::Done((result, tail, state, plan_cache));
         },
         _ => {},
@@ -3366,7 +3383,7 @@ fn run_statement_streaming(
     // carries the connection database for `CURRENT_DATABASE()` and the effective
     // transaction isolation.
     let mut snapshot = settings_snapshot(settings, database);
-    stamp_transaction_state(&mut snapshot, state);
+    stamp_transaction_state(engine, &mut snapshot, state);
     let mut sink = ChannelSink {
         buf: Vec::with_capacity(SINK_CHUNK),
         tx,
@@ -3412,6 +3429,7 @@ fn run_statement_streaming(
 /// `SHOW name` over the streaming path: render the one-row result into a fresh sink and hand
 /// back its buffered tail with the `SHOW` tag (the body of `run_query_streaming`'s Show arm).
 fn run_show_streaming(
+    engine: &dyn StorageEngine,
     name: &str,
     settings: &std::sync::Mutex<HashMap<String, String>>,
     state: TxnState,
@@ -3420,7 +3438,7 @@ fn run_show_streaming(
     array_elements: bool,
 ) -> (Result<String, Failure>, Vec<BackendMessage>) {
     let mut snapshot = settings.lock().map(|s| s.clone()).unwrap_or_default();
-    stamp_transaction_state(&mut snapshot, state);
+    stamp_transaction_state(engine, &mut snapshot, state);
     let mut sink = ChannelSink {
         buf: Vec::with_capacity(SINK_CHUNK),
         tx,
@@ -3699,7 +3717,7 @@ fn stream_stmt_autocommit(
     loop {
         // A re-attempt reports only its own notices, not the abandoned attempt's.
         nusadb_sql::notice::clear();
-        let txn = match engine.begin(session_isolation(snapshot)) {
+        let txn = match begin_auto(engine, snapshot) {
             Ok(txn) => txn,
             Err(e) => return StmtRun::Done(Err(e.into()), TxnState::Auto),
         };
@@ -4210,7 +4228,11 @@ impl TxnState {
 ///
 /// The block's start time, so `NOW()` reports the same instant in every statement of the block;
 /// in autocommit the key is removed and `NOW()` reads the statement's own start.
-fn stamp_transaction_state(snapshot: &mut HashMap<String, String>, state: TxnState) {
+fn stamp_transaction_state(
+    engine: &dyn StorageEngine,
+    snapshot: &mut HashMap<String, String>,
+    state: TxnState,
+) {
     let level = match state {
         TxnState::Active { isolation, .. } | TxnState::Failed { isolation, .. } => isolation,
         TxnState::Auto => session_isolation(snapshot),
@@ -4218,6 +4240,14 @@ fn stamp_transaction_state(snapshot: &mut HashMap<String, String>, state: TxnSta
     snapshot.insert(
         "transaction_isolation".to_owned(),
         isolation_guc_text(level).to_owned(),
+    );
+    let read_only = state.open_txn().map_or_else(
+        || session_read_only(snapshot),
+        |txn| read_only::is_read_only(engine, txn),
+    );
+    snapshot.insert(
+        "transaction_read_only".to_owned(),
+        if read_only { "on" } else { "off" }.to_owned(),
     );
     nusadb_sql::stamp_transaction_start(snapshot, state.open_block());
 }
@@ -4232,6 +4262,38 @@ fn session_isolation(snapshot: &HashMap<String, String>) -> IsolationLevel {
         .get("default_transaction_isolation")
         .and_then(|text| parse_isolation_guc(text))
         .unwrap_or_default()
+}
+
+/// The access mode the connection's next transaction begins with: `default_transaction_read_only`
+/// (which `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` also sets), off by default.
+fn session_read_only(snapshot: &HashMap<String, String>) -> bool {
+    snapshot
+        .get("default_transaction_read_only")
+        .is_some_and(|v| v == "on")
+}
+
+/// Whether the statement about to run is in a read-only transaction: the open block's mode, or in
+/// autocommit the session's default.
+fn effective_read_only(
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+) -> bool {
+    state.open_txn().map_or_else(
+        || settings.lock().is_ok_and(|store| session_read_only(&store)),
+        |txn| read_only::is_read_only(engine, txn),
+    )
+}
+
+/// Begin the one-statement transaction of an auto-committed statement, at the session's default
+/// isolation and access mode.
+fn begin_auto(
+    engine: &dyn StorageEngine,
+    snapshot: &HashMap<String, String>,
+) -> nusadb_core::Result<TxnId> {
+    let txn = engine.begin(session_isolation(snapshot))?;
+    read_only::set_read_only(engine, txn, session_read_only(snapshot));
+    Ok(txn)
 }
 
 /// The engine-level isolation for a parsed `BEGIN`/`SET TRANSACTION` level (the AST keeps its own
@@ -4270,54 +4332,50 @@ const fn isolation_guc_text(level: IsolationLevel) -> &'static str {
 ///
 /// - Outside a transaction: refused with SQLSTATE `25P01`; there is no transaction to configure
 ///   (`SET SESSION CHARACTERISTICS AS TRANSACTION` sets the default later ones begin with).
-/// - In an **untouched** transaction: re-begins the engine transaction at the requested level
-///   (observably equivalent — nothing has run; the reference engine likewise requires this "before any query").
-///   The session default is left alone, so a later transaction reverts, like the reference engine.
-/// - After the transaction has run a statement: refused with SQLSTATE `25001` and the
-///   transaction aborts (an error inside a block aborts it, like any other).
-/// - `READ ONLY` is refused loudly — the wire layer does not enforce access modes yet, and
-///   silently granting a writable "read-only" transaction would be worse than an error.
+/// - `ISOLATION LEVEL` in an **untouched** transaction re-begins the engine transaction at the
+///   requested level (observably equivalent: nothing has run). After the transaction has run a
+///   statement it is refused with `25001` and the transaction aborts.
+/// - `READ ONLY` makes the transaction read-only at any point. `READ WRITE` makes a read-only
+///   transaction writable again only before its first query (`25001` after it), and never inside a
+///   savepoint taken while it was read-only (`25001`), which would give the mode back on `RELEASE`.
+/// - The session default is left alone, so a later transaction reverts.
 fn set_transaction_txn(
     engine: &dyn StorageEngine,
     ts: &nusadb_sql::ast::TransactionSettings,
     state: TxnState,
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
-    if matches!(ts.access_mode, Some(nusadb_sql::ast::AccessMode::ReadOnly)) {
-        let err = nusadb_sql::Error::Unsupported(
-            "READ ONLY transactions are not supported over the wire protocol yet".to_owned(),
-        );
-        let new_state = match state {
-            TxnState::Active {
-                txn,
-                isolation,
-                started,
-                ..
-            } => TxnState::Failed {
-                txn,
-                isolation,
-                started,
-            },
-            other => other,
-        };
-        return (Err(err), new_state);
-    }
-    match state {
-        TxnState::Failed { .. } => (
-            Err(nusadb_sql::Error::TransactionAborted(
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            )),
-            state,
-        ),
+    let (txn, dirty, isolation, started) = match state {
+        TxnState::Failed { .. } => {
+            return (
+                Err(nusadb_sql::Error::TransactionAborted(
+                    "current transaction is aborted, commands ignored until end of transaction \
+                     block"
+                        .to_owned(),
+                )),
+                state,
+            );
+        },
+        TxnState::Auto => {
+            return (
+                Err(nusadb_sql::Error::NoActiveTransaction(
+                    "SET TRANSACTION can only be used inside a transaction; use SET SESSION \
+                     CHARACTERISTICS AS TRANSACTION to change the session's default"
+                        .to_owned(),
+                )),
+                TxnState::Auto,
+            );
+        },
         TxnState::Active {
             txn,
-            dirty: true,
+            dirty,
             isolation,
             started,
-        } => (
+        } => (txn, dirty, isolation, started),
+    };
+    let failed = |message: &str| {
+        (
             Err(nusadb_sql::Error::Coded {
-                message: "SET TRANSACTION ISOLATION LEVEL must be called before any query"
-                    .to_owned(),
+                message: message.to_owned(),
                 sqlstate: "25001", // active_sql_transaction
             }),
             TxnState::Failed {
@@ -4325,56 +4383,57 @@ fn set_transaction_txn(
                 isolation,
                 started,
             },
-        ),
+        )
+    };
+    let wants_read_only = ts
+        .access_mode
+        .map(|mode| matches!(mode, nusadb_sql::ast::AccessMode::ReadOnly));
+    if wants_read_only == Some(false) && read_only::is_read_only(engine, txn) {
+        if read_only::in_read_only_savepoint(engine, txn) {
+            return failed("cannot set transaction read-write mode inside a read-only transaction");
+        }
+        if dirty {
+            return failed("transaction read-write mode must be set before any query");
+        }
+    }
+    let mut txn = txn;
+    let mut isolation = isolation;
+    if let Some(level) = ts.isolation {
+        if dirty {
+            return failed("SET TRANSACTION ISOLATION LEVEL must be called before any query");
+        }
+        // Nothing ran yet: an engine transaction at the new level is indistinguishable from this
+        // one, so swap them, keeping the access mode.
+        let was_read_only = read_only::is_read_only(engine, txn);
+        let _ = deferred::rollback(engine, txn);
+        let level = core_isolation(level);
+        match engine.begin(level) {
+            Ok(new_txn) => {
+                read_only::set_read_only(engine, new_txn, was_read_only);
+                txn = new_txn;
+                isolation = level;
+            },
+            Err(e) => return (Err(e.into()), TxnState::Auto),
+        }
+    }
+    if let Some(read_only) = wants_read_only {
+        read_only::set_read_only(engine, txn, read_only);
+    }
+    (
+        Ok(ExecutionResult::TransactionCharacteristicsSet),
         TxnState::Active {
             txn,
-            dirty: false,
+            dirty,
             isolation,
             started,
-        } => {
-            // Nothing ran yet: an engine transaction at the new level is indistinguishable from
-            // this one, so swap them. Without an isolation change there is nothing to do.
-            let Some(level) = ts.isolation else {
-                return (
-                    Ok(ExecutionResult::TransactionCharacteristicsSet),
-                    TxnState::Active {
-                        txn,
-                        dirty: false,
-                        isolation,
-                        started,
-                    },
-                );
-            };
-            let _ = deferred::rollback(engine, txn);
-            let level = core_isolation(level);
-            match engine.begin(level) {
-                Ok(new_txn) => (
-                    Ok(ExecutionResult::TransactionCharacteristicsSet),
-                    TxnState::Active {
-                        txn: new_txn,
-                        dirty: false,
-                        isolation: level,
-                        started,
-                    },
-                ),
-                Err(e) => (Err(e.into()), TxnState::Auto),
-            }
         },
-        TxnState::Auto => (
-            Err(nusadb_sql::Error::NoActiveTransaction(
-                "SET TRANSACTION can only be used inside a transaction; use SET SESSION \
-                 CHARACTERISTICS AS TRANSACTION to change the session's default"
-                    .to_owned(),
-            )),
-            TxnState::Auto,
-        ),
-    }
+    )
 }
 
 /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...` over the wire: records the isolation as the
-/// connection's `default_transaction_isolation`, so every later `BEGIN` / auto-committed statement
-/// begins at that level. An open transaction keeps its own. `READ ONLY` is refused, as for
-/// `SET TRANSACTION`.
+/// connection's `default_transaction_isolation` and the access mode as its
+/// `default_transaction_read_only`, so every later `BEGIN` / auto-committed statement begins with
+/// them. An open transaction keeps its own.
 fn session_default(
     settings: &std::sync::Mutex<HashMap<String, String>>,
     ts: &nusadb_sql::ast::TransactionSettings,
@@ -4389,34 +4448,79 @@ fn session_default(
             state,
         );
     }
-    if matches!(ts.access_mode, Some(nusadb_sql::ast::AccessMode::ReadOnly)) {
-        let err = nusadb_sql::Error::Unsupported(
-            "READ ONLY transactions are not supported over the wire protocol yet".to_owned(),
-        );
-        let new_state = match state {
-            TxnState::Active {
-                txn,
-                isolation,
-                started,
-                ..
-            } => TxnState::Failed {
-                txn,
-                isolation,
-                started,
-            },
-            other => other,
-        };
-        return (Err(err), new_state);
-    }
-    if let Some(level) = ts.isolation
-        && let Ok(mut store) = settings.lock()
-    {
-        store.insert(
-            "default_transaction_isolation".to_owned(),
-            isolation_guc_text(core_isolation(level)).to_owned(),
-        );
+    if let Ok(mut store) = settings.lock() {
+        let in_txn = in_transaction_block(&state);
+        if let Some(level) = ts.isolation {
+            let value = isolation_guc_text(core_isolation(level));
+            if in_txn {
+                record_txn_guc(
+                    &mut store,
+                    "default_transaction_isolation",
+                    Some(value),
+                    false,
+                );
+            }
+            store.insert("default_transaction_isolation".to_owned(), value.to_owned());
+        }
+        if let Some(mode) = ts.access_mode {
+            let value = if matches!(mode, nusadb_sql::ast::AccessMode::ReadOnly) {
+                "on"
+            } else {
+                "off"
+            };
+            if in_txn {
+                record_txn_guc(
+                    &mut store,
+                    "default_transaction_read_only",
+                    Some(value),
+                    false,
+                );
+            }
+            store.insert("default_transaction_read_only".to_owned(), value.to_owned());
+        }
     }
     (Ok(ExecutionResult::TransactionCharacteristicsSet), state)
+}
+
+/// `SET transaction_read_only = on | off` (plain or `LOCAL`): inside a transaction it is
+/// `SET TRANSACTION READ ONLY | READ WRITE`; outside one it has no transaction to set and does
+/// nothing. It cannot be `RESET` (`0A000`). Any other parameter is set in the connection's store.
+fn set_variable_txn(
+    engine: &dyn StorageEngine,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    sv: nusadb_sql::ast::SetVariable,
+    state: TxnState,
+) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    if !sv.name.eq_ignore_ascii_case("transaction_read_only") {
+        let result = apply_set_variable(settings, sv, in_transaction_block(&state));
+        return (result, state);
+    }
+    let Some(value) = sv.value else {
+        return (
+            Err(nusadb_sql::Error::Coded {
+                message: "parameter \"transaction_read_only\" cannot be reset".to_owned(),
+                sqlstate: "0A000", // feature_not_supported
+            }),
+            state.aborted(),
+        );
+    };
+    let read_only = match nusadb_sql::canonicalize_bool_setting("transaction_read_only", &value) {
+        Ok(v) => v == "on",
+        Err(e) => return (Err(e), state.aborted()),
+    };
+    if !in_transaction_block(&state) {
+        return (Ok(ExecutionResult::VariableSet), state);
+    }
+    let ts = nusadb_sql::ast::TransactionSettings {
+        isolation: None,
+        access_mode: Some(if read_only {
+            nusadb_sql::ast::AccessMode::ReadOnly
+        } else {
+            nusadb_sql::ast::AccessMode::ReadWrite
+        }),
+    };
+    let (result, new_state) = set_transaction_txn(engine, &ts, state);
+    (result.map(|_| ExecutionResult::VariableSet), new_state)
 }
 
 /// How the current transaction state treats a `NOTIFY` (see [`TxnState::notify_phase`]).
@@ -4867,9 +4971,13 @@ fn run_query_txn(
         Err(e) => return (Err(e), state),
     };
     // CREATE/DROP DATABASE are cluster operations handled by the server, not the engine.
-    if let Some(result) =
-        intercept_database_stmt(cluster, database, in_transaction_block(&state), &stmt)
-    {
+    if let Some(result) = intercept_database_stmt(
+        cluster,
+        database,
+        in_transaction_block(&state),
+        effective_read_only(engine, state, settings),
+        &stmt,
+    ) {
         return (result, state);
     }
     // `SELECT ... FROM nusadb_databases` lists the cluster (cross-engine wire-layer state); rewrite
@@ -4907,13 +5015,10 @@ fn run_query_txn(
         // Session-variable control: handled against this connection's GUC store, not the
         // executor (which has no per-connection session). `SET` records / `RESET` clears; `SHOW` reads
         // back the value (with built-in defaults) — kept consistent with `current_setting`.
-        Statement::SetVariable(sv) => {
-            let result = apply_set_variable(settings, sv, in_transaction_block(&state));
-            (result, state)
-        },
+        Statement::SetVariable(sv) => set_variable_txn(engine, settings, sv, state),
         Statement::Show(name) => {
             let mut snapshot = settings.lock().map(|s| s.clone()).unwrap_or_default();
-            stamp_transaction_state(&mut snapshot, state);
+            stamp_transaction_state(engine, &mut snapshot, state);
             (show_result(&name, &snapshot), state)
         },
         // `SET ROLE` is authorized against the role the connection *logged in as*, never against a
@@ -5050,7 +5155,7 @@ fn run_session_stmt_in_state(
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
     use nusadb_sql::ast::Statement;
     let mut snapshot = settings_snapshot(settings, database);
-    stamp_transaction_state(&mut snapshot, state);
+    stamp_transaction_state(engine, &mut snapshot, state);
     match state {
         TxnState::Failed { .. } => (
             Err(nusadb_sql::Error::TransactionAborted(
@@ -5098,7 +5203,7 @@ fn run_session_stmt_in_state(
             let mut current = stmt;
             let mut attempt = 0_u32;
             loop {
-                let txn = match engine.begin(session_isolation(&snapshot)) {
+                let txn = match begin_auto(engine, &snapshot) {
                     Ok(txn) => txn,
                     Err(e) => return (Err(e.into()), TxnState::Auto),
                 };
@@ -5326,6 +5431,12 @@ fn apply_set_variable(
         && let Some(value) = &sv.value
     {
         sv.value = Some(nusadb_sql::canonicalize_client_min_messages(value)?);
+    }
+    // The default access mode reads as `on` / `off`, whichever spelling set it.
+    if sv.name == "default_transaction_read_only"
+        && let Some(value) = &sv.value
+    {
+        sv.value = Some(nusadb_sql::canonicalize_bool_setting(&sv.name, value)?.to_owned());
     }
     if sv
         .name
@@ -5569,6 +5680,7 @@ fn intercept_database_stmt(
     cluster: &dyn DatabaseCluster,
     connected: &str,
     in_transaction: bool,
+    read_only: bool,
     stmt: &nusadb_sql::ast::Statement,
 ) -> Option<Result<ExecutionResult, nusadb_sql::Error>> {
     use nusadb_sql::ast::Statement;
@@ -5577,6 +5689,9 @@ fn intercept_database_stmt(
         Statement::DropDatabase(dd) => ("DROP DATABASE", &dd.name, dd.if_exists, false),
         _ => return None,
     };
+    if read_only {
+        return Some(Err(read_only::refusal(verb)));
+    }
     if in_transaction {
         return Some(Err(nusadb_sql::Error::Coded {
             message: format!("{verb} cannot run inside a transaction block"),
@@ -5598,51 +5713,43 @@ fn intercept_database_stmt(
     }))
 }
 
-/// `BEGIN [ISOLATION LEVEL ...]`: open a transaction in `Auto` — at the explicitly requested
-/// isolation, falling back to the connection's `default_transaction_isolation` GUC, then the
-/// engine default. Otherwise keep the open one (a redundant `BEGIN` is a no-op,
-/// not an error; the reference engine ignores its characteristics with a warning). `BEGIN READ ONLY` is refused
-/// loudly — the wire layer does not enforce access modes yet, and silently opening a writable
-/// "read-only" transaction would be worse than an error.
+/// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE]`: open a transaction in `Auto`, at the
+/// explicitly requested isolation and access mode, falling back to the connection's
+/// `default_transaction_isolation` / `default_transaction_read_only`, then the engine default.
+/// Otherwise keep the open one (a redundant `BEGIN` is a no-op, not an error; the reference
+/// engine ignores its characteristics with a warning).
 fn begin_txn(
     engine: &dyn StorageEngine,
     state: TxnState,
     settings: &std::sync::Mutex<HashMap<String, String>>,
     requested: &nusadb_sql::ast::TransactionSettings,
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
-    if matches!(
-        requested.access_mode,
-        Some(nusadb_sql::ast::AccessMode::ReadOnly)
-    ) {
-        return (
-            Err(nusadb_sql::Error::Unsupported(
-                "READ ONLY transactions are not supported over the wire protocol yet".to_owned(),
-            )),
-            state,
-        );
-    }
     match state {
         TxnState::Auto => {
-            let level = requested.isolation.map_or_else(
-                || {
-                    let snapshot = settings.lock().map(|s| s.clone()).unwrap_or_default();
-                    session_isolation(&snapshot)
-                },
-                core_isolation,
+            let snapshot = settings.lock().map(|s| s.clone()).unwrap_or_default();
+            let level = requested
+                .isolation
+                .map_or_else(|| session_isolation(&snapshot), core_isolation);
+            let read_only = requested.access_mode.map_or_else(
+                || session_read_only(&snapshot),
+                |mode| matches!(mode, nusadb_sql::ast::AccessMode::ReadOnly),
             );
             if let Ok(mut store) = settings.lock() {
                 store.remove(TXN_PUBSUB_SETTING);
             }
             match engine.begin(level) {
-                Ok(txn) => (
-                    Ok(ExecutionResult::TransactionBegun),
-                    TxnState::Active {
-                        txn,
-                        dirty: false,
-                        isolation: level,
-                        started: nusadb_sql::wall_clock_micros(),
-                    },
-                ),
+                Ok(txn) => {
+                    read_only::set_read_only(engine, txn, read_only);
+                    (
+                        Ok(ExecutionResult::TransactionBegun),
+                        TxnState::Active {
+                            txn,
+                            dirty: false,
+                            isolation: level,
+                            started: nusadb_sql::wall_clock_micros(),
+                        },
+                    )
+                },
                 Err(e) => (Err(e.into()), TxnState::Auto),
             }
         },
@@ -5964,7 +6071,7 @@ fn run_stmt_in_state(
     // transaction isolation stamped in. Cheap (the map is tiny); cloned so the
     // store lock is not held across execution.
     let mut snapshot = settings_snapshot(settings, database);
-    stamp_transaction_state(&mut snapshot, state);
+    stamp_transaction_state(engine, &mut snapshot, state);
     // CHECKPOINT runs outside any data transaction (it needs a quiesced engine), so intercept it
     // before a statement transaction is opened — the same reason the streaming path routes it
     // through its control block. An open transaction on this connection makes the engine refuse.
@@ -6034,7 +6141,7 @@ fn run_stmt_in_state(
             loop {
                 // A re-attempt reports only its own notices, not the abandoned attempt's.
                 nusadb_sql::notice::clear();
-                let txn = match engine.begin(session_isolation(&snapshot)) {
+                let txn = match begin_auto(engine, &snapshot) {
                     Ok(txn) => txn,
                     Err(e) => return (Err(e.into()), TxnState::Auto),
                 };

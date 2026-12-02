@@ -3589,13 +3589,11 @@ async fn transaction_isolation_is_settable_over_the_wire() {
     query(&mut a, "SHOW transaction_isolation").await;
     assert_eq!(one_cell(&mut a).await, "read committed");
 
-    // READ ONLY is refused loudly rather than silently opening a writable transaction.
-    query(&mut a, "BEGIN READ ONLY").await;
-    assert!(matches!(next(&mut a).await, BackendMessage::Error { .. }));
-    assert_eq!(
-        next(&mut a).await,
-        BackendMessage::ReadyForQuery(TxnStatus::Idle)
-    );
+    // READ ONLY opens a read-only transaction.
+    ok(&mut a, "BEGIN READ ONLY").await;
+    query(&mut a, "SHOW transaction_read_only").await;
+    assert_eq!(one_cell(&mut a).await, "on");
+    ok(&mut a, "ROLLBACK").await;
 
     // An invalid default_transaction_isolation is rejected at SET (not silently at BEGIN).
     query(&mut a, "SET default_transaction_isolation = 'sirializable'").await;

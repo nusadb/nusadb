@@ -885,8 +885,7 @@ async fn transaction_state_codes_are_what_a_wire_client_actually_sees() {
     // `docs/transactions.md` documents class `25` for driver authors, and its rows have to describe
     // the wire, not the error enum. Three of them once did not: `COMMIT`/`ROLLBACK` outside a block
     // and a redundant `BEGIN` were written up as errors when the server treats all three as no-ops,
-    // and `25006` was written up as reachable when the wire refuses READ ONLY up front. Each row now
-    // has a case here, so the documented behaviour is the observed one.
+    // Each row now has a case here, so the documented behaviour is the observed one.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
@@ -913,10 +912,18 @@ async fn transaction_state_codes_are_what_a_wire_client_actually_sees() {
         run(&mut c, "SAVEPOINT sp").await,
         Outcome::Error("25P01".to_owned())
     );
-    // READ ONLY is refused before the transaction opens, so `25006` never arises over the wire.
+    // A write in a READ ONLY transaction is refused with `25006`.
     assert_eq!(
         run(&mut c, "BEGIN READ ONLY").await,
-        Outcome::Error("0A000".to_owned())
+        Outcome::Done("BEGIN".to_owned())
+    );
+    assert_eq!(
+        run(&mut c, "CREATE TABLE ro (a INT)").await,
+        Outcome::Error("25006".to_owned())
+    );
+    assert_eq!(
+        run(&mut c, "ROLLBACK").await,
+        Outcome::Done("ROLLBACK".to_owned())
     );
 
     assert_eq!(

@@ -50,7 +50,7 @@ pub(crate) fn current_temp_schema() -> Option<String> {
     session_ctx::current_temp_schema()
 }
 pub use clock::{pin_transaction_start, wall_clock_micros};
-pub use session_ctx::check_settable_parameter;
+pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};
 pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement_tz_offset_secs};
 
 /// Release every advisory lock held by a session, by its `session_token`.
@@ -179,6 +179,7 @@ mod ownership;
 mod partition;
 mod partition_index;
 mod procedure;
+pub mod read_only;
 mod recursive;
 pub mod scan;
 mod script;
@@ -961,6 +962,7 @@ pub fn execute_in_txn_as_streaming(
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
     session_ctx::set_session_user(user);
+    read_only::check_plan(&plan, engine, txn)?;
     if let PhysicalPlan::Select(op, _est) = plan {
         // Streaming SELECT skips `execute_in_txn`, so it takes the statement snapshot and mark
         // here: keeping every protocol's reads on one statement snapshot is the whole point.
@@ -998,6 +1000,7 @@ pub fn execute_in_txn_as_streaming_with_settings(
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
     session_ctx::set_session_user_with_settings(user, settings);
+    read_only::check_plan(&plan, engine, txn)?;
     if let PhysicalPlan::Select(op, _est) = plan {
         // Streaming SELECT skips `execute_in_txn`, so it takes the statement snapshot and mark
         // here, keeping the extended-query streaming path on one snapshot.
@@ -1062,6 +1065,7 @@ pub fn execute_in_txn_as_streaming_with_cursors(
         return execute_in_txn_as_streaming_with_settings(plan, engine, txn, user, settings, sink);
     }
     session_ctx::set_session_user_with_settings(user, settings);
+    read_only::check_plan(&plan, engine, txn)?;
     // A cursor statement runs as a statement of its own: on a statement's stack, its stages against
     // one statement share, the large values it reads back counted against it.
     crate::stack::with_statement_stack(move || {
@@ -2415,7 +2419,7 @@ impl<'engine> Session<'engine> {
             let mut current = stmt;
             let mut attempt = 0_u32;
             loop {
-                let txn = self.engine.begin(self.default_isolation)?;
+                let txn = self.begin_auto()?;
                 let failure = match self.analyze_plan_dispatch(current, txn, self.default_read_only)
                 {
                     Ok(result) => match deferred::commit(self.engine, txn) {
@@ -2465,10 +2469,8 @@ impl<'engine> Session<'engine> {
         );
         let logical = crate::analyze(stmt, &catalog)?;
         let physical = crate::plan(logical);
-        if read_only && plan_modifies_data(&physical) {
-            return Err(Error::ReadOnlyTransaction(
-                "cannot execute a data-modifying statement in a READ ONLY transaction".to_owned(),
-            ));
+        if read_only && let Some(command) = read_only::plan_refusal(&physical, self.engine) {
+            return Err(read_only::refusal(command));
         }
         dispatch(physical, self.engine, txn)
     }
@@ -2542,7 +2544,7 @@ impl<'engine> Session<'engine> {
         if let Some(txn) = self.current_txn {
             run_statement_atomically(self.engine, txn, || body(txn))
         } else {
-            let txn = self.engine.begin(self.default_isolation)?;
+            let txn = self.begin_auto()?;
             match body(txn) {
                 Ok(outcome) => match deferred::commit(self.engine, txn) {
                     Ok(()) => Ok(outcome),
@@ -2589,6 +2591,9 @@ impl<'engine> Session<'engine> {
         // parameters by their lower-case names, and a quoted `"TimeZone"` must reach the same slot.
         let mut name = name;
         name.make_ascii_lowercase();
+        if name == "transaction_read_only" {
+            return self.set_transaction_read_only(value.as_deref());
+        }
         // `work_mem` feeds the executor's budget checks, so an unparseable value is rejected here
         // at SET time instead of being stored and then silently ignored by
         // `effective_work_mem`'s fallback.
@@ -2648,6 +2653,11 @@ impl<'engine> Session<'engine> {
         {
             value = Some(canonicalize_client_min_messages(v)?);
         }
+        if name == "default_transaction_read_only"
+            && let Some(v) = &value
+        {
+            value = Some(session_ctx::canonicalize_bool_setting(&name, v)?.to_owned());
+        }
         let is_search_path = name == "search_path";
         if self.current_txn.is_some() {
             // Record the pre-transaction value once per variable; a plain (session-scoped)
@@ -2680,7 +2690,35 @@ impl<'engine> Session<'engine> {
                 self.variables.get("search_path").map(String::as_str),
             );
         }
+        self.sync_default_read_only();
         Ok(ExecutionResult::VariableSet)
+    }
+
+    /// `SET transaction_read_only`: the open transaction's mode, so setting it is `SET TRANSACTION
+    /// READ ONLY | READ WRITE`; outside a transaction it has nothing to set, and it cannot be reset.
+    fn set_transaction_read_only(&mut self, value: Option<&str>) -> Result<ExecutionResult, Error> {
+        let Some(v) = value else {
+            return Err(Error::Coded {
+                message: "parameter \"transaction_read_only\" cannot be reset".to_owned(),
+                sqlstate: "0A000",
+            });
+        };
+        let read_only = session_ctx::canonicalize_bool_setting("transaction_read_only", v)? == "on";
+        if self.current_txn.is_some() {
+            self.set_transaction(TxnCharacteristics {
+                isolation: None,
+                read_only: Some(read_only),
+            })?;
+        }
+        Ok(ExecutionResult::VariableSet)
+    }
+
+    /// Take the session's default access mode from its `default_transaction_read_only`.
+    fn sync_default_read_only(&mut self) {
+        self.default_read_only = self
+            .variables
+            .get("default_transaction_read_only")
+            .is_some_and(|v| v == "on");
     }
 
     /// `SHOW name` reports the variable's current value as a single row. An explicit `SET` wins;
@@ -2711,6 +2749,14 @@ impl<'engine> Session<'engine> {
         match name {
             "transaction_isolation" | "default_transaction_isolation" => {
                 Some(isolation_guc_text(self.default_isolation).to_owned())
+            },
+            "transaction_read_only" => {
+                let read_only = if self.current_txn.is_some() {
+                    self.txn_read_only
+                } else {
+                    self.default_read_only
+                };
+                Some(if read_only { "on" } else { "off" }.to_owned())
             },
             // A memory/timeout GUC read after a `RESET` (or never set) reports its effective default
             // rather than an empty string — the same values the wire `SHOW` path reports.
@@ -2781,6 +2827,15 @@ impl<'engine> Session<'engine> {
         self.current_schema = crate::current_schema_for_search_path(
             self.variables.get("search_path").map(String::as_str),
         );
+        self.sync_default_read_only();
+    }
+
+    /// Begin the one-statement transaction of an auto-committed statement: at the session's
+    /// default isolation, and read-only when the session's default is.
+    fn begin_auto(&self) -> Result<TxnId, Error> {
+        let txn = self.engine.begin(self.default_isolation)?;
+        read_only::set_read_only(self.engine, txn, self.default_read_only);
+        Ok(txn)
     }
 
     fn begin(&mut self, characteristics: TxnCharacteristics) -> Result<ExecutionResult, Error> {
@@ -2795,6 +2850,7 @@ impl<'engine> Session<'engine> {
         let isolation = characteristics.isolation.unwrap_or(self.default_isolation);
         let read_only = characteristics.read_only.unwrap_or(self.default_read_only);
         let txn = self.engine.begin(isolation)?;
+        read_only::set_read_only(self.engine, txn, read_only);
         self.current_txn = Some(txn);
         self.txn_read_only = read_only;
         self.txn_started_micros = clock::wall_clock_micros();
@@ -2836,17 +2892,22 @@ impl<'engine> Session<'engine> {
         if let Some(isolation) = characteristics.isolation {
             deferred::rollback(self.engine, txn)?;
             self.current_txn = None;
-            self.current_txn = Some(self.engine.begin(isolation)?);
+            let fresh = self.engine.begin(isolation)?;
+            read_only::set_read_only(self.engine, fresh, self.txn_read_only);
+            self.current_txn = Some(fresh);
         }
         if let Some(read_only) = characteristics.read_only {
             self.txn_read_only = read_only;
+            if let Some(txn) = self.current_txn {
+                read_only::set_read_only(self.engine, txn, read_only);
+            }
         }
         Ok(ExecutionResult::TransactionCharacteristicsSet)
     }
 
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION`: the defaults later transactions begin with.
     /// The open transaction, if any, keeps its own.
-    const fn set_session_characteristics(
+    fn set_session_characteristics(
         &mut self,
         characteristics: TxnCharacteristics,
     ) -> ExecutionResult {
@@ -2854,6 +2915,10 @@ impl<'engine> Session<'engine> {
             self.default_isolation = isolation;
         }
         if let Some(read_only) = characteristics.read_only {
+            self.variables.insert(
+                "default_transaction_read_only".to_owned(),
+                if read_only { "on" } else { "off" }.to_owned(),
+            );
             self.default_read_only = read_only;
         }
         ExecutionResult::TransactionCharacteristicsSet
@@ -2947,10 +3012,8 @@ impl<'engine> Session<'engine> {
         } else {
             self.default_read_only
         };
-        if read_only && plan_modifies_data(&plan) {
-            return Err(Error::ReadOnlyTransaction(
-                "cannot execute a data-modifying statement in a READ ONLY transaction".to_owned(),
-            ));
+        if read_only && let Some(command) = read_only::plan_refusal(&plan, self.engine) {
+            return Err(read_only::refusal(command));
         }
         if let Some(txn) = self.current_txn {
             // Inside an explicit transaction: run the statement under its own snapshot and
@@ -2983,7 +3046,7 @@ impl<'engine> Session<'engine> {
             loop {
                 // A re-attempt reports only its own notices, not the abandoned attempt's.
                 crate::notice::clear();
-                let txn = self.engine.begin(self.default_isolation)?;
+                let txn = self.begin_auto()?;
                 let failure = match dispatch(current, self.engine, txn) {
                     Ok(result) => match deferred::commit(self.engine, txn) {
                         Ok(()) => return Ok(result),
@@ -3165,14 +3228,11 @@ fn run_statement_atomically<T>(
     }
 }
 
-/// Whether a plan modifies data or schema — used to enforce READ ONLY transactions.
+/// Whether a plan modifies data or schema: what `EXPLAIN ANALYZE` refuses to run.
 ///
-/// Only pure reads are permitted: `SELECT`, set operations, and `EXPLAIN` (which formats a plan
-/// without executing its side effects). Everything else (DML, DDL, `VACUUM`, `ANALYZE`,
-/// `COMMENT`) counts as a write.
+/// Only pure reads count as reads: `SELECT`, set operations, `EXPLAIN` and `LOCK TABLE`.
+/// Everything else (DML, DDL, `VACUUM`, `ANALYZE`, `COMMENT`) counts as a write.
 const fn plan_modifies_data(plan: &PhysicalPlan) -> bool {
-    // `LOCK TABLE` acquires a lock but does not modify data, so it is permitted in a READ ONLY
-    // transaction.
     !matches!(
         plan,
         PhysicalPlan::Select(..)
@@ -3279,6 +3339,9 @@ fn dispatch_on_stack(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     crate::stack::check()?;
+    // A read-only transaction refuses a write wherever the statement comes from: the client, or a
+    // routine, trigger or `DO` body run inside it.
+    read_only::check_plan(&plan, engine, txn)?;
     // Pin the clock for this statement so every NOW()/CURRENT_TIMESTAMP/STATEMENT_TIMESTAMP() it
     // contains observes the same instants. A nested dispatch (a `Batch` child, a trigger, a
     // procedure or function body) keeps the outer statement's clock.

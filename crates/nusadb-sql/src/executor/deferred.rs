@@ -413,6 +413,7 @@ struct Ending<'a>(&'a dyn StorageEngine, TxnId);
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
         super::temp_schemas::transaction_ended(self.0, self.1);
+        super::read_only::transaction_ended(self.0, self.1);
     }
 }
 
@@ -454,6 +455,7 @@ pub fn rollback(engine: &dyn StorageEngine, txn: TxnId) -> nusadb_core::Result<(
 /// As [`commit`].
 pub fn prepare(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
     super::temp_schemas::transaction_prepared(engine, txn);
+    super::read_only::transaction_ended(engine, txn);
     if let Some(state) = take(engine, txn)
         && !state.entries.is_empty()
         && let Err(e) = check_entries(engine, txn, &state.entries)
@@ -500,6 +502,7 @@ pub fn connection_bound(engine: &dyn StorageEngine) {
 /// The engine's refusal.
 pub fn savepoint(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> nusadb_core::Result<()> {
     engine.savepoint(txn, name)?;
+    super::read_only::savepoint(engine, txn, name);
     if has_state()
         && let Some(state) = registry().get_mut(&key(engine, txn))
     {
@@ -522,6 +525,7 @@ pub fn savepoint(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> nusadb_c
 /// The engine's refusal (an unknown savepoint).
 pub fn rollback_to(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> nusadb_core::Result<()> {
     engine.rollback_to(txn, name)?;
+    super::read_only::savepoint_ended(engine, txn, name, false);
     // The rollback may have undone this transaction's own catalog writes: forget its cached read.
     forget_cached_read(engine, txn);
     if !has_state() {
@@ -576,6 +580,7 @@ pub fn release_savepoint(
     name: &str,
 ) -> nusadb_core::Result<()> {
     engine.release_savepoint(txn, name)?;
+    super::read_only::savepoint_ended(engine, txn, name, true);
     if has_state()
         && let Some(state) = registry().get_mut(&key(engine, txn))
     {
