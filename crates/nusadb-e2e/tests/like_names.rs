@@ -316,3 +316,23 @@ async fn a_name_the_copy_keeps_is_not_given_to_another_constraint() {
     ok(root, "ALTER TABLE xa DROP CONSTRAINT xa_check1").await;
     ok(root, "ALTER TABLE xa DROP CONSTRAINT xb_check1").await;
 }
+
+/// A check the copy leaves out holds no name in it: copied without `INCLUDING CONSTRAINTS`, the
+/// keys take the names a user's check of the source holds.
+#[tokio::test]
+async fn a_check_the_copy_leaves_out_holds_no_name_in_it() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(
+        root,
+        "CREATE TABLE ya (id INT PRIMARY KEY, e TEXT UNIQUE, CONSTRAINT yd_pkey CHECK (id > 0), \
+         CONSTRAINT yd_e_key CHECK (e <> 'x'))",
+    )
+    .await;
+    ok(root, "CREATE TABLE yd (LIKE ya INCLUDING INDEXES)").await;
+    assert_eq!(
+        constraints(root, "yd").await,
+        "yd_e_key:UNIQUE,yd_pkey:PRIMARY KEY"
+    );
+    ok(root, "INSERT INTO yd VALUES (0, 'x')").await;
+}
