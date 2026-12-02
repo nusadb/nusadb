@@ -512,11 +512,109 @@ pub(super) fn run_drop_function(
         };
         let key = routine_key(&found.schema, &found.name);
         super::ownership::require(engine, txn, ast::ObjectKind::Function, &key, "drop")?;
+        refuse_if_called(engine, txn, &found.schema, &found.name)?;
         delete_function_row(engine, txn, &found.schema, &found.name)?;
         super::comment::forget(engine, txn, &super::comment::function_key(&key))?;
         super::ownership::forget(engine, txn, ast::ObjectKind::Function, &key)?;
     }
     Ok(ExecutionResult::FunctionDropped)
+}
+
+/// One catalog of stored definitions [`refuse_if_called`] reads: what the definition is, the catalog,
+/// its accepted row widths, the columns holding SQL text, and the column naming the definition.
+type DefinitionScan = (
+    &'static str,
+    &'static str,
+    &'static [usize],
+    &'static [usize],
+    usize,
+);
+
+/// Refuse to drop the function `name` of `schema` while a stored definition calls it: a view, a
+/// materialized view, a row-level security policy, a trigger or a column default. Its text is read
+/// for a call of the name, unqualified or qualified with `schema`; another function made under the
+/// name later must not take its place in a definition made over this one. `CASCADE` does not drop
+/// the dependents: drop them first.
+///
+/// # Errors
+/// `2BP01` naming the first dependent found.
+pub(super) fn refuse_if_called(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let scans: [DefinitionScan; 5] = [
+        ("view", super::VIEW_CATALOG, &[2], &[1], 0),
+        (
+            "materialized view",
+            super::MATVIEW_CATALOG,
+            &[3, 2],
+            &[1],
+            0,
+        ),
+        ("policy", super::POLICY_CATALOG, &[8, 7], &[4, 5], 1),
+        (
+            "trigger",
+            super::trigger::TRIGGER_CATALOG,
+            &[9, 8, 7],
+            &[5, 6],
+            0,
+        ),
+        (
+            "column default of table",
+            super::coldefault::DEFAULT_CATALOG,
+            &[3],
+            &[2],
+            0,
+        ),
+    ];
+    for (kind, catalog, widths, texts, label) in scans {
+        for row in super::ddl::scan_text_catalog(engine, txn, catalog, widths)? {
+            let calls = texts
+                .iter()
+                .filter_map(|&i| row.get(i))
+                .any(|text| text_calls(text, schema, name));
+            if calls {
+                let what = row.get(label).cloned().unwrap_or_default();
+                return Err(Error::DependentObjects(format!(
+                    "cannot drop function {name} because other objects depend on it: {kind} \
+                     {what} calls it"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `text` holds a call of `name` (case-insensitive), unqualified or qualified with
+/// `schema`. A name inside a string reads as a call too, which only refuses a drop more often.
+fn text_calls(text: &str, schema: &str, name: &str) -> bool {
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'"';
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|rest| rest.find(name)) {
+        let start = from + at;
+        let end = start + name.len();
+        from = end;
+        let after = lower.get(end..).unwrap_or_default().trim_start();
+        if !after.starts_with('(') || bytes.get(end).is_some_and(|b| ident(*b)) {
+            continue;
+        }
+        match start.checked_sub(1).and_then(|i| bytes.get(i)) {
+            Some(b'.') => {
+                let qualifier = lower.get(..start - 1).unwrap_or_default();
+                let qualifier = qualifier.trim_end_matches('"');
+                if qualifier.ends_with(schema) {
+                    return true;
+                }
+            },
+            Some(b) if ident(*b) => {},
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// The types recorded for a routine's `count` parameters: what the row holds, or untyped.

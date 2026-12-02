@@ -280,6 +280,12 @@ async fn a_statement_is_described_with_its_parameter_types_and_row() {
         "{out:?}"
     );
     assert!(out.contains(&BackendMessage::DataRow { values: vec![None] }));
+    // The row description comes from the two Describes, never again from Execute.
+    let described = out
+        .iter()
+        .filter(|m| matches!(m, BackendMessage::RowDescriptionMeta { .. }))
+        .count();
+    assert_eq!(described, 2, "{out:?}");
     // A statement whose shape analysis cannot settle describes as no rows.
     send(
         &mut x,

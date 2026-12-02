@@ -22,7 +22,7 @@
 use super::*;
 
 /// Engine-scoped catalog of column defaults. Three text columns: `(table, column, default_sql)`.
-const DEFAULT_CATALOG: &str = "nusadb_column_defaults";
+pub(super) const DEFAULT_CATALOG: &str = "nusadb_column_defaults";
 
 /// The three-text-column schema of [`DEFAULT_CATALOG`].
 const DEFAULT_CATALOG_SCHEMA: [ColumnType; 3] =

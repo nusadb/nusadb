@@ -2224,8 +2224,12 @@ FUNCTION` of a name the schema already has a function of is refused (`42723`) un
 `CREATE OR REPLACE`. Only the owner (or a superuser) replaces or drops a routine. `DROP FUNCTION` /
 `DROP PROCEDURE` take a list, each entry with or without its schema and its parameter types
 (`IF EXISTS`, `CASCADE`, `RESTRICT`); listed types must be the routine's input parameters' types,
-else the routine is not found (`42883`). `DROP SCHEMA` refuses a schema that holds routines
-(`2BP01`) and `CASCADE` drops them with it. A view, a materialized view, a row-level security
+else the routine is not found (`42883`). A function a view, a materialized view, a row-level
+security policy, a trigger or a column default calls cannot be dropped (`2BP01`, `CASCADE`
+included): drop or change what calls it first. `DROP SCHEMA` refuses a schema that holds routines
+(`2BP01`) and `CASCADE` drops them with it, under the same rule. An unqualified `CREATE FUNCTION`
+/ `CREATE PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no
+schema selected to create in). A view, a materialized view, a row-level security
 policy and a trigger keep the function they named when they were made: a later `search_path`
 (another role's schema put in front, say) does not change which function they call.
 

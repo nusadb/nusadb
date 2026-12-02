@@ -4720,7 +4720,7 @@ pub(crate) const MATVIEW_CATALOG: &str = "nusadb_matviews";
 
 /// Engine-scoped system catalog of non-materialized views' defining SQL, inlined by the analyzer on
 /// read. Same shape as [`MATVIEW_CATALOG`].
-const VIEW_CATALOG: &str = "nusadb_views";
+pub(super) const VIEW_CATALOG: &str = "nusadb_views";
 
 /// Engine-scoped system catalog of non-materialized views' explicit column-name lists, keyed by view
 /// name. Present only for views created with `CREATE VIEW name (cols) AS ...`; `def` is the
@@ -6222,7 +6222,7 @@ pub fn rls_table_enabled(
 /// `(table, name, command, roles, using, check, permissive)`, created lazily. `roles` is a
 /// comma-joined list (empty = `PUBLIC`); `using`/`check` are canonical SQL (empty = absent);
 /// `permissive` is `"t"` for a permissive policy or `"f"` for a restrictive one.
-const POLICY_CATALOG: &str = "nusadb_policies";
+pub(super) const POLICY_CATALOG: &str = "nusadb_policies";
 
 /// `(table, name, command, roles, using, check, permissive)` text schema of the policy catalog.
 const POLICY_CATALOG_SCHEMA: [ColumnType; 8] = [ColumnType::Text; 8];

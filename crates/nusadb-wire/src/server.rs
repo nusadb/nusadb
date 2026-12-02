@@ -4300,6 +4300,7 @@ where
                     msg,
                     BackendMessage::RowDescription { .. }
                         | BackendMessage::RowDescriptionTyped { .. }
+                        | BackendMessage::RowDescriptionMeta { .. }
                 )
             {
                 continue;
@@ -4363,7 +4364,9 @@ where
         if suppress_row_description
             && matches!(
                 msg,
-                BackendMessage::RowDescription { .. } | BackendMessage::RowDescriptionTyped { .. }
+                BackendMessage::RowDescription { .. }
+                    | BackendMessage::RowDescriptionTyped { .. }
+                    | BackendMessage::RowDescriptionMeta { .. }
             )
         {
             continue;

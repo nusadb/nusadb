@@ -3170,6 +3170,7 @@ fn drop_members(
         }
     }
     for function in &members.functions {
+        super::function::refuse_if_called(engine, txn, schema, function)?;
         crate::notice::notice(format!("drop cascades to function {schema}.{function}()"));
         super::function::delete_function_row(engine, txn, schema, function)?;
         let key = super::function::routine_key(schema, function);

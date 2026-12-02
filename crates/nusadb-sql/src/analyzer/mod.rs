@@ -2505,7 +2505,21 @@ pub const SYNTHETIC_TYPE_CHECK_PREFIX: &str = "nusadb_typeck_";
 /// else the current schema. Creating there needs `CREATE` on it; a temporary schema holds no
 /// routine.
 fn routine_create_schema(schema: Option<&str>, catalog: &dyn Catalog) -> Result<String, Error> {
+    let written = schema.is_some();
     let schema = schema.map_or_else(|| catalog.current_schema(), str::to_owned);
+    // An unqualified name is created in the current schema only when the session may look it up:
+    // a schema it holds no USAGE on is no schema selected to create in.
+    if !written
+        && schema != nusadb_core::PUBLIC_SCHEMA
+        && !catalog.is_superuser()
+        && !catalog.owns_object(ast::ObjectKind::Schema, &schema)?
+        && !catalog.has_privilege(ast::ObjectKind::Schema, &schema, ast::Privilege::Usage)?
+    {
+        return Err(Error::Coded {
+            message: "no schema has been selected to create in".to_owned(),
+            sqlstate: "3F000",
+        });
+    }
     if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
         return Err(Error::Unsupported(
             "a function or procedure in a temporary schema".to_owned(),

@@ -472,3 +472,48 @@ async fn call_takes_every_parameter_and_returns_the_output_ones_as_a_row() {
         (ok(&["7|x"]), vec!["b".to_owned(), "c".to_owned()])
     );
 }
+
+#[tokio::test]
+async fn a_function_a_stored_definition_calls_is_not_dropped_from_under_it() {
+    let (engine, mut su) = setup().await;
+    for sql in [
+        "CREATE ROLE w LOGIN",
+        "CREATE SCHEMA hidden",
+        "GRANT CREATE ON SCHEMA hidden TO w",
+        "CREATE TABLE thj (id INT, v INT)",
+        "INSERT INTO thj VALUES (1, 1), (2, -5)",
+        "CREATE FUNCTION hj(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE FUNCTION vf(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "ALTER TABLE thj ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY phj ON thj USING (hj(v) > 0)",
+        "CREATE VIEW vv AS SELECT vf(id) AS x FROM thj",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    // The policy and the view keep their functions: the drop is refused, CASCADE too.
+    assert_eq!(run(&mut su, "DROP FUNCTION hj(INT)").await, err("2BP01"));
+    assert_eq!(run(&mut su, "DROP FUNCTION vf CASCADE").await, err("2BP01"));
+    assert_eq!(run(&mut su, "DROP VIEW vv").await, ok(&[]));
+    assert_eq!(run(&mut su, "DROP FUNCTION vf").await, ok(&[]));
+    assert_eq!(run(&mut su, "DROP POLICY phj ON thj").await, ok(&[]));
+    assert_eq!(run(&mut su, "DROP FUNCTION hj").await, ok(&[]));
+    // An unqualified name is not created in a schema the role cannot look up.
+    let mut w = connect(&engine, "w").await;
+    assert_eq!(run(&mut w, "SET search_path = hidden").await, ok(&[]));
+    assert_eq!(
+        run(
+            &mut w,
+            "CREATE FUNCTION g() RETURNS INT LANGUAGE SQL AS 'SELECT 1'"
+        )
+        .await,
+        err("3F000")
+    );
+    assert_eq!(
+        run(
+            &mut w,
+            "CREATE FUNCTION hidden.g() RETURNS INT LANGUAGE SQL AS 'SELECT 1'"
+        )
+        .await,
+        ok(&[])
+    );
+}
