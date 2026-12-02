@@ -1549,13 +1549,15 @@ fn copy_like_metadata(
         return Ok(());
     };
     let mut names = LikeNames::new(def, engine, txn)?;
+    let source_constraints = engine.list_constraints_as_of(txn, src.id)?;
+    names.reserve_kept_checks(&source_constraints, &src, options.constraints);
     let mut backing = std::collections::HashSet::new();
     // The indexes the source's exclusion constraints own; the copied constraints make their own.
     let mut exclusion_indexes = std::collections::HashSet::new();
     // The exclusion constraints to copy, as the labels of their elements and their stored form,
     // registered (and named) after the indexes are copied.
     let mut exclusions: Vec<(Vec<String>, String)> = Vec::new();
-    for c in engine.list_constraints_as_of(txn, src.id)? {
+    for c in source_constraints {
         if let Some(index) = c.index {
             backing.insert(index);
         }
@@ -1758,19 +1760,36 @@ impl<'a> LikeNames<'a> {
         })
     }
 
+    /// Take, before any name is chosen, the name of every `CHECK` constraint of `src` that the copy
+    /// keeps: an engine width check, and, when `user_checks` are copied, every check the user named
+    /// ([`Self::after_new_table`]). A name chosen for the new table then never takes one of them,
+    /// whatever order the source lists its constraints in.
+    fn reserve_kept_checks(
+        &mut self,
+        constraints: &[nusadb_core::Constraint],
+        src: &TableSchema,
+        user_checks: bool,
+    ) {
+        for c in constraints {
+            if c.kind != nusadb_core::ConstraintKind::Check
+                || c.expr.is_none()
+                || super::exclusion::is_exclusion(c)
+            {
+                continue;
+            }
+            let width_check = c.name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX);
+            if width_check || (user_checks && generated_check_rest(&c.name, src).is_none()) {
+                self.taken.insert(c.name.clone());
+            }
+        }
+    }
+
     /// The name for a copied `CHECK` constraint of `src` named `name`: one of the shape the engine
     /// gives a check it names itself (`<src>_check`, `<src>_check<N>`) is named after the new table
-    /// instead, with a number added when this table holds the name already; any other name is the
-    /// user's own and is kept, whatever it starts with. Now taken.
+    /// instead, with a number added when the name is taken, by this table or by a name the copy
+    /// keeps; any other name is the user's own and is kept, whatever it starts with. Now taken.
     fn after_new_table(&mut self, name: &str, src: &TableSchema) -> String {
-        let source = format!(
-            "{}_",
-            crate::analyzer::qualified_display(&src.schema, &src.name)
-        );
-        let Some(rest) = name
-            .strip_prefix(&source)
-            .filter(|rest| is_generated_check_suffix(rest))
-        else {
+        let Some(rest) = generated_check_rest(name, src) else {
             return name.to_owned();
         };
         let stem = format!("{}_{rest}", self.base);
@@ -1816,6 +1835,18 @@ impl<'a> LikeNames<'a> {
             pass += 1;
         }
     }
+}
+
+/// What follows `<src>_` in `name`, the name of a `CHECK` constraint of `src`, when the name has the
+/// shape the engine gives a check it names itself ([`is_generated_check_suffix`]); `None` for a name
+/// the user chose.
+fn generated_check_rest<'n>(name: &'n str, src: &TableSchema) -> Option<&'n str> {
+    let source = format!(
+        "{}_",
+        crate::analyzer::qualified_display(&src.schema, &src.name)
+    );
+    name.strip_prefix(&source)
+        .filter(|rest| is_generated_check_suffix(rest))
 }
 
 /// Whether `rest`, what follows `<table>_` in a `CHECK` constraint's name, is the part the engine

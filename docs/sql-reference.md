@@ -584,12 +584,14 @@ A copied key or index is named after the new table, never after the source, what
 called now: `<table>_pkey`, `<table>_<columns>_key` for a unique constraint, `<table>_<columns>_idx`
 for an index and `<table>_<columns>_excl` for an exclusion constraint, where `<columns>` are the key's
 columns joined by `_` (an expression stands for the name of the function it calls, or `expr`). When
-an index or constraint holds the name already, a number follows the label (`archive2_pkey1`). Outside
-the default schema the names start with the schema, as the ones `CREATE TABLE` gives its own keys
-do (`app.archive2_pkey`). Names are not shortened. A copied `CHECK` with a name the engine gave it
-when it was made unnamed (`orders_check1`, or `orders_check` from `ALTER TABLE ... ADD CHECK`) is
-named after the new table (`archive2_check1`, `archive2_check`), with a number added when the copy
-holds the name already; one named by the user keeps its name, whatever it starts with
+an index or constraint holds the name already, a copied `CHECK` included, a number follows the label
+(`archive2_pkey1`). Outside the default schema the names start with the schema, as the ones
+`CREATE TABLE` gives its own keys do (`app.archive2_pkey`). Names are not shortened. A copied
+`CHECK` with a name the engine gave it when it was made unnamed (`orders_check1`, or
+`orders_check` from `ALTER TABLE ... ADD CHECK`) is named after the new table (`archive2_check1`,
+`archive2_check`), with a number added when the name is taken, also by a check the copy keeps
+(`archive2_check11` beside a user's check the source names `archive2_check1`); one named by the
+user keeps its name, whatever it starts with
 (`orders_positive` stays `orders_positive`), so `ALTER TABLE archive2 DROP CONSTRAINT
 orders_positive` drops the copy's. `LIKE` must be the only element of the column list: beside a
 column, a constraint or a second `LIKE` it is refused with `0A000`.

@@ -3,7 +3,7 @@
 //! `<new>_<columns>_idx` and `<new>_<columns>_excl`, with a number after the label when the name is
 //! taken. A copied `CHECK` with a name the engine chose for the source (`<src>_check`,
 //! `<src>_check<N>`) is named after the new table; one the user named keeps its name, whatever it
-//! starts with.
+//! starts with, and no other name the copy chooses takes it.
 
 #![allow(
     clippy::unwrap_used,
@@ -256,4 +256,63 @@ async fn a_check_the_user_named_keeps_its_name() {
     // The source keeps every one of its own.
     refused(root, "ALTER TABLE za DROP CONSTRAINT zb_check1", "42704").await;
     ok(root, "ALTER TABLE za DROP CONSTRAINT za_user").await;
+}
+
+/// A name the copy keeps is never given to another of its constraints, whatever order the source
+/// lists them in: a check the engine named for the source whose new name a user's check already
+/// holds, declared before it or after it, takes a number, and so does a key whose name a user's
+/// check holds. Each name then stands for one constraint, which it drops.
+#[tokio::test]
+async fn a_name_the_copy_keeps_is_not_given_to_another_constraint() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE xa (id INT, n INT CHECK (n > 0), CONSTRAINT xb_check1 CHECK (n < 100))",
+        "CREATE TABLE xa2 (id INT, CONSTRAINT xb2_check1 CHECK (id < 100), n INT CHECK (n > 0))",
+        "CREATE TABLE xa4 (id INT, n INT CHECK (n > 0), m INT CHECK (m > 0), CONSTRAINT xb4_check1 \
+         CHECK (n < 100), CONSTRAINT xb4_check11 CHECK (m < 100), CONSTRAINT xb4_check2 CHECK (n \
+         <> 7))",
+        "CREATE TABLE ya (id INT PRIMARY KEY, e TEXT UNIQUE, CONSTRAINT yb_pkey CHECK (id > 0), \
+         CONSTRAINT yb_e_key CHECK (e <> 'x'))",
+    ] {
+        ok(root, sql).await;
+    }
+    for (source, copy, want) in [
+        ("xa", "xb", "xb_check1:CHECK,xb_check11:CHECK"),
+        ("xa2", "xb2", "xb2_check1:CHECK,xb2_check11:CHECK"),
+        (
+            "xa4",
+            "xb4",
+            "xb4_check1:CHECK,xb4_check11:CHECK,xb4_check12:CHECK,xb4_check2:CHECK,xb4_check21:CHECK",
+        ),
+        (
+            "ya",
+            "yb",
+            "yb_e_key:CHECK,yb_e_key1:UNIQUE,yb_pkey:CHECK,yb_pkey1:PRIMARY KEY",
+        ),
+    ] {
+        ok(
+            root,
+            &format!("CREATE TABLE {copy} (LIKE {source} INCLUDING ALL)"),
+        )
+        .await;
+        assert_eq!(constraints(root, copy).await, want, "LIKE {source}");
+    }
+    // The user's check keeps its name and the engine's its number; each is enforced by itself.
+    refused(root, "INSERT INTO xb VALUES (1, 0)", "23514").await;
+    refused(root, "INSERT INTO xb VALUES (1, 100)", "23514").await;
+    ok(root, "ALTER TABLE xb DROP CONSTRAINT xb_check1").await;
+    ok(root, "INSERT INTO xb VALUES (1, 100)").await;
+    refused(root, "INSERT INTO xb VALUES (2, 0)", "23514").await;
+    ok(root, "ALTER TABLE xb DROP CONSTRAINT xb_check11").await;
+    ok(root, "INSERT INTO xb VALUES (2, 0)").await;
+    // The check named as a key would be drops alone; the key stays under its own name.
+    ok(root, "ALTER TABLE yb DROP CONSTRAINT yb_pkey").await;
+    ok(root, "INSERT INTO yb VALUES (0, 'a')").await;
+    refused(root, "INSERT INTO yb VALUES (0, 'b')", "23505").await;
+    ok(root, "ALTER TABLE yb DROP CONSTRAINT yb_pkey1").await;
+    ok(root, "INSERT INTO yb VALUES (0, 'b')").await;
+    // The source keeps every name of its own.
+    ok(root, "ALTER TABLE xa DROP CONSTRAINT xa_check1").await;
+    ok(root, "ALTER TABLE xa DROP CONSTRAINT xb_check1").await;
 }
