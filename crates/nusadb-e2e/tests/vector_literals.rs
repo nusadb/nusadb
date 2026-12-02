@@ -2,7 +2,8 @@
 //! functions take a quoted literal argument as the distance operators do. A literal of another
 //! dimension than the vector it meets, an empty one or a malformed one is refused with a message
 //! that says why. A vector whose dimension only its value tells is checked when it runs, also by
-//! the nearest-neighbour search, with or without an index.
+//! the nearest-neighbour search, with or without an index. An index made for a column's former
+//! dimension leaves the search to the exact scan.
 
 #![allow(
     clippy::unwrap_used,
@@ -399,5 +400,181 @@ async fn a_vector_known_when_it_runs_meets_a_column_of_its_dimension() {
         ),
     ] {
         assert_eq!(answer(root, sql, false).await, want, "`{sql}`");
+    }
+}
+
+/// The four distance operators, each with the operator class of an HNSW index for its metric.
+const METRICS: [(&str, &str); 4] = [
+    ("<->", "vector_l2_ops"),
+    ("<=>", "vector_cosine_ops"),
+    ("<#>", "vector_ip_ops"),
+    ("<+>", "vector_l1_ops"),
+];
+
+/// The ids in the first column of an [`answer`].
+fn ids(answer: &str) -> String {
+    answer
+        .split('|')
+        .map(|row| row.split(',').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// After `ALTER COLUMN ... TYPE VECTOR(n)` changes an indexed column's dimension, the
+/// nearest-neighbour search answers from the column's vectors under every metric, with a filter,
+/// through a distance alias and for a query vector known only when it runs, as it does with no
+/// index at all; a query vector of another dimension than the column's is refused.
+#[tokio::test]
+async fn a_search_after_the_column_changes_dimension_answers_from_its_vectors() {
+    for extended in [false, true] {
+        for indexed in [false, true] {
+            let mut db = Db::new().await;
+            let root = &mut db.root;
+            setup_many(root).await;
+            if indexed {
+                for (n, (_, class)) in METRICS.iter().enumerate() {
+                    ok(
+                        root,
+                        &format!("CREATE INDEX items_{n} ON items USING hnsw (emb {class})"),
+                    )
+                    .await;
+                }
+            }
+            // A new embedding model: the old vectors are cleared and the dimension changed.
+            ok(root, "UPDATE items SET emb = NULL").await;
+            ok(root, "ALTER TABLE items ALTER COLUMN emb TYPE VECTOR(3)").await;
+            for (id, emb) in [
+                (1, "[1,1,1]"),
+                (2, "[500,0,1]"),
+                (3, "[499,0,1]"),
+                (4, "[250,0,1]"),
+            ] {
+                ok(
+                    root,
+                    &format!("UPDATE items SET emb = '{emb}' WHERE id = {id}"),
+                )
+                .await;
+            }
+            for (op, _) in METRICS {
+                for (sql, want) in [
+                    (
+                        format!("SELECT id FROM items ORDER BY emb {op} '[500,0,1]' LIMIT 3"),
+                        "2|3|4",
+                    ),
+                    (
+                        format!(
+                            "SELECT id FROM items WHERE id <> 2 ORDER BY emb {op} '[500,0,1]' \
+                             LIMIT 3"
+                        ),
+                        "3|4|1",
+                    ),
+                    (
+                        format!(
+                            "SELECT id, emb {op} '[500,0,1]' AS d FROM items ORDER BY d LIMIT 3"
+                        ),
+                        "2|3|4",
+                    ),
+                    (
+                        format!(
+                            "SELECT id FROM items ORDER BY emb {op} ('[500,0' || ',1]')::vector \
+                             LIMIT 3"
+                        ),
+                        "2|3|4",
+                    ),
+                ] {
+                    let plan = ok(root, &format!("EXPLAIN {sql}")).await;
+                    assert!(
+                        format!("{plan:?}").contains("VectorKnn"),
+                        "`{sql}` is not a nearest-neighbour search: {plan:?}"
+                    );
+                    assert_eq!(
+                        ids(&answer(root, &sql, extended).await),
+                        want,
+                        "`{sql}` (indexed: {indexed}, extended: {extended})"
+                    );
+                }
+                // A query vector of another dimension than the column's, the old one included.
+                for (query, code) in [
+                    ("'[500,0,0,1]'", "22P02"),
+                    ("('[500,0' || ',0,1]')::vector", "22023"),
+                    ("('[500' || ',0]')::vector", "22023"),
+                ] {
+                    for sql in [
+                        format!("SELECT id FROM items ORDER BY emb {op} {query} LIMIT 3"),
+                        format!(
+                            "SELECT id FROM items WHERE id <> 2 ORDER BY emb {op} {query} LIMIT 3"
+                        ),
+                    ] {
+                        assert_eq!(
+                            answer(root, &sql, extended).await,
+                            format!("ERR {code}"),
+                            "`{sql}` (indexed: {indexed}, extended: {extended})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An index made before its column's dimension changed is left to the exact scan however the
+/// column came to its dimension: altered before it held any row, given its vectors by a cast when
+/// it runs, or taken through `TEXT` and back.
+#[tokio::test]
+async fn an_index_made_for_another_dimension_leaves_the_search_to_the_scan() {
+    for extended in [false, true] {
+        let mut db = Db::new().await;
+        let root = &mut db.root;
+        for sql in [
+            "CREATE TABLE e (id INT PRIMARY KEY, emb VECTOR(4))",
+            "CREATE INDEX e_l2 ON e USING hnsw (emb vector_l2_ops)",
+            "ALTER TABLE e ALTER COLUMN emb TYPE VECTOR(3)",
+            "INSERT INTO e SELECT i, ('[' || i || ',0,0]') FROM generate_series(1, 50) AS i",
+            "CREATE TABLE n (id INT PRIMARY KEY, emb VECTOR(4))",
+            "INSERT INTO n SELECT i, NULL FROM generate_series(1, 50) AS i",
+            "CREATE INDEX n_l2 ON n USING hnsw (emb vector_l2_ops)",
+            "ALTER TABLE n ALTER COLUMN emb TYPE VECTOR(2)",
+            "UPDATE n SET emb = ('[' || id || ',0]')::vector",
+            "CREATE TABLE f (id INT PRIMARY KEY, emb VECTOR(4))",
+            "CREATE INDEX f_l2 ON f USING hnsw (emb vector_l2_ops)",
+            "ALTER TABLE f ALTER COLUMN emb TYPE TEXT",
+            "ALTER TABLE f ALTER COLUMN emb TYPE VECTOR(2)",
+            "INSERT INTO f VALUES (1, '[1,0]'), (2, '[2,0]')",
+        ] {
+            ok(root, sql).await;
+        }
+        for (sql, want) in [
+            (
+                "SELECT id FROM e ORDER BY emb <-> '[50,0,0]' LIMIT 2",
+                "50|49",
+            ),
+            (
+                "SELECT id FROM e WHERE id < 40 ORDER BY emb <-> '[50,0,0]' LIMIT 2",
+                "39|38",
+            ),
+            (
+                "SELECT id FROM n ORDER BY emb <-> '[50,0]' LIMIT 2",
+                "50|49",
+            ),
+            (
+                "SELECT id FROM n WHERE id <> 50 ORDER BY emb <+> '[50,0]' LIMIT 2",
+                "49|48",
+            ),
+            ("SELECT id FROM f ORDER BY emb <-> '[2,0]' LIMIT 1", "2"),
+            (
+                "SELECT id FROM e ORDER BY emb <-> ('[50,0' || ',0,0]')::vector LIMIT 2",
+                "ERR 22023",
+            ),
+            (
+                "SELECT id FROM f ORDER BY emb <-> ('[2,0' || ',0,0]')::vector LIMIT 1",
+                "ERR 22023",
+            ),
+        ] {
+            assert_eq!(
+                answer(root, sql, extended).await,
+                want,
+                "`{sql}` (extended: {extended})"
+            );
+        }
     }
 }

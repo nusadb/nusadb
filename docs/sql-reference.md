@@ -425,6 +425,9 @@ whether a query used the index or fell back to an exact scan. An index belongs t
 created on, in its schema: a table of the same name elsewhere, a temporary one included, does not
 use it, and dropping that table leaves it in place. The graph of an index on a permanent table is
 saved so a restart loads it; on a temporary table it stays in memory only, like the table's rows.
+An index keeps the dimension its column had when the index was created: once `ALTER COLUMN ...
+TYPE` gives the column another dimension, searches are answered by an exact scan (`EXPLAIN` still
+names the index) until the index is dropped and created again, which `REINDEX` does not do.
 
 The functions `l2_distance`, `cosine_distance`, `inner_product` and `l1_distance` compute the same
 distances (`inner_product` the dot product itself), and `vector_dims` and `vector_norm` take one

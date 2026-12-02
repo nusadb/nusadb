@@ -3427,7 +3427,7 @@ fn search_cached(
 /// Execute a [`PhysicalOperator::VectorKnn`]: return the `k` rows of `table` nearest to the
 /// query vector under the metric the query's operator asked for, that also pass the optional
 /// `WHERE` filter. Uses the declared HNSW index (approximate, cached) when one exists **and was built
-/// under that same metric**, otherwise an exact scan. With a filter the
+/// under that same metric** for the column's dimension, otherwise an exact scan. With a filter the
 /// index search over-fetches and post-filters, falling back to an exact filtered scan if too few
 /// candidates survive — so a selective filter never under-returns. Either way the result is the `k`
 /// nearest matching rows in ascending-distance order.
@@ -3468,9 +3468,11 @@ fn run_vector_knn(
     else {
         return exact_vector_knn(target, &query_vec, k, filter, engine, txn);
     };
-    // An index of another dimension than the query's cannot rank it: refused as above.
+    // The query has the column's dimension (checked above). An index recorded with another one was
+    // made before the column's type changed, so it holds none of the column's vectors and cannot
+    // rank them: the exact scan answers instead.
     if entry.dim != query_vec.len() {
-        return Err(knn_dimension_mismatch(entry.dim, query_vec.len()));
+        return exact_vector_knn(target, &query_vec, k, filter, engine, txn);
     }
     // Over-fetch candidates when filtering so enough survive the post-filter to fill `k`.
     let want = if filter.is_some() {
