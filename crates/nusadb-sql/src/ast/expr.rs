@@ -362,6 +362,9 @@ pub enum Expr {
     /// analyzer to resolve against the user-defined-function registry. Unknown names that
     /// have no registered UDF are rejected there with [`Error::UnknownFunction`](crate::Error).
     FunctionCall {
+        /// The schema the call names (`app.f(...)`), or `None` to resolve through the
+        /// `search_path`.
+        schema: Option<String>,
         /// The function name, folded to lowercase.
         name: String,
         /// Argument expressions, in positional order.

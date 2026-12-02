@@ -548,20 +548,57 @@ pub struct AlterTrigger {
     pub new_name: String,
 }
 
-/// One declared parameter of a stored procedure.
+/// One declared parameter of a routine.
 ///
-/// An `IN` parameter (the default) is referenced in the body positionally as `$1`..`$n` (in `IN`-only
-/// order). An `OUT` parameter is a named output: the body `SET`s a variable of that name, and `CALL`
-/// returns the final values of all `OUT` parameters as a result row. The declared type is accepted
-/// but not yet used to coerce the value (a follow-up).
+/// An input parameter (`IN`, the default, or `INOUT`) is referenced in the body by its name or
+/// positionally as `$1`..`$n`, counting input parameters only. An output parameter (`OUT`,
+/// `INOUT`) is passed back: `CALL` returns the final values of all of them as one row named after
+/// them. A `CALL` passes an argument for every parameter, `NULL` for an `OUT` one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcedureParam {
-    /// Parameter name (the `OUT` parameter is read back by this name).
+    /// Parameter name (an `OUT` / `INOUT` parameter is read back by this name).
     pub name: String,
     /// Declared parameter type.
     pub ty: ColumnType,
-    /// `true` for an `OUT` parameter (a named output), `false` for an ordinary `IN` parameter.
-    pub out: bool,
+    /// Whether the parameter passes a value in, out, or both.
+    pub mode: ParamMode,
+}
+
+/// The direction of a routine parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    /// `IN` (the default): the caller passes a value in.
+    In,
+    /// `OUT`: the routine passes a value back; a `CALL` passes `NULL` (or any value) for it.
+    Out,
+    /// `INOUT`: the caller passes a value in and the routine passes one back.
+    InOut,
+}
+
+impl ParamMode {
+    /// Whether the routine reads a value for the parameter (`IN`, `INOUT`).
+    #[must_use]
+    pub const fn is_input(self) -> bool {
+        matches!(self, Self::In | Self::InOut)
+    }
+
+    /// Whether the routine passes a value back through the parameter (`OUT`, `INOUT`).
+    #[must_use]
+    pub const fn is_output(self) -> bool {
+        matches!(self, Self::Out | Self::InOut)
+    }
+}
+
+/// A routine a `DROP FUNCTION` / `DROP PROCEDURE` / `GRANT ... ON FUNCTION` names: its schema when
+/// qualified, its name, and the types of its input parameters when listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineRef {
+    /// Explicit schema qualifier; `None` resolves through the `search_path`.
+    pub schema: Option<String>,
+    /// Routine name.
+    pub name: String,
+    /// The input parameter types in parentheses, or `None` when the statement lists none.
+    pub arg_types: Option<Vec<ColumnType>>,
 }
 
 /// `CREATE [OR REPLACE] PROCEDURE name([p type, ...]) [LANGUAGE SQL] AS <body>`.
@@ -571,7 +608,9 @@ pub struct ProcedureParam {
 /// machinery); `CALL` binds the arguments before each statement runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateProcedure {
-    /// Procedure name (unique).
+    /// Explicit schema qualifier; `None` creates it in the current schema.
+    pub schema: Option<String>,
+    /// Procedure name (unique within its schema).
     pub name: String,
     /// Whether `OR REPLACE` was specified.
     pub or_replace: bool,
@@ -581,18 +620,22 @@ pub struct CreateProcedure {
     pub body: String,
 }
 
-/// `DROP PROCEDURE [IF EXISTS] name`.
+/// `DROP PROCEDURE [IF EXISTS] name [(types)] [, ...] [CASCADE | RESTRICT]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropProcedure {
-    /// Procedure name.
-    pub name: String,
+    /// The procedures to drop, in order.
+    pub routines: Vec<RoutineRef>,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// Whether `CASCADE` was specified.
+    pub cascade: bool,
 }
 
 /// `CALL name(arg, ...)` — invoke a stored procedure with constant arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
+    /// Explicit schema qualifier; `None` resolves through the `search_path`.
+    pub schema: Option<String>,
     /// The procedure name.
     pub name: String,
     /// Constant argument expressions, one per declared parameter, in order.
@@ -616,7 +659,9 @@ pub enum FunctionLanguage {
 /// interpreter, which yields the value of its `RETURN expr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateFunction {
-    /// Function name (unique).
+    /// Explicit schema qualifier; `None` creates it in the current schema.
+    pub schema: Option<String>,
+    /// Function name (unique within its schema).
     pub name: String,
     /// Whether `OR REPLACE` was specified.
     pub or_replace: bool,
@@ -631,13 +676,15 @@ pub struct CreateFunction {
     pub body: String,
 }
 
-/// `DROP FUNCTION [IF EXISTS] name`.
+/// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...] [CASCADE | RESTRICT]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropFunction {
-    /// Function name.
-    pub name: String,
+    /// The functions to drop, in order.
+    pub routines: Vec<RoutineRef>,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// Whether `CASCADE` was specified.
+    pub cascade: bool,
 }
 
 /// The command a row-level-security policy applies to. `ALL` covers every command.

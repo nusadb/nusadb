@@ -1270,7 +1270,9 @@ pub struct AlterTriggerPlan {
 /// run with `$1..$n` bound to the call arguments when the procedure is invoked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateProcedurePlan {
-    /// Procedure name (unique).
+    /// The schema the procedure is created in.
+    pub schema: String,
+    /// Procedure name (unique within its schema).
     pub name: String,
     /// Whether `OR REPLACE` was given.
     pub or_replace: bool,
@@ -1281,15 +1283,42 @@ pub struct CreateProcedurePlan {
     pub param_names: Vec<String>,
     /// The `OUT` parameter names, in declaration order; `CALL` returns their final values.
     pub out_params: Vec<String>,
+    /// Every declared parameter, in order, with its mode and type.
+    pub params: Vec<RoutineParam>,
     /// The procedure body as raw SQL.
     pub body: String,
 }
 
-/// `DROP PROCEDURE [IF EXISTS] name`.
+/// One declared parameter of a routine, as persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineParam {
+    /// Parameter name.
+    pub name: String,
+    /// Declared type.
+    pub ty: ColumnType,
+    /// Direction.
+    pub mode: crate::ast::ParamMode,
+}
+
+/// A routine a `DROP FUNCTION` / `DROP PROCEDURE` names, resolved against the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineTarget {
+    /// The schema the routine was found in (or the one the statement named); `None` when an
+    /// unqualified name resolved to no routine.
+    pub schema: Option<String>,
+    /// The schema as the statement wrote it, for messages.
+    pub written_schema: Option<String>,
+    /// Routine name.
+    pub name: String,
+    /// The input parameter types the statement listed, if it listed any.
+    pub arg_types: Option<Vec<ColumnType>>,
+}
+
+/// `DROP PROCEDURE [IF EXISTS] name [(types)] [, ...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropProcedurePlan {
-    /// Procedure name.
-    pub name: String,
+    /// The procedures to drop, in order.
+    pub routines: Vec<RoutineTarget>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }
@@ -1297,16 +1326,22 @@ pub struct DropProcedurePlan {
 /// `CALL name(args)` — a procedure invocation with its arguments reduced to constants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallPlan {
+    /// The schema the procedure resolved to; `None` when no procedure of the name was found.
+    pub schema: Option<String>,
     /// The procedure name.
     pub name: String,
-    /// The constant argument values, in order, bound to the body's `$1..$n`.
+    /// The constant argument values, one per parameter, in order.
     pub args: Vec<crate::ast::Value>,
+    /// The output parameters' names and types: the columns of the row the `CALL` returns.
+    pub outputs: Vec<(String, ColumnType)>,
 }
 
 /// `CREATE [OR REPLACE] FUNCTION ...` — a validated SQL scalar function ready to persist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateFunctionPlan {
-    /// Function name (unique).
+    /// The schema the function is created in.
+    pub schema: String,
+    /// Function name (unique within its schema).
     pub name: String,
     /// Whether `OR REPLACE` was given.
     pub or_replace: bool,
@@ -1315,6 +1350,8 @@ pub struct CreateFunctionPlan {
     /// Declared parameter names, in order (lowercase-folded) — persisted so a call can bind arguments
     /// to the body's named references as well as `$1`..`$n`.
     pub param_names: Vec<String>,
+    /// Declared parameter types, in order.
+    pub param_types: Vec<ColumnType>,
     /// The implementation language (`SQL` or NusaScript).
     pub language: crate::ast::FunctionLanguage,
     /// The declared return type (persisted; a NusaScript call types to it and coerces its `RETURN`).
@@ -1323,11 +1360,11 @@ pub struct CreateFunctionPlan {
     pub body: String,
 }
 
-/// `DROP FUNCTION [IF EXISTS] name`.
+/// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropFunctionPlan {
-    /// Function name.
-    pub name: String,
+    /// The functions to drop, in order.
+    pub routines: Vec<RoutineTarget>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }

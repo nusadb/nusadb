@@ -233,6 +233,43 @@ pub(super) fn require_schema_create(catalog: &dyn Catalog, schema: &str) -> Resu
     )))
 }
 
+/// Calling the routine `name` of `schema` needs `USAGE` on the schema (the default schema has it for
+/// every role) and `EXECUTE` on the routine, which every role holds until it is revoked from
+/// `PUBLIC`. A superuser, and the owner of the schema or of the routine, need neither.
+///
+/// # Errors
+/// [`Error::PermissionDenied`] when the session may not call it.
+pub(super) fn require_routine_execute(
+    catalog: &dyn Catalog,
+    kind: ObjectKind,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    if catalog.is_superuser() {
+        return Ok(());
+    }
+    if schema != nusadb_core::PUBLIC_SCHEMA
+        && !catalog.owns_object(ObjectKind::Schema, schema)?
+        && !catalog.has_privilege(ObjectKind::Schema, schema, Privilege::Usage)?
+    {
+        return Err(Error::PermissionDenied(format!(
+            "permission denied for schema {schema}"
+        )));
+    }
+    let key = crate::executor::routine_key(schema, name);
+    if catalog.owns_object(kind, &key)? || catalog.has_privilege(kind, &key, Privilege::Execute)? {
+        return Ok(());
+    }
+    let what = if kind == ObjectKind::Procedure {
+        "procedure"
+    } else {
+        "function"
+    };
+    Err(Error::PermissionDenied(format!(
+        "permission denied for {what} {name}"
+    )))
+}
+
 /// Emptying the whole database (`DROP DATABASE`) is a cluster-level operation with no finer
 /// ownership model yet, so it is restricted to a superuser — fail-closed until a database-owner
 /// model exists.
@@ -359,7 +396,50 @@ fn resolve_targets(
         ast::GrantTargets::AllSequencesInSchemas(schemas) => {
             GrantTargetsPlan::AllSequencesInSchemas(schemas)
         },
+        ast::GrantTargets::Routines(kind, routines) => {
+            let mut out = Vec::with_capacity(routines.len());
+            for routine in routines {
+                out.push(ast::GrantObject {
+                    kind,
+                    name: routine_grant_key(catalog, kind, &routine)?,
+                });
+            }
+            GrantTargetsPlan::Objects(out)
+        },
     })
+}
+
+/// The key of the routine a `GRANT` / `REVOKE ... ON FUNCTION | PROCEDURE` names: resolved
+/// through the search path when unqualified, and refused (`42883`) when there is no such routine.
+fn routine_grant_key(
+    catalog: &dyn Catalog,
+    kind: ObjectKind,
+    routine: &ast::RoutineRef,
+) -> Result<String, Error> {
+    let schema = if kind == ObjectKind::Procedure {
+        catalog
+            .lookup_procedure(routine.schema.as_deref(), &routine.name)?
+            .map(|found| found.schema)
+    } else {
+        match &routine.schema {
+            Some(schema) => catalog
+                .lookup_function_in(schema, &routine.name)?
+                .map(|f| f.schema),
+            None => catalog.lookup_function(&routine.name)?.map(|f| f.schema),
+        }
+    };
+    let Some(schema) = schema else {
+        let name = routine.schema.as_ref().map_or_else(
+            || routine.name.clone(),
+            |schema| format!("{schema}.{}", routine.name),
+        );
+        return Err(if kind == ObjectKind::Procedure {
+            Error::ProcedureNotFound { name }
+        } else {
+            Error::FunctionNotFound { name }
+        });
+    };
+    Ok(crate::executor::routine_key(&schema, &routine.name))
 }
 
 /// Reject a privilege that is meaningless on the object it was named against — `GRANT CONNECT ON

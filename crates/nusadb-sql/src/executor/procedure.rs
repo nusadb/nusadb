@@ -7,145 +7,323 @@
 //! each statement in sequence, re-entrantly, in the caller's transaction. A thread-local depth guard
 //! bounds (possibly mutual) recursive calls.
 //!
+//! A procedure lives in a schema, `(schema, name)` unique; an unqualified `CALL` resolves through
+//! the `search_path`.
+//!
 //! A NusaScript (`BEGIN … END`) body may also reference the `IN` parameters by name (the names are
 //! stored in the catalog and seeded into the interpreter's variable environment), so `FOR i IN lo TO
 //! hi` works as well as the positional `$1`..`$n`. A plain linear-SQL body keeps positional binding.
 #![allow(clippy::wildcard_imports)]
 
 use super::*;
-use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan};
+use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutineParam};
 
 /// Engine-scoped system catalog of procedure definitions:
-/// `(name, in_param_count, out_params, param_names, body)` text columns. `out_params` and
-/// `param_names` are comma-separated lists of `OUT` / `IN` parameter names. Rows written before
-/// `param_names` existed have four columns and load with no `IN` names (positional `$n` only).
+/// `(name, in_param_count, out_params, param_names, body, schema, params)` text columns.
+/// `out_params` and `param_names` are comma-separated lists of the output (`OUT`, `INOUT`) and input
+/// (`IN`, `INOUT`) parameter names; `params` lists every parameter in order with its mode and type
+/// (see [`encode_params`]). Rows written before `schema` and `params` existed have five columns (a
+/// procedure of the default schema whose input parameters come first, untyped), and rows written
+/// before `param_names` existed have four (no input names, positional `$n` only).
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const PROCEDURE_CATALOG: &str = "nusadb_procedures";
 
-/// The current five-text-column schema of [`PROCEDURE_CATALOG`]:
-/// `(name, in_param_count, out_params, param_names, body)`.
-const PROCEDURE_CATALOG_SCHEMA: [ColumnType; 5] = [
-    ColumnType::Text,
-    ColumnType::Text,
-    ColumnType::Text,
-    ColumnType::Text,
-    ColumnType::Text,
-];
+/// The current seven-text-column schema of [`PROCEDURE_CATALOG`].
+const PROCEDURE_CATALOG_SCHEMA: [ColumnType; 7] = [ColumnType::Text; 7];
+
+/// The five-column schema `(name, in_param_count, out_params, param_names, body)` of rows written
+/// before `schema` and `params` were added.
+const PROCEDURE_CATALOG_SCHEMA_V5: [ColumnType; 5] = [ColumnType::Text; 5];
 
 /// The legacy four-column schema (`name, in_param_count, out_params, body`) of rows written before
 /// the `param_names` column was added — still readable, with no `IN` parameter names.
-const PROCEDURE_CATALOG_SCHEMA_V4: [ColumnType; 4] = [
-    ColumnType::Text,
-    ColumnType::Text,
-    ColumnType::Text,
-    ColumnType::Text,
-];
+const PROCEDURE_CATALOG_SCHEMA_V4: [ColumnType; 4] = [ColumnType::Text; 4];
 
-/// `CREATE [OR REPLACE] PROCEDURE ...`: persist the definition. Without `OR REPLACE`, a
-/// same-named procedure is an error.
+/// Encode every parameter for the catalog: per parameter its mode (`i` for `IN`, `o` for `OUT`,
+/// `b` for `INOUT`), then its name and its type name, each written as its byte length, a colon, and
+/// the text.
+fn encode_params(params: &[RoutineParam]) -> String {
+    let mut out = String::new();
+    for p in params {
+        out.push(match p.mode {
+            ast::ParamMode::In => 'i',
+            ast::ParamMode::Out => 'o',
+            ast::ParamMode::InOut => 'b',
+        });
+        for part in [p.name.clone(), super::ddl::type_name(p.ty)] {
+            out.push_str(&part.len().to_string());
+            out.push(':');
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+/// Decode [`encode_params`]; `None` for text it did not write.
+fn decode_params(text: &str) -> Option<Vec<StoredParam>> {
+    fn part(rest: &mut &str) -> Option<String> {
+        let (len, tail) = rest.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        let value = tail.get(..len)?;
+        *rest = tail.get(len..)?;
+        Some(value.to_owned())
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(mode) = rest.chars().next() {
+        rest = rest.get(1..)?;
+        let mode = match mode {
+            'i' => ast::ParamMode::In,
+            'o' => ast::ParamMode::Out,
+            'b' => ast::ParamMode::InOut,
+            _ => return None,
+        };
+        let name = part(&mut rest)?;
+        let ty = crate::parser::parse_column_type(&part(&mut rest)?).ok();
+        out.push(StoredParam { name, ty, mode });
+    }
+    Some(out)
+}
+
+/// One parameter of a stored procedure; the type is `None` when the row predates types.
+#[derive(Debug, Clone)]
+pub(super) struct StoredParam {
+    pub(super) name: String,
+    pub(super) ty: Option<ColumnType>,
+    pub(super) mode: ast::ParamMode,
+}
+
+/// `CREATE [OR REPLACE] PROCEDURE ...`: persist the definition in its schema. Without `OR
+/// REPLACE`, a procedure of the same name in that schema is an error.
 pub(super) fn run_create_procedure(
     plan: &CreateProcedurePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    let replacing = procedure_exists(engine, txn, &plan.name)?;
+    if !super::function::schema_exists(engine, &plan.schema)? {
+        return Err(Error::SchemaNotFound {
+            name: plan.schema.clone(),
+        });
+    }
+    let key = super::function::routine_key(&plan.schema, &plan.name);
+    let replacing = load_procedure(engine, txn, &plan.schema, &plan.name)?.is_some();
     if replacing {
         if !plan.or_replace {
-            return Err(Error::ProcedureExists {
-                name: plan.name.clone(),
-            });
+            return Err(Error::ProcedureExists { name: key });
         }
-        super::ownership::require(
-            engine,
-            txn,
-            ast::ObjectKind::Procedure,
-            &plan.name,
-            "replace",
-        )?;
+        super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &key, "replace")?;
     }
     let cat = ensure_procedure_catalog(engine, txn)?;
-    delete_procedure_row(engine, txn, &plan.name)?;
+    delete_procedure_row(engine, txn, &plan.schema, &plan.name)?;
     let row = [
         ast::Value::Text(plan.name.clone()),
         ast::Value::Text(plan.param_count.to_string()),
         ast::Value::Text(plan.out_params.join(",")),
         ast::Value::Text(super::function::encode_param_names(&plan.param_names)),
         ast::Value::Text(plan.body.clone()),
+        ast::Value::Text(plan.schema.clone()),
+        ast::Value::Text(encode_params(&plan.params)),
     ];
     engine.insert(txn, cat, &row::encode(&row, &PROCEDURE_CATALOG_SCHEMA)?)?;
     if !replacing {
-        super::ownership::record(engine, txn, ast::ObjectKind::Procedure, &plan.name)?;
+        super::ownership::record(engine, txn, ast::ObjectKind::Procedure, &key)?;
     }
     Ok(ExecutionResult::ProcedureCreated)
 }
 
-/// `DROP PROCEDURE [IF EXISTS] name`.
+/// `DROP PROCEDURE [IF EXISTS] name [(types)] [, ...]`.
 pub(super) fn run_drop_procedure(
     plan: &DropProcedurePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    if procedure_exists(engine, txn, &plan.name)? {
-        super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &plan.name, "drop")?;
-    }
-    let removed = delete_procedure_row(engine, txn, &plan.name)?;
-    super::comment::forget(engine, txn, &super::comment::procedure_key(&plan.name))?;
-    if removed {
-        super::ownership::forget(engine, txn, ast::ObjectKind::Procedure, &plan.name)?;
-    }
-    if !removed && !plan.if_exists {
-        return Err(Error::ProcedureNotFound {
-            name: plan.name.clone(),
-        });
-    }
-    if !removed {
-        crate::notice::skipped_missing(&format!("procedure {}()", plan.name));
+    for target in &plan.routines {
+        let found = match (&target.schema, &target.written_schema) {
+            (Some(schema), _) => load_procedure(engine, txn, schema, &target.name)?,
+            (None, Some(_)) => None,
+            (None, None) => resolve_procedure(engine, txn, &target.name)?,
+        };
+        let Some(found) = found.filter(|p| {
+            super::function::arg_types_match(target.arg_types.as_deref(), &p.input_types())
+        }) else {
+            if let Some(schema) = &target.written_schema
+                && !super::function::schema_exists(engine, schema)?
+            {
+                if plan.if_exists {
+                    crate::notice::skipped_missing(&format!("schema \"{schema}\""));
+                    continue;
+                }
+                return Err(Error::SchemaNotFound {
+                    name: schema.clone(),
+                });
+            }
+            let display = super::function::routine_display(target);
+            if plan.if_exists {
+                crate::notice::skipped_missing(&format!("procedure {display}"));
+                continue;
+            }
+            return Err(Error::ProcedureNotFound { name: display });
+        };
+        let key = super::function::routine_key(&found.schema, &found.name);
+        super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &key, "drop")?;
+        delete_procedure_row(engine, txn, &found.schema, &found.name)?;
+        super::comment::forget(engine, txn, &super::comment::procedure_key(&key))?;
+        super::ownership::forget(engine, txn, ast::ObjectKind::Procedure, &key)?;
     }
     Ok(ExecutionResult::ProcedureDropped)
 }
 
-/// `CALL name(args)`: bind the arguments to the body's `$1..$n` and run each statement in
-/// sequence in the caller's transaction, once the stack check lets it.
+/// `CALL name(args)`: an argument for every parameter, `NULL` (or any value) for an `OUT` one.
+/// The input arguments (`IN`, `INOUT`) bind the body's parameters, by name and as `$1..$n`, and the
+/// body runs in the caller's transaction, once the stack check lets it. The output parameters
+/// (`OUT`, `INOUT`) come back as one row named after them: a NusaScript body's final values of
+/// them, a SQL body's first row of its last statement.
 pub(super) fn run_call(
     plan: &CallPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     crate::stack::check()?;
-    let Some(proc) = load_procedure(engine, txn, &plan.name)? else {
+    let found = match &plan.schema {
+        Some(schema) => load_procedure(engine, txn, schema, &plan.name)?,
+        None => resolve_procedure(engine, txn, &plan.name)?,
+    };
+    let Some(proc) = found else {
+        if let Some(schema) = &plan.schema
+            && !super::function::schema_exists(engine, schema)?
+        {
+            return Err(Error::SchemaNotFound {
+                name: schema.clone(),
+            });
+        }
         return Err(Error::ProcedureNotFound {
             name: plan.name.clone(),
         });
     };
-    if plan.args.len() != proc.param_count {
+    if plan.args.len() != proc.params.len() {
         return Err(Error::ProcedureArgCount {
             name: plan.name.clone(),
-            expected: proc.param_count,
+            expected: proc.params.len(),
             found: plan.args.len(),
         });
     }
-    if crate::parser::is_script(&proc.body) {
-        // A NusaScript `BEGIN ... END` body: run the interpreter, then read back the OUT
+    let mut inputs = Vec::with_capacity(proc.param_count);
+    let mut input_names = Vec::with_capacity(proc.param_count);
+    for (param, arg) in proc.params.iter().zip(&plan.args) {
+        if param.mode.is_input() {
+            inputs.push(match param.ty {
+                Some(ty) => super::eval::cast_value(arg.clone(), unconstrained(ty))?,
+                None => arg.clone(),
+            });
+            input_names.push(param.name.clone());
+        }
+    }
+    let outputs: Vec<&StoredParam> = proc.params.iter().filter(|p| p.mode.is_output()).collect();
+    let values = if crate::parser::is_script(&proc.body) {
+        // A NusaScript `BEGIN ... END` body: run the interpreter, then read back the output
         // parameters' final values from the variable environment.
         let block = crate::parser::parse_script(&proc.body)?;
-        let env = super::script::run_block(&block, &plan.args, &proc.param_names, engine, txn)?;
-        let values: Vec<ast::Value> = proc
-            .out_params
+        let env = super::script::run_block(&block, &inputs, &input_names, engine, txn)?;
+        outputs
             .iter()
-            .map(|name| env.get(name).cloned().unwrap_or(ast::Value::Null))
-            .collect();
-        Ok(call_result(proc.out_params, values))
+            .map(|p| env.get(&p.name).cloned().unwrap_or(ast::Value::Null))
+            .collect()
     } else {
-        // A plain sequence of SQL statements: bind `$n` and run each in order. A linear body has no
-        // variables, so OUT parameters come back NULL.
+        // A plain sequence of SQL statements: bind the parameters and run each in order.
+        let mut last = None;
         for stmt in crate::parser::parse_statements(&proc.body)? {
-            let bound = crate::params::substitute_values(stmt, &plan.args)?;
-            let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
-            super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
+            let logical = analyze_body_statement(&stmt, &inputs, &input_names, engine, txn)?;
+            last = Some(super::dispatch_routine_statement(
+                crate::plan(logical),
+                engine,
+                txn,
+            )?);
         }
-        let values = vec![ast::Value::Null; proc.out_params.len()];
-        Ok(call_result(proc.out_params, values))
+        if outputs.is_empty() {
+            Vec::new()
+        } else {
+            last_row(last, outputs.len())?
+        }
+    };
+    let mut columns = Vec::with_capacity(outputs.len());
+    let mut row = Vec::with_capacity(outputs.len());
+    for (param, value) in outputs.iter().zip(values) {
+        columns.push(param.name.clone());
+        row.push(match param.ty {
+            Some(ty) => super::eval::cast_value(value, unconstrained(ty))?,
+            None => value,
+        });
     }
+    Ok(call_result(columns, row))
+}
+
+/// `ty` without the length, precision or scale it is declared with: a parameter's value keeps its
+/// own, as the reference does.
+const fn unconstrained(ty: ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Numeric { .. } => ColumnType::Numeric {
+            precision: 0,
+            scale: 0,
+        },
+        ColumnType::VarChar(_) | ColumnType::Char(_) => ColumnType::Text,
+        ColumnType::Bit(_) | ColumnType::VarBit(_) => ColumnType::VarBit(None),
+        other => other,
+    }
+}
+
+/// Analyze one statement of a SQL procedure body with its input parameters bound: `$n`
+/// positionally, and an identifier naming a parameter once it is not a column the statement can
+/// read (a column of that name wins).
+fn analyze_body_statement(
+    stmt: &ast::Statement,
+    inputs: &[ast::Value],
+    names: &[String],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<crate::planner::LogicalPlan, Error> {
+    let mut bound: Vec<(String, usize)> = Vec::new();
+    loop {
+        let substituted = crate::params::substitute_named_values(stmt.clone(), inputs, &bound)?;
+        match crate::analyze(substituted, &ExecCatalog::new(engine, txn)) {
+            Err(Error::ColumnNotFound { column, .. } | Error::UndefinedColumn(column))
+                if !bound.iter().any(|(name, _)| *name == column) =>
+            {
+                let Some(index) = names.iter().position(|name| *name == column) else {
+                    return Err(Error::UndefinedColumn(column));
+                };
+                bound.push((column, index));
+            },
+            outcome => return outcome,
+        }
+    }
+}
+
+/// The output values of a SQL procedure body: the first row of its last statement.
+fn last_row(last: Option<ExecutionResult>, outputs: usize) -> Result<Vec<ast::Value>, Error> {
+    let Some(ExecutionResult::Rows { rows, .. }) = last else {
+        return Err(Error::Coded {
+            message: "the last statement of a procedure with output parameters must return a row"
+                .to_owned(),
+            sqlstate: "42P13",
+        });
+    };
+    let Some(row) = rows.into_iter().next() else {
+        return Err(Error::Coded {
+            message: "procedure returned null record".to_owned(),
+            sqlstate: "XX000",
+        });
+    };
+    if row.len() != outputs {
+        return Err(Error::Coded {
+            message: format!(
+                "the last statement of the procedure returns {} column(s), but it has {outputs} \
+                 output parameter(s)",
+                row.len()
+            ),
+            sqlstate: "42P13",
+        });
+    }
+    Ok(row)
 }
 
 /// Run an anonymous `DO` block: the same body grammar as a procedure, executed once with no
@@ -191,14 +369,22 @@ fn ensure_procedure_catalog(
     if let Some(schema) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? {
         return Ok(schema.id);
     }
-    let columns = ["name", "param_count", "out_params", "param_names", "body"]
-        .into_iter()
-        .map(|name| ColumnDef {
-            name: name.to_owned(),
-            ty: ColumnType::Text,
-            nullable: false,
-        })
-        .collect();
+    let columns = [
+        "name",
+        "param_count",
+        "out_params",
+        "param_names",
+        "body",
+        "schema",
+        "params",
+    ]
+    .into_iter()
+    .map(|name| ColumnDef {
+        name: name.to_owned(),
+        ty: ColumnType::Text,
+        nullable: false,
+    })
+    .collect();
     let def = TableDef {
         schema: "public".to_owned(),
         name: PROCEDURE_CATALOG.to_owned(),
@@ -208,17 +394,49 @@ fn ensure_procedure_catalog(
 }
 
 /// A decoded procedure-catalog row.
-struct DecodedProc {
-    name: String,
-    param_count: usize,
-    out_params: Vec<String>,
-    param_names: Vec<String>,
-    body: String,
+pub(super) struct DecodedProc {
+    pub(super) schema: String,
+    pub(super) name: String,
+    /// The number of input parameters (`IN`, `INOUT`), which the body's `$1..$n` bind.
+    pub(super) param_count: usize,
+    pub(super) out_params: Vec<String>,
+    /// Every parameter in order; for a row that predates the column, the input parameters
+    /// (untyped) followed by the `OUT` ones.
+    pub(super) params: Vec<StoredParam>,
+    pub(super) body: String,
 }
 
-/// Decode one procedure-catalog row, accepting the current five-column shape
-/// `(name, in_param_count, out_params, param_names, body)` and the legacy four-column shape written
-/// before `param_names` existed (which loads with no `IN` names, positional `$n` only).
+impl DecodedProc {
+    /// The recorded types of the input parameters, in order (`None` where none was recorded).
+    fn input_types(&self) -> Vec<Option<ColumnType>> {
+        self.params
+            .iter()
+            .filter(|p| p.mode.is_input())
+            .map(|p| p.ty)
+            .collect()
+    }
+}
+
+/// The parameters of a row that predates the `params` column: its `IN` parameters, then its `OUT`
+/// ones, none of them typed.
+fn legacy_params(count: usize, names: &[String], outs: &[String]) -> Vec<StoredParam> {
+    let mut params: Vec<StoredParam> = (0..count)
+        .map(|i| StoredParam {
+            name: names.get(i).cloned().unwrap_or_default(),
+            ty: None,
+            mode: ast::ParamMode::In,
+        })
+        .collect();
+    params.extend(outs.iter().map(|name| StoredParam {
+        name: name.clone(),
+        ty: None,
+        mode: ast::ParamMode::Out,
+    }));
+    params
+}
+
+/// Decode one procedure-catalog row, accepting the current seven-column shape and the five- and
+/// four-column shapes written before it.
 fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
     if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA)
         && let [
@@ -227,13 +445,42 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             ast::Value::Text(outs),
             ast::Value::Text(names),
             ast::Value::Text(body),
+            ast::Value::Text(schema),
+            ast::Value::Text(params),
         ] = row.as_slice()
     {
+        let param_count = count.parse::<usize>().unwrap_or(0);
+        let out_params = super::function::decode_param_names(outs);
+        let param_names = super::function::decode_param_names(names);
+        let params = decode_params(params)
+            .unwrap_or_else(|| legacy_params(param_count, &param_names, &out_params));
         return Ok(DecodedProc {
+            schema: schema.clone(),
             name: name.clone(),
-            param_count: count.parse::<usize>().unwrap_or(0),
-            out_params: super::function::decode_param_names(outs),
-            param_names: super::function::decode_param_names(names),
+            param_count,
+            out_params,
+            params,
+            body: body.clone(),
+        });
+    }
+    if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V5)
+        && let [
+            ast::Value::Text(name),
+            ast::Value::Text(count),
+            ast::Value::Text(outs),
+            ast::Value::Text(names),
+            ast::Value::Text(body),
+        ] = row.as_slice()
+    {
+        let param_count = count.parse::<usize>().unwrap_or(0);
+        let out_params = super::function::decode_param_names(outs);
+        let param_names = super::function::decode_param_names(names);
+        return Ok(DecodedProc {
+            schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+            name: name.clone(),
+            params: legacy_params(param_count, &param_names, &out_params),
+            param_count,
+            out_params,
             body: body.clone(),
         });
     }
@@ -245,11 +492,14 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
         ast::Value::Text(body),
     ] = row.as_slice()
     {
+        let param_count = count.parse::<usize>().unwrap_or(0);
+        let out_params = super::function::decode_param_names(outs);
         return Ok(DecodedProc {
+            schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
             name: name.clone(),
-            param_count: count.parse::<usize>().unwrap_or(0),
-            out_params: super::function::decode_param_names(outs),
-            param_names: Vec::new(),
+            params: legacy_params(param_count, &[], &out_params),
+            param_count,
+            out_params,
             body: body.clone(),
         });
     }
@@ -258,70 +508,129 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
     ))
 }
 
-/// Every procedure's `(name, body)` — for `information_schema.routines`. Empty when the catalog
-/// does not exist yet.
+/// Every procedure, decoded, for `information_schema.routines`. Empty when the catalog does not
+/// exist yet.
 pub(super) fn all_procedures(
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<DecodedProc>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
-        let proc = decode_procedure_row(&bytes)?;
-        out.push((proc.name, proc.body));
+        out.push(decode_procedure_row(&bytes)?);
     }
     Ok(out)
 }
 
-/// The `(IN, OUT)` parameter counts of procedure `name`, or `None` when there is no such procedure.
+/// The `(IN, OUT)` parameter counts of procedure `key` (a routine key), or `None` when there is
+/// no such procedure.
 pub(super) fn procedure_arity(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    name: &str,
+    key: &str,
 ) -> Result<Option<(usize, usize)>, Error> {
-    Ok(load_procedure(engine, txn, name)?.map(|p| (p.param_count, p.out_params.len())))
+    let (schema, name) = super::function::split_routine_key(key);
+    Ok(load_procedure(engine, txn, schema, name)?.map(|p| (p.param_count, p.out_params.len())))
 }
 
-/// Whether a procedure named `name` exists.
+/// Whether a procedure with routine key `key` exists.
 pub(super) fn procedure_exists(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    name: &str,
+    key: &str,
 ) -> Result<bool, Error> {
-    Ok(load_procedure(engine, txn, name)?.is_some())
+    let (schema, name) = super::function::split_routine_key(key);
+    Ok(load_procedure(engine, txn, schema, name)?.is_some())
 }
 
-/// Fetch the named procedure's decoded definition, or `None`.
-fn load_procedure(
+/// The procedure `name` resolves to: the one of `schema` when given, else the one of the first
+/// schema of `search_path` holding a procedure of the name.
+///
+/// # Errors
+/// Propagates storage/decode errors.
+pub fn lookup_procedure_def(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: Option<&str>,
+    search_path: &[String],
+    name: &str,
+) -> Result<Option<crate::analyzer::ProcedureDef>, Error> {
+    let found = if let Some(schema) = schema {
+        load_procedure(engine, txn, schema, name)?
+    } else {
+        let mut best: Option<(usize, DecodedProc)> = None;
+        for proc in all_procedures(engine, txn)? {
+            if proc.name != name {
+                continue;
+            }
+            if let Some(rank) = search_path.iter().position(|s| *s == proc.schema)
+                && best.as_ref().is_none_or(|(r, _)| rank < *r)
+            {
+                best = Some((rank, proc));
+            }
+        }
+        best.map(|(_, proc)| proc)
+    };
+    Ok(found.map(|proc| crate::analyzer::ProcedureDef {
+        schema: proc.schema,
+        params: proc
+            .params
+            .into_iter()
+            .map(|p| (p.name, p.mode, p.ty))
+            .collect(),
+    }))
+}
+
+/// The procedure `name` resolves to through the session's search path, for a statement whose
+/// analysis left it unresolved.
+fn resolve_procedure(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
 ) -> Result<Option<DecodedProc>, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+    let Some(found) = lookup_procedure_def(
+        engine,
+        txn,
+        None,
+        &super::function::session_routine_path(),
+        name,
+    )?
+    else {
         return Ok(None);
     };
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((_, bytes)) = scan.try_next()? {
-        let proc = decode_procedure_row(&bytes)?;
-        if proc.name == name {
-            return Ok(Some(proc));
-        }
-    }
-    Ok(None)
+    load_procedure(engine, txn, &found.schema, name)
 }
 
-/// Remove the named procedure's row, returning whether one was deleted.
-fn delete_procedure_row(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<bool, Error> {
+/// Fetch the procedure `name` of `schema`, decoded, or `None`.
+pub(super) fn load_procedure(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<Option<DecodedProc>, Error> {
+    Ok(all_procedures(engine, txn)?
+        .into_iter()
+        .find(|p| p.schema == schema && p.name == name))
+}
+
+/// Remove the procedure `name` of `schema`, returning whether one was deleted.
+pub(super) fn delete_procedure_row(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
         return Ok(false);
     };
     let mut victims = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        if decode_procedure_row(&bytes)?.name == name {
+        let p = decode_procedure_row(&bytes)?;
+        if p.schema == schema && p.name == name {
             victims.push(tid);
         }
     }
@@ -330,4 +639,96 @@ fn delete_procedure_row(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> R
         engine.delete(txn, cat.id, tid)?;
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> ast::Value {
+        ast::Value::Text(s.to_owned())
+    }
+
+    /// A row written by an earlier release decodes as a procedure of the default schema whose `IN`
+    /// parameters come first, untyped, then its `OUT` ones; a current row keeps its schema and
+    /// every parameter's mode and type.
+    #[test]
+    fn rows_of_every_shape_decode() {
+        let four = row::encode(
+            &[text("p4"), text("1"), text("r"), text("SELECT $1")],
+            &PROCEDURE_CATALOG_SCHEMA_V4,
+        )
+        .expect("encode four-column row");
+        let d = decode_procedure_row(&four).expect("decode four-column row");
+        assert_eq!((d.schema.as_str(), d.name.as_str()), ("public", "p4"));
+        let modes: Vec<ast::ParamMode> = d.params.iter().map(|p| p.mode).collect();
+        assert_eq!(modes, vec![ast::ParamMode::In, ast::ParamMode::Out]);
+        assert_eq!(d.params[1].name, "r");
+
+        let five = row::encode(
+            &[
+                text("p5"),
+                text("2"),
+                text(""),
+                text("a,b"),
+                text("SELECT a"),
+            ],
+            &PROCEDURE_CATALOG_SCHEMA_V5,
+        )
+        .expect("encode five-column row");
+        let d = decode_procedure_row(&five).expect("decode five-column row");
+        assert_eq!(d.schema, "public");
+        let names: Vec<&str> = d.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert!(d.params.iter().all(|p| p.ty.is_none()));
+
+        let params = [
+            RoutineParam {
+                name: "a".to_owned(),
+                ty: ColumnType::Int,
+                mode: ast::ParamMode::In,
+            },
+            RoutineParam {
+                name: "b".to_owned(),
+                ty: ColumnType::Numeric {
+                    precision: 10,
+                    scale: 2,
+                },
+                mode: ast::ParamMode::InOut,
+            },
+            RoutineParam {
+                name: "c".to_owned(),
+                ty: ColumnType::Text,
+                mode: ast::ParamMode::Out,
+            },
+        ];
+        let seven = row::encode(
+            &[
+                text("p7"),
+                text("2"),
+                text("b,c"),
+                text("a,b"),
+                text("SELECT a, b"),
+                text("app"),
+                text(&encode_params(&params)),
+            ],
+            &PROCEDURE_CATALOG_SCHEMA,
+        )
+        .expect("encode seven-column row");
+        let d = decode_procedure_row(&seven).expect("decode seven-column row");
+        assert_eq!((d.schema.as_str(), d.param_count), ("app", 2));
+        let decoded: Vec<(String, Option<ColumnType>, ast::ParamMode)> = d
+            .params
+            .into_iter()
+            .map(|p| (p.name, p.ty, p.mode))
+            .collect();
+        let expected: Vec<(String, Option<ColumnType>, ast::ParamMode)> = params
+            .into_iter()
+            .map(|p| (p.name, Some(p.ty), p.mode))
+            .collect();
+        assert_eq!(decoded, expected);
+        // A release that predates the two columns reads the first five of a current row.
+        let d = row::decode(&seven, &PROCEDURE_CATALOG_SCHEMA_V5).expect("read as five");
+        assert_eq!(d.len(), 5);
+    }
 }

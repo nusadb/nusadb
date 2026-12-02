@@ -261,8 +261,9 @@ fn out_parameters_are_returned_from_call() {
          END
          $$",
     );
-    // CALL supplies arguments for the IN parameters only; OUT values come back as a one-row result.
-    match run(&engine, "CALL compute(4)") {
+    // CALL supplies an argument for every parameter, NULL for an OUT one; the OUT values come back
+    // as a one-row result.
+    match run(&engine, "CALL compute(4, NULL, NULL)") {
         ExecutionResult::Rows { columns, rows, .. } => {
             assert_eq!(columns, vec!["result".to_owned(), "label".to_owned()]);
             assert_eq!(
@@ -272,12 +273,12 @@ fn out_parameters_are_returned_from_call() {
         },
         other => panic!("expected OUT rows, got {other:?}"),
     }
-    // Arity is checked against the IN parameter count (one), not the total.
+    // Arity is checked against every parameter (three), OUT ones included.
     assert!(matches!(
-        run_try(&engine, "CALL compute(1, 2)"),
+        run_try(&engine, "CALL compute(1)"),
         Err(Error::ProcedureArgCount {
-            expected: 1,
-            found: 2,
+            expected: 3,
+            found: 1,
             ..
         })
     ));

@@ -52,8 +52,8 @@ pub mod vectorized;
 pub mod xml;
 
 pub use analyzer::{
-    Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, PruneConstraint, PruneOp,
-    SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
+    Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, ProcedureDef, PruneConstraint,
+    PruneOp, SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
 };
 pub use batch::{
     Array, ArrayRef, BinaryArray, BooleanArray, DateArray, DecimalArray, Field, Float64Array,
@@ -78,14 +78,15 @@ pub use executor::{
     execute_in_txn_as_streaming_with_settings, execute_in_txn_as_with_settings, held_by_statements,
     inheritance_any, inheritance_descendants, inheritance_partition_fingerprint, is_cursor_plan,
     is_prepare_plan, lookup_composite, lookup_composite_column, lookup_enum, lookup_enum_column,
-    lookup_function_definition, lookup_policies_for, lookup_policy_bindings, lookup_view_bindings,
-    lookup_view_check_option, lookup_view_columns, lookup_view_definition, maintenance_work_mem,
-    note_legacy_char_indexes, note_legacy_sequences, note_legacy_sequences_among,
-    orphaned_schema_objects, parse_work_mem, partition_key_columns, partitions_to_prune,
-    pin_statement_timezone, pin_transaction_start, purge_dead_temporary_schemas,
-    purge_schema_catalogs, reindex_each_table, reindex_in_block, release_advisory_locks,
-    repair_misfiled_column_defaults, reserved_prefix_schemas, resolve_copy_table,
-    rls_table_enabled, sequence_filed_in, sequence_in, session_inheritance_descendants,
+    lookup_function_definition, lookup_function_definition_in, lookup_policies_for,
+    lookup_policy_bindings, lookup_procedure_def, lookup_view_bindings, lookup_view_check_option,
+    lookup_view_columns, lookup_view_definition, maintenance_work_mem, note_legacy_char_indexes,
+    note_legacy_sequences, note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem,
+    partition_key_columns, partitions_to_prune, pin_statement_timezone, pin_transaction_start,
+    purge_dead_temporary_schemas, purge_schema_catalogs, reindex_each_table, reindex_in_block,
+    release_advisory_locks, repair_misfiled_column_defaults, reserved_prefix_schemas,
+    resolve_copy_table, resolve_function_definition, rls_table_enabled, routine_key,
+    routine_search_path, sequence_filed_in, sequence_in, session_inheritance_descendants,
     session_temp_schema_name, set_maintenance_work_mem, set_max_value_bytes, set_memory_shares,
     set_spill_config, set_spill_encryption, set_spill_limit, set_stages_share, set_work_mem,
     settle_incremental_views, settle_materialized_views, settle_unowned_sequences,

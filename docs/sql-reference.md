@@ -2202,7 +2202,32 @@ SELECT with_tax(100), greet('ana'), fact(5);
 --    111.00 | hello, ana |  120
 
 DROP FUNCTION greet;          -- by name, without a parameter list
+DROP FUNCTION IF EXISTS with_tax(NUMERIC), fact(INT);   -- with the parameter types, a list
 ```
+
+A function or procedure lives in a schema: `CREATE FUNCTION app.f() ...` makes it there, an
+unqualified name makes it in the current schema (the first of `search_path`), and creating one
+needs `CREATE` on the schema (`42501`). A call names it as `app.f()` / `CALL app.p()`, or
+unqualified, which takes the routine of the first schema of `search_path` that has one of the name
+(a temporary schema is never searched for a routine). Calling one needs `USAGE` on its schema
+(every role has it on `public`) and `EXECUTE` on the routine, which every role holds until it is
+revoked from `PUBLIC`:
+
+```sql
+REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.f() TO reporting;
+GRANT EXECUTE ON PROCEDURE app.p TO reporting;
+```
+
+A name holds one routine per schema: there is no overloading by parameter types, so `CREATE
+FUNCTION` of a name the schema already has a function of is refused (`42723`) unless it is
+`CREATE OR REPLACE`. Only the owner (or a superuser) replaces or drops a routine. `DROP FUNCTION` /
+`DROP PROCEDURE` take a list, each entry with or without its schema and its parameter types
+(`IF EXISTS`, `CASCADE`, `RESTRICT`); listed types must be the routine's input parameters' types,
+else the routine is not found (`42883`). `DROP SCHEMA` refuses a schema that holds routines
+(`2BP01`) and `CASCADE` drops them with it. A view, a materialized view, a row-level security
+policy and a trigger keep the function they named when they were made: a later `search_path`
+(another role's schema put in front, say) does not change which function they call.
 
 A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`. A
 function may call itself, directly or through other functions, triggers and views, as deep as the
@@ -2213,8 +2238,10 @@ one that calls itself, directly or through others, is refused with `54000`.
 ### Procedures and `CALL`
 
 A procedure body is a `$$ ... $$` block of statements. A plain sequence of SQL statements is fine;
-a body that starts with `BEGIN` is a NusaScript block with variables and control flow. Parameters
-are `$1..$n`. `CALL` runs the procedure inside the caller's transaction. `nusadb-cli` keeps
+a body that starts with `BEGIN` is a NusaScript block with variables and control flow. The input
+parameters (`IN`, the default, and `INOUT`) are available by name and as `$1..$n`, counting input
+parameters only; in a SQL statement a column of the same name wins over the parameter. `CALL` runs
+the procedure inside the caller's transaction. `nusadb-cli` keeps
 `$$ ... $$` bodies intact when splitting a batch, so these work from the shell and from any driver.
 
 ```sql
@@ -2272,6 +2299,27 @@ DROP PROCEDURE countdown;
 
 `CALL loud(-1)` on a body without a handler reports `P0001: raised exception: negative input` and
 the caller's statement fails.
+
+A parameter is `IN` (the default), `OUT` or `INOUT`. `CALL` passes an argument for every
+parameter, `NULL` (or any value) for an `OUT` one; a wrong count is `42883`. A procedure with
+output parameters (`OUT`, `INOUT`) returns them as one row, a column per parameter named after it:
+from a NusaScript body, their values when it ends; from a SQL body, the first row of its last
+statement, which must return rows (`42P13` at `CREATE PROCEDURE` otherwise; `XX000` "procedure
+returned null record" when it returns none). Over the extended protocol, `Describe` of a `CALL`
+portal reports that row.
+
+```sql
+CREATE PROCEDURE double_it(INOUT x INT) LANGUAGE SQL AS 'SELECT x * 2';
+CALL double_it(3);                 -- x = 6
+
+CREATE PROCEDURE stats(IN lo INT, OUT n INT, OUT total INT) LANGUAGE SQL AS $$
+  SELECT count(*), sum(v) FROM t WHERE v >= lo
+$$;
+CALL stats(10, NULL, NULL);        -- one row: n, total
+
+DROP PROCEDURE stats(INT);         -- the input parameters identify it
+```
+
 
 A routine body (a procedure, a `DO` block, a NusaScript function or a trigger function) runs in the
 transaction of the statement that invoked it, so it cannot end or nest that transaction: `COMMIT`,
@@ -2911,8 +2959,10 @@ columns are the ones `SELECT * FROM view LIMIT 0` describes. The `nusadb_*` cata
 `nusadb_roles (name, superuser, login, createdb, createrole, inherit)`,
 `nusadb_triggers (name, table, timing, events, for_each, when, action, enabled, schema)`,
 `nusadb_policies (table, name, command, roles, using, check, permissive, schema)`,
-`nusadb_procedures (name, param_count, out_params, body)`, `nusadb_functions (name, param_count,
-param_names, body, language, return_type)`, `nusadb_matviews (name, def, schema)` (`schema` is
+`nusadb_procedures (name, param_count, out_params, param_names, body, schema, params)` (`params`
+lists each parameter's mode, name and type), `nusadb_functions (name, param_count, param_names,
+body, language, return_type, schema, param_types)` (a catalog made by an earlier release keeps
+its columns, and its routines are in `public`), `nusadb_matviews (name, def, schema)` (`schema` is
 `public` for every materialized view, the schema they all live in),
 `nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
 `nusadb_rls (table, schema)`, `nusadb_role_members (role, member, admin)`,

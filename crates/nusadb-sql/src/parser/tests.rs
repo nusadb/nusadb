@@ -3702,7 +3702,9 @@ fn create_call_drop_procedure_parse() {
     else {
         panic!("expected DropProcedure");
     };
-    assert_eq!(dp.name, "add_pair");
+    assert_eq!(dp.routines.len(), 1);
+    assert_eq!(dp.routines[0].name, "add_pair");
+    assert_eq!(dp.routines[0].arg_types, None);
     assert!(dp.if_exists);
 
     // Rejections: non-SQL language, a DDL body statement, and a body referencing an undeclared param.
@@ -3721,9 +3723,10 @@ fn unknown_function_parses_as_function_call() {
     let ast::SelectItem::Expr { expr, .. } = &sel.projection[0] else {
         panic!("expected expr projection");
     };
-    let ast::Expr::FunctionCall { name, args } = expr else {
+    let ast::Expr::FunctionCall { schema, name, args } = expr else {
         panic!("expected FunctionCall, got {expr:?}");
     };
+    assert_eq!(*schema, None);
     assert_eq!(name, "my_udf");
     assert_eq!(args.len(), 2);
 

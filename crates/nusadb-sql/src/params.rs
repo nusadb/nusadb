@@ -135,6 +135,51 @@ pub fn substitute_values(
     Ok(stmt)
 }
 
+thread_local! {
+    /// The parameter names [`substitute_named_values`] binds, each with its index into the values;
+    /// empty outside it.
+    static NAMED: std::cell::RefCell<Vec<(String, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`substitute_values`] that also binds each unqualified identifier `names` lists to a value.
+///
+/// Each name binds to the value at its index: a routine body's reference to a parameter by name.
+/// Only the names given are bound, so a caller passes those that are not a column the statement
+/// reads (a column wins over a parameter of the same name).
+///
+/// # Errors
+/// As [`substitute_values`].
+pub fn substitute_named_values(
+    mut stmt: ast::Statement,
+    values: &[ast::Value],
+    names: &[(String, usize)],
+) -> Result<ast::Statement, Error> {
+    /// Clears the names again, also when substitution fails.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            NAMED.with(|named| named.borrow_mut().clear());
+        }
+    }
+    NAMED.with(|named| *named.borrow_mut() = names.to_vec());
+    let _clear = Clear;
+    let literals: Vec<ast::Expr> = values.iter().cloned().map(ast::Expr::Literal).collect();
+    substitute_stmt(&mut stmt, &literals)?;
+    Ok(stmt)
+}
+
+/// The value index an unqualified identifier binds to under [`substitute_named_values`].
+fn named_parameter(name: &str) -> Option<usize> {
+    NAMED.with(|named| {
+        let named = named.borrow();
+        named
+            .iter()
+            .find(|(bound, _)| bound == name)
+            .map(|(_, index)| *index)
+    })
+}
+
 /// Decode one wire-format parameter into a literal value (type inferred from the
 /// text). `None` is SQL `NULL`.
 fn decode_param(raw: Option<&[u8]>) -> Result<ast::Value, Error> {
@@ -866,7 +911,16 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             *expr = value;
             Ok(())
         },
-        ast::Expr::Literal(_) | ast::Expr::Column(_) | ast::Expr::QualifiedColumn { .. } => Ok(()),
+        ast::Expr::Column(name) => {
+            if let Some(index) = named_parameter(name) {
+                let value = params.get(index).cloned().ok_or_else(|| {
+                    Error::UndefinedParameter(format!("parameter \"{name}\" was not bound"))
+                })?;
+                *expr = value;
+            }
+            Ok(())
+        },
+        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } => Ok(()),
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             substitute_expr(left, params)?;
             substitute_expr(right, params)

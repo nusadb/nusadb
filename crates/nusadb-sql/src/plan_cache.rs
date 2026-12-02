@@ -294,6 +294,26 @@ impl Catalog for RecordingCatalog<'_> {
         Ok(func)
     }
 
+    fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        let func = self.inner.lookup_function_in(schema, name)?;
+        if func.is_some() {
+            self.saw_function.set(true);
+        }
+        Ok(func)
+    }
+
+    fn bound_function(&self, name: &str) -> Option<String> {
+        self.inner.bound_function(name)
+    }
+
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::ProcedureDef>, Error> {
+        self.inner.lookup_procedure(schema, name)
+    }
+
     fn any_inheritance(&self) -> Result<bool, Error> {
         // A query's shape can depend on the current inheritance/partition edges (which parent expands
         // to which descendants, which partitions prune), and those change without bumping any table's

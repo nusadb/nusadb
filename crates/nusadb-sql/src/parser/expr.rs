@@ -1183,6 +1183,12 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
         .last()
         .ok_or_else(|| Error::InvalidStatement("empty function name".to_owned()))?;
     let name = fold_part(name_ident)?;
+    // `schema.f(...)` names a routine in that schema; a built-in keeps its meaning whatever
+    // qualifier it is written with.
+    let qualifier = match function.name.0.as_slice() {
+        [schema, _] => Some(fold_part(schema)?),
+        _ => None,
+    };
 
     let mut arg_list = match function.args {
         sql::FunctionArguments::List(list) => list,
@@ -1360,7 +1366,11 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
         // — and to reject as an unknown function if no UDF is registered.
         _ => match scalar_func_by_name(&name) {
             Some(func) => Ok(ast::Expr::ScalarFunction { func, args }),
-            None => Ok(ast::Expr::FunctionCall { name, args }),
+            None => Ok(ast::Expr::FunctionCall {
+                schema: qualifier,
+                name,
+                args,
+            }),
         },
     }
 }

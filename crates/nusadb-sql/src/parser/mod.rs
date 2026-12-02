@@ -4438,10 +4438,10 @@ fn parse_trigger_action(parser: &mut Parser<'_>) -> Result<String, Error> {
         {
             return unsupported("EXECUTE in a trigger action must name a FUNCTION or PROCEDURE");
         }
-        let func = unqualified_object_name(
-            &parser.parse_object_name(false).map_err(syntax)?,
-            "a trigger's EXECUTE FUNCTION target",
-        )?;
+        let func = match table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)? {
+            (Some(schema), name) => format!("{schema}.{name}"),
+            (None, name) => name,
+        };
         parser
             .expect_token(&sqlparser::tokenizer::Token::LParen)
             .map_err(syntax)?;
@@ -4600,6 +4600,17 @@ pub(super) fn embedded_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, Error> {
     Ok(tokens)
 }
 
+/// Whether `stmt` returns rows: a query, or a data statement with `RETURNING`.
+const fn returns_rows(stmt: &ast::Statement) -> bool {
+    match stmt {
+        ast::Statement::Select(_) | ast::Statement::SetOperation(_) => true,
+        ast::Statement::Insert(i) => !i.returning.is_empty(),
+        ast::Statement::Update(u) => !u.returning.is_empty(),
+        ast::Statement::Delete(d) => !d.returning.is_empty(),
+        _ => false,
+    }
+}
+
 /// Whether `stmt` is a statement a procedure body may contain: data statements, or a nested `CALL`
 /// of another procedure (composition; bounded by the call-depth guard).
 const fn is_procedure_body_statement(stmt: &ast::Statement) -> bool {
@@ -4632,25 +4643,20 @@ fn parse_create_procedure(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
     parser.expect_keyword(Keyword::PROCEDURE).map_err(syntax)?;
-    let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+    let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     let mut params = Vec::new();
     parser.expect_token(&Token::LParen).map_err(syntax)?;
     if !parser.consume_token(&Token::RParen) {
         loop {
-            // Optional `IN` (default) / `OUT` direction before the parameter name.
-            let out = if parser.parse_keyword(Keyword::OUT) {
-                true
-            } else {
-                let _ = parser.parse_keyword(Keyword::IN); // `IN` is the optional default direction.
-                false
-            };
+            // Optional `IN` (default) / `OUT` / `INOUT` direction before the parameter name.
+            let mode = parse_param_mode(&mut parser)?;
             let pname = fold_ident(&parser.parse_identifier().map_err(syntax)?);
             let ty = convert_data_type(&parser.parse_data_type().map_err(syntax)?)?;
             params.push(ast::ProcedureParam {
                 name: pname,
                 ty,
-                out,
+                mode,
             });
             if !parser.consume_token(&Token::Comma) {
                 break;
@@ -4658,8 +4664,8 @@ fn parse_create_procedure(sql: &str) -> Result<ast::Statement, Error> {
         }
         parser.expect_token(&Token::RParen).map_err(syntax)?;
     }
-    // `$1..$n` in the body bind the IN parameters (in IN-only order).
-    let in_count = params.iter().filter(|p| !p.out).count();
+    // `$1..$n` in the body bind the input parameters (`IN` and `INOUT`, in order).
+    let in_count = params.iter().filter(|p| p.mode.is_input()).count();
 
     if parser.parse_keyword(Keyword::LANGUAGE) {
         let lang = fold_ident(&parser.parse_identifier().map_err(syntax)?);
@@ -4689,6 +4695,16 @@ fn parse_create_procedure(sql: &str) -> Result<ast::Statement, Error> {
         if statements.is_empty() {
             return unsupported("a procedure body must contain at least one statement");
         }
+        // With output parameters, the last statement's first row is what `CALL` returns.
+        if params.iter().any(|p| p.mode.is_output()) && !statements.last().is_some_and(returns_rows)
+        {
+            return Err(Error::Coded {
+                message: "the last statement of a procedure with output parameters must return a \
+                          row: a SELECT, or an INSERT, UPDATE or DELETE with RETURNING"
+                    .to_owned(),
+                sqlstate: "42P13",
+            });
+        }
         for stmt in &statements {
             if !is_procedure_body_statement(stmt) {
                 return unsupported(
@@ -4704,6 +4720,7 @@ fn parse_create_procedure(sql: &str) -> Result<ast::Statement, Error> {
         }
     }
     Ok(ast::Statement::CreateProcedure(ast::CreateProcedure {
+        schema,
         name,
         or_replace,
         params,
@@ -4726,11 +4743,13 @@ fn parse_drop_procedure(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::PROCEDURE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+    let routines = parse_routine_refs(&mut parser)?;
+    let cascade = parse_drop_behavior(&mut parser);
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::DropProcedure(ast::DropProcedure {
-        name,
+        routines,
         if_exists,
+        cascade,
     }))
 }
 
@@ -4749,7 +4768,7 @@ fn parse_call(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(syntax)?;
 
     parser.expect_keyword(Keyword::CALL).map_err(syntax)?;
-    let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+    let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
     let mut args = Vec::new();
     parser.expect_token(&Token::LParen).map_err(syntax)?;
     if !parser.consume_token(&Token::RParen) {
@@ -4762,7 +4781,7 @@ fn parse_call(sql: &str) -> Result<ast::Statement, Error> {
         parser.expect_token(&Token::RParen).map_err(syntax)?;
     }
     expect_statement_end(&mut parser)?;
-    Ok(ast::Statement::Call(ast::Call { name, args }))
+    Ok(ast::Statement::Call(ast::Call { schema, name, args }))
 }
 
 /// Recognize `CREATE [OR REPLACE] FUNCTION ...`; `None` if not a `CREATE FUNCTION`.
@@ -4858,18 +4877,23 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
     parser.expect_keyword(Keyword::FUNCTION).map_err(syntax)?;
-    let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+    let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     let mut params = Vec::new();
     parser.expect_token(&Token::LParen).map_err(syntax)?;
     if !parser.consume_token(&Token::RParen) {
         loop {
+            if parse_param_mode(&mut parser)? != ast::ParamMode::In {
+                return unsupported(
+                    "an OUT or INOUT parameter of a function (a function returns one value)",
+                );
+            }
             let pname = fold_ident(&parser.parse_identifier().map_err(syntax)?);
             let ty = convert_data_type(&parser.parse_data_type().map_err(syntax)?)?;
             params.push(ast::ProcedureParam {
                 name: pname,
                 ty,
-                out: false,
+                mode: ast::ParamMode::In,
             });
             if !parser.consume_token(&Token::Comma) {
                 break;
@@ -4932,6 +4956,7 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     let language = language.unwrap_or(ast::FunctionLanguage::Sql);
     validate_function_body(language, &body, params.len())?;
     Ok(ast::Statement::CreateFunction(ast::CreateFunction {
+        schema,
         name,
         or_replace,
         params,
@@ -5116,35 +5141,107 @@ fn parse_drop_function(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::FUNCTION).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
-    // An argument-type list (`DROP FUNCTION f(int, text)`) is accepted and skipped: a function is
-    // identified by its name alone.
-    if parser.consume_token(&Token::LParen) {
-        let mut depth = 1u32;
-        while depth > 0 {
-            match parser.next_token().token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::EOF => {
-                    return Err(Error::Syntax(
-                        "unterminated argument list in DROP FUNCTION".to_owned(),
-                    ));
-                },
-                _ => {},
-            }
-        }
-    }
+    let routines = parse_routine_refs(&mut parser)?;
+    let cascade = parse_drop_behavior(&mut parser);
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::DropFunction(ast::DropFunction {
-        name,
+        routines,
         if_exists,
+        cascade,
     }))
+}
+
+/// An optional `IN` / `OUT` / `INOUT` before a parameter; `IN` when none is written. `VARIADIC`
+/// is refused: no routine takes a variable number of arguments.
+fn parse_param_mode(parser: &mut Parser) -> Result<ast::ParamMode, Error> {
+    use sqlparser::tokenizer::Token;
+    let Token::Word(word) = parser.peek_token().token else {
+        return Ok(ast::ParamMode::In);
+    };
+    if word.quote_style.is_some() {
+        return Ok(ast::ParamMode::In);
+    }
+    let mode = match word.value.to_ascii_lowercase().as_str() {
+        "in" => ast::ParamMode::In,
+        "out" => ast::ParamMode::Out,
+        "inout" => ast::ParamMode::InOut,
+        "variadic" => return unsupported("a VARIADIC parameter"),
+        _ => return Ok(ast::ParamMode::In),
+    };
+    // The words are also valid parameter names: one is a mode only when a parameter name and a type
+    // follow it, not a type alone (`out int` is a parameter named `out`).
+    let after = parser.peek_nth_token(1).token;
+    let after_next = parser.peek_nth_token(2).token;
+    let type_only = matches!(after, Token::Comma | Token::RParen)
+        || (matches!(after, Token::Word(_)) && matches!(after_next, Token::Comma | Token::RParen));
+    if type_only {
+        return Ok(ast::ParamMode::In);
+    }
+    parser.next_token();
+    Ok(mode)
+}
+
+/// A comma-separated list of routines, each `[schema.]name [( [mode] [name] type, ... )]`, as
+/// `DROP FUNCTION` / `DROP PROCEDURE` and `GRANT ... ON FUNCTION` name them. The listed types are
+/// the input parameters' (`IN`, `INOUT`); an `OUT` entry is passed over, as it does not identify
+/// the routine.
+pub(crate) fn parse_routine_refs(parser: &mut Parser) -> Result<Vec<ast::RoutineRef>, Error> {
+    use sqlparser::parser::ParserError;
+    use sqlparser::tokenizer::Token;
+    let syntax = |e: ParserError| Error::Syntax(e.to_string());
+    let mut out = Vec::new();
+    loop {
+        let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+        let arg_types = if parser.consume_token(&Token::LParen) {
+            let mut types = Vec::new();
+            if !parser.consume_token(&Token::RParen) {
+                loop {
+                    let mode = parse_param_mode(parser)?;
+                    let first = parser.parse_data_type().map_err(syntax)?;
+                    // `name type`: the first word was the parameter's name.
+                    let ty = if matches!(parser.peek_token().token, Token::Comma | Token::RParen) {
+                        first
+                    } else {
+                        parser.parse_data_type().map_err(syntax)?
+                    };
+                    if mode.is_input() {
+                        types.push(convert_data_type(&ty)?);
+                    }
+                    if !parser.consume_token(&Token::Comma) {
+                        break;
+                    }
+                }
+                parser.expect_token(&Token::RParen).map_err(syntax)?;
+            }
+            Some(types)
+        } else {
+            None
+        };
+        out.push(ast::RoutineRef {
+            schema,
+            name,
+            arg_types,
+        });
+        if !parser.consume_token(&Token::Comma) {
+            return Ok(out);
+        }
+    }
+}
+
+/// An optional `CASCADE` (`true`) or `RESTRICT` (the default, `false`) after a `DROP`.
+fn parse_drop_behavior(parser: &mut Parser) -> bool {
+    use sqlparser::keywords::Keyword;
+    if parser.parse_keyword(Keyword::CASCADE) {
+        return true;
+    }
+    let _ = parser.parse_keyword(Keyword::RESTRICT);
+    false
 }
 
 /// Convert a `CALL name(args)` parsed by the generic parser (sqlparser models it as a `Function`)
 /// into [`ast::Call`] — used when a `CALL` appears inside a procedure body.
 fn convert_call_statement(func: sql::Function) -> Result<ast::Statement, Error> {
-    let name = object_name(&func.name)?;
+    let (schema, name) = table_ref_name(&func.name)?;
     let mut args = Vec::new();
     if let sql::FunctionArguments::List(list) = func.args {
         for arg in list.args {
@@ -5156,7 +5253,7 @@ fn convert_call_statement(func: sql::Function) -> Result<ast::Statement, Error> 
             }
         }
     }
-    Ok(ast::Statement::Call(ast::Call { name, args }))
+    Ok(ast::Statement::Call(ast::Call { schema, name, args }))
 }
 
 /// Parse a standalone boolean expression — a policy `USING`/`WITH CHECK` predicate stored as SQL —

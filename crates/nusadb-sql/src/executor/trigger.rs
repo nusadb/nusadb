@@ -151,9 +151,16 @@ pub(super) fn run_create_trigger(
     // An `EXECUTE FUNCTION` action names a function that must already exist and be a callable
     // NusaScript routine — validate now (as the reference engine does at CREATE TRIGGER time)
     // rather than only when the trigger first fires.
-    if let Some(func_name) = execute_function_target(&plan.action) {
-        load_trigger_function(func_name, engine, txn)?;
-    }
+    // The function is bound when the trigger is made: an unqualified name is resolved through the
+    // search path now and stored with its schema, so a later search path cannot change which
+    // function fires.
+    let action = if let Some(func_name) = execute_function_target(&plan.action) {
+        let key = super::function::resolve_trigger_function(engine, txn, func_name)?;
+        load_trigger_function(&key, engine, txn)?;
+        format!("EXECUTE FUNCTION {key}()")
+    } else {
+        plan.action.clone()
+    };
     let cat = ensure_trigger_catalog(engine, txn)?;
     delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
     let events = plan
@@ -169,7 +176,7 @@ pub(super) fn run_create_trigger(
         ast::Value::Text(events),
         ast::Value::Text(plan.for_each.as_str().to_owned()),
         ast::Value::Text(plan.when.clone().unwrap_or_default()),
-        ast::Value::Text(plan.action.clone()),
+        ast::Value::Text(action),
         ast::Value::Text("t".to_owned()),
         ast::Value::Text(plan.schema.clone()),
     ];

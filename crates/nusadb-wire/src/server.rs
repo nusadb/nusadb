@@ -6475,8 +6475,36 @@ impl Catalog for EngineCatalog<'_> {
         &self,
         name: &str,
     ) -> Result<Option<nusadb_sql::FunctionDef>, nusadb_sql::Error> {
-        // SQL functions: read the stored definition so the analyzer can inline the call.
-        nusadb_sql::lookup_function_definition(self.engine, self.txn, name)
+        // SQL functions: read the stored definition so the analyzer can inline the call. An
+        // unqualified name resolves through the session's search path.
+        nusadb_sql::resolve_function_definition(
+            self.engine,
+            self.txn,
+            &nusadb_sql::routine_search_path(self.search_path()),
+            name,
+        )
+    }
+
+    fn lookup_function_in(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<nusadb_sql::FunctionDef>, nusadb_sql::Error> {
+        nusadb_sql::lookup_function_definition_in(self.engine, self.txn, schema, name)
+    }
+
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<nusadb_sql::ProcedureDef>, nusadb_sql::Error> {
+        nusadb_sql::lookup_procedure_def(
+            self.engine,
+            self.txn,
+            schema,
+            &nusadb_sql::routine_search_path(self.search_path()),
+            name,
+        )
     }
 
     fn is_superuser(&self) -> bool {

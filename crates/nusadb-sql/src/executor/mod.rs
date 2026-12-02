@@ -50,6 +50,8 @@ pub(crate) fn current_temp_schema() -> Option<String> {
     session_ctx::current_temp_schema()
 }
 pub use clock::{pin_transaction_start, wall_clock_micros};
+pub use function::{routine_key, routine_search_path};
+pub use procedure::lookup_procedure_def;
 pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};
 pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement_tz_offset_secs};
 
@@ -209,7 +211,9 @@ use scan::*;
 pub use temp_leftovers::{DeadTemporarySchemas, purge_dead_temporary_schemas};
 
 pub use eval::set_max_value_bytes;
-pub use function::lookup_function_definition;
+pub use function::{
+    lookup_function_definition, lookup_function_definition_in, resolve_function_definition,
+};
 pub use ops::{
     maintenance_work_mem, parse_work_mem, set_maintenance_work_mem, set_work_mem, work_mem,
 };
@@ -1329,6 +1333,8 @@ pub fn describe_columns(plan: &PhysicalPlan) -> Vec<String> {
         PhysicalPlan::Insert(p) => p.returning.iter().map(|r| r.name.clone()).collect(),
         PhysicalPlan::Update(p) => p.returning.iter().map(|r| r.name.clone()).collect(),
         PhysicalPlan::Delete(p) => p.returning.iter().map(|r| r.name.clone()).collect(),
+        // A `CALL` of a procedure with output parameters returns one row of them.
+        PhysicalPlan::Call(p) => p.outputs.iter().map(|(name, _)| name.clone()).collect(),
         // `SHOW name` reports one row in a column named after the variable.
         PhysicalPlan::ShowVariable(name) => vec![name.clone()],
         // Catalog introspection row shapes.
@@ -1368,6 +1374,7 @@ pub fn describe_column_types(plan: &PhysicalPlan) -> Vec<ColumnType> {
         // A set operation's row shape is its branches' UNIFIED typing;
         // the column NAMES still come from the leftmost branch.
         PhysicalPlan::SetOperation(p) => p.column_types.clone(),
+        PhysicalPlan::Call(p) => p.outputs.iter().map(|(_, ty)| *ty).collect(),
         PhysicalPlan::Insert(p) => p.returning.iter().map(|r| r.expr.ty).collect(),
         PhysicalPlan::Update(p) => p.returning.iter().map(|r| r.expr.ty).collect(),
         PhysicalPlan::Delete(p) => p.returning.iter().map(|r| r.expr.ty).collect(),
@@ -3280,6 +3287,15 @@ fn stream_select_rows_on_stack(
     })
 }
 
+/// The routines a `DROP FUNCTION` / `DROP PROCEDURE` names, for `EXPLAIN`.
+fn routine_names(routines: &[crate::planner::RoutineTarget]) -> String {
+    routines
+        .iter()
+        .map(function::routine_display)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Monotonic id for cursor spill file names (process-local uniqueness; not persisted).
 static CURSOR_SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -4116,11 +4132,17 @@ fn format_plan_step(
         PhysicalPlan::CreateProcedure(p) => {
             vec![format!("{indent}CreateProcedure: {}", p.name)]
         },
-        PhysicalPlan::DropProcedure(p) => vec![format!("{indent}DropProcedure: {}", p.name)],
+        PhysicalPlan::DropProcedure(p) => vec![format!(
+            "{indent}DropProcedure: {}",
+            routine_names(&p.routines)
+        )],
         PhysicalPlan::Call(p) => vec![format!("{indent}Call: {}", p.name)],
         PhysicalPlan::Do(_) => vec![format!("{indent}Do")],
         PhysicalPlan::CreateFunction(p) => vec![format!("{indent}CreateFunction: {}", p.name)],
-        PhysicalPlan::DropFunction(p) => vec![format!("{indent}DropFunction: {}", p.name)],
+        PhysicalPlan::DropFunction(p) => vec![format!(
+            "{indent}DropFunction: {}",
+            routine_names(&p.routines)
+        )],
         PhysicalPlan::RefreshMaterializedView(name) => {
             vec![format!("{indent}RefreshMaterializedView: {name}")]
         },
@@ -6717,7 +6739,34 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
-        function::lookup_function_definition(self.engine, self.txn, name)
+        function::resolve_function_definition(
+            self.engine,
+            self.txn,
+            &function::routine_search_path(self.search_path()),
+            name,
+        )
+    }
+
+    fn lookup_function_in(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<crate::FunctionDef>, Error> {
+        function::lookup_function_definition_in(self.engine, self.txn, schema, name)
+    }
+
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::ProcedureDef>, Error> {
+        procedure::lookup_procedure_def(
+            self.engine,
+            self.txn,
+            schema,
+            &function::routine_search_path(self.search_path()),
+            name,
+        )
     }
 
     fn any_inheritance(&self) -> Result<bool, Error> {
@@ -7055,7 +7104,34 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
-        function::lookup_function_definition(self.engine, self.txn, name)
+        function::resolve_function_definition(
+            self.engine,
+            self.txn,
+            &function::routine_search_path(self.search_path()),
+            name,
+        )
+    }
+
+    fn lookup_function_in(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<crate::FunctionDef>, Error> {
+        function::lookup_function_definition_in(self.engine, self.txn, schema, name)
+    }
+
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::ProcedureDef>, Error> {
+        procedure::lookup_procedure_def(
+            self.engine,
+            self.txn,
+            schema,
+            &function::routine_search_path(self.search_path()),
+            name,
+        )
     }
 
     fn any_inheritance(&self) -> Result<bool, Error> {

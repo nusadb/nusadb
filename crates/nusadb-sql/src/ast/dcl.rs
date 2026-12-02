@@ -41,6 +41,8 @@ pub enum Privilege {
     Connect,
     /// Create temporary objects in a database.
     Temporary,
+    /// Call a function or procedure.
+    Execute,
 }
 
 impl Privilege {
@@ -62,6 +64,7 @@ impl Privilege {
             Self::Create => "CREATE",
             Self::Connect => "CONNECT",
             Self::Temporary => "TEMPORARY",
+            Self::Execute => "EXECUTE",
         }
     }
 
@@ -83,6 +86,7 @@ impl Privilege {
             "CREATE" => Self::Create,
             "CONNECT" => Self::Connect,
             "TEMPORARY" => Self::Temporary,
+            "EXECUTE" => Self::Execute,
             _ => return None,
         })
     }
@@ -105,8 +109,9 @@ impl Privilege {
             ObjectKind::Schema => matches!(self, Self::Usage | Self::Create),
             ObjectKind::Database => matches!(self, Self::Connect | Self::Create | Self::Temporary),
             ObjectKind::Sequence => matches!(self, Self::Usage | Self::Select | Self::Update),
-            // These kinds record an owner and nothing else: no statement grants anything on them.
-            ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Type => false,
+            ObjectKind::Function | ObjectKind::Procedure => matches!(self, Self::Execute),
+            // A type records an owner and nothing else: no statement grants anything on it.
+            ObjectKind::Type => false,
         }
     }
 
@@ -114,7 +119,7 @@ impl Privilege {
     /// expands to and what an owner implicitly holds.
     #[must_use]
     pub fn all_for(kind: ObjectKind) -> Vec<Self> {
-        const EVERY: [Privilege; 11] = [
+        const EVERY: [Privilege; 12] = [
             Privilege::Select,
             Privilege::Insert,
             Privilege::Update,
@@ -126,6 +131,7 @@ impl Privilege {
             Privilege::Create,
             Privilege::Connect,
             Privilege::Temporary,
+            Privilege::Execute,
         ];
         EVERY.into_iter().filter(|p| p.applies_to(kind)).collect()
     }
@@ -235,6 +241,8 @@ pub enum GrantTargets {
     Sequences(Vec<(Option<String>, String)>),
     /// `ON ALL SEQUENCES IN SCHEMA s [, ...]` — expanded when the statement runs.
     AllSequencesInSchemas(Vec<String>),
+    /// `ON FUNCTION f [(types)] [, ...]` or `ON PROCEDURE p [(types)] [, ...]`.
+    Routines(ObjectKind, Vec<super::RoutineRef>),
 }
 
 /// Who a privilege is granted to or revoked from.

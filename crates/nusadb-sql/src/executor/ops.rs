@@ -4177,7 +4177,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
         };
         rows.push(vec![
             ast::Value::Text("nusadb".to_owned()),
-            ast::Value::Text("public".to_owned()),
+            ast::Value::Text(f.schema),
             ast::Value::Text(f.name),
             ast::Value::Text("FUNCTION".to_owned()),
             ast::Value::Text(info_schema_data_type(f.return_type).to_owned()),
@@ -4185,7 +4185,8 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text(f.body),
         ]);
     }
-    for (name, body) in super::procedure::all_procedures(engine, txn)? {
+    for proc in super::procedure::all_procedures(engine, txn)? {
+        let body = proc.body;
         // A procedure's language is not stored, but its body reveals it: a script `BEGIN … END`
         // block runs through the interpreter, a plain statement list is SQL. Report it the same way
         // a function does, rather than always claiming SQL.
@@ -4196,8 +4197,8 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
         };
         rows.push(vec![
             ast::Value::Text("nusadb".to_owned()),
-            ast::Value::Text("public".to_owned()),
-            ast::Value::Text(name),
+            ast::Value::Text(proc.schema),
+            ast::Value::Text(proc.name),
             ast::Value::Text("PROCEDURE".to_owned()),
             ast::Value::Null,
             ast::Value::Text(language.to_owned()),

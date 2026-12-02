@@ -2948,11 +2948,19 @@ struct SchemaMembers {
     views: Vec<String>,
     /// Sequence keys (`schema.sequence`).
     sequences: Vec<String>,
+    /// Function names, unqualified.
+    functions: Vec<String>,
+    /// Procedure names, unqualified.
+    procedures: Vec<String>,
 }
 
 impl SchemaMembers {
     const fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.views.is_empty() && self.sequences.is_empty()
+        self.tables.is_empty()
+            && self.views.is_empty()
+            && self.sequences.is_empty()
+            && self.functions.is_empty()
+            && self.procedures.is_empty()
     }
 
     /// `3 table(s), 1 view(s)`, naming only the kinds present.
@@ -2961,6 +2969,8 @@ impl SchemaMembers {
             (self.tables.len(), "table(s)"),
             (self.views.len(), "view(s)"),
             (self.sequences.len(), "sequence(s)"),
+            (self.functions.len(), "function(s)"),
+            (self.procedures.len(), "procedure(s)"),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -3017,10 +3027,24 @@ fn schema_members(
         .collect();
     sequences.sort();
     sequences.dedup();
+    let mut functions: Vec<String> = super::function::all_functions(engine, txn)?
+        .into_iter()
+        .filter(|f| f.schema == schema)
+        .map(|f| f.name)
+        .collect();
+    functions.sort();
+    let mut procedures: Vec<String> = super::procedure::all_procedures(engine, txn)?
+        .into_iter()
+        .filter(|p| p.schema == schema)
+        .map(|p| p.name)
+        .collect();
+    procedures.sort();
     Ok(SchemaMembers {
         tables,
         views,
         sequences,
+        functions,
+        procedures,
     })
 }
 
@@ -3144,6 +3168,20 @@ fn drop_members(
                 txn,
             )?;
         }
+    }
+    for function in &members.functions {
+        crate::notice::notice(format!("drop cascades to function {schema}.{function}()"));
+        super::function::delete_function_row(engine, txn, schema, function)?;
+        let key = super::function::routine_key(schema, function);
+        super::comment::forget(engine, txn, &super::comment::function_key(&key))?;
+        super::ownership::forget(engine, txn, crate::ast::ObjectKind::Function, &key)?;
+    }
+    for procedure in &members.procedures {
+        crate::notice::notice(format!("drop cascades to procedure {schema}.{procedure}()"));
+        super::procedure::delete_procedure_row(engine, txn, schema, procedure)?;
+        let key = super::function::routine_key(schema, procedure);
+        super::comment::forget(engine, txn, &super::comment::procedure_key(&key))?;
+        super::ownership::forget(engine, txn, crate::ast::ObjectKind::Procedure, &key)?;
     }
     Ok(())
 }

@@ -3,8 +3,9 @@
 //! A view keeps its body as text and is analyzed again wherever it is read; a materialized view's
 //! body is analyzed again at every refresh, a row-level security policy's predicate at every
 //! statement it filters. When such a definition is made, the schema each unqualified relation name
-//! of it resolved to (a table, a view, a materialized view) and the schema each sequence a
-//! `nextval` / `currval` / `setval` literal names resolved to are recorded with it
+//! of it resolved to (a table, a view, a materialized view), the schema each sequence a
+//! `nextval` / `currval` / `setval` literal names resolved to, and the schema of each function it
+//! calls by an unqualified name are recorded with it
 //! ([`NameBindings`]), and it is analyzed under [`Bound`] wherever it is used: an unqualified name
 //! means that schema's object of that name and nothing else. The search path and the temporary
 //! objects of the session using it play no part, so another role cannot put a relation of its own
@@ -25,6 +26,7 @@ use crate::error::Error;
 pub struct NameBindings {
     relations: Vec<(String, String)>,
     sequences: Vec<(String, String)>,
+    functions: Vec<(String, String)>,
 }
 
 impl NameBindings {
@@ -38,6 +40,12 @@ impl NameBindings {
     #[must_use]
     pub fn sequence_schema(&self, name: &str) -> Option<&str> {
         Self::find(&self.sequences, name)
+    }
+
+    /// The schema the unqualified function `name` was bound to, if it was.
+    #[must_use]
+    pub fn function_schema(&self, name: &str) -> Option<&str> {
+        Self::find(&self.functions, name)
     }
 
     fn find<'a>(entries: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -62,12 +70,23 @@ impl NameBindings {
         }
     }
 
-    /// The bindings as text: each `r` (relation) or `s` (sequence) entry followed by its name and
-    /// schema, each written as its byte length, a colon, and the bytes.
+    /// Bind the function `name` to `schema`, unless it is bound already.
+    pub(crate) fn bind_function(&mut self, name: &str, schema: &str) {
+        if self.function_schema(name).is_none() {
+            self.functions.push((name.to_owned(), schema.to_owned()));
+        }
+    }
+
+    /// The bindings as text: each `r` (relation), `s` (sequence) or `f` (function) entry followed
+    /// by its name and schema, each written as its byte length, a colon, and the bytes.
     #[must_use]
     pub fn encode(&self) -> String {
         let mut out = String::new();
-        for (kind, entries) in [('r', &self.relations), ('s', &self.sequences)] {
+        for (kind, entries) in [
+            ('r', &self.relations),
+            ('s', &self.sequences),
+            ('f', &self.functions),
+        ] {
             for (name, schema) in entries {
                 out.push(kind);
                 for part in [name, schema] {
@@ -98,6 +117,7 @@ impl NameBindings {
             match kind {
                 'r' => bindings.relations.push((name, schema)),
                 's' => bindings.sequences.push((name, schema)),
+                'f' => bindings.functions.push((name, schema)),
                 _ => return None,
             }
         }
@@ -147,6 +167,15 @@ impl<'a> Bound<'a> {
             .sequence_schema(name)
             .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
     }
+
+    /// A function name the record does not hold means the default schema's function: a
+    /// definition made since functions had schemas records every function it calls, and before
+    /// that every function was in the default schema. It never follows the reader's search path.
+    fn function<'n>(&'n self, name: &str) -> &'n str {
+        self.names
+            .function_schema(name)
+            .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+    }
 }
 
 impl Catalog for Bound<'_> {
@@ -170,6 +199,19 @@ impl Catalog for Bound<'_> {
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {
         self.sequence(name).map(str::to_owned)
+    }
+    fn bound_function(&self, name: &str) -> Option<String> {
+        Some(self.function(name).to_owned())
+    }
+    fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        self.inner.lookup_function_in(schema, name)
+    }
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<super::ProcedureDef>, Error> {
+        self.inner.lookup_procedure(schema, name)
     }
     // A name the record does not hold resolves as the reader resolves it (see `in_default_schema`).
     fn search_path(&self) -> Vec<String> {

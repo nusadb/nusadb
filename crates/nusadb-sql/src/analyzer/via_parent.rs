@@ -155,6 +155,19 @@ impl Catalog for ViaParent<'_> {
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function(name)
     }
+    fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        self.inner.lookup_function_in(schema, name)
+    }
+    fn bound_function(&self, name: &str) -> Option<String> {
+        self.inner.bound_function(name)
+    }
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<super::ProcedureDef>, Error> {
+        self.inner.lookup_procedure(schema, name)
+    }
     fn any_inheritance(&self) -> Result<bool, Error> {
         self.inner.any_inheritance()
     }

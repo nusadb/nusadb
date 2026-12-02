@@ -181,6 +181,17 @@ pub(super) fn forget(
     object: &str,
 ) -> Result<(), Error> {
     crate::rbac::clear_owner(engine, txn, kind, object)?;
+    if matches!(kind, ObjectKind::Function | ObjectKind::Procedure) {
+        // A routine made again under the name starts with `EXECUTE` held by every role.
+        crate::rbac::set_builtin_grant_revoked(
+            engine,
+            txn,
+            kind,
+            object,
+            crate::ast::Privilege::Execute,
+            false,
+        )?;
+    }
     if kind == ObjectKind::Sequence {
         crate::rbac::forget_legacy_sequence(engine, txn, object)?;
         super::seqcatalog::forget_identity(engine, txn, object)?;

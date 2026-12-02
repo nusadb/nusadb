@@ -122,6 +122,7 @@ fn parse_grant_item(parser: &mut Parser) -> Result<GrantItem, Error> {
         "create" => Some(ast::Privilege::Create),
         "connect" => Some(ast::Privilege::Connect),
         "temporary" | "temp" => Some(ast::Privilege::Temporary),
+        "execute" => Some(ast::Privilege::Execute),
         _ => None,
     };
     if let Some(privilege) = privilege {
@@ -255,6 +256,18 @@ fn parse_targets(parser: &mut Parser) -> Result<ast::GrantTargets, Error> {
         Some("sequence") => {
             eat_word(parser);
             Ok(ast::GrantTargets::Sequences(parse_relation_list(parser)?))
+        },
+        Some(word @ ("function" | "procedure")) => {
+            let kind = if word == "function" {
+                ast::ObjectKind::Function
+            } else {
+                ast::ObjectKind::Procedure
+            };
+            eat_word(parser);
+            Ok(ast::GrantTargets::Routines(
+                kind,
+                super::parse_routine_refs(parser)?,
+            ))
         },
         // `ON TABLE t` and the bare `ON t` are the same thing; `TABLE` is optional in the standard.
         Some("table") => {

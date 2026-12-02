@@ -277,6 +277,35 @@ pub trait Catalog {
         Ok(None)
     }
 
+    /// The definition of the function `name` of `schema`, or `None`. The default answers for the
+    /// default schema through [`lookup_function`](Self::lookup_function) and finds nothing elsewhere;
+    /// the production adapter reads the function catalog.
+    fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        if schema == nusadb_core::PUBLIC_SCHEMA {
+            self.lookup_function(name)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// [`bound_relation`](Self::bound_relation) for a function a stored definition calls.
+    fn bound_function(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+
+    /// The procedure `name` resolves to: the one of `schema` when given, else the one of the first
+    /// schema of the search path holding a procedure of the name. Default `None`; the production
+    /// adapter reads the procedure catalog.
+    fn lookup_procedure(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<ProcedureDef>, Error> {
+        let _ = (schema, name);
+        Ok(None)
+    }
+
     /// Whether *any* table in the database inherits from another — the cheap gate that lets a database
     /// with no inheritance skip the per-table descendant probe (and keep its plans cacheable). Default
     /// `false`; the production adapter checks the inheritance catalog.
@@ -692,8 +721,13 @@ pub struct PolicyDef {
 /// place of the call — so a SQL function composes exactly like a built-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDef {
+    /// The schema the function lives in.
+    pub schema: String,
     /// The number of declared parameters (the call must supply exactly this many arguments).
     pub param_count: usize,
+    /// The declared type of each parameter, or `None` for a function made by an earlier release,
+    /// which recorded none.
+    pub param_types: Vec<Option<ColumnType>>,
     /// Declared parameter names, in order (lowercase-folded). A body may reference a parameter either
     /// positionally as `$1`..`$n` or by these names; both bind to the call arguments at
     /// inline time. Empty for functions persisted before names were tracked (positional-only).
@@ -708,6 +742,16 @@ pub struct FunctionDef {
     pub return_type: ColumnType,
     /// The function body — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for NusaScript.
     pub body: String,
+}
+
+/// A stored procedure as the [`Catalog`] reports it for a `CALL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcedureDef {
+    /// The schema the procedure lives in.
+    pub schema: String,
+    /// Every parameter in order: its name, its mode, and its declared type (`None` for a
+    /// procedure made by an earlier release, which recorded none).
+    pub params: Vec<(String, crate::ast::ParamMode, Option<ColumnType>)>,
 }
 
 /// A secondary index as the [`Catalog`] reports it for planning.
@@ -1041,31 +1085,41 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         ast::Statement::CreateProcedure(cp) => {
             enforce_system_catalog(&cp.name, catalog)?;
             refuse_reserved_routine_name(&cp.name)?;
-            // Routine names are not schema-qualified; every routine lives in `public`.
-            dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
+            let schema = routine_create_schema(cp.schema.as_deref(), catalog)?;
             let param_names: Vec<String> = cp
                 .params
                 .iter()
-                .filter(|p| !p.out)
+                .filter(|p| p.mode.is_input())
                 .map(|p| p.name.clone())
                 .collect();
             let out_params = cp
                 .params
                 .iter()
-                .filter(|p| p.out)
+                .filter(|p| p.mode.is_output())
                 .map(|p| p.name.clone())
                 .collect();
+            let params = cp
+                .params
+                .into_iter()
+                .map(|p| crate::planner::RoutineParam {
+                    name: p.name,
+                    ty: p.ty,
+                    mode: p.mode,
+                })
+                .collect();
             Ok(LogicalPlan::CreateProcedure(CreateProcedurePlan {
+                schema,
                 name: cp.name,
                 or_replace: cp.or_replace,
                 param_count: param_names.len(),
                 param_names,
                 out_params,
+                params,
                 body: cp.body,
             }))
         },
         ast::Statement::DropProcedure(dp) => Ok(LogicalPlan::DropProcedure(DropProcedurePlan {
-            name: dp.name,
+            routines: drop_targets(ast::ObjectKind::Procedure, dp.routines, catalog)?,
             if_exists: dp.if_exists,
         })),
         ast::Statement::Call(call) => {
@@ -1075,9 +1129,31 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 .iter()
                 .map(const_value)
                 .collect::<Result<Vec<_>, Error>>()?;
+            let found = catalog.lookup_procedure(call.schema.as_deref(), &call.name)?;
+            if let Some(found) = &found {
+                dcl::require_routine_execute(
+                    catalog,
+                    ast::ObjectKind::Procedure,
+                    &found.schema,
+                    &call.name,
+                )?;
+            }
+            // The row a `CALL` returns: one column per output parameter, typed as declared.
+            let outputs = found
+                .as_ref()
+                .map(|f| {
+                    f.params
+                        .iter()
+                        .filter(|(_, mode, _)| mode.is_output())
+                        .map(|(name, _, ty)| (name.clone(), ty.unwrap_or(ColumnType::Text)))
+                        .collect()
+                })
+                .unwrap_or_default();
             Ok(LogicalPlan::Call(CallPlan {
+                schema: found.map(|f| f.schema).or(call.schema),
                 name: call.name,
                 args,
+                outputs,
             }))
         },
         // DO: an anonymous block. The body is kept as text and re-parsed + run by the executor's
@@ -1087,19 +1163,21 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         ast::Statement::CreateFunction(cf) => {
             enforce_system_catalog(&cf.name, catalog)?;
             refuse_reserved_routine_name(&cf.name)?;
-            dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
+            let schema = routine_create_schema(cf.schema.as_deref(), catalog)?;
             Ok(LogicalPlan::CreateFunction(CreateFunctionPlan {
+                schema,
                 name: cf.name,
                 or_replace: cf.or_replace,
                 param_count: cf.params.len(),
                 param_names: cf.params.iter().map(|p| p.name.clone()).collect(),
+                param_types: cf.params.iter().map(|p| p.ty).collect(),
                 language: cf.language,
                 return_type: cf.return_type,
                 body: cf.body,
             }))
         },
         ast::Statement::DropFunction(df) => Ok(LogicalPlan::DropFunction(DropFunctionPlan {
-            name: df.name,
+            routines: drop_targets(ast::ObjectKind::Function, df.routines, catalog)?,
             if_exists: df.if_exists,
         })),
         // REFRESH MATERIALIZED VIEW: recompute the named view at execution.
@@ -2404,6 +2482,48 @@ pub const SYNTHETIC_TYPE_CHECK_PREFIX: &str = "nusadb_typeck_";
 
 /// Refuse a function or procedure named like the exclusion-constraint marker (`42939`): a call of
 /// it is that constraint's stored form.
+/// The schema a `CREATE FUNCTION` / `CREATE PROCEDURE` creates its routine in: the one it names,
+/// else the current schema. Creating there needs `CREATE` on it; a temporary schema holds no
+/// routine.
+fn routine_create_schema(schema: Option<&str>, catalog: &dyn Catalog) -> Result<String, Error> {
+    let schema = schema.map_or_else(|| catalog.current_schema(), str::to_owned);
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Err(Error::Unsupported(
+            "a function or procedure in a temporary schema".to_owned(),
+        ));
+    }
+    dcl::require_schema_create(catalog, &schema)?;
+    Ok(schema)
+}
+
+/// Resolve the routines a `DROP FUNCTION` / `DROP PROCEDURE` names: a qualified name keeps its
+/// schema, an unqualified one takes the schema of the first routine of the name on the search path.
+fn drop_targets(
+    kind: ast::ObjectKind,
+    routines: Vec<ast::RoutineRef>,
+    catalog: &dyn Catalog,
+) -> Result<Vec<crate::planner::RoutineTarget>, Error> {
+    let mut out = Vec::with_capacity(routines.len());
+    for routine in routines {
+        let schema = match (&routine.schema, kind) {
+            (Some(schema), _) => Some(schema.clone()),
+            (None, ast::ObjectKind::Procedure) => catalog
+                .lookup_procedure(None, &routine.name)?
+                .map(|found| found.schema),
+            (None, _) => catalog
+                .lookup_function(&routine.name)?
+                .map(|found| found.schema),
+        };
+        out.push(crate::planner::RoutineTarget {
+            schema,
+            written_schema: routine.schema,
+            name: routine.name,
+            arg_types: routine.arg_types,
+        });
+    }
+    Ok(out)
+}
+
 fn refuse_reserved_routine_name(name: &str) -> Result<(), Error> {
     if crate::parser::is_reserved_name(name) {
         return Err(crate::parser::reserved_name_error(name));

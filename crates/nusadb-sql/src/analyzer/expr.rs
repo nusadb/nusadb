@@ -269,8 +269,8 @@ pub(super) fn analyze_expr_agg(
         ast::Expr::ScalarFunction { func, args } => {
             analyze_scalar_function(*func, args, scope, catalog, aggregates)
         },
-        ast::Expr::FunctionCall { name, args } => {
-            analyze_udf_call(name, args, scope, catalog, aggregates)
+        ast::Expr::FunctionCall { schema, name, args } => {
+            analyze_udf_call(schema.as_deref(), name, args, scope, catalog, aggregates)
         },
         // A set-returning function reaching the general expression path is misplaced — it is only
         // valid at the top of a SELECT-list item, where `analyze_projection` handles it.
@@ -758,6 +758,7 @@ enum ScalarSig {
 /// the declared parameter type as its hint (so a bare `NULL` types from context) and checked to be
 /// assignable to it; the result type is the UDF's declared return type.
 fn analyze_udf_call(
+    schema: Option<&str>,
     name: &str,
     args: &[ast::Expr],
     scope: &[ScopedColumn],
@@ -780,10 +781,18 @@ fn analyze_udf_call(
     }
     let Some((arg_types, return_type)) = crate::udf::scalar_udf_signature(name) else {
         // Not a Rust UDF — try a SQL scalar function, inlined in place of the call.
-        if let Some(func) = catalog.lookup_function(name)? {
+        if let Some(func) = resolve_function(schema, name, catalog)? {
+            super::dcl::require_routine_execute(
+                catalog,
+                ast::ObjectKind::Function,
+                &func.schema,
+                name,
+            )?;
             return analyze_sql_function(name, &func, args, scope, catalog, aggregates);
         }
-        return Err(Error::UnknownFunction(name.to_owned()));
+        return Err(Error::UnknownFunction(
+            schema.map_or_else(|| name.to_owned(), |s| format!("{s}.{name}")),
+        ));
     };
     if args.len() != arg_types.len() {
         return Err(Error::ArityMismatch {
@@ -812,6 +821,28 @@ fn analyze_udf_call(
         },
         ty: super::expr_type(return_type),
     })
+}
+
+/// The function a call names: the one of the schema it is qualified with; in a stored definition
+/// whose names are bound, the one of the schema the name was bound to; else the first of the search
+/// path. What an unqualified name resolved to is recorded for a definition being made.
+fn resolve_function(
+    schema: Option<&str>,
+    name: &str,
+    catalog: &dyn Catalog,
+) -> Result<Option<crate::analyzer::FunctionDef>, Error> {
+    if let Some(schema) = schema {
+        return catalog.lookup_function_in(schema, name);
+    }
+    if let Some(bound) = catalog.bound_function(name) {
+        super::note_binding(|names| names.bind_function(name, &bound));
+        return catalog.lookup_function_in(&bound, name);
+    }
+    let found = catalog.lookup_function(name)?;
+    if let Some(func) = &found {
+        super::note_binding(|names| names.bind_function(name, &func.schema));
+    }
+    Ok(found)
 }
 
 /// Map a (case-insensitive) function name to its sequence built-in, or `None` if it is not one.

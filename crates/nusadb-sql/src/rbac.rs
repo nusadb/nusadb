@@ -2296,17 +2296,21 @@ pub fn downgrade_grant_option(
 
 /// Whether `privilege` on `object` is held by `PUBLIC` out of the box, without a catalog row.
 ///
-/// The fixed one: `CREATE` on the `public` schema, so that every role can create tables in the
-/// default namespace as it always could. It stays in force until an operator runs `REVOKE
-/// CREATE ON SCHEMA public FROM PUBLIC`, which [`set_builtin_grant_revoked`] records. An explicit
+/// The fixed ones: `CREATE` on the `public` schema, so that every role can create tables in the
+/// default namespace as it always could, and `EXECUTE` on every function and procedure, so that
+/// every role can call a routine as it always could. Each stays in force until an operator revokes
+/// it from `PUBLIC` (`REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `REVOKE EXECUTE ON FUNCTION f
+/// FROM PUBLIC`), which [`set_builtin_grant_revoked`] records. An explicit
 /// `GRANT ... TO PUBLIC` afterwards brings it back as an ordinary catalog row. A sequence with no
 /// recorded owner has built-in grants too, which [`ResolvedSession::has_privilege`] answers from the
 /// owner catalog.
 #[must_use]
 pub fn is_builtin_public_grant(kind: ObjectKind, object: &str, privilege: Privilege) -> bool {
-    kind == ObjectKind::Schema
+    (kind == ObjectKind::Schema
         && privilege == Privilege::Create
-        && object == nusadb_core::PUBLIC_SCHEMA
+        && object == nusadb_core::PUBLIC_SCHEMA)
+        || (matches!(kind, ObjectKind::Function | ObjectKind::Procedure)
+            && privilege == Privilege::Execute)
 }
 
 /// Whether `privilege` on the `kind` object `object`, whose recorded owner `owner` reads, is a
