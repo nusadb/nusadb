@@ -619,6 +619,11 @@ pub(super) fn refuse_if_called(
             continue;
         };
         for c in engine.list_constraints_as_of(txn, def.id)? {
+            // The checks the engine derives from a column's declared type are its own, not
+            // written by anyone, and call built-in functions only.
+            if c.name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX) {
+                continue;
+            }
             let text = c.expr.as_deref().map(String::from_utf8_lossy);
             if text.is_some_and(|text| text_calls(&text, schema, name)) {
                 return Err(depends(

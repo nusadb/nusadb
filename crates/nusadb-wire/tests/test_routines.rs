@@ -671,6 +671,17 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
     ] {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
+    // The checks a VARCHAR(n) column comes with call a built-in, never a function of the name.
+    for sql in [
+        "CREATE SCHEMA lib",
+        "CREATE TABLE named (v VARCHAR(5), c CHAR(3))",
+        "CREATE FUNCTION lib.length(a TEXT) RETURNS INT LANGUAGE SQL AS 'SELECT 0'",
+        "CREATE FUNCTION lib.rtrim(a TEXT, b TEXT) RETURNS TEXT LANGUAGE SQL AS 'SELECT a'",
+        "DROP FUNCTION lib.length",
+        "DROP FUNCTION lib.rtrim",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
     assert_eq!(run(&mut su, "DROP FUNCTION inner_f").await, err("2BP01"));
     assert_eq!(
         run(&mut su, "DROP FUNCTION inner_f, outer_f").await,
