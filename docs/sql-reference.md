@@ -2586,8 +2586,8 @@ DEALLOCATE by_country;       -- or DEALLOCATE ALL
 
 A prepared statement lives for the connection and survives transaction ends. Only a runnable
 query may be prepared (`SELECT`, set operation, `INSERT`, `UPDATE`, `DELETE`). A quoted literal an
-`INSERT`, `UPDATE` or `MERGE` assigns to a column is read as the column's type when `PREPARE`
-prepares the statement, so one that does not read is refused then, as every run would refuse it:
+`INSERT` or `UPDATE` assigns to a column is read as the column's type when `PREPARE` prepares
+the statement, so one that does not read is refused then, as every run would refuse it:
 `PREPARE p AS UPDATE t SET n = 'x' WHERE id = $1` on an integer `n` is `22P02`, and nothing is
 stored under `p`. A statement a driver prepares over the extended protocol is read when its portal
 is described or executed, which refuses such a literal with the same code. A value bound to `$n`
