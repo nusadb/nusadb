@@ -716,6 +716,37 @@ pub(super) fn load_defaults(
     Ok(out)
 }
 
+/// Every column default, as `(table key, column, default SQL)`.
+pub(super) fn all_defaults(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String, String)>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
+        if let [
+            ast::Value::Text(table),
+            ast::Value::Text(column),
+            ast::Value::Text(sql),
+        ] = row.as_slice()
+            && !table.starts_with('\u{0}')
+        {
+            out.push((table.clone(), column.clone(), sql.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `default_sql` is the sentinel of a `SERIAL` or identity column, which draws from the
+/// column's sequence and calls no other function.
+pub(super) fn draws_from_sequence(default_sql: &str) -> bool {
+    serial_sequence(default_sql).is_some()
+}
+
 /// Build a per-column fill vector for `table`, indexed by column ordinal: `Some(fill)` for a column
 /// with a `DEFAULT` or `SERIAL`, `None` otherwise. A regular default's SQL is re-parsed
 /// and analyzed to the column's type; a serial sentinel resolves its backing sequence. Returns an

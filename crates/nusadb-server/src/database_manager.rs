@@ -433,6 +433,7 @@ impl DatabaseManager {
             note_legacy_sequences(&engine, name);
             settle_incremental_views(&engine, name);
             settle_materialized_views(&engine, name);
+            sync_routine_dependencies(&engine, name);
         }
         spawn_purge_scheduler(&engine, name);
         // Keep this database's planner statistics fresh in the background (no-op if disabled).
@@ -2313,6 +2314,36 @@ fn note_legacy_sequences(engine: &BtreeEngine, db: &str) {
             db,
             error = %e,
             "could not settle the sequences that have no owner; they stay usable by superusers only"
+        ),
+    }
+}
+
+/// Record the functions every stored definition calls where the catalog of them does not hold it
+/// yet (definitions an earlier release made or changed), before any session can drop one (see
+/// [`sync_routine_dependencies`](nusadb_sql::sync_routine_dependencies)). A failure is logged as an
+/// error and the database still opens; the next open tries again.
+fn sync_routine_dependencies(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::sync_routine_dependencies(engine) {
+        Ok(synced) => {
+            if synced.recorded > 0 || synced.forgotten > 0 {
+                tracing::info!(
+                    db,
+                    recorded = synced.recorded,
+                    forgotten = synced.forgotten,
+                    "brought the record of the functions stored definitions call in line"
+                );
+            }
+            for (definition, why) in &synced.unanalyzed {
+                tracing::warn!(
+                    db,
+                    "could not read {definition} to record the functions it calls: {why}"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not record the functions stored definitions call; the next open tries again"
         ),
     }
 }

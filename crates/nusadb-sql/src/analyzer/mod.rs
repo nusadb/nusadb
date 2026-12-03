@@ -2916,10 +2916,16 @@ pub(crate) fn recording_bindings<R>(work: impl FnOnce() -> R) -> (R, NameBinding
     (result, names)
 }
 
-/// Keep what is analyzed until the returned guard drops out of the bindings being recorded: it is
-/// another definition's (see [`recording_bindings`]).
+/// Keep what is analyzed until the returned guard drops out of the bindings and the routine calls
+/// being recorded: it is another definition's (see [`recording_bindings`] and
+/// [`recording_calls`]).
 pub(super) fn pause_bindings() -> PausedBindings {
     BINDINGS.with(|cell| {
+        if let Some((_, paused)) = cell.borrow_mut().as_mut() {
+            *paused += 1;
+        }
+    });
+    CALLS.with(|cell| {
         if let Some((_, paused)) = cell.borrow_mut().as_mut() {
             *paused += 1;
         }
@@ -2933,6 +2939,11 @@ pub(super) struct PausedBindings;
 impl Drop for PausedBindings {
     fn drop(&mut self) {
         BINDINGS.with(|cell| {
+            if let Some((_, paused)) = cell.borrow_mut().as_mut() {
+                *paused = paused.saturating_sub(1);
+            }
+        });
+        CALLS.with(|cell| {
             if let Some((_, paused)) = cell.borrow_mut().as_mut() {
                 *paused = paused.saturating_sub(1);
             }
@@ -2966,6 +2977,167 @@ pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> 
 /// `EXECUTE` only, not `USAGE` on the routine's schema.
 pub(super) fn in_stored_text() -> bool {
     STORED_TEXT.with(std::cell::Cell::get)
+}
+
+/// A routine a stored definition calls, as the analysis of the definition resolved the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutineCall {
+    /// The routine's schema.
+    pub(crate) schema: String,
+    /// The routine's name.
+    pub(crate) name: String,
+    /// The declared types of its parameters, `None` for each of a routine an earlier release made.
+    pub(crate) param_types: Vec<Option<ColumnType>>,
+}
+
+thread_local! {
+    /// The routine calls being recorded for the stored definition analyzed on this thread
+    /// ([`recording_calls`]), with how many nested definitions have paused the recording.
+    static CALLS: std::cell::RefCell<Option<(Vec<RoutineCall>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work`, the analysis of a stored definition, and return with its result every routine its
+/// own text calls, each once, as the analysis resolved it. The routines a nested definition calls
+/// (a view the text reads, a policy of a table it reads, the body of a function it calls) are
+/// that definition's own and are left out. What was recorded before `work` failed is returned
+/// too.
+pub(crate) fn recording_calls<R>(work: impl FnOnce() -> R) -> (R, Vec<RoutineCall>) {
+    /// Puts back what an enclosing call was recording, also when `work` unwinds.
+    struct Restore(Option<(Vec<RoutineCall>, usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLS.with(|cell| {
+                cell.replace(self.0.take());
+            });
+        }
+    }
+    let restore = Restore(CALLS.with(|cell| cell.replace(Some((Vec::new(), 0)))));
+    let result = work();
+    let calls = CALLS
+        .with(|cell| cell.borrow().as_ref().map(|(calls, _)| calls.clone()))
+        .unwrap_or_default();
+    drop(restore);
+    (result, calls)
+}
+
+/// The text of a stored definition, and what it is analyzed over, for [`stored_calls`].
+pub(crate) enum StoredText<'a> {
+    /// A view's query, under the names it was bound to when it was made (`None` for a view made
+    /// without a record, whose relation names resolve through the catalog's path and whose
+    /// function names mean the default schema's functions).
+    Query {
+        /// The query.
+        sql: &'a str,
+        /// What its names were bound to.
+        names: Option<NameBindings>,
+    },
+    /// A row-level security policy's `USING` or `WITH CHECK` predicate over its table, under the
+    /// names it was bound to (`None`: every name in the default schema).
+    Policy {
+        /// The predicate.
+        sql: &'a str,
+        /// The table it filters.
+        table: &'a TableSchema,
+        /// What its names were bound to.
+        names: Option<NameBindings>,
+    },
+    /// An expression over a table's columns: a `CHECK`, a generated column, an index key or
+    /// predicate.
+    TableExpr {
+        /// The expression.
+        sql: &'a str,
+        /// The table.
+        table: &'a TableSchema,
+    },
+    /// An expression over no column: a column default.
+    Expr {
+        /// The expression.
+        sql: &'a str,
+    },
+    /// A domain's `CHECK`, over `VALUE` of the domain's base type.
+    ValueExpr {
+        /// The predicate.
+        sql: &'a str,
+        /// The base type.
+        ty: ColumnType,
+    },
+}
+
+/// Analyze the text of a stored definition the way it is analyzed where it is used, and return
+/// with the outcome every routine its own text calls (see [`recording_calls`]).
+pub(crate) fn stored_calls(
+    text: StoredText<'_>,
+    catalog: &dyn Catalog,
+) -> (Result<(), Error>, Vec<RoutineCall>) {
+    recording_calls(|| match text {
+        StoredText::Query { sql, names } => {
+            let ast::Statement::Select(sel) = crate::parse(sql)? else {
+                return Err(Error::Internal("a view's text is not a query".to_owned()));
+            };
+            analyze_select(
+                sel,
+                &view_path::Bound::new(catalog, names.unwrap_or_default()),
+            )
+            .map(drop)
+        },
+        StoredText::Policy { sql, table, names } => {
+            let expr = crate::parser::parse_expression(sql)?;
+            let bound = names.map_or_else(
+                || view_path::Bound::in_default_schema(catalog),
+                |names| view_path::Bound::new(catalog, names),
+            );
+            analyze_predicate(Some(expr), &single_table_scope(table), &bound).map(drop)
+        },
+        StoredText::TableExpr { sql, table } => {
+            let expr = crate::parser::parse_expression(sql)?;
+            analyze_expr(&expr, &single_table_scope(table), catalog, None).map(drop)
+        },
+        StoredText::Expr { sql } => {
+            let expr = crate::parser::parse_expression(sql)?;
+            analyze_expr(&expr, &[], catalog, None).map(drop)
+        },
+        StoredText::ValueExpr { sql, ty } => {
+            let expr = crate::parser::parse_expression(sql)?;
+            let value = ScopedColumn {
+                table: None,
+                qualifier: String::new(),
+                def: ColumnDef {
+                    name: "value".to_owned(),
+                    ty,
+                    nullable: true,
+                },
+                qualified_only: false,
+                composite_type: None,
+                enum_type: None,
+                select_granted: true,
+                whole_row_rank: IN_SCOPE_ORDER,
+            };
+            analyze_expr(&expr, &[value], catalog, None).map(drop)
+        },
+    })
+}
+
+/// Whether the routine calls of a stored definition are being recorded on this thread now.
+pub(super) fn recording_calls_now() -> bool {
+    CALLS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))
+}
+
+/// Record that the definition being analyzed calls the function `name` of `func.schema`.
+pub(super) fn note_call(name: &str, func: &FunctionDef) {
+    CALLS.with(|cell| {
+        if let Some((calls, 0)) = cell.borrow_mut().as_mut()
+            && !calls
+                .iter()
+                .any(|c| c.schema == func.schema && c.name == name)
+        {
+            calls.push(RoutineCall {
+                schema: func.schema.clone(),
+                name: name.to_owned(),
+                param_types: func.param_types.clone(),
+            });
+        }
+    });
 }
 
 /// Whether the bindings of a definition being made are being recorded on this thread now.

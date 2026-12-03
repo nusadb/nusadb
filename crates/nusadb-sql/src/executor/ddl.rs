@@ -3169,12 +3169,12 @@ fn drop_members(
             )?;
         }
     }
-    let spared = super::function::Spared {
-        functions: &[],
-        schema: Some(schema),
-    };
     for function in &members.functions {
-        super::function::refuse_if_called(engine, txn, schema, function, &spared)?;
+        let param_types =
+            super::function::lookup_function_definition_in(engine, txn, schema, function)?
+                .map(|def| def.param_types)
+                .unwrap_or_default();
+        super::routine_deps::refuse_if_called(engine, txn, schema, function, &param_types)?;
         crate::notice::notice(format!("drop cascades to function {schema}.{function}()"));
         super::function::delete_function_row(engine, txn, schema, function)?;
         let key = super::function::routine_key(schema, function);

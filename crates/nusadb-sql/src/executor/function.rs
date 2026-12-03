@@ -581,355 +581,26 @@ pub(super) fn run_drop_function(
         };
         let key = routine_key(&found.schema, &found.name);
         super::ownership::require(engine, txn, ast::ObjectKind::Function, &key, "drop")?;
-        if !dropping.contains(&(found.schema.clone(), found.name.clone())) {
-            dropping.push((found.schema, found.name));
+        if !dropping
+            .iter()
+            .any(|(s, n, _)| *s == found.schema && *n == found.name)
+        {
+            let types = input_types(found.param_count, &found.param_types);
+            dropping.push((found.schema, found.name, types));
         }
     }
-    // Every function the statement names is found before any goes, so a body among them that
-    // calls another of them does not hold it.
-    let spared = Spared {
-        functions: &dropping,
-        schema: None,
-    };
-    for (schema, name) in &dropping {
-        refuse_if_called(engine, txn, schema, name, &spared)?;
+    // A function a stored definition calls is held; the definitions are recorded when they are
+    // made.
+    for (schema, name, param_types) in &dropping {
+        super::routine_deps::refuse_if_called(engine, txn, schema, name, param_types)?;
     }
-    for (schema, name) in &dropping {
+    for (schema, name, _) in &dropping {
         let key = routine_key(schema, name);
         delete_function_row(engine, txn, schema, name)?;
         super::comment::forget(engine, txn, &super::comment::function_key(&key))?;
         super::ownership::forget(engine, txn, ast::ObjectKind::Function, &key)?;
     }
     Ok(ExecutionResult::FunctionDropped)
-}
-
-/// One catalog of stored definitions [`refuse_if_called`] reads: what the definition is, the catalog,
-/// its accepted row widths, the columns holding SQL text, and the column naming the definition.
-type DefinitionScan = (
-    &'static str,
-    &'static str,
-    &'static [usize],
-    &'static [usize],
-    usize,
-);
-
-/// The routines a drop takes away with the function it checks, whose bodies [`refuse_if_called`]
-/// does not read: they are gone once the statement commits.
-pub(super) struct Spared<'a> {
-    /// Functions the same statement drops, as `(schema, name)`.
-    pub(super) functions: &'a [(String, String)],
-    /// A schema the statement drops with every routine in it.
-    pub(super) schema: Option<&'a str>,
-}
-
-/// Refuse to drop the function `name` of `schema` while a stored definition calls it: a view, a
-/// materialized view, a row-level security policy, a trigger (its `WHEN` condition or its
-/// function), a column default or generated column, a table or domain `CHECK`, an index key or
-/// predicate, or the body of another function or procedure. Its text is read for a call of the
-/// name, bare or quoted, unqualified or qualified with `schema`; another function made under the
-/// name later must not take its place in a definition made over this one. `CASCADE` does not drop
-/// the dependents: drop them first.
-///
-/// # Errors
-/// `2BP01` naming the first dependent found.
-pub(super) fn refuse_if_called(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    name: &str,
-    spared: &Spared<'_>,
-) -> Result<(), Error> {
-    let depends = |kind: &str, what: &str| {
-        Error::DependentObjects(format!(
-            "cannot drop function {name} because other objects depend on it: {kind} {what} \
-             calls it"
-        ))
-    };
-    let scans: [DefinitionScan; 6] = [
-        ("view", super::VIEW_CATALOG, &[2], &[1], 0),
-        (
-            "materialized view",
-            super::MATVIEW_CATALOG,
-            &[3, 2],
-            &[1],
-            0,
-        ),
-        ("policy", super::POLICY_CATALOG, &[8, 7], &[4, 5], 1),
-        (
-            "trigger",
-            super::trigger::TRIGGER_CATALOG,
-            &[9, 8, 7],
-            &[5, 6],
-            0,
-        ),
-        (
-            "column default of table",
-            super::coldefault::DEFAULT_CATALOG,
-            &[3],
-            &[2],
-            0,
-        ),
-        ("domain", super::DOMAIN_CATALOG, &[2], &[1], 0),
-    ];
-    for (kind, catalog, widths, texts, label) in scans {
-        for row in super::ddl::scan_text_catalog(engine, txn, catalog, widths)? {
-            let calls = texts
-                .iter()
-                .filter_map(|&i| row.get(i))
-                .any(|text| text_calls(text, schema, name));
-            if calls {
-                return Err(depends(kind, &row.get(label).cloned().unwrap_or_default()));
-            }
-        }
-    }
-    for (namespace, table) in engine.list_tables_qualified_as_of(txn)? {
-        let Some(def) = engine.lookup_table_as_of_in(txn, &namespace, &table)? else {
-            continue;
-        };
-        for c in engine.list_constraints_as_of(txn, def.id)? {
-            // The checks the engine derives from a column's declared type are its own, not
-            // written by anyone, and call built-in functions only.
-            if c.name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX) {
-                continue;
-            }
-            let text = c.expr.as_deref().map(String::from_utf8_lossy);
-            if text.is_some_and(|text| text_calls(&text, schema, name)) {
-                return Err(depends(
-                    "constraint",
-                    &format!("{} of table {table}", c.name),
-                ));
-            }
-        }
-        for index in engine.list_indexes_as_of(txn, def.id)? {
-            let calls = index
-                .key_exprs
-                .iter()
-                .chain(&index.predicate)
-                .any(|text| text_calls(text, schema, name));
-            if calls {
-                return Err(depends("index", &index.name));
-            }
-        }
-    }
-    let spared_schema = |of: &str| spared.schema == Some(of);
-    for f in all_functions(engine, txn)? {
-        let gone = spared_schema(&f.schema)
-            || spared
-                .functions
-                .iter()
-                .any(|(s, n)| *s == f.schema && *n == f.name);
-        if !gone && text_calls(&f.body, schema, name) {
-            return Err(depends("function", &routine_key(&f.schema, &f.name)));
-        }
-    }
-    for p in super::procedure::all_procedures(engine, txn)? {
-        if !spared_schema(&p.schema) && text_calls(&p.body, schema, name) {
-            return Err(depends("procedure", &routine_key(&p.schema, &p.name)));
-        }
-    }
-    Ok(())
-}
-
-/// A name as [`text_calls`] compares it: each character lowercased on its own and the final form
-/// of sigma read as the other, so every spelling a reader could resolve to the name (an unquoted
-/// one in any case, or the quoted name itself) compares equal to it. Names that differ only in
-/// case compare equal too, which only refuses a drop more often.
-fn fold_name(name: &str) -> String {
-    name.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == '\u{3c2}' { '\u{3c3}' } else { c })
-        .collect()
-}
-
-/// A token of stored SQL text as [`text_calls`] reads it.
-#[derive(PartialEq)]
-enum CallToken {
-    /// An identifier, bare or quoted, folded by [`fold_name`].
-    Name(String),
-    /// A punctuation character.
-    Punct(char),
-    /// A number, or the `$n` of a parameter.
-    Other,
-}
-
-/// Split `text` into [`CallToken`]s, skipping white space and comments, and push the content of
-/// every string literal (quoted or dollar-quoted) to `strings`: a body or a dynamic statement in a
-/// string is read as text of its own.
-fn call_tokens(text: &str, strings: &mut Vec<String>) -> Vec<CallToken> {
-    let chars: Vec<char> = text.chars().collect();
-    let at = |i: usize| chars.get(i).copied();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(c) = at(i) {
-        if c.is_whitespace() {
-            i += 1;
-        } else if c == '-' && at(i + 1) == Some('-') {
-            while at(i).is_some_and(|c| c != '\n') {
-                i += 1;
-            }
-        } else if c == '/' && at(i + 1) == Some('*') {
-            let mut depth = 0usize;
-            while at(i).is_some() {
-                if at(i) == Some('/') && at(i + 1) == Some('*') {
-                    depth += 1;
-                    i += 2;
-                } else if at(i) == Some('*') && at(i + 1) == Some('/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        } else if c == '"' || c == '\'' {
-            // A doubled quote stands for itself; an unterminated literal runs to the end.
-            let quote = c;
-            let mut content = String::new();
-            i += 1;
-            while let Some(d) = at(i) {
-                i += 1;
-                if d != quote {
-                    content.push(d);
-                } else if at(i) == Some(quote) {
-                    content.push(quote);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if quote == '"' {
-                out.push(CallToken::Name(fold_name(&content)));
-            } else {
-                strings.push(content);
-                out.push(CallToken::Other);
-            }
-        } else if c == '$' && at(i + 1).is_some_and(|d| d.is_ascii_digit()) {
-            i += 1;
-            while at(i).is_some_and(|d| d.is_ascii_digit()) {
-                i += 1;
-            }
-            out.push(CallToken::Other);
-        } else if c == '$' {
-            // `$tag$ ... $tag$`: the tag is letters, digits and underscores.
-            let mut j = i + 1;
-            while at(j).is_some_and(|d| d.is_alphanumeric() || d == '_') {
-                j += 1;
-            }
-            if at(j) == Some('$') {
-                let tag: String = chars.get(i..=j).unwrap_or_default().iter().collect();
-                let rest: String = chars.get(j + 1..).unwrap_or_default().iter().collect();
-                let (content, consumed) =
-                    rest.find(&tag).map_or((rest.as_str(), rest.len()), |end| {
-                        (rest.get(..end).unwrap_or_default(), end + tag.len())
-                    });
-                strings.push(content.to_owned());
-                i = j + 1 + rest.get(..consumed).unwrap_or_default().chars().count();
-                out.push(CallToken::Other);
-            } else {
-                out.push(CallToken::Punct(c));
-                i += 1;
-            }
-        } else if c.is_ascii_digit() {
-            while at(i).is_some_and(|d| d.is_ascii_digit()) {
-                i += 1;
-            }
-            out.push(CallToken::Other);
-        } else if c.is_alphanumeric() || c == '_' {
-            let begin = i;
-            while at(i).is_some_and(|d| d.is_alphanumeric() || d == '_' || d == '$') {
-                i += 1;
-            }
-            let word: String = chars.get(begin..i).unwrap_or_default().iter().collect();
-            out.push(CallToken::Name(fold_name(&word)));
-        } else {
-            out.push(CallToken::Punct(c));
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Whether `text` holds a call of the function `name` of `schema`: the name, bare or quoted, in
-/// any case, followed by `(`, unqualified or qualified with `schema`. Comments are skipped, and
-/// the text of every string literal is read too, so a call in a quoted body or a dynamic statement
-/// counts. Every reading errs towards a call, which only refuses a drop more often.
-fn text_calls(text: &str, schema: &str, name: &str) -> bool {
-    let name = fold_name(name);
-    let schema = fold_name(schema);
-    let mut pending = vec![text.to_owned()];
-    while let Some(text) = pending.pop() {
-        let tokens = call_tokens(&text, &mut pending);
-        for (i, token) in tokens.iter().enumerate() {
-            if *token != CallToken::Name(name.clone())
-                || tokens.get(i + 1) != Some(&CallToken::Punct('('))
-            {
-                continue;
-            }
-            let qualifier = match i.checked_sub(1).and_then(|d| tokens.get(d)) {
-                Some(CallToken::Punct('.')) => i.checked_sub(2).and_then(|q| tokens.get(q)),
-                _ => None,
-            };
-            match qualifier {
-                Some(CallToken::Name(other)) if *other != schema => {},
-                _ => return true,
-            }
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod text_call_tests {
-    use super::text_calls;
-
-    #[test]
-    fn a_call_is_found_however_the_name_is_spelled() {
-        for text in [
-            "hq(v) > 0",
-            "\"hq\"(v) > 0",
-            "NOT \"hq\"(v)",
-            "NOT\"hq\"(v)",
-            "SELECT public.\"hq\" (1) AS x",
-            "SELECT \"public\".hq(1)",
-            "SELECT \"PUBLIC\" . \"HQ\"  (1)",
-            "SELECT public . hq (1)",
-            "EXECUTE FUNCTION \"HQ\"()",
-            "coalesce(HQ (v), 0)",
-            "hq/* a comment */(v)",
-            "hq -- a comment\n(v)",
-            "db.public.hq(1)",
-            "SELECT 'it''s', hq(1)",
-            "BEGIN EXECUTE 'SELECT hq(1)'; END",
-            "BEGIN EXECUTE $q$SELECT \"hq\"(1)$q$; END",
-            "SELECT '--', hq(1)",
-            "SELECT 1, hq(1) FROM t WHERE v>1AND hq(v) > 0",
-        ] {
-            assert!(text_calls(text, "public", "hq"), "{text}");
-        }
-        for text in [
-            "xhq(v)",
-            "hq_2(v)",
-            "other.hq(1)",
-            "\"other\".\"hq\"(1)",
-            "hq + 1",
-            "SELECT hq FROM t",
-            "SELECT \"hq\" FROM t",
-        ] {
-            assert!(!text_calls(text, "public", "hq"), "{text}");
-        }
-    }
-
-    #[test]
-    fn a_quoted_name_matches_in_any_case_and_with_quotes_inside() {
-        assert!(text_calls("\"MixQ\"(v)", "public", "MixQ"));
-        assert!(text_calls("mixq(v)", "public", "MixQ"));
-        assert!(text_calls("\"h\"\"q\"(v)", "public", "h\"q"));
-        assert!(text_calls("\"a b\" (v)", "public", "a b"));
-        assert!(text_calls("sq.\"Σ\"(v)", "SQ", "σ"));
-        assert!(text_calls("SQ.ΑΣ(v)", "sq", "ας"));
-    }
 }
 
 /// The types recorded for a routine's `count` parameters: what the row holds, or untyped.
@@ -1012,6 +683,38 @@ pub fn resolve_function_definition(
         }
     }
     Ok(best.map(|(_, f)| f.into_def()))
+}
+
+/// Hold the function `name` of `schema` until `txn` ends: its catalog row is locked shared, so no
+/// other transaction drops or replaces it meanwhile. `false` when there is no such function, or a
+/// transaction that committed after `txn`'s snapshot dropped it.
+///
+/// # Errors
+/// `40001` when another transaction holds it for a drop or a replacement.
+pub(super) fn hold_function(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(false);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let f = decode_function_row(&bytes)?;
+        if f.schema == schema && f.name == name {
+            drop(scan);
+            let locked = engine.lock_row_current(
+                txn,
+                cat.id,
+                tid,
+                nusadb_core::engine::RowLockMode::Shared,
+            )?;
+            return Ok(!matches!(locked, nusadb_core::engine::LockedRow::Deleted));
+        }
+    }
+    Ok(false)
 }
 
 /// Look up the function catalog, creating it (lazily) if it does not exist yet.

@@ -2076,12 +2076,17 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
     // without a record (by an earlier release) resolves through the reader's path, as it always did.
     let bindings = catalog.lookup_view_bindings(name, &sql)?;
     let result = match crate::parse(&sql) {
-        Ok(ast::Statement::Select(sel)) => super::reading_stored_text(true, || match bindings {
-            Some(names) => analyze_select(
+        // A view made without a record resolves its relation names through the reader's path, as
+        // it always did, and calls the default schema's functions, the only ones there were when
+        // it was made.
+        Ok(ast::Statement::Select(sel)) => super::reading_stored_text(true, || {
+            analyze_select(
                 sel,
-                &super::view_path::Bound::new(catalog.catalog_for_stored_sql(), names),
-            ),
-            None => analyze_select(sel, catalog.catalog_for_stored_sql()),
+                &super::view_path::Bound::new(
+                    catalog.catalog_for_stored_sql(),
+                    bindings.unwrap_or_default(),
+                ),
+            )
         }),
         Ok(_) => Err(Error::Internal(format!(
             "view `{name}` definition is not a SELECT"

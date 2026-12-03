@@ -1,0 +1,1185 @@
+//! The routines each stored definition calls, recorded as the definition is made.
+//!
+//! A view, a materialized view, a row-level security policy, a trigger (its `WHEN` condition and
+//! its function), a column default or generated column, a table `CHECK`, an index key or partial
+//! index predicate and a domain `CHECK` keep SQL text, and the text can call functions. When such a
+//! definition is made or replaced, its text is analyzed the way it is analyzed where it is used,
+//! and every function the analysis resolves is recorded, by schema, name and parameter types, in
+//! the engine-scoped catalog [`CATALOG`]: one row per definition and function it calls. A
+//! definition that calls no function has no row. The rows are written in the transaction that
+//! makes the definition, so a rolled-back definition leaves none, and each function a row names is
+//! held (its catalog row locked shared) until that transaction ends, so a concurrent `DROP
+//! FUNCTION` and the definition never both commit.
+//!
+//! `DROP FUNCTION` reads the catalog: a function a definition calls is not dropped (`2BP01`). A row
+//! whose definition is gone (dropped by a statement that does not tidy the catalog, or by an
+//! earlier release) holds nothing and is removed then.
+//!
+//! The routine bodies of functions and procedures are text the engine looks names up in when they
+//! run, wherever they are called from, so no fixed routine can be recorded for them: they hold
+//! nothing, as in the reference.
+//!
+//! An earlier release writes definitions without recording them. As a database opens, before any
+//! session, [`sync_routine_dependencies`] reads every definition and brings the catalog in line:
+//! a definition whose text is what its rows were recorded from (each row keeps a digest of it)
+//! keeps them; any other is analyzed again, and rows of definitions that are gone are removed.
+#![allow(clippy::wildcard_imports)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::*;
+use crate::analyzer::{RoutineCall, StoredText};
+use nusadb_core::engine::{ConstraintKind, Tid};
+
+/// Engine-scoped catalog of the functions stored definitions call (see the module docs).
+pub(super) const CATALOG: &str = "nusadb_dependencies";
+
+/// The catalog's columns, in order.
+const COLUMNS: [&str; 9] = [
+    "kind",
+    "schema",
+    "relation",
+    "name",
+    "routine_kind",
+    "routine_schema",
+    "routine_name",
+    "routine_args",
+    "source",
+];
+
+/// Nine text columns.
+const ROW_SCHEMA: [ColumnType; 9] = [ColumnType::Text; 9];
+
+/// What kind of definition depends on a routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Kind {
+    View,
+    MaterializedView,
+    Policy,
+    Trigger,
+    ColumnDefault,
+    GeneratedColumn,
+    Check,
+    Index,
+    Domain,
+}
+
+impl Kind {
+    const ALL: [Self; 9] = [
+        Self::View,
+        Self::MaterializedView,
+        Self::Policy,
+        Self::Trigger,
+        Self::ColumnDefault,
+        Self::GeneratedColumn,
+        Self::Check,
+        Self::Index,
+        Self::Domain,
+    ];
+
+    /// The catalog's spelling of the kind.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::MaterializedView => "materialized view",
+            Self::Policy => "policy",
+            Self::Trigger => "trigger",
+            Self::ColumnDefault => "column default",
+            Self::GeneratedColumn => "generated column",
+            Self::Check => "check constraint",
+            Self::Index => "index",
+            Self::Domain => "domain",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
+
+    /// Whether the definition belongs to a table (its `relation`).
+    const fn on_table(self) -> bool {
+        matches!(
+            self,
+            Self::Policy
+                | Self::Trigger
+                | Self::ColumnDefault
+                | Self::GeneratedColumn
+                | Self::Check
+                | Self::Index
+        )
+    }
+}
+
+/// A definition that can call routines: its kind, and where it is. A view is named by its view
+/// catalog key, a materialized view and a domain by their names; a definition of a table by the
+/// table's schema and name and its own name (a column's, for a default or generated column).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Dependent {
+    pub(super) kind: Kind,
+    pub(super) schema: String,
+    pub(super) relation: String,
+    pub(super) name: String,
+}
+
+impl Dependent {
+    fn on(kind: Kind, schema: &str, relation: &str, name: &str) -> Self {
+        Self {
+            kind,
+            schema: schema.to_owned(),
+            relation: relation.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn view(key: &str) -> Self {
+        Self::on(Kind::View, "", "", key)
+    }
+
+    fn matview(name: &str) -> Self {
+        Self::on(Kind::MaterializedView, "", "", name)
+    }
+
+    fn domain(name: &str) -> Self {
+        Self::on(Kind::Domain, "", "", name)
+    }
+
+    /// How a message names it.
+    fn describe(&self) -> String {
+        let table = || crate::analyzer::qualified_display(&self.schema, &self.relation);
+        match self.kind {
+            Kind::View => format!("view {}", self.name),
+            Kind::MaterializedView => format!("materialized view {}", self.name),
+            Kind::Policy => format!("policy {} on table {}", self.name, table()),
+            Kind::Trigger => format!("trigger {} on table {}", self.name, table()),
+            Kind::ColumnDefault => {
+                format!(
+                    "default value for column {} of table {}",
+                    self.name,
+                    table()
+                )
+            },
+            Kind::GeneratedColumn => format!("column {} of table {}", self.name, table()),
+            Kind::Check => format!("constraint {} on table {}", self.name, table()),
+            Kind::Index => format!("index {}", self.name),
+            Kind::Domain => format!("type {}", self.name),
+        }
+    }
+}
+
+/// One catalog row.
+struct Row {
+    tid: Tid,
+    dependent: Dependent,
+    routine_schema: String,
+    routine_name: String,
+    source: String,
+}
+
+/// The catalog's id, if it exists.
+fn catalog_id(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<nusadb_core::TableId>, Error> {
+    Ok(engine.lookup_table_as_of(txn, CATALOG)?.map(|t| t.id))
+}
+
+/// The catalog's id, creating it if it does not exist yet.
+fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core::TableId, Error> {
+    if let Some(id) = catalog_id(engine, txn)? {
+        return Ok(id);
+    }
+    let def = TableDef {
+        schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+        name: CATALOG.to_owned(),
+        columns: COLUMNS
+            .iter()
+            .map(|name| ColumnDef {
+                name: (*name).to_owned(),
+                ty: ColumnType::Text,
+                nullable: false,
+            })
+            .collect(),
+    };
+    super::create_catalog_table(engine, txn, &def)
+}
+
+/// Every row of the catalog. A row this build cannot read is passed over: it names nothing this
+/// build knows to hold.
+fn rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let Some(id) = catalog_id(engine, txn)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let Ok(values) = row::decode(&bytes, &ROW_SCHEMA) else {
+            continue;
+        };
+        let text: Vec<&str> = values
+            .iter()
+            .map(|v| match v {
+                ast::Value::Text(s) => s.as_str(),
+                _ => "",
+            })
+            .collect();
+        let [
+            kind,
+            schema,
+            relation,
+            name,
+            _routine_kind,
+            routine_schema,
+            routine_name,
+            _args,
+            source,
+        ] = text.as_slice()
+        else {
+            continue;
+        };
+        let Some(kind) = Kind::parse(kind) else {
+            continue;
+        };
+        out.push(Row {
+            tid,
+            dependent: Dependent::on(kind, schema, relation, name),
+            routine_schema: (*routine_schema).to_owned(),
+            routine_name: (*routine_name).to_owned(),
+            source: (*source).to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// The digest a row keeps of the text it was recorded from: the hex of the first 16 bytes of the
+/// text's SHA-256.
+fn digest(parts: &[&str]) -> String {
+    let joined = parts.join("\u{0}");
+    let mut out = String::with_capacity(32);
+    for byte in super::crypto::sha256(joined.as_bytes()).iter().take(16) {
+        for nibble in [byte >> 4, byte & 0xf] {
+            out.extend(char::from_digit(u32::from(nibble), 16));
+        }
+    }
+    out
+}
+
+/// The text of one definition, and what it is analyzed over.
+enum Text {
+    View {
+        sql: String,
+        names: Option<crate::analyzer::NameBindings>,
+    },
+    Matview {
+        sql: String,
+        path: Vec<String>,
+        bound: Option<matview_tables::Bindings>,
+    },
+    Policy {
+        table: TableSchema,
+        using: Option<String>,
+        check: Option<String>,
+        names: Option<crate::analyzer::NameBindings>,
+    },
+    Trigger {
+        table: TableSchema,
+        when: Option<String>,
+        action: String,
+    },
+    Default {
+        sql: String,
+    },
+    TableExprs {
+        table: TableSchema,
+        exprs: Vec<String>,
+    },
+    Domain {
+        base: String,
+        checks: Vec<String>,
+    },
+}
+
+impl Text {
+    /// The digest of what the analysis of the text reads.
+    fn source(&self) -> String {
+        match self {
+            Self::View { sql, names } => digest(&[
+                sql,
+                &names
+                    .as_ref()
+                    .map_or_else(String::new, crate::analyzer::NameBindings::encode),
+                if names.is_some() { "1" } else { "0" },
+            ]),
+            Self::Matview { sql, path, .. } => digest(&[sql, &path.join(",")]),
+            Self::Policy {
+                using,
+                check,
+                names,
+                ..
+            } => digest(&[
+                using.as_deref().unwrap_or_default(),
+                check.as_deref().unwrap_or_default(),
+                &names
+                    .as_ref()
+                    .map_or_else(String::new, crate::analyzer::NameBindings::encode),
+                if names.is_some() { "1" } else { "0" },
+            ]),
+            Self::Trigger { when, action, .. } => {
+                digest(&[when.as_deref().unwrap_or_default(), action])
+            },
+            Self::Default { sql } => digest(&[sql]),
+            Self::TableExprs { exprs, .. } => {
+                let parts: Vec<&str> = exprs.iter().map(String::as_str).collect();
+                digest(&parts)
+            },
+            Self::Domain { base, checks } => {
+                let mut parts = vec![base.as_str()];
+                parts.extend(checks.iter().map(String::as_str));
+                digest(&parts)
+            },
+        }
+    }
+
+    /// The functions the text calls, as the engine resolves them where the text is used. What the
+    /// analysis recorded before it failed (a definition reading something an earlier release
+    /// dropped) is returned too, with the failure.
+    fn calls(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> (Result<(), Error>, Vec<RoutineCall>) {
+        // Analyzed for what it calls, never run: as the superuser, so no privilege or policy of
+        // the session making the definition changes what the text is found to call.
+        session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+            self.calls_as_superuser(engine, txn)
+        })
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per kind of definition, each the analysis it is used with"
+    )]
+    fn calls_as_superuser(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> (Result<(), Error>, Vec<RoutineCall>) {
+        let session = ExecCatalog::new(engine, txn);
+        match self {
+            Self::View { sql, names } => crate::analyzer::stored_calls(
+                StoredText::Query {
+                    sql,
+                    names: names.clone(),
+                },
+                &session,
+            ),
+            Self::Matview { sql, path, bound } => {
+                let catalog = ExecCatalog::for_stored_definition(
+                    engine,
+                    txn,
+                    crate::BOOTSTRAP_SUPERUSER.to_owned(),
+                    path.clone(),
+                );
+                let catalog = match bound {
+                    Some(bound) => catalog.reading(bound.clone()),
+                    None => catalog,
+                };
+                crate::analyzer::stored_calls(StoredText::Query { sql, names: None }, &catalog)
+            },
+            Self::Policy {
+                table,
+                using,
+                check,
+                names,
+            } => {
+                let mut all = Vec::new();
+                for sql in [using, check].into_iter().flatten() {
+                    let (outcome, calls) = crate::analyzer::stored_calls(
+                        StoredText::Policy {
+                            sql,
+                            table,
+                            names: names.clone(),
+                        },
+                        &session,
+                    );
+                    merge(&mut all, calls);
+                    if outcome.is_err() {
+                        return (outcome, all);
+                    }
+                }
+                (Ok(()), all)
+            },
+            Self::Trigger {
+                table,
+                when,
+                action,
+            } => {
+                let mut all = Vec::new();
+                if let Some(key) = trigger::execute_function_target(action)
+                    && let Ok(Some(def)) =
+                        super::function::lookup_function_definition(engine, txn, key)
+                {
+                    let (_, name) = super::function::split_routine_key(key);
+                    all.push(RoutineCall {
+                        schema: def.schema,
+                        name: name.to_owned(),
+                        param_types: def.param_types,
+                    });
+                }
+                if let Some(when) = when {
+                    let (outcome, calls) = trigger::when_calls(when, table, engine, txn);
+                    merge(&mut all, calls);
+                    return (outcome, all);
+                }
+                (Ok(()), all)
+            },
+            Self::Default { sql } => {
+                crate::analyzer::stored_calls(StoredText::Expr { sql }, &session)
+            },
+            Self::TableExprs { table, exprs } => {
+                let mut all = Vec::new();
+                for sql in exprs {
+                    let (outcome, calls) = crate::analyzer::stored_calls(
+                        StoredText::TableExpr { sql, table },
+                        &session,
+                    );
+                    merge(&mut all, calls);
+                    if outcome.is_err() {
+                        return (outcome, all);
+                    }
+                }
+                (Ok(()), all)
+            },
+            Self::Domain { base, checks } => {
+                let ty = match crate::parser::parse_column_type(base) {
+                    Ok(ty) => ty,
+                    Err(e) => return (Err(e), Vec::new()),
+                };
+                let mut all = Vec::new();
+                for sql in checks {
+                    let (outcome, calls) =
+                        crate::analyzer::stored_calls(StoredText::ValueExpr { sql, ty }, &session);
+                    merge(&mut all, calls);
+                    if outcome.is_err() {
+                        return (outcome, all);
+                    }
+                }
+                (Ok(()), all)
+            },
+        }
+    }
+}
+
+/// Add `more` to `all`, each routine once.
+fn merge(all: &mut Vec<RoutineCall>, more: Vec<RoutineCall>) {
+    for call in more {
+        if !all
+            .iter()
+            .any(|c| c.schema == call.schema && c.name == call.name)
+        {
+            all.push(call);
+        }
+    }
+}
+
+/// Replace what is recorded for `dependent` (rows `existing` holds for it) with one row per
+/// function `calls` names. Each function is held until `txn` ends ([`hold`]).
+fn write(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dependent: &Dependent,
+    source: &str,
+    calls: &[RoutineCall],
+    existing: &[&Row],
+) -> Result<(), Error> {
+    let unchanged = existing.len() == calls.len()
+        && existing.iter().all(|row| row.source == source)
+        && calls.iter().all(|call| {
+            existing
+                .iter()
+                .any(|row| row.routine_schema == call.schema && row.routine_name == call.name)
+        });
+    for call in calls {
+        hold(engine, txn, &call.schema, &call.name)?;
+    }
+    if unchanged {
+        return Ok(());
+    }
+    if let Some(id) = catalog_id(engine, txn)? {
+        for row in existing {
+            engine.delete(txn, id, row.tid)?;
+        }
+    }
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let id = ensure(engine, txn)?;
+    for call in calls {
+        let types: Vec<ColumnType> = call.param_types.iter().flatten().copied().collect();
+        let args = if types.len() == call.param_types.len() {
+            super::function::encode_param_types(&types)
+        } else {
+            String::new()
+        };
+        let values = [
+            dependent.kind.as_str(),
+            &dependent.schema,
+            &dependent.relation,
+            &dependent.name,
+            "function",
+            &call.schema,
+            &call.name,
+            &args,
+            source,
+        ]
+        .map(|v| ast::Value::Text(v.to_owned()));
+        engine.insert(txn, id, &row::encode(&values, &ROW_SCHEMA)?)?;
+    }
+    Ok(())
+}
+
+/// Hold the function `name` of `schema` until `txn` ends: lock its catalog row shared, so a
+/// transaction dropping it and one making a definition that calls it never both commit.
+///
+/// # Errors
+/// `40001` when another transaction holds it for a drop or a replacement, or dropped it since
+/// `txn`'s snapshot.
+fn hold(engine: &dyn StorageEngine, txn: TxnId, schema: &str, name: &str) -> Result<(), Error> {
+    if super::function::hold_function(engine, txn, schema, name)? {
+        return Ok(());
+    }
+    Err(Error::Coded {
+        message: format!(
+            "function {} was dropped by a concurrent transaction",
+            super::function::routine_key(schema, name)
+        ),
+        sqlstate: "40001",
+    })
+}
+
+/// Record what each of `texts` calls, replacing what was recorded for it, and remove what was
+/// recorded for the other definitions `scope` covers.
+fn record(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    texts: Vec<(Dependent, Text)>,
+    scope: impl Fn(&Dependent) -> bool,
+) -> Result<(), Error> {
+    let all = rows(engine, txn)?;
+    let mut by_dependent: BTreeMap<&Dependent, Vec<&Row>> = BTreeMap::new();
+    for row in all.iter().filter(|row| scope(&row.dependent)) {
+        by_dependent.entry(&row.dependent).or_default().push(row);
+    }
+    let mut seen = Vec::with_capacity(texts.len());
+    for (dependent, text) in texts {
+        let existing = by_dependent.get(&dependent).cloned().unwrap_or_default();
+        let source = text.source();
+        // Analyzed again only when the text is not what the rows were recorded from.
+        let current = !existing.is_empty() && existing.iter().all(|row| row.source == source);
+        if !current {
+            let (_, calls) = text.calls(engine, txn);
+            write(engine, txn, &dependent, &source, &calls, &existing)?;
+        }
+        seen.push(dependent);
+    }
+    if let Some(id) = catalog_id(engine, txn)? {
+        for (dependent, rows) in by_dependent {
+            if !seen.contains(dependent) {
+                for row in rows {
+                    engine.delete(txn, id, row.tid)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- The definitions of a table, a view, a materialized view, a domain -------------------------
+
+/// The policies, triggers and column defaults of every table, read once, by table.
+#[derive(Default)]
+struct TableTexts {
+    policies: HashMap<(String, String), Vec<crate::PolicyDef>>,
+    triggers: HashMap<(String, String), Vec<trigger::TriggerText>>,
+    defaults: HashMap<String, Vec<(String, String)>>,
+}
+
+impl TableTexts {
+    /// Read them for every table, or (`only`) for one.
+    fn load(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        only: Option<(&str, &str)>,
+    ) -> Result<Self, Error> {
+        let mut texts = Self::default();
+        let wanted = |schema: &str, table: &str| only.is_none_or(|o| o == (schema, table));
+        if let Some((schema, table)) = only {
+            texts.policies.insert(
+                (schema.to_owned(), table.to_owned()),
+                super::lookup_policies_for(engine, txn, schema, table)?,
+            );
+        } else {
+            for (schema, table, policy) in super::all_policies(engine, txn)? {
+                texts
+                    .policies
+                    .entry((schema, table))
+                    .or_default()
+                    .push(policy);
+            }
+        }
+        for (schema, table, trigger) in trigger::all_triggers(engine, txn)? {
+            if wanted(&schema, &table) {
+                texts
+                    .triggers
+                    .entry((schema, table))
+                    .or_default()
+                    .push(trigger);
+            }
+        }
+        for (key, column, sql) in coldefault::all_defaults(engine, txn)? {
+            texts.defaults.entry(key).or_default().push((column, sql));
+        }
+        Ok(texts)
+    }
+}
+
+/// Every definition of `table` that can call a function.
+fn table_texts(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    texts: &TableTexts,
+) -> Result<Vec<(Dependent, Text)>, Error> {
+    let (schema, name) = (table.schema.as_str(), table.name.as_str());
+    let on = |kind, own: &str| Dependent::on(kind, schema, name, own);
+    let mut out = Vec::new();
+    let key = coldefault::catalog_key(schema, name);
+    for (column, sql) in texts.defaults.get(&key).into_iter().flatten() {
+        if let Some(expr) = coldefault::generated_expr(sql) {
+            out.push((
+                on(Kind::GeneratedColumn, column),
+                Text::TableExprs {
+                    table: table.clone(),
+                    exprs: vec![expr.to_owned()],
+                },
+            ));
+        } else if !coldefault::draws_from_sequence(sql) {
+            out.push((
+                on(Kind::ColumnDefault, column),
+                Text::Default { sql: sql.clone() },
+            ));
+        }
+    }
+    for c in engine.list_constraints_as_of(txn, table.id)? {
+        // The checks the engine derives from a column's declared type call built-ins only.
+        if c.kind != ConstraintKind::Check || c.name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX)
+        {
+            continue;
+        }
+        let Some(expr) = c.expr.as_deref() else {
+            continue;
+        };
+        out.push((
+            on(Kind::Check, &c.name),
+            Text::TableExprs {
+                table: table.clone(),
+                exprs: vec![String::from_utf8_lossy(expr).into_owned()],
+            },
+        ));
+    }
+    for index in engine.list_indexes_as_of(txn, table.id)? {
+        if index.key_exprs.is_empty() && index.predicate.is_none() {
+            continue;
+        }
+        let exprs = index
+            .key_exprs
+            .iter()
+            .chain(&index.predicate)
+            .cloned()
+            .collect();
+        out.push((
+            on(Kind::Index, &index.name),
+            Text::TableExprs {
+                table: table.clone(),
+                exprs,
+            },
+        ));
+    }
+    let here = (schema.to_owned(), name.to_owned());
+    for policy in texts.policies.get(&here).into_iter().flatten() {
+        let names = super::lookup_policy_bindings(engine, txn, schema, name, policy)?;
+        out.push((
+            on(Kind::Policy, &policy.name),
+            Text::Policy {
+                table: table.clone(),
+                using: policy.using.clone(),
+                check: policy.check.clone(),
+                names,
+            },
+        ));
+    }
+    for trigger in texts.triggers.get(&here).into_iter().flatten() {
+        out.push((
+            on(Kind::Trigger, &trigger.name),
+            Text::Trigger {
+                table: table.clone(),
+                when: trigger.when.clone(),
+                action: trigger.action.clone(),
+            },
+        ));
+    }
+    Ok(out)
+}
+
+/// A plain view, if `key` names one.
+fn view_text(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<(Dependent, Text)>, Error> {
+    let Some(sql) = load_view_def(engine, txn, VIEW_CATALOG, key)? else {
+        return Ok(None);
+    };
+    let names = super::lookup_view_bindings(engine, txn, key, &sql)?;
+    Ok(Some((Dependent::view(key), Text::View { sql, names })))
+}
+
+/// A materialized view, if `name` names one.
+fn matview_text(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Option<(Dependent, Text)>, Error> {
+    let Some(sql) = load_view_def(engine, txn, MATVIEW_CATALOG, name)? else {
+        return Ok(None);
+    };
+    let bound = match engine.lookup_table_as_of(txn, name)? {
+        Some(table) => matview_tables::load(engine, txn, table.id)?,
+        None => None,
+    };
+    let path = super::matview_search_path(engine, txn, name)?;
+    Ok(Some((
+        Dependent::matview(name),
+        Text::Matview { sql, path, bound },
+    )))
+}
+
+/// A domain, if `name` names one with a `CHECK`.
+fn domain_text(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Option<(Dependent, Text)>, Error> {
+    Ok(super::lookup_domain(engine, txn, name)?.map(|def| {
+        (
+            Dependent::domain(name),
+            Text::Domain {
+                base: def.base_type_sql,
+                checks: def.checks,
+            },
+        )
+    }))
+}
+
+// --- After a statement --------------------------------------------------------------------------
+
+/// What a statement leaves to record: the definitions of a table, a view, a materialized view or a
+/// domain it made, replaced, renamed or dropped.
+#[derive(Debug, Clone)]
+pub(super) enum Touched {
+    Table { schema: String, name: String },
+    View(String),
+    Matview(String),
+    Domain(String),
+}
+
+/// What `plan` touches, read before it runs.
+pub(super) fn touched_by(
+    plan: &PhysicalPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<Touched> {
+    let table = |schema: &str, name: &str| Touched::Table {
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+    };
+    match plan {
+        PhysicalPlan::CreateTable(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::DropTable(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::CreatePolicy(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::DropPolicy(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::CreateTrigger(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::DropTrigger(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::AlterTrigger(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::CreateIndex(p) => engine
+            .lookup_table_by_id_as_of(txn, p.def.table)
+            .ok()
+            .flatten()
+            .map(|t| vec![table(&t.schema, &t.name)])
+            .unwrap_or_default(),
+        PhysicalPlan::AlterTable(p) => alter_touches(p, engine, txn),
+        PhysicalPlan::CreateView(p) => vec![Touched::View(p.name.clone())],
+        PhysicalPlan::DropView(p) => vec![
+            Touched::View(p.name.clone()),
+            Touched::Matview(p.name.clone()),
+        ],
+        PhysicalPlan::CreateMaterializedView(p) => vec![Touched::Matview(p.name.clone())],
+        PhysicalPlan::CreateDomain(p) => vec![Touched::Domain(p.name.clone())],
+        PhysicalPlan::DropDomain(p) => vec![Touched::Domain(p.name.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// What an `ALTER TABLE` touches: the table, under its name before and after a rename, and a
+/// partition it attaches or detaches.
+fn alter_touches(
+    plan: &crate::planner::AlterTablePlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<Touched> {
+    use crate::planner::AlterTablePlan as A;
+    let of = |table: &TableSchema| Touched::Table {
+        schema: table.schema.clone(),
+        name: table.name.clone(),
+    };
+    match plan {
+        A::Apply { table, .. }
+        | A::AddUniqueConstraint { table, .. }
+        | A::AddForeignKey { table, .. }
+        | A::AddCheck { table, .. }
+        | A::AddExclusion { table, .. }
+        | A::AlterConstraint { table, .. } => vec![of(table)],
+        A::AddColumnWithConstraints { add, constraints } => std::iter::once(&**add)
+            .chain(constraints)
+            .flat_map(|p| alter_touches(p, engine, txn))
+            .collect(),
+        A::DropConstraint { table, .. } => engine
+            .lookup_table_by_id_as_of(txn, *table)
+            .ok()
+            .flatten()
+            .map(|t| vec![of(&t)])
+            .unwrap_or_default(),
+        A::AttachPartition {
+            parent, partition, ..
+        } => vec![of(parent), of(partition)],
+        A::DetachPartition {
+            parent,
+            parent_schema,
+            partition,
+            partition_schema,
+        } => vec![
+            Touched::Table {
+                schema: parent_schema.clone(),
+                name: parent.clone(),
+            },
+            Touched::Table {
+                schema: partition_schema.clone(),
+                name: partition.clone(),
+            },
+        ],
+        A::RenameTable {
+            name, schema, old, ..
+        } => vec![
+            Touched::Table {
+                schema: schema.clone(),
+                name: old.clone(),
+            },
+            Touched::Table {
+                schema: schema.clone(),
+                name: name.clone(),
+            },
+            Touched::Matview(old.clone()),
+            Touched::Matview(name.clone()),
+        ],
+        A::Noop { .. }
+        | A::RenameMissingMaterializedView { .. }
+        | A::SetRls { .. }
+        | A::SetTriggerEnabled { .. } => Vec::new(),
+    }
+}
+
+/// Record the definitions `touched` names as they stand after the statement: what each calls now,
+/// in place of what was recorded for it, and nothing for one that is gone.
+///
+/// # Errors
+/// `40001` when a function a definition calls is being dropped by another transaction; storage
+/// errors.
+pub(super) fn after_statement(
+    touched: &[Touched],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    for item in touched {
+        match item {
+            Touched::Table { schema, name } => {
+                record_table(engine, txn, schema, name)?;
+                // A constraint added to a partitioned or inherited table is added to the tables
+                // below it too.
+                if super::inheritance::has_any(engine, txn)? {
+                    let key = crate::analyzer::qualified_display(schema, name);
+                    for child in super::inheritance::descendants(engine, txn, &key)? {
+                        let (child_schema, child_name) = crate::analyzer::split_qualified(&child);
+                        record_table(
+                            engine,
+                            txn,
+                            child_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+                            child_name,
+                        )?;
+                    }
+                }
+            },
+            Touched::View(key) => {
+                let texts = view_text(engine, txn, key)?.into_iter().collect();
+                record(engine, txn, texts, |d| {
+                    d.kind == Kind::View && d.name == *key
+                })?;
+            },
+            Touched::Matview(name) => {
+                let texts = matview_text(engine, txn, name)?.into_iter().collect();
+                record(engine, txn, texts, |d| {
+                    d.kind == Kind::MaterializedView && d.name == *name
+                })?;
+            },
+            Touched::Domain(name) => {
+                let texts = domain_text(engine, txn, name)?.into_iter().collect();
+                record(engine, txn, texts, |d| {
+                    d.kind == Kind::Domain && d.name == *name
+                })?;
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Record the definitions of the table `name` of `schema` as they stand, and nothing for it if it
+/// is gone.
+fn record_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let texts = match engine.lookup_table_as_of_in(txn, schema, name)? {
+        Some(table) => {
+            let loaded = TableTexts::load(engine, txn, Some((schema, name)))?;
+            table_texts(engine, txn, &table, &loaded)?
+        },
+        None => Vec::new(),
+    };
+    record(engine, txn, texts, |d| {
+        d.kind.on_table() && d.schema == schema && d.relation == name
+    })
+}
+
+// --- DROP FUNCTION ------------------------------------------------------------------------------
+
+/// Whether `dependent` still exists.
+fn exists(engine: &dyn StorageEngine, txn: TxnId, dependent: &Dependent) -> Result<bool, Error> {
+    let (schema, table, name) = (
+        dependent.schema.as_str(),
+        dependent.relation.as_str(),
+        dependent.name.as_str(),
+    );
+    Ok(match dependent.kind {
+        Kind::View => load_view_def(engine, txn, VIEW_CATALOG, name)?.is_some(),
+        Kind::MaterializedView => load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some(),
+        Kind::Domain => super::lookup_domain(engine, txn, name)?.is_some(),
+        Kind::Policy => super::lookup_policies_for(engine, txn, schema, table)?
+            .iter()
+            .any(|p| p.name == name),
+        Kind::Trigger => trigger::trigger_exists(engine, txn, schema, table, name)?,
+        Kind::ColumnDefault | Kind::GeneratedColumn => {
+            coldefault::load_defaults(&coldefault::catalog_key(schema, table), engine, txn)?
+                .iter()
+                .any(|(column, _)| column == name)
+        },
+        Kind::Check | Kind::Index => {
+            let Some(def) = engine.lookup_table_as_of_in(txn, schema, table)? else {
+                return Ok(false);
+            };
+            if dependent.kind == Kind::Check {
+                engine
+                    .list_constraints_as_of(txn, def.id)?
+                    .iter()
+                    .any(|c| c.name == name)
+            } else {
+                engine
+                    .list_indexes_as_of(txn, def.id)?
+                    .iter()
+                    .any(|i| i.name == name)
+            }
+        },
+    })
+}
+
+/// Refuse to drop the function `name` of `schema` while a stored definition calls it, as the
+/// catalog records. A recorded definition that is gone holds nothing, and its rows are removed.
+/// `CASCADE` does not drop the definitions: drop or change them first.
+///
+/// # Errors
+/// `2BP01` naming every definition that calls it.
+pub(super) fn refuse_if_called(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    param_types: &[Option<ColumnType>],
+) -> Result<(), Error> {
+    let Some(id) = catalog_id(engine, txn)? else {
+        return Ok(());
+    };
+    let mut held = Vec::new();
+    for row in rows(engine, txn)? {
+        if row.routine_schema != schema || row.routine_name != name {
+            continue;
+        }
+        if exists(engine, txn, &row.dependent)? {
+            if !held.contains(&row.dependent) {
+                held.push(row.dependent);
+            }
+        } else {
+            engine.delete(txn, id, row.tid)?;
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    let types: Vec<ColumnType> = param_types.iter().flatten().copied().collect();
+    let shown = super::signature_display(&super::function::routine_key(schema, name), Some(&types));
+    let detail: Vec<String> = held
+        .iter()
+        .map(|d| format!("{} depends on function {shown}", d.describe()))
+        .collect();
+    Err(Error::DependentObjects(format!(
+        "cannot drop function {shown} because other objects depend on it: {}",
+        detail.join(", ")
+    )))
+}
+
+/// The functions recorded for `dependent`, as the names a definition's text is read under: each
+/// called name bound to the schema of the function it was recorded calling.
+pub(super) fn recorded_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: Kind,
+    schema: &str,
+    relation: &str,
+    name: &str,
+) -> Result<crate::analyzer::NameBindings, Error> {
+    let mut names = crate::analyzer::NameBindings::default();
+    let want = Dependent::on(kind, schema, relation, name);
+    for row in rows(engine, txn)? {
+        if row.dependent == want {
+            names.bind_function(&row.routine_name, &row.routine_schema);
+        }
+    }
+    Ok(names)
+}
+
+// --- As a database opens ------------------------------------------------------------------------
+
+/// What [`sync_routine_dependencies`] did as a database opened.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncedDependencies {
+    /// Definitions whose calls were recorded again: made or changed by an earlier release, or
+    /// recorded from other text.
+    pub recorded: usize,
+    /// Definitions recorded that are gone (an earlier release dropped them): their rows were
+    /// removed.
+    pub forgotten: usize,
+    /// Definitions whose text could not be analyzed (it reads something that is gone), each with
+    /// why; what the analysis found before it failed is recorded.
+    pub unanalyzed: Vec<(String, String)>,
+}
+
+/// Bring the record of the functions stored definitions call in line with the definitions.
+///
+/// Run as a database opens, before any session reaches it (see the module documentation): the
+/// catalog is made if it does not exist, every definition whose text is not what its rows were
+/// recorded from is analyzed and recorded, and the rows of definitions that are gone are removed.
+///
+/// # Errors
+/// Propagates storage errors; the transaction is rolled back, so nothing changed.
+pub fn sync_routine_dependencies(engine: &dyn StorageEngine) -> Result<SyncedDependencies, Error> {
+    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    match sync_in(engine, txn) {
+        Ok(found) => {
+            super::deferred::commit(engine, txn)?;
+            Ok(found)
+        },
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
+/// [`sync_routine_dependencies`] inside `txn`.
+fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies, Error> {
+    let id = ensure(engine, txn)?;
+    let mut texts = Vec::new();
+    let loaded = TableTexts::load(engine, txn, None)?;
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        if name.starts_with("nusadb_") && schema == nusadb_core::PUBLIC_SCHEMA {
+            continue;
+        }
+        if let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? {
+            texts.extend(table_texts(engine, txn, &table, &loaded)?);
+        }
+    }
+    for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
+        if let Some(key) = row.first()
+            && let Some(text) = view_text(engine, txn, key)?
+        {
+            texts.push(text);
+        }
+    }
+    for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[3, 2])? {
+        if let Some(name) = row.first()
+            && let Some(text) = matview_text(engine, txn, name)?
+        {
+            texts.push(text);
+        }
+    }
+    for row in super::ddl::scan_text_catalog(engine, txn, DOMAIN_CATALOG, &[2])? {
+        if let Some(name) = row.first()
+            && let Some(text) = domain_text(engine, txn, name)?
+        {
+            texts.push(text);
+        }
+    }
+    let all = rows(engine, txn)?;
+    let mut by_dependent: BTreeMap<&Dependent, Vec<&Row>> = BTreeMap::new();
+    for row in &all {
+        by_dependent.entry(&row.dependent).or_default().push(row);
+    }
+    let mut synced = SyncedDependencies::default();
+    let mut seen = Vec::with_capacity(texts.len());
+    for (dependent, text) in texts {
+        let existing = by_dependent.get(&dependent).cloned().unwrap_or_default();
+        let source = text.source();
+        if existing.is_empty() || existing.iter().any(|row| row.source != source) {
+            let (outcome, calls) = text.calls(engine, txn);
+            if let Err(e) = outcome {
+                synced
+                    .unanalyzed
+                    .push((dependent.describe(), e.to_string()));
+            }
+            let recorded_before = !existing.is_empty();
+            if recorded_before || !calls.is_empty() {
+                synced.recorded += 1;
+            }
+            write(engine, txn, &dependent, &source, &calls, &existing)?;
+        }
+        seen.push(dependent);
+    }
+    seen.sort();
+    for (dependent, rows) in by_dependent {
+        if seen.binary_search(dependent).is_err() {
+            synced.forgotten += 1;
+            for row in rows {
+                engine.delete(txn, id, row.tid)?;
+            }
+        }
+    }
+    Ok(synced)
+}

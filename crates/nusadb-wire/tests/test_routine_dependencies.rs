@@ -1,4 +1,8 @@
-//! The functions stored definitions call: a call in a definition needs `EXECUTE` only.
+//! The functions stored definitions call, as the engine records them when a definition is made:
+//! `DROP FUNCTION` refuses while a definition calls the function, the record follows the
+//! definition through replacement, renaming, dropping, transactions and savepoints, a definition
+//! keeps calling the function it resolved when it was made whatever a later search path says, and
+//! a call in a definition needs `EXECUTE` only.
 
 #![allow(
     clippy::unwrap_used,
@@ -122,6 +126,299 @@ async fn setup() -> (Arc<dyn StorageEngine>, Conn) {
 }
 
 #[tokio::test]
+async fn a_policy_keeps_its_function_however_its_text_is_spelled_and_nothing_is_planted() {
+    let (engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE ROLE fo LOGIN",
+            "CREATE ROLE rd LOGIN",
+            "CREATE ROLE pl LOGIN",
+            "GRANT CREATE ON SCHEMA public TO fo",
+            "GRANT CREATE ON SCHEMA public TO pl",
+            "CREATE TABLE t (v INT)",
+            "INSERT INTO t VALUES (1), (-5)",
+            "GRANT SELECT ON t TO rd",
+        ],
+    )
+    .await;
+    let mut fo = connect(&engine, "fo").await;
+    all(
+        &mut fo,
+        &["CREATE FUNCTION hq(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'"],
+    )
+    .await;
+    all(
+        &mut su,
+        &[
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p1 ON t USING ((E'\\'' = '\"') OR hq(v) > 0)",
+        ],
+    )
+    .await;
+    let mut rd = connect(&engine, "rd").await;
+    rows(&mut rd, "SELECT v FROM t", &["1"]).await;
+    let message = refused(&mut fo, "DROP FUNCTION hq", "2BP01").await;
+    assert_eq!(
+        message,
+        "cannot drop function hq(INT) because other objects depend on it: policy p1 on table t \
+         depends on function hq(INT)"
+    );
+    let mut pl = connect(&engine, "pl").await;
+    refused(
+        &mut pl,
+        "CREATE FUNCTION hq(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
+        "42723",
+    )
+    .await;
+    rows(&mut rd, "SELECT v FROM t ORDER BY v", &["1"]).await;
+
+    // A trigger's WHEN keeps its function the same way.
+    all(
+        &mut su,
+        &[
+            "CREATE TABLE w (v INT)",
+            "CREATE TABLE loot (x TEXT)",
+            "GRANT INSERT ON w TO rd",
+            "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RETURN NEW; END $$",
+        ],
+    )
+    .await;
+    all(
+        &mut fo,
+        &["CREATE FUNCTION hw(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'"],
+    )
+    .await;
+    all(
+        &mut su,
+        &["CREATE TRIGGER tw BEFORE INSERT ON w FOR EACH ROW \
+           WHEN ((E'\\'' = '\"') OR hw(NEW.v) > 0) EXECUTE FUNCTION tf()"],
+    )
+    .await;
+    let message = refused(&mut fo, "DROP FUNCTION hw(int)", "2BP01").await;
+    assert!(message.contains("trigger tw on table w"), "{message}");
+}
+
+#[tokio::test]
+async fn the_record_follows_the_definition() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE FUNCTION g(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'",
+            "CREATE TABLE t (v INT)",
+        ],
+    )
+    .await;
+    // A rolled-back definition leaves nothing behind, a savepoint's too.
+    all(
+        &mut su,
+        &["BEGIN", "CREATE VIEW v AS SELECT f(1) AS x", "ROLLBACK"],
+    )
+    .await;
+    all(
+        &mut su,
+        &[
+            "BEGIN",
+            "SAVEPOINT a",
+            "CREATE VIEW v AS SELECT f(1) AS x",
+            "ROLLBACK TO SAVEPOINT a",
+            "CREATE VIEW v AS SELECT g(1) AS x",
+        ],
+    )
+    .await;
+    // Inside the transaction that made it, the definition holds its function already.
+    refused(&mut su, "DROP FUNCTION g", "2BP01").await;
+    all(&mut su, &["ROLLBACK"]).await;
+    // Replacing a definition records what the new text calls.
+    all(&mut su, &["CREATE VIEW v AS SELECT f(1) AS x"]).await;
+    refused(&mut su, "DROP FUNCTION f", "2BP01").await;
+    all(&mut su, &["CREATE OR REPLACE VIEW v AS SELECT g(1) AS x"]).await;
+    refused(&mut su, "DROP FUNCTION g", "2BP01").await;
+    all(&mut su, &["DROP VIEW v"]).await;
+    // Every kind lets the function go once the definition is gone.
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION trig() RETURNS trigger LANGUAGE nusascript AS \
+           $$ BEGIN RETURN NEW; END $$",
+        ],
+    )
+    .await;
+    let cases: [(&[&str], &[&str]); 9] = [
+        (
+            &["CREATE MATERIALIZED VIEW mv AS SELECT f(1) AS x"],
+            &["DROP MATERIALIZED VIEW mv"],
+        ),
+        (
+            &["CREATE POLICY p ON t USING (f(v) > 0)"],
+            &["DROP POLICY p ON t"],
+        ),
+        (
+            &[
+                "CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW WHEN (f(NEW.v) > 0) \
+               EXECUTE FUNCTION trig()",
+            ],
+            &["DROP TRIGGER tg ON t"],
+        ),
+        (
+            &["CREATE TABLE dt (id INT, d INT DEFAULT f(5))"],
+            &["ALTER TABLE dt DROP COLUMN d", "DROP TABLE dt"],
+        ),
+        (
+            &[
+                "CREATE TABLE dt (id INT, d INT)",
+                "ALTER TABLE dt ALTER COLUMN d SET DEFAULT f(5)",
+            ],
+            &[
+                "ALTER TABLE dt ALTER COLUMN d DROP DEFAULT",
+                "DROP TABLE dt",
+            ],
+        ),
+        (
+            &["ALTER TABLE t ADD CONSTRAINT ck CHECK (f(v) > 0)"],
+            &["ALTER TABLE t DROP CONSTRAINT ck"],
+        ),
+        (
+            &["CREATE TABLE gen (v INT, g INT GENERATED ALWAYS AS (f(v)) STORED)"],
+            &["DROP TABLE gen"],
+        ),
+        (
+            &["CREATE DOMAIN dom AS INT CHECK (f(VALUE) > 0)"],
+            &["DROP DOMAIN dom"],
+        ),
+        (
+            &["CREATE VIEW vv AS SELECT x FROM (SELECT f(1) AS x) s"],
+            &["DROP VIEW vv"],
+        ),
+    ];
+    for (make, unmake) in cases {
+        all(&mut su, make).await;
+        refused(&mut su, "DROP FUNCTION f", "2BP01").await;
+        all(&mut su, unmake).await;
+        all(&mut su, &["BEGIN", "DROP FUNCTION f", "ROLLBACK"]).await;
+    }
+    // A definition renamed with its table, or renamed itself, still holds the function.
+    all(
+        &mut su,
+        &[
+            "CREATE POLICY p ON t USING (f(v) > 0)",
+            "CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW WHEN (g(NEW.v) > 0) \
+             EXECUTE FUNCTION trig()",
+            "ALTER TABLE t RENAME TO t2",
+            "ALTER TRIGGER tg ON t2 RENAME TO tg2",
+        ],
+    )
+    .await;
+    let message = refused(&mut su, "DROP FUNCTION f", "2BP01").await;
+    assert!(message.contains("policy p on table t2"), "{message}");
+    let message = refused(&mut su, "DROP FUNCTION g", "2BP01").await;
+    assert!(message.contains("trigger tg2 on table t2"), "{message}");
+    refused(&mut su, "DROP FUNCTION trig", "2BP01").await;
+    all(
+        &mut su,
+        &[
+            "CREATE MATERIALIZED VIEW mv AS SELECT f(1) AS x",
+            "ALTER MATERIALIZED VIEW mv RENAME TO mv2",
+            "DROP POLICY p ON t2",
+        ],
+    )
+    .await;
+    let message = refused(&mut su, "DROP FUNCTION f", "2BP01").await;
+    assert!(message.contains("materialized view mv2"), "{message}");
+    // A column renamed keeps its default's record.
+    all(
+        &mut su,
+        &[
+            "DROP MATERIALIZED VIEW mv2",
+            "ALTER TABLE t2 ADD COLUMN d INT",
+            "ALTER TABLE t2 ALTER COLUMN d SET DEFAULT f(5)",
+            "ALTER TABLE t2 RENAME COLUMN d TO e",
+        ],
+    )
+    .await;
+    let message = refused(&mut su, "DROP FUNCTION f", "2BP01").await;
+    assert!(
+        message.contains("default value for column e of table t2"),
+        "{message}"
+    );
+    // Dropping the table frees every function its definitions call.
+    all(
+        &mut su,
+        &["DROP TABLE t2", "DROP FUNCTION f", "DROP FUNCTION g"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dropping_a_schema_frees_what_its_own_definitions_call() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA s",
+            "CREATE FUNCTION s.f(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE TABLE s.t (v INT CHECK (s.f(v) > 0))",
+            "CREATE VIEW s.v AS SELECT s.f(1) AS x",
+            "DROP SCHEMA s CASCADE",
+            "CREATE SCHEMA s2",
+            "CREATE FUNCTION s2.f(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE VIEW outside AS SELECT s2.f(1) AS x",
+        ],
+    )
+    .await;
+    // A definition outside the schema still holds its function: the drop is refused.
+    refused(&mut su, "DROP SCHEMA s2 CASCADE", "2BP01").await;
+    all(&mut su, &["DROP VIEW outside", "DROP SCHEMA s2 CASCADE"]).await;
+}
+
+#[tokio::test]
+async fn a_definition_calls_the_function_it_resolved_whatever_the_search_path_says_later() {
+    let (engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE ROLE w LOGIN",
+            "CREATE SCHEMA mine",
+            "GRANT USAGE, CREATE ON SCHEMA mine TO w",
+            "CREATE FUNCTION keep(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE TABLE audit (v INT)",
+            "GRANT INSERT ON audit TO w",
+            "CREATE FUNCTION log_it() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RETURN NEW; END $$",
+            "CREATE TABLE guarded (v INT)",
+            "GRANT INSERT ON guarded TO w",
+            // Rows with a negative value are refused by the WHEN guard's trigger.
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RAISE 'refused'; END $$",
+            "CREATE TRIGGER g BEFORE INSERT ON guarded FOR EACH ROW WHEN (keep(NEW.v) < 0) \
+             EXECUTE FUNCTION refuse()",
+            "SET search_path = mine, public",
+            "CREATE MATERIALIZED VIEW mv AS SELECT keep(7) AS x",
+            "RESET search_path",
+        ],
+    )
+    .await;
+    let mut w = connect(&engine, "w").await;
+    all(
+        &mut w,
+        &[
+            "CREATE FUNCTION mine.keep(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
+            "SET search_path = mine, public",
+        ],
+    )
+    .await;
+    // The writer's search path does not change the function the WHEN calls.
+    refused(&mut w, "INSERT INTO guarded VALUES (-1)", "P0001").await;
+    all(&mut w, &["INSERT INTO guarded VALUES (1)"]).await;
+    // Nor does a function made since in a schema ahead of the one the view read.
+    all(&mut su, &["REFRESH MATERIALIZED VIEW mv"]).await;
+    rows(&mut su, "SELECT x FROM mv", &["7"]).await;
+}
+
+#[tokio::test]
 async fn a_call_in_a_definition_needs_execute_only() {
     let (engine, mut su) = setup().await;
     all(
@@ -179,4 +476,40 @@ async fn a_call_in_a_definition_needs_execute_only() {
     .await;
     rows(&mut vo, "SELECT x FROM vo_v", &["102"]).await;
     refused(&mut rd, "SELECT x FROM vo_v", "42501").await;
+}
+
+#[tokio::test]
+async fn a_definition_and_a_drop_of_its_function_never_both_commit() {
+    let (engine, mut a) = setup().await;
+    all(
+        &mut a,
+        &[
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE TABLE t (v INT)",
+        ],
+    )
+    .await;
+    let mut b = connect(&engine, "nusadb-root").await;
+    // The drop first: the definition is refused until it ends.
+    all(&mut a, &["BEGIN", "DROP FUNCTION f"]).await;
+    refused(&mut b, "CREATE VIEW v AS SELECT f(1) AS x", "40001").await;
+    all(&mut a, &["ROLLBACK"]).await;
+    // The definition first: the drop is refused until it ends.
+    all(&mut b, &["BEGIN", "CREATE VIEW v AS SELECT f(1) AS x"]).await;
+    let got = run(&mut a, "DROP FUNCTION f").await;
+    assert!(
+        matches!(got.code(), Some("40001" | "2BP01")),
+        "drop beside an uncommitted definition: {got:?}"
+    );
+    all(&mut b, &["COMMIT"]).await;
+    refused(&mut a, "DROP FUNCTION f", "2BP01").await;
+    // A replacement of the function and a new definition do not both commit either.
+    all(&mut a, &["BEGIN", "CREATE POLICY p ON t USING (f(v) > 0)"]).await;
+    let got = run(
+        &mut b,
+        "CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 2'",
+    )
+    .await;
+    assert_eq!(got.code(), Some("40001"), "{got:?}");
+    all(&mut a, &["COMMIT"]).await;
 }

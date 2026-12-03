@@ -67,12 +67,12 @@ pub use executor::{
     AmbiguousDefault, ColumnShape, CursorStore, DeadTemporarySchemas, DefaultRepair,
     ExecutionResult, OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session,
     SettledMatviews, SettledSequences, SettledViews, SpillConfig, StreamOutcome,
-    auto_analyze_stale_tables, canonicalize_bool_setting, canonicalize_client_min_messages,
-    canonicalize_timezone_setting, catalog_approx_row_count, catalog_approx_row_count_in,
-    catalog_list_indexes, catalog_list_indexes_in, catalog_table_stats, catalog_table_stats_in,
-    check_settable_parameter, copy_column_count_in, copy_from, copy_from_bytes_in,
-    copy_from_bytes_with_settings_in, copy_from_in, copy_to, copy_to_bytes_in,
-    copy_to_bytes_with_columns_in, copy_to_bytes_with_settings_in, copy_to_in,
+    SyncedDependencies, auto_analyze_stale_tables, canonicalize_bool_setting,
+    canonicalize_client_min_messages, canonicalize_timezone_setting, catalog_approx_row_count,
+    catalog_approx_row_count_in, catalog_list_indexes, catalog_list_indexes_in,
+    catalog_table_stats, catalog_table_stats_in, check_settable_parameter, copy_column_count_in,
+    copy_from, copy_from_bytes_in, copy_from_bytes_with_settings_in, copy_from_in, copy_to,
+    copy_to_bytes_in, copy_to_bytes_with_columns_in, copy_to_bytes_with_settings_in, copy_to_in,
     describe_column_types, describe_columns, describe_prepared_execute, drop_schema_cascade,
     drop_temp_schema, execute, execute_in_txn, execute_in_txn_as, execute_in_txn_as_streaming,
     execute_in_txn_as_streaming_with_cursors, execute_in_txn_as_streaming_with_prepared,
@@ -92,7 +92,8 @@ pub use executor::{
     set_spill_config, set_spill_encryption, set_spill_limit, set_stages_share, set_work_mem,
     settle_incremental_views, settle_materialized_views, settle_unowned_sequences,
     show_session_variable, spilled_bytes, stamp_transaction_start, statement_tz_offset_secs,
-    view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    sync_routine_dependencies, view_filed_in, view_has_instead_of_trigger, wall_clock_micros,
+    work_mem,
 };
 pub use executor::{ColumnOrigin, plan_column_origins};
 

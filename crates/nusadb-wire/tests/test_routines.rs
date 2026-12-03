@@ -722,25 +722,41 @@ async fn a_function_a_stored_definition_calls_is_not_dropped_from_under_it() {
 #[tokio::test]
 async fn a_function_is_held_however_a_definition_spells_its_name() {
     let (engine, mut su) = setup().await;
-    // How the function is named at CREATE, and how the definition calls it: `<n>` is a lowercase
-    // name, `<N>` the same name in upper case, `<m>` a mixed-case name made in quotes.
+    // How the function is named at CREATE, and how the definition calls it, with `{a}` its
+    // argument: `<n>` is a lowercase name, `<N>` the same name in upper case, `<m>` a mixed-case
+    // name made in quotes. Some spellings put a literal or a comment the reader must skip in front
+    // of the call.
     let spellings = [
-        ("<n>", "<n>"),
-        ("<n>", "\"<n>\""),
-        ("<n>", "public.<n>"),
-        ("<n>", "\"public\".\"<n>\""),
-        ("<n>", "<N>"),
-        ("\"<m>\"", "\"<m>\""),
-        ("<n>", "\"<n>\"  "),
-        ("<n>", "public . \"<n>\" "),
+        ("<n>", "<n>({a})"),
+        ("<n>", "\"<n>\"({a})"),
+        ("<n>", "public.<n>({a})"),
+        ("<n>", "\"public\".\"<n>\"({a})"),
+        ("<n>", "<N>({a})"),
+        ("\"<m>\"", "\"<m>\"({a})"),
+        ("<n>", "\"<n>\"  ({a})"),
+        ("<n>", "public . \"<n>\" ({a})"),
+        ("<n>", "\"<n>\"\t\n ({a})"),
+        ("<n>", "<n>/* a ( comment */({a})"),
+        ("<n>", "<n> -- a ( comment\n({a})"),
+        ("<n>", "(CASE WHEN E'\\'' = '\"' THEN 0 ELSE <n>({a}) END)"),
+        ("<n>", "(CASE WHEN E'\\'' = '--' THEN 0 ELSE <n>({a}) END)"),
+        ("<n>", "(CASE WHEN E'\\'' = '/*' THEN 0 ELSE <n>({a}) END)"),
+        ("<n>", "(CASE WHEN e'\\\\\\'' <> '\"' THEN <n>({a}) END)"),
+        ("<n>", "(CASE WHEN $q$'$q$ = '\"' THEN 0 ELSE <n>({a}) END)"),
+        (
+            "<n>",
+            "(CASE WHEN 'it''s' = '\"' THEN 0 ELSE \"<n>\"({a}) END)",
+        ),
     ];
-    let kinds: [(&str, &[&str]); 12] = [
+    // Each definition that keeps SQL text the engine reads where it is used: `<c:x>` is the call
+    // with argument `x`.
+    let held: [(&str, &[&str]); 11] = [
         (
             "policy using",
             &[
                 "CREATE TABLE <t> (v INT)",
                 "ALTER TABLE <t> ENABLE ROW LEVEL SECURITY",
-                "CREATE POLICY p_<t> ON <t> USING (<c>(v) > 0)",
+                "CREATE POLICY p_<t> ON <t> USING (<c:v> > 0)",
             ],
         ),
         (
@@ -748,26 +764,41 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
             &[
                 "CREATE TABLE <t> (v INT)",
                 "ALTER TABLE <t> ENABLE ROW LEVEL SECURITY",
-                "CREATE POLICY p_<t> ON <t> FOR INSERT WITH CHECK (<c>(v) > 0)",
+                "CREATE POLICY p_<t> ON <t> FOR INSERT WITH CHECK (<c:v> > 0)",
             ],
         ),
-        ("view", &["CREATE VIEW w_<t> AS SELECT <c>(1) AS x"]),
+        ("view", &["CREATE VIEW w_<t> AS SELECT <c:1> AS x"]),
+        (
+            "view in a subquery and a join",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "CREATE VIEW w_<t> AS SELECT a.v FROM <t> a JOIN <t> b ON a.v = b.v \
+                 WHERE a.v IN (SELECT <c:v> FROM <t>)",
+            ],
+        ),
         (
             "materialized view",
-            &["CREATE MATERIALIZED VIEW w_<t> AS SELECT <c>(1) AS x"],
+            &["CREATE MATERIALIZED VIEW w_<t> AS SELECT <c:1> AS x"],
         ),
         (
             "default",
-            &["CREATE TABLE <t> (id INT, d INT DEFAULT <c>(5))"],
+            &["CREATE TABLE <t> (id INT, d INT DEFAULT <c:5>)"],
         ),
         (
             "generated",
-            &["CREATE TABLE <t> (v INT, g INT GENERATED ALWAYS AS (<c>(v)) STORED)"],
+            &["CREATE TABLE <t> (v INT, g INT GENERATED ALWAYS AS (<c:v>) STORED)"],
         ),
-        ("check", &["CREATE TABLE <t> (v INT CHECK (<c>(v) > 0))"]),
+        ("check", &["CREATE TABLE <t> (v INT CHECK (<c:v> > 0))"]),
+        (
+            "check added later",
+            &[
+                "CREATE TABLE <t> (v INT)",
+                "ALTER TABLE <t> ADD CONSTRAINT ck_<t> CHECK (<c:v> > 0)",
+            ],
+        ),
         (
             "domain check",
-            &["CREATE DOMAIN d_<t> AS INT CHECK (<c>(VALUE) > 0)"],
+            &["CREATE DOMAIN d_<t> AS INT CHECK (<c:VALUE> > 0)"],
         ),
         (
             "trigger when",
@@ -776,18 +807,21 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
                 "CREATE FUNCTION tf_<t>() RETURNS trigger LANGUAGE nusascript AS \
                  $$ BEGIN RETURN NEW; END $$",
                 "CREATE TRIGGER tg_<t> BEFORE INSERT ON <t> FOR EACH ROW \
-                 WHEN (<c>(NEW.v) > 0) EXECUTE FUNCTION tf_<t>()",
+                 WHEN (<c:NEW.v> > 0) EXECUTE FUNCTION tf_<t>()",
             ],
         ),
+    ];
+    // A routine body is looked up when it runs, wherever it is called from: it holds nothing.
+    let bodies: [(&str, &[&str]); 3] = [
         (
             "sql function",
-            &["CREATE FUNCTION b_<t>(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1+<cq>(v)'"],
+            &["CREATE FUNCTION b_<t>(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1+<cq:v>'"],
         ),
         (
             "script function",
             &[
                 "CREATE FUNCTION b_<t>(v INT) RETURNS INT LANGUAGE nusascript AS \
-               $$ BEGIN RETURN <c>/* a comment */(v); END $$",
+               $$ BEGIN RETURN <c:v>; END $$",
             ],
         ),
         (
@@ -795,11 +829,15 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
             &[
                 "CREATE TABLE <t> (v INT)",
                 "CREATE PROCEDURE b_<t>(v INT) LANGUAGE SQL AS \
-                 'INSERT INTO <t> VALUES (<cq>(v))'",
+                 'INSERT INTO <t> VALUES (<cq:v>)'",
             ],
         ),
     ];
-    for (k, (kind, stmts)) in kinds.iter().enumerate() {
+    let cases = held
+        .iter()
+        .map(|kind| (kind, true))
+        .chain(bodies.iter().map(|kind| (kind, false)));
+    for (k, ((kind, stmts), holds)) in cases.enumerate() {
         for (i, (created, call)) in spellings.iter().enumerate() {
             let n = format!("qf{k}_{i}");
             let fill = |text: &str| {
@@ -814,14 +852,23 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
             );
             assert_eq!(run(&mut su, &create).await, ok(&[]), "{create}");
             for stmt in *stmts {
-                let sql = stmt
-                    .replace("<t>", &t)
-                    .replace("<cq>", &call.replace('\'', "''"))
-                    .replace("<c>", &call);
+                let mut sql = stmt.replace("<t>", &t);
+                for arg in ["v", "1", "5", "NEW.v", "VALUE"] {
+                    let with = call.replace("{a}", arg);
+                    sql = sql
+                        .replace(&format!("<cq:{arg}>"), &with.replace('\'', "''"))
+                        .replace(&format!("<c:{arg}>"), &with);
+                }
                 assert_eq!(run(&mut su, &sql).await, ok(&[]), "{kind}: {sql}");
             }
             let drop = format!("DROP FUNCTION {created}(INT)");
-            assert_eq!(run(&mut su, &drop).await, err("2BP01"), "{kind}: {drop}");
+            let want = if holds { err("2BP01") } else { ok(&[]) };
+            assert_eq!(run(&mut su, &drop).await, want, "{kind}: {drop}");
+            // Dropping it together with CASCADE is refused all the same.
+            if holds {
+                let cascade = format!("DROP FUNCTION {created}(INT) CASCADE");
+                assert_eq!(run(&mut su, &cascade).await, err("2BP01"), "{cascade}");
+            }
         }
     }
     // The function a trigger runs, spelled in quotes and in another case.
@@ -863,15 +910,6 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
         run(&mut reader, "SELECT id, v FROM guarded ORDER BY id").await,
         ok(&["1|1"])
     );
-    // Functions dropped together do not hold each other, and a body may call its own function.
-    for sql in [
-        "CREATE FUNCTION inner_f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
-        "CREATE FUNCTION outer_f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT inner_f(a)'",
-        "CREATE FUNCTION self_f(a INT) RETURNS INT LANGUAGE nusascript AS \
-         $$ BEGIN IF a > 0 THEN RETURN self_f(a - 1); END IF; RETURN 0; END $$",
-    ] {
-        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
-    }
     // The checks a VARCHAR(n) column comes with call a built-in, never a function of the name.
     for sql in [
         "CREATE SCHEMA lib",
@@ -883,10 +921,4 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
     ] {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
-    assert_eq!(run(&mut su, "DROP FUNCTION inner_f").await, err("2BP01"));
-    assert_eq!(
-        run(&mut su, "DROP FUNCTION inner_f, outer_f").await,
-        ok(&[])
-    );
-    assert_eq!(run(&mut su, "DROP FUNCTION self_f").await, ok(&[]));
 }

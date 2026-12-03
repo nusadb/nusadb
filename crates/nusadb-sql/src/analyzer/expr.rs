@@ -789,6 +789,7 @@ fn analyze_udf_call(
     let Some((arg_types, return_type)) = crate::udf::scalar_udf_signature(name) else {
         // Not a Rust UDF — try a SQL scalar function, inlined in place of the call.
         if let Some(func) = resolve_function(schema, name, catalog)? {
+            super::note_call(name, &func);
             super::dcl::require_routine_execute(
                 catalog,
                 ast::ObjectKind::Function,
@@ -1130,11 +1131,13 @@ fn analyze_sql_function(
     FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
     let _inlining = InliningFn;
     // In a stored definition being made, the call's arguments are the definition's own text and
-    // their names are bound with it; the function's body resolves its own names wherever it is
-    // called, as a body that is parsed at each call would, so they are left out.
-    if super::recording_bindings_now() {
+    // their names are bound, and the routines they call recorded, with it; the function's body
+    // resolves its own names wherever it is called, as a body that is parsed at each call would,
+    // so they are left out. An aggregate is allowed in an argument here, as where the call is.
+    if super::recording_bindings_now() || super::recording_calls_now() {
         for arg in args {
-            let _ = analyze_expr_agg(arg, scope, catalog, None, None);
+            let mut aggregates_here = Vec::new();
+            let _ = analyze_expr_agg(arg, scope, catalog, None, Some(&mut aggregates_here));
         }
     }
     let _body_names_are_the_functions = super::pause_bindings();

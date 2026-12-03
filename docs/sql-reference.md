@@ -2229,22 +2229,26 @@ is not found (`42883`). A listed type names a parameter whatever its length, pre
 `varchar` names a `VARCHAR(10)` parameter, `numeric` a `NUMERIC(10,2)` one, and `char`, `bpchar` or
 `character(7)` a `CHAR(3)` one; `text` names a `TEXT` parameter only. `ALTER FUNCTION` / `ALTER
 PROCEDURE`, `GRANT` / `REVOKE ... ON FUNCTION | PROCEDURE` and `COMMENT ON FUNCTION | PROCEDURE`
-name a routine the same way, with or without its schema. A function cannot be dropped (`2BP01`, `CASCADE`
-included) while a stored definition calls it: a view, a materialized view, a row-level security
-policy, a trigger (its `WHEN` condition or its function), a column default or generated column, a
-table or domain `CHECK`, or the body of another function or procedure. The call counts however the
-name is written (bare or in double quotes, with or without its schema, in any case); drop or change
-what calls it first. Functions dropped by one statement do not hold each other, and a function's
-own body does not hold it. `DROP SCHEMA` refuses a schema that holds routines (`2BP01`) and
-`CASCADE` drops them with it, under the same rule. An unqualified `CREATE FUNCTION`
-/ `CREATE PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no
-schema selected to create in). A view, a materialized view, a row-level security
-policy and a trigger keep the function they named when they were made: a later `search_path`
-(another role's schema put in front, say) does not change which function they call. A call in a
-stored definition needs `EXECUTE` on the function for the role whose statement reads the
-definition (the reader of a view or of a table with a policy, the writer a trigger fires for, the
-owner refreshing a materialized view) and no `USAGE` on the function's schema, which only a call a
-statement writes needs, to look the name up.
+name a routine the same way, with or without its schema.
+
+A function cannot be dropped (`2BP01`, `CASCADE` included) while a stored definition calls it: a
+view, a materialized view, a row-level security policy, a trigger (its `WHEN` condition or its
+function), a column default or generated column, a table or domain `CHECK`, or an index key or
+partial index predicate. When such a definition is made or replaced, the engine analyzes its text
+and records each function the analysis resolves in the catalog `nusadb_dependencies`; the refusal
+names every definition that calls the function. Drop or change what calls it first. The body of a
+function or procedure holds nothing: a routine's body is looked up when it runs. `DROP SCHEMA`
+refuses a schema that holds routines (`2BP01`) and `CASCADE` drops them with it, under the same
+rule (what the schema drops with them holds nothing). An unqualified `CREATE FUNCTION` / `CREATE
+PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no schema
+selected to create in).
+
+A stored definition keeps calling the function it resolved when it was made: a later `search_path`
+(another role's schema put in front, say), or a function of the name made since in a schema ahead
+of it, does not change which function it calls. A call in a stored definition needs `EXECUTE` on
+the function for the role whose statement reads the definition (the reader of a view or of a table
+with a policy, the writer a trigger fires for, the owner refreshing a materialized view) and no
+`USAGE` on the function's schema, which only a call a statement writes needs, to look the name up.
 
 A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`. A
 function may call itself, directly or through other functions, triggers and views, as deep as the
@@ -2958,7 +2962,7 @@ SELECT * FROM nusadb_databases;       -- every database in this server
 SELECT * FROM nusadb_prepared_xacts;  -- prepared transactions (transaction, gid, prepared, owner, database)
 SELECT * FROM nusadb_triggers;        -- likewise nusadb_roles, nusadb_policies, nusadb_procedures,
                                       -- nusadb_functions, nusadb_matviews, nusadb_rls,
-                                      -- nusadb_role_members
+                                      -- nusadb_role_members, nusadb_dependencies
 
 SELECT version(), current_user, current_database(), current_schema();
 SELECT nusadb_typeof(1.5), nusadb_typeof(now());
@@ -2984,8 +2988,15 @@ its columns, and its routines are in `public`), `nusadb_matviews (name, def, sch
 `public` for every materialized view, the schema they all live in),
 `nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
 `nusadb_rls (table, schema)`, `nusadb_role_members (role, member, admin)`,
-`nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
-`information_schema`. `nusadb_rls` holds one row for each table whose row-level security is
+`nusadb_dependencies (kind, schema, relation, name, routine_kind, routine_schema, routine_name,
+routine_args, source)`, `nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
+`information_schema`. `nusadb_dependencies` holds one row for each stored definition and function
+it calls: `kind` is `view`, `materialized view`, `policy`, `trigger`, `column default`, `generated
+column`, `check constraint`, `index` or `domain`; a definition of a table has the table's `schema`
+and name in `relation` and its own name (a column's, for a default) in `name`, a view its key in
+`name`; `routine_schema` and `routine_name` name the function, `routine_args` its parameter types,
+and `source` a digest of the text the row was recorded from. A database an earlier release wrote
+has its definitions recorded as it opens. `nusadb_rls` holds one row for each table whose row-level security is
 enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
 dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
 in every schema. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`

@@ -12,7 +12,8 @@
 //! in front of the one the definition read; and a name whose object was dropped since is not found
 //! (`42P01`), never answered by another schema's object of that name. Everything else, privileges
 //! and row-level security among it, is the wrapped catalog's answer. A definition an earlier release
-//! made has no record and is read as it always was.
+//! made has no record: its relation names are read as they always were, and its function names
+//! mean the default schema's functions, the only ones it could call.
 
 use nusadb_core::TableSchema;
 

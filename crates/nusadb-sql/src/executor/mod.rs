@@ -172,6 +172,7 @@ mod index_key;
 mod inheritance;
 mod instrument;
 mod ivm;
+mod routine_deps;
 pub use ivm::{SettledViews, settle_incremental_views};
 pub use matview_tables::{SettledMatviews, settle_materialized_views};
 pub mod join;
@@ -210,6 +211,7 @@ pub use ddl::{
 use dml::*;
 use join::*;
 use ops::*;
+pub use routine_deps::{SyncedDependencies, sync_routine_dependencies};
 use scan::*;
 pub use temp_leftovers::{DeadTemporarySchemas, purge_dead_temporary_schemas};
 
@@ -3448,12 +3450,20 @@ fn dispatch_on_stack(
     // when it finishes (`global_unique`).
     let access = temp_schemas::plan_access(&plan);
     let drops = drops_with_notices(&plan);
+    // The stored definitions the statement makes, replaces or drops: what they call is recorded
+    // once it has run.
+    let touched = routine_deps::touched_by(&plan, engine, txn);
+    let run = |plan| {
+        let result = dispatch_plan(plan, engine, txn)?;
+        routine_deps::after_statement(&touched, engine, txn)?;
+        Ok(result)
+    };
     let outcome = global_unique::statement(engine, txn, || {
         temp_schemas::with_access(access, || {
             if drops {
-                notices_once_done(|| dispatch_plan(plan, engine, txn))
+                notices_once_done(|| run(plan))
             } else {
-                dispatch_plan(plan, engine, txn)
+                run(plan)
             }
         })
     });
@@ -6486,6 +6496,28 @@ pub fn lookup_policies_for(
     schema: &str,
     table: &str,
 ) -> Result<Vec<crate::analyzer::PolicyDef>, Error> {
+    Ok(
+        policies_where(engine, txn, |s, t| s == schema && t == table)?
+            .into_iter()
+            .map(|(_, _, policy)| policy)
+            .collect(),
+    )
+}
+
+/// Every row-level-security policy, as `(schema, table, policy)`.
+fn all_policies(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String, crate::analyzer::PolicyDef)>, Error> {
+    policies_where(engine, txn, |_, _| true)
+}
+
+/// The policies of the tables `wanted` takes (by schema and name), as `(schema, table, policy)`.
+fn policies_where(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    wanted: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<(String, String, crate::analyzer::PolicyDef)>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, POLICY_CATALOG)? else {
         return Ok(Vec::new());
     };
@@ -6503,23 +6535,26 @@ pub fn lookup_policies_for(
             ast::Value::Text(permissive),
             ast::Value::Text(row_schema),
         ] = row.as_slice()
-            && t == table
-            && row_schema == schema
+            && wanted(row_schema, t)
         {
-            out.push(crate::analyzer::PolicyDef {
-                name: name.clone(),
-                // Any value other than the restrictive marker `"f"` reads as permissive, so a policy
-                // is never accidentally treated as restrictive.
-                permissive: permissive != "f",
-                command: parse_policy_command(command),
-                roles: if roles.is_empty() {
-                    Vec::new()
-                } else {
-                    roles.split(',').map(str::to_owned).collect()
+            out.push((
+                row_schema.clone(),
+                t.clone(),
+                crate::analyzer::PolicyDef {
+                    name: name.clone(),
+                    // Any value other than the restrictive marker `"f"` reads as permissive, so a policy
+                    // is never accidentally treated as restrictive.
+                    permissive: permissive != "f",
+                    command: parse_policy_command(command),
+                    roles: if roles.is_empty() {
+                        Vec::new()
+                    } else {
+                        roles.split(',').map(str::to_owned).collect()
+                    },
+                    using: (!using.is_empty()).then(|| using.clone()),
+                    check: (!check.is_empty()).then(|| check.clone()),
                 },
-                using: (!using.is_empty()).then(|| using.clone()),
-                check: (!check.is_empty()).then(|| check.clone()),
-            });
+            ));
         }
     }
     Ok(out)
@@ -6663,6 +6698,18 @@ impl crate::Catalog for ExecCatalog<'_> {
             .as_ref()?
             .sequence_schema(name)
             .map(str::to_owned)
+    }
+
+    // A definition read under its record calls the function its record names, and a function
+    // name the record does not hold is the default schema's, as for a view.
+    fn bound_function(&self, name: &str) -> Option<String> {
+        let names = self.names.as_ref()?;
+        Some(
+            names
+                .function_schema(name)
+                .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+                .to_owned(),
+        )
     }
 
     fn search_path(&self) -> Vec<String> {
@@ -8419,9 +8466,19 @@ fn run_refresh_materialized_view(
     // Re-analyze, re-plan and run the stored SELECT on behalf of the view's owner (`CURRENT_USER`
     // and the policies of a table it reads are the owner's), never through a temporary table of
     // the session refreshing it.
+    // The functions the body calls are the ones recorded when it was made.
+    let functions = routine_deps::recorded_names(
+        engine,
+        txn,
+        routine_deps::Kind::MaterializedView,
+        "",
+        "",
+        name,
+    )?;
     let count = session_ctx::acting_as(&owner, || {
-        let catalog =
-            ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path).reading(bound);
+        let catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path)
+            .reading(bound)
+            .binding(functions);
         let (logical, resolved) = crate::analyzer::resolving_tables(|| {
             crate::analyzer::reading_stored_text(true, || {
                 crate::analyze(crate::parse(&def_sql)?, &catalog)

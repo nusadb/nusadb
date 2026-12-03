@@ -353,13 +353,23 @@ pub(super) fn upkeep(
             "row-level security on \"{base}\" applies to its owner \"{owner}\""
         )));
     }
+    // The functions the body calls are the ones recorded when it was made.
+    let functions = super::routine_deps::recorded_names(
+        engine,
+        txn,
+        super::routine_deps::Kind::MaterializedView,
+        "",
+        "",
+        &view.name,
+    )?;
     let catalog = ExecCatalog::for_stored_definition(
         engine,
         txn,
         owner.clone(),
         vec![view.base.schema.clone()],
     )
-    .passing_over_temporary_descendants();
+    .passing_over_temporary_descendants()
+    .binding(functions);
     let analyzed = session_ctx::acting_as(&owner, || {
         crate::analyzer::reading_stored_text(true, || {
             crate::analyze(crate::parse(def_sql)?, &catalog)
