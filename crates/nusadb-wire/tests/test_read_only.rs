@@ -465,3 +465,78 @@ async fn prepared_statements_and_cursors_meet_the_mode_they_run_in() {
     assert_eq!(run(&mut c, "COPY t FROM STDIN").await, err("25006"));
     assert_eq!(run(&mut c, "ROLLBACK").await, ok(&[]));
 }
+
+#[tokio::test]
+async fn a_setting_made_in_a_savepoint_goes_with_it() {
+    let (_engine, mut c) = setup().await;
+    assert_eq!(run(&mut c, "CREATE TABLE sp (v INT)").await, ok(&[]));
+    // Rolled back with the savepoint, whichever way it was set.
+    for set in [
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        "SET default_transaction_read_only = on",
+        "SET LOCAL default_transaction_read_only = on",
+    ] {
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT a",
+            set,
+            "ROLLBACK TO SAVEPOINT a",
+            "COMMIT",
+        ] {
+            assert_eq!(run(&mut c, sql).await, ok(&[]), "{set}: {sql}");
+        }
+        assert_eq!(
+            run(&mut c, "SHOW default_transaction_read_only").await,
+            ok(&["off"]),
+            "{set}"
+        );
+        assert_eq!(run(&mut c, "INSERT INTO sp VALUES (1)").await, ok(&[]));
+    }
+    // Kept by RELEASE and by the transaction's COMMIT.
+    for sql in [
+        "BEGIN",
+        "SAVEPOINT a",
+        "SET default_transaction_read_only = on",
+        "RELEASE SAVEPOINT a",
+        "COMMIT",
+    ] {
+        assert_eq!(run(&mut c, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(
+        run(&mut c, "SHOW default_transaction_read_only").await,
+        ok(&["on"])
+    );
+    assert_eq!(
+        run(&mut c, "SET default_transaction_read_only = off").await,
+        ok(&[])
+    );
+    // A setting made before the savepoint keeps that value; nested savepoints unwind in order.
+    for sql in [
+        "BEGIN",
+        "SET search_path = a1",
+        "SAVEPOINT a",
+        "SET search_path = a2",
+        "SAVEPOINT b",
+        "SET search_path = a3",
+        "SET default_transaction_read_only = on",
+        "ROLLBACK TO SAVEPOINT b",
+    ] {
+        assert_eq!(run(&mut c, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut c, "SHOW search_path").await, ok(&["a2"]));
+    assert_eq!(
+        run(&mut c, "SHOW default_transaction_read_only").await,
+        ok(&["off"])
+    );
+    assert_eq!(run(&mut c, "ROLLBACK TO SAVEPOINT a").await, ok(&[]));
+    assert_eq!(run(&mut c, "SHOW search_path").await, ok(&["a1"]));
+    // After an error, rolling back to the savepoint puts its settings back too.
+    for sql in ["SAVEPOINT c", "SET search_path = a4"] {
+        assert_eq!(run(&mut c, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut c, "SELECT * FROM nosuch").await, err("42P01"));
+    assert_eq!(run(&mut c, "ROLLBACK TO SAVEPOINT c").await, ok(&[]));
+    assert_eq!(run(&mut c, "SHOW search_path").await, ok(&["a1"]));
+    assert_eq!(run(&mut c, "COMMIT").await, ok(&[]));
+    assert_eq!(run(&mut c, "SHOW search_path").await, ok(&["a1"]));
+}

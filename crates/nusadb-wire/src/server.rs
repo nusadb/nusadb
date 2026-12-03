@@ -3578,7 +3578,9 @@ fn run_statement_streaming(
         Statement::SetSessionCharacteristics(ts) => Some(session_default(settings, ts, state)),
         savepoint @ (Statement::Savepoint(_)
         | Statement::RollbackToSavepoint(_)
-        | Statement::ReleaseSavepoint(_)) => Some(savepoint_txn(engine, savepoint, state)),
+        | Statement::ReleaseSavepoint(_)) => {
+            Some(savepoint_txn_and_gucs(engine, settings, savepoint, state))
+        },
         // `SET ROLE` produces no rows either, and must land on the same settings store the
         // buffered path writes — otherwise which of the two paths served the statement would
         // decide whether the switch took effect. Authorized as the login role (see the buffered
@@ -5269,7 +5271,9 @@ fn run_query_txn(
         Statement::SetSessionCharacteristics(ts) => session_default(settings, &ts, state),
         savepoint @ (Statement::Savepoint(_)
         | Statement::RollbackToSavepoint(_)
-        | Statement::ReleaseSavepoint(_)) => savepoint_txn(engine, &savepoint, state),
+        | Statement::ReleaseSavepoint(_)) => {
+            savepoint_txn_and_gucs(engine, settings, &savepoint, state)
+        },
         // Session-variable control: handled against this connection's GUC store, not the
         // executor (which has no per-connection session). `SET` records / `RESET` clears; `SHOW` reads
         // back the value (with built-in defaults) — kept consistent with `current_setting`.
@@ -5610,8 +5614,141 @@ fn end_txn_gucs(settings: &std::sync::Mutex<HashMap<String, String>>, committed:
         }
     }
     store.retain(|k, _| {
-        !k.starts_with(TXN_GUC_BACKUP_PREFIX) && !k.starts_with(TXN_GUC_PENDING_PREFIX)
+        !k.starts_with(TXN_GUC_BACKUP_PREFIX)
+            && !k.starts_with(TXN_GUC_PENDING_PREFIX)
+            && !k.starts_with(TXN_GUC_SAVEPOINT_PREFIX)
     });
+}
+
+/// Key prefix for what the transaction's parameters held at each savepoint of the open block:
+/// `<prefix><depth>.name` is the savepoint's name, and for each parameter the block had touched by
+/// then, `<prefix><depth>.v.<name>`, `.b.<name>` and `.p.<name>` hold its value, its
+/// pre-transaction value and its session-scoped value.
+const TXN_GUC_SAVEPOINT_PREFIX: &str = "\u{0}txn_guc_savepoint.";
+
+/// The key prefix of the savepoint at `depth` (zero-padded, so keys sort by depth).
+fn savepoint_guc_prefix(depth: usize) -> String {
+    format!("{TXN_GUC_SAVEPOINT_PREFIX}{depth:08}.")
+}
+
+/// The depth of the newest savepoint named `name` the parameters were recorded at, and how many
+/// are recorded.
+fn savepoint_guc_depth(store: &HashMap<String, String>, name: &str) -> (Option<usize>, usize) {
+    let mut count = 0;
+    let mut found = None;
+    while let Some(at) = store.get(&format!("{}name", savepoint_guc_prefix(count))) {
+        if at == name {
+            found = Some(count);
+        }
+        count += 1;
+    }
+    (found, count)
+}
+
+/// Forget the parameters recorded at the savepoint of `depth` and every later one.
+fn forget_savepoint_gucs(store: &mut HashMap<String, String>, depth: usize) {
+    store.retain(|k, _| {
+        k.strip_prefix(TXN_GUC_SAVEPOINT_PREFIX)
+            .and_then(|rest| rest.get(..8))
+            .and_then(|d| d.parse::<usize>().ok())
+            .is_none_or(|d| d < depth)
+    });
+}
+
+/// After a savepoint statement succeeded in the open block: `SAVEPOINT` records what the
+/// transaction's parameters hold, `ROLLBACK TO SAVEPOINT` puts back what they held then (a
+/// parameter first set since holds its pre-transaction value again), and `RELEASE SAVEPOINT`
+/// keeps them as they are, as the reference does.
+fn savepoint_gucs(
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    stmt: &nusadb_sql::ast::Statement,
+) {
+    use nusadb_sql::ast::Statement;
+    let Ok(mut store) = settings.lock() else {
+        return;
+    };
+    match stmt {
+        Statement::Savepoint(name) => {
+            let (_, count) = savepoint_guc_depth(&store, name);
+            let prefix = savepoint_guc_prefix(count);
+            let touched: Vec<(String, String)> = store
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(TXN_GUC_BACKUP_PREFIX)
+                        .map(|name| (name.to_owned(), v.clone()))
+                })
+                .collect();
+            for (guc, backup) in touched {
+                let value = encode_guc_state(store.get(&guc).map(String::as_str));
+                store.insert(format!("{prefix}v.{guc}"), value);
+                store.insert(format!("{prefix}b.{guc}"), backup);
+                if let Some(pending) = store
+                    .get(&format!("{TXN_GUC_PENDING_PREFIX}{guc}"))
+                    .cloned()
+                {
+                    store.insert(format!("{prefix}p.{guc}"), pending);
+                }
+            }
+            store.insert(format!("{prefix}name"), name.clone());
+        },
+        Statement::ReleaseSavepoint(name) => {
+            if let (Some(depth), _) = savepoint_guc_depth(&store, name) {
+                forget_savepoint_gucs(&mut store, depth);
+            }
+        },
+        Statement::RollbackToSavepoint(name) => {
+            let (Some(depth), _) = savepoint_guc_depth(&store, name) else {
+                return;
+            };
+            let prefix = savepoint_guc_prefix(depth);
+            let touched: Vec<(String, String)> = store
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(TXN_GUC_BACKUP_PREFIX)
+                        .map(|name| (name.to_owned(), v.clone()))
+                })
+                .collect();
+            for (guc, backup) in touched {
+                let pending_key = format!("{TXN_GUC_PENDING_PREFIX}{guc}");
+                // Touched before the savepoint: what it held then. Touched since: as before the
+                // transaction, and untouched.
+                let (value, kept) = store.get(&format!("{prefix}v.{guc}")).map_or_else(
+                    || (decode_guc_state(&backup), false),
+                    |value| (decode_guc_state(value), true),
+                );
+                match value {
+                    Some(value) => store.insert(guc.clone(), value),
+                    None => store.remove(&guc),
+                };
+                if kept {
+                    match store.get(&format!("{prefix}p.{guc}")).cloned() {
+                        Some(pending) => store.insert(pending_key, pending),
+                        None => store.remove(&pending_key),
+                    };
+                } else {
+                    store.remove(&format!("{TXN_GUC_BACKUP_PREFIX}{guc}"));
+                    store.remove(&pending_key);
+                }
+            }
+            // The savepoint stays; the later ones are gone.
+            forget_savepoint_gucs(&mut store, depth + 1);
+        },
+        _ => {},
+    }
+}
+
+/// [`savepoint_txn`], then [`savepoint_gucs`] when the statement succeeded.
+fn savepoint_txn_and_gucs(
+    engine: &dyn StorageEngine,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    stmt: &nusadb_sql::ast::Statement,
+    state: TxnState,
+) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    let (result, state) = savepoint_txn(engine, stmt, state);
+    if result.is_ok() {
+        savepoint_gucs(settings, stmt);
+    }
+    (result, state)
 }
 
 /// Record the pre-transaction value of `name` (first write wins) and, for a session-scoped
