@@ -1,0 +1,19 @@
+# Keep the Docker build context small: the image needs only what `cargo build` reads
+# (crates/, Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo/) and the entrypoint.
+
+# Build output and a local server's data directory.
+target/
+**/target/
+data/
+
+# Version control and CI.
+.git
+.github
+
+# Documentation (not needed to compile).
+docs/
+*.md
+
+# The container files themselves.
+Dockerfile
+.dockerignore
