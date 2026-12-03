@@ -443,6 +443,15 @@ impl Text {
         txn: TxnId,
     ) -> (Result<(), Error>, Vec<RoutineCall>) {
         let session = ExecCatalog::new(engine, txn);
+        // An expression names no relation: its functions are found through the search path of the
+        // session making the definition (the default one as a database opens), as the reference
+        // resolves them when the definition is made.
+        let made_under = ExecCatalog::for_stored_definition(
+            engine,
+            txn,
+            crate::BOOTSTRAP_SUPERUSER.to_owned(),
+            super::function::session_routine_path(),
+        );
         match self {
             Self::View { sql, names } => crate::analyzer::stored_calls(
                 StoredText::Query {
@@ -512,14 +521,14 @@ impl Text {
                 (Ok(()), all)
             },
             Self::Default { sql } => {
-                crate::analyzer::stored_calls(StoredText::Expr { sql }, &session)
+                crate::analyzer::stored_calls(StoredText::Expr { sql }, &made_under)
             },
             Self::TableExprs { table, exprs } => {
                 let mut all = Vec::new();
                 for sql in exprs {
                     let (outcome, calls) = crate::analyzer::stored_calls(
                         StoredText::TableExpr { sql, table },
-                        &session,
+                        &made_under,
                     );
                     merge(&mut all, calls);
                     if outcome.is_err() {
@@ -535,8 +544,10 @@ impl Text {
                 };
                 let mut all = Vec::new();
                 for sql in checks {
-                    let (outcome, calls) =
-                        crate::analyzer::stored_calls(StoredText::ValueExpr { sql, ty }, &session);
+                    let (outcome, calls) = crate::analyzer::stored_calls(
+                        StoredText::ValueExpr { sql, ty },
+                        &made_under,
+                    );
                     merge(&mut all, calls);
                     if outcome.is_err() {
                         return (outcome, all);

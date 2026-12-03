@@ -416,6 +416,34 @@ async fn a_definition_calls_the_function_it_resolved_whatever_the_search_path_sa
     // Nor does a function made since in a schema ahead of the one the view read.
     all(&mut su, &["REFRESH MATERIALIZED VIEW mv"]).await;
     rows(&mut su, "SELECT x FROM mv", &["7"]).await;
+    // A WHEN that found its function in another schema keeps calling it, not one of the name in
+    // the default schema made since.
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA app",
+            "CREATE FUNCTION app.keep2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "GRANT USAGE ON SCHEMA app TO w",
+            "GRANT CREATE ON SCHEMA public TO w",
+            "CREATE TABLE guarded2 (v INT)",
+            "GRANT INSERT ON guarded2 TO w",
+            "SET search_path = app, public",
+            "CREATE TRIGGER g2 BEFORE INSERT ON guarded2 FOR EACH ROW WHEN (keep2(NEW.v) < 0) \
+             EXECUTE FUNCTION refuse()",
+            "RESET search_path",
+        ],
+    )
+    .await;
+    all(
+        &mut w,
+        &[
+            "RESET search_path",
+            "CREATE FUNCTION public.keep2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
+        ],
+    )
+    .await;
+    refused(&mut w, "INSERT INTO guarded2 VALUES (-20)", "P0001").await;
+    all(&mut w, &["INSERT INTO guarded2 VALUES (20)"]).await;
 }
 
 #[tokio::test]

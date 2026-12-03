@@ -467,7 +467,15 @@ pub(super) fn when_calls(
         let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
         substitute_row_refs(&mut stmt, &refs)?;
         crate::analyzer::reading_stored_text(true, || {
-            crate::analyze(stmt, &ExecCatalog::new(engine, txn)).map(drop)
+            // Found through the search path of the session making the trigger (the default one as
+            // a database opens), as the reference resolves a WHEN when the trigger is made.
+            let catalog = ExecCatalog::for_stored_definition(
+                engine,
+                txn,
+                crate::BOOTSTRAP_SUPERUSER.to_owned(),
+                super::function::session_routine_path(),
+            );
+            crate::analyze(stmt, &catalog).map(drop)
         })
     })
 }
