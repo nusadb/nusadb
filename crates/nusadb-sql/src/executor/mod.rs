@@ -8422,8 +8422,11 @@ fn run_refresh_materialized_view(
     let count = session_ctx::acting_as(&owner, || {
         let catalog =
             ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path).reading(bound);
-        let (logical, resolved) =
-            crate::analyzer::resolving_tables(|| crate::analyze(crate::parse(&def_sql)?, &catalog));
+        let (logical, resolved) = crate::analyzer::resolving_tables(|| {
+            crate::analyzer::reading_stored_text(true, || {
+                crate::analyze(crate::parse(&def_sql)?, &catalog)
+            })
+        });
         crate::analyzer::refuse_temporary_in_materialized_view(
             &resolved.tables,
             session_ctx::current_temp_schema().as_deref(),

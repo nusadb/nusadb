@@ -1138,7 +1138,8 @@ fn analyze_sql_function(
         }
     }
     let _body_names_are_the_functions = super::pause_bindings();
-    (|| {
+    // The body is the function's text, looked up wherever it is called.
+    super::reading_stored_text(false, || {
         // The body parsed + validated to `SELECT <expr>` at creation; extract its expression.
         let ast::Statement::Select(select) = crate::parse(&func.body)? else {
             return Err(Error::Unsupported(format!(
@@ -1170,7 +1171,7 @@ fn analyze_sql_function(
         crate::params::substitute_param_exprs(&mut inlined, &args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
         analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
-    })()
+    })
 }
 
 /// Analyze a scalar built-in [`ScalarFunc`] call: validate arity, type-check each

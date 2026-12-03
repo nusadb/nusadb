@@ -1489,7 +1489,9 @@ fn combine_rls_policies(
                 || super::view_path::Bound::in_default_schema(catalog),
                 |names| super::view_path::Bound::new(catalog, names),
             );
-        let Some(typed) = analyze_predicate(Some(expr), scope, &bound)? else {
+        let Some(typed) =
+            super::reading_stored_text(true, || analyze_predicate(Some(expr), scope, &bound))?
+        else {
             continue;
         };
         if policy.permissive {
@@ -2074,13 +2076,13 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
     // without a record (by an earlier release) resolves through the reader's path, as it always did.
     let bindings = catalog.lookup_view_bindings(name, &sql)?;
     let result = match crate::parse(&sql) {
-        Ok(ast::Statement::Select(sel)) => match bindings {
+        Ok(ast::Statement::Select(sel)) => super::reading_stored_text(true, || match bindings {
             Some(names) => analyze_select(
                 sel,
                 &super::view_path::Bound::new(catalog.catalog_for_stored_sql(), names),
             ),
             None => analyze_select(sel, catalog.catalog_for_stored_sql()),
-        },
+        }),
         Ok(_) => Err(Error::Internal(format!(
             "view `{name}` definition is not a SELECT"
         ))),

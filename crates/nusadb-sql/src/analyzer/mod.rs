@@ -2940,6 +2940,34 @@ impl Drop for PausedBindings {
     }
 }
 
+thread_local! {
+    /// Whether the expression analyzed now is the text of a stored definition (a view, a policy, a
+    /// materialized view's body, a trigger's `WHEN`), whose routine names were resolved when it was
+    /// made, rather than text a statement or a routine body names routines in.
+    static STORED_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` with [`in_stored_text`] answering `stored`, and put back what it answered before,
+/// also when `work` unwinds.
+pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> R {
+    /// Puts back the outer answer.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STORED_TEXT.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(STORED_TEXT.with(|cell| cell.replace(stored)));
+    work()
+}
+
+/// Whether the expression analyzed now is a stored definition's own text (see
+/// [`reading_stored_text`]): a routine it calls was looked up when it was made, so calling it needs
+/// `EXECUTE` only, not `USAGE` on the routine's schema.
+pub(super) fn in_stored_text() -> bool {
+    STORED_TEXT.with(std::cell::Cell::get)
+}
+
 /// Whether the bindings of a definition being made are being recorded on this thread now.
 pub(super) fn recording_bindings_now() -> bool {
     BINDINGS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))

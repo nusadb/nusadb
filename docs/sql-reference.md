@@ -2211,7 +2211,7 @@ needs `CREATE` on the schema (`42501`). A call names it as `app.f()` / `CALL app
 unqualified, which takes the routine of the first schema of `search_path` that has one of the name
 (a temporary schema is never searched for a routine). Calling one needs `USAGE` on its schema
 (every role has it on `public`) and `EXECUTE` on the routine, which every role holds until it is
-revoked from `PUBLIC`:
+revoked from `PUBLIC`; a call in a stored definition needs `EXECUTE` only (see below):
 
 ```sql
 REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;
@@ -2240,7 +2240,11 @@ own body does not hold it. `DROP SCHEMA` refuses a schema that holds routines (`
 / `CREATE PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no
 schema selected to create in). A view, a materialized view, a row-level security
 policy and a trigger keep the function they named when they were made: a later `search_path`
-(another role's schema put in front, say) does not change which function they call.
+(another role's schema put in front, say) does not change which function they call. A call in a
+stored definition needs `EXECUTE` on the function for the role whose statement reads the
+definition (the reader of a view or of a table with a policy, the writer a trigger fires for, the
+owner refreshing a materialized view) and no `USAGE` on the function's schema, which only a call a
+statement writes needs, to look the name up.
 
 A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`. A
 function may call itself, directly or through other functions, triggers and views, as deep as the

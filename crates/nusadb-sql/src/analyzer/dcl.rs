@@ -235,7 +235,10 @@ pub(super) fn require_schema_create(catalog: &dyn Catalog, schema: &str) -> Resu
 
 /// Calling the routine `name` of `schema` needs `USAGE` on the schema (the default schema has it for
 /// every role) and `EXECUTE` on the routine, which every role holds until it is revoked from
-/// `PUBLIC`. A superuser, and the owner of the schema or of the routine, need neither.
+/// `PUBLIC`. A superuser, and the owner of the schema or of the routine, need neither. A call in a
+/// stored definition's own text (a view, a policy, a materialized view, a trigger's `WHEN`) names
+/// the routine its definition resolved when it was made, so it needs `EXECUTE` only: `USAGE` is
+/// what looking a name up needs.
 ///
 /// # Errors
 /// [`Error::PermissionDenied`] when the session may not call it.
@@ -249,6 +252,7 @@ pub(super) fn require_routine_execute(
         return Ok(());
     }
     if schema != nusadb_core::PUBLIC_SCHEMA
+        && !super::in_stored_text()
         && !catalog.owns_object(ObjectKind::Schema, schema)?
         && !catalog.has_privilege(ObjectKind::Schema, schema, Privilege::Usage)?
     {

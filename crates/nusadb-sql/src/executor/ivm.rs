@@ -360,8 +360,11 @@ pub(super) fn upkeep(
         vec![view.base.schema.clone()],
     )
     .passing_over_temporary_descendants();
-    let analyzed =
-        session_ctx::acting_as(&owner, || crate::analyze(crate::parse(def_sql)?, &catalog))?;
+    let analyzed = session_ctx::acting_as(&owner, || {
+        crate::analyzer::reading_stored_text(true, || {
+            crate::analyze(crate::parse(def_sql)?, &catalog)
+        })
+    })?;
     match analyzed {
         LogicalPlan::Select(select)
             if crate::analyzer::ivm_base_table(&select).is_some_and(|b| b.id == view.base.id) =>

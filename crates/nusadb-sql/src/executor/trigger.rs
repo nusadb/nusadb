@@ -1266,7 +1266,9 @@ fn eval_when(
 ) -> Result<bool, Error> {
     let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
     substitute_row_refs(&mut stmt, refs)?;
-    let logical = crate::analyze(stmt, &ExecCatalog::new(engine, txn))?;
+    let logical = crate::analyzer::reading_stored_text(true, || {
+        crate::analyze(stmt, &ExecCatalog::new(engine, txn))
+    })?;
     match super::dispatch(crate::plan(logical), engine, txn)? {
         ExecutionResult::Rows { rows, .. } => Ok(matches!(
             rows.first().and_then(|r| r.first()),
