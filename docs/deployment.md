@@ -332,6 +332,12 @@ The image on Docker Hub, `nusadb/nusadb`, carries both `nusadb-server` and `nusa
 `latest` or pin a version tag such as `0.1.0`. The durable state lives in `/var/lib/nusadb`; mount a
 volume there or the database dies with the container.
 
+The release workflow builds the image from the repository's `Dockerfile` for linux/amd64 and
+linux/arm64 when a version is tagged, smoke-tests each architecture (including opening a data
+directory written by the previous release), and only then moves the version tag and `latest`.
+`docker build -t nusadb:local .` in the repository root builds the same image locally. The server
+runs as the unprivileged user `nusadb` (uid 10001).
+
 ```bash
 docker run -d --name nusadb \
   -p 5678:5678 \

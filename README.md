@@ -63,8 +63,11 @@ cargo run -p nusadb-cli -- --host 127.0.0.1:5678
 ## Docker
 
 Prebuilt server images are published to Docker Hub as
-[`nusadb/nusadb`](https://hub.docker.com/r/nusadb/nusadb) (linux/amd64). Use `latest` to track the
-current release, or pin a version tag such as `0.1.0` for a reproducible deployment.
+[`nusadb/nusadb`](https://hub.docker.com/r/nusadb/nusadb) for linux/amd64 and linux/arm64. The
+release workflow builds them from this repository's [`Dockerfile`](Dockerfile) when a version is
+tagged, and publishes them only after a smoke test of each architecture passes. Use `latest` to
+track the current release, or pin a version tag such as `0.1.0` for a reproducible deployment. To
+build the same image yourself, run `docker build -t nusadb:local .` from the repository root.
 
 ```bash
 # Start the server; the volume keeps the database across container restarts
