@@ -206,12 +206,60 @@ fn ensure(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core::TableId
 /// Every row of the catalog. A row this build cannot read is passed over: it names nothing this
 /// build knows to hold.
 fn rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    rows_where(engine, txn, Select::All)
+}
+
+/// Which rows [`rows_where`] reads: each is told by a few columns before the row is read whole.
+#[derive(Clone, Copy)]
+enum Select<'a> {
+    All,
+    /// The rows of the definitions `scope` takes, by kind, schema, relation and name.
+    Dependents(&'a dyn Fn(&Dependent) -> bool),
+    /// The rows naming the function `.1` of schema `.0`.
+    Calling(&'a str, &'a str),
+}
+
+/// The rows of the catalog [`Select`] takes.
+fn rows_where(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    select: Select<'_>,
+) -> Result<Vec<Row>, Error> {
     let Some(id) = catalog_id(engine, txn)? else {
         return Ok(Vec::new());
+    };
+    let text = |v: Option<&ast::Value>| match v {
+        Some(ast::Value::Text(s)) => s.clone(),
+        _ => String::new(),
     };
     let mut out = Vec::new();
     let mut scan = engine.scan(txn, id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
+        let wanted = match select {
+            Select::All => true,
+            Select::Dependents(scope) => {
+                let Ok(cols) = row::decode_projected(&bytes, &ROW_SCHEMA, &[0, 1, 2, 3]) else {
+                    continue;
+                };
+                Kind::parse(&text(cols.first())).is_some_and(|kind| {
+                    scope(&Dependent {
+                        kind,
+                        schema: text(cols.get(1)),
+                        relation: text(cols.get(2)),
+                        name: text(cols.get(3)),
+                    })
+                })
+            },
+            Select::Calling(schema, name) => {
+                let Ok(cols) = row::decode_projected(&bytes, &ROW_SCHEMA, &[5, 6]) else {
+                    continue;
+                };
+                text(cols.first()) == schema && text(cols.get(1)) == name
+            },
+        };
+        if !wanted {
+            continue;
+        }
         let Ok(values) = row::decode(&bytes, &ROW_SCHEMA) else {
             continue;
         };
@@ -348,11 +396,41 @@ impl Text {
         engine: &dyn StorageEngine,
         txn: TxnId,
     ) -> (Result<(), Error>, Vec<RoutineCall>) {
+        // A text whose parse holds no call of a function by name calls none: the analysis
+        // resolves a function from such a call only.
+        if !self.names_a_function() {
+            return (Ok(()), Vec::new());
+        }
         // Analyzed for what it calls, never run: as the superuser, so no privilege or policy of
         // the session making the definition changes what the text is found to call.
         session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
             self.calls_as_superuser(engine, txn)
         })
+    }
+
+    /// Whether the parse of the text holds a call of a function by name (or the text cannot be
+    /// parsed, which the analysis reports): every function the analysis resolves comes from one.
+    fn names_a_function(&self) -> bool {
+        fn query(sql: &str) -> bool {
+            crate::parse(sql).map_or(true, |stmt| format!("{stmt:?}").contains("FunctionCall {"))
+        }
+        fn expr(sql: &str) -> bool {
+            crate::parser::parse_expression(sql)
+                .map_or(true, |expr| format!("{expr:?}").contains("FunctionCall {"))
+        }
+        match self {
+            Self::View { sql, .. } | Self::Matview { sql, .. } => query(sql),
+            Self::Policy { using, check, .. } => {
+                [using, check].into_iter().flatten().any(|e| expr(e))
+            },
+            Self::Trigger { when, action, .. } => {
+                trigger::execute_function_target(action).is_some()
+                    || when.as_deref().is_some_and(expr)
+            },
+            Self::Default { sql } => expr(sql),
+            Self::TableExprs { exprs, .. } => exprs.iter().any(|e| expr(e)),
+            Self::Domain { checks, .. } => checks.iter().any(|e| expr(e)),
+        }
     }
 
     #[allow(
@@ -565,9 +643,9 @@ fn record(
     texts: Vec<(Dependent, Text)>,
     scope: impl Fn(&Dependent) -> bool,
 ) -> Result<(), Error> {
-    let all = rows(engine, txn)?;
+    let all = rows_where(engine, txn, Select::Dependents(&scope))?;
     let mut by_dependent: BTreeMap<&Dependent, Vec<&Row>> = BTreeMap::new();
-    for row in all.iter().filter(|row| scope(&row.dependent)) {
+    for row in &all {
         by_dependent.entry(&row.dependent).or_default().push(row);
     }
     let mut seen = Vec::with_capacity(texts.len());
@@ -758,6 +836,82 @@ fn trigger_texts(
         .collect()
 }
 
+/// One policy, trigger or index of a table, if it exists.
+fn one_text(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dependent: &Dependent,
+) -> Result<Option<(Dependent, Text)>, Error> {
+    let (schema, relation, name) = (
+        dependent.schema.as_str(),
+        dependent.relation.as_str(),
+        dependent.name.as_str(),
+    );
+    let table = engine.lookup_table_as_of_in(txn, schema, relation)?;
+    let text = match dependent.kind {
+        Kind::Policy => {
+            let Some(table) = table else {
+                return Ok(None);
+            };
+            let Some(policy) = super::lookup_policies_for(engine, txn, schema, relation)?
+                .into_iter()
+                .find(|p| p.name == name)
+            else {
+                return Ok(None);
+            };
+            let names = super::lookup_policy_bindings(engine, txn, schema, relation, &policy)?;
+            Text::Policy {
+                table,
+                using: policy.using,
+                check: policy.check,
+                names,
+            }
+        },
+        Kind::Trigger => {
+            let Some((_, _, trigger)) = trigger::all_triggers(engine, txn)?
+                .into_iter()
+                .find(|(s, t, trig)| s == schema && t == relation && trig.name == name)
+            else {
+                return Ok(None);
+            };
+            Text::Trigger {
+                table,
+                when: trigger.when,
+                action: trigger.action,
+            }
+        },
+        Kind::Index => {
+            let Some(table) = table else {
+                return Ok(None);
+            };
+            let Some(index) = engine
+                .list_indexes_as_of(txn, table.id)?
+                .into_iter()
+                .find(|i| i.name == name)
+            else {
+                return Ok(None);
+            };
+            if index.key_exprs.is_empty() && index.predicate.is_none() {
+                return Ok(None);
+            }
+            Text::TableExprs {
+                table,
+                exprs: index.key_exprs.into_iter().chain(index.predicate).collect(),
+            }
+        },
+        _ => {
+            let Some(table) = table else {
+                return Ok(None);
+            };
+            let loaded = TableTexts::load(engine, txn, Some((schema, relation)))?;
+            return Ok(table_texts(engine, txn, &table, &loaded)?
+                .into_iter()
+                .find(|(d, _)| d == dependent));
+        },
+    };
+    Ok(Some((dependent.clone(), text)))
+}
+
 /// A plain view, if `key` names one.
 fn view_text(
     engine: &dyn StorageEngine,
@@ -814,7 +968,13 @@ fn domain_text(
 /// domain it made, replaced, renamed or dropped.
 #[derive(Debug, Clone)]
 pub(super) enum Touched {
-    Table { schema: String, name: String },
+    /// Every definition of a table.
+    Table {
+        schema: String,
+        name: String,
+    },
+    /// One policy, trigger or index of a table.
+    One(Dependent),
     View(String),
     Matview(String),
     Domain(String),
@@ -830,19 +990,25 @@ pub(super) fn touched_by(
         schema: schema.to_owned(),
         name: name.to_owned(),
     };
+    let one = |kind, schema: &str, table: &str, name: &str| {
+        Touched::One(Dependent::on(kind, schema, table, name))
+    };
     match plan {
         PhysicalPlan::CreateTable(p) => vec![table(&p.schema, &p.table)],
         PhysicalPlan::DropTable(p) => vec![table(&p.schema, &p.table)],
-        PhysicalPlan::CreatePolicy(p) => vec![table(&p.schema, &p.table)],
-        PhysicalPlan::DropPolicy(p) => vec![table(&p.schema, &p.table)],
-        PhysicalPlan::CreateTrigger(p) => vec![table(&p.schema, &p.table)],
-        PhysicalPlan::DropTrigger(p) => vec![table(&p.schema, &p.table)],
-        PhysicalPlan::AlterTrigger(p) => vec![table(&p.schema, &p.table)],
+        PhysicalPlan::CreatePolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
+        PhysicalPlan::DropPolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
+        PhysicalPlan::CreateTrigger(p) => vec![one(Kind::Trigger, &p.schema, &p.table, &p.name)],
+        PhysicalPlan::DropTrigger(p) => vec![one(Kind::Trigger, &p.schema, &p.table, &p.name)],
+        PhysicalPlan::AlterTrigger(p) => vec![
+            one(Kind::Trigger, &p.schema, &p.table, &p.name),
+            one(Kind::Trigger, &p.schema, &p.table, &p.new_name),
+        ],
         PhysicalPlan::CreateIndex(p) => engine
             .lookup_table_by_id_as_of(txn, p.def.table)
             .ok()
             .flatten()
-            .map(|t| vec![table(&t.schema, &t.name)])
+            .map(|t| vec![one(Kind::Index, &t.schema, &t.name, &p.def.name)])
             .unwrap_or_default(),
         PhysicalPlan::AlterTable(p) => alter_touches(p, engine, txn),
         PhysicalPlan::CreateView(p) => vec![Touched::View(p.name.clone())],
@@ -955,6 +1121,10 @@ pub(super) fn after_statement(
                     }
                 }
             },
+            Touched::One(dependent) => {
+                let texts = one_text(engine, txn, dependent)?.into_iter().collect();
+                record(engine, txn, texts, |d| d == dependent)?;
+            },
             Touched::View(key) => {
                 let texts = view_text(engine, txn, key)?.into_iter().collect();
                 record(engine, txn, texts, |d| {
@@ -1055,10 +1225,7 @@ pub(super) fn refuse_if_called(
         return Ok(());
     };
     let mut held = Vec::new();
-    for row in rows(engine, txn)? {
-        if row.routine_schema != schema || row.routine_name != name {
-            continue;
-        }
+    for row in rows_where(engine, txn, Select::Calling(schema, name))? {
         if exists(engine, txn, &row.dependent)? {
             if !held.contains(&row.dependent) {
                 held.push(row.dependent);
@@ -1094,10 +1261,8 @@ pub(super) fn recorded_names(
 ) -> Result<crate::analyzer::NameBindings, Error> {
     let mut names = crate::analyzer::NameBindings::default();
     let want = Dependent::on(kind, schema, relation, name);
-    for row in rows(engine, txn)? {
-        if row.dependent == want {
-            names.bind_function(&row.routine_name, &row.routine_schema);
-        }
+    for row in rows_where(engine, txn, Select::Dependents(&|d| *d == want))? {
+        names.bind_function(&row.routine_name, &row.routine_schema);
     }
     Ok(names)
 }
@@ -1161,11 +1326,17 @@ fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies,
             texts.extend(trigger_texts(schema, name, None, &loaded));
         }
     }
+    // Every view's definition and bindings in one pass over each catalog.
+    let bindings = super::view_bindings(engine, txn)?;
     for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
-        if let Some(key) = row.first()
-            && let Some(text) = view_text(engine, txn, key)?
-        {
-            texts.push(text);
+        if let [key, sql] = row.as_slice() {
+            texts.push((
+                Dependent::view(key),
+                Text::View {
+                    sql: sql.clone(),
+                    names: bindings.get(key).cloned(),
+                },
+            ));
         }
     }
     for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[3, 2])? {
