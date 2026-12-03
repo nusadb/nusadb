@@ -281,7 +281,8 @@ enum Text {
         names: Option<crate::analyzer::NameBindings>,
     },
     Trigger {
-        table: TableSchema,
+        /// The table it fires for; `None` for a view's `INSTEAD OF` trigger, which has no `WHEN`.
+        table: Option<TableSchema>,
         when: Option<String>,
         action: String,
     },
@@ -425,7 +426,7 @@ impl Text {
                         param_types: def.param_types,
                     });
                 }
-                if let Some(when) = when {
+                if let (Some(when), Some(table)) = (when, table) {
                     let (outcome, calls) = trigger::when_calls(when, table, engine, txn);
                     merge(&mut all, calls);
                     return (outcome, all);
@@ -635,8 +636,17 @@ impl TableTexts {
                     .push(trigger);
             }
         }
-        for (key, column, sql) in coldefault::all_defaults(engine, txn)? {
-            texts.defaults.entry(key).or_default().push((column, sql));
+        match only {
+            Some((schema, table)) => {
+                let key = coldefault::catalog_key(schema, table);
+                let defaults = coldefault::load_defaults(&key, engine, txn)?;
+                texts.defaults.insert(key, defaults);
+            },
+            None => {
+                for (key, column, sql) in coldefault::all_defaults(engine, txn)? {
+                    texts.defaults.entry(key).or_default().push((column, sql));
+                }
+            },
         }
         Ok(texts)
     }
@@ -717,17 +727,35 @@ fn table_texts(
             },
         ));
     }
-    for trigger in texts.triggers.get(&here).into_iter().flatten() {
-        out.push((
-            on(Kind::Trigger, &trigger.name),
-            Text::Trigger {
-                table: table.clone(),
-                when: trigger.when.clone(),
-                action: trigger.action.clone(),
-            },
-        ));
-    }
+    out.extend(trigger_texts(schema, name, Some(table), texts));
     Ok(out)
+}
+
+/// The triggers declared on the relation `name` of `schema`: a table (`table`), or a view, whose
+/// `INSTEAD OF` triggers call their function only.
+fn trigger_texts(
+    schema: &str,
+    name: &str,
+    table: Option<&TableSchema>,
+    texts: &TableTexts,
+) -> Vec<(Dependent, Text)> {
+    let here = (schema.to_owned(), name.to_owned());
+    texts
+        .triggers
+        .get(&here)
+        .into_iter()
+        .flatten()
+        .map(|trigger| {
+            (
+                Dependent::on(Kind::Trigger, schema, name, &trigger.name),
+                Text::Trigger {
+                    table: table.cloned(),
+                    when: trigger.when.clone(),
+                    action: trigger.action.clone(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// A plain view, if `key` names one.
@@ -958,12 +986,11 @@ fn record_table(
     schema: &str,
     name: &str,
 ) -> Result<(), Error> {
+    let loaded = TableTexts::load(engine, txn, Some((schema, name)))?;
     let texts = match engine.lookup_table_as_of_in(txn, schema, name)? {
-        Some(table) => {
-            let loaded = TableTexts::load(engine, txn, Some((schema, name)))?;
-            table_texts(engine, txn, &table, &loaded)?
-        },
-        None => Vec::new(),
+        Some(table) => table_texts(engine, txn, &table, &loaded)?,
+        // A view keeps its triggers under its name.
+        None => trigger_texts(schema, name, None, &loaded),
     };
     record(engine, txn, texts, |d| {
         d.kind.on_table() && d.schema == schema && d.relation == name
@@ -1118,12 +1145,20 @@ fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies,
     let id = ensure(engine, txn)?;
     let mut texts = Vec::new();
     let loaded = TableTexts::load(engine, txn, None)?;
+    let mut tables = std::collections::HashSet::new();
     for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
         if name.starts_with("nusadb_") && schema == nusadb_core::PUBLIC_SCHEMA {
             continue;
         }
         if let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? {
             texts.extend(table_texts(engine, txn, &table, &loaded)?);
+            tables.insert((schema, name));
+        }
+    }
+    // The triggers of views.
+    for (schema, name) in loaded.triggers.keys() {
+        if !tables.contains(&(schema.clone(), name.clone())) {
+            texts.extend(trigger_texts(schema, name, None, &loaded));
         }
     }
     for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {

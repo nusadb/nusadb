@@ -513,3 +513,61 @@ async fn a_definition_and_a_drop_of_its_function_never_both_commit() {
     assert_eq!(got.code(), Some("40001"), "{got:?}");
     all(&mut a, &["COMMIT"]).await;
 }
+
+#[tokio::test]
+async fn a_views_instead_of_trigger_holds_its_function() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE TABLE base (v INT)",
+            "CREATE VIEW bv AS SELECT v FROM base",
+            "CREATE FUNCTION ins() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN INSERT INTO base VALUES (NEW.v); RETURN NEW; END $$",
+            "CREATE TRIGGER bvi INSTEAD OF INSERT ON bv FOR EACH ROW EXECUTE FUNCTION ins()",
+        ],
+    )
+    .await;
+    let message = refused(&mut su, "DROP FUNCTION ins", "2BP01").await;
+    assert!(message.contains("trigger bvi on table bv"), "{message}");
+    all(&mut su, &["DROP TRIGGER bvi ON bv", "DROP FUNCTION ins"]).await;
+}
+
+#[tokio::test]
+async fn a_call_in_another_calls_arguments_is_the_definitions_own_and_a_body_is_not() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION outer_f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a + 1'",
+            "CREATE FUNCTION inner_g(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+            "CREATE FUNCTION script_h(a INT) RETURNS INT LANGUAGE nusascript AS \
+             $$ BEGIN RETURN a; END $$",
+            "CREATE TABLE t (v INT)",
+            "CREATE VIEW v1 AS SELECT outer_f(inner_g(v)) AS x FROM t",
+            "CREATE VIEW v2 AS SELECT outer_f(count(*) + inner_g(1)) AS x FROM t",
+            "CREATE VIEW v3 AS SELECT script_h(inner_g(1)) AS x",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON t USING (outer_f(inner_g(v)) > 0)",
+        ],
+    )
+    .await;
+    let message = refused(&mut su, "DROP FUNCTION inner_g", "2BP01").await;
+    for held in ["view v1 ", "view v2 ", "view v3 ", "policy p on table t "] {
+        assert!(message.contains(held), "{held}: {message}");
+    }
+    // What a function's body calls is the function's own, looked up where it runs.
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION k(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+            "CREATE FUNCTION via_k(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT k(a)'",
+            "CREATE VIEW v4 AS SELECT via_k(1) AS x",
+            "BEGIN",
+            "DROP FUNCTION k",
+            "ROLLBACK",
+        ],
+    )
+    .await;
+    refused(&mut su, "DROP FUNCTION via_k", "2BP01").await;
+}

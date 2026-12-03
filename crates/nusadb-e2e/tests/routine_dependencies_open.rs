@@ -67,21 +67,25 @@ async fn opening_records_what_an_earlier_release_left_unrecorded() {
         "CREATE VIEW v AS SELECT f(1) AS x",
         "CREATE MATERIALIZED VIEW mv AS SELECT sq.g(1) AS x",
         "CREATE DOMAIN dom AS INT CHECK (f(VALUE) > 0)",
+        "CREATE FUNCTION tfi() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN RETURN NEW; END $$",
+        "CREATE VIEW vw AS SELECT v FROM t",
+        "CREATE TRIGGER vwi INSTEAD OF INSERT ON vw FOR EACH ROW EXECUTE FUNCTION tfi()",
     ] {
         ok(root, sql).await;
     }
     let made = record(root).await;
-    assert_eq!(made.len(), 8, "{made:?}");
+    assert_eq!(made.len(), 9, "{made:?}");
     // What an earlier release leaves holds nothing until the database opens again.
     forget_the_record(&*db.engine);
     ok(root, "BEGIN").await;
     ok(root, "DROP FUNCTION tf").await;
     ok(root, "ROLLBACK").await;
     let synced = nusadb_sql::sync_routine_dependencies(&*db.engine).unwrap();
-    assert_eq!(synced.recorded, 7, "{synced:?}");
+    assert_eq!(synced.recorded, 8, "{synced:?}");
     assert!(synced.unanalyzed.is_empty(), "{synced:?}");
     assert_eq!(record(root).await, made);
-    for function in ["f", "sq.g", "tf"] {
+    for function in ["f", "sq.g", "tf", "tfi"] {
         refused(root, &format!("DROP FUNCTION {function}"), "2BP01").await;
     }
     // Opening again finds the record in line and changes nothing.
