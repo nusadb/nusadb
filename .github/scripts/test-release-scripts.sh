@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Check the release scripts against known answers: the version a tag names, the commits a tag
+# may point at, and the image tags a release sets.
+#
+#   .github/scripts/test-release-scripts.sh
+#
+# Runs from the repository root, needs bash and git only, and prints each check; exits 1 when one
+# fails.
+set -uo pipefail
+
+dir="$(cd "$(dirname "$0")" && pwd)"
+failed=0
+checks=0
+
+expect() {
+    local label="$1" want="$2" got="$3"
+    checks=$((checks + 1))
+    if [ "$got" = "$want" ]; then
+        echo "ok $label: $got"
+    else
+        echo "FAIL $label: expected '$want', got '$got'"
+        failed=$((failed + 1))
+    fi
+}
+
+# release-version.sh, against a manifest of version 0.1.0.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+printf '[workspace]\n[workspace.package]\nversion = "0.1.0"\n' > "$work/Cargo.toml"
+version() {
+    bash "$dir/release-version.sh" "$1" "$work/Cargo.toml" 2>/dev/null || echo refused
+}
+expect "version v0.1.0-beta.20" "0.1.0-beta.20" "$(version v0.1.0-beta.20)"
+expect "version v0.1.0" "0.1.0" "$(version v0.1.0)"
+expect "version v0.1.1 (not the workspace version)" refused "$(version v0.1.1)"
+expect "version v0.1.0-rc.1" refused "$(version v0.1.0-rc.1)"
+expect "version v0.1.0-beta.01" refused "$(version v0.1.0-beta.01)"
+# shellcheck disable=SC2016 # the tag is meant to hold the text of a command, unexpanded
+expect "version with a command after it" refused "$(version 'v0.1.0-beta.2$(id)')"
+expect "version with text after it" refused "$(version 'v0.1.0-beta.2 x')"
+
+# release-tags.sh.
+tags() {
+    bash "$dir/release-tags.sh" "$@" 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
+}
+older="v0.1.0-beta.17 v0.1.0-beta.18 v0.1.0-beta.19"
+# shellcheck disable=SC2086
+{
+    expect "tags of the newest pre-release" "0.1.0-beta.20 latest" "$(tags v0.1.0-beta.20 $older)"
+    expect "tags of an older pre-release" "0.1.0-beta.5" "$(tags v0.1.0-beta.5 $older)"
+    expect "tags of a stable release after its pre-releases" "0.1.0 0.1 latest" "$(tags v0.1.0 $older)"
+    expect "tags of an older stable release" "0.1.1 0.1" "$(tags v0.1.1 v0.1.0 v0.1.1 v0.2.0-beta.1)"
+    expect "tags of a stable release under a newer one of its series" "0.1.2" \
+        "$(tags v0.1.2 v0.1.0 v0.1.3 v0.2.0)"
+    expect "tags of a pre-release of a new series" "0.2.0-beta.2 latest" \
+        "$(tags v0.2.0-beta.2 v0.1.0 v0.1.1 v0.2.0-beta.1)"
+    expect "tags with other tags in the repository" "0.2.1 0.2 latest" \
+        "$(tags v0.2.1 v0.2.0 not-a-version v0.3.0-rc.1)"
+}
+expect "tags of a malformed tag" "" "$(tags v0.1.0-rc.1)"
+
+# release-reachable.sh, in a repository of its own: master, and a commit off it.
+repo="$work/repo"
+git init -q "$repo"
+(
+    cd "$repo" || exit 1
+    git config user.name test
+    git config user.email test@example.com
+    git commit -q --allow-empty -m one
+    git commit -q --allow-empty -m two
+    git update-ref refs/remotes/origin/master HEAD
+    git tag v0.1.0-beta.1 HEAD~1
+    git tag -a v0.1.0-beta.2 -m annotated HEAD
+    git checkout -q -b side HEAD~1
+    git commit -q --allow-empty -m side
+    git tag v0.1.0-beta.3 HEAD
+)
+reachable() {
+    (cd "$repo" && bash "$dir/release-reachable.sh" "$@" >/dev/null 2>&1) && echo accepted || echo refused
+}
+expect "a tag on an earlier commit of master" accepted "$(reachable v0.1.0-beta.1)"
+expect "an annotated tag on master" accepted "$(reachable v0.1.0-beta.2)"
+expect "a tag off master" refused "$(reachable v0.1.0-beta.3)"
+expect "a tag that does not exist" refused "$(reachable v9.9.9)"
+expect "a branch that does not exist" refused "$(reachable v0.1.0-beta.1 origin/nosuch)"
+
+echo "$checks checks, $failed failed"
+[ "$failed" = 0 ]
