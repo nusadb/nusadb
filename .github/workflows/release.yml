@@ -1,28 +1,31 @@
 name: Release
 
 # Pushing a version tag releases NusaDB: vX.Y.Z, or vX.Y.Z-beta.N for a pre-release, where
-# X.Y.Z is the workspace version in Cargo.toml. Cut a release with
-# `git tag v0.1.0 && git push origin v0.1.0`. The jobs:
+# X.Y.Z is the workspace version in Cargo.toml and the tagged commit is on master. Cut a release
+# with `git tag v0.1.0 && git push origin v0.1.0`. The jobs:
 #
-#   version        refuses a tag that does not match the workspace version, and checks the
-#                  Docker Hub credentials, before anything is built. It also notes which image
-#                  nusadb/nusadb:latest is, the release the upgrade check starts from.
-#   docker         builds the server image natively, linux/amd64 on an x86-64 runner and
-#                  linux/arm64 on an ARM runner, smoke-tests it (including an upgrade of a data
-#                  directory written by that previous release) and pushes it by digest, with
-#                  no tag.
-#   build          builds the server and shell binaries for every platform.
-#   docker-merge   once both images and every binary are built, tags one multi-arch manifest as
-#                  nusadb/nusadb:<version> and nusadb/nusadb:latest. A pre-release moves latest
-#                  too.
-#   docker-verify  pulls each architecture of the new tag back by digest and runs a short smoke
-#                  test on it.
-#   release        drafts the GitHub Release with the binaries.
+#   version       refuses a tag that does not match the workspace version or whose commit is not
+#                 on master, and checks the Docker Hub credentials, before anything is built. It
+#                 works out the image tags the release sets (below) and notes which image
+#                 nusadb/nusadb:latest is, the release the upgrade check starts from.
+#   docker        builds the server image natively, linux/amd64 on an x86-64 runner and
+#                 linux/arm64 on an ARM runner, smoke-tests it (including an upgrade of a data
+#                 directory written by that previous release) and pushes it by digest, with no
+#                 tag.
+#   build         builds the server and shell binaries for every platform.
+#   docker-check  pulls each architecture's pushed digest back and runs a short smoke test on it.
+#   docker-tag    once every check above has passed, checks the multi-arch manifest the two
+#                 digests make, then tags it, and checks that every tag names that manifest.
+#   release       drafts the GitHub Release with the binaries.
+#
+# The image tags: every release tags its version. A stable release also tags X.Y, and any
+# release tags latest, unless the repository has a newer version tag (so a release of an older
+# version never moves them back). A pre-release tags its version and latest only.
 #
 # Publishing needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access
-# token with write access to nusadb/nusadb). Without them the version job fails and nothing
-# is built or pushed. A failure in any job before docker-merge leaves the Docker Hub tags
-# where they were: a digest pushed without a tag is not visible as a release.
+# token with write access to nusadb/nusadb). Without them the version job fails and nothing is
+# built or pushed. No tag moves on Docker Hub before docker-tag, which runs only when every
+# other job passed: a digest pushed without a tag is not visible as a release.
 
 on:
   push:
@@ -32,9 +35,10 @@ on:
 permissions:
   contents: read
 
-# One release at a time, so two tags never race to move nusadb/nusadb:latest.
+# A run per tag: a release is never cancelled or replaced by another tag's. Pushing the same tag
+# again waits for the run in progress.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -47,18 +51,35 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tags: ${{ steps.tags.outputs.tags }}
       previous: ${{ steps.previous.outputs.image }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
       - name: Version from the tag
         id: version
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          version="$(.github/scripts/release-version.sh "$GITHUB_REF_NAME")"
+          version="$(.github/scripts/release-version.sh "$TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Releasing $version as $IMAGE:$version and $IMAGE:latest"
+      - name: Check that the tagged commit is on master
+        env:
+          TAG: ${{ github.ref_name }}
+        run: .github/scripts/release-reachable.sh "$TAG" origin/master
+      - name: Image tags
+        id: tags
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -t existing < <(git tag --list 'v*')
+          tags="$(.github/scripts/release-tags.sh "$TAG" "${existing[@]}" | tr '\n' ' ')"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "This release tags $IMAGE with: $tags"
       - name: Check the Docker Hub secrets
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -69,7 +90,7 @@ jobs:
             exit 1
           fi
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -95,12 +116,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The image is built once into the local image store and tested there; the push below
       # reuses the build from this builder's cache.
       - name: Build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
@@ -111,9 +132,10 @@ jobs:
           cache-to: type=gha,scope=docker-${{ matrix.arch }}
       - name: Smoke test
         env:
+          ARCH: ${{ matrix.arch }}
           SMOKE_PLATFORM: linux/${{ matrix.arch }}
           PREVIOUS: ${{ needs.version.outputs.previous }}
-        run: .github/scripts/docker-smoke.sh "nusadb-release:${{ matrix.arch }}" "$PREVIOUS"
+        run: .github/scripts/docker-smoke.sh "nusadb-release:$ARCH" "$PREVIOUS"
       - name: Check the Docker Hub secrets
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -124,13 +146,13 @@ jobs:
             exit 1
           fi
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Push by digest
         id: push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
@@ -152,7 +174,7 @@ jobs:
           fi
           mkdir -p digests
           echo "$DIGEST" > "digests/$ARCH"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}
@@ -171,22 +193,29 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
           - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+    env:
+      TAG: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
+      RUNNER_IMAGE: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install Rust
+        shell: bash
         run: |
           rustup show
-          rustup target add ${{ matrix.target }}
+          rustup target add "$TARGET"
       # aarch64 Linux is cross-compiled from an x86_64 runner: this installs the cross
       # linker/gcc and sets the target env so the C deps build for the target.
       - name: Set up cross toolchain (Linux aarch64)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
-        uses: taiki-e/setup-cross-toolchain-action@v1
+        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
         with:
           target: aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build server + cli (release)
-        run: cargo build --release --target ${{ matrix.target }} -p nusadb-server -p nusadb-cli
+        shell: bash
+        run: cargo build --release --target "$TARGET" -p nusadb-server -p nusadb-cli
       # Every copy is strict: a missing server or shell binary fails the job instead of
       # shipping an archive without it while the run stays green.
       - name: Package
@@ -194,13 +223,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          BIN_DIR="target/${{ matrix.target }}/release"
-          NAME="nusadb-${{ github.ref_name }}-${{ matrix.target }}"
+          BIN_DIR="target/$TARGET/release"
+          NAME="nusadb-$TAG-$TARGET"
           mkdir -p "$NAME"
-          cp "$BIN_DIR/nusadb-server${{ matrix.ext }}" "$NAME/"
-          cp "$BIN_DIR/nusadb-cli${{ matrix.ext }}" "$NAME/"
+          cp "$BIN_DIR/nusadb-server$EXT" "$NAME/"
+          cp "$BIN_DIR/nusadb-cli$EXT" "$NAME/"
           cp README.md LICENSE "$NAME/"
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+          if [[ "$RUNNER_IMAGE" == "windows-latest" ]]; then
             7z a "dist/$NAME.zip" "$NAME"
           else
             tar czf "dist/$NAME.tar.gz" "$NAME"
@@ -211,31 +240,66 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NAME="nusadb-${{ github.ref_name }}-${{ matrix.target }}"
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+          NAME="nusadb-$TAG-$TARGET"
+          if [[ "$RUNNER_IMAGE" == "windows-latest" ]]; then
             LIST=$(7z l "dist/$NAME.zip")
           else
             LIST=$(tar tzf "dist/$NAME.tar.gz")
           fi
           for bin in nusadb-server nusadb-cli; do
-            grep -q "$NAME/$bin${{ matrix.ext }}" <<<"$LIST" || { echo "missing $bin in archive"; exit 1; }
+            grep -q "$NAME/$bin$EXT" <<<"$LIST" || { echo "missing $bin in archive"; exit 1; }
           done
-          if [[ "${{ matrix.target }}" != "aarch64-unknown-linux-gnu" ]]; then
-            "$NAME/nusadb-server${{ matrix.ext }}" --version
-            "$NAME/nusadb-cli${{ matrix.ext }}" --version
+          if [[ "$TARGET" != "aarch64-unknown-linux-gnu" ]]; then
+            "$NAME/nusadb-server$EXT" --version
+            "$NAME/nusadb-cli$EXT" --version
           fi
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nusadb-${{ matrix.target }}
           path: dist/*
 
-  docker-merge:
-    name: Docker manifest
-    needs: [version, docker, build]
+  docker-check:
+    name: Pull and check (linux/${{ matrix.arch }})
+    needs: [version, docker]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests
+      # The digest is pulled back from Docker Hub as a user pulls it, before any tag names it.
+      - name: Pull by digest
+        id: pull
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          digest="$(cat "digests/$ARCH")"
+          docker pull --platform "linux/$ARCH" "$IMAGE@$digest"
+          echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+      - name: Short smoke test
+        env:
+          SMOKE_PLATFORM: linux/${{ matrix.arch }}
+          PULLED: ${{ steps.pull.outputs.image }}
+        run: .github/scripts/docker-smoke.sh --quick "$PULLED"
+
+  docker-tag:
+    name: Docker manifest and tags
+    needs: [version, docker, build, docker-check]
     runs-on: ubuntu-24.04
     outputs:
-      digest: ${{ steps.merge.outputs.digest }}
+      digest: ${{ steps.manifest.outputs.digest }}
     defaults:
       run:
         shell: bash
@@ -249,99 +313,91 @@ jobs:
             echo "::error title=Docker Hub secrets missing::Add the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN, then re-run this workflow. No tag was moved."
             exit 1
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digest-*
           path: digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Tag the multi-arch manifest
-        id: merge
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
+      # The manifest is made without pushing it first, and checked: exactly the two pushed
+      # digests, each under its own platform. Its digest is the one every tag must name.
+      - name: Check the multi-arch manifest
+        id: manifest
         run: |
           amd64="$(cat digests/amd64)"
           arm64="$(cat digests/arm64)"
-          docker buildx imagetools create \
-            --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
-            "$IMAGE@$amd64" "$IMAGE@$arm64"
-          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          docker buildx imagetools create --dry-run "$IMAGE@$amd64" "$IMAGE@$arm64" > index.json
+          listed="$(jq -r '.manifests[] | "\(.platform.os)/\(.platform.architecture) \(.digest)"' index.json | sort)"
+          expected="$(printf 'linux/amd64 %s\nlinux/arm64 %s\n' "$amd64" "$arm64" | sort)"
+          if [ "$listed" != "$expected" ]; then
+            echo "manifest lists:"
+            echo "$listed"
+            echo "::error::The multi-arch manifest does not list exactly the two pushed images. No tag was moved."
+            exit 1
+          fi
+          digest="sha256:$(printf '%s' "$(cat index.json)" | sha256sum | cut -d' ' -f1)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "$IMAGE:$VERSION and $IMAGE:latest: $IMAGE@$digest"
+          echo "manifest $IMAGE@$digest"
           echo "  linux/amd64: $IMAGE@$amd64"
           echo "  linux/arm64: $IMAGE@$arm64"
-          docker buildx imagetools inspect "$IMAGE:$VERSION"
-
-  docker-verify:
-    name: Pull and check (linux/${{ matrix.arch }})
-    needs: [version, docker-merge]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: digest-${{ matrix.arch }}
-          path: digests
-      - name: Pull by digest
-        id: pull
+      - name: Tag the manifest
         env:
-          ARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.version.outputs.version }}
-          INDEX: ${{ needs.docker-merge.outputs.digest }}
+          TAGS: ${{ needs.version.outputs.tags }}
         run: |
-          digest="$(cat "digests/$ARCH")"
-          listed="$(docker buildx imagetools inspect "$IMAGE:$VERSION" \
-            --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{.Digest}}{{"\n"}}{{end}}' \
-            | awk -v platform="linux/$ARCH" '$1 == platform { print $2 }')"
-          if [ "$listed" != "$digest" ]; then
-            echo "::error::$IMAGE:$VERSION names '$listed' for linux/$ARCH, not the pushed $digest."
-            exit 1
-          fi
-          latest="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')"
-          if [ "$latest" != "$INDEX" ]; then
-            echo "::error::$IMAGE:latest is $latest, not this release's $INDEX."
-            exit 1
-          fi
-          docker pull "$IMAGE@$digest"
-          echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
-      - name: Short smoke test
+          amd64="$(cat digests/amd64)"
+          arm64="$(cat digests/arm64)"
+          args=()
+          for tag in $TAGS; do
+            args+=(--tag "$IMAGE:$tag")
+          done
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$amd64" "$IMAGE@$arm64"
+      - name: Check that every tag names the checked manifest
         env:
-          SMOKE_PLATFORM: linux/${{ matrix.arch }}
-          PULLED: ${{ steps.pull.outputs.image }}
-        run: .github/scripts/docker-smoke.sh --quick "$PULLED"
+          TAGS: ${{ needs.version.outputs.tags }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+        run: |
+          wrong=0
+          for tag in $TAGS; do
+            got="$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{.Manifest.Digest}}')"
+            echo "$IMAGE:$tag is $got"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::$IMAGE:$tag is $got, not the checked manifest $DIGEST."
+              wrong=1
+            fi
+          done
+          if [ "$wrong" = 1 ]; then
+            echo "Not every tag names the checked manifest, so no release is drafted. To set the tags"
+            echo "again, re-run this job: it tags the same two checked images. To withdraw the"
+            echo "release instead, point latest back to the image it named before this run with"
+            echo "  docker buildx imagetools create --tag $IMAGE:latest $PREVIOUS"
+            echo "and delete this run's other tags ($TAGS) on Docker Hub."
+            exit 1
+          fi
+          docker buildx imagetools inspect "$IMAGE@$DIGEST"
 
   release:
     name: Publish GitHub Release
-    needs: [version, build, docker-merge, docker-verify]
+    needs: [version, build, docker-tag]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: nusadb-*
           path: dist
           merge-multiple: true
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*
           body: |
-            Docker image: `nusadb/nusadb:${{ needs.version.outputs.version }}` for linux/amd64 and linux/arm64, `nusadb/nusadb@${{ needs.docker-merge.outputs.digest }}`.
+            Docker image: `nusadb/nusadb:${{ needs.version.outputs.version }}` for linux/amd64 and linux/arm64, `nusadb/nusadb@${{ needs.docker-tag.outputs.digest }}`.
           generate_release_notes: true
           draft: true # review before publishing

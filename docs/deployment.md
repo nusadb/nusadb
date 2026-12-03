@@ -329,12 +329,14 @@ some budget VPS, ARM). The engine never emits an illegal instruction; only throu
 ## Running the container image
 
 The image on Docker Hub, `nusadb/nusadb`, carries both `nusadb-server` and `nusadb-cli`. Use
-`latest` or pin a version tag such as `0.1.0`. The durable state lives in `/var/lib/nusadb`; mount a
+`latest`, `0.1` (the newest stable `0.1.x` release), or pin a version tag such as `0.1.0`. The durable state lives in `/var/lib/nusadb`; mount a
 volume there or the database dies with the container.
 
 The release workflow builds the image from the repository's `Dockerfile` for linux/amd64 and
-linux/arm64 when a version is tagged, smoke-tests each architecture (including opening a data
-directory written by the previous release), and only then moves the version tag and `latest`.
+linux/arm64 when a version is tagged on a commit of master, smoke-tests each architecture (including
+opening a data directory written by the previous release), pushes it without a tag, pulls it back
+and smoke-tests it again, and checks the multi-arch manifest, and only then sets the tags: the
+version, `X.Y` for a stable release, and `latest`, each unless a newer version is already tagged.
 `docker build -t nusadb:local .` in the repository root builds the same image locally. The server
 runs as the unprivileged user `nusadb` (uid 10001).
 
