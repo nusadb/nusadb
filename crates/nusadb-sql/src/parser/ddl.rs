@@ -502,6 +502,8 @@ fn char_length_check(
     name: &str,
     data_type: &sql::DataType,
 ) -> Result<Option<ast::TableConstraint>, Error> {
+    let bpchar = bpchar_as_character(data_type);
+    let data_type = bpchar.as_ref().unwrap_or(data_type);
     let Some(limit) = char_length_limit(data_type) else {
         return Ok(None);
     };
@@ -664,8 +666,54 @@ const fn clamp_len(n: u64) -> u32 {
     }
 }
 
+/// `bpchar` (the blank-padded character type's own name), with or without a length, as the
+/// `CHARACTER` type it names; `None` for any other type.
+pub(super) fn bpchar_as_character(ty: &sql::DataType) -> Option<sql::DataType> {
+    let sql::DataType::Custom(name, modifiers) = ty else {
+        return None;
+    };
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    if fold_ident(part.as_ident()?) != "bpchar" {
+        return None;
+    }
+    let length = match modifiers.as_slice() {
+        [] => None,
+        [length] => Some(sql::CharacterLength::IntegerLength {
+            length: length.parse().ok()?,
+            unit: None,
+        }),
+        _ => return None,
+    };
+    Some(sql::DataType::Character(length))
+}
+
+/// A type as a routine's argument list names it: [`convert_data_type`]'s type, except that a
+/// character type written without a length (`VARCHAR`, `CHARACTER VARYING`, `CHAR`, `bpchar`) is
+/// `VARCHAR(0)` / `CHAR(0)`, so that the list tells it from `TEXT`. A signature compares types
+/// without their lengths, precisions and scales.
+///
+/// # Errors
+/// As [`convert_data_type`].
+pub(super) fn signature_type(ty: &sql::DataType) -> Result<ColumnType, Error> {
+    use sql::DataType as D;
+    let bpchar = bpchar_as_character(ty);
+    let ty = bpchar.as_ref().unwrap_or(ty);
+    Ok(match (convert_data_type(ty)?, ty) {
+        (
+            ColumnType::Text,
+            D::Varchar(_) | D::CharVarying(_) | D::CharacterVarying(_) | D::Nvarchar(_),
+        ) => ColumnType::VarChar(0),
+        (ColumnType::Text, D::Char(_) | D::Character(_)) => ColumnType::Char(0),
+        (other, _) => other,
+    })
+}
+
 pub(super) fn convert_data_type(ty: &sql::DataType) -> Result<ColumnType, Error> {
     use sql::DataType as D;
+    let bpchar = bpchar_as_character(ty);
+    let ty = bpchar.as_ref().unwrap_or(ty);
     let mapped = match ty {
         D::Bool | D::Boolean => ColumnType::Bool,
         // SMALLINT/BIGINT keep their declared type so it round-trips in DDL / information_schema;

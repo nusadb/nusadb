@@ -476,4 +476,6 @@ pub struct AlterOwner {
     pub if_exists: bool,
     /// The new owner.
     pub new_owner: RoleSpec,
+    /// A function or procedure as the statement names it, with its argument list if written.
+    pub routine: Option<crate::ast::RoutineRef>,
 }

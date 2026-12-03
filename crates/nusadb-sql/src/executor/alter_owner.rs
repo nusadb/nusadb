@@ -41,10 +41,14 @@ pub(super) fn run_alter_owner(
     let done = ExecutionResult::OwnerChanged(plan.kind);
     let Some(target) = find(plan, engine, txn)? else {
         if plan.if_exists {
+            let what = if plan.routine.is_some() {
+                routine_written(plan)
+            } else {
+                format!("\"{}\"", plan.name)
+            };
             crate::notice::skipped_missing(&format!(
-                "{} \"{}\"",
+                "{} {what}",
                 plan.kind.keyword().to_ascii_lowercase(),
-                plan.name
             ));
             return Ok(done);
         }
@@ -156,9 +160,9 @@ fn missing(plan: &AlterOwnerPlan) -> Error {
         },
         OwnedKind::Function | OwnedKind::Procedure => Error::Coded {
             message: format!(
-                "{} {}() does not exist",
+                "{} {} does not exist",
                 plan.kind.keyword().to_ascii_lowercase(),
-                plan.name
+                routine_written(plan)
             ),
             sqlstate: "42883",
         },
@@ -170,6 +174,20 @@ fn missing(plan: &AlterOwnerPlan) -> Error {
             name: plan.name.clone(),
         },
     }
+}
+
+/// A function or procedure as the statement named it: `[schema.]name(types)`.
+fn routine_written(plan: &AlterOwnerPlan) -> String {
+    plan.routine.as_ref().map_or_else(
+        || format!("{}()", plan.name),
+        |routine| {
+            let name = routine.schema.as_ref().map_or_else(
+                || routine.name.clone(),
+                |schema| format!("{schema}.{}", routine.name),
+            );
+            super::signature_display(&name, routine.all_types.as_deref())
+        },
+    )
 }
 
 /// An object of a kind the statement does not name.
@@ -190,24 +208,32 @@ fn find(
             return find_relation(plan, engine, txn);
         },
         OwnedKind::Function => {
-            if super::function::lookup_function_definition(engine, txn, name)?.is_none() {
+            let listed = plan.routine.as_ref().map(super::ListedSignature::of_ref);
+            let found = super::function::lookup_function_definition(engine, txn, name)?
+                .filter(|f| listed.is_none_or(|l| l.matches(&f.param_types, None)));
+            let Some(found) = found else {
                 return Ok(None);
-            }
+            };
             Target {
                 kind: ObjectKind::Function,
                 key: name.to_owned(),
-                schema: public(),
+                schema: Some(found.schema),
                 table: None,
             }
         },
         OwnedKind::Procedure => {
-            if !super::procedure::procedure_exists(engine, txn, name)? {
+            let (schema, bare) = super::function::split_routine_key(name);
+            let listed = plan.routine.as_ref().map(super::ListedSignature::of_ref);
+            let found = super::procedure::load_procedure(engine, txn, schema, bare)?.filter(|p| {
+                listed.is_none_or(|l| l.matches(&p.input_types(), Some(&p.param_types())))
+            });
+            let Some(found) = found else {
                 return Ok(None);
-            }
+            };
             Target {
                 kind: ObjectKind::Procedure,
                 key: name.to_owned(),
-                schema: public(),
+                schema: Some(found.schema),
                 table: None,
             }
         },

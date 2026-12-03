@@ -5057,24 +5057,77 @@ fn parse_alter_owner(sql: &str) -> Option<Result<ast::Statement, Error>> {
         _ => ast::OwnedKind::Schema,
     };
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let object = parser.parse_object_name(false).ok()?;
-    if matches!(kind, ast::OwnedKind::Function | ast::OwnedKind::Procedure)
-        && parser.consume_token(&Token::LParen)
-    {
-        let mut depth = 1u32;
-        while depth > 0 {
-            match parser.next_token().token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::EOF => return None,
-                _ => {},
-            }
+    if matches!(kind, ast::OwnedKind::Function | ast::OwnedKind::Procedure) {
+        // The argument list is read as a signature; a statement that is not an `OWNER TO` one is
+        // left to the other recognizers whatever its list holds.
+        let routine = match parse_routine_ref(&mut parser) {
+            Ok(routine) => routine,
+            Err(e) => {
+                return owner_follows_list(sql).then_some(Err(e));
+            },
+        };
+        if !parser.parse_keyword(Keyword::OWNER) {
+            return None;
         }
+        return Some(finish_alter_routine_owner(
+            &mut parser,
+            kind,
+            routine,
+            if_exists,
+        ));
     }
+    let object = parser.parse_object_name(false).ok()?;
     if !parser.parse_keyword(Keyword::OWNER) {
         return None;
     }
     Some(finish_alter_owner(&mut parser, kind, &object, if_exists))
+}
+
+/// Whether `ALTER FUNCTION | PROCEDURE name (...)` is followed by `OWNER`: the token after the
+/// argument list's closing parenthesis.
+fn owner_follows_list(sql: &str) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+    let dialect = NusaParserDialect;
+    let Ok(mut parser) = Parser::new(&dialect).try_with_sql(sql) else {
+        return false;
+    };
+    let mut depth = 0u32;
+    loop {
+        match parser.next_token().token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 1 => {
+                return parser.parse_keyword(Keyword::OWNER);
+            },
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::EOF => return false,
+            _ => {},
+        }
+    }
+}
+
+/// [`finish_alter_owner`] for a function or procedure, which keeps its argument list.
+fn finish_alter_routine_owner(
+    parser: &mut Parser<'_>,
+    kind: ast::OwnedKind,
+    routine: ast::RoutineRef,
+    if_exists: bool,
+) -> Result<ast::Statement, Error> {
+    let object = sql::ObjectName::from(
+        routine
+            .schema
+            .iter()
+            .chain(std::iter::once(&routine.name))
+            .map(|part| sql::Ident::with_quote('"', part.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let mut statement = finish_alter_owner(parser, kind, &object, if_exists)?;
+    if let ast::Statement::AlterOwner(ao) = &mut statement {
+        ao.schema.clone_from(&routine.schema);
+        ao.name.clone_from(&routine.name);
+        ao.routine = Some(routine);
+    }
+    Ok(statement)
 }
 
 /// The rest of [`parse_alter_owner`], after `OWNER`: `TO role` and the end of the statement.
@@ -5093,7 +5146,9 @@ fn finish_alter_owner(
         ast::OwnedKind::Table
         | ast::OwnedKind::View
         | ast::OwnedKind::MaterializedView
-        | ast::OwnedKind::Sequence => table_ref_name(object)?,
+        | ast::OwnedKind::Sequence
+        | ast::OwnedKind::Function
+        | ast::OwnedKind::Procedure => table_ref_name(object)?,
         _ => (None, object_name(object)?),
     };
     parser.expect_keyword(Keyword::TO).map_err(syntax)?;
@@ -5123,6 +5178,7 @@ fn finish_alter_owner(
         name,
         if_exists,
         new_owner,
+        routine: None,
     }))
 }
 
@@ -5182,50 +5238,88 @@ fn parse_param_mode(parser: &mut Parser) -> Result<ast::ParamMode, Error> {
 }
 
 /// A comma-separated list of routines, each `[schema.]name [( [mode] [name] type, ... )]`, as
-/// `DROP FUNCTION` / `DROP PROCEDURE` and `GRANT ... ON FUNCTION` name them. The listed types are
-/// the input parameters' (`IN`, `INOUT`); an `OUT` entry is passed over, as it does not identify
-/// the routine.
+/// `DROP FUNCTION` / `DROP PROCEDURE` and `GRANT ... ON FUNCTION` name them.
 pub(crate) fn parse_routine_refs(parser: &mut Parser) -> Result<Vec<ast::RoutineRef>, Error> {
-    use sqlparser::parser::ParserError;
     use sqlparser::tokenizer::Token;
-    let syntax = |e: ParserError| Error::Syntax(e.to_string());
     let mut out = Vec::new();
     loop {
-        let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
-        let arg_types = if parser.consume_token(&Token::LParen) {
-            let mut types = Vec::new();
-            if !parser.consume_token(&Token::RParen) {
-                loop {
-                    let mode = parse_param_mode(parser)?;
-                    let first = parser.parse_data_type().map_err(syntax)?;
-                    // `name type`: the first word was the parameter's name.
-                    let ty = if matches!(parser.peek_token().token, Token::Comma | Token::RParen) {
-                        first
-                    } else {
-                        parser.parse_data_type().map_err(syntax)?
-                    };
-                    if mode.is_input() {
-                        types.push(convert_data_type(&ty)?);
-                    }
-                    if !parser.consume_token(&Token::Comma) {
-                        break;
-                    }
-                }
-                parser.expect_token(&Token::RParen).map_err(syntax)?;
-            }
-            Some(types)
-        } else {
-            None
-        };
-        out.push(ast::RoutineRef {
-            schema,
-            name,
-            arg_types,
-        });
+        out.push(parse_routine_ref(parser)?);
         if !parser.consume_token(&Token::Comma) {
             return Ok(out);
         }
     }
+}
+
+/// The mode an entry of a routine's argument list is written with, `IN` when none is. In a list
+/// every entry ends with a type, so a mode word followed by more than `,` or `)` is the mode
+/// (`OUT int`), whatever name or type follows it.
+fn parse_signature_mode(parser: &mut Parser) -> Result<ast::ParamMode, Error> {
+    use sqlparser::tokenizer::Token;
+    let Token::Word(word) = parser.peek_token().token else {
+        return Ok(ast::ParamMode::In);
+    };
+    if word.quote_style.is_some() {
+        return Ok(ast::ParamMode::In);
+    }
+    let mode = match word.value.to_ascii_lowercase().as_str() {
+        "in" => ast::ParamMode::In,
+        "out" => ast::ParamMode::Out,
+        "inout" => ast::ParamMode::InOut,
+        "variadic" => return unsupported("a VARIADIC parameter"),
+        _ => return Ok(ast::ParamMode::In),
+    };
+    if matches!(parser.peek_nth_token(1).token, Token::Comma | Token::RParen) {
+        return Ok(ast::ParamMode::In);
+    }
+    parser.next_token();
+    Ok(mode)
+}
+
+/// One routine, `[schema.]name [( [mode] [name] type, ... )]`. The types are read as a signature
+/// lists them ([`ddl::signature_type`]); the input parameters' (`IN`, `INOUT`, or no mode) are the
+/// ones that identify a function, and a procedure is identified by them or by the whole list.
+pub(crate) fn parse_routine_ref(parser: &mut Parser) -> Result<ast::RoutineRef, Error> {
+    use sqlparser::parser::ParserError;
+    use sqlparser::tokenizer::Token;
+    let syntax = |e: ParserError| Error::Syntax(e.to_string());
+    let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+    let mut out_written = false;
+    let (arg_types, all_types) = if parser.consume_token(&Token::LParen) {
+        let (mut inputs, mut all) = (Vec::new(), Vec::new());
+        if !parser.consume_token(&Token::RParen) {
+            loop {
+                let mode = parse_signature_mode(parser)?;
+                let first = parser.parse_data_type().map_err(syntax)?;
+                // `name type`: the first word was the parameter's name.
+                let ty = if matches!(parser.peek_token().token, Token::Comma | Token::RParen) {
+                    first
+                } else {
+                    parser.parse_data_type().map_err(syntax)?
+                };
+                let ty = ddl::signature_type(&ty)?;
+                if mode.is_input() {
+                    inputs.push(ty);
+                } else {
+                    out_written = true;
+                }
+                all.push(ty);
+                if !parser.consume_token(&Token::Comma) {
+                    break;
+                }
+            }
+            parser.expect_token(&Token::RParen).map_err(syntax)?;
+        }
+        (Some(inputs), Some(all))
+    } else {
+        (None, None)
+    };
+    Ok(ast::RoutineRef {
+        schema,
+        name,
+        arg_types,
+        all_types,
+        out_written,
+    })
 }
 
 /// An optional `CASCADE` (`true`) or `RESTRICT` (the default, `false`) after a `DROP`.
@@ -5397,13 +5491,9 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
         let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
         ast::CommentTarget::Index { schema, name }
     } else if parser.parse_keyword(Keyword::FUNCTION) {
-        let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
-        let args = parse_comment_arg_types(parser)?;
-        ast::CommentTarget::Function { name, args }
+        ast::CommentTarget::Function(parse_routine_ref(parser)?)
     } else if parser.parse_keyword(Keyword::PROCEDURE) {
-        let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
-        let args = parse_comment_arg_types(parser)?;
-        ast::CommentTarget::Procedure { name, args }
+        ast::CommentTarget::Procedure(parse_routine_ref(parser)?)
     } else if parser.parse_keywords(&[Keyword::MATERIALIZED, Keyword::VIEW]) {
         let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
         ast::CommentTarget::MaterializedView { name }
@@ -5429,59 +5519,6 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
         );
     };
     Ok(target)
-}
-
-/// The optional `(argtypes)` list after a routine name in `COMMENT ON FUNCTION` /
-/// `COMMENT ON PROCEDURE`: `None` when absent, otherwise one entry per argument with its tokens
-/// joined by a space (`numeric(10, 2)` stays one argument). The entries are kept as written, for
-/// the arity check and the error message.
-fn parse_comment_arg_types(parser: &mut Parser<'_>) -> Result<Option<Vec<String>>, Error> {
-    use sqlparser::tokenizer::Token;
-
-    if !parser.consume_token(&Token::LParen) {
-        return Ok(None);
-    }
-    let mut args = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut depth = 0usize;
-    loop {
-        let token = parser.next_token().token;
-        match token {
-            Token::RParen if depth == 0 => break,
-            Token::Comma if depth == 0 => {
-                if current.is_empty() {
-                    return Err(Error::Syntax(
-                        "empty argument type in a routine signature".to_owned(),
-                    ));
-                }
-                args.push(current.join(" "));
-                current.clear();
-            },
-            Token::EOF => {
-                return Err(Error::Syntax(
-                    "unterminated argument list in a routine signature".to_owned(),
-                ));
-            },
-            Token::LParen => {
-                depth += 1;
-                current.push(token.to_string());
-            },
-            Token::RParen => {
-                depth -= 1;
-                current.push(token.to_string());
-            },
-            Token::Whitespace(_) => {},
-            other => current.push(other.to_string().to_lowercase()),
-        }
-    }
-    if !current.is_empty() {
-        args.push(current.join(" "));
-    } else if !args.is_empty() {
-        return Err(Error::Syntax(
-            "empty argument type in a routine signature".to_owned(),
-        ));
-    }
-    Ok(Some(args))
 }
 
 /// Recognize a leading `COPY` so we can hand-parse it (see [`parse_copy_stmt`]).

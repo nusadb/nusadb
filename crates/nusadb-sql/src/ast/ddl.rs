@@ -589,16 +589,24 @@ impl ParamMode {
     }
 }
 
-/// A routine a `DROP FUNCTION` / `DROP PROCEDURE` / `GRANT ... ON FUNCTION` names: its schema when
-/// qualified, its name, and the types of its input parameters when listed.
+/// A routine as a statement names it, with its argument list when one is written.
+///
+/// `DROP FUNCTION` / `DROP PROCEDURE`, `GRANT ... ON FUNCTION`, `ALTER FUNCTION` and `COMMENT ON
+/// FUNCTION` name a routine this way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineRef {
     /// Explicit schema qualifier; `None` resolves through the `search_path`.
     pub schema: Option<String>,
     /// Routine name.
     pub name: String,
-    /// The input parameter types in parentheses, or `None` when the statement lists none.
+    /// The input parameter types in parentheses (every entry not written `OUT`), or `None` when
+    /// the statement lists none. A `VARCHAR` or `CHAR` written without a length is
+    /// `VARCHAR(0)` / `CHAR(0)` here, which no declared parameter type is.
     pub arg_types: Option<Vec<ColumnType>>,
+    /// Every entry of the list, `OUT` ones too, in order; `None` when no list is written.
+    pub all_types: Option<Vec<ColumnType>>,
+    /// Whether an entry of the list is written `OUT`.
+    pub out_written: bool,
 }
 
 /// `CREATE [OR REPLACE] PROCEDURE name([p type, ...]) [LANGUAGE SQL] AS <body>`.

@@ -430,37 +430,106 @@ pub(super) fn run_create_function(
 /// The text a missing routine is named by: `name(types)` with the types the statement listed (none
 /// when it listed none), after the schema when the statement named one.
 pub(super) fn routine_display(target: &crate::planner::RoutineTarget) -> String {
-    let mut out = target.written_schema.as_ref().map_or_else(
+    let name = target.written_schema.as_ref().map_or_else(
         || target.name.clone(),
         |schema| format!("{schema}.{}", target.name),
     );
-    let names: Vec<String> = target
-        .arg_types
-        .iter()
-        .flatten()
-        .map(|t| super::ddl::type_name(*t))
-        .collect();
-    out.push('(');
-    out.push_str(&names.join(", "));
-    out.push(')');
-    out
+    signature_display(&name, target.all_types.as_deref())
 }
 
-/// Whether the input parameter types a `DROP` (or `GRANT`) lists match what is recorded. A routine
-/// recorded without types (made by an earlier release) matches any list of its arity.
-pub(super) fn arg_types_match(
-    listed: Option<&[ColumnType]>,
-    recorded: &[Option<ColumnType>],
-) -> bool {
-    let Some(listed) = listed else {
-        return true;
-    };
-    if listed.len() != recorded.len() {
-        return false;
+/// `name(types)`: the types an argument list wrote, each without a length it was written without.
+pub fn signature_display(name: &str, listed: Option<&[ColumnType]>) -> String {
+    let names: Vec<String> = listed
+        .unwrap_or_default()
+        .iter()
+        .map(|ty| match ty {
+            ColumnType::VarChar(0) => "VARCHAR".to_owned(),
+            ColumnType::Char(0) => "CHAR".to_owned(),
+            other => super::ddl::type_name(*other),
+        })
+        .collect();
+    format!("{name}({})", names.join(", "))
+}
+
+/// The argument list a statement wrote after a routine's name (see [`crate::ast::RoutineRef`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ListedSignature<'a> {
+    /// The input parameters' types, or `None` when no list is written.
+    pub inputs: Option<&'a [ColumnType]>,
+    /// Every listed type, `OUT` entries too.
+    pub all: Option<&'a [ColumnType]>,
+    /// Whether an entry is written `OUT`.
+    pub out_written: bool,
+}
+
+impl<'a> ListedSignature<'a> {
+    /// The list a `DROP` names a routine with.
+    pub fn of_target(target: &'a crate::planner::RoutineTarget) -> Self {
+        Self {
+            inputs: target.arg_types.as_deref(),
+            all: target.all_types.as_deref(),
+            out_written: target.out_written,
+        }
     }
-    listed.iter().zip(recorded).all(|(want, have)| {
-        have.is_none_or(|have| super::ddl::type_name(have) == super::ddl::type_name(*want))
-    })
+
+    /// The list a statement names a routine with.
+    pub fn of_ref(routine: &'a ast::RoutineRef) -> Self {
+        Self {
+            inputs: routine.arg_types.as_deref(),
+            all: routine.all_types.as_deref(),
+            out_written: routine.out_written,
+        }
+    }
+
+    /// Whether the list names a routine whose input parameters have the types `inputs` and, for a
+    /// procedure, whose parameters (`OUT` ones too, in order) have the types `params`: no list
+    /// names any routine of the name; a function's list names its input parameters; a procedure's
+    /// names its input parameters (unless an entry is written `OUT`) or every parameter.
+    pub fn matches(
+        &self,
+        inputs: &[Option<ColumnType>],
+        params: Option<&[Option<ColumnType>]>,
+    ) -> bool {
+        let Some(listed) = self.inputs else {
+            return true;
+        };
+        params.map_or_else(
+            || types_match(listed, inputs),
+            |params| {
+                (!self.out_written && types_match(listed, inputs))
+                    || self.all.is_some_and(|all| types_match(all, params))
+            },
+        )
+    }
+}
+
+/// Whether listed types name the recorded parameter types, one for one. A parameter recorded
+/// without a type (made by an earlier release) matches any listed type.
+fn types_match(listed: &[ColumnType], recorded: &[Option<ColumnType>]) -> bool {
+    listed.len() == recorded.len()
+        && listed
+            .iter()
+            .zip(recorded)
+            .all(|(want, have)| have.is_none_or(|have| same_signature_type(*want, have)))
+}
+
+/// Whether the type an argument list names is the type a parameter was declared with. A routine's
+/// signature does not hold lengths, precisions or scales, so they are not compared: `varchar` names a
+/// `VARCHAR(10)` parameter, `numeric` a `NUMERIC(10,2)` one, `bpchar` or `char` a `CHAR(3)` one. A
+/// parameter declared `VARCHAR` or `CHAR` without a length is recorded as `TEXT`, which a listed
+/// `varchar` or `char` therefore names too; a listed `text` names `TEXT` only.
+fn same_signature_type(listed: ColumnType, declared: ColumnType) -> bool {
+    use ColumnType as T;
+    match (listed, declared) {
+        (T::VarChar(_) | T::Char(_), T::Text)
+        | (T::VarChar(_), T::VarChar(_))
+        | (T::Char(_), T::Char(_))
+        | (T::Numeric { .. }, T::Numeric { .. })
+        | (T::Bit(_), T::Bit(_))
+        | (T::VarBit(_), T::VarBit(_))
+        | (T::Vector(_), T::Vector(_)) => true,
+        _ => listed == declared,
+    }
 }
 
 /// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...]`.
@@ -487,10 +556,8 @@ pub(super) fn run_drop_function(
             },
         };
         let Some(found) = found.filter(|f| {
-            arg_types_match(
-                target.arg_types.as_deref(),
-                &input_types(f.param_count, &f.param_types),
-            )
+            ListedSignature::of_target(target)
+                .matches(&input_types(f.param_count, &f.param_types), None)
         }) else {
             if let Some(schema) = &target.written_schema
                 && !schema_exists(engine, schema)?
@@ -1002,6 +1069,98 @@ pub(super) fn delete_function_row(
         engine.delete(txn, cat.id, tid)?;
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::{ColumnType as T, ListedSignature, same_signature_type};
+
+    #[test]
+    fn a_signature_type_is_compared_without_its_modifiers() {
+        let numeric = |precision, scale| T::Numeric { precision, scale };
+        for (listed, declared) in [
+            (T::VarChar(0), T::VarChar(10)),
+            (T::VarChar(3), T::VarChar(10)),
+            (T::VarChar(0), T::Text),
+            (T::Char(0), T::Char(3)),
+            (T::Char(7), T::Char(3)),
+            (T::Char(0), T::Text),
+            (numeric(0, 0), numeric(10, 2)),
+            (numeric(5, 1), numeric(0, 0)),
+            (T::Bit(1), T::Bit(4)),
+            (T::VarBit(None), T::VarBit(Some(6))),
+            (T::Vector(0), T::Vector(3)),
+            (T::Text, T::Text),
+            (T::Int, T::Int),
+        ] {
+            assert!(
+                same_signature_type(listed, declared),
+                "{listed:?} {declared:?}"
+            );
+        }
+        for (listed, declared) in [
+            (T::Text, T::VarChar(10)),
+            (T::Text, T::Char(3)),
+            (T::VarChar(0), T::Char(3)),
+            (T::Char(0), T::VarChar(3)),
+            (T::Int, T::BigInt),
+            (T::Float, numeric(10, 2)),
+            (T::Bit(4), T::VarBit(Some(4))),
+        ] {
+            assert!(
+                !same_signature_type(listed, declared),
+                "{listed:?} {declared:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_names_the_inputs_or_for_a_procedure_every_parameter() {
+        let listed = |inputs: &'static [T], all: &'static [T], out_written| ListedSignature {
+            inputs: Some(inputs),
+            all: Some(all),
+            out_written,
+        };
+        let (int, text) = (Some(T::Int), Some(T::Text));
+        // `p(a INT, OUT b INT, OUT c TEXT)`.
+        let inputs = [int];
+        let params = [int, int, text];
+        assert!(listed(&[T::Int], &[T::Int], false).matches(&inputs, Some(&params)));
+        assert!(
+            listed(
+                &[T::Int, T::Int, T::Text],
+                &[T::Int, T::Int, T::Text],
+                false
+            )
+            .matches(&inputs, Some(&params))
+        );
+        assert!(
+            listed(&[T::Int], &[T::Int, T::Int, T::Text], true).matches(&inputs, Some(&params))
+        );
+        assert!(
+            !listed(&[T::Int, T::Int], &[T::Int, T::Int], false).matches(&inputs, Some(&params))
+        );
+        assert!(!listed(&[T::Int], &[T::Int, T::Int], true).matches(&inputs, Some(&params)));
+        // A function's list names its inputs only, whatever it writes `OUT`.
+        assert!(listed(&[T::Int], &[T::Int, T::Text], true).matches(&inputs, None));
+        assert!(
+            !listed(
+                &[T::Int, T::Int, T::Text],
+                &[T::Int, T::Int, T::Text],
+                false
+            )
+            .matches(&inputs, None)
+        );
+        // No list names any routine of the name; an untyped parameter takes any type.
+        let none = ListedSignature {
+            inputs: None,
+            all: None,
+            out_written: false,
+        };
+        assert!(none.matches(&inputs, Some(&params)));
+        assert!(listed(&[T::Text], &[T::Text], false).matches(&[None], None));
+        assert!(!listed(&[T::Text, T::Text], &[T::Text, T::Text], false).matches(&[None], None));
+    }
 }
 
 #[cfg(test)]

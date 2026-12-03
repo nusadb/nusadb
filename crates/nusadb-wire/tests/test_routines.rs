@@ -241,6 +241,205 @@ async fn drop_names_routines_with_or_without_schema_and_argument_types() {
 }
 
 #[tokio::test]
+async fn a_signature_names_a_routine_without_its_type_modifiers_and_by_any_alias() {
+    let (_engine, mut c) = setup().await;
+    // Each routine is made and then named by a list that leaves out the declared length,
+    // precision or scale, or spells the type another way.
+    for (declared, listed) in [
+        ("VARCHAR(10)", "varchar"),
+        ("VARCHAR(10)", "character varying"),
+        ("VARCHAR(10)", "varchar(3)"),
+        ("VARCHAR(20)", "CHARACTER VARYING(99)"),
+        ("NUMERIC(10,2)", "numeric"),
+        ("NUMERIC(5)", "decimal"),
+        ("NUMERIC", "numeric(5,1)"),
+        ("DECIMAL(5,2)", "numeric"),
+        ("CHAR(3)", "char"),
+        ("CHAR(3)", "bpchar"),
+        ("CHAR(3)", "character(7)"),
+        ("CHAR(3)", "BPCHAR(1)"),
+        ("CHAR", "bpchar"),
+        ("VARCHAR", "varchar"),
+        ("INT", "integer"),
+        ("INT", "int4"),
+        ("BIGINT", "int8"),
+        ("FLOAT8", "double precision"),
+        ("BOOLEAN", "bool"),
+        ("TIMESTAMP(3)", "timestamp"),
+        ("BIT(4)", "bit"),
+    ] {
+        for stmt in ["DROP FUNCTION g({l})", "DROP FUNCTION IF EXISTS g({l})"] {
+            let make =
+                format!("CREATE FUNCTION g(a {declared}) RETURNS INT LANGUAGE SQL AS 'SELECT 1'");
+            assert_eq!(run(&mut c, &make).await, ok(&[]), "{make}");
+            let drop = stmt.replace("{l}", listed);
+            assert_eq!(run(&mut c, &drop).await, ok(&[]), "{declared}: {drop}");
+            assert_eq!(run(&mut c, "SELECT g(NULL)").await, err("42883"), "{drop}");
+        }
+        let make = format!("CREATE PROCEDURE pv(a {declared}) LANGUAGE SQL AS 'SELECT 1'");
+        assert_eq!(run(&mut c, &make).await, ok(&[]), "{make}");
+        for sql in [
+            format!("ALTER PROCEDURE pv({listed}) OWNER TO CURRENT_USER"),
+            format!("COMMENT ON PROCEDURE pv({listed}) IS 'x'"),
+            format!("GRANT EXECUTE ON PROCEDURE pv({listed}) TO PUBLIC"),
+            format!("DROP PROCEDURE pv({listed})"),
+        ] {
+            assert_eq!(run(&mut c, &sql).await, ok(&[]), "{declared}: {sql}");
+        }
+    }
+    // A different type is a different signature: TEXT is not VARCHAR(n) or CHAR(n), INT is not
+    // BIGINT.
+    for (declared, listed) in [
+        ("VARCHAR(10)", "text"),
+        ("CHAR(3)", "text"),
+        ("CHAR(3)", "varchar"),
+        ("INT", "bigint"),
+        ("NUMERIC(10,2)", "float8"),
+    ] {
+        let make =
+            format!("CREATE FUNCTION h(a {declared}) RETURNS INT LANGUAGE SQL AS 'SELECT 1'");
+        assert_eq!(run(&mut c, &make).await, ok(&[]), "{make}");
+        for sql in [
+            format!("DROP FUNCTION h({listed})"),
+            format!("ALTER FUNCTION h({listed}) OWNER TO CURRENT_USER"),
+            format!("COMMENT ON FUNCTION h({listed}) IS 'x'"),
+            format!("GRANT EXECUTE ON FUNCTION h({listed}) TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION h({listed}) FROM PUBLIC"),
+        ] {
+            assert_eq!(run(&mut c, &sql).await, err("42883"), "{declared}: {sql}");
+        }
+        assert_eq!(
+            run(&mut c, "DROP FUNCTION IF EXISTS h(text, int)").await,
+            ok(&[])
+        );
+        assert_eq!(run(&mut c, "SELECT h(NULL)").await, ok(&["1"]));
+        assert_eq!(run(&mut c, "DROP FUNCTION h").await, ok(&[]));
+    }
+    // `bpchar` is a type wherever a type is written.
+    for sql in [
+        "CREATE TABLE bx (c bpchar(3), d BPCHAR)",
+        "INSERT INTO bx VALUES ('ab', 'long text')",
+    ] {
+        assert_eq!(run(&mut c, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(
+        run(&mut c, "INSERT INTO bx VALUES ('abcd', 'x')").await,
+        err("22001")
+    );
+    assert_eq!(
+        run(
+            &mut c,
+            "SELECT CAST('a' AS bpchar), CAST('xyz' AS bpchar(2)), 'ab '::bpchar(5) = 'ab'::char(5)"
+        )
+        .await,
+        ok(&["a|xy|true"])
+    );
+}
+
+#[tokio::test]
+async fn drop_procedure_names_it_by_its_input_parameters_or_by_all_of_them() {
+    let (_engine, mut c) = setup().await;
+    // Each case: the parameters, the list, and whether the list names the procedure.
+    for (i, (params, listed, names)) in [
+        ("a INT, OUT b INT, OUT c TEXT", "int", true),
+        ("a INT, OUT b INT, OUT c TEXT", "int, int, text", true),
+        ("a INT, OUT b INT, OUT c TEXT", "a int, b int, c text", true),
+        (
+            "a INT, OUT b INT, OUT c TEXT",
+            "IN int, OUT int, OUT text",
+            true,
+        ),
+        ("a INT, OUT b INT, OUT c TEXT", "int, int", false),
+        ("a INT, OUT b INT, OUT c TEXT", "int, text", false),
+        ("a INT, INOUT b INT, OUT c TEXT", "int, int", true),
+        ("a INT, INOUT b INT, OUT c TEXT", "int, int, text", true),
+        ("a INT, INOUT b INT, OUT c TEXT", "int", false),
+        ("a INT, OUT b INT", "int, text", false),
+        ("OUT b INT, a INT", "int", true),
+        ("OUT b INT, a TEXT", "int, text", true),
+        ("OUT b INT, a TEXT", "text", true),
+        ("OUT b INT, a TEXT", "OUT int", false),
+        (
+            "a NUMERIC(10,2), OUT b VARCHAR(5)",
+            "numeric, varchar",
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let make = format!("CREATE PROCEDURE p{i}({params}) LANGUAGE SQL AS 'SELECT 1'");
+        assert_eq!(run(&mut c, &make).await, ok(&[]), "{make}");
+        for verb in ["ALTER", "COMMENT", "DROP"] {
+            let sql = match verb {
+                "ALTER" => format!("ALTER PROCEDURE p{i}({listed}) OWNER TO CURRENT_USER"),
+                "COMMENT" => format!("COMMENT ON PROCEDURE p{i}({listed}) IS 'x'"),
+                _ => format!("DROP PROCEDURE p{i}({listed})"),
+            };
+            let want = if names { ok(&[]) } else { err("42883") };
+            assert_eq!(run(&mut c, &sql).await, want, "({params}): {sql}");
+        }
+        if !names {
+            assert_eq!(run(&mut c, &format!("DROP PROCEDURE p{i}")).await, ok(&[]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn alter_owner_and_comment_name_a_routine_in_any_schema() {
+    let (engine, mut su) = setup().await;
+    for sql in [
+        "CREATE ROLE bob LOGIN",
+        "CREATE SCHEMA sx",
+        "GRANT CREATE ON SCHEMA sx TO bob",
+        "CREATE FUNCTION sx.f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE PROCEDURE sx.p(a INT, OUT b INT) LANGUAGE SQL AS 'SELECT a'",
+        "ALTER FUNCTION sx.f(int) OWNER TO bob",
+        "ALTER PROCEDURE sx.p(int) OWNER TO bob",
+        "ALTER FUNCTION IF EXISTS sx.nosuch(int) OWNER TO bob",
+        "COMMENT ON FUNCTION sx.f(integer) IS 'the f'",
+        "COMMENT ON PROCEDURE sx.p IS 'the p'",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(
+        run(&mut su, "ALTER FUNCTION sx.f(text) OWNER TO bob").await,
+        err("42883")
+    );
+    assert_eq!(
+        run(&mut su, "ALTER FUNCTION sx.nosuch OWNER TO bob").await,
+        err("42883")
+    );
+    // Unqualified, the routine is the first of the name on the search path.
+    assert_eq!(run(&mut su, "SET search_path = sx, public").await, ok(&[]));
+    assert_eq!(
+        run(&mut su, "ALTER FUNCTION f OWNER TO CURRENT_USER").await,
+        ok(&[])
+    );
+    assert_eq!(run(&mut su, "ALTER FUNCTION f OWNER TO bob").await, ok(&[]));
+    assert_eq!(run(&mut su, "RESET search_path").await, ok(&[]));
+    assert_eq!(
+        run(&mut su, "ALTER FUNCTION f OWNER TO bob").await,
+        err("42883")
+    );
+    // The new owner may drop and replace them.
+    let mut bob = connect(&engine, "bob").await;
+    assert_eq!(
+        run(
+            &mut bob,
+            "CREATE OR REPLACE FUNCTION sx.f(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a + 1'"
+        )
+        .await,
+        ok(&[])
+    );
+    assert_eq!(
+        run(&mut bob, "DROP PROCEDURE sx.p(int, int)").await,
+        ok(&[])
+    );
+    assert_eq!(run(&mut bob, "DROP FUNCTION sx.f(int)").await, ok(&[]));
+}
+
+#[tokio::test]
 async fn creating_calling_replacing_and_dropping_routines_need_their_privileges() {
     let (engine, mut su) = setup().await;
     for sql in [

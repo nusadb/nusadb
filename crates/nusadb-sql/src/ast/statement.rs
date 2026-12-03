@@ -620,20 +620,10 @@ pub enum CommentTarget {
         /// Index name.
         name: String,
     },
-    /// `COMMENT ON FUNCTION name[(argtypes)]`.
-    Function {
-        /// Function name.
-        name: String,
-        /// The argument types as written, or `None` when the statement gave no list.
-        args: Option<Vec<String>>,
-    },
-    /// `COMMENT ON PROCEDURE name[(argtypes)]`.
-    Procedure {
-        /// Procedure name.
-        name: String,
-        /// The argument types as written, or `None` when the statement gave no list.
-        args: Option<Vec<String>>,
-    },
+    /// `COMMENT ON FUNCTION [schema.]name[(argtypes)]`.
+    Function(crate::ast::RoutineRef),
+    /// `COMMENT ON PROCEDURE [schema.]name[(argtypes)]`.
+    Procedure(crate::ast::RoutineRef),
     /// `COMMENT ON VIEW [schema.]name`.
     View {
         /// Schema qualifier, when the statement carried one.

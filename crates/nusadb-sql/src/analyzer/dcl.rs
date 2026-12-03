@@ -409,30 +409,44 @@ fn resolve_targets(
     })
 }
 
-/// The key of the routine a `GRANT` / `REVOKE ... ON FUNCTION | PROCEDURE` names: resolved
-/// through the search path when unqualified, and refused (`42883`) when there is no such routine.
-fn routine_grant_key(
+/// The key of the routine a `GRANT` / `REVOKE ... ON FUNCTION | PROCEDURE` (or an `ALTER` or a
+/// `COMMENT ON` of one) names: resolved through the search path when unqualified, and refused
+/// (`42883`) when there is no such routine or its argument list does not name it.
+pub(super) fn routine_grant_key(
     catalog: &dyn Catalog,
     kind: ObjectKind,
     routine: &ast::RoutineRef,
 ) -> Result<String, Error> {
+    let listed = crate::executor::ListedSignature::of_ref(routine);
     let schema = if kind == ObjectKind::Procedure {
         catalog
             .lookup_procedure(routine.schema.as_deref(), &routine.name)?
+            .filter(|found| {
+                let inputs: Vec<Option<nusadb_core::ColumnType>> = found
+                    .params
+                    .iter()
+                    .filter(|(_, mode, _)| mode.is_input())
+                    .map(|(_, _, ty)| *ty)
+                    .collect();
+                let params: Vec<Option<nusadb_core::ColumnType>> =
+                    found.params.iter().map(|(_, _, ty)| *ty).collect();
+                listed.matches(&inputs, Some(&params))
+            })
             .map(|found| found.schema)
     } else {
         match &routine.schema {
-            Some(schema) => catalog
-                .lookup_function_in(schema, &routine.name)?
-                .map(|f| f.schema),
-            None => catalog.lookup_function(&routine.name)?.map(|f| f.schema),
+            Some(schema) => catalog.lookup_function_in(schema, &routine.name)?,
+            None => catalog.lookup_function(&routine.name)?,
         }
+        .filter(|f| listed.matches(&f.param_types, None))
+        .map(|f| f.schema)
     };
     let Some(schema) = schema else {
         let name = routine.schema.as_ref().map_or_else(
             || routine.name.clone(),
             |schema| format!("{schema}.{}", routine.name),
         );
+        let name = crate::executor::signature_display(&name, routine.all_types.as_deref());
         return Err(if kind == ObjectKind::Procedure {
             Error::ProcedureNotFound { name }
         } else {
@@ -826,6 +840,28 @@ pub(super) fn analyze_alter_owner(
     ao: ast::AlterOwner,
     catalog: &dyn Catalog,
 ) -> Result<crate::planner::AlterOwnerPlan, Error> {
+    // A function or procedure named without a schema is the first of the name on the search path,
+    // as `DROP` finds it; its key names its schema.
+    if let Some(routine) = ao.routine {
+        let schema = match (&routine.schema, ao.kind) {
+            (Some(schema), _) => Some(schema.clone()),
+            (None, ast::OwnedKind::Procedure) => catalog
+                .lookup_procedure(None, &routine.name)?
+                .map(|found| found.schema),
+            (None, _) => catalog
+                .lookup_function(&routine.name)?
+                .map(|found| found.schema),
+        }
+        .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
+        return Ok(crate::planner::AlterOwnerPlan {
+            kind: ao.kind,
+            name: crate::executor::routine_key(&schema, &routine.name),
+            schema,
+            if_exists: ao.if_exists,
+            new_owner: ao.new_owner,
+            routine: Some(routine),
+        });
+    }
     let schema = match (ao.kind, ao.schema) {
         (_, Some(schema)) => schema,
         (ast::OwnedKind::Sequence, None) => catalog.current_schema(),
@@ -855,5 +891,6 @@ pub(super) fn analyze_alter_owner(
         name: ao.name,
         if_exists: ao.if_exists,
         new_owner: ao.new_owner,
+        routine: None,
     })
 }

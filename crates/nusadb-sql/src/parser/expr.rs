@@ -664,6 +664,7 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
             // `TRY_CAST`/`SAFE_CAST` yield NULL on a failed conversion; `CAST(x AS t)` and the
             // postfix `x::t` error instead. All four share one node, distinguished by `try_cast`.
             let try_cast = matches!(kind, sql::CastKind::TryCast | sql::CastKind::SafeCast);
+            let data_type = super::ddl::bpchar_as_character(&data_type).unwrap_or(data_type);
             // `x::varchar(n)` / `x::char(n)` truncates to `n` characters (standard explicit-cast
             // semantics) — desugar to `substring(cast(x as text), 1, n)`. For `CHAR(n)`/`CHARACTER(n)`
             // (bpchar), trailing blanks are insignificant, so the result is additionally

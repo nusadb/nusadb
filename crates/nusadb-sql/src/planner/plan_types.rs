@@ -792,19 +792,20 @@ pub enum CommentObject {
         /// Index name.
         name: String,
     },
-    /// A function, with the argument types the statement gave (if any).
+    /// A function: its key (in the schema the statement named, or the first of the name on the
+    /// search path), and the routine as the statement named it.
     Function {
-        /// Function name.
-        name: String,
-        /// Argument types as written, or `None` when no list was given.
-        args: Option<Vec<String>>,
+        /// The function's key.
+        key: String,
+        /// The function as the statement named it, with its argument list if written.
+        routine: ast::RoutineRef,
     },
-    /// A procedure, with the argument types the statement gave (if any).
+    /// A procedure: its key and the routine as the statement named it.
     Procedure {
-        /// Procedure name.
-        name: String,
-        /// Argument types as written, or `None` when no list was given.
-        args: Option<Vec<String>>,
+        /// The procedure's key.
+        key: String,
+        /// The procedure as the statement named it, with its argument list if written.
+        routine: ast::RoutineRef,
     },
     /// A plain view, by its view-catalog key (`schema.name` outside `public`).
     View {
@@ -844,11 +845,15 @@ impl CommentObject {
     /// A short `KIND name` rendering for `EXPLAIN`.
     #[must_use]
     pub fn describe(&self) -> String {
-        let routine = |kind: &str, name: &str, args: Option<&Vec<String>>| {
-            args.map_or_else(
-                || format!("{kind} {name}"),
-                |args| format!("{kind} {name}({})", args.join(", ")),
-            )
+        let routine = |kind: &str, key: &str, routine: &ast::RoutineRef| {
+            if routine.all_types.is_some() {
+                format!(
+                    "{kind} {}",
+                    crate::executor::signature_display(key, routine.all_types.as_deref())
+                )
+            } else {
+                format!("{kind} {key}")
+            }
         };
         match self {
             Self::Table { schema, table } => {
@@ -888,8 +893,8 @@ impl CommentObject {
                     |s| crate::analyzer::qualified_display(s, name)
                 )
             ),
-            Self::Function { name, args } => routine("FUNCTION", name, args.as_ref()),
-            Self::Procedure { name, args } => routine("PROCEDURE", name, args.as_ref()),
+            Self::Function { key, routine: r } => routine("FUNCTION", key, r),
+            Self::Procedure { key, routine: r } => routine("PROCEDURE", key, r),
             Self::View { key } => format!("VIEW {key}"),
             Self::MaterializedView { name } => format!("MATERIALIZED VIEW {name}"),
             Self::Schema { name } => format!("SCHEMA {name}"),
@@ -1182,15 +1187,18 @@ pub struct PhysicalCreateTableAs {
 pub struct AlterOwnerPlan {
     /// The kind the statement names.
     pub kind: ast::OwnedKind,
-    /// The schema of a relation (a table, view, materialized view or sequence); the default schema
-    /// for any other kind.
+    /// The schema of a relation (a table, view, materialized view or sequence) or of a routine; the
+    /// default schema for any other kind.
     pub schema: String,
-    /// The object's name: a relation's name within `schema`, any other object's catalog name.
+    /// The object's name: a relation's name within `schema`, any other object's catalog name (a
+    /// routine's key).
     pub name: String,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
     /// The new owner.
     pub new_owner: ast::RoleSpec,
+    /// A function or procedure as the statement named it, with its argument list if written.
+    pub routine: Option<ast::RoutineRef>,
 }
 
 /// `DROP [MATERIALIZED] VIEW name`.
@@ -1312,6 +1320,10 @@ pub struct RoutineTarget {
     pub name: String,
     /// The input parameter types the statement listed, if it listed any.
     pub arg_types: Option<Vec<ColumnType>>,
+    /// Every type the statement listed, `OUT` parameters' too, if it listed any.
+    pub all_types: Option<Vec<ColumnType>>,
+    /// Whether the statement wrote an entry of the list `OUT`.
+    pub out_written: bool,
 }
 
 /// `DROP PROCEDURE [IF EXISTS] name [(types)] [, ...]`.

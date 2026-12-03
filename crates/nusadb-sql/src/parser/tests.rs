@@ -5912,46 +5912,35 @@ fn comment_on_table_scoped_targets() {
 
 #[test]
 fn comment_on_routines_carries_the_argument_list() {
+    let routine = |target: ast::CommentTarget| match target {
+        ast::CommentTarget::Function(r) | ast::CommentTarget::Procedure(r) => r,
+        other => panic!("not a routine: {other:?}"),
+    };
+    let f = routine(comment("COMMENT ON FUNCTION f IS 'x'").target);
+    assert_eq!((f.schema, f.name.as_str(), f.arg_types), (None, "f", None));
+    let f = routine(comment("COMMENT ON FUNCTION app.f() IS 'x'").target);
+    assert_eq!(f.schema.as_deref(), Some("app"));
+    assert_eq!(f.arg_types, Some(Vec::new()));
+    let f =
+        routine(comment("COMMENT ON FUNCTION f(INT, NUMERIC(10, 2), text, varchar) IS 'x'").target);
     assert_eq!(
-        comment("COMMENT ON FUNCTION f IS 'x'").target,
-        ast::CommentTarget::Function {
-            name: "f".to_owned(),
-            args: None,
-        }
+        f.arg_types,
+        Some(vec![
+            ColumnType::Int,
+            ColumnType::Numeric {
+                precision: 10,
+                scale: 2
+            },
+            ColumnType::Text,
+            ColumnType::VarChar(0),
+        ])
     );
-    assert_eq!(
-        comment("COMMENT ON FUNCTION public.f() IS 'x'").target,
-        ast::CommentTarget::Function {
-            name: "f".to_owned(),
-            args: Some(Vec::new()),
-        }
-    );
-    assert_eq!(
-        comment("COMMENT ON FUNCTION f(INT, NUMERIC(10, 2), text) IS 'x'").target,
-        ast::CommentTarget::Function {
-            name: "f".to_owned(),
-            args: Some(vec![
-                "int".to_owned(),
-                "numeric ( 10 , 2 )".to_owned(),
-                "text".to_owned(),
-            ]),
-        }
-    );
-    assert_eq!(
-        comment("COMMENT ON PROCEDURE p(int) IS NULL").target,
-        ast::CommentTarget::Procedure {
-            name: "p".to_owned(),
-            args: Some(vec!["int".to_owned()]),
-        }
-    );
-    assert!(matches!(
-        parse("COMMENT ON FUNCTION f(int IS 'x'"),
-        Err(Error::Syntax(_))
-    ));
-    assert!(matches!(
-        parse("COMMENT ON FUNCTION f(int,) IS 'x'"),
-        Err(Error::Syntax(_))
-    ));
+    let p = routine(comment("COMMENT ON PROCEDURE p(int, OUT text) IS NULL").target);
+    assert_eq!(p.arg_types, Some(vec![ColumnType::Int]));
+    assert_eq!(p.all_types, Some(vec![ColumnType::Int, ColumnType::Text]));
+    assert!(p.out_written);
+    assert!(parse("COMMENT ON FUNCTION f(int IS 'x'").is_err());
+    assert!(parse("COMMENT ON FUNCTION f(int,) IS 'x'").is_err());
 }
 
 #[test]

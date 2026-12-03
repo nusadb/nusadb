@@ -144,7 +144,8 @@ pub(super) fn run_drop_procedure(
             (None, None) => resolve_procedure(engine, txn, &target.name)?,
         };
         let Some(found) = found.filter(|p| {
-            super::function::arg_types_match(target.arg_types.as_deref(), &p.input_types())
+            super::function::ListedSignature::of_target(target)
+                .matches(&p.input_types(), Some(&p.param_types()))
         }) else {
             if let Some(schema) = &target.written_schema
                 && !super::function::schema_exists(engine, schema)?
@@ -399,7 +400,6 @@ pub(super) struct DecodedProc {
     pub(super) name: String,
     /// The number of input parameters (`IN`, `INOUT`), which the body's `$1..$n` bind.
     pub(super) param_count: usize,
-    pub(super) out_params: Vec<String>,
     /// Every parameter in order; for a row that predates the column, the input parameters
     /// (untyped) followed by the `OUT` ones.
     pub(super) params: Vec<StoredParam>,
@@ -408,12 +408,17 @@ pub(super) struct DecodedProc {
 
 impl DecodedProc {
     /// The recorded types of the input parameters, in order (`None` where none was recorded).
-    fn input_types(&self) -> Vec<Option<ColumnType>> {
+    pub(super) fn input_types(&self) -> Vec<Option<ColumnType>> {
         self.params
             .iter()
             .filter(|p| p.mode.is_input())
             .map(|p| p.ty)
             .collect()
+    }
+
+    /// The recorded types of every parameter, `OUT` ones too, in order.
+    pub(super) fn param_types(&self) -> Vec<Option<ColumnType>> {
+        self.params.iter().map(|p| p.ty).collect()
     }
 }
 
@@ -458,7 +463,6 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             schema: schema.clone(),
             name: name.clone(),
             param_count,
-            out_params,
             params,
             body: body.clone(),
         });
@@ -480,7 +484,6 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             name: name.clone(),
             params: legacy_params(param_count, &param_names, &out_params),
             param_count,
-            out_params,
             body: body.clone(),
         });
     }
@@ -499,7 +502,6 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             name: name.clone(),
             params: legacy_params(param_count, &[], &out_params),
             param_count,
-            out_params,
             body: body.clone(),
         });
     }
@@ -523,17 +525,6 @@ pub(super) fn all_procedures(
         out.push(decode_procedure_row(&bytes)?);
     }
     Ok(out)
-}
-
-/// The `(IN, OUT)` parameter counts of procedure `key` (a routine key), or `None` when there is
-/// no such procedure.
-pub(super) fn procedure_arity(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    key: &str,
-) -> Result<Option<(usize, usize)>, Error> {
-    let (schema, name) = super::function::split_routine_key(key);
-    Ok(load_procedure(engine, txn, schema, name)?.map(|p| (p.param_count, p.out_params.len())))
 }
 
 /// Whether a procedure with routine key `key` exists.

@@ -523,20 +523,16 @@ fn resolve(
             }
             key
         },
-        CommentObject::Function { name, args } => {
+        CommentObject::Function { key: name, routine } => {
             let key = function_key(name);
             key.lock(engine, txn)?;
             let _fresh = FreshReads::begin(engine, txn)?;
-            let Some(def) = super::function::lookup_function_definition(engine, txn, name)? else {
+            let listed = super::ListedSignature::of_ref(routine);
+            let found = super::function::lookup_function_definition(engine, txn, name)?
+                .filter(|def| listed.matches(&def.param_types, None));
+            if found.is_none() {
                 return Err(Error::FunctionNotFound {
-                    name: signature(name, args.as_deref()),
-                });
-            };
-            // A function name is unique, so the name alone identifies it; an argument list, when
-            // given, has to describe that function, or the statement names one that does not exist.
-            if args.as_ref().is_some_and(|a| a.len() != def.param_count) {
-                return Err(Error::FunctionNotFound {
-                    name: signature(name, args.as_deref()),
+                    name: signature(routine),
                 });
             }
             require_owner(
@@ -548,22 +544,17 @@ fn resolve(
             )?;
             key
         },
-        CommentObject::Procedure { name, args } => {
+        CommentObject::Procedure { key: name, routine } => {
             let key = procedure_key(name);
             key.lock(engine, txn)?;
             let _fresh = FreshReads::begin(engine, txn)?;
-            let Some((in_count, out_count)) = super::procedure::procedure_arity(engine, txn, name)?
-            else {
+            let (schema, bare) = super::function::split_routine_key(name);
+            let listed = super::ListedSignature::of_ref(routine);
+            let found = super::procedure::load_procedure(engine, txn, schema, bare)?
+                .filter(|p| listed.matches(&p.input_types(), Some(&p.param_types())));
+            if found.is_none() {
                 return Err(Error::ProcedureNotFound {
-                    name: signature(name, args.as_deref()),
-                });
-            };
-            if args
-                .as_ref()
-                .is_some_and(|a| a.len() != in_count && a.len() != in_count + out_count)
-            {
-                return Err(Error::ProcedureNotFound {
-                    name: signature(name, args.as_deref()),
+                    name: signature(routine),
                 });
             }
             require_owner(
@@ -685,12 +676,17 @@ fn require_owner(
     super::ownership::require_as(engine, txn, session, kind, object, "comment on")
 }
 
-/// `name(arg, ...)` for an error message, or the bare name when no argument list was given.
-fn signature(name: &str, args: Option<&[String]>) -> String {
-    args.map_or_else(
-        || name.to_owned(),
-        |args| format!("{name}({})", args.join(", ")),
-    )
+/// A routine as the statement named it, for an error message: `[schema.]name(types)`, or the bare
+/// name when no argument list was given.
+fn signature(routine: &crate::ast::RoutineRef) -> String {
+    let name = routine.schema.as_ref().map_or_else(
+        || routine.name.clone(),
+        |schema| format!("{schema}.{}", routine.name),
+    );
+    if routine.all_types.is_none() {
+        return name;
+    }
+    super::signature_display(&name, routine.all_types.as_deref())
 }
 
 /// The table `schema.table` as `txn` sees it, or `42P01`.

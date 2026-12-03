@@ -2448,8 +2448,14 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
             enforce_system_catalog(&name, catalog)?;
             CommentObject::Index { schema, name }
         },
-        ast::CommentTarget::Function { name, args } => CommentObject::Function { name, args },
-        ast::CommentTarget::Procedure { name, args } => CommentObject::Procedure { name, args },
+        ast::CommentTarget::Function(routine) => CommentObject::Function {
+            key: comment_routine_key(ast::ObjectKind::Function, &routine, catalog)?,
+            routine,
+        },
+        ast::CommentTarget::Procedure(routine) => CommentObject::Procedure {
+            key: comment_routine_key(ast::ObjectKind::Procedure, &routine, catalog)?,
+            routine,
+        },
         ast::CommentTarget::View { schema, name } => {
             // The key `DROP VIEW` would drop: an explicit schema names it, a bare name is the
             // current schema's view when there is one there, else the `public` one.
@@ -2544,6 +2550,27 @@ fn routine_create_schema(schema: Option<&str>, catalog: &dyn Catalog) -> Result<
     Ok(schema)
 }
 
+/// The key of the routine a `COMMENT ON FUNCTION | PROCEDURE` names: in the schema it names, or the
+/// first of the name on the search path (the default schema's key when there is none, which the
+/// executor reports missing).
+fn comment_routine_key(
+    kind: ast::ObjectKind,
+    routine: &ast::RoutineRef,
+    catalog: &dyn Catalog,
+) -> Result<String, Error> {
+    let schema = match (&routine.schema, kind) {
+        (Some(schema), _) => Some(schema.clone()),
+        (None, ast::ObjectKind::Procedure) => catalog
+            .lookup_procedure(None, &routine.name)?
+            .map(|found| found.schema),
+        (None, _) => catalog
+            .lookup_function(&routine.name)?
+            .map(|found| found.schema),
+    }
+    .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
+    Ok(crate::executor::routine_key(&schema, &routine.name))
+}
+
 /// Resolve the routines a `DROP FUNCTION` / `DROP PROCEDURE` names: a qualified name keeps its
 /// schema, an unqualified one takes the schema of the first routine of the name on the search path.
 fn drop_targets(
@@ -2567,6 +2594,8 @@ fn drop_targets(
             written_schema: routine.schema,
             name: routine.name,
             arg_types: routine.arg_types,
+            all_types: routine.all_types,
+            out_written: routine.out_written,
         });
     }
     Ok(out)

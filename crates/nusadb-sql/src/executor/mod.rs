@@ -51,6 +51,7 @@ pub(crate) fn current_temp_schema() -> Option<String> {
 }
 pub use clock::{pin_transaction_start, wall_clock_micros};
 pub use describe::{ColumnOrigin, plan_column_origins};
+pub use function::{ListedSignature, signature_display};
 pub use function::{routine_key, routine_search_path};
 pub use procedure::lookup_procedure_def;
 pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};

@@ -149,7 +149,7 @@ INSERT INTO tickets (note) VALUES ('first'), ('second') RETURNING id;
 | --- | --- |
 | `TEXT` | variable length, no limit |
 | `VARCHAR(n)` | variable length, rejected past `n` characters (`22001`) |
-| `CHAR(n)` | fixed width; see [`CHAR(n)`](#fixed-width-characters-charn) |
+| `CHAR(n)` | fixed width, also written `CHARACTER(n)` or `bpchar(n)`; see [`CHAR(n)`](#fixed-width-characters-charn) |
 | `BYTEA` | binary, written as `'\xDEADBEEF'` |
 
 ```sql
@@ -2223,8 +2223,13 @@ A name holds one routine per schema: there is no overloading by parameter types,
 FUNCTION` of a name the schema already has a function of is refused (`42723`) unless it is
 `CREATE OR REPLACE`. Only the owner (or a superuser) replaces or drops a routine. `DROP FUNCTION` /
 `DROP PROCEDURE` take a list, each entry with or without its schema and its parameter types
-(`IF EXISTS`, `CASCADE`, `RESTRICT`); listed types must be the routine's input parameters' types,
-else the routine is not found (`42883`). A function cannot be dropped (`2BP01`, `CASCADE`
+(`IF EXISTS`, `CASCADE`, `RESTRICT`). Listed types must be the routine's input parameters' types
+(for a procedure they may instead be every parameter's, `OUT` ones too, in order), else the routine
+is not found (`42883`). A listed type names a parameter whatever its length, precision or scale:
+`varchar` names a `VARCHAR(10)` parameter, `numeric` a `NUMERIC(10,2)` one, and `char`, `bpchar` or
+`character(7)` a `CHAR(3)` one; `text` names a `TEXT` parameter only. `ALTER FUNCTION` / `ALTER
+PROCEDURE`, `GRANT` / `REVOKE ... ON FUNCTION | PROCEDURE` and `COMMENT ON FUNCTION | PROCEDURE`
+name a routine the same way, with or without its schema. A function cannot be dropped (`2BP01`, `CASCADE`
 included) while a stored definition calls it: a view, a materialized view, a row-level security
 policy, a trigger (its `WHEN` condition or its function), a column default or generated column, a
 table or domain `CHECK`, or the body of another function or procedure. The call counts however the
@@ -2325,7 +2330,8 @@ CREATE PROCEDURE stats(IN lo INT, OUT n INT, OUT total INT) LANGUAGE SQL AS $$
 $$;
 CALL stats(10, NULL, NULL);        -- one row: n, total
 
-DROP PROCEDURE stats(INT);         -- the input parameters identify it
+DROP PROCEDURE stats(INT);         -- the input parameters identify it, or all of them:
+                                   -- DROP PROCEDURE stats(INT, INT, INT)
 ```
 
 
@@ -3431,7 +3437,7 @@ ALTER TABLE orders OWNER TO app;           -- also on a view or a materialized v
 ALTER VIEW big_orders OWNER TO app;
 ALTER MATERIALIZED VIEW daily OWNER TO app;
 ALTER SEQUENCE invoice_no OWNER TO app;
-ALTER FUNCTION total_due OWNER TO app;     -- an argument list, total_due(int), is accepted
+ALTER FUNCTION total_due OWNER TO app;     -- or billing.total_due(int): schema, argument list
 ALTER PROCEDURE close_month OWNER TO app;
 ALTER TYPE status OWNER TO app;            -- an enum, a composite type or a domain
 ALTER DOMAIN positive_int OWNER TO app;
