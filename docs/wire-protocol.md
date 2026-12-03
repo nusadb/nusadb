@@ -513,7 +513,9 @@ revision may append fields there, which an older client passes over.
   sorting, a common table expression) carries that table's schema, name and column; an expression,
   a constant, an aggregate, a set operation's column, a column of a common table expression computed
   once on its own (`MATERIALIZED`, or one that writes), `SHOW`'s and a `CALL`'s carry empty strings
-  and unknown nullability. A view's column carries the column of the table the view reads.
+  and unknown nullability. A view's column carries the column of the table the view reads. The
+  column a `USING` or `NATURAL` join merges carries the left table's column in an inner or left
+  join, the right table's in a right join, and no source in a full join, where either side fills it.
   A `FETCH`'s and an `EXECUTE`'s described columns carry types but no source.
 
 ## 10. Extended query (prepared statements)

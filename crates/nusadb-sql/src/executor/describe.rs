@@ -119,13 +119,17 @@ fn nullable(mut origins: Vec<Option<ColumnOrigin>>) -> Vec<Option<ColumnOrigin>>
     origins
 }
 
-/// The two sides of a join, concatenated, with the side an outer join pads made nullable.
+/// The two sides of a join, concatenated, with the side an outer join pads made nullable. A column
+/// a `USING` or `NATURAL` join merges (`merged` holds its left and right place in the joined row)
+/// takes its values from the left side in an inner or left join, from the right side in a right
+/// join, and from either in a full join, where it reports no source.
 fn joined(
     left: &PhysicalOperator,
     right: &PhysicalOperator,
     left_width: usize,
     right_width: usize,
     kind: ast::JoinKind,
+    merged: &[(usize, usize)],
 ) -> Vec<Option<ColumnOrigin>> {
     let mut l = op_origins(left);
     l.resize(left_width, None);
@@ -137,7 +141,20 @@ fn joined(
         ast::JoinKind::Full => (nullable(l), nullable(r)),
         ast::JoinKind::Inner | ast::JoinKind::Cross => (l, r),
     };
-    l.into_iter().chain(r).collect()
+    let mut row: Vec<Option<ColumnOrigin>> = l.into_iter().chain(r).collect();
+    for &(kept, from_right) in merged {
+        let origin = match kind {
+            ast::JoinKind::Right => row.get(from_right).cloned().flatten(),
+            ast::JoinKind::Full => None,
+            ast::JoinKind::Left | ast::JoinKind::Inner | ast::JoinKind::Cross => {
+                continue;
+            },
+        };
+        if let Some(slot) = row.get_mut(kept) {
+            *slot = origin;
+        }
+    }
+    row
 }
 
 /// The source of each column of the rows `op` yields (its row layout), as far as it is known: a
@@ -201,6 +218,7 @@ fn op_origins_step(op: &PhysicalOperator) -> Vec<Option<ColumnOrigin>> {
             kind,
             left_width,
             right_width,
+            coalesce_pairs,
             ..
         }
         | O::HashJoin {
@@ -209,8 +227,16 @@ fn op_origins_step(op: &PhysicalOperator) -> Vec<Option<ColumnOrigin>> {
             kind,
             left_width,
             right_width,
+            coalesce_pairs,
             ..
-        } => joined(left, right, *left_width, *right_width, *kind),
+        } => joined(
+            left,
+            right,
+            *left_width,
+            *right_width,
+            *kind,
+            coalesce_pairs,
+        ),
         O::LateralJoin {
             left,
             right,
@@ -221,7 +247,7 @@ fn op_origins_step(op: &PhysicalOperator) -> Vec<Option<ColumnOrigin>> {
             let left_width = super::ops::output_columns(left)
                 .len()
                 .max(op_origins(left).len());
-            joined(left, right, left_width, *right_width, *kind)
+            joined(left, right, left_width, *right_width, *kind, &[])
         },
         O::WithRecursive { body, .. } | O::WithModifying { body, .. } => op_origins(body),
         O::ScalarAggregate { .. }

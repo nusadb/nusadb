@@ -172,6 +172,20 @@ async fn a_query_describes_where_each_column_comes_from() {
     // A common table expression's column reads through to the table it reads.
     let cols = meta_of(&run(&mut c, "WITH w AS (SELECT id FROM u) SELECT id FROM w").await);
     assert_eq!(source(&cols[0]).0, "u");
+    // A column a USING join merges: the left table's in an inner or left join, the right table's
+    // in a right join, none in a full join, which fills it from either side.
+    let tables = "app.t AS t";
+    for (join, want) in [
+        ("JOIN", ("t", "id", "app", -1, NOT_NULL)),
+        ("LEFT JOIN", ("t", "id", "app", -1, NOT_NULL)),
+        ("RIGHT JOIN", ("u", "id", "public", -1, NOT_NULL)),
+        ("FULL JOIN", ("", "", "", -1, 0)),
+    ] {
+        let sql = format!("SELECT id, t_id FROM {tables} {join} u USING (id)");
+        let cols = meta_of(&run(&mut c, &sql).await);
+        assert_eq!(source(&cols[0]), want, "{sql}");
+        assert_eq!(source(&cols[1]).1, "t_id", "{sql}");
+    }
 }
 
 #[tokio::test]
