@@ -445,6 +445,7 @@ pub fn signature_display(name: &str, listed: Option<&[ColumnType]>) -> String {
         .map(|ty| match ty {
             ColumnType::VarChar(0) => "VARCHAR".to_owned(),
             ColumnType::Char(0) => "CHAR".to_owned(),
+            ColumnType::Vector(0) => "VECTOR".to_owned(),
             other => super::ddl::type_name(*other),
         })
         .collect();

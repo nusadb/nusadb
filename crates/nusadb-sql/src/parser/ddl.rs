@@ -691,13 +691,18 @@ pub(super) fn bpchar_as_character(ty: &sql::DataType) -> Option<sql::DataType> {
 
 /// A type as a routine's argument list names it: [`convert_data_type`]'s type, except that a
 /// character type written without a length (`VARCHAR`, `CHARACTER VARYING`, `CHAR`, `bpchar`) is
-/// `VARCHAR(0)` / `CHAR(0)`, so that the list tells it from `TEXT`. A signature compares types
-/// without their lengths, precisions and scales.
+/// `VARCHAR(0)` / `CHAR(0)`, so that the list tells it from `TEXT`, and a `vector` without its
+/// dimension is `VECTOR(0)`. A signature compares types without their lengths, precisions, scales
+/// and dimensions.
 ///
 /// # Errors
 /// As [`convert_data_type`].
 pub(super) fn signature_type(ty: &sql::DataType) -> Result<ColumnType, Error> {
     use sql::DataType as D;
+    // `vector` names a vector parameter of any dimension.
+    if is_bare_vector(ty) {
+        return Ok(ColumnType::Vector(0));
+    }
     let bpchar = bpchar_as_character(ty);
     let ty = bpchar.as_ref().unwrap_or(ty);
     Ok(match (convert_data_type(ty)?, ty) {

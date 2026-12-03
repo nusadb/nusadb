@@ -267,6 +267,8 @@ async fn a_signature_names_a_routine_without_its_type_modifiers_and_by_any_alias
         ("BOOLEAN", "bool"),
         ("TIMESTAMP(3)", "timestamp"),
         ("BIT(4)", "bit"),
+        ("VECTOR(3)", "vector"),
+        ("VECTOR(3)", "vector(8)"),
     ] {
         for stmt in ["DROP FUNCTION g({l})", "DROP FUNCTION IF EXISTS g({l})"] {
             let make =
