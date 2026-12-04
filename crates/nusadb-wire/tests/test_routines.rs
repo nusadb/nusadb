@@ -923,3 +923,94 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
 }
+
+/// `"$user"` in the search path, which the default path starts with, names the schema named after
+/// the current role when one exists and is passed over otherwise, for relations and routines alike
+/// and for where an unqualified name is created; `SET ROLE` changes the role it names.
+#[tokio::test]
+async fn the_user_entry_of_the_search_path_names_the_roles_own_schema() {
+    let (engine, mut su) = setup().await;
+    for sql in [
+        "CREATE ROLE alice LOGIN",
+        "CREATE ROLE bob LOGIN",
+        "GRANT alice TO bob",
+        "CREATE SCHEMA alice",
+        "GRANT USAGE, CREATE ON SCHEMA alice TO alice",
+        "GRANT USAGE ON SCHEMA alice TO bob",
+        "CREATE TABLE alice.tu (v INT)",
+        "INSERT INTO alice.tu VALUES (1)",
+        "CREATE TABLE public.tu (v INT)",
+        "INSERT INTO public.tu VALUES (2)",
+        "GRANT SELECT ON alice.tu TO alice, bob",
+        "GRANT SELECT ON public.tu TO alice, bob",
+        "CREATE FUNCTION alice.ua() RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
+        "CREATE FUNCTION public.ua() RETURNS INT LANGUAGE SQL AS 'SELECT 2'",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    let mut alice = connect(&engine, "alice").await;
+    assert_eq!(
+        run(&mut alice, "SHOW search_path").await,
+        ok(&["\"$user\", public"])
+    );
+    for path in ["RESET search_path", "SET search_path = \"$user\", public"] {
+        assert_eq!(run(&mut alice, path).await, ok(&[]));
+        assert_eq!(
+            run(&mut alice, "SELECT current_schema()").await,
+            ok(&["alice"])
+        );
+        assert_eq!(run(&mut alice, "SELECT v FROM tu").await, ok(&["1"]));
+        assert_eq!(run(&mut alice, "SELECT ua()").await, ok(&["1"]));
+    }
+    assert_eq!(
+        run(&mut alice, "SHOW search_path").await,
+        ok(&["\"$user\", public"])
+    );
+    assert_eq!(
+        run(&mut alice, "SET search_path = public, \"$user\"").await,
+        ok(&[])
+    );
+    assert_eq!(run(&mut alice, "SELECT v FROM tu").await, ok(&["2"]));
+    assert_eq!(run(&mut alice, "RESET search_path").await, ok(&[]));
+    // An unqualified name is created in the role's own schema, and a view made under the path
+    // keeps what it read there for every reader.
+    for sql in [
+        "CREATE TABLE made (v INT)",
+        "CREATE VIEW public.av AS SELECT v, ua() AS u FROM tu",
+        "GRANT SELECT ON public.av TO bob",
+    ] {
+        assert_eq!(run(&mut alice, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(
+        run(&mut su, "SELECT count(*) FROM alice.made").await,
+        ok(&["0"])
+    );
+    // A role with no schema of its name passes the entry over.
+    let mut bob = connect(&engine, "bob").await;
+    assert_eq!(
+        run(&mut bob, "SELECT current_schema()").await,
+        ok(&["public"])
+    );
+    assert_eq!(run(&mut bob, "SELECT v FROM tu").await, ok(&["2"]));
+    assert_eq!(run(&mut bob, "SELECT ua()").await, ok(&["2"]));
+    assert_eq!(run(&mut bob, "SELECT * FROM public.av").await, ok(&["1|1"]));
+    // `SET ROLE` makes the entry name the role taken on.
+    assert_eq!(run(&mut bob, "SET ROLE alice").await, ok(&[]));
+    assert_eq!(
+        run(&mut bob, "SELECT current_schema()").await,
+        ok(&["alice"])
+    );
+    assert_eq!(run(&mut bob, "SELECT v FROM tu").await, ok(&["1"]));
+    assert_eq!(run(&mut bob, "SELECT ua()").await, ok(&["1"]));
+    assert_eq!(run(&mut bob, "RESET ROLE").await, ok(&[]));
+    assert_eq!(run(&mut bob, "SELECT v FROM tu").await, ok(&["2"]));
+    // The superuser has no schema of its name.
+    assert_eq!(
+        run(&mut su, "SET search_path = \"$user\", public").await,
+        ok(&[])
+    );
+    assert_eq!(
+        run(&mut su, "SELECT current_schema()").await,
+        ok(&["public"])
+    );
+}

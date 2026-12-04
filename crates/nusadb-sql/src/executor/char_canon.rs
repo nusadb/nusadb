@@ -448,7 +448,7 @@ pub fn reindex_each_table(
     const ATTEMPTS: u32 = 5;
     // The connection's role and database, for the ownership check and the database name.
     if let Some((user, settings)) = session {
-        session_ctx::set_session_user_with_settings(user, settings);
+        session_ctx::set_session_user_with_settings(engine, user, settings);
     }
     let txn = engine.begin(IsolationLevel::default())?;
     let access = super::temp_schemas::reindex_access(target);
@@ -532,7 +532,7 @@ fn reindex_tables(
 ) -> Result<Vec<(TableSchema, Option<String>)>, Error> {
     // The session's own temporary schema, then its path without another session's.
     let search_path = || {
-        let path = crate::search_path_schemas(session_ctx::setting("search_path").as_deref());
+        let path = super::function::pinned_search_path(engine);
         session_ctx::current_temp_schema()
             .into_iter()
             .chain(path)

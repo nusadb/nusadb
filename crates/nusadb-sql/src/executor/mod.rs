@@ -52,7 +52,7 @@ pub(crate) fn current_temp_schema() -> Option<String> {
 pub use clock::{pin_transaction_start, wall_clock_micros};
 pub use describe::{ColumnOrigin, plan_column_origins};
 pub use function::{ListedSignature, signature_display};
-pub use function::{routine_key, routine_search_path};
+pub use function::{role_schema, routine_key, routine_search_path};
 pub use procedure::lookup_procedure_def;
 pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};
 pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement_tz_offset_secs};
@@ -651,7 +651,7 @@ pub fn copy_from_bytes_with_settings_in(
     settings: &HashMap<String, String>,
     txn: nusadb_core::TxnId,
 ) -> Result<usize, Error> {
-    session_ctx::set_session_user_with_settings(user, settings);
+    session_ctx::set_session_user_with_settings(engine, user, settings);
     run_copy_from(copy, data, engine, txn)
 }
 
@@ -672,13 +672,18 @@ pub fn resolve_copy_table(
     engine: &dyn StorageEngine,
     copy: &mut ast::Copy,
     settings: &HashMap<String, String>,
+    user: &str,
     txn: nusadb_core::TxnId,
 ) -> Result<(), Error> {
     if copy.query.is_some() || copy.schema.is_some() {
         return Ok(());
     }
     let temp = settings.get(crate::CONNECTION_TEMP_SCHEMA_SETTING).cloned();
-    let path = crate::search_path_schemas(settings.get("search_path").map(String::as_str));
+    let path = function::search_path_for(
+        engine,
+        settings.get("search_path").map(String::as_str),
+        user,
+    );
     // The path passes over another session's temporary schema, as it does for a role with no
     // access to it.
     let own = temp.clone();
@@ -934,7 +939,7 @@ pub fn execute_in_txn_as_with_settings(
     user: &str,
     settings: &HashMap<String, String>,
 ) -> Result<ExecutionResult, Error> {
-    session_ctx::set_session_user_with_settings(user, settings);
+    session_ctx::set_session_user_with_settings(engine, user, settings);
     execute_in_txn(plan, engine, txn)
 }
 
@@ -1041,7 +1046,7 @@ pub fn execute_in_txn_as_streaming_with_settings(
     settings: &HashMap<String, String>,
     sink: &mut dyn RowSink,
 ) -> Result<StreamOutcome, Error> {
-    session_ctx::set_session_user_with_settings(user, settings);
+    session_ctx::set_session_user_with_settings(engine, user, settings);
     read_only::check_plan(&plan, engine, txn)?;
     if let PhysicalPlan::Select(op, _est) = plan {
         // Streaming SELECT skips `execute_in_txn`, so it takes the statement snapshot and mark
@@ -1116,7 +1121,7 @@ pub fn execute_in_txn_as_streaming_with_cursors(
     if !is_cursor_plan(&plan) {
         return execute_in_txn_as_streaming_with_settings(plan, engine, txn, user, settings, sink);
     }
-    session_ctx::set_session_user_with_settings(user, settings);
+    session_ctx::set_session_user_with_settings(engine, user, settings);
     read_only::check_plan(&plan, engine, txn)?;
     // A cursor statement runs as a statement of its own: on a statement's stack, its stages against
     // one statement share, the large values it reads back counted against it.
@@ -1243,7 +1248,7 @@ pub fn execute_in_txn_as_streaming_with_prepared(
     if !is_prepare_plan(&plan) {
         return execute_in_txn_as_streaming_with_settings(plan, engine, txn, user, settings, sink);
     }
-    session_ctx::set_session_user_with_settings(user, settings);
+    session_ctx::set_session_user_with_settings(engine, user, settings);
     match plan {
         PhysicalPlan::Prepare {
             name,
@@ -1273,7 +1278,11 @@ pub fn execute_in_txn_as_streaming_with_prepared(
                 engine,
                 txn,
                 user,
-                crate::search_path_schemas(settings.get("search_path").map(String::as_str)),
+                function::search_path_for(
+                    engine,
+                    settings.get("search_path").map(String::as_str),
+                    user,
+                ),
                 settings.get("timezone").cloned(),
             );
             let logical = crate::analyze(bound, &catalog)?;
@@ -2211,7 +2220,11 @@ impl<'engine> Session<'engine> {
     /// through, derived from `SET search_path` (always ending in `public`).
     #[must_use]
     pub fn search_path(&self) -> Vec<String> {
-        crate::search_path_schemas(self.variables.get("search_path").map(String::as_str))
+        function::search_path_for(
+            self.engine,
+            self.variables.get("search_path").map(String::as_str),
+            &self.current_user,
+        )
     }
 
     /// The session's `timezone` setting in canonical form, if set — for a caller that analyzes
@@ -2588,11 +2601,15 @@ impl<'engine> Session<'engine> {
     /// Pin this session's user, settings, database and schema for the statement about to run,
     /// and the start of its open transaction block (if any) for `NOW()`.
     fn pin_statement_context(&self) {
+        let current_schema = crate::current_schema_for_search_path_for(
+            self.variables.get("search_path").map(String::as_str),
+            || function::role_schema(self.engine, &self.current_user),
+        );
         session_ctx::set_session_context(
             &self.current_user,
             &self.variables,
             &self.current_database,
-            &self.current_schema,
+            &current_schema,
             Some(&self.temp_schema_name()),
         );
         clock::pin_transaction_start(self.current_txn.map(|txn| (txn, self.txn_started_micros)));
@@ -6642,7 +6659,11 @@ impl<'a> ExecCatalog<'a> {
         let own = session_ctx::current_temp_schema();
         temp_schemas::visible_search_path(
             self.engine,
-            crate::search_path_schemas(session_ctx::setting("search_path").as_deref()),
+            function::search_path_for(
+                self.engine,
+                session_ctx::setting("search_path").as_deref(),
+                &self.user,
+            ),
             own.as_deref(),
             || crate::Catalog::is_superuser(self),
         )

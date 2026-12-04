@@ -414,11 +414,9 @@ pub(super) fn reached_by_bare_name(
     if !pinned_superuser(engine, txn)? {
         check_pinned(engine, txn, schema)?;
     }
-    Ok(
-        crate::search_path_schemas(super::session_ctx::setting("search_path").as_deref())
-            .iter()
-            .any(|on_path| on_path == schema),
-    )
+    Ok(super::function::pinned_search_path(engine)
+        .iter()
+        .any(|on_path| on_path == schema))
 }
 
 /// What `CURRENT_SCHEMA()` reports for the statement on this thread: the first schema of its path

@@ -5083,6 +5083,18 @@ fn set_variable_and_reset() {
     assert_eq!(s.name, "search_path");
     assert_eq!(s.value.as_deref(), Some("app, public"));
 
+    // An entry that is not a plain lowercase name keeps its quotes, as `SHOW` reports it.
+    for (sql, want) in [
+        ("SET search_path = \"$user\", public", "\"$user\", public"),
+        ("SET search_path TO \"App\"", "\"App\""),
+        ("SET search_path = 'App, x'", "App, x"),
+    ] {
+        let ast::Statement::SetVariable(s) = ok(sql) else {
+            panic!("expected SetVariable: {sql}");
+        };
+        assert_eq!(s.value.as_deref(), Some(want), "{sql}");
+    }
+
     // A multi-value SET on any other GUC is still rejected (only search_path is a list).
     assert!(matches!(
         parse("SET work_mem TO 1, 2"),

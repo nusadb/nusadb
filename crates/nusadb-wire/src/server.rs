@@ -3063,7 +3063,7 @@ fn copy_rls_block(
     open_txn: Option<nusadb_core::TxnId>,
 ) -> (nusadb_sql::ast::Copy, Option<String>) {
     let check = |copy: &mut nusadb_sql::ast::Copy, txn| {
-        if nusadb_sql::resolve_copy_table(engine, copy, settings, txn).is_err() {
+        if nusadb_sql::resolve_copy_table(engine, copy, settings, user, txn).is_err() {
             return Some("could not verify access for COPY".to_owned());
         }
         copy_access_verdict(engine, txn, copy, user, copy.direction)
@@ -6629,8 +6629,10 @@ impl<'a> EngineCatalog<'a> {
         user: &'a str,
         settings: &HashMap<String, String>,
     ) -> Self {
-        let search_path =
-            nusadb_sql::search_path_schemas(settings.get("search_path").map(String::as_str));
+        let search_path = nusadb_sql::search_path_schemas_for(
+            settings.get("search_path").map(String::as_str),
+            || nusadb_sql::role_schema(engine, user),
+        );
         let temp_schema = settings
             .get(nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING)
             .cloned();

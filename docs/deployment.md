@@ -1066,6 +1066,14 @@ before it, upgrading them in place, unless its release notes name a format it no
 a directory is then refused with a message saying so, and is moved by exporting it with a release
 that reads it (`COPY table TO STDOUT`) and loading it into a fresh `--data-dir`.
 
+**A role's own schema on the search path.** `"$user"` in `search_path`, which the default path
+starts with, names the schema named after the current role, when one exists (see Session settings
+in [the SQL reference](sql-reference.md#session-settings)). In a database that has a schema named
+after a role, that role's unqualified names resolve in that schema first, and its unqualified
+`CREATE` puts objects there, unless its session sets `search_path`. Before upgrading, compare the
+schemas `information_schema.schemata` lists with your role names, and qualify such names, or set
+`search_path`, where they should keep meaning `public`.
+
 **Column defaults outside `public`.** Earlier releases stored the default of a column
 added with `ALTER TABLE schema.table ADD COLUMN ... DEFAULT ...` under the bare table name, so an
 insert into `schema.table` left the column `NULL`, and a table of the same name in `public` with a

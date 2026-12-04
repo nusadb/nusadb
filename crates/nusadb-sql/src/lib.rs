@@ -86,7 +86,7 @@ pub use executor::{
     partition_key_columns, partitions_to_prune, pin_statement_timezone, pin_transaction_start,
     purge_dead_temporary_schemas, purge_schema_catalogs, reindex_each_table, reindex_in_block,
     release_advisory_locks, repair_misfiled_column_defaults, reserved_prefix_schemas,
-    resolve_copy_table, resolve_function_definition, rls_table_enabled, routine_key,
+    resolve_copy_table, resolve_function_definition, rls_table_enabled, role_schema, routine_key,
     routine_search_path, sequence_filed_in, sequence_in, session_inheritance_descendants,
     session_temp_schema_name, set_maintenance_work_mem, set_max_value_bytes, set_memory_shares,
     set_spill_config, set_spill_encryption, set_spill_limit, set_stages_share, set_work_mem,
@@ -161,22 +161,48 @@ pub fn is_reserved_setting(name: &str) -> bool {
     name.starts_with('\u{0}')
 }
 
-/// The ordered list of schemas an unqualified name resolves through, derived from a `search_path`
-/// GUC value — the heart of search-path name resolution.
+/// The `search_path` of a session that has not set one: the schema named after its role, when
+/// there is one, then the default schema.
+pub const DEFAULT_SEARCH_PATH: &str = "\"$user\", public";
+
+/// The ordered list of schemas an unqualified name resolves through, for a role with no schema of
+/// its own name.
 ///
-/// Splits the (possibly comma-separated) `search_path` into its entries, trimming quotes/whitespace
-/// and dropping empties/duplicates while preserving order. `public` is always appended as the final
-/// fallback if it is not already listed, so a bare name still resolves there. An unset or empty
-/// `search_path` yields `[public]`.
+/// See [`search_path_schemas_for`].
 #[must_use]
 pub fn search_path_schemas(search_path: Option<&str>) -> Vec<String> {
+    search_path_schemas_for(search_path, || None)
+}
+
+/// The ordered list of schemas an unqualified name resolves through, derived from a `search_path`
+/// GUC value, for a role whose own schema `user_schema` names.
+///
+/// Splits the (possibly comma-separated) `search_path` into its entries, trimming quotes/whitespace
+/// and dropping empties/duplicates while preserving order. A `$user` entry names the schema
+/// `user_schema` answers with (the schema named after the current role, when one exists) and is
+/// passed over when it answers `None`; `user_schema` is asked only when the path holds such an
+/// entry. `public` is always appended as the final fallback if it is not already listed, so a bare
+/// name still resolves there. An unset `search_path` is [`DEFAULT_SEARCH_PATH`]; an empty one
+/// yields `[public]`.
+#[must_use]
+pub fn search_path_schemas_for(
+    search_path: Option<&str>,
+    user_schema: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    let mut user_schema = Some(user_schema);
     let mut out: Vec<String> = Vec::new();
-    if let Some(sp) = search_path {
-        for part in sp.split(',') {
-            let s = part.trim().trim_matches(['"', '\'']).trim();
-            if !s.is_empty() && !out.iter().any(|x| x == s) {
-                out.push(s.to_owned());
+    for part in search_path.unwrap_or(DEFAULT_SEARCH_PATH).split(',') {
+        let s = part.trim().trim_matches(['"', '\'']).trim();
+        let schema = if s == "$user" {
+            match user_schema.take().and_then(|find| find()) {
+                Some(schema) => schema,
+                None => continue,
             }
+        } else {
+            s.to_owned()
+        };
+        if !schema.is_empty() && !out.contains(&schema) {
+            out.push(schema);
         }
     }
     if !out.iter().any(|x| x == nusadb_core::PUBLIC_SCHEMA) {
@@ -189,7 +215,17 @@ pub fn search_path_schemas(search_path: Option<&str>) -> Vec<String> {
 /// the [`search_path_schemas`] list, i.e. where an unqualified name is created. `public` when unset.
 #[must_use]
 pub fn current_schema_for_search_path(search_path: Option<&str>) -> String {
-    search_path_schemas(search_path)
+    current_schema_for_search_path_for(search_path, || None)
+}
+
+/// [`current_schema_for_search_path`] for a role whose own schema `user_schema` names (see
+/// [`search_path_schemas_for`]).
+#[must_use]
+pub fn current_schema_for_search_path_for(
+    search_path: Option<&str>,
+    user_schema: impl FnOnce() -> Option<String>,
+) -> String {
+    search_path_schemas_for(search_path, user_schema)
         .into_iter()
         .next()
         .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned())
@@ -237,5 +273,30 @@ mod search_path_tests {
         assert_eq!(sp(Some("public, a")), vec!["public", "a"]);
         // Whitespace/quotes trimmed; duplicates dropped preserving first occurrence.
         assert_eq!(sp(Some(" 'a' , a , b ")), vec!["a", "b", "public"]);
+    }
+
+    #[test]
+    fn user_entry_names_the_roles_own_schema_or_nothing() {
+        use super::{current_schema_for_search_path_for as csf, search_path_schemas_for as spf};
+        let own = || Some("alice".to_owned());
+        // Unset: the default path, the role's own schema first.
+        assert_eq!(spf(None, own), vec!["alice", "public"]);
+        assert_eq!(sp(None), vec!["public"]);
+        assert_eq!(spf(Some("\"$user\", public"), own), vec!["alice", "public"]);
+        assert_eq!(spf(Some("app, $user"), own), vec!["app", "alice", "public"]);
+        assert_eq!(spf(Some("alice, \"$user\""), own), vec!["alice", "public"]);
+        // Without a schema of its own the entry is passed over.
+        assert_eq!(spf(Some("\"$user\", app"), || None), vec!["app", "public"]);
+        assert_eq!(cs(Some("\"$user\", public")), "public");
+        assert_eq!(csf(None, own), "alice");
+        // Asked only for a path that holds the entry.
+        assert_eq!(
+            spf(Some("app"), || panic!("asked without a $user entry")),
+            vec!["app", "public"]
+        );
+        assert_eq!(
+            spf(Some(""), || panic!("asked for an empty path")),
+            vec!["public"]
+        );
     }
 }

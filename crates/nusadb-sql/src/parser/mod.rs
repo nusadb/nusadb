@@ -7341,10 +7341,12 @@ fn convert_set_variable(
     let name = guc_name(name)?;
     // `search_path` is a list: `SET search_path TO a, public` carries several values — render
     // each and join with commas so the session stores the ordered list. Other GUCs take one value.
-    if name == "search_path" && value.len() > 1 {
+    if name == "search_path"
+        && !matches!(value, [sql::Expr::Identifier(id)] if id.value.eq_ignore_ascii_case("default"))
+    {
         let parts = value
             .iter()
-            .map(set_value_text)
+            .map(search_path_entry)
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(ast::Statement::SetVariable(ast::SetVariable {
             name,
@@ -7365,6 +7367,23 @@ fn convert_set_variable(
         value: rendered,
         local,
     }))
+}
+
+/// Render one entry of a `SET search_path` list as `SHOW` reports it: an identifier that is not a
+/// plain lowercase name (`"$user"`, `"App"`) in double quotes, which the path's reader takes off
+/// again; a literal as its text.
+fn search_path_entry(expr: &sql::Expr) -> Result<String, Error> {
+    let text = set_value_text(expr)?;
+    let plain = text
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !text.starts_with(|c: char| c.is_ascii_digit());
+    Ok(match expr {
+        sql::Expr::Identifier(_) if !plain && !text.is_empty() && !text.contains('"') => {
+            format!("\"{text}\"")
+        },
+        _ => text,
+    })
 }
 
 /// Render a `SET` right-hand-side value as text. Only literals and bare identifiers are accepted.

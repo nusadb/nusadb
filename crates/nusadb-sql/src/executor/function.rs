@@ -288,9 +288,41 @@ pub fn routine_search_path(search_path: Vec<String>) -> Vec<String> {
 /// The session's routine search path, read where a statement runs: for a routine an analysis
 /// left unresolved (a catalog that does not resolve routines answered it).
 pub(super) fn session_routine_path() -> Vec<String> {
-    routine_search_path(crate::search_path_schemas(
+    let role = super::session_ctx::current_user();
+    routine_search_path(crate::search_path_schemas_for(
         super::session_ctx::setting("search_path").as_deref(),
+        || super::eval::with_exec_context(|engine, _| role_schema(engine, &role)).flatten(),
     ))
+}
+
+/// The schema `"$user"` in a `search_path` names for `role`: the schema named after the role, when
+/// one exists.
+#[must_use]
+pub fn role_schema(engine: &dyn StorageEngine, role: &str) -> Option<String> {
+    engine
+        .lookup_schema(role)
+        .ok()
+        .flatten()
+        .map(|_| role.to_owned())
+}
+
+/// The schemas the `search_path` value `value` names for `role` (see
+/// [`crate::search_path_schemas_for`]).
+pub(super) fn search_path_for(
+    engine: &dyn StorageEngine,
+    value: Option<&str>,
+    role: &str,
+) -> Vec<String> {
+    crate::search_path_schemas_for(value, || role_schema(engine, role))
+}
+
+/// The search path of the statement running on this thread, for its role.
+pub(super) fn pinned_search_path(engine: &dyn StorageEngine) -> Vec<String> {
+    search_path_for(
+        engine,
+        super::session_ctx::setting("search_path").as_deref(),
+        &super::session_ctx::current_user(),
+    )
 }
 
 /// Encode a list of parameter types for the catalog: each type name written as its byte length, a

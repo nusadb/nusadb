@@ -3662,6 +3662,14 @@ RESET ALL;
 | `server_version`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`) |
 | `<class>.<name>` | application-defined; any dotted name |
 
+`search_path` is `"$user", public` until a session sets it. `"$user"` names the schema named after
+the current role (`CURRENT_USER`, which `SET ROLE` changes) when such a schema exists, and is
+passed over when none does. It counts for relations and routines alike, for `current_schema()` and
+for where an unqualified `CREATE` puts an object: a role `alice` with a schema `alice` reads
+`alice.t` as `t` and creates `t` there, while a role with no schema of its name goes on to `public`.
+`SHOW search_path` reports an entry that is not a plain lowercase name in double quotes, as it is
+written (`"$user", public`).
+
 The server keeps some per-connection state in settings whose names start with a NUL character.
 They are not parameters: `SET` refuses such a name (`55P02`), `SHOW` reports it as unknown
 (`42704`), and `current_setting` returns `NULL` for it.

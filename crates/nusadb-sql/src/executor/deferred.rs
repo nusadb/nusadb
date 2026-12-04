@@ -1175,9 +1175,7 @@ fn resolve_names(
         if let Some(temp) = session_ctx::current_temp_schema() {
             schemas.push(temp);
         }
-        schemas.extend(crate::search_path_schemas(
-            session_ctx::setting("search_path").as_deref(),
-        ));
+        schemas.extend(super::function::pinned_search_path(engine));
         schemas
     };
     let mut out = Vec::new();

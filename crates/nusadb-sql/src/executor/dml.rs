@@ -2975,7 +2975,7 @@ pub(super) fn run_copy_to(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(usize, usize, Vec<u8>), Error> {
-    super::session_ctx::set_session_user_with_settings(user, settings);
+    super::session_ctx::set_session_user_with_settings(engine, user, settings);
     let _clock = super::clock::enter_statement(txn);
     // `COPY (<query>) TO STDOUT`: analyze + plan + run the query as the COPY user (so it is checked
     // for privileges and row-level security exactly like a direct SELECT), then render its result.
@@ -3063,7 +3063,11 @@ fn run_copy_query_to(
         engine,
         txn,
         user,
-        crate::search_path_schemas(settings.get("search_path").map(String::as_str)),
+        super::function::search_path_for(
+            engine,
+            settings.get("search_path").map(String::as_str),
+            user,
+        ),
         settings.get("timezone").cloned(),
     );
     let logical = crate::analyze(ast::Statement::Select(query.clone()), &catalog)?;

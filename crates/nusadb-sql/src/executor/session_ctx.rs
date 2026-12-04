@@ -199,11 +199,17 @@ pub(super) fn set_session_user(user: &str) {
 /// an execution path that carries its session variables across statements — the wire server, which
 /// keeps a per-connection GUC map so `current_setting(name)` reflects an earlier `SET name = …`
 /// The settings persist only for the duration of the statement, like every other pin.
-pub(super) fn set_session_user_with_settings(user: &str, settings: &HashMap<String, String>) {
+pub(super) fn set_session_user_with_settings(
+    engine: &dyn nusadb_core::StorageEngine,
+    user: &str,
+    settings: &HashMap<String, String>,
+) {
     // Derive the current schema from `search_path` so `CURRENT_SCHEMA()` over the wire tracks
     // `SET search_path = …` instead of always reporting the default.
-    let schema =
-        crate::current_schema_for_search_path(settings.get("search_path").map(String::as_str));
+    let schema = crate::current_schema_for_search_path_for(
+        settings.get("search_path").map(String::as_str),
+        || super::function::role_schema(engine, user),
+    );
     // The connection's database: the wire stamps it under a reserved key so `CURRENT_DATABASE()`
     // names the physical database this connection is bound to (not the hard-coded default).
     let database = settings
