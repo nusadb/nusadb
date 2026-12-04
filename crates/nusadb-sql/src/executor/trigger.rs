@@ -178,6 +178,9 @@ pub(super) fn run_create_trigger(
         plan.when.as_deref(),
         &action,
     )?;
+    if let Some(when) = plan.when.as_deref() {
+        check_when_rows(plan, when, engine, txn)?;
+    }
     let cat = ensure_trigger_catalog(engine, txn)?;
     delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
     let events = plan
@@ -200,6 +203,59 @@ pub(super) fn run_create_trigger(
     engine.insert(txn, cat, &row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?)?;
     made.record(engine, txn)?;
     Ok(ExecutionResult::TriggerCreated)
+}
+
+/// Refuse a `WHEN` that names a row its trigger never has (`42P17`): a statement-level trigger has
+/// neither, a trigger that fires on `INSERT` has no `OLD` row, and one that fires on `DELETE` no
+/// `NEW` row. An `UPDATE` trigger has both. The condition has analyzed already, so every column it
+/// names exists.
+fn check_when_rows(
+    plan: &CreateTriggerPlan,
+    when: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let Some(table) = engine.lookup_table_as_of_in(txn, &plan.schema, &plan.table)? else {
+        return Ok(());
+    };
+    let nulls = vec![ast::Value::Null; table.columns.len()];
+    // Whether the condition names a row the references leave out: binding it fails.
+    let names_missing_row = |old: bool, new: bool| -> Result<bool, Error> {
+        let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
+        let refs = RowRefs {
+            schema: &table,
+            old: old.then_some(nulls.as_slice()),
+            new: new.then_some(nulls.as_slice()),
+            function_body: false,
+        };
+        match substitute_row_refs(&mut stmt, &refs) {
+            Ok(()) => Ok(false),
+            Err(Error::InvalidStatement(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    };
+    let names_old = names_missing_row(false, true)?;
+    let names_new = names_missing_row(true, false)?;
+    let refusal = |message: &str| Error::Coded {
+        message: message.to_owned(),
+        sqlstate: "42P17",
+    };
+    if matches!(plan.for_each, ast::TriggerForEach::Statement) && (names_old || names_new) {
+        return Err(refusal(
+            "statement trigger's WHEN condition cannot reference column values",
+        ));
+    }
+    if names_old && plan.events.contains(&ast::TriggerEvent::Insert) {
+        return Err(refusal(
+            "INSERT trigger's WHEN condition cannot reference OLD values",
+        ));
+    }
+    if names_new && plan.events.contains(&ast::TriggerEvent::Delete) {
+        return Err(refusal(
+            "DELETE trigger's WHEN condition cannot reference NEW values",
+        ));
+    }
+    Ok(())
 }
 
 /// `ALTER TRIGGER name ON table RENAME TO new_name`: rewrite the catalog row under the new name,

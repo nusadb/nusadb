@@ -2565,8 +2565,11 @@ Syntax: `CREATE [OR REPLACE] TRIGGER name {BEFORE | AFTER} {INSERT | UPDATE | DE
 table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The `WHEN` condition may not
 contain a subquery (`0A000`), and it is analyzed when the trigger is created, or replaced with `OR
 REPLACE`: a function it calls must exist (`42883`), found through the `search_path` of the session
-creating the trigger, and a column it reads must exist (`42703`). The trigger calls those functions
-whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
+creating the trigger, and a column it reads must exist (`42703`). It may name only the rows its
+trigger has: a trigger that fires on `INSERT` has no `OLD` row, one that fires on `DELETE` no `NEW`
+row, and a statement-level trigger has neither, so a condition naming one is refused (`42P17`); an
+`UPDATE` row trigger has both. A database an earlier release wrote keeps any trigger it holds with
+such a condition. The trigger calls the functions its condition names whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
 function resolves its own names through that statement's `search_path`. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body:

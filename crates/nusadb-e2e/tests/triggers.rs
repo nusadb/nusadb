@@ -293,6 +293,94 @@ fn a_when_guard_with_a_subquery_is_refused() {
     );
 }
 
+/// A `WHEN` condition names only the rows its trigger has: no `OLD` on a trigger that fires on
+/// `INSERT`, no `NEW` on one that fires on `DELETE`, and neither on a statement-level trigger.
+#[test]
+fn a_when_naming_a_row_its_trigger_never_has_is_refused() {
+    let engine = BtreeEngine::new();
+    setup(&engine);
+    for (trigger, refused) in [
+        ("BEFORE INSERT ON t FOR EACH ROW WHEN (old.val > 0)", true),
+        (
+            "AFTER INSERT ON t FOR EACH ROW WHEN (new.val > 0 AND old.id > 0)",
+            true,
+        ),
+        (
+            "BEFORE INSERT OR UPDATE ON t FOR EACH ROW WHEN (old.val > 0)",
+            true,
+        ),
+        (
+            "BEFORE INSERT ON t FOR EACH ROW WHEN (COALESCE(old.val, 0) = 0)",
+            true,
+        ),
+        ("BEFORE DELETE ON t FOR EACH ROW WHEN (new.val > 0)", true),
+        (
+            "BEFORE UPDATE OR DELETE ON t FOR EACH ROW WHEN (new.val > 0)",
+            true,
+        ),
+        (
+            "AFTER DELETE ON t FOR EACH ROW WHEN (CASE WHEN true THEN new.val END > 0)",
+            true,
+        ),
+        (
+            "AFTER INSERT ON t FOR EACH STATEMENT WHEN (new.val > 0)",
+            true,
+        ),
+        (
+            "AFTER UPDATE ON t FOR EACH STATEMENT WHEN (old.val > 0)",
+            true,
+        ),
+        ("BEFORE INSERT ON t FOR EACH ROW WHEN (new.val > 0)", false),
+        (
+            "BEFORE INSERT OR UPDATE ON t FOR EACH ROW WHEN (new.val > 0)",
+            false,
+        ),
+        ("AFTER DELETE ON t FOR EACH ROW WHEN (old.val > 0)", false),
+        (
+            "BEFORE UPDATE OR DELETE ON t FOR EACH ROW WHEN (old.val > 0)",
+            false,
+        ),
+        (
+            "AFTER UPDATE ON t FOR EACH ROW WHEN (old.val <> new.val)",
+            false,
+        ),
+        ("AFTER DELETE ON t FOR EACH STATEMENT WHEN (1 = 1)", false),
+    ] {
+        let sql = format!("CREATE TRIGGER g {trigger} INSERT INTO audit VALUES ('g', 1)");
+        match run_try(&engine, &sql) {
+            Err(e) if refused => assert_eq!(e.sqlstate(), "42P17", "{trigger}: {e}"),
+            Ok(_) if !refused => {
+                run(&engine, "DROP TRIGGER g ON t");
+            },
+            other => panic!("{trigger}: {other:?}"),
+        }
+    }
+    // A column that does not exist is reported first, as a missing function is.
+    let missing = run_try(
+        &engine,
+        "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (old.nosuch > 0) \
+         INSERT INTO audit VALUES ('g', 1)",
+    )
+    .expect_err("an unknown column");
+    assert_eq!(missing.sqlstate(), "42703", "{missing}");
+    // `OR REPLACE` to a condition the trigger can never evaluate leaves the trigger as it was.
+    run(
+        &engine,
+        "CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW WHEN (old.val <> new.val) \
+         INSERT INTO audit VALUES ('g', 1)",
+    );
+    let replaced = run_try(
+        &engine,
+        "CREATE OR REPLACE TRIGGER g AFTER INSERT ON t FOR EACH ROW WHEN (old.val > 0) \
+         INSERT INTO audit VALUES ('g', 2)",
+    )
+    .expect_err("OLD on INSERT");
+    assert_eq!(replaced.sqlstate(), "42P17", "{replaced}");
+    run(&engine, "INSERT INTO t VALUES (1, 1)");
+    run(&engine, "UPDATE t SET val = 2");
+    assert_eq!(audit(&engine), vec![("g".to_owned(), 1)]);
+}
+
 #[test]
 fn statement_level_trigger_fires_once_per_statement() {
     let engine = BtreeEngine::new();
