@@ -1592,9 +1592,10 @@ read, whoever reads it and under whatever `search_path`. A relation of the same 
 in another schema, by any role, is never read in its place, nor is a temporary table of the
 reader's; a relation dropped since is not found (`42P01`), even when another schema holds one of
 the name. A view over its creator's temporary table is bound to that table: other sessions are
-refused it. A SQL function the view calls resolves the names of its own body where it is called,
-through the reader's `search_path`, as a function body does in any statement; the arguments the
-view passes it are bound with the view. A view created by an earlier release resolves through its
+refused it. The body of a function the view calls, SQL or NusaScript, resolves its own names where
+it is called, through the reader's `search_path`, as it does when a statement calls the function
+directly; the arguments the view passes it are bound with the view.
+A view created by an earlier release resolves through its
 reader's `search_path` until it is replaced. `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` judge a
 view by the relations it reads: a view that reads the column holds the change up (`2BP01`, or is
 dropped with `DROP COLUMN ... CASCADE`), and a view that reads another table of the same name does
@@ -1630,6 +1631,9 @@ A function the body calls by its name alone is the one that `search_path` found 
 last `CREATE OR REPLACE`), at every `REFRESH` and in incremental maintenance alike, so a function of
 the name created later in a schema earlier on that path, or found first by the refreshing session's
 `search_path`, is never called in its place; the function cannot be dropped while the view calls it.
+The body of that function resolves its own names through the `search_path` of the session that
+refreshes the view, or that writes the table an incrementally maintained view is kept from, as it
+does when a statement calls the function directly.
 A table, view or materialized view that a materialized view reads, directly or through a view,
 cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
 later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
@@ -2245,12 +2249,23 @@ names every definition that calls the function. Drop or change what calls it fir
 whose `WHEN` names a function that does not exist, in a database an earlier release wrote, keeps
 working as it did (it fails while the function is missing); the server log names it once, as the
 database opens, and the functions its `WHEN` calls are recorded, and held, as soon as it analyzes,
-which is checked again whenever a function is created. The body of a
+which is checked again whenever a function is created. The same holds for a view, a materialized
+view or a policy in such a database that names a function that does not exist. The server logs that
+line at the `warn` level, which it prints when `RUST_LOG` enables it: the image sets
+`RUST_LOG=info`, and a server started without `RUST_LOG` prints errors only. The body of a
 function or procedure holds nothing: a routine's body is looked up when it runs. `DROP SCHEMA`
 refuses a schema that holds routines (`2BP01`) and `CASCADE` drops them with it, under the same
 rule (what the schema drops with them holds nothing). An unqualified `CREATE FUNCTION` / `CREATE
 PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no schema
 selected to create in).
+
+A function's body resolves its unqualified names when it runs, through the `search_path` of the
+session whose statement calls the function, and its temporary schema: the same names whether the
+statement calls the function directly or through a view, a materialized view, a policy or a
+trigger's `WHEN`, for a SQL body and for the statements of a NusaScript body, and through every
+function it calls in turn. A name the body qualifies (`app.helper(v)`) is the same in every
+session. The statements of a procedure, a trigger function or a `DO` block resolve an unqualified
+name in the session's temporary schema and then in the default schema, whatever the `search_path`.
 
 A stored definition keeps calling the function it resolved when it was made: a later `search_path`
 (another role's schema put in front, say), or a function of the name made since in a schema ahead
@@ -2258,7 +2273,10 @@ of it, does not change which function it calls. That holds for a view and a poli
 read, a trigger's `WHEN` as the trigger fires, and a materialized view's body at every `REFRESH`
 and as it is kept up to date incrementally: a function the text calls by its name alone is the one
 the `search_path` of the session making it found. In a definition an earlier release made, a
-function called by its name alone is the default schema's. A call in a stored definition needs `EXECUTE` on
+function called by its name alone is the default schema's. These are the definition's own calls:
+the body of a function it calls resolves its names through the `search_path` of the session
+reading, writing or refreshing, as when a statement calls the function directly.
+A call in a stored definition needs `EXECUTE` on
 the function for the role whose statement reads the definition (the reader of a view or of a table
 with a policy, the writer a trigger fires for, the owner refreshing a materialized view) and no
 `USAGE` on the function's schema, which only a call a statement writes needs, to look the name up.
@@ -2548,7 +2566,8 @@ table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The `WHEN` condit
 contain a subquery (`0A000`), and it is analyzed when the trigger is created, or replaced with `OR
 REPLACE`: a function it calls must exist (`42883`), found through the `search_path` of the session
 creating the trigger, and a column it reads must exist (`42703`). The trigger calls those functions
-whenever it fires, whatever the `search_path` of the statement that fires it. The action is one `INSERT`,
+whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
+function resolves its own names through that statement's `search_path`. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body:
 
@@ -3012,10 +3031,12 @@ column`, `check constraint`, `index` or `domain`; a definition of a table has th
 and name in `relation` and its own name (a column's, for a default) in `name`, a view its key in
 `name`; `routine_kind` is `function`, and `routine_schema` and `routine_name` name the function,
 `routine_args` its parameter types, and `source` a digest of the text the row was recorded from. A
-definition whose text does not analyze (a trigger's `WHEN`, in a database an earlier release wrote,
-that names a function that does not exist) also has a row whose `routine_kind` is `unresolved` and
-which names no routine; it is analyzed again as the database opens, when its table changes and
-whenever a function is created. A database an earlier release wrote
+definition whose text does not analyze when its calls are recorded also has a row whose
+`routine_kind` is `unresolved` and which names no routine. A definition is analyzed when it is made,
+so such a row belongs to a definition in a database an earlier release wrote: a view, a materialized
+view, a policy or a trigger's `WHEN` that names a function or a relation that does not exist. It is
+analyzed again as the database opens, when its table changes and whenever a function is created.
+A database an earlier release wrote
 has its definitions recorded as it opens. `nusadb_rls` holds one row for each table whose row-level security is
 enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
 dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
