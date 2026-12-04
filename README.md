@@ -66,9 +66,13 @@ Prebuilt server images are published to Docker Hub as
 [`nusadb/nusadb`](https://hub.docker.com/r/nusadb/nusadb) for linux/amd64 and linux/arm64. The
 release workflow builds them from this repository's [`Dockerfile`](Dockerfile) when a version is
 tagged, and publishes them only after each architecture passed a smoke test, both before and
-after it was pushed. Use `latest` to track the current release, `0.1` to follow the stable releases
-of a series, or pin a version tag such as `0.1.0` for a reproducible deployment. To
-build the same image yourself, run `docker build -t nusadb:local .` from the repository root.
+after it was pushed. Every release is tagged with its version: a pre-release (`X.Y.Z-beta.N`) also
+with `latest`, and a stable release (`X.Y.Z`) also with `X.Y` and `latest`. Those two only move
+forward: a release does not take `latest` when a newer version is already tagged, nor `X.Y` when
+a newer stable release of that series is, and there is no `X.Y` tag before the series' first
+stable release. Use `latest` to track the newest release, or pin a version tag (`0.1.0-beta.19`,
+for example) for a reproducible deployment. To build the same image yourself, run
+`docker build -t nusadb:local .` from the repository root.
 
 ```bash
 # Start the server; the volume keeps the database across container restarts
