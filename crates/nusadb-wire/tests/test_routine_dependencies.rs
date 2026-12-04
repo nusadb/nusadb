@@ -831,3 +831,33 @@ async fn create_trigger_refuses_a_when_that_does_not_analyze() {
     .await;
     refused(&mut su, "DROP FUNCTION hw2", "2BP01").await;
 }
+
+#[tokio::test]
+async fn a_trigger_keeps_the_functions_of_its_when_across_renames() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA app",
+            "CREATE FUNCTION app.k2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE FUNCTION skip() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RETURN NULL; END $$",
+            "CREATE TABLE tk (v INT)",
+            "SET search_path = app, public",
+            "CREATE TRIGGER tg BEFORE INSERT ON tk FOR EACH ROW WHEN (k2(NEW.v) < 0) \
+             EXECUTE FUNCTION skip()",
+            "RESET search_path",
+            "ALTER TABLE tk RENAME TO tk2",
+            "ALTER TRIGGER tg ON tk2 RENAME TO tg2",
+            // A function of the name in the default schema, which the reset search path finds.
+            "CREATE FUNCTION k2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT -1'",
+            "INSERT INTO tk2 VALUES (1)",
+            "INSERT INTO tk2 VALUES (-1)",
+        ],
+    )
+    .await;
+    rows(&mut su, "SELECT v FROM tk2", &["1"]).await;
+    let message = refused(&mut su, "DROP FUNCTION app.k2", "2BP01").await;
+    assert!(message.contains("trigger tg2 on table tk2"), "{message}");
+    all(&mut su, &["DROP FUNCTION k2"]).await;
+}
