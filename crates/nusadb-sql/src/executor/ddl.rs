@@ -3918,6 +3918,8 @@ pub(super) fn run_alter_table(
                 super::set_table_rls(engine, txn, &schema, &name, true)?;
             }
             super::trigger::rename_triggers_for_table(engine, txn, &schema, &old, &name)?;
+            // What its definitions call is recorded under its new name, as it was resolved.
+            super::routine_deps::rename_table(engine, txn, &schema, &old, &name)?;
             // Column defaults (DEFAULT / SERIAL / IDENTITY / GENERATED) and the enum and composite
             // type tags of columns, both filed under the table's name.
             super::coldefault::rename_defaults_for_table(

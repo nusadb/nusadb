@@ -15,11 +15,18 @@
 //! whose definition is gone (dropped by a statement that does not tidy the catalog, or by an
 //! earlier release) holds nothing and is removed then.
 //!
-//! A function a materialized view's body calls by its name alone is the one the view's creation
-//! resolved: as the view is refreshed or kept up to date, it calls the functions recorded for it
-//! under the names it called them by, whatever the search path then. A name the record does not
-//! hold means the default schema's function, the only kind a definition an earlier release made
-//! could call.
+//! A function a definition calls by its name alone is the one its creation resolved: a
+//! materialized view's body as it is refreshed or kept up to date, and a trigger's `WHEN` as it
+//! fires, call the functions recorded for them under the names they were called by, whatever the
+//! search path then. A name the record does not hold means the default schema's function, the only
+//! kind a definition an earlier release made could call. `CREATE TRIGGER` refuses a `WHEN` that
+//! does not analyze, so every call a `WHEN` makes is recorded.
+//!
+//! A trigger's `WHEN` in a database an earlier release wrote may name a function that does not
+//! exist. Its text does not analyze, so what it calls cannot all be told: what the analysis found
+//! is recorded, with a row naming no routine ([`UNRESOLVED`]) that marks the definition. It keeps
+//! working as before, is analyzed again as the database opens, as its table changes and as any
+//! function is created, and the function it names is recorded once it exists.
 //!
 //! The routine bodies of functions and procedures are text the engine looks names up in when they
 //! run, wherever they are called from, so no fixed routine can be recorded for them: they hold
@@ -55,6 +62,13 @@ const COLUMNS: [&str; 9] = [
 
 /// Nine text columns.
 const ROW_SCHEMA: [ColumnType; 9] = [ColumnType::Text; 9];
+
+/// The `routine_kind` of a row naming a function.
+const FUNCTION: &str = "function";
+
+/// The `routine_kind` of the row that marks a definition whose text does not analyze now: it names
+/// no routine (see the module documentation).
+const UNRESOLVED: &str = "unresolved";
 
 /// What kind of definition depends on a routine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -176,9 +190,17 @@ impl Dependent {
 struct Row {
     tid: Tid,
     dependent: Dependent,
+    routine_kind: String,
     routine_schema: String,
     routine_name: String,
     source: String,
+}
+
+impl Row {
+    /// Whether the row marks an unresolved definition rather than naming a routine.
+    fn marks_unresolved(&self) -> bool {
+        self.routine_kind == UNRESOLVED
+    }
 }
 
 /// The catalog's id, if it exists.
@@ -223,6 +245,8 @@ enum Select<'a> {
     Dependents(&'a dyn Fn(&Dependent) -> bool),
     /// The rows naming the function `.1` of schema `.0`.
     Calling(&'a str, &'a str),
+    /// The rows that mark an unresolved definition.
+    Unresolved,
 }
 
 /// The rows of the catalog [`Select`] takes.
@@ -262,6 +286,12 @@ fn rows_where(
                 };
                 text(cols.first()) == schema && text(cols.get(1)) == name
             },
+            Select::Unresolved => {
+                let Ok(cols) = row::decode_projected(&bytes, &ROW_SCHEMA, &[4]) else {
+                    continue;
+                };
+                text(cols.first()) == UNRESOLVED
+            },
         };
         if !wanted {
             continue;
@@ -281,7 +311,7 @@ fn rows_where(
             schema,
             relation,
             name,
-            _routine_kind,
+            routine_kind,
             routine_schema,
             routine_name,
             _args,
@@ -296,6 +326,7 @@ fn rows_where(
         out.push(Row {
             tid,
             dependent: Dependent::on(kind, schema, relation, name),
+            routine_kind: (*routine_kind).to_owned(),
             routine_schema: (*routine_schema).to_owned(),
             routine_name: (*routine_name).to_owned(),
             source: (*source).to_owned(),
@@ -343,6 +374,9 @@ enum Text {
         table: Option<TableSchema>,
         when: Option<String>,
         action: String,
+        /// How the `WHEN` finds its functions: `None` for a trigger being made, through the search
+        /// path of the session making it; else under these names, as it is read when it fires.
+        names: Option<crate::analyzer::NameBindings>,
     },
     Default {
         sql: String,
@@ -382,9 +416,11 @@ impl Text {
                     .map_or_else(String::new, crate::analyzer::NameBindings::encode),
                 if names.is_some() { "1" } else { "0" },
             ]),
-            Self::Trigger { when, action, .. } => {
-                digest(&[when.as_deref().unwrap_or_default(), action])
-            },
+            Self::Trigger { when, action, .. } => digest(&[
+                when.as_deref().unwrap_or_default(),
+                action,
+                TRIGGER_RECORD_FORM,
+            ]),
             Self::Default { sql } => digest(&[sql]),
             Self::TableExprs { exprs, .. } => {
                 let parts: Vec<&str> = exprs.iter().map(String::as_str).collect();
@@ -398,11 +434,31 @@ impl Text {
         }
     }
 
-    /// Read the functions a materialized view's body calls by name alone under `names`, as it is
-    /// read where it is used.
+    /// The digest the rows of a definition whose text does not analyze carry: what they hold was
+    /// found in this text, and is not all it calls.
+    fn unresolved_source(&self) -> String {
+        digest(&[&self.source(), UNRESOLVED])
+    }
+
+    /// The digest rows read from this same text carried before [`TRIGGER_RECORD_FORM`] was part of
+    /// a trigger's, if it differs: the text is read again once, its functions bound as those rows
+    /// bind them.
+    fn earlier_source(&self) -> Option<String> {
+        match self {
+            Self::Trigger { when, action, .. } => {
+                Some(digest(&[when.as_deref().unwrap_or_default(), action]))
+            },
+            _ => None,
+        }
+    }
+
+    /// Read the functions a materialized view's body or a trigger's `WHEN` calls by name alone
+    /// under `names`, as they are read where they are used.
     fn reread_under(&mut self, names: crate::analyzer::NameBindings) {
-        if let Self::Matview { names: read, .. } = self {
-            *read = names;
+        match self {
+            Self::Matview { names: read, .. } => *read = names,
+            Self::Trigger { names: read, .. } => *read = Some(names),
+            _ => {},
         }
     }
 
@@ -529,6 +585,7 @@ impl Text {
                 table,
                 when,
                 action,
+                names,
             } => {
                 let mut all = Vec::new();
                 if let Some(key) = trigger::execute_function_target(action)
@@ -544,7 +601,8 @@ impl Text {
                     });
                 }
                 if let (Some(when), Some(table)) = (when, table) {
-                    let (outcome, calls) = trigger::when_calls(when, table, engine, txn);
+                    let (outcome, calls) =
+                        trigger::when_calls(when, table, names.as_ref(), engine, txn);
                     merge(&mut all, calls);
                     return (outcome, all);
                 }
@@ -603,16 +661,22 @@ fn merge(all: &mut Vec<RoutineCall>, more: Vec<RoutineCall>) {
     }
 }
 
+/// What a trigger's digest is computed with beyond its text: the rows of a trigger recorded under a
+/// digest without it are read again once, so that its `WHEN` is recorded in full.
+const TRIGGER_RECORD_FORM: &str = "when analyzed";
+
 /// Replace what is recorded for `dependent` (rows `existing` holds for it, in the catalog's order)
 /// with one row per function `calls` names, the ones it calls by name alone first, so that the
-/// first row of a name is the function the name means ([`recorded_names`]). Each function is held
-/// until `txn` ends ([`hold`]). Whether anything changed.
+/// first row of a name is the function the name means ([`recorded_names`]); and, for a definition
+/// whose text did not analyze (`unresolved`), the row that marks it. Each function is held until
+/// `txn` ends ([`hold`]). Whether anything changed.
 fn write(
     engine: &dyn StorageEngine,
     txn: TxnId,
     dependent: &Dependent,
     source: &str,
     calls: &[RoutineCall],
+    unresolved: bool,
     existing: &[&Row],
 ) -> Result<bool, Error> {
     let calls: Vec<&RoutineCall> = calls
@@ -620,12 +684,21 @@ fn write(
         .filter(|call| call.by_name)
         .chain(calls.iter().filter(|call| !call.by_name))
         .collect();
-    let unchanged = existing.len() == calls.len()
-        && existing.iter().zip(&calls).all(|(row, call)| {
-            row.source == source
-                && row.routine_schema == call.schema
-                && row.routine_name == call.name
-        });
+    let wanted: Vec<(&str, &str, &str)> = calls
+        .iter()
+        .map(|call| (FUNCTION, call.schema.as_str(), call.name.as_str()))
+        .chain(unresolved.then_some((UNRESOLVED, "", "")))
+        .collect();
+    let unchanged = existing.len() == wanted.len()
+        && existing
+            .iter()
+            .zip(&wanted)
+            .all(|(row, &(kind, schema, name))| {
+                row.source == source
+                    && row.routine_kind == kind
+                    && row.routine_schema == schema
+                    && row.routine_name == name
+            });
     for call in &calls {
         hold(engine, txn, &call.schema, &call.name)?;
     }
@@ -637,25 +710,31 @@ fn write(
             engine.delete(txn, id, row.tid)?;
         }
     }
-    if calls.is_empty() {
+    if wanted.is_empty() {
         return Ok(true);
     }
     let id = ensure(engine, txn)?;
-    for call in calls {
-        let types: Vec<ColumnType> = call.param_types.iter().flatten().copied().collect();
-        let args = if types.len() == call.param_types.len() {
-            super::function::encode_param_types(&types)
-        } else {
-            String::new()
-        };
+    let rows = calls
+        .iter()
+        .map(|call| {
+            let types: Vec<ColumnType> = call.param_types.iter().flatten().copied().collect();
+            let args = if types.len() == call.param_types.len() {
+                super::function::encode_param_types(&types)
+            } else {
+                String::new()
+            };
+            (FUNCTION, call.schema.as_str(), call.name.as_str(), args)
+        })
+        .chain(unresolved.then(|| (UNRESOLVED, "", "", String::new())));
+    for (routine_kind, routine_schema, routine_name, args) in rows {
         let values = [
             dependent.kind.as_str(),
             &dependent.schema,
             &dependent.relation,
             &dependent.name,
-            "function",
-            &call.schema,
-            &call.name,
+            routine_kind,
+            routine_schema,
+            routine_name,
             &args,
             source,
         ]
@@ -719,19 +798,24 @@ fn record(
 enum Reread {
     /// Its rows were recorded from its text: nothing was read.
     Current,
-    /// Its text was analyzed (`outcome`) and what the analysis found recorded; whether the rows
-    /// changed.
-    Recorded {
-        outcome: Result<(), Error>,
+    /// Its text was analyzed and recorded; whether the rows changed.
+    Recorded(bool),
+    /// Its text does not analyze: what was found is recorded with the row that marks it.
+    Unresolved {
+        /// Whether the rows changed.
         changed: bool,
+        /// Whether it was not marked before.
+        first: bool,
+        /// Why it does not analyze.
+        why: Error,
     },
 }
 
 /// Bring what is recorded for `dependent` (its rows `existing`) in line with its `text`. Rows
-/// recorded from this text stay. Otherwise the text is analyzed again, a function its body calls by
-/// name alone read as where it is used: in the schema the rows recorded from this same text bind
-/// the name to, else as the default schema's function, the only kind a definition an earlier
-/// release made could call.
+/// recorded from this text stay. Otherwise the text is analyzed again, a function it calls by name
+/// alone read as where it is used: in the schema the rows recorded from this same text bind the
+/// name to (rows of a definition that does not analyze, or of an earlier build), else as the
+/// default schema's function, the only kind a definition an earlier release made could call.
 fn reread(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -743,16 +827,33 @@ fn reread(
     if !existing.is_empty() && existing.iter().all(|row| row.source == source) {
         return Ok(Reread::Current);
     }
+    let unresolved = text.unresolved_source();
+    let earlier = text.earlier_source();
     let mut names = crate::analyzer::NameBindings::default();
     for row in existing {
-        if row.source == source {
+        let same_text = row.source == source
+            || row.source == unresolved
+            || earlier.as_deref() == Some(row.source.as_str());
+        if same_text && !row.marks_unresolved() {
             names.bind_function(&row.routine_name, &row.routine_schema);
         }
     }
     text.reread_under(names);
     let (outcome, calls) = text.calls(engine, txn);
-    let changed = write(engine, txn, dependent, &source, &calls, existing)?;
-    Ok(Reread::Recorded { outcome, changed })
+    match outcome {
+        Ok(()) => Ok(Reread::Recorded(write(
+            engine, txn, dependent, &source, &calls, false, existing,
+        )?)),
+        Err(why) => {
+            let first = !existing.iter().any(|row| row.source == unresolved);
+            let changed = write(engine, txn, dependent, &unresolved, &calls, true, existing)?;
+            Ok(Reread::Unresolved {
+                changed,
+                first,
+                why,
+            })
+        },
+    }
 }
 
 /// Record what the materialized view `name`, which the running statement made, calls: its body
@@ -771,10 +872,79 @@ pub(super) fn record_made_matview(
         return Ok(());
     };
     text.reread_under(functions.clone());
-    let (_, calls) = text.calls(engine, txn);
+    let (outcome, calls) = text.calls(engine, txn);
+    let (source, unresolved) = match outcome {
+        Ok(()) => (text.source(), false),
+        Err(_) => (text.unresolved_source(), true),
+    };
     let rows = rows_where(engine, txn, Select::Dependents(&|d| *d == dependent))?;
     let existing: Vec<&Row> = rows.iter().collect();
-    write(engine, txn, &dependent, &text.source(), &calls, &existing).map(drop)
+    write(
+        engine, txn, &dependent, &source, &calls, unresolved, &existing,
+    )
+    .map(drop)
+}
+
+/// A trigger the running statement makes, analyzed before it is stored ([`make_trigger`]).
+pub(super) struct MadeTrigger {
+    dependent: Dependent,
+    source: String,
+    calls: Vec<RoutineCall>,
+}
+
+/// Analyze the trigger `name` the running statement makes on the relation `relation` of `schema`:
+/// its `WHEN` condition, the functions it calls found through the search path of the session
+/// making it, as the reference does, and the function it runs (`action`, resolved).
+///
+/// # Errors
+/// What analyzing the `WHEN` condition raises (`42883` for a function that does not exist): the
+/// trigger is not made. Storage errors.
+pub(super) fn make_trigger(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    relation: &str,
+    name: &str,
+    when: Option<&str>,
+    action: &str,
+) -> Result<MadeTrigger, Error> {
+    let text = Text::Trigger {
+        table: engine.lookup_table_as_of_in(txn, schema, relation)?,
+        when: when.map(str::to_owned),
+        action: action.to_owned(),
+        names: None,
+    };
+    // Analyzed whatever it holds, as a condition naming no function can still fail to analyze.
+    let (outcome, calls) = session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+        text.calls_as_superuser(engine, txn)
+    });
+    outcome?;
+    Ok(MadeTrigger {
+        dependent: Dependent::on(Kind::Trigger, schema, relation, name),
+        source: text.source(),
+        calls,
+    })
+}
+
+impl MadeTrigger {
+    /// Record what the trigger calls, once its row is stored.
+    ///
+    /// # Errors
+    /// `40001` when a function it calls is being dropped by another transaction; storage errors.
+    pub(super) fn record(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+        let rows = rows_where(engine, txn, Select::Dependents(&|d| *d == self.dependent))?;
+        let existing: Vec<&Row> = rows.iter().collect();
+        write(
+            engine,
+            txn,
+            &self.dependent,
+            &self.source,
+            &self.calls,
+            false,
+            &existing,
+        )
+        .map(drop)
+    }
 }
 
 /// Record for the place each definition `rename` maps it to what was recorded for it: a
@@ -817,6 +987,42 @@ fn move_rows(
         engine.update(txn, id, tid, &bytes)?;
     }
     Ok(())
+}
+
+/// The table `old` of `schema` is renamed to `new`: what its definitions call is recorded under
+/// the new name.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    move_rows(engine, txn, |d| {
+        (d.kind.on_table() && d.schema == schema && d.relation == old)
+            .then(|| Dependent::on(d.kind, schema, new, &d.name))
+    })
+}
+
+/// The trigger `old` on the relation `table` of `schema` is renamed to `new`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_trigger(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    move_rows(engine, txn, |d| {
+        (d.kind == Kind::Trigger && d.schema == schema && d.relation == table && d.name == old)
+            .then(|| Dependent::on(Kind::Trigger, schema, table, new))
+    })
 }
 
 /// The materialized view `old` is renamed to `new`.
@@ -992,6 +1198,7 @@ fn trigger_texts(
                     table: table.cloned(),
                     when: trigger.when.clone(),
                     action: trigger.action.clone(),
+                    names: Some(crate::analyzer::NameBindings::default()),
                 },
             )
         })
@@ -1040,6 +1247,7 @@ fn one_text(
                 table,
                 when: trigger.when,
                 action: trigger.action,
+                names: Some(crate::analyzer::NameBindings::default()),
             }
         },
         Kind::Index => {
@@ -1132,8 +1340,8 @@ fn domain_text(
 // --- After a statement --------------------------------------------------------------------------
 
 /// What a statement leaves to record: the definitions of a table, a view, a materialized view or a
-/// domain it made, replaced, renamed or dropped. A materialized view the statement makes is
-/// recorded as it is made, with what its creation resolved.
+/// domain it made, replaced, renamed or dropped. A materialized view or a trigger the statement
+/// makes is recorded as it is made, with what its creation resolved.
 #[derive(Debug, Clone)]
 pub(super) enum Touched {
     /// Every definition of a table.
@@ -1146,6 +1354,8 @@ pub(super) enum Touched {
     View(String),
     Matview(String),
     Domain(String),
+    /// Every definition whose text did not analyze: a function was made, which it may name.
+    Unresolved,
 }
 
 /// What `plan` touches, read before it runs.
@@ -1166,7 +1376,6 @@ pub(super) fn touched_by(
         PhysicalPlan::DropTable(p) => vec![table(&p.schema, &p.table)],
         PhysicalPlan::CreatePolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
         PhysicalPlan::DropPolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
-        PhysicalPlan::CreateTrigger(p) => vec![one(Kind::Trigger, &p.schema, &p.table, &p.name)],
         PhysicalPlan::DropTrigger(p) => vec![one(Kind::Trigger, &p.schema, &p.table, &p.name)],
         PhysicalPlan::AlterTrigger(p) => vec![
             one(Kind::Trigger, &p.schema, &p.table, &p.name),
@@ -1184,6 +1393,7 @@ pub(super) fn touched_by(
             Touched::View(p.name.clone()),
             Touched::Matview(p.name.clone()),
         ],
+        PhysicalPlan::CreateFunction(_) => vec![Touched::Unresolved],
         PhysicalPlan::CreateDomain(p) => vec![Touched::Domain(p.name.clone())],
         PhysicalPlan::DropDomain(p) => vec![Touched::Domain(p.name.clone())],
         _ => Vec::new(),
@@ -1310,9 +1520,35 @@ pub(super) fn after_statement(
                     d.kind == Kind::Domain && d.name == *name
                 })?;
             },
+            Touched::Unresolved => {
+                let mut marked: Vec<Dependent> = rows_where(engine, txn, Select::Unresolved)?
+                    .into_iter()
+                    .map(|row| row.dependent)
+                    .collect();
+                marked.sort();
+                marked.dedup();
+                for dependent in marked {
+                    let texts = text_of(engine, txn, &dependent)?.into_iter().collect();
+                    record(engine, txn, texts, |d| *d == dependent)?;
+                }
+            },
         }
     }
     Ok(())
+}
+
+/// The text of `dependent`, if it exists.
+fn text_of(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dependent: &Dependent,
+) -> Result<Option<(Dependent, Text)>, Error> {
+    match dependent.kind {
+        Kind::View => view_text(engine, txn, &dependent.name),
+        Kind::MaterializedView => matview_text(engine, txn, &dependent.name),
+        Kind::Domain => domain_text(engine, txn, &dependent.name),
+        _ => one_text(engine, txn, dependent),
+    }
 }
 
 /// Record the definitions of the table `name` of `schema` as they stand, and nothing for it if it
@@ -1430,7 +1666,9 @@ pub(super) fn recorded_names(
     let mut names = crate::analyzer::NameBindings::default();
     let want = Dependent::on(kind, schema, relation, name);
     for row in rows_where(engine, txn, Select::Dependents(&|d| *d == want))? {
-        names.bind_function(&row.routine_name, &row.routine_schema);
+        if !row.marks_unresolved() {
+            names.bind_function(&row.routine_name, &row.routine_schema);
+        }
     }
     Ok(names)
 }
@@ -1446,8 +1684,10 @@ pub struct SyncedDependencies {
     /// Definitions recorded that are gone (an earlier release dropped them): their rows were
     /// removed.
     pub forgotten: usize,
-    /// Definitions whose text could not be analyzed (it reads something that is gone), each with
-    /// why; what the analysis found before it failed is recorded.
+    /// Definitions whose text was found not to analyze (it names a function or reads something
+    /// that is gone), each with why; what the analysis found before it failed is recorded, with
+    /// the row that marks the definition. A definition marked so as the database opened before is
+    /// not listed again.
     pub unanalyzed: Vec<(String, String)>,
 }
 
@@ -1530,17 +1770,21 @@ fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies,
     let mut seen = Vec::with_capacity(texts.len());
     for (dependent, text) in texts {
         let existing = by_dependent.get(&dependent).cloned().unwrap_or_default();
-        if let Reread::Recorded { outcome, changed } =
-            reread(engine, txn, &dependent, text, &existing)?
-        {
-            if let Err(e) = outcome {
-                synced
-                    .unanalyzed
-                    .push((dependent.describe(), e.to_string()));
-            }
-            if changed {
-                synced.recorded += 1;
-            }
+        match reread(engine, txn, &dependent, text, &existing)? {
+            Reread::Current | Reread::Recorded(false) => {},
+            Reread::Recorded(true) => synced.recorded += 1,
+            Reread::Unresolved {
+                changed,
+                first,
+                why,
+            } => {
+                synced.recorded += usize::from(changed);
+                if first {
+                    synced
+                        .unanalyzed
+                        .push((dependent.describe(), why.to_string()));
+                }
+            },
         }
         seen.push(dependent);
     }

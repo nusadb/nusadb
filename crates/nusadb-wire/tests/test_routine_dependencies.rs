@@ -755,3 +755,78 @@ async fn a_materialized_view_calling_one_name_with_and_without_its_schema_keeps_
     rows(&mut su, "SELECT a, b FROM mvd", &["101|202"]).await;
     rows(&mut su, "SELECT a, b FROM mvf", &["201|102"]).await;
 }
+
+#[tokio::test]
+async fn create_trigger_refuses_a_when_that_does_not_analyze() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RETURN NEW; END $$",
+            "CREATE FUNCTION hw2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE TABLE tl (v INT)",
+        ],
+    )
+    .await;
+    // A function the condition calls must exist, whichever of its calls names a missing one.
+    for when in [
+        "wlate(NEW.v) > 0",
+        "gate2(NEW.v) > 0 OR hw2(NEW.v) > 0",
+        "hw2(NEW.v) > 0 OR gate2(NEW.v) > 0",
+        "nosch.f(NEW.v) > 0",
+    ] {
+        refused(
+            &mut su,
+            &format!(
+                "CREATE TRIGGER tg BEFORE INSERT ON tl FOR EACH ROW WHEN ({when}) \
+                 EXECUTE FUNCTION tf()"
+            ),
+            "42883",
+        )
+        .await;
+    }
+    // A column the condition reads must exist.
+    refused(
+        &mut su,
+        "CREATE TRIGGER tg BEFORE INSERT ON tl FOR EACH ROW WHEN (NEW.nosuch > 0) \
+         EXECUTE FUNCTION tf()",
+        "42703",
+    )
+    .await;
+    // Made once its functions exist, the trigger holds every one of them.
+    all(
+        &mut su,
+        &[
+            "CREATE FUNCTION wlate(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE FUNCTION gate2(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 0'",
+            "CREATE TRIGGER tg BEFORE INSERT ON tl FOR EACH ROW \
+             WHEN (wlate(NEW.v) > 0 AND (gate2(NEW.v) > 0 OR hw2(NEW.v) > 0)) \
+             EXECUTE FUNCTION tf()",
+            "INSERT INTO tl VALUES (1)",
+        ],
+    )
+    .await;
+    for function in ["wlate", "gate2", "hw2", "tf"] {
+        let message = refused(&mut su, &format!("DROP FUNCTION {function}"), "2BP01").await;
+        assert!(
+            message.contains("trigger tg on table tl"),
+            "{function}: {message}"
+        );
+    }
+    // Replacing it with a condition that does not analyze is refused, and the trigger stays.
+    refused(
+        &mut su,
+        "CREATE OR REPLACE TRIGGER tg BEFORE INSERT ON tl FOR EACH ROW \
+         WHEN (gone(NEW.v) > 0) EXECUTE FUNCTION tf()",
+        "42883",
+    )
+    .await;
+    rows(
+        &mut su,
+        "SELECT name, \"when\" FROM nusadb_triggers",
+        &["tg|wlate(NEW.v) > 0 AND (gate2(NEW.v) > 0 OR hw2(NEW.v) > 0)"],
+    )
+    .await;
+    refused(&mut su, "DROP FUNCTION hw2", "2BP01").await;
+}

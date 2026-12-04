@@ -167,6 +167,17 @@ pub(super) fn run_create_trigger(
     } else {
         plan.action.clone()
     };
+    // The `WHEN` condition must analyze, as the reference requires: a function it calls is found
+    // now, through the search path of the session making the trigger, and recorded.
+    let made = super::routine_deps::make_trigger(
+        engine,
+        txn,
+        &plan.schema,
+        &plan.table,
+        &plan.name,
+        plan.when.as_deref(),
+        &action,
+    )?;
     let cat = ensure_trigger_catalog(engine, txn)?;
     delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
     let events = plan
@@ -187,6 +198,7 @@ pub(super) fn run_create_trigger(
         ast::Value::Text(plan.schema.clone()),
     ];
     engine.insert(txn, cat, &row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?)?;
+    made.record(engine, txn)?;
     Ok(ExecutionResult::TriggerCreated)
 }
 
@@ -242,6 +254,14 @@ pub(super) fn run_alter_trigger(
         });
     }
     super::comment::rename_trigger(
+        engine,
+        txn,
+        &plan.schema,
+        &plan.table,
+        &plan.name,
+        &plan.new_name,
+    )?;
+    super::routine_deps::rename_trigger(
         engine,
         txn,
         &plan.schema,
@@ -449,10 +469,15 @@ pub(super) fn all_triggers(
 }
 
 /// The functions the `WHEN` condition `when` of a trigger on `table` calls, analyzed as it is
-/// evaluated when the trigger fires, with `NEW` and `OLD` read as rows of nulls.
+/// evaluated when the trigger fires, with `NEW` and `OLD` read as rows of nulls. A function called
+/// by name alone is found through the search path of the session making the trigger (`names`
+/// `None`), as the reference resolves a `WHEN` when the trigger is made, or (a trigger read again)
+/// in the schema `names` binds it to, else the default schema, as it is found when the trigger
+/// fires.
 pub(super) fn when_calls(
     when: &str,
     table: &TableSchema,
+    names: Option<&crate::analyzer::NameBindings>,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> (Result<(), Error>, Vec<crate::analyzer::RoutineCall>) {
@@ -467,14 +492,22 @@ pub(super) fn when_calls(
         let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
         substitute_row_refs(&mut stmt, &refs)?;
         crate::analyzer::reading_stored_text(true, || {
-            // Found through the search path of the session making the trigger (the default one as
-            // a database opens), as the reference resolves a WHEN when the trigger is made.
-            let catalog = ExecCatalog::for_stored_definition(
-                engine,
-                txn,
-                crate::BOOTSTRAP_SUPERUSER.to_owned(),
-                super::function::session_routine_path(),
-            );
+            let superuser = crate::BOOTSTRAP_SUPERUSER.to_owned();
+            let catalog = match names {
+                None => ExecCatalog::for_stored_definition(
+                    engine,
+                    txn,
+                    superuser,
+                    super::function::session_routine_path(),
+                ),
+                Some(names) => ExecCatalog::for_stored_definition(
+                    engine,
+                    txn,
+                    superuser,
+                    vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+                )
+                .binding(names.clone()),
+            };
             crate::analyze(stmt, &catalog).map(drop)
         })
     })

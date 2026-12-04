@@ -79,7 +79,7 @@ async fn opening_records_what_an_earlier_release_left_unrecorded() {
     }
     let made = record(root).await;
     assert_eq!(made.len(), 9, "{made:?}");
-    // What an earlier release leaves holds nothing until the database opens again.
+    // A definition with no record holds nothing until the database opens again.
     forget_the_record(&*db.engine);
     ok(root, "BEGIN").await;
     ok(root, "DROP FUNCTION tf").await;
@@ -135,6 +135,110 @@ async fn opening_forgets_what_an_earlier_release_dropped_and_rereads_what_it_cha
     ok(root, "DROP FUNCTION f").await;
     ok(root, "ROLLBACK").await;
     refused(root, "DROP FUNCTION g", "2BP01").await;
+}
+
+/// What a definition is recorded as calling, as `routine_kind|routine_schema|routine_name` rows
+/// sorted.
+async fn calls_of(conn: &mut wire_session::Conn, name: &str) -> Vec<String> {
+    let mut rows: Vec<String> = ok(
+        conn,
+        &format!(
+            "SELECT routine_kind, routine_schema, routine_name FROM {CATALOG} \
+             WHERE name = '{name}'"
+        ),
+    )
+    .await
+    .into_iter()
+    .map(|row| {
+        row.into_iter()
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>()
+            .join("|")
+    })
+    .collect();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn a_when_naming_a_missing_function_keeps_working_and_is_recorded_once_the_function_exists() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE FUNCTION wlate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE FUNCTION gate2(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT 0'",
+        "CREATE FUNCTION hw2(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+        "CREATE TABLE tl (v INT)",
+        "CREATE TABLE t2 (v INT)",
+        "CREATE TRIGGER tgl BEFORE INSERT ON tl FOR EACH ROW WHEN (wlate(NEW.v) > 0) \
+         EXECUTE FUNCTION tf()",
+        "CREATE TRIGGER tg2 BEFORE INSERT ON t2 FOR EACH ROW \
+         WHEN (gate2(NEW.v) > 0 OR hw2(NEW.v) > 0) EXECUTE FUNCTION tf()",
+    ] {
+        ok(root, sql).await;
+    }
+    // A database with no record whose triggers name functions that do not exist.
+    forget_the_record(&*db.engine);
+    ok(root, "DROP FUNCTION wlate").await;
+    ok(root, "DROP FUNCTION gate2").await;
+    let synced = nusadb_sql::sync_routine_dependencies(&*db.engine).unwrap();
+    let mut unanalyzed: Vec<&str> = synced
+        .unanalyzed
+        .iter()
+        .map(|(definition, _)| definition.as_str())
+        .collect();
+    unanalyzed.sort_unstable();
+    assert_eq!(
+        unanalyzed,
+        ["trigger tg2 on table t2", "trigger tgl on table tl"],
+        "{synced:?}"
+    );
+    // What analyzes is recorded, and the trigger is marked.
+    assert_eq!(
+        calls_of(root, "tgl").await,
+        ["function|public|tf", "unresolved||"]
+    );
+    assert_eq!(
+        calls_of(root, "tg2").await,
+        ["function|public|tf", "unresolved||"]
+    );
+    // Each is reported once: opening again lists none and changes nothing.
+    let again = nusadb_sql::sync_routine_dependencies(&*db.engine).unwrap();
+    assert!(again.unanalyzed.is_empty(), "{again:?}");
+    assert_eq!(again.recorded, 0, "{again:?}");
+    // The triggers fire as they did: their condition fails while the function is missing, and
+    // their tables can still be altered.
+    refused(root, "INSERT INTO tl VALUES (1)", "42883").await;
+    refused(root, "INSERT INTO t2 VALUES (1)", "42883").await;
+    ok(root, "ALTER TABLE tl ADD COLUMN w INT").await;
+    // A function a condition names is recorded as it is created, and held from then on.
+    ok(
+        root,
+        "CREATE FUNCTION wlate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
+    )
+    .await;
+    assert_eq!(
+        calls_of(root, "tgl").await,
+        ["function|public|tf", "function|public|wlate"]
+    );
+    refused(root, "DROP FUNCTION wlate", "2BP01").await;
+    ok(root, "INSERT INTO tl (v) VALUES (1)").await;
+    ok(
+        root,
+        "CREATE FUNCTION gate2(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT 0'",
+    )
+    .await;
+    for function in ["gate2", "hw2"] {
+        refused(root, &format!("DROP FUNCTION {function}"), "2BP01").await;
+    }
+    ok(root, "INSERT INTO t2 VALUES (1)").await;
+    let settled = nusadb_sql::sync_routine_dependencies(&*db.engine).unwrap();
+    assert_eq!(
+        (settled.recorded, settled.unanalyzed.len()),
+        (0, 0),
+        "{settled:?}"
+    );
 }
 
 #[tokio::test]
