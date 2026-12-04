@@ -789,7 +789,7 @@ fn analyze_udf_call(
     let Some((arg_types, return_type)) = crate::udf::scalar_udf_signature(name) else {
         // Not a Rust UDF — try a SQL scalar function, inlined in place of the call.
         if let Some(func) = resolve_function(schema, name, catalog)? {
-            super::note_call(name, &func);
+            super::note_call(name, &func, schema.is_none());
             super::dcl::require_routine_execute(
                 catalog,
                 ast::ObjectKind::Function,

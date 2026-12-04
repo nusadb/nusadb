@@ -248,12 +248,21 @@ fn definitions(
                 Some(table) => matview_tables::load(engine, txn, table.id)?,
                 None => None,
             };
+            // Its functions are the ones recorded for it, as its refresh reads them.
+            let functions = super::routine_deps::recorded_names(
+                engine,
+                txn,
+                super::routine_deps::Kind::MaterializedView,
+                "",
+                "",
+                &key,
+            )?;
             out.push(Definition {
                 kind: "materialized view",
                 identity: table.map(|table| Relation::Table(table.id)),
                 schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
                 path: super::matview_search_path(engine, txn, &key)?,
-                names: None,
+                names: Some(functions),
                 name,
                 key,
                 def,

@@ -1062,6 +1062,9 @@ pub struct MaterializedViewPlan {
     /// The `search_path` the body was resolved through, so a `REFRESH` from another session
     /// resolves it the same way.
     pub search_path: Vec<String>,
+    /// The schema each function the body calls by its name alone resolved to: the view records
+    /// these, and every later read of the body calls them.
+    pub functions: crate::analyzer::NameBindings,
     /// The tables the body named, as it resolved them, so a `REFRESH` reads these and no other
     /// table of the same names.
     pub tables: Vec<BoundTable>,
@@ -1144,6 +1147,8 @@ pub struct PhysicalMaterializedView {
     pub ivm_base: Option<IvmBase>,
     /// See [`MaterializedViewPlan::search_path`].
     pub search_path: Vec<String>,
+    /// See [`MaterializedViewPlan::functions`].
+    pub functions: crate::analyzer::NameBindings,
     /// See [`MaterializedViewPlan::tables`].
     pub tables: Vec<BoundTable>,
     /// See [`MaterializedViewPlan::views`].

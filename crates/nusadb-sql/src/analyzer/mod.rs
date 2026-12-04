@@ -1816,6 +1816,7 @@ fn analyze_create_materialized_view(
         definition_sql: cv.definition_sql,
         ivm_base,
         search_path: catalog.search_path(),
+        functions: bindings.functions_only(),
         tables: named_tables(resolved.tables),
         views: named_views(resolved.views),
         view_bodies: resolved.view_bodies,
@@ -2988,6 +2989,9 @@ pub(crate) struct RoutineCall {
     pub(crate) name: String,
     /// The declared types of its parameters, `None` for each of a routine an earlier release made.
     pub(crate) param_types: Vec<Option<ColumnType>>,
+    /// Whether the definition calls it by its name alone, without a schema: the name is bound to
+    /// this routine's schema wherever the definition is read again.
+    pub(crate) by_name: bool,
 }
 
 thread_local! {
@@ -3123,19 +3127,24 @@ pub(super) fn recording_calls_now() -> bool {
     CALLS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))
 }
 
-/// Record that the definition being analyzed calls the function `name` of `func.schema`.
-pub(super) fn note_call(name: &str, func: &FunctionDef) {
+/// Record that the definition being analyzed calls the function `name` of `func.schema`, by its
+/// name alone when `by_name`.
+pub(super) fn note_call(name: &str, func: &FunctionDef, by_name: bool) {
     CALLS.with(|cell| {
-        if let Some((calls, 0)) = cell.borrow_mut().as_mut()
-            && !calls
-                .iter()
-                .any(|c| c.schema == func.schema && c.name == name)
-        {
-            calls.push(RoutineCall {
-                schema: func.schema.clone(),
-                name: name.to_owned(),
-                param_types: func.param_types.clone(),
-            });
+        if let Some((calls, 0)) = cell.borrow_mut().as_mut() {
+            if let Some(known) = calls
+                .iter_mut()
+                .find(|c| c.schema == func.schema && c.name == name)
+            {
+                known.by_name |= by_name;
+            } else {
+                calls.push(RoutineCall {
+                    schema: func.schema.clone(),
+                    name: name.to_owned(),
+                    param_types: func.param_types.clone(),
+                    by_name,
+                });
+            }
         }
     });
 }

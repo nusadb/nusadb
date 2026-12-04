@@ -8065,6 +8065,9 @@ fn run_create_materialized_view(
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
     store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
     matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
+    // The functions the body calls are the ones its creation resolved, whatever the search path
+    // of a later refresh.
+    routine_deps::record_made_matview(engine, txn, &p.name, &p.functions)?;
     // The views created over the one replaced read this one now, as they read it by its name.
     if let Some(old) = replaced {
         let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
@@ -8097,8 +8100,9 @@ pub(super) fn is_materialized_view(
 
 /// Move what the materialized view `old`, whose backing table `table` was just renamed to `new`,
 /// keeps under its name: its definition, the `search_path` of its body, its incremental
-/// maintenance, its comment, and the record of what it reads. Its `REFRESH` then works under the
-/// new name, and the record still names the view as the database opens.
+/// maintenance, its comment, the record of the functions it calls, and the record of what it reads.
+/// Its `REFRESH` then works under the new name, and the record still names the view as the
+/// database opens.
 ///
 /// # Errors
 /// Storage errors.
@@ -8120,6 +8124,7 @@ pub(super) fn rename_materialized_view(
         ivm::register_ivm_view(engine, txn, new, table, &view.base)?;
     }
     comment::rename_matview(engine, txn, old, new)?;
+    routine_deps::rename_matview(engine, txn, old, new)?;
     matview_tables::rename(engine, txn, table, new)
 }
 

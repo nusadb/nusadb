@@ -56,6 +56,16 @@ impl NameBindings {
             .map(|(_, schema)| schema.as_str())
     }
 
+    /// The function bindings alone: what a definition whose relations are recorded another way
+    /// keeps of its names.
+    #[must_use]
+    pub fn functions_only(&self) -> Self {
+        Self {
+            functions: self.functions.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
     /// name is the one a definition reads).
     pub(crate) fn bind_relation(&mut self, name: &str, schema: &str) {

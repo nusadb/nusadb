@@ -15,6 +15,12 @@
 //! whose definition is gone (dropped by a statement that does not tidy the catalog, or by an
 //! earlier release) holds nothing and is removed then.
 //!
+//! A function a materialized view's body calls by its name alone is the one the view's creation
+//! resolved: as the view is refreshed or kept up to date, it calls the functions recorded for it
+//! under the names it called them by, whatever the search path then. A name the record does not
+//! hold means the default schema's function, the only kind a definition an earlier release made
+//! could call.
+//!
 //! The routine bodies of functions and procedures are text the engine looks names up in when they
 //! run, wherever they are called from, so no fixed routine can be recorded for them: they hold
 //! nothing, as in the reference.
@@ -321,6 +327,10 @@ enum Text {
         sql: String,
         path: Vec<String>,
         bound: Option<matview_tables::Bindings>,
+        /// The schema each function the body calls by its name alone is read in: as the view's
+        /// creation resolved them, or as recorded since; a name it does not hold means the default
+        /// schema's function.
+        names: crate::analyzer::NameBindings,
     },
     Policy {
         table: TableSchema,
@@ -385,6 +395,14 @@ impl Text {
                 parts.extend(checks.iter().map(String::as_str));
                 digest(&parts)
             },
+        }
+    }
+
+    /// Read the functions a materialized view's body calls by name alone under `names`, as it is
+    /// read where it is used.
+    fn reread_under(&mut self, names: crate::analyzer::NameBindings) {
+        if let Self::Matview { names: read, .. } = self {
+            *read = names;
         }
     }
 
@@ -460,7 +478,12 @@ impl Text {
                 },
                 &session,
             ),
-            Self::Matview { sql, path, bound } => {
+            Self::Matview {
+                sql,
+                path,
+                bound,
+                names,
+            } => {
                 let catalog = ExecCatalog::for_stored_definition(
                     engine,
                     txn,
@@ -471,7 +494,13 @@ impl Text {
                     Some(bound) => catalog.reading(bound.clone()),
                     None => catalog,
                 };
-                crate::analyzer::stored_calls(StoredText::Query { sql, names: None }, &catalog)
+                crate::analyzer::stored_calls(
+                    StoredText::Query {
+                        sql,
+                        names: Some(names.clone()),
+                    },
+                    &catalog,
+                )
             },
             Self::Policy {
                 table,
@@ -511,6 +540,7 @@ impl Text {
                         schema: def.schema,
                         name: name.to_owned(),
                         param_types: def.param_types,
+                        by_name: false,
                     });
                 }
                 if let (Some(when), Some(table)) = (when, table) {
@@ -562,17 +592,21 @@ impl Text {
 /// Add `more` to `all`, each routine once.
 fn merge(all: &mut Vec<RoutineCall>, more: Vec<RoutineCall>) {
     for call in more {
-        if !all
-            .iter()
-            .any(|c| c.schema == call.schema && c.name == call.name)
+        if let Some(known) = all
+            .iter_mut()
+            .find(|c| c.schema == call.schema && c.name == call.name)
         {
+            known.by_name |= call.by_name;
+        } else {
             all.push(call);
         }
     }
 }
 
-/// Replace what is recorded for `dependent` (rows `existing` holds for it) with one row per
-/// function `calls` names. Each function is held until `txn` ends ([`hold`]).
+/// Replace what is recorded for `dependent` (rows `existing` holds for it, in the catalog's order)
+/// with one row per function `calls` names, the ones it calls by name alone first, so that the
+/// first row of a name is the function the name means ([`recorded_names`]). Each function is held
+/// until `txn` ends ([`hold`]). Whether anything changed.
 fn write(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -580,19 +614,23 @@ fn write(
     source: &str,
     calls: &[RoutineCall],
     existing: &[&Row],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let calls: Vec<&RoutineCall> = calls
+        .iter()
+        .filter(|call| call.by_name)
+        .chain(calls.iter().filter(|call| !call.by_name))
+        .collect();
     let unchanged = existing.len() == calls.len()
-        && existing.iter().all(|row| row.source == source)
-        && calls.iter().all(|call| {
-            existing
-                .iter()
-                .any(|row| row.routine_schema == call.schema && row.routine_name == call.name)
+        && existing.iter().zip(&calls).all(|(row, call)| {
+            row.source == source
+                && row.routine_schema == call.schema
+                && row.routine_name == call.name
         });
-    for call in calls {
+    for call in &calls {
         hold(engine, txn, &call.schema, &call.name)?;
     }
     if unchanged {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(id) = catalog_id(engine, txn)? {
         for row in existing {
@@ -600,7 +638,7 @@ fn write(
         }
     }
     if calls.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let id = ensure(engine, txn)?;
     for call in calls {
@@ -624,7 +662,7 @@ fn write(
         .map(|v| ast::Value::Text(v.to_owned()));
         engine.insert(txn, id, &row::encode(&values, &ROW_SCHEMA)?)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Hold the function `name` of `schema` until `txn` ends: lock its catalog row shared, so a
@@ -662,13 +700,7 @@ fn record(
     let mut seen = Vec::with_capacity(texts.len());
     for (dependent, text) in texts {
         let existing = by_dependent.get(&dependent).cloned().unwrap_or_default();
-        let source = text.source();
-        // Analyzed again only when the text is not what the rows were recorded from.
-        let current = !existing.is_empty() && existing.iter().all(|row| row.source == source);
-        if !current {
-            let (_, calls) = text.calls(engine, txn);
-            write(engine, txn, &dependent, &source, &calls, &existing)?;
-        }
+        reread(engine, txn, &dependent, text, &existing)?;
         seen.push(dependent);
     }
     if let Some(id) = catalog_id(engine, txn)? {
@@ -681,6 +713,125 @@ fn record(
         }
     }
     Ok(())
+}
+
+/// What [`reread`] did with a definition.
+enum Reread {
+    /// Its rows were recorded from its text: nothing was read.
+    Current,
+    /// Its text was analyzed (`outcome`) and what the analysis found recorded; whether the rows
+    /// changed.
+    Recorded {
+        outcome: Result<(), Error>,
+        changed: bool,
+    },
+}
+
+/// Bring what is recorded for `dependent` (its rows `existing`) in line with its `text`. Rows
+/// recorded from this text stay. Otherwise the text is analyzed again, a function its body calls by
+/// name alone read as where it is used: in the schema the rows recorded from this same text bind
+/// the name to, else as the default schema's function, the only kind a definition an earlier
+/// release made could call.
+fn reread(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dependent: &Dependent,
+    mut text: Text,
+    existing: &[&Row],
+) -> Result<Reread, Error> {
+    let source = text.source();
+    if !existing.is_empty() && existing.iter().all(|row| row.source == source) {
+        return Ok(Reread::Current);
+    }
+    let mut names = crate::analyzer::NameBindings::default();
+    for row in existing {
+        if row.source == source {
+            names.bind_function(&row.routine_name, &row.routine_schema);
+        }
+    }
+    text.reread_under(names);
+    let (outcome, calls) = text.calls(engine, txn);
+    let changed = write(engine, txn, dependent, &source, &calls, existing)?;
+    Ok(Reread::Recorded { outcome, changed })
+}
+
+/// Record what the materialized view `name`, which the running statement made, calls: its body
+/// read with each function it calls by name alone in the schema its creation found it in
+/// (`functions`), whatever the search path of a later read.
+///
+/// # Errors
+/// `40001` when a function the body calls is being dropped by another transaction; storage errors.
+pub(super) fn record_made_matview(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    functions: &crate::analyzer::NameBindings,
+) -> Result<(), Error> {
+    let Some((dependent, mut text)) = matview_text(engine, txn, name)? else {
+        return Ok(());
+    };
+    text.reread_under(functions.clone());
+    let (_, calls) = text.calls(engine, txn);
+    let rows = rows_where(engine, txn, Select::Dependents(&|d| *d == dependent))?;
+    let existing: Vec<&Row> = rows.iter().collect();
+    write(engine, txn, &dependent, &text.source(), &calls, &existing).map(drop)
+}
+
+/// Record for the place each definition `rename` maps it to what was recorded for it: a
+/// definition renamed, or renamed with its table, calls what it called.
+fn move_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    rename: impl Fn(&Dependent) -> Option<Dependent>,
+) -> Result<(), Error> {
+    let Some(id) = catalog_id(engine, txn)? else {
+        return Ok(());
+    };
+    let mut moves = Vec::new();
+    let mut scan = engine.scan(txn, id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let Ok(mut values) = row::decode(&bytes, &ROW_SCHEMA) else {
+            continue;
+        };
+        let text = |i: usize| match values.get(i) {
+            Some(ast::Value::Text(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let Some(kind) = Kind::parse(&text(0)) else {
+            continue;
+        };
+        let from = Dependent::on(kind, &text(1), &text(2), &text(3));
+        if let Some(to) = rename(&from) {
+            for (slot, value) in values
+                .iter_mut()
+                .skip(1)
+                .zip([to.schema, to.relation, to.name])
+            {
+                *slot = ast::Value::Text(value);
+            }
+            moves.push((tid, row::encode(&values, &ROW_SCHEMA)?));
+        }
+    }
+    drop(scan);
+    for (tid, bytes) in moves {
+        engine.update(txn, id, tid, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The materialized view `old` is renamed to `new`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_matview(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    move_rows(engine, txn, |d| {
+        (d.kind == Kind::MaterializedView && d.name == old).then(|| Dependent::matview(new))
+    })
 }
 
 // --- The definitions of a table, a view, a materialized view, a domain -------------------------
@@ -952,7 +1103,12 @@ fn matview_text(
     let path = super::matview_search_path(engine, txn, name)?;
     Ok(Some((
         Dependent::matview(name),
-        Text::Matview { sql, path, bound },
+        Text::Matview {
+            sql,
+            path,
+            bound,
+            names: crate::analyzer::NameBindings::default(),
+        },
     )))
 }
 
@@ -976,7 +1132,8 @@ fn domain_text(
 // --- After a statement --------------------------------------------------------------------------
 
 /// What a statement leaves to record: the definitions of a table, a view, a materialized view or a
-/// domain it made, replaced, renamed or dropped.
+/// domain it made, replaced, renamed or dropped. A materialized view the statement makes is
+/// recorded as it is made, with what its creation resolved.
 #[derive(Debug, Clone)]
 pub(super) enum Touched {
     /// Every definition of a table.
@@ -1027,7 +1184,6 @@ pub(super) fn touched_by(
             Touched::View(p.name.clone()),
             Touched::Matview(p.name.clone()),
         ],
-        PhysicalPlan::CreateMaterializedView(p) => vec![Touched::Matview(p.name.clone())],
         PhysicalPlan::CreateDomain(p) => vec![Touched::Domain(p.name.clone())],
         PhysicalPlan::DropDomain(p) => vec![Touched::Domain(p.name.clone())],
         _ => Vec::new(),
@@ -1261,7 +1417,8 @@ pub(super) fn refuse_if_called(
 }
 
 /// The functions recorded for `dependent`, as the names a definition's text is read under: each
-/// called name bound to the schema of the function it was recorded calling.
+/// called name bound to the schema of the function it was recorded calling, the first row of a
+/// name being the function the definition calls by that name alone ([`write`]).
 pub(super) fn recorded_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -1373,19 +1530,17 @@ fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies,
     let mut seen = Vec::with_capacity(texts.len());
     for (dependent, text) in texts {
         let existing = by_dependent.get(&dependent).cloned().unwrap_or_default();
-        let source = text.source();
-        if existing.is_empty() || existing.iter().any(|row| row.source != source) {
-            let (outcome, calls) = text.calls(engine, txn);
+        if let Reread::Recorded { outcome, changed } =
+            reread(engine, txn, &dependent, text, &existing)?
+        {
             if let Err(e) = outcome {
                 synced
                     .unanalyzed
                     .push((dependent.describe(), e.to_string()));
             }
-            let recorded_before = !existing.is_empty();
-            if recorded_before || !calls.is_empty() {
+            if changed {
                 synced.recorded += 1;
             }
-            write(engine, txn, &dependent, &source, &calls, &existing)?;
         }
         seen.push(dependent);
     }

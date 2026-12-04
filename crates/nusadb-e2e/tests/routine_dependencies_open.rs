@@ -11,6 +11,9 @@
 
 mod wire_session;
 
+use std::sync::Arc;
+
+use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
 use wire_session::{Db, ok, refused};
 
@@ -132,4 +135,61 @@ async fn opening_forgets_what_an_earlier_release_dropped_and_rereads_what_it_cha
     ok(root, "DROP FUNCTION f").await;
     ok(root, "ROLLBACK").await;
     refused(root, "DROP FUNCTION g", "2BP01").await;
+}
+
+#[tokio::test]
+async fn after_a_reopen_a_materialized_view_and_a_when_call_what_their_creation_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&path).unwrap());
+        let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+        for sql in [
+            "CREATE SCHEMA app",
+            "CREATE FUNCTION app.a3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE TABLE tw (v INT)",
+            "CREATE FUNCTION skip() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN RETURN NULL; END $$",
+            "SET search_path = app, public",
+            "CREATE MATERIALIZED VIEW mva AS SELECT a3(6) AS x",
+            "CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW WHEN (a3(NEW.v) < 0) \
+             EXECUTE FUNCTION skip()",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        drop(root);
+        for _ in 0..1000 {
+            if Arc::strong_count(&engine) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&engine), 1, "the session did not end");
+    }
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&path).unwrap());
+    let synced = nusadb_sql::sync_routine_dependencies(&*engine).unwrap();
+    assert_eq!(
+        (synced.recorded, synced.unanalyzed.len()),
+        (0, 0),
+        "{synced:?}"
+    );
+    let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+    // A function of the name in the default schema, which a reset search path finds.
+    for sql in [
+        "CREATE FUNCTION public.a3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT -777'",
+        "REFRESH MATERIALIZED VIEW mva",
+        "INSERT INTO tw VALUES (1)",
+        "INSERT INTO tw VALUES (-1)",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(
+        ok(&mut root, "SELECT x FROM mva").await,
+        [[Some("6".to_owned())]]
+    );
+    assert_eq!(
+        ok(&mut root, "SELECT v FROM tw").await,
+        [[Some("1".to_owned())]]
+    );
+    refused(&mut root, "DROP FUNCTION app.a3", "2BP01").await;
 }

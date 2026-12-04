@@ -599,3 +599,159 @@ async fn a_call_in_another_calls_arguments_is_the_definitions_own_and_a_body_is_
     .await;
     refused(&mut su, "DROP FUNCTION via_k", "2BP01").await;
 }
+
+#[tokio::test]
+async fn a_materialized_view_calls_the_functions_its_creation_found_on_the_search_path() {
+    let (engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE ROLE maker LOGIN",
+            "CREATE ROLE w LOGIN",
+            "GRANT CREATE ON SCHEMA public TO maker",
+            "CREATE SCHEMA app",
+            "CREATE SCHEMA other",
+            "CREATE FUNCTION app.a3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'",
+            "CREATE FUNCTION app.b3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 10'",
+            "CREATE FUNCTION app.c3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 20'",
+            "CREATE FUNCTION app.e3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 30'",
+            "CREATE FUNCTION e3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 40'",
+            "CREATE FUNCTION app.ia(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x * 2'",
+            "CREATE TABLE t2 (v INT)",
+            "INSERT INTO t2 VALUES (6)",
+            "CREATE TABLE app.t3 (v INT)",
+            "INSERT INTO app.t3 VALUES (8)",
+            "CREATE TABLE t5 (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO t5 VALUES (1, 6)",
+            "GRANT USAGE ON SCHEMA app TO w",
+            "GRANT INSERT ON t5 TO w",
+            // The function schema first, the default one first, and a schema that does not exist
+            // yet ahead of both.
+            "SET search_path = app, public",
+            "CREATE MATERIALIZED VIEW mva AS SELECT a3(6) AS x",
+            "CREATE MATERIALIZED VIEW mvb AS SELECT b3(v) AS x FROM t2",
+            "CREATE MATERIALIZED VIEW mvc AS SELECT c3(v) AS x FROM t3",
+            "CREATE MATERIALIZED VIEW mvi WITH (incremental = true) AS SELECT id, ia(v) AS x FROM t5",
+            "SET search_path = public, app",
+            "CREATE MATERIALIZED VIEW mve AS SELECT e3(1) AS x, a3(2) AS y",
+            "SET search_path = later, app, public",
+            "CREATE MATERIALIZED VIEW mvl AS SELECT a3(3) AS x",
+            "RESET search_path",
+        ],
+    )
+    .await;
+    rows(
+        &mut su,
+        "SELECT name, routine_schema, routine_name FROM nusadb_dependencies \
+         WHERE kind = 'materialized view' ORDER BY name, routine_name",
+        &[
+            "mva|app|a3",
+            "mvb|app|b3",
+            "mvc|app|c3",
+            "mve|app|a3",
+            "mve|public|e3",
+            "mvi|app|ia",
+            "mvl|app|a3",
+        ],
+    )
+    .await;
+    // Another role makes functions of the same names where a later search path finds them first.
+    let mut maker = connect(&engine, "maker").await;
+    for sql in [
+        "CREATE FUNCTION a3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 777'",
+        "CREATE FUNCTION b3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 777'",
+        "CREATE FUNCTION c3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 777'",
+        "CREATE FUNCTION ia(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 777'",
+    ] {
+        all(&mut maker, &[sql]).await;
+    }
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA later",
+            "CREATE FUNCTION later.a3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 888'",
+        ],
+    )
+    .await;
+    // Whatever the search path of the session refreshing them, they call what they were made with.
+    for path in ["RESET search_path", "SET search_path = later, public, app"] {
+        all(&mut su, &[path]).await;
+        for (view, want) in [
+            ("mva", "6"),
+            ("mvb", "16"),
+            ("mvc", "28"),
+            ("mve", "41|2"),
+            ("mvl", "3"),
+        ] {
+            all(&mut su, &[&format!("REFRESH MATERIALIZED VIEW {view}")]).await;
+            rows(&mut su, &format!("SELECT * FROM {view}"), &[want]).await;
+        }
+    }
+    all(&mut su, &["RESET search_path"]).await;
+    // An incrementally kept view is kept with the function it was made with, whoever writes.
+    let mut w = connect(&engine, "w").await;
+    all(&mut w, &["INSERT INTO t5 VALUES (2, 7)"]).await;
+    rows(
+        &mut su,
+        "SELECT id, x FROM mvi ORDER BY id",
+        &["1|12", "2|14"],
+    )
+    .await;
+    // The functions they call are held.
+    for (function, view) in [
+        ("app.a3", "materialized view mva"),
+        ("app.b3", "materialized view mvb"),
+        ("app.c3", "materialized view mvc"),
+        ("app.ia", "materialized view mvi"),
+        ("e3", "materialized view mve"),
+    ] {
+        let message = refused(&mut su, &format!("DROP FUNCTION {function}"), "2BP01").await;
+        assert!(message.contains(view), "{function}: {message}");
+    }
+    // Renamed, a view keeps them; replaced, it calls what its new body finds.
+    all(
+        &mut su,
+        &[
+            "ALTER MATERIALIZED VIEW mva RENAME TO mva2",
+            "REFRESH MATERIALIZED VIEW mva2",
+        ],
+    )
+    .await;
+    rows(&mut su, "SELECT x FROM mva2", &["6"]).await;
+    let message = refused(&mut su, "DROP FUNCTION app.a3", "2BP01").await;
+    assert!(message.contains("materialized view mva2"), "{message}");
+    all(
+        &mut su,
+        &[
+            "SET search_path = app, public",
+            "CREATE OR REPLACE MATERIALIZED VIEW mvb AS SELECT c3(v) AS x FROM t2",
+            "RESET search_path",
+            "REFRESH MATERIALIZED VIEW mvb",
+            "DROP FUNCTION app.b3",
+        ],
+    )
+    .await;
+    rows(&mut su, "SELECT x FROM mvb", &["26"]).await;
+}
+
+#[tokio::test]
+async fn a_materialized_view_calling_one_name_with_and_without_its_schema_keeps_both() {
+    let (_engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA app",
+            "CREATE FUNCTION app.d3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 100'",
+            "CREATE FUNCTION d3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 200'",
+            "CREATE MATERIALIZED VIEW mvd AS SELECT app.d3(1) AS a, d3(2) AS b",
+            "SET search_path = app, public",
+            "CREATE MATERIALIZED VIEW mvf AS SELECT public.d3(1) AS a, d3(2) AS b",
+            "REFRESH MATERIALIZED VIEW mvd",
+            "RESET search_path",
+            "REFRESH MATERIALIZED VIEW mvf",
+        ],
+    )
+    .await;
+    rows(&mut su, "SELECT a, b FROM mvd", &["101|202"]).await;
+    rows(&mut su, "SELECT a, b FROM mvf", &["201|102"]).await;
+}

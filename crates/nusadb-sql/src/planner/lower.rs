@@ -57,6 +57,7 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
                 definition_sql: p.definition_sql,
                 ivm_base: p.ivm_base,
                 search_path: p.search_path,
+                functions: p.functions,
                 tables: p.tables,
                 views: p.views,
                 view_bodies: p.view_bodies,
