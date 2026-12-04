@@ -339,7 +339,7 @@ and smoke-tests it again, and checks the multi-arch manifest, and only then sets
 release gets its version tag; a pre-release (`X.Y.Z-beta.N`) also gets `latest`, and a stable
 release (`X.Y.Z`) also gets `X.Y` and `latest`. `latest` is not set when a newer version is already
 tagged, nor `X.Y` when a newer stable release of that series is, so neither ever moves back, and
-`X.Y` does not exist before the series' first stable release.
+`X.Y` does not exist before the series' first stable release. Releases run one at a time.
 `docker build -t nusadb:local .` in the repository root builds the same image locally. The server
 runs as the unprivileged user `nusadb` (uid 10001).
 

@@ -35,10 +35,12 @@ on:
 permissions:
   contents: read
 
-# A run per tag: a release is never cancelled or replaced by another tag's. Pushing the same tag
-# again waits for the run in progress.
+# One release at a time, whatever its tag: a run in progress is never cancelled, and a release
+# pushed meanwhile waits for it, so its version job sees the tags of every release before it and
+# only the newest version ends up as latest. A group holds one waiting run: a third release pushed
+# while one runs and another waits replaces the waiting one, which must then be re-run by hand.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
