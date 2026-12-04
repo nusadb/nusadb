@@ -1270,7 +1270,8 @@ it does nothing.
 
 `ALTER MATERIALIZED VIEW [IF EXISTS] name RENAME TO new` (or `ALTER TABLE` naming the materialized
 view) renames a materialized view: its definition, incremental maintenance, comment and the record
-of the relations it reads go with it, so it refreshes under the new name from the same relations.
+of the relations it reads and the functions it calls go with it, so it refreshes under the new name
+from the same relations with the same functions.
 `ALTER MATERIALIZED VIEW [IF EXISTS] name OWNER TO role` gives it a new owner (see `ALTER ...
 OWNER TO` below); these are the two actions it takes, and any other is refused (`0A000`). Either
 named on a relation of another kind (a table, a view or a sequence) is refused (`42809`), also with
@@ -1625,6 +1626,10 @@ again under the name after the original was dropped, is never read in its place.
 with `CREATE OR REPLACE VIEW` is still the one read, with its new body, and so is a materialized
 view replaced with `CREATE OR REPLACE MATERIALIZED VIEW`. Other names resolve through the
 `search_path` in effect at `CREATE`, and never through the refreshing session's temporary tables.
+A function the body calls by its name alone is the one that `search_path` found at `CREATE` (or the
+last `CREATE OR REPLACE`), at every `REFRESH` and in incremental maintenance alike, so a function of
+the name created later in a schema earlier on that path, or found first by the refreshing session's
+`search_path`, is never called in its place; the function cannot be dropped while the view calls it.
 A table, view or materialized view that a materialized view reads, directly or through a view,
 cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
 later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
@@ -2236,7 +2241,11 @@ view, a materialized view, a row-level security policy, a trigger (its `WHEN` co
 function), a column default or generated column, a table or domain `CHECK`, or an index key or
 partial index predicate. When such a definition is made or replaced, the engine analyzes its text
 and records each function the analysis resolves in the catalog `nusadb_dependencies`; the refusal
-names every definition that calls the function. Drop or change what calls it first. The body of a
+names every definition that calls the function. Drop or change what calls it first. A trigger
+whose `WHEN` names a function that does not exist, in a database an earlier release wrote, keeps
+working as it did (it fails while the function is missing); the server log names it once, as the
+database opens, and the functions its `WHEN` calls are recorded, and held, as soon as it analyzes,
+which is checked again whenever a function is created. The body of a
 function or procedure holds nothing: a routine's body is looked up when it runs. `DROP SCHEMA`
 refuses a schema that holds routines (`2BP01`) and `CASCADE` drops them with it, under the same
 rule (what the schema drops with them holds nothing). An unqualified `CREATE FUNCTION` / `CREATE
@@ -2245,7 +2254,11 @@ selected to create in).
 
 A stored definition keeps calling the function it resolved when it was made: a later `search_path`
 (another role's schema put in front, say), or a function of the name made since in a schema ahead
-of it, does not change which function it calls. A call in a stored definition needs `EXECUTE` on
+of it, does not change which function it calls. That holds for a view and a policy as they are
+read, a trigger's `WHEN` as the trigger fires, and a materialized view's body at every `REFRESH`
+and as it is kept up to date incrementally: a function the text calls by its name alone is the one
+the `search_path` of the session making it found. In a definition an earlier release made, a
+function called by its name alone is the default schema's. A call in a stored definition needs `EXECUTE` on
 the function for the role whose statement reads the definition (the reader of a view or of a table
 with a policy, the writer a trigger fires for, the owner refreshing a materialized view) and no
 `USAGE` on the function's schema, which only a call a statement writes needs, to look the name up.
@@ -2532,7 +2545,10 @@ DROP TRIGGER log_stock ON stock;
 
 Syntax: `CREATE [OR REPLACE] TRIGGER name {BEFORE | AFTER} {INSERT | UPDATE | DELETE} [OR ...] ON
 table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The `WHEN` condition may not
-contain a subquery (`0A000`). The action is one `INSERT`,
+contain a subquery (`0A000`), and it is analyzed when the trigger is created, or replaced with `OR
+REPLACE`: a function it calls must exist (`42883`), found through the `search_path` of the session
+creating the trigger, and a column it reads must exist (`42703`). The trigger calls those functions
+whenever it fires, whatever the `search_path` of the statement that fires it. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body:
 
@@ -2994,8 +3010,12 @@ routine_args, source)`, `nusadb_sequences`, `nusadb_databases (name)`. Only a su
 it calls: `kind` is `view`, `materialized view`, `policy`, `trigger`, `column default`, `generated
 column`, `check constraint`, `index` or `domain`; a definition of a table has the table's `schema`
 and name in `relation` and its own name (a column's, for a default) in `name`, a view its key in
-`name`; `routine_schema` and `routine_name` name the function, `routine_args` its parameter types,
-and `source` a digest of the text the row was recorded from. A database an earlier release wrote
+`name`; `routine_kind` is `function`, and `routine_schema` and `routine_name` name the function,
+`routine_args` its parameter types, and `source` a digest of the text the row was recorded from. A
+definition whose text does not analyze (a trigger's `WHEN`, in a database an earlier release wrote,
+that names a function that does not exist) also has a row whose `routine_kind` is `unresolved` and
+which names no routine; it is analyzed again as the database opens, when its table changes and
+whenever a function is created. A database an earlier release wrote
 has its definitions recorded as it opens. `nusadb_rls` holds one row for each table whose row-level security is
 enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
 dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
