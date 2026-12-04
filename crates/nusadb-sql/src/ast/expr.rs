@@ -370,6 +370,10 @@ pub enum Expr {
         /// Argument expressions, in positional order.
         args: Vec<Self>,
     },
+    /// Part of the argument of a SQL function call, standing in the function's body as it is
+    /// inlined: the analyzer reads the expression it holds as the caller's text, with the caller's
+    /// names. Made by the analyzer alone; text never parses to it.
+    Spliced(usize),
 }
 
 /// A set-returning built-in function — one that produces multiple output rows from a single input

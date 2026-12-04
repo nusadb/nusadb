@@ -6600,6 +6600,9 @@ struct ExecCatalog<'a> {
     /// Whether inheritance descendants that are temporary tables are passed over, every session's
     /// own too (see [`Self::passing_over_temporary_descendants`]).
     skip_temporary_descendants: bool,
+    /// Whether the catalog resolves the statements of a routine body (see
+    /// [`for_routine_body`](Self::for_routine_body)).
+    routine_body: bool,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -6614,7 +6617,35 @@ impl<'a> ExecCatalog<'a> {
             bound: None,
             names: None,
             skip_temporary_descendants: false,
+            routine_body: false,
         }
+    }
+
+    /// A catalog for a statement of the body of a NusaScript function, run as the role the
+    /// enclosing statement runs as: its unqualified names resolve through the session's search
+    /// path and temporary schema, as the names of a SQL function's body do where it is called.
+    fn for_routine_body(engine: &'a dyn StorageEngine, txn: TxnId) -> Self {
+        Self {
+            routine_body: true,
+            ..Self::new(engine, txn)
+        }
+    }
+
+    /// Whether names resolve as a routine body's: through the session, never through a stored
+    /// definition's bindings or kept search path (see [`crate::analyzer::in_routine_body`]).
+    fn follows_session(&self) -> bool {
+        self.routine_body || crate::analyzer::in_routine_body()
+    }
+
+    /// The session's search path, as a statement of the session resolves through it.
+    fn session_search_path(&self) -> Vec<String> {
+        let own = session_ctx::current_temp_schema();
+        temp_schemas::visible_search_path(
+            self.engine,
+            crate::search_path_schemas(session_ctx::setting("search_path").as_deref()),
+            own.as_deref(),
+            || crate::Catalog::is_superuser(self),
+        )
     }
 
     /// A catalog to resolve the stored definition of a materialized view under, on behalf of its
@@ -6637,6 +6668,7 @@ impl<'a> ExecCatalog<'a> {
             bound: None,
             names: None,
             skip_temporary_descendants: false,
+            routine_body: false,
         }
     }
 
@@ -6687,6 +6719,9 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn bound_relation(&self, name: &str) -> Option<String> {
+        if self.follows_session() {
+            return None;
+        }
         self.names
             .as_ref()?
             .relation_schema(name)
@@ -6694,6 +6729,9 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn bound_sequence(&self, name: &str) -> Option<String> {
+        if self.follows_session() {
+            return None;
+        }
         self.names
             .as_ref()?
             .sequence_schema(name)
@@ -6701,8 +6739,12 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     // A definition read under its record calls the function its record names, and a function
-    // name the record does not hold is the default schema's, as for a view.
+    // name the record does not hold is the default schema's, as for a view. A routine body's names
+    // are its own.
     fn bound_function(&self, name: &str) -> Option<String> {
+        if self.follows_session() {
+            return None;
+        }
         let names = self.names.as_ref()?;
         Some(
             names
@@ -6713,13 +6755,16 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn search_path(&self) -> Vec<String> {
+        if self.follows_session() {
+            return self.session_search_path();
+        }
         self.stored_path
             .clone()
             .unwrap_or_else(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()])
     }
 
     fn temp_schema(&self) -> Option<String> {
-        if self.stored_path.is_some() {
+        if self.stored_path.is_some() && !self.follows_session() {
             return None;
         }
         session_ctx::current_temp_schema()
@@ -6734,7 +6779,11 @@ impl crate::Catalog for ExecCatalog<'_> {
 
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
         let bound_id = match &self.bound {
-            Some(bound) if !crate::analyzer::resolving_through_parent() && bound.carries(name) => {
+            Some(bound)
+                if !crate::analyzer::resolving_through_parent()
+                    && !self.follows_session()
+                    && bound.carries(name) =>
+            {
                 let Some(table) = bound
                     .tables
                     .iter()
@@ -6787,10 +6836,11 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
-        if self
-            .bound
-            .as_ref()
-            .is_some_and(|bound| !bound.allows_view(name))
+        if !self.follows_session()
+            && self
+                .bound
+                .as_ref()
+                .is_some_and(|bound| !bound.allows_view(name))
         {
             return Ok(None);
         }

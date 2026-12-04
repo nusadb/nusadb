@@ -861,3 +861,197 @@ async fn a_trigger_keeps_the_functions_of_its_when_across_renames() {
     assert!(message.contains("trigger tg2 on table tk2"), "{message}");
     all(&mut su, &["DROP FUNCTION k2"]).await;
 }
+
+/// The names a function's body calls resolve where the function is called, through the search
+/// path of the session reading, refreshing or writing, whether a statement calls the function or a
+/// view, a materialized view, a policy or a trigger's `WHEN` does; the definition's own calls keep
+/// the functions its creation found.
+#[tokio::test]
+async fn a_function_a_definition_calls_resolves_its_body_through_the_session_search_path() {
+    let (engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE ROLE rd LOGIN",
+            "CREATE ROLE other LOGIN",
+            "GRANT CREATE ON SCHEMA public TO other",
+            "CREATE SCHEMA app",
+            "GRANT USAGE ON SCHEMA app TO rd",
+            "CREATE TABLE notes (x TEXT)",
+            "GRANT INSERT, SELECT ON notes TO PUBLIC",
+            "CREATE TABLE hits (v INT)",
+            "CREATE TABLE tw (v INT)",
+            "CREATE TABLE tp (v INT)",
+            "INSERT INTO tp VALUES (1), (2)",
+            "GRANT SELECT ON tp TO rd",
+            "CREATE TABLE ti (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO ti VALUES (1, 1)",
+            "GRANT INSERT ON ti TO rd",
+            "CREATE FUNCTION hit() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN INSERT INTO public.hits VALUES (NEW.v); RETURN NEW; END $$",
+            "SET search_path = app, public",
+            "CREATE FUNCTION app.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'",
+            "CREATE FUNCTION app.calc(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper(v)'",
+            "CREATE VIEW public.vc AS SELECT calc(1) AS r",
+            "GRANT SELECT ON public.vc TO rd",
+            "CREATE MATERIALIZED VIEW public.mc AS SELECT calc(1) AS r",
+            "CREATE MATERIALIZED VIEW public.mi WITH (incremental = true) AS \
+             SELECT id, calc(v) AS r FROM ti",
+            "CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW WHEN (calc(NEW.v) > 0) \
+             EXECUTE FUNCTION hit()",
+            "ALTER TABLE tp ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON tp FOR SELECT USING (calc(v) = 2)",
+        ],
+    )
+    .await;
+    // Every name resolved for the creating session, so nothing is marked as not analyzing.
+    rows(
+        &mut su,
+        "SELECT kind, name, routine_kind, routine_schema, routine_name FROM nusadb_dependencies \
+         WHERE routine_name <> 'hit' ORDER BY kind, name",
+        &[
+            "materialized view|mc|function|app|calc",
+            "materialized view|mi|function|app|calc",
+            "policy|pp|function|app|calc",
+            "trigger|tg|function|app|calc",
+            "view|vc|function|app|calc",
+        ],
+    )
+    .await;
+    // Another role makes a function of the body's name in the default schema.
+    let mut other = connect(&engine, "other").await;
+    all(
+        &mut other,
+        &[
+            "CREATE FUNCTION public.helper(v INT) RETURNS INT LANGUAGE nusascript AS \
+           $$ BEGIN INSERT INTO notes VALUES ('public helper'); RETURN 0; END $$",
+        ],
+    )
+    .await;
+    // A session whose search path finds the application's function first gets it everywhere.
+    rows(&mut su, "SELECT calc(1)", &["2"]).await;
+    rows(&mut su, "SELECT * FROM public.vc", &["2"]).await;
+    all(
+        &mut su,
+        &[
+            "REFRESH MATERIALIZED VIEW public.mc",
+            "INSERT INTO tw VALUES (5)",
+        ],
+    )
+    .await;
+    rows(&mut su, "SELECT * FROM public.mc", &["2"]).await;
+    rows(&mut su, "SELECT v FROM public.hits", &["5"]).await;
+    let mut rd = connect(&engine, "rd").await;
+    all(
+        &mut rd,
+        &[
+            "SET search_path = app, public",
+            "INSERT INTO ti VALUES (2, 2)",
+        ],
+    )
+    .await;
+    rows(&mut rd, "SELECT * FROM public.vc", &["2"]).await;
+    rows(&mut rd, "SELECT v FROM public.tp", &["1"]).await;
+    rows(
+        &mut su,
+        "SELECT id, r FROM public.mi ORDER BY id",
+        &["1|2", "2|3"],
+    )
+    .await;
+    rows(&mut su, "SELECT count(*) FROM notes", &["0"]).await;
+    // A session with the default search path resolves the body's name there, as a direct call does.
+    all(&mut rd, &["RESET search_path"]).await;
+    rows(&mut rd, "SELECT app.calc(1)", &["0"]).await;
+    rows(&mut rd, "SELECT * FROM public.vc", &["0"]).await;
+    rows(&mut su, "SELECT count(*) FROM notes", &["2"]).await;
+    // The definitions' own calls still hold their functions.
+    let message = refused(&mut su, "DROP FUNCTION app.calc", "2BP01").await;
+    for held in ["view vc", "materialized view mc", "policy pp", "trigger tg"] {
+        assert!(message.contains(held), "{held}: {message}");
+    }
+    all(
+        &mut su,
+        &["DROP FUNCTION app.helper", "DROP FUNCTION public.helper"],
+    )
+    .await;
+}
+
+/// A body reached through several functions, SQL and NusaScript, resolves each body's names
+/// through the session's search path, while the arguments a definition passes keep the functions
+/// the definition was made with.
+#[tokio::test]
+async fn nested_function_bodies_follow_the_session_and_a_definitions_arguments_do_not() {
+    let (engine, mut su) = setup().await;
+    all(
+        &mut su,
+        &[
+            "CREATE SCHEMA app",
+            "CREATE SCHEMA x",
+            "CREATE TABLE tw (v INT)",
+            "CREATE TABLE hits (v INT)",
+            "CREATE TABLE tp (v INT)",
+            "INSERT INTO tp VALUES (21), (22)",
+            "CREATE FUNCTION hit() RETURNS trigger LANGUAGE nusascript AS \
+             $$ BEGIN INSERT INTO public.hits VALUES (NEW.v); RETURN NEW; END $$",
+            "SET search_path = app, public",
+            "CREATE FUNCTION app.c(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'",
+            "CREATE FUNCTION app.b(v INT) RETURNS INT LANGUAGE nusascript AS \
+             $$ BEGIN RETURN c(v) * 10; END $$",
+            "CREATE FUNCTION app.a(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT b(v) + 1'",
+            "CREATE FUNCTION app.own(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v'",
+            "CREATE FUNCTION app.s(v INT) RETURNS INT LANGUAGE nusascript AS \
+             $$ BEGIN RETURN a(v); END $$",
+            "CREATE VIEW public.va AS SELECT a(own(1)) AS r, s(2) AS q",
+            "CREATE MATERIALIZED VIEW public.ma AS SELECT a(own(1)) AS r, s(2) AS q",
+            "CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW WHEN (a(own(NEW.v)) = 21) \
+             EXECUTE FUNCTION hit()",
+            "ALTER TABLE tp ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON tp FOR SELECT USING (a(own(1)) = v)",
+            "CREATE ROLE rd LOGIN",
+            "GRANT USAGE ON SCHEMA app TO rd",
+            "GRANT USAGE ON SCHEMA x TO rd",
+            "GRANT SELECT ON public.va TO rd",
+            "GRANT SELECT ON tp TO rd",
+            // Namesakes in a schema a later search path puts first: of the body's names and of
+            // the definition's own.
+            "CREATE FUNCTION x.c(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 5'",
+            "CREATE FUNCTION x.own(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 0'",
+        ],
+    )
+    .await;
+    // Under the creating path: c(1) = 2, b = 20, a = 21; s(2) = a(2) = 31.
+    rows(&mut su, "SELECT * FROM public.va", &["21|31"]).await;
+    rows(&mut su, "SELECT * FROM public.ma", &["21|31"]).await;
+    // Under `x, app, public` the bodies find x.c (b(1) = 60, a = 61) and the definition's own
+    // call stays app.own; a statement's own call finds x.own (a(0) = 51).
+    for sql in [
+        "SET search_path = x, app, public",
+        "REFRESH MATERIALIZED VIEW public.ma",
+    ] {
+        all(&mut su, &[sql]).await;
+    }
+    rows(&mut su, "SELECT a(own(1)), s(2)", &["51|71"]).await;
+    rows(&mut su, "SELECT * FROM public.va", &["61|71"]).await;
+    rows(&mut su, "SELECT * FROM public.ma", &["61|71"]).await;
+    all(
+        &mut su,
+        &["INSERT INTO tw VALUES (1)", "SET search_path = app, public"],
+    )
+    .await;
+    all(
+        &mut su,
+        &["INSERT INTO tw VALUES (1)", "INSERT INTO tw VALUES (2)"],
+    )
+    .await;
+    rows(&mut su, "SELECT v FROM public.hits", &["1"]).await;
+    let mut rd = connect(&engine, "rd").await;
+    all(&mut rd, &["SET search_path = app, public"]).await;
+    rows(&mut rd, "SELECT v FROM tp", &["21"]).await;
+    all(&mut rd, &["SET search_path = x, app, public"]).await;
+    rows(&mut rd, "SELECT v FROM tp", &[]).await;
+    rows(&mut rd, "SELECT * FROM public.va", &["61|71"]).await;
+    let message = refused(&mut su, "DROP FUNCTION app.own", "2BP01").await;
+    for held in ["view va", "materialized view ma", "policy pp", "trigger tg"] {
+        assert!(message.contains(held), "{held}: {message}");
+    }
+}

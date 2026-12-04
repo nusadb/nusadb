@@ -438,7 +438,10 @@ fn count_expr(expr: &ast::Expr, max: &mut usize) {
 fn count_expr_step(expr: &ast::Expr, max: &mut usize) {
     match expr {
         ast::Expr::Parameter(n) => *max = (*max).max(n + 1),
-        ast::Expr::Literal(_) | ast::Expr::Column(_) | ast::Expr::QualifiedColumn { .. } => {},
+        ast::Expr::Literal(_)
+        | ast::Expr::Column(_)
+        | ast::Expr::QualifiedColumn { .. }
+        | ast::Expr::Spliced(_) => {},
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             count_expr(left, max);
             count_expr(right, max);
@@ -626,7 +629,8 @@ fn substitute_param_exprs_step(expr: &mut ast::Expr, args: &[ast::Expr], param_n
         ast::Expr::Literal(_)
         | ast::Expr::QualifiedColumn { .. }
         | ast::Expr::ScalarSubquery(_)
-        | ast::Expr::Exists { .. } => {},
+        | ast::Expr::Exists { .. }
+        | ast::Expr::Spliced(_) => {},
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             substitute_param_exprs(left, args, param_names);
             substitute_param_exprs(right, args, param_names);
@@ -958,7 +962,7 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             }
             Ok(())
         },
-        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } => Ok(()),
+        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } | ast::Expr::Spliced(_) => Ok(()),
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             substitute_expr(left, params)?;
             substitute_expr(right, params)

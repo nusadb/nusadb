@@ -14,6 +14,10 @@
 //! and row-level security among it, is the wrapped catalog's answer. A definition an earlier release
 //! made has no record: its relation names are read as they always were, and its function names
 //! mean the default schema's functions, the only ones it could call.
+//!
+//! The record is the definition's own: the body of a SQL function the definition calls resolves
+//! its names where it is called, through the session's search path, as in a statement that calls
+//! the function directly ([`in_routine_body`](super::in_routine_body)).
 
 use nusadb_core::TableSchema;
 
@@ -140,10 +144,9 @@ impl NameBindings {
 pub(super) struct Bound<'a> {
     inner: &'a dyn Catalog,
     names: NameBindings,
-    /// Whether a name the record does not hold means the default schema's object of that name
-    /// (a definition made without a record whose names must still not follow the reader's path);
-    /// otherwise it resolves as the reader resolves it (the names of a function body the
-    /// definition calls, if the function was replaced since).
+    /// Whether a relation or sequence name the record does not hold means the default schema's
+    /// object of that name (a definition made without a record whose names must still not follow
+    /// the reader's path); otherwise it resolves as the reader resolves it.
     in_default_schema: bool,
 }
 
@@ -168,12 +171,18 @@ impl<'a> Bound<'a> {
     }
 
     fn relation(&self, name: &str) -> Option<&str> {
+        if super::in_routine_body() {
+            return None;
+        }
         self.names
             .relation_schema(name)
             .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
     }
 
     fn sequence(&self, name: &str) -> Option<&str> {
+        if super::in_routine_body() {
+            return None;
+        }
         self.names
             .sequence_schema(name)
             .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
@@ -182,10 +191,16 @@ impl<'a> Bound<'a> {
     /// A function name the record does not hold means the default schema's function: a
     /// definition made since functions had schemas records every function it calls, and before
     /// that every function was in the default schema. It never follows the reader's search path.
-    fn function<'n>(&'n self, name: &str) -> &'n str {
-        self.names
-            .function_schema(name)
-            .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+    /// The body of a function the definition calls binds nothing: it resolves as the reader does.
+    fn function<'n>(&'n self, name: &str) -> Option<&'n str> {
+        if super::in_routine_body() {
+            return None;
+        }
+        Some(
+            self.names
+                .function_schema(name)
+                .unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+        )
     }
 }
 
@@ -212,7 +227,7 @@ impl Catalog for Bound<'_> {
         self.sequence(name).map(str::to_owned)
     }
     fn bound_function(&self, name: &str) -> Option<String> {
-        Some(self.function(name).to_owned())
+        self.function(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function_in(schema, name)

@@ -26,6 +26,37 @@ thread_local! {
     static SAVEPOINT_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
+thread_local! {
+    /// Whether the block running on this thread is a function's body (see [`body_catalog`]).
+    static FUNCTION_BODY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `work`, a block's execution, with [`FUNCTION_BODY`] answering `function`, and put back what
+/// it answered before, also when `work` unwinds.
+fn running_body<R>(function: bool, work: impl FnOnce() -> R) -> R {
+    /// Puts back the outer answer.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FUNCTION_BODY.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(FUNCTION_BODY.with(|cell| cell.replace(function)));
+    work()
+}
+
+/// The catalog a statement of the running block is analyzed under. A function's body resolves its
+/// unqualified names through the session's search path, wherever the function is called from (a
+/// statement, a view, a policy, a materialized view, a trigger's `WHEN`), as a SQL function's body
+/// does; the body of a procedure, a trigger function or a `DO` block resolves them as before.
+fn body_catalog(engine: &dyn StorageEngine, txn: TxnId) -> ExecCatalog<'_> {
+    if FUNCTION_BODY.with(Cell::get) {
+        ExecCatalog::for_routine_body(engine, txn)
+    } else {
+        ExecCatalog::new(engine, txn)
+    }
+}
+
 /// A unique savepoint name for an `EXCEPTION` block.
 fn next_savepoint() -> String {
     SAVEPOINT_SEQ.with(|seq| {
@@ -230,7 +261,7 @@ pub(super) fn run_block(
         super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
-    exec_block(block, &mut env, params, engine, txn)?;
+    running_body(false, || exec_block(block, &mut env, params, engine, txn))?;
     Ok(env)
 }
 
@@ -243,7 +274,7 @@ pub(super) fn run_trigger_block(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(Env, Option<TriggerReturn>), Error> {
-    let returned = match exec_block(block, &mut env, &[], engine, txn)? {
+    let returned = match running_body(false, || exec_block(block, &mut env, &[], engine, txn))? {
         Flow::ReturnRow(row) => Some(row),
         Flow::Normal | Flow::Return(_) => None,
     };
@@ -269,7 +300,7 @@ pub(super) fn run_function_block(
         super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
-    match exec_block(block, &mut env, params, engine, txn)? {
+    match running_body(true, || exec_block(block, &mut env, params, engine, txn))? {
         Flow::Return(Some(value)) => super::eval::cast_value(value, return_ty),
         Flow::Return(None) | Flow::ReturnRow(_) | Flow::Normal => Err(Error::Coded {
             message: "control reached end of function without RETURN".to_owned(),
@@ -443,7 +474,7 @@ fn run_sql(
     txn: TxnId,
 ) -> Result<Flow, Error> {
     let bound = bind(sql.clone(), env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
+    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
     super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
     Ok(Flow::Normal)
 }
@@ -468,7 +499,7 @@ fn select_into(
         });
     }
     let bound = bind(query.clone(), env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
+    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
     let rows = match super::dispatch(crate::plan(logical), engine, txn)? {
         ExecutionResult::Rows { rows, .. } => rows,
         _ => Vec::new(),
@@ -505,7 +536,7 @@ fn eval_value(
 ) -> Result<ast::Value, Error> {
     let select = wrap_select(expr.clone());
     let bound = bind(select, env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &ExecCatalog::new(engine, txn))?;
+    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
     match super::dispatch(crate::plan(logical), engine, txn)? {
         ExecutionResult::Rows { rows, .. } => Ok(rows
             .into_iter()
@@ -1055,7 +1086,10 @@ fn bind_vars_expr_step(
                 *expr = bound;
             }
         },
-        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } | ast::Expr::Parameter(_) => {},
+        ast::Expr::Literal(_)
+        | ast::Expr::QualifiedColumn { .. }
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Spliced(_) => {},
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             bind_vars_expr(left, ctx, shadowed)?;
             bind_vars_expr(right, ctx, shadowed)?;

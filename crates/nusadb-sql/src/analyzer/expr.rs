@@ -279,6 +279,7 @@ pub(super) fn analyze_expr_agg(
         ast::Expr::FunctionCall { schema, name, args } => {
             analyze_udf_call(schema.as_deref(), name, args, scope, catalog, aggregates)
         },
+        ast::Expr::Spliced(slot) => analyze_spliced(*slot, scope, catalog, hint, aggregates),
         // A set-returning function reaching the general expression path is misplaced — it is only
         // valid at the top of a SELECT-list item, where `analyze_projection` handles it.
         ast::Expr::SetReturning { func, .. } => Err(Error::Unsupported(format!(
@@ -1130,6 +1131,9 @@ fn analyze_sql_function(
     }
     FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
     let _inlining = InliningFn;
+    // Where the call is: its arguments resolve their names there, whatever the body resolves.
+    let caller_is_a_body = super::in_routine_body();
+    let _spliced = SplicedArgs::open();
     // In a stored definition being made, the call's arguments are the definition's own text and
     // their names are bound, and the routines they call recorded, with it; the function's body
     // resolves its own names wherever it is called, as a body that is parsed at each call would,
@@ -1170,10 +1174,193 @@ fn analyze_sql_function(
                     _ => arg.clone(),
                 },
             )
+            .map(|mut arg| {
+                splice_caller_names(&mut arg, caller_is_a_body);
+                arg
+            })
             .collect();
         crate::params::substitute_param_exprs(&mut inlined, &args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
-        analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
+        // The body's own names resolve as in a direct call of the function (`in_routine_body`).
+        super::reading_routine_body(true, || {
+            analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
+        })
+    })
+}
+
+thread_local! {
+    /// The parts of the arguments of the SQL function calls being inlined on this thread that
+    /// resolve names, each with whether its caller was itself a routine body; an
+    /// [`ast::Expr::Spliced`] stands for one in the body it was substituted into.
+    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The [`SPLICED`] entries of one inlined call, taken off again when its analysis ends.
+struct SplicedArgs(usize);
+
+impl SplicedArgs {
+    fn open() -> Self {
+        Self(SPLICED.with(|spliced| spliced.borrow().len()))
+    }
+}
+
+impl Drop for SplicedArgs {
+    fn drop(&mut self) {
+        SPLICED.with(|spliced| spliced.borrow_mut().truncate(self.0));
+    }
+}
+
+/// Replace each part of `arg`, an argument of a SQL function call, that resolves a name (a
+/// function call, a subquery) with an [`ast::Expr::Spliced`] holding it, so that the body the
+/// argument is substituted into reads it with the caller's names (`caller_is_a_body`) while the
+/// body's own names resolve as a routine body's. Everything else stays in place, so the body types
+/// the argument as before.
+fn splice_caller_names(arg: &mut ast::Expr, caller_is_a_body: bool) {
+    crate::stack::grow_if_short(move || splice_caller_names_step(arg, caller_is_a_body));
+}
+
+/// [`splice_caller_names`], with the stack to go on with.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per expression variant; length tracks the AST"
+)]
+fn splice_caller_names_step(arg: &mut ast::Expr, caller_is_a_body: bool) {
+    let go = |expr: &mut ast::Expr| splice_caller_names(expr, caller_is_a_body);
+    match arg {
+        ast::Expr::FunctionCall { .. }
+        | ast::Expr::ScalarSubquery(_)
+        | ast::Expr::Exists { .. }
+        | ast::Expr::InSubquery { .. }
+        | ast::Expr::QuantifiedComparison { .. } => {
+            let slot = SPLICED.with(|spliced| spliced.borrow().len());
+            let part = std::mem::replace(arg, ast::Expr::Spliced(slot));
+            SPLICED.with(|spliced| spliced.borrow_mut().push((part, caller_is_a_body)));
+        },
+        ast::Expr::Literal(_)
+        | ast::Expr::Column(_)
+        | ast::Expr::QualifiedColumn { .. }
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Spliced(_) => {},
+        ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
+            go(left);
+            go(right);
+        },
+        ast::Expr::Unary { expr, .. }
+        | ast::Expr::IsNull { expr, .. }
+        | ast::Expr::IsJson { operand: expr, .. }
+        | ast::Expr::IsBool { expr, .. }
+        | ast::Expr::Cast { expr, .. }
+        | ast::Expr::FieldAccess { base: expr, .. }
+        | ast::Expr::AllFields(expr)
+        | ast::Expr::CastNamed { expr, .. } => go(expr),
+        ast::Expr::InList { expr, list, .. } => {
+            go(expr);
+            list.iter_mut().for_each(go);
+        },
+        ast::Expr::Between {
+            expr, low, high, ..
+        } => {
+            go(expr);
+            go(low);
+            go(high);
+        },
+        ast::Expr::Overlaps { s1, e1, s2, e2 } => {
+            go(s1);
+            go(e1);
+            go(s2);
+            go(e2);
+        },
+        ast::Expr::Like { expr, pattern, .. }
+        | ast::Expr::SimilarTo { expr, pattern, .. }
+        | ast::Expr::RegexMatch { expr, pattern, .. } => {
+            go(expr);
+            go(pattern);
+        },
+        ast::Expr::Case {
+            operand,
+            branches,
+            default,
+        } => {
+            if let Some(operand) = operand {
+                go(operand);
+            }
+            for branch in branches {
+                go(&mut branch.when);
+                go(&mut branch.then);
+            }
+            if let Some(default) = default {
+                go(default);
+            }
+        },
+        ast::Expr::Coalesce(items)
+        | ast::Expr::ScalarFunction { args: items, .. }
+        | ast::Expr::SetReturning { args: items, .. }
+        | ast::Expr::Row(items)
+        | ast::Expr::ArrayLiteral(items) => items.iter_mut().for_each(go),
+        ast::Expr::Aggregate { arg, filter, .. } => {
+            if let Some(arg) = arg {
+                go(arg);
+            }
+            if let Some(filter) = filter {
+                go(filter);
+            }
+        },
+        ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
+            go(value);
+            go(key);
+        },
+        ast::Expr::Subscript { base, index } => {
+            go(base);
+            go(index);
+        },
+        ast::Expr::ArraySlice { base, lower, upper } => {
+            go(base);
+            for bound in [lower, upper].into_iter().flatten() {
+                go(bound);
+            }
+        },
+        ast::Expr::WindowFunction(wf) => {
+            wf.args.iter_mut().for_each(go);
+            wf.partition.iter_mut().for_each(go);
+            for order in &mut wf.order {
+                go(&mut order.expr);
+            }
+            if let Some(filter) = wf.filter.as_mut() {
+                go(filter);
+            }
+        },
+        ast::Expr::WithinGroup(wg) => {
+            wg.args.iter_mut().for_each(go);
+            for order in &mut wg.order_by {
+                go(&mut order.expr);
+            }
+        },
+        ast::Expr::QuantifiedArray { expr, array, .. } => {
+            go(expr);
+            go(array);
+        },
+    }
+}
+
+/// Analyze the argument part [`splice_caller_names`] put in `slot` where its call is: with the
+/// caller's names.
+fn analyze_spliced(
+    slot: usize,
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+    hint: Option<ColumnType>,
+    aggregates: Option<&mut Vec<AggregateCall>>,
+) -> Result<TypedExpr, Error> {
+    let Some((part, caller_is_a_body)) =
+        SPLICED.with(|spliced| spliced.borrow().get(slot).cloned())
+    else {
+        return Err(Error::Internal(
+            "an argument of an inlined function is out of reach".to_owned(),
+        ));
+    };
+    super::reading_routine_body(caller_is_a_body, || {
+        analyze_expr_agg(&part, scope, catalog, hint, aggregates)
     })
 }
 

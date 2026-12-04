@@ -230,6 +230,7 @@ impl Reads<'_> {
     fn expr_step(&mut self, expr: &ast::Expr) {
         match expr {
             ast::Expr::Parameter(_)
+            | ast::Expr::Spliced(_)
             | ast::Expr::Literal(_)
             | ast::Expr::Column(_)
             | ast::Expr::QualifiedColumn { .. } => {},

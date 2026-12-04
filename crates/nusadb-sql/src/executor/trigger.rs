@@ -1633,7 +1633,10 @@ fn sub_expr_step(expr: &mut ast::Expr, refs: &RowRefs<'_>) -> Result<(), Error> 
             }
             Ok(())
         },
-        ast::Expr::Literal(_) | ast::Expr::Column(_) | ast::Expr::Parameter(_) => Ok(()),
+        ast::Expr::Literal(_)
+        | ast::Expr::Column(_)
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Spliced(_) => Ok(()),
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             sub_expr(left, refs)?;
             sub_expr(right, refs)

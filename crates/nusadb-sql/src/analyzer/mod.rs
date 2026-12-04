@@ -2960,7 +2960,8 @@ thread_local! {
 }
 
 /// Run `work` with [`in_stored_text`] answering `stored`, and put back what it answered before,
-/// also when `work` unwinds.
+/// also when `work` unwinds. A stored definition's own text is not a routine body
+/// ([`in_routine_body`]), wherever it is read from.
 pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> R {
     /// Puts back the outer answer.
     struct Restore(bool);
@@ -2970,7 +2971,39 @@ pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> 
         }
     }
     let _restore = Restore(STORED_TEXT.with(|cell| cell.replace(stored)));
+    if stored {
+        reading_routine_body(false, work)
+    } else {
+        work()
+    }
+}
+
+thread_local! {
+    /// Whether the names analyzed now are those of a routine body (see [`in_routine_body`]).
+    static ROUTINE_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` with [`in_routine_body`] answering `body`, and put back what it answered before,
+/// also when `work` unwinds.
+pub(crate) fn reading_routine_body<R>(body: bool, work: impl FnOnce() -> R) -> R {
+    /// Puts back the outer answer.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROUTINE_BODY.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(ROUTINE_BODY.with(|cell| cell.replace(body)));
     work()
+}
+
+/// Whether the names analyzed now are those of the body of a SQL function being inlined where it
+/// is called. A body resolves its names where it is called, through the session's search path and
+/// temporary schema, as it does in a statement that calls the function directly: never through the
+/// names a stored definition that calls the function was bound to, nor through the search path the
+/// definition keeps. The arguments of the call are the caller's text and keep the caller's names.
+pub(crate) fn in_routine_body() -> bool {
+    ROUTINE_BODY.with(std::cell::Cell::get)
 }
 
 /// Whether the expression analyzed now is a stored definition's own text (see
