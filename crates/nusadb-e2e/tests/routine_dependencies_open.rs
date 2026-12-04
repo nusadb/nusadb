@@ -131,6 +131,15 @@ async fn opening_forgets_what_an_earlier_release_dropped_and_rereads_what_it_cha
     refused(root, "DROP FUNCTION f", "2BP01").await;
     let synced = nusadb_sql::sync_routine_dependencies(&*db.engine).unwrap();
     assert_eq!((synced.recorded, synced.forgotten), (1, 1), "{synced:?}");
+    // The rows of the dropped view are gone, and `v` is recorded calling `g` alone.
+    assert_eq!(
+        ok(
+            root,
+            &format!("SELECT name, routine_name FROM {CATALOG} ORDER BY name, routine_name")
+        )
+        .await,
+        [[Some("v".to_owned()), Some("g".to_owned())]]
+    );
     ok(root, "BEGIN").await;
     ok(root, "DROP FUNCTION f").await;
     ok(root, "ROLLBACK").await;
