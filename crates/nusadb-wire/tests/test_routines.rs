@@ -523,36 +523,36 @@ async fn creating_calling_replacing_and_dropping_routines_need_their_privileges(
 }
 
 #[tokio::test]
-async fn another_role_cannot_put_its_function_in_front_of_a_policy_or_a_trigger() {
+async fn a_policy_and_a_trigger_call_the_functions_they_were_made_with_whatever_the_search_path() {
     let (engine, mut su) = setup().await;
     for sql in [
-        "CREATE ROLE evil LOGIN",
-        "CREATE SCHEMA evil",
-        "GRANT USAGE, CREATE ON SCHEMA evil TO evil",
-        "CREATE TABLE secret (id INT, owner_name TEXT)",
-        "INSERT INTO secret VALUES (1, 'evil'), (2, 'other')",
+        "CREATE ROLE alt LOGIN",
+        "CREATE SCHEMA alt",
+        "GRANT USAGE, CREATE ON SCHEMA alt TO alt",
+        "CREATE TABLE owned (id INT, owner_name TEXT)",
+        "INSERT INTO owned VALUES (1, 'alt'), (2, 'other')",
         "CREATE FUNCTION allowed(o TEXT) RETURNS BOOL LANGUAGE SQL AS 'SELECT o = current_user'",
-        "ALTER TABLE secret ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY own ON secret USING (allowed(owner_name))",
-        "GRANT SELECT ON secret TO evil",
+        "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON owned USING (allowed(owner_name))",
+        "GRANT SELECT ON owned TO alt",
     ] {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
-    let mut evil = connect(&engine, "evil").await;
+    let mut alt = connect(&engine, "alt").await;
     assert_eq!(
         run(
-            &mut evil,
-            "CREATE FUNCTION evil.allowed(o TEXT) RETURNS BOOL LANGUAGE SQL AS 'SELECT true'"
+            &mut alt,
+            "CREATE FUNCTION alt.allowed(o TEXT) RETURNS BOOL LANGUAGE SQL AS 'SELECT true'"
         )
         .await,
         ok(&[])
     );
     assert_eq!(
-        run(&mut evil, "SET search_path = evil, public").await,
+        run(&mut alt, "SET search_path = alt, public").await,
         ok(&[])
     );
     // The policy reads the function it was made with, whatever the reader's search path.
-    assert_eq!(run(&mut evil, "SELECT id FROM secret").await, ok(&["1"]));
+    assert_eq!(run(&mut alt, "SELECT id FROM owned").await, ok(&["1"]));
     // A trigger keeps the function it named when it was made.
     for sql in [
         "CREATE TABLE audit (x TEXT)",
@@ -881,11 +881,12 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
     assert_eq!(run(&mut su, "DROP FUNCTION \"TrgQ\"()").await, err("2BP01"));
-    // A policy calling a quoted name keeps it, so no other role can plant one in its place.
+    // A function a policy calls by a quoted name is held, and one of its name and schema is
+    // refused while it exists.
     for sql in [
-        "CREATE ROLE planter LOGIN",
+        "CREATE ROLE maker LOGIN",
         "CREATE ROLE reader LOGIN",
-        "GRANT CREATE ON SCHEMA public TO planter",
+        "GRANT CREATE ON SCHEMA public TO maker",
         "CREATE FUNCTION gate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
         "CREATE TABLE guarded (id INT, v INT)",
         "INSERT INTO guarded VALUES (1, 1), (2, -5)",
@@ -896,10 +897,10 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
         assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
     }
     assert_eq!(run(&mut su, "DROP FUNCTION gate(INT)").await, err("2BP01"));
-    let mut planter = connect(&engine, "planter").await;
+    let mut maker = connect(&engine, "maker").await;
     assert_eq!(
         run(
-            &mut planter,
+            &mut maker,
             "CREATE FUNCTION gate(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'"
         )
         .await,

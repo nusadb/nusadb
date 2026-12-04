@@ -126,16 +126,16 @@ async fn setup() -> (Arc<dyn StorageEngine>, Conn) {
 }
 
 #[tokio::test]
-async fn a_policy_keeps_its_function_however_its_text_is_spelled_and_nothing_is_planted() {
+async fn a_function_a_policy_or_a_when_calls_after_an_escaped_quote_is_held() {
     let (engine, mut su) = setup().await;
     all(
         &mut su,
         &[
             "CREATE ROLE fo LOGIN",
             "CREATE ROLE rd LOGIN",
-            "CREATE ROLE pl LOGIN",
+            "CREATE ROLE other LOGIN",
             "GRANT CREATE ON SCHEMA public TO fo",
-            "GRANT CREATE ON SCHEMA public TO pl",
+            "GRANT CREATE ON SCHEMA public TO other",
             "CREATE TABLE t (v INT)",
             "INSERT INTO t VALUES (1), (-5)",
             "GRANT SELECT ON t TO rd",
@@ -164,9 +164,10 @@ async fn a_policy_keeps_its_function_however_its_text_is_spelled_and_nothing_is_
         "cannot drop function hq(INT) because other objects depend on it: policy p1 on table t \
          depends on function hq(INT)"
     );
-    let mut pl = connect(&engine, "pl").await;
+    // While it is held it exists, so a function of its name and schema is refused.
+    let mut other = connect(&engine, "other").await;
     refused(
-        &mut pl,
+        &mut other,
         "CREATE FUNCTION hq(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
         "42723",
     )
@@ -178,7 +179,7 @@ async fn a_policy_keeps_its_function_however_its_text_is_spelled_and_nothing_is_
         &mut su,
         &[
             "CREATE TABLE w (v INT)",
-            "CREATE TABLE loot (x TEXT)",
+            "CREATE TABLE notes (x TEXT)",
             "GRANT INSERT ON w TO rd",
             "CREATE FUNCTION tf() RETURNS trigger LANGUAGE nusascript AS \
              $$ BEGIN RETURN NEW; END $$",
