@@ -6620,6 +6620,9 @@ struct ExecCatalog<'a> {
     /// Whether the catalog resolves the statements of a routine body (see
     /// [`for_routine_body`](Self::for_routine_body)).
     routine_body: bool,
+    /// The session's search path, once [`session_search_path`](Self::session_search_path) has
+    /// read it: one statement's analysis reads it once.
+    session_path: OnceCell<Vec<String>>,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -6635,12 +6638,14 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
+            session_path: OnceCell::new(),
         }
     }
 
-    /// A catalog for a statement of the body of a NusaScript function, run as the role the
-    /// enclosing statement runs as: its unqualified names resolve through the session's search
-    /// path and temporary schema, as the names of a SQL function's body do where it is called.
+    /// A catalog for a statement of a routine body (a NusaScript function's, a procedure's, a
+    /// trigger function's, a trigger's action or a `DO` block's), run as the role the enclosing
+    /// statement runs as: its unqualified names resolve through the session's search path and
+    /// temporary schema, as the names of a SQL function's body do where it is called.
     fn for_routine_body(engine: &'a dyn StorageEngine, txn: TxnId) -> Self {
         Self {
             routine_body: true,
@@ -6656,17 +6661,21 @@ impl<'a> ExecCatalog<'a> {
 
     /// The session's search path, as a statement of the session resolves through it.
     fn session_search_path(&self) -> Vec<String> {
-        let own = session_ctx::current_temp_schema();
-        temp_schemas::visible_search_path(
-            self.engine,
-            function::search_path_for(
-                self.engine,
-                session_ctx::setting("search_path").as_deref(),
-                &self.user,
-            ),
-            own.as_deref(),
-            || crate::Catalog::is_superuser(self),
-        )
+        self.session_path
+            .get_or_init(|| {
+                let own = session_ctx::current_temp_schema();
+                temp_schemas::visible_search_path(
+                    self.engine,
+                    function::search_path_for(
+                        self.engine,
+                        session_ctx::setting("search_path").as_deref(),
+                        &self.user,
+                    ),
+                    own.as_deref(),
+                    || crate::Catalog::is_superuser(self),
+                )
+            })
+            .clone()
     }
 
     /// A catalog to resolve the stored definition of a materialized view under, on behalf of its
@@ -6690,6 +6699,7 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
+            session_path: OnceCell::new(),
         }
     }
 

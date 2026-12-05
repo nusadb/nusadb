@@ -26,35 +26,12 @@ thread_local! {
     static SAVEPOINT_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-thread_local! {
-    /// Whether the block running on this thread is a function's body (see [`body_catalog`]).
-    static FUNCTION_BODY: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Run `work`, a block's execution, with [`FUNCTION_BODY`] answering `function`, and put back what
-/// it answered before, also when `work` unwinds.
-fn running_body<R>(function: bool, work: impl FnOnce() -> R) -> R {
-    /// Puts back the outer answer.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FUNCTION_BODY.with(|cell| cell.set(self.0));
-        }
-    }
-    let _restore = Restore(FUNCTION_BODY.with(|cell| cell.replace(function)));
-    work()
-}
-
-/// The catalog a statement of the running block is analyzed under. A function's body resolves its
-/// unqualified names through the session's search path, wherever the function is called from (a
-/// statement, a view, a policy, a materialized view, a trigger's `WHEN`), as a SQL function's body
-/// does; the body of a procedure, a trigger function or a `DO` block resolves them as before.
+/// The catalog a statement of the running block is analyzed under. A routine body (a function's,
+/// a procedure's, a trigger function's or a `DO` block's) resolves its unqualified names through
+/// the session's search path, wherever it runs from (a statement, a view, a policy, a materialized
+/// view, a trigger, a `CALL`), as a SQL function's body does.
 fn body_catalog(engine: &dyn StorageEngine, txn: TxnId) -> ExecCatalog<'_> {
-    if FUNCTION_BODY.with(Cell::get) {
-        ExecCatalog::for_routine_body(engine, txn)
-    } else {
-        ExecCatalog::new(engine, txn)
-    }
+    ExecCatalog::for_routine_body(engine, txn)
 }
 
 /// A unique savepoint name for an `EXCEPTION` block.
@@ -261,7 +238,7 @@ pub(super) fn run_block(
         super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
-    running_body(false, || exec_block(block, &mut env, params, engine, txn))?;
+    exec_block(block, &mut env, params, engine, txn)?;
     Ok(env)
 }
 
@@ -274,7 +251,7 @@ pub(super) fn run_trigger_block(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(Env, Option<TriggerReturn>), Error> {
-    let returned = match running_body(false, || exec_block(block, &mut env, &[], engine, txn))? {
+    let returned = match exec_block(block, &mut env, &[], engine, txn)? {
         Flow::ReturnRow(row) => Some(row),
         Flow::Normal | Flow::Return(_) => None,
     };
@@ -300,7 +277,7 @@ pub(super) fn run_function_block(
         super::eval::room_for_copy(value)?;
         env.insert(name.clone(), value.clone());
     }
-    match running_body(true, || exec_block(block, &mut env, params, engine, txn))? {
+    match exec_block(block, &mut env, params, engine, txn)? {
         Flow::Return(Some(value)) => super::eval::cast_value(value, return_ty),
         Flow::Return(None) | Flow::ReturnRow(_) | Flow::Normal => Err(Error::Coded {
             message: "control reached end of function without RETURN".to_owned(),
@@ -811,10 +788,16 @@ struct BindCtx<'a> {
 }
 
 /// The column names of `name` (empty if the table/view is unknown), used to shadow like-named variables.
+/// An unqualified name is the table the statement itself resolves: the session's temporary table of
+/// the name, else the first schema of the session's search path holding one.
 fn table_columns(name: &str, ctx: &BindCtx) -> Result<HashSet<String>, Error> {
-    Ok(ctx
-        .engine
-        .lookup_table_as_of(ctx.txn, name)?
+    let table = match crate::analyzer::split_qualified(name) {
+        (Some(_), _) => ctx.engine.lookup_table_as_of(ctx.txn, name)?,
+        (None, bare) => {
+            crate::analyzer::unqualified_table(bare, &body_catalog(ctx.engine, ctx.txn))?
+        },
+    };
+    Ok(table
         .map(|schema| schema.columns.into_iter().map(|c| c.name).collect())
         .unwrap_or_default())
 }

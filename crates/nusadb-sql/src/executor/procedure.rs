@@ -285,7 +285,7 @@ fn analyze_body_statement(
     let mut bound: Vec<(String, usize)> = Vec::new();
     loop {
         let substituted = crate::params::substitute_named_values(stmt.clone(), inputs, &bound)?;
-        match crate::analyze(substituted, &ExecCatalog::new(engine, txn)) {
+        match crate::analyze(substituted, &ExecCatalog::for_routine_body(engine, txn)) {
             Err(Error::ColumnNotFound { column, .. } | Error::UndefinedColumn(column))
                 if !bound.iter().any(|(name, _)| *name == column) =>
             {
@@ -341,7 +341,7 @@ pub(super) fn run_do(
         super::script::run_block(&block, &[], &[], engine, txn)?;
     } else {
         for stmt in crate::parser::parse_statements(body)? {
-            let logical = crate::analyze(stmt, &ExecCatalog::new(engine, txn))?;
+            let logical = crate::analyze(stmt, &ExecCatalog::for_routine_body(engine, txn))?;
             super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
         }
     }
