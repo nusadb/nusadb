@@ -1063,7 +1063,8 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
 /// `q` of schema `app`, so a default-schema sequence whose name merely holds that dot is not it.
 /// A part in double quotes is the name between them (`'app."Sq"'` and `'"app"."Sq"'` name
 /// sequence `Sq` of schema `app`). An unqualified name, quoted or not, finds the session's own
-/// temporary sequence first.
+/// temporary sequence first, then the sequence of the first schema of the session's search path
+/// that has one.
 fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
     // The session's own temporary sequence of `name` (a temporary `SERIAL` column's), as a bare
     // table name finds its temporary table.
@@ -1094,27 +1095,16 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         return Ok(key);
     }
     if let Some([quoted]) = parts.as_deref() {
-        if let Some(key) = own_temporary(quoted)? {
-            return Ok(key);
-        }
-        // The default schema's sequence of that whole name, never another schema's of that key.
-        if let Some(txn) = super::eval::exec_txn()
-            && !super::filed_key_is(
-                engine,
-                txn,
-                super::object_schema::SEQUENCE,
-                quoted,
-                nusadb_core::PUBLIC_SCHEMA,
-            )?
-        {
-            return Err(Error::ObjectNotFound(format!(
-                "sequence \"{quoted}\" does not exist"
-            )));
-        }
-        return Ok(quoted.to_owned());
+        return Ok(match own_temporary(quoted)? {
+            Some(key) => key,
+            None => on_search_path(engine, quoted)?,
+        });
     }
     let Some((schema, _)) = text.split_once('.') else {
-        return Ok(own_temporary(text)?.unwrap_or_else(|| text.to_owned()));
+        return Ok(match own_temporary(text)? {
+            Some(key) => key,
+            None => on_search_path(engine, text)?,
+        });
     };
     let Some(txn) = super::eval::exec_txn() else {
         return Ok(text.to_owned());
@@ -1135,6 +1125,33 @@ fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error>
         return Ok(bare.to_owned());
     }
     Ok(text.to_owned())
+}
+
+/// The key of the sequence `name` of the first schema of the session's search path that has one,
+/// as an unqualified relation name finds its table. Another session's temporary schema is passed
+/// over. Outside a statement the name is the default schema's key.
+///
+/// # Errors
+/// `42704` when no schema of the path has the sequence; storage errors.
+fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Error> {
+    let Some(txn) = super::eval::exec_txn() else {
+        return Ok(name.to_owned());
+    };
+    let own = super::session_ctx::current_temp_schema();
+    let path = super::temp_schemas::visible_search_path(
+        engine,
+        super::function::pinned_search_path(engine),
+        own.as_deref(),
+        || false,
+    );
+    for schema in path {
+        if super::sequence_in(engine, txn, &schema, name)? {
+            return Ok(crate::analyzer::qualified_display(&schema, name));
+        }
+    }
+    Err(Error::ObjectNotFound(format!(
+        "sequence \"{name}\" does not exist"
+    )))
 }
 
 /// Evaluate one sequence built-in against the engine, returning its `INT` result. The first
