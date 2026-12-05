@@ -2259,13 +2259,21 @@ rule (what the schema drops with them holds nothing). An unqualified `CREATE FUN
 PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no schema
 selected to create in).
 
-A function's body resolves its unqualified names when it runs, through the `search_path` of the
-session whose statement calls the function, and its temporary schema: the same names whether the
-statement calls the function directly or through a view, a materialized view, a policy or a
-trigger's `WHEN`, for a SQL body and for the statements of a NusaScript body, and through every
-function it calls in turn. A name the body qualifies (`app.helper(v)`) is the same in every
-session. The statements of a procedure, a trigger function or a `DO` block resolve an unqualified
-name in the session's temporary schema and then in the default schema, whatever the `search_path`.
+A routine's body resolves its unqualified names when it runs, through the `search_path` of the
+session whose statement runs it, and its temporary schema, as a statement of that session resolves
+them: tables, views, sequences (the name a `nextval`, `currval` or `setval` literal gives too),
+functions and procedures. That holds for the body of a function, whether the statement calls the
+function directly or through a view, a materialized view, a policy or a trigger's `WHEN`; of a
+procedure a `CALL` runs; of a trigger function and a trigger's action, which resolve them through
+the path of the session whose statement fires the trigger (through a view's `INSTEAD OF` trigger, a
+write a policy checks, or another trigger's write alike); and of a `DO` block. It holds for a SQL
+body and for the statements of a NusaScript body, and through every routine the body calls in turn.
+The session's temporary table or sequence of a name comes first, and a routine is never looked up in
+its temporary schema. The path is read at every run, so after `SET search_path` the next firing of a
+trigger, the next `CALL` and the next execution of a prepared statement use the new one. A name the
+body qualifies (`app.helper(v)`) is the same in every session; qualify the names a body must find in
+one schema whatever the session's path. The function a trigger runs is the one `EXECUTE FUNCTION`
+named when the trigger was created.
 
 A stored definition keeps calling the function it resolved when it was made: a later `search_path`
 (another role's schema put in front, say), or a function of the name made since in a schema ahead
@@ -2572,7 +2580,9 @@ row, and a statement-level trigger has neither, so a condition naming one is ref
 such a condition. The trigger calls the functions its condition names whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
 function resolves its own names through that statement's `search_path`. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
-function, so several triggers can share one body:
+function, so several triggers can share one body. The action's statement and the function's body
+resolve their unqualified names as the trigger fires, through the `search_path` and temporary schema
+of the session whose statement fires it (see [Routines and triggers](#routines-and-triggers)):
 
 ```sql
 CREATE FUNCTION log_stock() RETURNS trigger LANGUAGE nusascript AS $$
@@ -3260,8 +3270,10 @@ qualified (`t.session_user`) or quoted (`"session_user"`).
 
 ### Sequences
 
-`nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`. See
-[Access control](#access-control) for the privileges each needs.
+`nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`. An unqualified name is the
+session's temporary sequence of that name, else the sequence of the first schema of the
+`search_path` that has one, in a statement and in a routine's body alike; `'app.seq'` names the
+sequence of schema `app`. See [Access control](#access-control) for the privileges each needs.
 
 ### Aggregates
 

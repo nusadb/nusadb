@@ -1074,6 +1074,22 @@ after a role, that role's unqualified names resolve in that schema first, and it
 schemas `information_schema.schemata` lists with your role names, and qualify such names, or set
 `search_path`, where they should keep meaning `public`.
 
+**Names in trigger, procedure and `DO` bodies.** The statements of a trigger function, a trigger's
+action, a procedure and a `DO` block resolve their unqualified names through the `search_path` of
+the session that fires the trigger, makes the call or runs the block, and its temporary tables
+first, as a function's body does (see Routines and triggers in [the SQL
+reference](sql-reference.md#routines-and-triggers)); so does an unqualified sequence name in
+`nextval`, `currval` and `setval`, in any statement. `public` is searched last whatever the path
+names, so a body whose names are found in `public` keeps finding them under the default path, under
+any path that lists `public`, and under a path that leaves it out. What changes is where a schema
+the session's path names ahead of `public` holds an object of the same name, or the session has a
+temporary table of the name: the body now uses that object. A session whose path does not list
+`public` gets the objects of the schemas it does list first, and `public`'s for names they do not
+hold. Before upgrading, look for tables, views, sequences, functions and procedures whose names
+exist in more than one schema on the paths your sessions use (`information_schema.tables`,
+`information_schema.routines`), and qualify the names in bodies that must keep meaning one schema
+(`INSERT INTO public.audit ...`).
+
 **Column defaults outside `public`.** Earlier releases stored the default of a column
 added with `ALTER TABLE schema.table ADD COLUMN ... DEFAULT ...` under the bare table name, so an
 insert into `schema.table` left the column `NULL`, and a table of the same name in `public` with a
