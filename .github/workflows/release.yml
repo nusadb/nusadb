@@ -244,7 +244,8 @@ jobs:
           set -euo pipefail
           NAME="nusadb-$TAG-$TARGET"
           if [[ "$RUNNER_IMAGE" == "windows-latest" ]]; then
-            LIST=$(7z l "dist/$NAME.zip")
+            # 7-Zip on Windows lists paths with backslashes.
+            LIST=$(7z l "dist/$NAME.zip" | tr '\\' '/')
           else
             LIST=$(tar tzf "dist/$NAME.tar.gz")
           fi
