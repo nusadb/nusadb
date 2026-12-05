@@ -1013,4 +1013,26 @@ async fn the_user_entry_of_the_search_path_names_the_roles_own_schema() {
         run(&mut su, "SELECT current_schema()").await,
         ok(&["public"])
     );
+    // A prepared statement, and the body of a function a materialized view calls as its owner
+    // refreshes it, resolve through the entry too.
+    for sql in [
+        "RESET search_path",
+        "CREATE FUNCTION public.via_ua() RETURNS INT LANGUAGE SQL AS 'SELECT ua()'",
+    ] {
+        assert_eq!(run(&mut su, sql).await, ok(&[]), "{sql}");
+    }
+    for sql in [
+        "CREATE MATERIALIZED VIEW public.am AS SELECT via_ua() AS x",
+        "REFRESH MATERIALIZED VIEW public.am",
+        "PREPARE pv AS SELECT v FROM tu",
+    ] {
+        assert_eq!(run(&mut alice, sql).await, ok(&[]), "{sql}");
+    }
+    assert_eq!(run(&mut alice, "SELECT x FROM public.am").await, ok(&["1"]));
+    assert_eq!(run(&mut alice, "EXECUTE pv").await, ok(&["1"]));
+    assert_eq!(
+        run(&mut su, "REFRESH MATERIALIZED VIEW public.am").await,
+        ok(&[])
+    );
+    assert_eq!(run(&mut su, "SELECT x FROM public.am").await, ok(&["1"]));
 }
