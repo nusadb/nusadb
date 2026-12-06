@@ -1006,6 +1006,21 @@ pub(super) fn check_whole(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
+    if held_twice(scope, engine, txn)?.is_some() {
+        return Err(scope.violation());
+    }
+    Ok(())
+}
+
+/// A key two live rows of `scope`'s partitions share, if any: one read of every partition.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn held_twice(
+    scope: &Scope,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<Key>, Error> {
     let mut all: Vec<Key> = Vec::new();
     for leaf in leaves_of(scope, engine, txn)? {
         all.extend(
@@ -1015,13 +1030,10 @@ pub(super) fn check_whole(
         );
     }
     all.sort_by(|a, b| dml::unique_key_cmp(a, b));
-    if all
-        .windows(2)
-        .any(|w| matches!(w, [a, b] if dml::unique_key_cmp(a, b) == std::cmp::Ordering::Equal))
-    {
-        return Err(scope.violation());
-    }
-    Ok(())
+    Ok(all.windows(2).find_map(|w| match w {
+        [a, b] if dml::unique_key_cmp(a, b) == std::cmp::Ordering::Equal => Some(a.clone()),
+        _ => None,
+    }))
 }
 
 /// The partitions of a scope, listed once for many lookups. List them after locking the keys to

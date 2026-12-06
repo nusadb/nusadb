@@ -3,8 +3,8 @@
 //! A primary key, unique, foreign key or exclusion constraint's index goes only with the
 //! constraint: `DROP INDEX` refuses it with `2BP01` in every spelling, and nothing a refused list
 //! names is dropped. A data directory an earlier release wrote may hold a constraint whose index is
-//! gone; such a table stays usable, and every statement that drops the constraint or the table
-//! works.
+//! gone; such a table stays usable, every statement that drops the constraint or the table works,
+//! and `REINDEX` builds the index again.
 //!
 //! The fixture `constraint_without_index.wal` is the log of a data directory an earlier release
 //! wrote, holding:
@@ -32,6 +32,19 @@
 //!   and the parent's index gone;
 //! - `k5 (a, b, PRIMARY KEY (a, b))` and `k5c (a, b, CONSTRAINT k5c_a UNIQUE (a), FOREIGN KEY
 //!   (a, b) REFERENCES k5 ON UPDATE CASCADE)`, each holding (1, 1) and (2, 2), `k5c_a` replaced.
+//!
+//! The fixture `constraint_index_ids.wal` is the log of a directory holding `other (id PK, u, v)`
+//! with (1, 1, 1) and (2, 2, 2), `p (id PK)` with 1 and 2, `ch (id PK, p, CONSTRAINT ch_fk
+//! FOREIGN KEY (p) REFERENCES p)` with (1, 1), `z (id PK)` with 1 and 2 and `y (id, CONSTRAINT y_u
+//! UNIQUE (id))` with 1 and 2, where the indexes of `ch_fk`, `z_pkey` and `y_u`, the last three
+//! created, are gone.
+//!
+//! The directory `constraint_index_reused` holds `keep1 (id PK, u, w)` with (1, 1, 1) and
+//! (2, 2, 2), `a (id PK, v)`, `b (id PK, v)` with (1, 'a') and (2, 'b') and `c (id PK)` with 1
+//! and 2, whose key indexes are gone, then a checkpoint image; after a restart the same release
+//! gave the ids of those indexes to `a_pkey`, created over `a (id) WHERE id > 100` (and `a` then
+//! took (1, 'dup') next to (1, 'a'), (2, 'b') and (200, 'c')), to the unique index `keep1_u` over
+//! `keep1 (u)` and to the key of a new table `newt (id PK)` holding 1.
 
 #![allow(
     clippy::unwrap_used,
@@ -173,15 +186,22 @@ async fn a_role_that_does_not_own_the_table_is_refused_for_the_privilege() {
     refused(&mut db.owner, "DROP INDEX tpk_pkey", REQUIRED).await;
 }
 
-/// A copy of the fixture as the log of a fresh data directory under `dir`.
-fn legacy_log(dir: &Path) -> std::path::PathBuf {
+/// A copy of the fixture `name` as the log of a fresh data directory under `dir`.
+fn fixture_log(dir: &Path, name: &str) -> std::path::PathBuf {
     let wal = dir.join("btree.wal");
     std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/constraint_without_index.wal"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
         &wal,
     )
     .expect("copy the fixture");
     wal
+}
+
+/// A copy of the fixture `constraint_without_index.wal`.
+fn legacy_log(dir: &Path) -> std::path::PathBuf {
+    fixture_log(dir, "constraint_without_index.wal")
 }
 
 fn engine_at(wal: &Path) -> Arc<dyn StorageEngine> {
@@ -272,16 +292,168 @@ async fn an_index_under_a_lost_index_name_does_not_check_the_key() {
     assert_eq!(one(&mut c, "SELECT v FROM d1 WHERE id = 2").await, "up");
 }
 
-/// A copy of the fixture `constraint_index_namesakes.wal` as the log of a fresh data directory
-/// under `dir`.
+#[tokio::test]
+async fn a_constraint_whose_index_is_gone_stays_enforced_and_its_index_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = legacy_log(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    // Reads and writes work, and every key is still enforced.
+    assert_eq!(one(&mut c, "SELECT v FROM d1 WHERE id = 2").await, "b");
+    for (sql, code) in [
+        ("INSERT INTO d1 VALUES (1, 'x')", "23505"),
+        ("UPDATE d1 SET id = 3 WHERE id = 2", "23505"),
+        ("INSERT INTO d1c VALUES (99)", "23503"),
+        ("DELETE FROM d1 WHERE id = 1", "23503"),
+        ("INSERT INTO d2 VALUES (5, 10)", "23505"),
+        ("INSERT INTO d3 VALUES (1, 1)", "23505"),
+        ("INSERT INTO app.d5 VALUES (1)", "23505"),
+        ("INSERT INTO d6c VALUES (5)", "23503"),
+        ("INSERT INTO d7 VALUES (1, '[1,5)'), (1, '[3,7)')", "23P01"),
+        ("INSERT INTO d8 VALUES (3, 1)", "23505"),
+    ] {
+        refused(&mut c, sql, code).await;
+    }
+    for sql in [
+        "INSERT INTO d1 VALUES (10, 'new')",
+        "UPDATE d1 SET v = 'bb' WHERE id = 2",
+        "DELETE FROM d1 WHERE id = 10",
+        "INSERT INTO d2 VALUES (5, NULL)",
+        "ANALYZE d1",
+        "VACUUM d1",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    // An index created since under a lost index's name is not the constraint's: a partial one
+    // holding no row does not let a duplicate through, and it must go before REINDEX builds the
+    // constraint's own.
+    ok(&mut c, "CREATE INDEX d2_u ON d2 (w) WHERE w > 100").await;
+    refused(&mut c, "INSERT INTO d2 VALUES (9, 10)", "23505").await;
+    refused(&mut c, "REINDEX TABLE d2", "42P07").await;
+    ok(&mut c, "DROP INDEX d2_u").await;
+    // REINDEX builds each lost index again, named by its table, its constraint or the database.
+    for sql in [
+        "REINDEX TABLE d1",
+        "REINDEX TABLE d2",
+        "REINDEX INDEX d8_pkey",
+        "REINDEX TABLE d4",
+        "REINDEX TABLE d6c",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    for name in ["d1_pkey", "d2_u", "d4_pkey", "d6c_fkey1", "d8_pkey"] {
+        assert_eq!(indexes_named(&mut c, name).await, "1", "{name}");
+    }
+    assert_eq!(indexes_named(&mut c, "d8_u_key").await, "0");
+    for (sql, code) in [
+        ("INSERT INTO d1 VALUES (1, 'x')", "23505"),
+        ("INSERT INTO d1c VALUES (99)", "23503"),
+        ("INSERT INTO d2 VALUES (9, 10)", "23505"),
+        ("INSERT INTO d4c VALUES (1)", "23503"),
+        ("INSERT INTO d6c VALUES (5)", "23503"),
+        ("INSERT INTO d8 VALUES (1, 3)", "23505"),
+        ("INSERT INTO d8 VALUES (3, 1)", "23505"),
+        // The rebuilt index is the constraint's own: it is refused alone too.
+        ("DROP INDEX d1_pkey", REQUIRED),
+    ] {
+        refused(&mut c, sql, code).await;
+    }
+    // Every statement that drops a constraint without its index works.
+    for sql in [
+        "ALTER TABLE d8 DROP CONSTRAINT d8_u_key",
+        "INSERT INTO d8 VALUES (3, 1)",
+        "ALTER TABLE d3 DROP COLUMN b",
+        "INSERT INTO d3 VALUES (1)",
+        "ALTER TABLE d7 DROP CONSTRAINT d7_excl",
+        "DROP SCHEMA app CASCADE",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    drop(c);
+    close(engine).await;
+    holds_after_a_restart(&wal).await;
+}
+
+/// After a restart, the rebuilt indexes are there, the keys hold, and every damaged table drops.
+async fn holds_after_a_restart(wal: &Path) {
+    let engine = engine_at(wal);
+    let mut c = open(&engine, ROOT).await;
+    for name in ["d1_pkey", "d2_u", "d4_pkey", "d6c_fkey1", "d8_pkey"] {
+        assert_eq!(indexes_named(&mut c, name).await, "1", "{name}");
+    }
+    refused(&mut c, "INSERT INTO d1 VALUES (1, 'x')", "23505").await;
+    assert_eq!(
+        one(&mut c, "SELECT count(*) FROM d3 WHERE a = 1").await,
+        "3"
+    );
+    for sql in [
+        "DROP TABLE d1c",
+        "DROP TABLE d1",
+        "DROP TABLE d2",
+        "DROP TABLE d3",
+        "DROP TABLE d4c",
+        "DROP TABLE d4",
+        "DROP TABLE d6c",
+        "DROP TABLE d6",
+        "DROP TABLE d7",
+        "DROP TABLE d8",
+        // The names are free again.
+        "CREATE TABLE d1 (id INT PRIMARY KEY)",
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.d5 (id INT PRIMARY KEY)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    assert_eq!(
+        one(
+            &mut c,
+            "SELECT count(*) FROM information_schema.table_constraints \
+             WHERE table_name LIKE 'd_%' AND table_name <> 'd1' AND table_name <> 'd5'"
+        )
+        .await,
+        "0"
+    );
+}
+
+/// A copy of the fixture `constraint_index_namesakes.wal`.
 fn namesakes_log(dir: &Path) -> std::path::PathBuf {
-    let wal = dir.join("btree.wal");
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/constraint_index_namesakes.wal"),
-        &wal,
+    fixture_log(dir, "constraint_index_namesakes.wal")
+}
+
+/// A copy of the fixture directory `constraint_index_reused` (log, checkpoint image and its pages)
+/// as a fresh data directory under `dir`; the path of its log.
+fn reused_dir(dir: &Path) -> std::path::PathBuf {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/constraint_index_reused");
+    let pages = dir.join("btree.wal.pages");
+    std::fs::create_dir_all(&pages).expect("pages directory");
+    for name in ["btree.wal", "btree.wal.ckpt"] {
+        std::fs::copy(from.join(name), dir.join(name)).expect("copy the fixture");
+    }
+    for entry in std::fs::read_dir(from.join("btree.wal.pages")).expect("fixture pages") {
+        let entry = entry.expect("fixture page segment");
+        std::fs::copy(entry.path(), pages.join(entry.file_name())).expect("copy a segment");
+    }
+    dir.join("btree.wal")
+}
+
+/// The SQLSTATE and message `sql` is refused with.
+async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
+    wire_session::send(
+        conn,
+        nusadb_wire::FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
     )
-    .expect("copy the fixture");
-    wal
+    .await;
+    let mut refused = None;
+    loop {
+        match wire_session::next(conn).await {
+            nusadb_wire::BackendMessage::Error { code, message } => refused = Some((code, message)),
+            nusadb_wire::BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
 }
 
 /// How many rows of `table` hold `key` in `column`.
@@ -375,4 +547,178 @@ async fn a_key_held_twice_does_not_stop_writes_of_other_keys() {
     ok(&mut c, "DROP INDEX k1_pkey").await;
     ok(&mut c, "INSERT INTO k1 VALUES (5000, 'n')").await;
     refused(&mut c, "INSERT INTO k1 VALUES (1, 'n')", "23505").await;
+}
+
+/// `REINDEX` builds a lost index only once the name is free and no key is held twice; the
+/// duplicate is found with a query and removed, and the key is then checked through the index.
+#[tokio::test]
+async fn a_key_held_twice_is_rebuilt_once_the_duplicate_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = namesakes_log(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    // Emptying the table and renaming a key column declare the key again too.
+    for sql in [
+        "REINDEX TABLE k1",
+        "TRUNCATE k1",
+        "ALTER TABLE k1 RENAME COLUMN id TO key",
+    ] {
+        refused(&mut c, sql, "42P07").await;
+    }
+    ok(&mut c, "DROP INDEX k1_pkey").await;
+    for sql in ["REINDEX TABLE k1", "ALTER TABLE k1 RENAME COLUMN id TO key"] {
+        refused(&mut c, sql, "23505").await;
+    }
+    assert_eq!(indexes_named(&mut c, "k1_pkey").await, "0");
+    assert_eq!(
+        one(&mut c, "SELECT id FROM k1 GROUP BY id HAVING count(*) > 1").await,
+        "1"
+    );
+    ok(&mut c, "DELETE FROM k1 WHERE id = 1 AND v = 'dup'").await;
+    ok(&mut c, "REINDEX TABLE k1").await;
+    assert_eq!(indexes_named(&mut c, "k1_pkey").await, "1");
+    refused(&mut c, "INSERT INTO k1 VALUES (1, 'x')", "23505").await;
+    ok(&mut c, "INSERT INTO k1 VALUES (5, 'x')").await;
+    refused(&mut c, "DROP INDEX k1_pkey", REQUIRED).await;
+}
+
+/// A key unique across the partitions of a table is built again only once no key is held in two
+/// partitions: `REINDEX` refuses with `23505` naming the partitioned table's constraint and
+/// changes nothing, and succeeds once the duplicate is gone.
+#[tokio::test]
+async fn a_key_held_in_two_partitions_is_rebuilt_once_the_duplicate_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = namesakes_log(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    ok(&mut c, "DROP INDEX k4a_u").await;
+    let (code, message) = refusal(&mut c, "REINDEX TABLE k4").await;
+    assert_eq!(code, "23505", "{message}");
+    assert!(
+        message.contains("constraint \"k4_u\"") && message.contains("(u)=(5)"),
+        "{message}"
+    );
+    for name in ["k4_u", "k4a_u"] {
+        assert_eq!(indexes_named(&mut c, name).await, "0", "{name}");
+    }
+    assert_eq!(
+        one(&mut c, "SELECT u FROM k4 GROUP BY u HAVING count(*) > 1").await,
+        "5"
+    );
+    ok(&mut c, "DELETE FROM k4 WHERE k = 2 AND u = 5").await;
+    ok(&mut c, "REINDEX TABLE k4").await;
+    for name in ["k4_u", "k4a_u"] {
+        assert_eq!(indexes_named(&mut c, name).await, "1", "{name}");
+    }
+    refused(&mut c, "INSERT INTO k4 VALUES (20, 2, 7)", "23505").await;
+    refused(&mut c, "INSERT INTO k4 VALUES (21, 2, 5)", "23505").await;
+    ok(&mut c, "INSERT INTO k4 VALUES (22, 2, 8)").await;
+    refused(&mut c, "DROP INDEX k4a_u", REQUIRED).await;
+}
+
+/// After a checkpoint and a restart, the indexes created next take new ids, never the id of an
+/// index a constraint lost: dropping or emptying a damaged table, dropping its constraint and
+/// `REINDEX` leave them in place, they keep checking their keys, and each goes on its own.
+#[tokio::test]
+async fn indexes_created_after_a_restart_stay_with_their_own_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = fixture_log(dir.path(), "constraint_index_ids.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    ok(&mut c, "CHECKPOINT").await;
+    drop(c);
+    close(engine).await;
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE INDEX o_v ON other (v)",
+        "CREATE TABLE newt (id INT PRIMARY KEY)",
+        "CREATE UNIQUE INDEX o_u ON other (u)",
+        "INSERT INTO newt VALUES (1)",
+        // The damaged tables: a constraint dropped, a table emptied and dropped, and the lost
+        // foreign key index built again.
+        "ALTER TABLE y DROP CONSTRAINT y_u",
+        "TRUNCATE z",
+        "REINDEX DATABASE d",
+        "DROP TABLE z",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    for name in ["o_v", "o_u", "newt_pkey", "ch_fk"] {
+        assert_eq!(indexes_named(&mut c, name).await, "1", "{name}");
+    }
+    for (sql, code) in [
+        ("INSERT INTO other VALUES (3, 1, 3)", "23505"),
+        ("INSERT INTO newt VALUES (1)", "23505"),
+        ("INSERT INTO ch VALUES (2, 9)", "23503"),
+        ("DROP INDEX ch_fk", REQUIRED),
+        ("DROP INDEX newt_pkey", REQUIRED),
+    ] {
+        refused(&mut c, sql, code).await;
+    }
+    for sql in [
+        "DROP INDEX o_v",
+        "DROP TABLE newt",
+        "DROP TABLE ch",
+        "DROP INDEX o_u",
+        "DROP TABLE other",
+        "DROP TABLE y",
+        "DROP TABLE p",
+    ] {
+        ok(&mut c, sql).await;
+    }
+}
+
+/// A directory where an earlier release gave the id of a lost key index to an index created since:
+/// a partial index under the key's name is not the key's (the key is checked against the rows, the
+/// index can be dropped and `REINDEX` then builds the key's own), and an index of another table
+/// that took such an id stays with that table when the damaged table goes.
+#[tokio::test]
+async fn an_index_that_took_a_lost_id_before_the_upgrade_is_not_the_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = reused_dir(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    assert_eq!(holders(&mut c, "a", "id", 1).await, "2");
+    for sql in [
+        "INSERT INTO a VALUES (2, 'x')",
+        "INSERT INTO a VALUES (1, 'x')",
+    ] {
+        refused(&mut c, sql, "23505").await;
+    }
+    ok(&mut c, "INSERT INTO a VALUES (500, 'n')").await;
+    refused(&mut c, "REINDEX TABLE a", "42P07").await;
+    ok(&mut c, "DROP INDEX a_pkey").await;
+    refused(&mut c, "REINDEX TABLE a", "23505").await;
+    ok(&mut c, "DELETE FROM a WHERE id = 1 AND v = 'dup'").await;
+    ok(&mut c, "REINDEX TABLE a").await;
+    assert_eq!(
+        one(
+            &mut c,
+            "SELECT non_unique FROM information_schema.statistics WHERE index_name = 'a_pkey'"
+        )
+        .await,
+        "0"
+    );
+    refused(&mut c, "INSERT INTO a VALUES (1, 'y')", "23505").await;
+    refused(&mut c, "DROP INDEX a_pkey", REQUIRED).await;
+    // `keep1_u` took the id of `b_pkey`'s index, and `newt_pkey` that of `c_pkey`'s.
+    ok(&mut c, "DROP TABLE b").await;
+    assert_eq!(indexes_named(&mut c, "keep1_u").await, "1");
+    refused(&mut c, "INSERT INTO keep1 VALUES (3, 1, 3)", "23505").await;
+    ok(&mut c, "REINDEX TABLE c").await;
+    refused(&mut c, "INSERT INTO c VALUES (1)", "23505").await;
+    refused(&mut c, "INSERT INTO newt VALUES (1)", "23505").await;
+    for sql in ["DROP INDEX keep1_u", "DROP TABLE newt", "DROP TABLE c"] {
+        ok(&mut c, sql).await;
+    }
+    drop(c);
+    close(engine).await;
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    refused(&mut c, "INSERT INTO a VALUES (2, 'y')", "23505").await;
+    refused(&mut c, "DROP INDEX a_pkey", REQUIRED).await;
+    for sql in ["DROP TABLE a", "DROP TABLE keep1"] {
+        ok(&mut c, sql).await;
+    }
 }

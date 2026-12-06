@@ -392,6 +392,8 @@ pub(super) fn run_reindex(
     let mut fks_done: HashSet<String> = HashSet::new();
     for (table, index_name) in tables {
         let wanted = |name: &str| index_name.as_deref().is_none_or(|n| n == name);
+        // A constraint whose index is gone is declared again first, over a new index.
+        restore_lost_indexes(engine, txn, &table, &wanted, &mut fks_done, &mut rebuilt)?;
         // Every other index the target names has its entries brought in line with its rows, in
         // place: a partial index holds exactly the rows its predicate accepts under the table's
         // columns as they are now, and every row it holds sits under its current key. A row that
@@ -570,11 +572,9 @@ fn reindex_tables(
                 |s| vec![crate::analyzer::qualified_display(s, name)],
             );
             for table in user_tables(schema.as_deref())? {
-                for def in engine.list_indexes_as_of(txn, table.id)? {
-                    if candidates.contains(&def.name) {
-                        // An index on a partitioned table brings its partitions' indexes along.
-                        return super::partition_index::with_children(table, def.name, engine, txn);
-                    }
+                let found = named_index(engine, txn, table, &candidates)?;
+                if !found.is_empty() {
+                    return Ok(found);
                 }
             }
             Err(Error::ObjectNotFound(format!(
@@ -635,6 +635,105 @@ fn reindex_tables(
     }
 }
 
+/// The index of `table` that `REINDEX INDEX` names by one of `candidates`, with what it rebuilds:
+/// an index on a partitioned table brings its partitions' indexes along. The index of a
+/// constraint, gone from a database an earlier release wrote, is named by its constraint. Empty
+/// when `table` has no such index.
+fn named_index(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: TableSchema,
+    candidates: &[String],
+) -> Result<Vec<(TableSchema, Option<String>)>, Error> {
+    for def in engine.list_indexes_as_of(txn, table.id)? {
+        if candidates.contains(&def.name) {
+            return super::partition_index::with_children(table, def.name, engine, txn);
+        }
+    }
+    let lost = lost_constraint_indexes(engine, txn, &table, &|name| {
+        candidates.iter().any(|c| c == name)
+    })?;
+    Ok(lost
+        .into_iter()
+        .next()
+        .map(|c| vec![(table, Some(c.name))])
+        .unwrap_or_default())
+}
+
+/// The constraints of `table` without an index of their own, among those `wanted` names. A
+/// database written by an earlier release may hold a primary key, unique or foreign key constraint
+/// whose index is gone (the engine then reports no index for it, also when another index has taken
+/// its name or its id since); the constraint is still enforced, by reading the table.
+fn lost_constraint_indexes(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Vec<nusadb_core::Constraint>, Error> {
+    Ok(engine
+        .list_constraints_as_of(txn, table.id)?
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.kind,
+                nusadb_core::ConstraintKind::PrimaryKey
+                    | nusadb_core::ConstraintKind::Unique
+                    | nusadb_core::ConstraintKind::ForeignKey
+            ) && c.index.is_none()
+                && wanted(&c.name)
+        })
+        .collect())
+}
+
+/// Declare each constraint of `table` whose index is gone (see [`lost_constraint_indexes`]) again
+/// over a new index filled from the rows: a primary key or unique constraint with the check that
+/// no two live rows share a key, a foreign key with its child-side index.
+fn restore_lost_indexes(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    wanted: &dyn Fn(&str) -> bool,
+    fks_done: &mut HashSet<String>,
+    replaced: &mut Vec<IndexId>,
+) -> Result<(), Error> {
+    // The new index takes the constraint's name, which an index created since may hold.
+    require_free_names(engine, txn, table, &|c| wanted(&c.name))?;
+    for c in lost_constraint_indexes(engine, txn, table, wanted)? {
+        match c.kind {
+            nusadb_core::ConstraintKind::PrimaryKey | nusadb_core::ConstraintKind::Unique => {
+                rebuild_key_constraint(engine, txn, table, &c, fks_done, replaced)?;
+                // A key unique across the partitions of a partitioned table: no two rows of those
+                // partitions may share it, as when the constraint is added.
+                if let Some(scope) = super::global_unique::scope_of(table, &c.name, engine, txn)?
+                    && let Some(key) = super::global_unique::held_twice(&scope, engine, txn)?
+                {
+                    return Err(duplicate_key_error(
+                        engine,
+                        txn,
+                        &scope.table,
+                        &scope.columns,
+                        &key,
+                        &scope.constraint,
+                    )?);
+                }
+            },
+            nusadb_core::ConstraintKind::ForeignKey if !fks_done.contains(&c.name) => {
+                let fk = engine
+                    .list_foreign_keys_as_of(txn, table.id)?
+                    .into_iter()
+                    .filter(|fk| fk.child_table == table.id)
+                    .find(|fk| fk.name == c.name);
+                if let Some(fk) = fk {
+                    engine.drop_constraint(txn, table.id, &fk.name)?;
+                    readd_foreign_key(engine, txn, &fk, fks_done)?;
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
 /// Rebuild one legacy index `def` (id `id`) of `table`.
 fn rebuild_index(
     engine: &dyn StorageEngine,
@@ -656,51 +755,7 @@ fn rebuild_index(
                 )
         });
     if let Some(c) = constraint {
-        // A key constraint: the foreign keys that reference it go first, and come back after it.
-        let referencing: Vec<nusadb_core::ForeignKeyDef> = engine
-            .list_foreign_keys_as_of(txn, table.id)?
-            .into_iter()
-            .filter(|fk| {
-                if fk.parent_table != table.id {
-                    return false;
-                }
-                let mut referenced = fk.parent_columns.clone();
-                let mut key = c.columns.clone();
-                referenced.sort();
-                key.sort();
-                referenced == key
-            })
-            .collect();
-        for fk in &referencing {
-            // Its child index is rebuilt too.
-            if let Some(child_index) = engine.lookup_index(&fk.name)? {
-                replaced.push(child_index);
-            }
-            engine.drop_constraint(txn, fk.child_table, &fk.name)?;
-        }
-        engine.drop_constraint(txn, table.id, &c.name)?;
-        let new = engine.add_unique_constraint(
-            txn,
-            table.id,
-            &c.name,
-            &c.columns,
-            c.kind == nusadb_core::ConstraintKind::PrimaryKey,
-            c.nulls_not_distinct,
-        )?;
-        backfill(engine, txn, table, new, &c.name)?;
-        verify_unique(
-            engine,
-            txn,
-            table,
-            new,
-            &c.columns,
-            c.nulls_not_distinct,
-            &c.name,
-        )?;
-        for fk in referencing {
-            readd_foreign_key(engine, txn, &fk, fks_done)?;
-        }
-        return Ok(());
+        return rebuild_key_constraint(engine, txn, table, &c, fks_done, replaced);
     }
     if let Some(fk) = engine
         .list_foreign_keys_as_of(txn, table.id)?
@@ -729,6 +784,139 @@ fn rebuild_index(
         },
         other => other,
     })
+}
+
+/// Declare key constraint `c` of `table` again over a new index filled from the rows, and check
+/// that no two live rows share a key. The foreign keys that reference it go first and come back
+/// after it, each over a new child index.
+fn rebuild_key_constraint(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    c: &nusadb_core::Constraint,
+    fks_done: &mut HashSet<String>,
+    replaced: &mut Vec<IndexId>,
+) -> Result<(), Error> {
+    let referencing: Vec<nusadb_core::ForeignKeyDef> = engine
+        .list_foreign_keys_as_of(txn, table.id)?
+        .into_iter()
+        .filter(|fk| {
+            if fk.parent_table != table.id {
+                return false;
+            }
+            let mut referenced = fk.parent_columns.clone();
+            let mut key = c.columns.clone();
+            referenced.sort();
+            key.sort();
+            referenced == key
+        })
+        .collect();
+    let mut child_indexes = Vec::with_capacity(referencing.len());
+    for fk in &referencing {
+        // Its child index is built again under its name, which an index created since may hold
+        // when the foreign key's own index is gone.
+        let own = engine
+            .list_constraints_as_of(txn, fk.child_table)?
+            .into_iter()
+            .find(|k| k.name == fk.name)
+            .and_then(|k| k.index);
+        let named = engine.lookup_index(&fk.name)?;
+        if named.is_some() && named != own {
+            let child = engine
+                .lookup_table_by_id_as_of(txn, fk.child_table)?
+                .ok_or_else(|| {
+                    Error::Internal(format!("foreign key \"{}\" lost its table", fk.name))
+                })?;
+            return Err(name_taken(&fk.name, &child));
+        }
+        child_indexes.extend(own);
+    }
+    for fk in &referencing {
+        engine.drop_constraint(txn, fk.child_table, &fk.name)?;
+    }
+    // Their child indexes are rebuilt too.
+    replaced.extend(child_indexes);
+    engine.drop_constraint(txn, table.id, &c.name)?;
+    let new = engine.add_unique_constraint(
+        txn,
+        table.id,
+        &c.name,
+        &c.columns,
+        c.kind == nusadb_core::ConstraintKind::PrimaryKey,
+        c.nulls_not_distinct,
+    )?;
+    backfill(engine, txn, table, new, &c.name)?;
+    verify_unique(
+        engine,
+        txn,
+        table,
+        new,
+        &c.columns,
+        c.nulls_not_distinct,
+        &c.name,
+    )?;
+    for fk in referencing {
+        readd_foreign_key(engine, txn, &fk, fks_done)?;
+    }
+    Ok(())
+}
+
+/// After key constraint `name` of `table` was declared again over a new index filled from the rows:
+/// no two live rows may share a key.
+///
+/// # Errors
+/// `23505` naming the constraint and a key two rows hold; storage errors.
+pub(super) fn verify_key(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    name: &str,
+    columns: &[String],
+    nulls_not_distinct: bool,
+) -> Result<(), Error> {
+    engine.lookup_index(name)?.map_or(Ok(()), |id| {
+        verify_unique(engine, txn, table, id, columns, nulls_not_distinct, name)
+    })
+}
+
+/// Refuse with `42P07` when a primary key, unique or foreign key constraint of `table` that
+/// `wanted` picks has no index of its own (see [`lost_constraint_indexes`]) and another index holds
+/// its name: declaring the constraint again, as `REINDEX`, `TRUNCATE` and renaming a key column do,
+/// builds its index under that name.
+///
+/// # Errors
+/// `42P07` naming the first such constraint; storage errors.
+pub(super) fn require_free_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &TableSchema,
+    wanted: &dyn Fn(&nusadb_core::Constraint) -> bool,
+) -> Result<(), Error> {
+    for c in engine.list_constraints_as_of(txn, table.id)? {
+        let lost = matches!(
+            c.kind,
+            nusadb_core::ConstraintKind::PrimaryKey
+                | nusadb_core::ConstraintKind::Unique
+                | nusadb_core::ConstraintKind::ForeignKey
+        ) && c.index.is_none();
+        if lost && wanted(&c) && engine.lookup_index(&c.name)?.is_some() {
+            return Err(name_taken(&c.name, table));
+        }
+    }
+    Ok(())
+}
+
+/// The `42P07` of a constraint of `table` whose index cannot be built again under its name
+/// `constraint`, because another index holds that name.
+fn name_taken(constraint: &str, table: &TableSchema) -> Error {
+    Error::Coded {
+        message: format!(
+            "cannot restore the index of constraint \"{constraint}\" on table \"{}\": another \
+             index is named \"{constraint}\"; drop that index first",
+            crate::analyzer::qualified_display(&table.schema, &table.name),
+        ),
+        sqlstate: "42P07", // duplicate_table
+    }
 }
 
 /// Add back a foreign key dropped for the rebuild, and fill its new child index.
@@ -935,10 +1123,20 @@ fn duplicate_key_error(
     } else {
         format!("a key of ({})", columns.join(", "))
     };
+    // Keys that differ only in trailing blanks are equal under a `CHAR(n)` column.
+    let char_key = table
+        .columns
+        .iter()
+        .any(|c| columns.contains(&c.name) && matches!(c.ty, ColumnType::Char(_)));
+    let blanks = if char_key {
+        " once trailing blanks of a CHAR value are ignored"
+    } else {
+        ""
+    };
     Ok(Error::Coded {
         message: format!(
             "could not rebuild the index of constraint \"{name}\": {shown} is held by more than \
-             one row once trailing blanks of a CHAR value are ignored; remove the duplicate first"
+             one row{blanks}; remove the duplicate first"
         ),
         sqlstate: "23505",
     })

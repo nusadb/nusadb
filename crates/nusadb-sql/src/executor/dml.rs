@@ -7282,6 +7282,8 @@ fn truncate_snapshot(
 ) -> Result<Vec<TruncateSaved>, Error> {
     let mut saved = Vec::with_capacity(members.len());
     for table in members {
+        // Each key and foreign key is declared again over a new index under its name.
+        super::char_canon::require_free_names(engine, txn, table, &|_| true)?;
         let constraints = engine.list_constraints_as_of(txn, table.id)?;
         let fks: Vec<_> = engine
             .list_foreign_keys_as_of(txn, table.id)?

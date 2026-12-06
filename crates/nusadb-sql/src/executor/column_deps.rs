@@ -818,6 +818,18 @@ pub(super) fn detach_for_rename(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Detached, Error> {
+    // Each key and foreign key over the column is declared again under its name.
+    super::char_canon::require_free_names(engine, txn, table, &|c| {
+        c.columns.iter().any(|k| k == column)
+    })?;
+    for fk in engine.list_foreign_keys_as_of(txn, table.id)? {
+        if fk.child_table != table.id
+            && fk.parent_columns.iter().any(|c| c == column)
+            && let Some(child) = engine.lookup_table_by_id_as_of(txn, fk.child_table)?
+        {
+            super::char_canon::require_free_names(engine, txn, &child, &|c| c.name == fk.name)?;
+        }
+    }
     let mut detached = Detached::default();
     for fk in engine.list_foreign_keys_as_of(txn, table.id)? {
         let child_side = fk.child_table == table.id && fk.child_columns.iter().any(|c| c == column);
@@ -904,15 +916,27 @@ pub(super) fn reattach_after_rename(
     };
     let renamed = super::ddl::reread_table(table, engine, txn)?;
     for c in detached.uniques {
+        let columns = rename(&c.columns);
         engine.add_unique_constraint(
             txn,
             table.id,
             &c.name,
-            &rename(&c.columns),
+            &columns,
             matches!(c.kind, ConstraintKind::PrimaryKey),
             c.nulls_not_distinct,
         )?;
         backfill_named_index(&renamed, &c.name, engine, txn)?;
+        // A key whose own index was gone may hold a key twice, which its new index must not take.
+        if c.index.is_none() {
+            super::char_canon::verify_key(
+                engine,
+                txn,
+                &renamed,
+                &c.name,
+                &columns,
+                c.nulls_not_distinct,
+            )?;
+        }
     }
     for mut def in detached.indexes {
         def.columns = rename(&def.columns);
