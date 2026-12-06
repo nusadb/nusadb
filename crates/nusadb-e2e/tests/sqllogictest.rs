@@ -544,6 +544,11 @@ fn slt_p1_create_drop() {
 }
 
 #[test]
+fn slt_p1_constraint_indexes() {
+    run_slt("tests/slt/p1_ddl/constraint_indexes.slt");
+}
+
+#[test]
 fn slt_p1_session_guc() {
     run_slt("tests/slt/p1_ddl/session_guc.slt");
 }

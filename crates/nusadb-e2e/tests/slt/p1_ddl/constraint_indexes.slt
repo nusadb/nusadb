@@ -1,0 +1,58 @@
+# The index a primary key, unique, foreign key or exclusion constraint holds goes only with the
+# constraint: DROP INDEX names the constraint to drop instead, and a list that names such an index
+# drops nothing.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT, CONSTRAINT t_u UNIQUE (u))
+
+statement ok
+CREATE INDEX t_v ON t (v)
+
+statement ok
+CREATE TABLE c (p INT, CONSTRAINT c_p_fkey FOREIGN KEY (p) REFERENCES t (id))
+
+statement ok
+CREATE TABLE x (k INT, r INT4RANGE, CONSTRAINT x_excl EXCLUDE USING gist (k WITH =, r WITH &&))
+
+statement error cannot drop index "t_pkey" because constraint "t_pkey" on table "t" requires it; drop constraint "t_pkey" on table "t" instead
+DROP INDEX t_pkey
+
+statement error cannot drop index "t_u" because constraint "t_u" on table "t" requires it
+DROP INDEX IF EXISTS t_u
+
+statement error cannot drop index "c_p_fkey" because constraint "c_p_fkey" on table "c" requires it
+DROP INDEX c_p_fkey
+
+statement error cannot drop index "x_excl" because constraint "x_excl" on table "x" requires it
+DROP INDEX x_excl
+
+statement error cannot drop index "t_pkey" because constraint "t_pkey"
+DROP INDEX t_v, t_pkey
+
+query T
+SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_name IN ('t', 'c', 'x') ORDER BY 1
+----
+c_p_fkey
+t_pkey
+t_u
+t_v
+x_excl
+
+# Dropping the constraint takes its index.
+statement ok
+ALTER TABLE c DROP CONSTRAINT c_p_fkey
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT t_u
+
+statement ok
+ALTER TABLE x DROP CONSTRAINT x_excl
+
+query T
+SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_name IN ('t', 'c', 'x') ORDER BY 1
+----
+t_pkey
+t_v
+
+statement ok
+DROP INDEX t_v

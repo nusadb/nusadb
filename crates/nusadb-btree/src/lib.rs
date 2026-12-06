@@ -3988,6 +3988,55 @@ mod tests {
         engine.commit(txn).unwrap();
     }
 
+    /// An index a constraint holds goes only with the constraint: `drop_index` of a primary key's,
+    /// a unique constraint's or a foreign key's own index is refused with `2BP01` and leaves the
+    /// index in place, while dropping the constraint takes its index.
+    #[test]
+    fn an_index_a_constraint_holds_is_dropped_only_with_it() {
+        use nusadb_core::{FkAction, ForeignKeyDef};
+
+        let engine = BtreeEngine::new();
+        let txn = engine.begin(RC).unwrap();
+        let users = engine.create_table(txn, &table_def("users")).unwrap();
+        let orders = engine.create_table(txn, &table_def("orders")).unwrap();
+        let pk = engine
+            .add_unique_constraint(txn, users, "users_pkey", &["v".to_owned()], true, false)
+            .unwrap();
+        let uq = engine
+            .add_unique_constraint(txn, orders, "orders_v_key", &["v".to_owned()], false, false)
+            .unwrap();
+        let fk = engine
+            .add_foreign_key(
+                txn,
+                &ForeignKeyDef {
+                    name: "ofk".to_owned(),
+                    child_table: orders,
+                    child_columns: vec!["v".to_owned()],
+                    parent_table: users,
+                    parent_columns: Vec::new(),
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                },
+            )
+            .unwrap();
+        let plain = engine
+            .create_index(txn, &index_def("plain", users, false))
+            .unwrap();
+        for (name, id) in [("users_pkey", pk), ("orders_v_key", uq), ("ofk", fk)] {
+            let refused = engine.drop_index(txn, id).unwrap_err();
+            assert_eq!(refused.sqlstate(), "2BP01", "{refused}");
+            assert_eq!(engine.lookup_index(name).unwrap(), Some(id));
+        }
+        engine.drop_index(txn, plain).unwrap();
+        engine.drop_constraint(txn, orders, "ofk").unwrap();
+        engine.drop_constraint(txn, orders, "orders_v_key").unwrap();
+        engine.drop_constraint(txn, users, "users_pkey").unwrap();
+        for name in ["users_pkey", "orders_v_key", "ofk", "plain"] {
+            assert_eq!(engine.lookup_index(name).unwrap(), None, "{name}");
+        }
+        engine.commit(txn).unwrap();
+    }
+
     /// Durability: constraints, checks, FKs, and ANALYZE stats survive a crash-reopen — and a
     /// savepoint-compensated drop replays to the restored records.
     #[test]

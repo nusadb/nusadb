@@ -3600,6 +3600,8 @@ pub(super) fn run_drop_index(
                 plan.name
             )));
         }
+        // An index a constraint holds goes only with the constraint.
+        refuse_constraint_index(engine, txn, &owners, &plan.name, id)?;
         // An index on a partitioned table takes its partitions' indexes with it, and a partition's
         // index stays while the partitioned table's index needs it.
         for (schema, name) in &owners {
@@ -3625,6 +3627,39 @@ pub(super) fn run_drop_index(
         super::comment::prune_table(engine, txn, &schema, &table)?;
     }
     Ok(ExecutionResult::IndexDropped)
+}
+
+/// Refuse to drop index `name` (id `id`) on one of the `owners` tables while a constraint holds it:
+/// the primary key, unique or foreign key constraint it backs, or the exclusion constraint that
+/// created it. The constraint is what is dropped instead, and takes its index with it.
+///
+/// # Errors
+/// `2BP01` naming the constraint and its table; storage errors.
+fn refuse_constraint_index(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    owners: &[(String, String)],
+    name: &str,
+    id: nusadb_core::IndexId,
+) -> Result<(), Error> {
+    for (schema, table) in owners {
+        let Some(found) = engine.lookup_table_as_of_in(txn, schema, table)? else {
+            continue;
+        };
+        for c in engine.list_constraints_as_of(txn, found.id)? {
+            let holds = c.index == Some(id)
+                || super::exclusion::owned_index(&c).is_some_and(|owned| owned == name);
+            if holds {
+                let table = crate::analyzer::qualified_display(schema, table);
+                return Err(Error::DependentObjects(format!(
+                    "cannot drop index \"{name}\" because constraint \"{c}\" on table \"{table}\" \
+                     requires it; drop constraint \"{c}\" on table \"{table}\" instead",
+                    c = c.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 // === ALTER TABLE ==========================================================

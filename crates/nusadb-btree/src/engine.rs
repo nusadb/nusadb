@@ -4216,6 +4216,62 @@ fn fk_not_found(name: &str) -> Error {
     ))
 }
 
+/// Whether `def` is the index a constraint named `name` on table `table` was declared over: under
+/// the constraint's name, on its table, over exactly `columns` in order, holding every row (no
+/// predicate, no expression, no included column) and unique when `unique`. A database written by
+/// an earlier release may hold a constraint whose index is gone and whose id another index has
+/// taken since; that index is not the constraint's.
+fn declared_over(def: &IndexDef, name: &str, table: u64, columns: &[String], unique: bool) -> bool {
+    def.name == name
+        && def.table.0 == table
+        && def.columns == columns
+        && def.unique == unique
+        && def.key_exprs.is_empty()
+        && def.predicate.is_none()
+        && def.include.is_empty()
+        && def.kind == IndexKind::BTree
+}
+
+/// The index primary key or unique constraint `c` of `table` holds: the one it names, when that
+/// index is its own (see [`declared_over`]).
+fn key_index(cat: &Catalog, table: u64, c: &UniqueState) -> Option<u64> {
+    cat.indexes
+        .get(&c.index)
+        .filter(|i| declared_over(&i.def, &c.name, table, &c.columns, true))
+        .map(|_| c.index)
+}
+
+/// The child-side index foreign key `fk` holds: the one it names, when that index is its own (see
+/// [`declared_over`]).
+fn fk_index(cat: &Catalog, fk: &FkState) -> Option<u64> {
+    cat.indexes
+        .get(&fk.child_index)
+        .filter(|i| declared_over(&i.def, &fk.name, fk.child_table, &fk.child_columns, false))
+        .map(|_| fk.child_index)
+}
+
+/// The name of `index` and of the constraint that holds it: the primary key or unique constraint
+/// it backs, or the foreign key whose child side it indexes. `None` for any other index.
+fn constraint_holding(cat: &Catalog, index: u64) -> Option<(&str, &str)> {
+    let state = cat.indexes.get(&index)?;
+    let table = state.def.table.0;
+    let holder = cat
+        .constraints
+        .get(&table)
+        .and_then(|list| {
+            list.iter()
+                .find(|c| key_index(cat, table, c) == Some(index))
+        })
+        .map(|c| c.name.as_str())
+        .or_else(|| {
+            cat.foreign_keys
+                .values()
+                .find(|f| f.child_table == table && fk_index(cat, f) == Some(index))
+                .map(|f| f.name.as_str())
+        })?;
+    Some((state.def.name.as_str(), holder))
+}
+
 fn index_not_found(index: IndexId) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::NotFound,
@@ -9958,6 +10014,14 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         }
         if let Some(table) = cat.indexes.get(&id.0).map(|i| i.def.table.0) {
             self.lock_for_ddl(&cat, txn, table)?;
+        }
+        // An index a constraint holds goes only with that constraint (`drop_constraint` removes
+        // the constraint's record before it drops the index).
+        if let Some((index, constraint)) = constraint_holding(&cat, id.0) {
+            return Err(Error::DependentObjectsExist(format!(
+                "cannot drop index {index} because constraint {constraint} requires it; drop the \
+                 constraint instead"
+            )));
         }
         let state = cat
             .indexes
