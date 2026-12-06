@@ -1377,7 +1377,7 @@ fn check_unique(
     let index = if group.whole || nnd || keys.len() > WHOLE_CONSTRAINT_AFTER {
         None
     } else {
-        engine.lookup_index(&constraint.name)?
+        super::dml::constraint_index(engine, &constraint)?
     };
     let probe_safe = keys
         .iter()
@@ -1403,18 +1403,42 @@ fn check_unique(
         }
         return Ok(());
     }
-    // One read of the table: any two live rows sharing a key (a queued one or not; the committed
-    // state holds no duplicate of its own) violate the constraint.
-    let mut all: Vec<Vec<ast::Value>> = scan_table_committed(&table, engine, txn)?
-        .into_iter()
-        .filter_map(|(_, row)| unique_key(&row, &ordinals, nnd))
-        .collect();
-    all.sort_by(|a, b| unique_key_cmp(a, b));
-    if all
-        .windows(2)
-        .any(|w| matches!(w, [a, b] if unique_key_cmp(a, b) == std::cmp::Ordering::Equal))
-    {
-        return Err(violation());
+    if group.whole {
+        // Too many keys were queued to keep: one read of the table, and any two live rows sharing
+        // a key violate the constraint.
+        let mut all: Vec<Vec<ast::Value>> = scan_table_committed(&table, engine, txn)?
+            .into_iter()
+            .filter_map(|(_, row)| unique_key(&row, &ordinals, nnd))
+            .collect();
+        all.sort_by(|a, b| unique_key_cmp(a, b));
+        if all
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if unique_key_cmp(a, b) == std::cmp::Ordering::Equal))
+        {
+            return Err(violation());
+        }
+        return Ok(());
+    }
+    // One read of the table, counting the live rows that hold each queued key; a key held twice
+    // violates the constraint. Keys nobody queued are not this transaction's to check. Each key is
+    // taken in the form a read of the stored row returns, to compare with the rows read back.
+    let key_types = super::dml::ordinal_types(&table, &ordinals);
+    let keys = distinct_keys(
+        keys.iter()
+            .map(|k| row::decode(&row::encode(k, &key_types)?, &key_types))
+            .collect::<Result<_, _>>()?,
+    );
+    let mut holders = vec![0_usize; keys.len()];
+    for (_, row) in scan_table_committed(&table, engine, txn)? {
+        if let Some(k) = unique_key(&row, &ordinals, nnd)
+            && let Ok(i) = keys.binary_search_by(|p| unique_key_cmp(p, &k))
+            && let Some(h) = holders.get_mut(i)
+        {
+            *h += 1;
+            if *h > 1 {
+                return Err(violation());
+            }
+        }
     }
     Ok(())
 }

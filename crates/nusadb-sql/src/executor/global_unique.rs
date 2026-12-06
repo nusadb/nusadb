@@ -889,7 +889,7 @@ fn leaves_of(scope: &Scope, engine: &dyn StorageEngine, txn: TxnId) -> Result<Ve
             .into_iter()
             .find(|c| is_unique(c) && c.columns == scope.columns);
         let index = match &copy {
-            Some(c) => engine.lookup_index(&c.name)?,
+            Some(c) => dml::constraint_index(engine, c)?,
             None => None,
         };
         let ordinals = dml::constraint_ordinals(&table, &scope.columns)?;

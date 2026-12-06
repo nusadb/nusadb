@@ -19,6 +19,19 @@
 //!   gone;
 //! - `d7 (k, r, CONSTRAINT d7_excl EXCLUDE (k WITH =, r WITH &&))`, the index `d7_excl` gone;
 //! - `d8 (id PK, u UNIQUE)` holding (1, 1) and (2, 2), both indexes gone.
+//!
+//! The fixture `constraint_index_namesakes.wal` is the log of another such directory. Each
+//! constraint below lost its index, and an index created since holds that name and only the keys
+//! above 100 (a unique one for `k2`); some tables hold a key twice:
+//!
+//! - `k1 (id PK, v)` holding (1, 'a'), (1, 'dup'), (2, 'b') and (200, 'c');
+//! - `k2 (id, CONSTRAINT k2_u UNIQUE (id))` holding 1, 1 and 2;
+//! - `k3 (id, CONSTRAINT k3_d UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)` holding 1, 1 and 2;
+//! - `k4 (id, k, u, CONSTRAINT k4_u UNIQUE (u)) PARTITION BY LIST (k)`, partition `k4a` (k 1)
+//!   holding u 5 and 7 with its index `k4a_u` replaced, partition `k4b` (k 2) holding u 5 and 6,
+//!   and the parent's index gone;
+//! - `k5 (a, b, PRIMARY KEY (a, b))` and `k5c (a, b, CONSTRAINT k5c_a UNIQUE (a), FOREIGN KEY
+//!   (a, b) REFERENCES k5 ON UPDATE CASCADE)`, each holding (1, 1) and (2, 2), `k5c_a` replaced.
 
 #![allow(
     clippy::unwrap_used,
@@ -225,4 +238,141 @@ async fn a_table_whose_constraint_lost_its_index_is_dropped_and_emptied() {
         "0"
     );
     ok(&mut c, "CREATE TABLE d1 (id INT PRIMARY KEY)").await;
+}
+
+/// An index created since under the name of a constraint's lost index is not the constraint's: a
+/// partial one that holds none of the rows does not let a duplicate key through.
+#[tokio::test]
+async fn an_index_under_a_lost_index_name_does_not_check_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = legacy_log(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    ok(&mut c, "CREATE INDEX d1_pkey ON d1 (id) WHERE id > 100").await;
+    ok(&mut c, "CREATE INDEX d2_u ON d2 (w) WHERE w > 100").await;
+    for sql in [
+        "INSERT INTO d1 VALUES (1, 'x')",
+        "INSERT INTO d1 VALUES (7, 'x'), (7, 'y')",
+        "UPDATE d1 SET id = 3 WHERE id = 2",
+        "INSERT INTO d2 VALUES (9, 10)",
+    ] {
+        refused(&mut c, sql, "23505").await;
+    }
+    ok(
+        &mut c,
+        "INSERT INTO d1 VALUES (1, 'x') ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+    ok(
+        &mut c,
+        "INSERT INTO d1 VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET v = 'up'",
+    )
+    .await;
+    assert_eq!(one(&mut c, "SELECT count(*) FROM d1").await, "3");
+    assert_eq!(one(&mut c, "SELECT v FROM d1 WHERE id = 2").await, "up");
+}
+
+/// A copy of the fixture `constraint_index_namesakes.wal` as the log of a fresh data directory
+/// under `dir`.
+fn namesakes_log(dir: &Path) -> std::path::PathBuf {
+    let wal = dir.join("btree.wal");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/constraint_index_namesakes.wal"),
+        &wal,
+    )
+    .expect("copy the fixture");
+    wal
+}
+
+/// How many rows of `table` hold `key` in `column`.
+async fn holders(conn: &mut Conn, table: &str, column: &str, key: i64) -> String {
+    one(
+        conn,
+        &format!("SELECT count(*) FROM {table} WHERE {column} = {key}"),
+    )
+    .await
+}
+
+/// A key constraint without an index of its own whose table already holds a key twice: a write
+/// checks only the keys it writes, so a new key goes in and a key some row holds is refused.
+#[tokio::test]
+async fn a_key_held_twice_does_not_stop_writes_of_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = namesakes_log(dir.path());
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    assert_eq!(holders(&mut c, "k1", "id", 1).await, "2");
+    assert_eq!(holders(&mut c, "k2", "id", 1).await, "2");
+    // A write that rewrites a row whose key another row holds too writes a key another row holds.
+    for sql in [
+        "UPDATE k1 SET id = id WHERE id = 1 AND v = 'dup'",
+        "INSERT INTO k1 VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET v = 'u'",
+    ] {
+        refused(&mut c, sql, "23505").await;
+    }
+    for sql in [
+        "INSERT INTO k1 VALUES (500, 'n')",
+        "INSERT INTO k1 VALUES (50, 'n'), (51, 'n')",
+        "UPDATE k1 SET id = 3 WHERE id = 2",
+        "UPDATE k1 SET id = 900 WHERE id = 9999",
+        "UPDATE k1 SET v = 'z' WHERE id = 1",
+        "INSERT INTO k1 VALUES (1, 'n') ON CONFLICT DO NOTHING",
+        "INSERT INTO k1 VALUES (600, 'n') ON CONFLICT DO NOTHING",
+        "INSERT INTO k1 VALUES (3, 'n') ON CONFLICT (id) DO UPDATE SET v = 'u'",
+        "INSERT INTO k1 VALUES (601, 'n') ON CONFLICT (id) DO UPDATE SET v = 'u'",
+        "INSERT INTO k1 SELECT g, 'g' FROM generate_series(1000, 1004) g",
+        "MERGE INTO k1 USING (VALUES (3, 'm'), (700, 'm')) s(id, v) ON k1.id = s.id \
+         WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+        "MERGE INTO k1 USING (VALUES (51)) s(id) ON k1.id = s.id \
+         WHEN MATCHED THEN UPDATE SET id = 52",
+        "INSERT INTO k1 VALUES (52, 'n') ON CONFLICT (id) DO UPDATE SET id = 53",
+        "INSERT INTO k2 VALUES (8)",
+        "INSERT INTO k2 VALUES (3)",
+        "UPDATE k2 SET id = 4 WHERE id = 3",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    for sql in [
+        "INSERT INTO k1 VALUES (1, 'x')",
+        "INSERT INTO k1 VALUES (200, 'x')",
+        "INSERT INTO k1 VALUES (70, 'a'), (70, 'b')",
+        "INSERT INTO k1 VALUES (71, 'a'), (1, 'b')",
+        "UPDATE k1 SET id = 1 WHERE id = 3",
+        "UPDATE k1 SET id = 72 WHERE id = 1",
+        "INSERT INTO k1 SELECT 1, 'g'",
+        "MERGE INTO k1 USING (VALUES (3)) s(id) ON k1.id = s.id \
+         WHEN MATCHED THEN UPDATE SET id = 200",
+        "INSERT INTO k2 VALUES (1)",
+        "INSERT INTO k2 VALUES (2)",
+        "INSERT INTO k2 VALUES (9), (9)",
+    ] {
+        refused(&mut c, sql, "23505").await;
+    }
+    assert_eq!(one(&mut c, "SELECT count(*) FROM k1").await, "15");
+    assert_eq!(holders(&mut c, "k1", "id", 1).await, "2");
+    assert_eq!(holders(&mut c, "k1", "id", 3).await, "1");
+    assert_eq!(holders(&mut c, "k1", "id", 53).await, "1");
+    assert_eq!(one(&mut c, "SELECT v FROM k1 WHERE id = 3").await, "m");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM k2").await, "5");
+    // The commit of a deferred key, a key across the partitions of a table and a key a cascade
+    // writes are each checked against the rows, not against the index under the constraint's name.
+    ok(&mut c, "BEGIN").await;
+    ok(&mut c, "INSERT INTO k3 VALUES (2)").await;
+    refused(&mut c, "COMMIT", "23505").await;
+    ok(&mut c, "BEGIN").await;
+    ok(&mut c, "INSERT INTO k3 VALUES (3)").await;
+    ok(&mut c, "COMMIT").await;
+    assert_eq!(holders(&mut c, "k3", "id", 2).await, "1");
+    assert_eq!(holders(&mut c, "k3", "id", 3).await, "1");
+    refused(&mut c, "INSERT INTO k4 VALUES (9, 2, 7)", "23505").await;
+    ok(&mut c, "INSERT INTO k4 VALUES (10, 2, 11)").await;
+    assert_eq!(holders(&mut c, "k4", "u", 7).await, "1");
+    refused(&mut c, "UPDATE k5 SET a = 2 WHERE a = 1", "23505").await;
+    ok(&mut c, "UPDATE k5 SET a = 3 WHERE a = 1").await;
+    assert_eq!(holders(&mut c, "k5c", "a", 2).await, "1");
+    assert_eq!(holders(&mut c, "k5c", "a", 3).await, "1");
+    // With the index under its name dropped, the key is checked the same way.
+    ok(&mut c, "DROP INDEX k1_pkey").await;
+    ok(&mut c, "INSERT INTO k1 VALUES (5000, 'n')").await;
+    refused(&mut c, "INSERT INTO k1 VALUES (1, 'n')", "23505").await;
 }

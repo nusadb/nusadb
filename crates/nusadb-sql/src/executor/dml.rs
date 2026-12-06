@@ -1060,7 +1060,15 @@ impl DeferredUnique {
     /// Load the target's PK/UNIQUE constraints; a table without any yields an empty (free)
     /// collector.
     fn load(table: &TableSchema, engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
-        let constraints: Vec<DeferredConstraint> = checked_unique_constraints(table, engine, txn)?
+        let checked = checked_unique_constraints(table, engine, txn)?;
+        // The constraints that hold an index of their own (see [`constraint_index`]).
+        let mut owned: HashSet<String> = HashSet::new();
+        for c in &checked {
+            if constraint_index(engine, c)?.is_some() {
+                owned.insert(c.name.clone());
+            }
+        }
+        let constraints: Vec<DeferredConstraint> = checked
             .into_iter()
             .filter_map(|c| {
                 let kind = match c.kind {
@@ -1082,7 +1090,7 @@ impl DeferredUnique {
         // would fall back to an O(table) scan per batch — quadratic — so accumulation is cheaper).
         let mut eligible = !constraints.is_empty();
         for (name, _, _, ordinals, nulls_not_distinct) in &constraints {
-            let has_backing = engine.lookup_index(name)?.is_some();
+            let has_backing = owned.contains(name);
             let keys_safe = ordinals.iter().all(|&o| {
                 table
                     .columns
@@ -2307,8 +2315,8 @@ fn upsert_rows(
         }
     }
     // UNIQUE: when any row is updated, a `DO UPDATE` may move a (secondary or arbiter) unique key
-    // onto another row, so validate the *whole* post-statement table state — exactly as plain
-    // UPDATE does. For an insert-only upsert the cheaper inserts-vs-existing check suffices.
+    // onto another row, so check the written keys over the *whole* post-statement table state, as
+    // plain UPDATE does. For an insert-only upsert the cheaper inserts-vs-existing check suffices.
     if updates.is_empty() {
         enforce_unique_on_insert(table, &inserts, engine, txn)?;
     } else {
@@ -2342,7 +2350,7 @@ fn upsert_rows(
                 .map(|(_, row)| row.clone())
                 .collect();
             full_result.extend(written.iter().cloned());
-            enforce_unique_over_rows(table, &full_result, engine, txn)?;
+            enforce_unique_over_rows(table, &full_result, &written, engine, txn)?;
             enforce_new_keys_vs_committed(
                 table,
                 &updated_tids,
@@ -3172,14 +3180,14 @@ fn enforce_unique_on_insert(
     if try_unique_by_index_probe(table, new_rows, engine, txn)? {
         return Ok(());
     }
-    // The post-insert table = existing rows + the new rows; uniqueness must hold over it. The existing
-    // rows are read with *latest-committed* visibility (not the txn's snapshot) so a row another
+    // The post-insert table = existing rows + the new rows; no new key may be held twice in it. The
+    // existing rows are read with *latest-committed* visibility (not the txn's snapshot) so a row another
     // transaction committed after a REPEATABLE READ / SERIALIZABLE txn began is still seen — otherwise
     // a frozen snapshot lets a duplicate key commit. The key lock above already serialized any
     // concurrent writer of the same key.
     let mut all = scan_rows_committed(table, engine, txn)?;
     all.extend_from_slice(new_rows);
-    enforce_unique_over_rows(table, &all, engine, txn)
+    enforce_unique_over_rows(table, &all, new_rows, engine, txn)
 }
 
 /// O(log n) uniqueness check: for each `PRIMARY KEY`/`UNIQUE` constraint, probe its backing index for
@@ -3216,7 +3224,7 @@ fn try_unique_by_index_probe(
             return Ok(false);
         }
         let ordinals = constraint_ordinals(table, &constraint.columns)?;
-        let Some(index) = engine.lookup_index(&constraint.name)? else {
+        let Some(index) = constraint_index(engine, &constraint)? else {
             return Ok(false); // no backing index for some constraint → take the scan path
         };
         probes.push(Probe {
@@ -3276,6 +3284,19 @@ fn try_unique_by_index_probe(
         }
     }
     Ok(true)
+}
+
+/// The index that backs key constraint `c`: the index named after it, when that is the one the
+/// constraint holds. `None` sends the caller to the scan path. A database written by an earlier
+/// release may hold a constraint whose index is gone, and an index created since under the same
+/// name is not the constraint's (it may hold only some rows).
+pub(super) fn constraint_index(
+    engine: &dyn StorageEngine,
+    c: &nusadb_core::Constraint,
+) -> Result<Option<nusadb_core::IndexId>, Error> {
+    Ok(engine
+        .lookup_index(&c.name)?
+        .filter(|id| c.index == Some(*id)))
 }
 
 /// The `PRIMARY KEY`/`UNIQUE` duplicate-key error — shared by the scan path
@@ -3577,40 +3598,54 @@ fn keep_locally_non_conflicting(
     Ok(kept)
 }
 
-/// Enforce `PRIMARY KEY` / `UNIQUE` constraints over a complete set of rows — no two rows may share
-/// a non-`NULL` key for any unique constraint.
+/// Enforce `PRIMARY KEY` / `UNIQUE` constraints for the rows a statement writes: in `rows`, the
+/// table's state once the statement is done (the rows it writes included), no key one of `written`
+/// holds may be held by any other row. A row with a `NULL` in any key column does not take part
+/// (SQL `UNIQUE` treats `NULL` as distinct from everything), unless the constraint is `NULLS NOT
+/// DISTINCT`.
 ///
-/// Validated by sorting each constraint's key tuples with the executor's total order (`eval::compare`)
-/// and checking adjacent pairs — `O(rows·log rows·keys)`, down from the earlier `O(rows²)` linear
-/// probe. Sorting (not hashing) is used deliberately so the equality matches `eval::compare`
-/// exactly — e.g. `-0.0`/`+0.0` and `NUMERIC` scale that a byte hash would split. A row with a `NULL`
-/// in any key column does not participate (SQL `UNIQUE` treats `NULL` as distinct from everything).
-/// An index-backed fast path is a follow-up once the index subsystem reads constraints.
+/// Only the written keys are checked, as the index probe does: the rows a statement leaves alone
+/// held no duplicate when they were written, and a constraint whose index an earlier release lost
+/// may already hold one, which must not refuse every later write of another key. Keys are compared
+/// under the executor's total order (`eval::compare`), so `-0.0`/`+0.0` and `NUMERIC` scale match as
+/// they do everywhere else; the written keys are sorted once and each row is a binary search.
 fn enforce_unique_over_rows(
     table: &TableSchema,
     rows: &[Row],
+    written: &[Row],
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
+    if written.is_empty() {
+        return Ok(());
+    }
     for constraint in &checked_unique_constraints(table, engine, txn)? {
         let ordinals = constraint_ordinals(table, &constraint.columns)?;
-        // Gather the participating key tuples, sort by the total order, then any two equal keys are
-        // adjacent. Under NULLS NOT DISTINCT a NULL row participates (NULL equals NULL); otherwise a
-        // NULL key is skipped.
-        let mut keys: Vec<Vec<ast::Value>> = rows
+        let nnd = constraint.nulls_not_distinct;
+        let mut keys: Vec<Vec<ast::Value>> = written
             .iter()
-            .filter_map(|row| unique_key(row, &ordinals, constraint.nulls_not_distinct))
+            .filter_map(|row| unique_key(row, &ordinals, nnd))
             .collect();
         keys.sort_by(|a, b| unique_key_cmp(a, b));
-        if keys
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if unique_key_cmp(a, b) == std::cmp::Ordering::Equal))
-        {
-            return Err(unique_violation_error(
-                constraint.kind,
-                &constraint.name,
-                &constraint.columns,
-            ));
+        keys.dedup_by(|a, b| unique_key_cmp(a, b) == std::cmp::Ordering::Equal);
+        if keys.is_empty() {
+            continue;
+        }
+        let mut holders = vec![0_usize; keys.len()];
+        for row in rows {
+            if let Some(k) = unique_key(row, &ordinals, nnd)
+                && let Ok(i) = keys.binary_search_by(|p| unique_key_cmp(p, &k))
+                && let Some(h) = holders.get_mut(i)
+            {
+                *h += 1;
+                if *h > 1 {
+                    return Err(unique_violation_error(
+                        constraint.kind,
+                        &constraint.name,
+                        &constraint.columns,
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -3682,7 +3717,7 @@ fn enforce_new_keys_vs_committed(
         .map(|(_, row)| row)
         .collect();
     universe.extend_from_slice(new_rows);
-    enforce_unique_over_rows(table, &universe, engine, txn)
+    enforce_unique_over_rows(table, &universe, new_rows, engine, txn)
 }
 
 /// O(log n) uniqueness re-check for an UPDATE/MERGE: probe each PK/UNIQUE constraint's backing index
@@ -3724,7 +3759,7 @@ fn try_update_unique_by_index_probe(
             return Ok(false);
         }
         let ordinals = constraint_ordinals(table, &constraint.columns)?;
-        let Some(index) = engine.lookup_index(&constraint.name)? else {
+        let Some(index) = constraint_index(engine, &constraint)? else {
             return Ok(false);
         };
         probes.push(Probe {
@@ -4513,7 +4548,7 @@ fn check_written_unique_keys(
         let index = if nnd {
             None
         } else {
-            engine.lookup_index(&c.name)?
+            constraint_index(engine, &c)?
         };
         let probe = index.is_some()
             && keys
@@ -6379,7 +6414,8 @@ fn run_update_single(
             txn,
         )? {
             // The probe could not cover a constraint (no backing index, or a key type that encodes
-            // inconsistently), so fall back to the whole-table uniqueness check. When the target rows
+            // inconsistently), so fall back to checking the new keys over the whole post-update
+            // image. When the target rows
             // were found through the index (`via_index`), the whole-table post-update image was never
             // materialized — rebuild it now (a full scan, unavoidable for this check) so the fallback
             // sees exactly the rows the scan path would have.
@@ -6391,7 +6427,7 @@ fn run_update_single(
             } else {
                 &result_rows
             };
-            enforce_unique_over_rows(&plan.table, result_rows, engine, txn)?;
+            enforce_unique_over_rows(&plan.table, result_rows, &updated_rows, engine, txn)?;
             enforce_new_keys_vs_committed(
                 &plan.table,
                 &rewritten,
@@ -7783,7 +7819,7 @@ fn commit_merge_updates(
                     .map_or_else(|| row.clone(), |new| (*new).clone()),
             );
         }
-        enforce_unique_over_rows(table, &result_rows, engine, txn)?;
+        enforce_unique_over_rows(table, &result_rows, &new_rows, engine, txn)?;
         // Also reject a new key that collides with a row another txn committed after a frozen
         // RR/SER snapshot — the snapshot-based check above cannot see it. The rewritten set is the
         // matched UPDATE *and* DELETE tids (their old keys no longer occupy the space).
