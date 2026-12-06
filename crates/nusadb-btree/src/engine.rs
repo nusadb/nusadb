@@ -2461,12 +2461,12 @@ impl BtreeEngine {
             .foreign_keys
             .values()
             .filter(|fk| !live(&fk.child_table) || !live(&fk.parent_table))
-            .map(|fk| fk.child_index)
+            .filter_map(|fk| fk_index(&cat, fk))
             .chain(
                 cat.constraints
                     .iter()
                     .filter(|(t, _)| !live(t))
-                    .flat_map(|(_, keys)| keys.iter().map(|c| c.index)),
+                    .flat_map(|(t, keys)| keys.iter().filter_map(|c| key_index(&cat, *t, c))),
             )
             .collect();
         let mut indexes: Vec<Orphan> = cat
@@ -4107,7 +4107,8 @@ const fn unknown_txn(txn: TxnId) -> Error {
     Error::UnknownTransaction { txn }
 }
 
-/// The constraints declared on `table` in the live catalog.
+/// The constraints declared on `table` in the live catalog. A primary key, unique or foreign key
+/// constraint reports the index it holds, or no index when its own is gone (see [`key_index`]).
 fn constraints_of(cat: &Catalog, table: TableId) -> Vec<Constraint> {
     let mut out: Vec<Constraint> = cat.constraints.get(&table.0).map_or_else(Vec::new, |cs| {
         cs.iter()
@@ -4120,7 +4121,7 @@ fn constraints_of(cat: &Catalog, table: TableId) -> Vec<Constraint> {
                 } else {
                     ConstraintKind::Unique
                 },
-                index: Some(IndexId(c.index)),
+                index: key_index(cat, table.0, c).map(IndexId),
                 expr: None,
                 nulls_not_distinct: c.nulls_not_distinct,
             })
@@ -4136,7 +4137,7 @@ fn constraints_of(cat: &Catalog, table: TableId) -> Vec<Constraint> {
             table,
             columns: fk.child_columns.clone(),
             kind: ConstraintKind::ForeignKey,
-            index: Some(IndexId(fk.child_index)),
+            index: fk_index(cat, fk).map(IndexId),
             expr: None,
             nulls_not_distinct: false,
         });
@@ -4165,10 +4166,7 @@ fn foreign_keys_of(cat: &Catalog, table: TableId) -> Vec<ForeignKeyDef> {
         .map(|f| {
             // Report the columns of the actual referenced key (which may be a non-PK
             // UNIQUE), resolved through the parent's backing index.
-            let parent_columns = cat
-                .constraints
-                .get(&f.parent_table)
-                .and_then(|cs| cs.iter().find(|c| c.index == f.parent_index))
+            let parent_columns = referenced_key(cat, f)
                 .map(|c| c.columns.clone())
                 .unwrap_or_default();
             ForeignKeyDef {
@@ -4270,6 +4268,15 @@ fn constraint_holding(cat: &Catalog, index: u64) -> Option<(&str, &str)> {
                 .map(|f| f.name.as_str())
         })?;
     Some((state.def.name.as_str(), holder))
+}
+
+/// The key constraint of `parent_table` foreign key `fk` references: the first declared there over
+/// the index id the foreign key names (a constraint declared later can only have taken that id
+/// after an earlier release dropped the index).
+fn referenced_key<'c>(cat: &'c Catalog, fk: &FkState) -> Option<&'c UniqueState> {
+    cat.constraints
+        .get(&fk.parent_table)
+        .and_then(|cs| cs.iter().find(|c| c.index == fk.parent_index))
 }
 
 fn index_not_found(index: IndexId) -> Error {
@@ -10092,10 +10099,10 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // deliberate layering choice): PRIMARY KEY / UNIQUE semantics are owned by the SQL layer's
         // scan-based checks + key locks (NULL keys never conflict; a statement may pass through
         // a transient duplicate), so backing entries are maintained purely as a lookup structure.
-        let backing = cat
-            .constraints
-            .get(&table.0)
-            .is_some_and(|cs| cs.iter().any(|c| c.index == index.0));
+        let backing = cat.constraints.get(&table.0).is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c.index == index.0 && key_index(&cat, table.0, c).is_some())
+        });
         // The index write latch spans check → apply → undo push → WAL append: the uniqueness
         // decision and the entry mutation are one atomic step (two same-key inserters cannot
         // interleave between them), and same-index log order equals apply order.
@@ -10479,10 +10486,10 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 .get(name)
                 .is_some_and(|fk| fk.child_table == table.0)
             {
+                let child_index = cat.foreign_keys.get(name).and_then(|fk| fk_index(&cat, fk));
                 let Some(fk) = cat.foreign_keys.remove(name) else {
                     return Err(constraint_not_found(table, name));
                 };
-                let child_index = fk.child_index;
                 self.push_undo(txn.0, UndoOp::DroppedForeignKey { state: fk })?;
                 self.log_op(
                     &cat,
@@ -10496,7 +10503,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             } else {
                 // A UNIQUE / PRIMARY KEY backed by an index. RESTRICT: refuse if a foreign key
                 // references its backing index (drop the FK first) — the safe drop order.
-                let (pos, this_index) = {
+                let (pos, own_index) = {
                     let list = cat
                         .constraints
                         .get(&table.0)
@@ -10504,14 +10511,13 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                     list.iter()
                         .enumerate()
                         .find(|(_, c)| c.name == name)
-                        .map(|(i, c)| (i, c.index))
+                        .map(|(i, c)| (i, key_index(&cat, table.0, c)))
                         .ok_or_else(|| constraint_not_found(table, name))?
                 };
-                if let Some(fk) = cat
-                    .foreign_keys
-                    .values()
-                    .find(|f| f.parent_index == this_index)
-                {
+                if let Some(fk) = cat.foreign_keys.values().find(|f| {
+                    f.parent_table == table.0
+                        && referenced_key(&cat, f).is_some_and(|c| c.name == name)
+                }) {
                     return Err(Error::ConstraintViolation(format!(
                         "cannot drop constraint {name}: foreign key {} references it (drop the foreign key first)",
                         fk.name
@@ -10521,7 +10527,6 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                     return Err(constraint_not_found(table, name));
                 };
                 let state = list.remove(pos);
-                let index = state.index;
                 self.push_undo(
                     txn.0,
                     UndoOp::DroppedConstraint {
@@ -10537,10 +10542,14 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                         name: name.to_owned(),
                     },
                 )?;
-                index
+                own_index
             }
         };
-        self.drop_index(txn, IndexId(backing_index))
+        // A database written by an earlier release may hold a constraint whose index is gone:
+        // the constraint goes all the same, and an index that took its id since is not its own.
+        backing_index.map_or(Ok(()), |index| {
+            nusadb_core::StorageEngine::drop_index(self, txn, IndexId(index))
+        })
     }
 
     fn list_constraints(&self, table: TableId) -> Result<Vec<Constraint>> {
@@ -12669,6 +12678,91 @@ mod tests {
                 assert_eq!(fresh.0, highest + 1, "fk_last {fk_last}");
                 engine.rollback(txn).unwrap();
             }
+        }
+    }
+
+    /// The index each constraint of table `name` reports.
+    fn reported(engine: &BtreeEngine, name: &str) -> Vec<(String, Option<IndexId>)> {
+        engine
+            .list_constraints(table(engine, name))
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.index))
+            .collect()
+    }
+
+    /// In a database where an earlier release gave the id of a dropped constraint index to an
+    /// index created since, that index is not the constraint's (a unique index of another table, a
+    /// partial unique one under the key's name, one under another name, a non-unique one under the
+    /// key's name, one under the key's name on another table): the constraint reports no index,
+    /// the index is not refused alone, dropping the constraint leaves it in place, and a unique
+    /// one checks its own key.
+    #[test]
+    fn an_index_that_took_a_lost_id_is_not_the_constraints() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("btree.wal");
+        let taken = {
+            let engine = BtreeEngine::open(&wal).unwrap();
+            let lost = constraints_without_their_indexes(&engine, false);
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            let mut taken = Vec::new();
+            for ((_, _, id), (name, on, unique, predicate)) in lost.iter().zip([
+                ("o_u", "o", true, None),
+                ("t_pkey", "t", true, Some("v > 100")),
+                ("w_x", "w", true, None),
+                ("x_pkey", "x", false, None),
+                ("y_pkey", "o", true, None),
+            ]) {
+                // As an earlier release re-derived the counter from the live indexes.
+                engine.catalog.write().unwrap().next_index_id = id.0;
+                let def = index_over_v(name, table(&engine, on), unique, predicate);
+                assert_eq!(engine.create_index(txn, &def).unwrap(), *id);
+                taken.push((name, on, unique, *id));
+            }
+            engine.commit(txn).unwrap();
+            let lost: Vec<_> = lost.into_iter().map(|(on, name, _)| (on, name)).collect();
+            (lost, taken)
+        };
+        let (lost, taken) = taken;
+        for checkpoint in [false, true] {
+            if checkpoint {
+                drop(engine_opened_after_checkpoint(&wal));
+            }
+            let engine = BtreeEngine::open(&wal).unwrap();
+            for (on, constraint) in &lost {
+                assert_eq!(
+                    reported(&engine, on),
+                    vec![((*constraint).to_owned(), None)]
+                );
+            }
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            for (name, on, unique, id) in &taken {
+                if *unique {
+                    let on = table(&engine, on);
+                    let one = engine.insert(txn, on, &[1]).unwrap();
+                    let two = engine.insert(txn, on, &[2]).unwrap();
+                    let key = format!("{name}-key");
+                    engine.index_insert(txn, *id, key.as_bytes(), one).unwrap();
+                    let refused = engine
+                        .index_insert(txn, *id, key.as_bytes(), two)
+                        .unwrap_err();
+                    assert!(refused.to_string().contains(name), "{refused}");
+                }
+            }
+            for (on, constraint) in &lost {
+                engine
+                    .drop_constraint(txn, table(&engine, on), constraint)
+                    .unwrap();
+            }
+            for (name, _, _, id) in &taken {
+                assert_eq!(engine.lookup_index(name).unwrap(), Some(*id), "{name}");
+            }
+            engine.rollback(txn).unwrap();
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            for (_, _, _, id) in &taken {
+                engine.drop_index(txn, *id).unwrap();
+            }
+            engine.rollback(txn).unwrap();
         }
     }
 }
