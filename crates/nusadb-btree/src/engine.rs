@@ -3453,6 +3453,9 @@ impl BtreeEngine {
                         index: *index,
                         nulls_not_distinct: *nulls_not_distinct,
                     });
+                // The constraint names its index id even when an earlier release dropped that
+                // index: the id is never handed out again.
+                cat.next_index_id = cat.next_index_id.max(*index + 1);
             },
             LoggedOp::AddCheck {
                 txn: _,
@@ -3489,6 +3492,11 @@ impl BtreeEngine {
                         on_update: *on_update,
                     },
                 );
+                // As for a key constraint: ids the foreign key names are never handed out again.
+                cat.next_index_id = cat
+                    .next_index_id
+                    .max(*child_index + 1)
+                    .max(*parent_index + 1);
             },
             LoggedOp::DropConstraint {
                 txn: _,
@@ -5507,7 +5515,9 @@ impl BtreeEngine {
     /// belonging to an object dropped before the checkpoint may be reused after a restart. Safe
     /// because everything that could collide with it — the dropped object, its rows, its index
     /// entries — is gone from the image, so no live reference points at the reused id; but it is a
-    /// relaxation of the pre-checkpoint "ids never repeat across a restart" invariant.
+    /// relaxation of the pre-checkpoint "ids never repeat across a restart" invariant. An index id
+    /// a constraint or foreign key still names counts as live: a database written by an earlier
+    /// release may hold a constraint whose index is gone, and its id is never reused.
     ///
     /// Reads `IndexState::data` (rank 4) while holding `txns`/`seqs`/`wal` (ranks 6/7/9), which
     /// inverts the rank order — safe *only* because the caller holds the rank-2 catalog **write**
@@ -12451,5 +12461,150 @@ mod tests {
         drop(cat);
         assert_eq!(swept(&engine), 1);
         assert_eq!(swept(&engine), 0);
+    }
+
+    /// A table `name` with one integer column `v`.
+    fn keyed_def(name: &str) -> TableDef {
+        TableDef {
+            schema: "public".to_owned(),
+            name: name.to_owned(),
+            columns: vec![ColumnDef {
+                name: "v".to_owned(),
+                ty: ColumnType::Int,
+                nullable: false,
+            }],
+        }
+    }
+
+    /// An index `name` over `v` of `table`.
+    fn index_over_v(name: &str, table: TableId, unique: bool, predicate: Option<&str>) -> IndexDef {
+        IndexDef {
+            name: name.to_owned(),
+            table,
+            columns: vec!["v".to_owned()],
+            key_exprs: Vec::new(),
+            predicate: predicate.map(str::to_owned),
+            include: Vec::new(),
+            kind: IndexKind::BTree,
+            unique,
+        }
+    }
+
+    /// Drop index `id` as releases up to 0.1.0-beta.20 could: without the constraint that holds
+    /// it, which keeps naming its id.
+    fn drop_index_alone(engine: &BtreeEngine, txn: TxnId, id: IndexId) {
+        let mut cat = engine.catalog.write().unwrap();
+        let state = cat.indexes.remove(&id.0).unwrap();
+        cat.idx_by_name.remove(&state.def.name);
+        engine
+            .log_op(
+                &cat,
+                &LoggedOp::DropIndex {
+                    txn: txn.0,
+                    index: id.0,
+                },
+            )
+            .unwrap();
+        drop(cat);
+        engine.queue_index_pages(txn.0, &state).unwrap();
+        engine
+            .push_undo(txn.0, UndoOp::DroppedIndex { index: id.0, state })
+            .unwrap();
+    }
+
+    fn table(engine: &BtreeEngine, name: &str) -> TableId {
+        engine.lookup_table(name).unwrap().unwrap().id
+    }
+
+    /// A database holding `o (v)`, `p (v PRIMARY KEY)`, `c (v)` with the foreign key `c_fk`
+    /// referencing `p`, and `t`, `w`, `x`, `y`, each `(v)` with the key `<table>_pkey` (`w_u`, a
+    /// unique constraint, for `w`). The index of each constraint but `p_pkey` was then dropped
+    /// alone, as an earlier release could. The foreign key is created last when `fk_last`, else
+    /// first. Returns each lost constraint's table, name and index id, in the order created.
+    fn constraints_without_their_indexes(
+        engine: &BtreeEngine,
+        fk_last: bool,
+    ) -> Vec<(&'static str, &'static str, IndexId)> {
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        for name in ["o", "p", "c", "t", "w", "x", "y"] {
+            engine.create_table(txn, &keyed_def(name)).unwrap();
+        }
+        let v = ["v".to_owned()];
+        engine
+            .add_unique_constraint(txn, table(engine, "p"), "p_pkey", &v, true, false)
+            .unwrap();
+        let add_fk = || {
+            engine
+                .add_foreign_key(
+                    txn,
+                    &nusadb_core::ForeignKeyDef {
+                        name: "c_fk".to_owned(),
+                        child_table: table(engine, "c"),
+                        child_columns: v.to_vec(),
+                        parent_table: table(engine, "p"),
+                        parent_columns: Vec::new(),
+                        on_delete: FkAction::NoAction,
+                        on_update: FkAction::NoAction,
+                    },
+                )
+                .unwrap()
+        };
+        let mut lost = Vec::new();
+        if !fk_last {
+            lost.push(("c", "c_fk", add_fk()));
+        }
+        for (on, name, primary) in [
+            ("t", "t_pkey", true),
+            ("w", "w_u", false),
+            ("x", "x_pkey", true),
+            ("y", "y_pkey", true),
+        ] {
+            let id = engine
+                .add_unique_constraint(txn, table(engine, on), name, &v, primary, false)
+                .unwrap();
+            lost.push((on, name, id));
+        }
+        if fk_last {
+            lost.push(("c", "c_fk", add_fk()));
+        }
+        for (_, _, id) in &lost {
+            drop_index_alone(engine, txn, *id);
+        }
+        engine.commit(txn).unwrap();
+        lost
+    }
+
+    /// The engine at `wal`, checkpointed.
+    fn engine_opened_after_checkpoint(wal: &Path) -> BtreeEngine {
+        let engine = BtreeEngine::open(wal).unwrap();
+        engine.checkpoint().unwrap();
+        engine
+    }
+
+    /// An index id a constraint or foreign key still names is never handed out again, after a
+    /// restart that replays the log and after one that opens a checkpoint image, also when the
+    /// index an earlier release dropped held the highest id (a key's or a foreign key's).
+    #[test]
+    fn an_index_id_a_constraint_still_names_is_not_handed_out_again() {
+        for fk_last in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = dir.path().join("btree.wal");
+            let lost =
+                constraints_without_their_indexes(&BtreeEngine::open(&wal).unwrap(), fk_last);
+            let highest = lost.iter().map(|(_, _, id)| id.0).max().unwrap();
+            for checkpoint in [false, true] {
+                if checkpoint {
+                    drop(engine_opened_after_checkpoint(&wal));
+                }
+                let engine = BtreeEngine::open(&wal).unwrap();
+                assert_eq!(engine.catalog.read().unwrap().next_index_id, highest + 1);
+                let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+                let fresh = engine
+                    .create_index(txn, &index_over_v("o_v", table(&engine, "o"), true, None))
+                    .unwrap();
+                assert_eq!(fresh.0, highest + 1, "fk_last {fk_last}");
+                engine.rollback(txn).unwrap();
+            }
+        }
     }
 }
