@@ -1315,6 +1315,23 @@ CREATE UNIQUE INDEX orders_ref ON orders (ref) NULLS NOT DISTINCT;  -- at most o
 DROP INDEX IF EXISTS orders_desc;
 ```
 
+`DROP INDEX` drops an index made with `CREATE INDEX`. The index a constraint holds goes only with
+the constraint: the index of a `PRIMARY KEY` or `UNIQUE` constraint, the one an `EXCLUDE`
+constraint creates, and the one a `FOREIGN KEY` keeps over its referencing columns (each named
+after its constraint). `DROP INDEX` refuses such an index with `2BP01`, naming the constraint and
+its table, also with `IF EXISTS` and inside a transaction block, and a list such as `DROP INDEX a,
+b` that names one drops none of the others. Drop the constraint instead, which takes its index
+with it:
+
+```sql
+DROP INDEX orders_pkey;                          -- 2BP01: constraint "orders_pkey" requires it
+ALTER TABLE orders DROP CONSTRAINT orders_pkey;  -- drops the key and its index
+```
+
+`DROP INDEX ... CASCADE` is refused for every index (`0A000`). A data directory written by an
+earlier release may hold a constraint whose index is gone; see
+[Constraints without their index](#constraints-without-their-index).
+
 Index methods: the scalar structure is always the B-tree. `USING btree` names it explicitly;
 `USING hash` and `USING brin` record the declared method with the same tree answering the scans
 (it covers at least what those methods promise); `USING gin`, `gist` and `spgist` back onto the
@@ -2960,6 +2977,71 @@ An earlier release could let two rows hold one key of a unique index or constrai
 blanks are ignored (`'a  '` and `'a'`). `REINDEX` then fails with `23505`, naming the key (its
 value only for a role that may read the table), and leaves the index as it was, still enforced;
 remove one of the rows and run it again.
+
+### Constraints without their index
+
+Releases up to 0.1.0-beta.20 let `DROP INDEX` remove the index of a `PRIMARY KEY`, `UNIQUE`,
+`FOREIGN KEY` or `EXCLUDE` constraint on its own, leaving the constraint in place. A data directory
+such a release wrote opens normally, and a table in that state keeps working: reads and writes
+work, and the constraint is still enforced, by reading the table where the index would have been
+used, so writes to a large table are slower. A write is checked for the keys it writes: a key no
+other row holds goes in, and a key another row holds is refused with `23505`, also when the write
+rewrites a row whose key another row holds too (change or delete the extra rows first). A
+transaction that writes more than 100,000 keys of one deferrable constraint of such a table is
+checked against every row of the table at `COMMIT`, so it is refused with `23505` while the table
+holds a key twice. `DROP TABLE`, `DROP SCHEMA ... CASCADE`, `ALTER TABLE ... DROP CONSTRAINT` and
+dropping one of the key's columns work on it, and leave the indexes of other tables as they are.
+`TRUNCATE` and renaming one of the key's columns work too and declare the constraint again over a
+new index, so like `REINDEX` below they fail with `42P07` while another index holds the
+constraint's name, and a rename fails with `23505` while a key is held twice.
+
+This query lists the primary key, unique and foreign key constraints whose index is gone:
+
+```sql
+SELECT c.table_schema, c.table_name, c.constraint_name, c.constraint_type
+FROM   information_schema.table_constraints c
+WHERE  c.constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+  AND  NOT EXISTS (SELECT 1 FROM information_schema.statistics s
+                   WHERE s.table_schema = c.table_schema
+                     AND s.table_name = c.table_name
+                     AND s.index_name = c.constraint_name);
+```
+
+The query does not list a constraint whose index name an index created since has taken, as the
+catalog shows that index under the constraint's name. `REINDEX DATABASE` reports each of those
+with `42P07`.
+
+`REINDEX` builds each such index again, from the table's rows, under the constraint's name:
+`REINDEX TABLE orders` for the constraints of one table, `REINDEX INDEX orders_pkey` naming the
+constraint, or `REINDEX SCHEMA` / `REINDEX DATABASE` for every table the role owns. A primary key or
+unique constraint is checked for a key held twice first (across every partition, for a key unique
+across the partitions of a partitioned table), and the foreign keys that reference it are rebuilt
+with it. `REINDEX SCHEMA` and `REINDEX DATABASE` take one table at a time: when a table
+fails, the tables done before it keep their new indexes, and the statement stops there.
+
+- If an index created since holds the constraint's name, `REINDEX` fails with `42P07`, naming the
+  constraint and its table, and changes nothing for that table. Drop that index (create it again
+  under another name if it is still needed) and run `REINDEX` again.
+- If two rows hold the same key, `REINDEX` fails with `23505`, naming the constraint and the key
+  (its value only for a role that may read the table), and changes nothing for that table. A table
+  whose index name was taken may hold such keys. For a key unique across partitions, the
+  constraint named is the partitioned table's, and the two rows may sit in two partitions. List
+  them with a query over the key's columns on the constraint's table, delete or change every row
+  but one for each key, then run `REINDEX` again:
+
+  ```sql
+  SELECT id, count(*) FROM orders GROUP BY id HAVING count(*) > 1;
+  DELETE FROM orders WHERE id = 17 AND note = 'copy';  -- the extra row, told apart by another column
+  REINDEX TABLE orders;
+  ```
+
+  Rows equal in every column can be deleted together and one of them inserted again, in one
+  transaction. While a foreign key references the key, it may refuse the delete (`23503`); drop
+  that foreign key first and add it again after `REINDEX`.
+
+Run `REINDEX DATABASE` in each database until it succeeds; the query then lists nothing. An
+`EXCLUDE` constraint whose index is gone is not listed by the query and not rebuilt by `REINDEX`;
+it stays enforced, and dropping it and adding it again gives it a new index.
 
 A background worker re-analyzes tables whose statistics have gone stale, so `ANALYZE` by hand
 matters mainly right after a large load. Version reclamation also runs in the background;

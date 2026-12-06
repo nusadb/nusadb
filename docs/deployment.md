@@ -1215,6 +1215,15 @@ its base table. `CREATE MATERIALIZED VIEW ... WITH (incremental = true)` over a 
 row-level security applies to the creator is now refused (`0A000`), also when every policy reads
 only the row; create it without `incremental` and refresh it.
 
+**Indexes of constraints.** `DROP INDEX` now refuses the index of a primary key, unique, foreign
+key or exclusion constraint with `2BP01`, naming the constraint to drop instead. Releases up to
+0.1.0-beta.20 dropped such an index and kept the constraint, and `DROP TABLE` of that table then
+failed with `XX000`. This release opens such a data directory, keeps enforcing those constraints,
+and drops those tables and constraints. [Constraints without their
+index](sql-reference.md#constraints-without-their-index) gives the query that lists them, the
+`REINDEX` that builds their indexes again and reports the ones the query cannot list, and how to
+remove a key two rows hold; a directory repaired that way still opens with 0.1.0-beta.20.
+
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
 bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
 records the schema too. An index recorded by an earlier release is read as an index on the table of
