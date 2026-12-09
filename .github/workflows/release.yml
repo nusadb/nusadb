@@ -129,6 +129,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: nusadb-release:${{ matrix.arch }}
+          build-args: NUSADB_VERSION=${{ needs.version.outputs.version }}
           provenance: false
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,scope=docker-${{ matrix.arch }}
@@ -136,6 +137,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           SMOKE_PLATFORM: linux/${{ matrix.arch }}
+          SMOKE_VERSION: ${{ needs.version.outputs.version }}
           PREVIOUS: ${{ needs.version.outputs.previous }}
         run: .github/scripts/docker-smoke.sh "nusadb-release:$ARCH" "$PREVIOUS"
       - name: Check the Docker Hub secrets
@@ -197,6 +199,7 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
     env:
       TAG: ${{ github.ref_name }}
+      NUSADB_VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
       EXT: ${{ matrix.ext }}
       RUNNER_IMAGE: ${{ matrix.os }}
@@ -253,8 +256,8 @@ jobs:
             grep -q "$NAME/$bin$EXT" <<<"$LIST" || { echo "missing $bin in archive"; exit 1; }
           done
           if [[ "$TARGET" != "aarch64-unknown-linux-gnu" ]]; then
-            "$NAME/nusadb-server$EXT" --version
-            "$NAME/nusadb-cli$EXT" --version
+            .github/scripts/release-binary-version.sh "$NUSADB_VERSION" \
+              "$NAME/nusadb-server$EXT" "$NAME/nusadb-cli$EXT"
           fi
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -294,6 +297,7 @@ jobs:
       - name: Short smoke test
         env:
           SMOKE_PLATFORM: linux/${{ matrix.arch }}
+          SMOKE_VERSION: ${{ needs.version.outputs.version }}
           PULLED: ${{ steps.pull.outputs.image }}
         run: .github/scripts/docker-smoke.sh --quick "$PULLED"
 

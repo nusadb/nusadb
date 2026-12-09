@@ -81,8 +81,8 @@ nusadb-cli (NusaDB), type \q to quit
 connected to 127.0.0.1:5678 as app
 SELECT version();
 version
-------------
-NusaDB 0.1.0
+--------------------
+NusaDB 0.1.0-beta.22
 SELECT 1
 ```
 

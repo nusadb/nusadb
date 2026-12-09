@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 
 /// NusaDB server.
 #[derive(Debug, Parser)]
-#[command(name = "nusadb-server", version, about)]
+#[command(name = "nusadb-server", version = nusadb_sql::VERSION, about)]
 struct Args {
     /// TCP listen address.
     #[arg(long, default_value = "0.0.0.0:5678")]

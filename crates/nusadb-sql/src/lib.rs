@@ -103,6 +103,50 @@ pub use executor::{ColumnOrigin, plan_column_origins};
 /// when it runs as this user. The wire server reports it from the connection's authenticated user.
 pub const BOOTSTRAP_SUPERUSER: &str = "nusadb-root";
 
+/// The release version this build reports: `version()`, `server_version` and `--version`.
+///
+/// A release build sets it from the release tag through the build-time variable
+/// `NUSADB_VERSION` (for example `0.1.0-beta.22`); a build without it, or with it empty, reports
+/// the workspace version. The value must be the workspace version, alone or followed by a `-` and
+/// a pre-release part of letters, digits and dots, or the build fails.
+pub const VERSION: &str = match option_env!("NUSADB_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+const _: () = assert!(
+    release_version_matches(VERSION.as_bytes(), env!("CARGO_PKG_VERSION").as_bytes()),
+    "NUSADB_VERSION must be the workspace version, optionally followed by -<pre-release>"
+);
+
+/// Whether `version` is `workspace`, or `workspace` followed by `-` and a non-empty pre-release
+/// part of ASCII letters, digits and dots.
+const fn release_version_matches(mut version: &[u8], mut workspace: &[u8]) -> bool {
+    while let Some((want, rest)) = workspace.split_first() {
+        let Some((got, after)) = version.split_first() else {
+            return false;
+        };
+        if *got != *want {
+            return false;
+        }
+        workspace = rest;
+        version = after;
+    }
+    let Some((dash, mut pre)) = version.split_first() else {
+        return true;
+    };
+    if *dash != b'-' || pre.is_empty() {
+        return false;
+    }
+    while let Some((byte, rest)) = pre.split_first() {
+        if !(byte.is_ascii_alphanumeric() || *byte == b'.') {
+            return false;
+        }
+        pre = rest;
+    }
+    true
+}
+
 /// The reserved settings-snapshot key the wire stamps with the connection's database.
 ///
 /// Read by the session so `CURRENT_DATABASE()` reflects which physical database the connection is in.
@@ -298,5 +342,28 @@ mod search_path_tests {
             spf(Some(""), || panic!("asked for an empty path")),
             vec!["public"]
         );
+    }
+}
+
+#[cfg(test)]
+mod release_version_tests {
+    use super::release_version_matches as matches;
+
+    #[test]
+    fn a_release_version_is_the_workspace_version_with_an_optional_pre_release() {
+        for (version, want) in [
+            ("0.1.0", true),
+            ("0.1.0-beta.22", true),
+            ("0.1.0-rc1", true),
+            ("0.1.1", false),
+            ("0.1.0-", false),
+            ("0.1.0beta", false),
+            ("0.1.0-beta 2", false),
+            ("0.1.0-beta/2", false),
+            ("0.1", false),
+            ("", false),
+        ] {
+            assert_eq!(matches(version.as_bytes(), b"0.1.0"), want, "{version}");
+        }
     }
 }

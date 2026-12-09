@@ -5,7 +5,9 @@
 # or for one platform with buildx (the builder stage cross-compiles, so either platform
 # builds natively on any host):
 #   docker buildx build --platform linux/arm64 -t nusadb:local --load .
-# Pass --build-arg CARGO_BUILD_JOBS=N to limit the parallel compile jobs.
+# Pass --build-arg CARGO_BUILD_JOBS=N to limit the parallel compile jobs, and
+# --build-arg NUSADB_VERSION=X.Y.Z-beta.N for the version the binaries report (the release
+# workflow passes the tag's version; without it they report the workspace version).
 #
 # The release workflow (.github/workflows/release.yml) builds this file for linux/amd64
 # and linux/arm64 when a version tag is pushed and publishes it as nusadb/nusadb.
@@ -49,6 +51,8 @@ FROM --platform=$BUILDPLATFORM rust:1.95-bookworm AS builder
 ARG TARGETARCH
 # Unset by default, so cargo uses every core.
 ARG CARGO_BUILD_JOBS
+# The version the binaries report; unset by default, which reports the workspace version.
+ARG NUSADB_VERSION
 
 WORKDIR /build
 

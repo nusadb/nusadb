@@ -26,7 +26,7 @@ use tokio_rustls::TlsConnector;
 
 /// nusadb-cli — interactive SQL shell for NusaDB.
 #[derive(Debug, Parser)]
-#[command(name = "nusadb-cli", version, about)]
+#[command(name = "nusadb-cli", version = nusadb_wire::VERSION, about)]
 struct Args {
     /// Server to connect to.
     #[arg(long, default_value = "127.0.0.1:5678")]

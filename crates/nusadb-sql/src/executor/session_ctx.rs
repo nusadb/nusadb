@@ -358,7 +358,7 @@ pub(super) fn setting(name: &str) -> Option<String> {
 /// level, so `SHOW` resolves it separately. Returns `None` for an unknown variable.
 pub(super) fn builtin_guc_static_default(name: &str) -> Option<&'static str> {
     Some(match name {
-        "server_version" => env!("CARGO_PKG_VERSION"),
+        "server_version" => crate::VERSION,
         "server_encoding" | "client_encoding" => "UTF8",
         "standard_conforming_strings" | "integer_datetimes" => "on",
         "datestyle" => "ISO, MDY",

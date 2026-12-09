@@ -3098,6 +3098,14 @@ SELECT version(), current_user, current_database(), current_schema();
 SELECT nusadb_typeof(1.5), nusadb_typeof(now());
 ```
 
+`version()` returns `NusaDB` and the release version, `NusaDB 0.1.0-beta.22` for this release, and
+`SHOW server_version` the release version alone; `nusadb-server --version` and `nusadb-cli --version`
+print the same version after the program's name. The published image and release archives report
+the version of their release tag. A server built from source reports the workspace version
+(`0.1.0`) unless the build sets the release version through the variable `NUSADB_VERSION`
+(`NUSADB_VERSION=0.1.0-beta.22 cargo build --release`); a value that is not the workspace version,
+alone or followed by `-` and a pre-release part, fails the build.
+
 `information_schema.tables` lists each table with `table_type` `BASE TABLE` and each materialized
 view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.views`. In
 `information_schema.columns`, a `VECTOR(n)` column has `data_type` `vector` and its dimension `n` in

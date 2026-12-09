@@ -6143,3 +6143,15 @@ fn a_value_and_a_row_are_counted_by_what_they_were_allocated_with() {
         super::ops::row_bytes(&row)
     );
 }
+
+#[test]
+fn version_and_server_version_report_the_release_version() {
+    let engine = setup();
+    let (_, rows) = rows_of(run("SELECT version()", &engine).unwrap());
+    assert_eq!(
+        rows,
+        vec![vec![Value::Text(format!("NusaDB {}", crate::VERSION))]]
+    );
+    let (_, rows) = rows_of(run("SELECT current_setting('server_version')", &engine).unwrap());
+    assert_eq!(rows, vec![vec![Value::Text(crate::VERSION.to_owned())]]);
+}

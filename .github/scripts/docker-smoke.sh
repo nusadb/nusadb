@@ -11,8 +11,8 @@
 # Every statement runs through the nusadb-cli inside the container, so the script needs
 # nothing but bash and docker. Environment:
 #   SMOKE_PLATFORM  the platform the image must be (default: the Docker host's)
-#   SMOKE_VERSION   the version both binaries must report (default: the workspace version in
-#                   Cargo.toml)
+#   SMOKE_VERSION   the version both binaries and the server's version() and server_version
+#                   must report (default: the workspace version in Cargo.toml)
 #   SMOKE_NAME      prefix of the containers and volumes the script creates (default
 #                   nusadb-smoke). It refuses to start if one of them exists already and
 #                   removes them all on exit.
@@ -257,6 +257,7 @@ if $quick; then
     c="$name-basic"
     start "$c" "$c" -m 1g --memory-swap 1g "$image"
     check "SELECT 1" "1" "$(rows "$c" 'SELECT 1')"
+    check "version()" "NusaDB $version" "$(rows "$c" 'SELECT version()')"
     run "$c" 'CREATE TABLE t (id int PRIMARY KEY, v text)' >/dev/null
     check "insert" "INSERT 1000" "$(run "$c" 'INSERT INTO t SELECT g, md5(g::text) FROM generate_series(1, 1000) g')"
     check "CHECKPOINT" "CHECKPOINT" "$(run "$c" 'CHECKPOINT')"
@@ -271,6 +272,8 @@ section "queries"
 c="$name-basic"
 start "$c" "$c" -m 1g --memory-swap 1g "$image"
 check "SELECT 1" "1" "$(rows "$c" 'SELECT 1')"
+check "version()" "NusaDB $version" "$(rows "$c" 'SELECT version()')"
+check "server_version" "$version" "$(rows "$c" 'SHOW server_version')"
 run "$c" 'CREATE TABLE t (id int PRIMARY KEY, v text, j jsonb)' >/dev/null
 check "insert" "INSERT 20000" "$(run "$c" "INSERT INTO t SELECT g, md5(g::text), jsonb_build_object('a', g, 'b', ARRAY[g, g + 1]) FROM generate_series(1, 20000) g")"
 check "count and sum" "20000,200010000" "$(rows "$c" 'SELECT count(*), sum(id) FROM t')"

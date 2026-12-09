@@ -606,7 +606,7 @@ where
 /// the SQL `SHOW` / `current_setting` built-in defaults so a client sees one consistent story.
 const fn startup_parameter_status() -> [(&'static str, &'static str); 6] {
     [
-        ("server_version", env!("CARGO_PKG_VERSION")),
+        ("server_version", nusadb_sql::VERSION),
         ("server_encoding", "UTF8"),
         ("client_encoding", "UTF8"),
         ("standard_conforming_strings", "on"),

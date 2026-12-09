@@ -9,6 +9,9 @@
 
 #![warn(missing_docs)]
 
+/// The release version this build reports (see [`nusadb_sql::VERSION`]).
+pub const VERSION: &str = nusadb_sql::VERSION;
+
 pub mod auth;
 pub mod cancel;
 pub mod cluster;

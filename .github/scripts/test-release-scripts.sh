@@ -84,5 +84,30 @@ expect "a tag off master" refused "$(reachable v0.1.0-beta.3)"
 expect "a tag that does not exist" refused "$(reachable v9.9.9)"
 expect "a branch that does not exist" refused "$(reachable v0.1.0-beta.1 origin/nosuch)"
 
+# release-binary-version.sh, against stand-in binaries that print a fixed --version line.
+bins="$work/bins"
+mkdir -p "$bins"
+stand_in() {
+    printf '#!/usr/bin/env bash\necho "%s"\n' "$2" > "$bins/$1"
+    chmod +x "$bins/$1"
+}
+stand_in nusadb-server "nusadb-server 0.1.0-beta.22"
+stand_in nusadb-cli "nusadb-cli 0.1.0-beta.22"
+stand_in nusadb-cli.exe "nusadb-cli 0.1.0-beta.22"
+stand_in old-server "old-server 0.1.0"
+printf '#!/usr/bin/env bash\nexit 3\n' > "$bins/failing"
+binary_version() {
+    bash "$dir/release-binary-version.sh" "$@" >/dev/null 2>&1 && echo accepted || echo refused
+}
+expect "binaries of the release version" accepted \
+    "$(binary_version 0.1.0-beta.22 "$bins/nusadb-server" "$bins/nusadb-cli")"
+expect "a Windows binary of the release version" accepted \
+    "$(binary_version 0.1.0-beta.22 "$bins/nusadb-cli.exe")"
+expect "a binary of the workspace version only" refused \
+    "$(binary_version 0.1.0 "$bins/nusadb-server" "$bins/old-server")"
+expect "a binary of another version" refused "$(binary_version 0.1.0-beta.21 "$bins/nusadb-server")"
+expect "a binary that does not run" refused "$(binary_version 0.1.0-beta.22 "$bins/failing")"
+expect "no binary" refused "$(binary_version 0.1.0-beta.22)"
+
 echo "$checks checks, $failed failed"
 [ "$failed" = 0 ]

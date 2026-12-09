@@ -1121,7 +1121,7 @@ fn eval_scalar_function(
         },
         // Niladic system built-ins: read the pinned session context.
         F::Version => {
-            return Ok(Text(format!("NusaDB {}", env!("CARGO_PKG_VERSION"))));
+            return Ok(Text(format!("NusaDB {}", crate::VERSION)));
         },
         F::CurrentDatabase => {
             return Ok(Text(super::session_ctx::current_database()));

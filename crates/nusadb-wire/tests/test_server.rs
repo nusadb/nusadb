@@ -261,9 +261,10 @@ async fn startup_handshake_reports_parameter_status() {
             other => panic!("unexpected pre-ready handshake message: {other:?}"),
         }
     }
-    assert!(
-        server_version.is_some_and(|v| !v.is_empty()),
-        "handshake must report a non-empty server_version"
+    assert_eq!(
+        server_version.as_deref(),
+        Some(nusadb_wire::VERSION),
+        "handshake must report the release version as server_version"
     );
 }
 
@@ -714,7 +715,7 @@ async fn set_show_and_reset_session_variable_over_the_wire() {
     match next(&mut conn).await {
         BackendMessage::DataRow { values } => {
             assert_eq!(values.len(), 1);
-            assert!(values[0].as_ref().is_some_and(|v| !v.is_empty()));
+            assert_eq!(values[0].as_deref(), Some(nusadb_wire::VERSION.as_bytes()));
         },
         other => panic!("expected a DataRow for SHOW server_version, got {other:?}"),
     }
