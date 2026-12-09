@@ -1,5 +1,6 @@
 //! The SQL reference lists the `nusadb_*` catalogs a role reads as they are: each catalog checked
-//! here is named with its columns, in order, as a database holding rows in it has them.
+//! here is named with its columns, in order, as a database holding rows in it has them, followed
+//! by any column its view adds.
 
 #![allow(
     clippy::unwrap_used,
@@ -32,7 +33,6 @@ async fn the_reference_lists_the_catalogs_with_their_columns() {
         "/../../docs/sql-reference.md"
     ))
     .unwrap();
-    let reference = reference.split_whitespace().collect::<Vec<_>>().join(" ");
     for catalog in [
         "nusadb_rls",
         "nusadb_role_members",
@@ -40,11 +40,24 @@ async fn the_reference_lists_the_catalogs_with_their_columns() {
         "nusadb_dependencies",
     ] {
         let table = db.engine.lookup_table(catalog).unwrap().unwrap();
-        let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
-        let listed = format!("`{catalog} ({})`", columns.join(", "));
+        let stored: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        // The catalog's row of the reference's table of catalogs names its columns in order: the
+        // stored table's, then any the view adds.
+        let row = reference
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{catalog}` |")))
+            .unwrap_or_else(|| panic!("the SQL reference has no row for `{catalog}`"));
+        let listed: Vec<&str> = row
+            .split('|')
+            .nth(2)
+            .unwrap()
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
         assert!(
-            reference.contains(&listed),
-            "the SQL reference does not list {listed}"
+            listed.starts_with(&stored),
+            "the SQL reference lists `{catalog}` as {listed:?}, the catalog has {stored:?}"
         );
     }
 }

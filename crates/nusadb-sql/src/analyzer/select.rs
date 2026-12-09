@@ -2010,27 +2010,51 @@ pub(super) fn view_filed_here(
 }
 
 /// The columns of the plain view `name` (in `schema`, or found through the search path), as
-/// `SELECT *` from it reads them, each nullable; `None` when no view has that name. Reading the
-/// view's columns needs what reading the view needs.
+/// `SELECT *` from it reads them, each nullable; `None` when no view has that name.
+///
+/// The role needs some privilege on the view, as for a table's columns, and must be able to read
+/// it, which reads the view's tables as the role.
 ///
 /// # Errors
-/// What analyzing `SELECT * FROM` the view reports: `42501` for a role that may not read it.
+/// `42501` naming the view alone when the role may not see or read it.
 pub(super) fn view_result_schema(
     schema: Option<&str>,
     name: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<TableSchema>, Error> {
-    let key = schema.map_or_else(|| name.to_owned(), |s| super::qualified_display(s, name));
-    if catalog.lookup_view(&key)?.is_none() && catalog.lookup_view(name)?.is_none() {
-        return Ok(None);
+    let candidates: Vec<String> =
+        schema.map_or_else(|| catalog.search_path(), |schema| vec![schema.to_owned()]);
+    let mut found = None;
+    for candidate in candidates {
+        let key = super::qualified_display(&candidate, name);
+        if catalog.lookup_view(&key)?.is_some() && view_filed_here(catalog, &key, &candidate)? {
+            found = Some(candidate);
+            break;
+        }
     }
+    let Some(view_schema) = found else {
+        return Ok(None);
+    };
+    let mut view = TableSchema {
+        schema: view_schema,
+        id: nusadb_core::TableId(0),
+        name: name.to_owned(),
+        columns: Vec::new(),
+    };
+    super::dcl::require_table_metadata_access(catalog, &view)?;
+    let refused = || {
+        Error::PermissionDenied(format!(
+            "may not read view `{}` to see its columns",
+            super::qualified_display(&view.schema, &view.name)
+        ))
+    };
     let select = ast::Select {
         with: Vec::new(),
         distinct: None,
         projection: vec![ast::SelectItem::Wildcard],
         from: Some(ast::FromClause {
             base: ast::TableRef {
-                schema: schema.map(str::to_owned),
+                schema: Some(view.schema.clone()),
                 name: name.to_owned(),
                 alias: None,
                 subquery: None,
@@ -2053,21 +2077,20 @@ pub(super) fn view_result_schema(
         offset: None,
         lock: None,
     };
-    let plan = analyze_select(select, catalog)?;
-    Ok(Some(TableSchema {
-        schema: schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned(),
-        id: nusadb_core::TableId(0),
-        name: name.to_owned(),
-        columns: plan
-            .projection
-            .into_iter()
-            .map(|p| nusadb_core::ColumnDef {
-                name: p.name,
-                ty: p.expr.ty,
-                nullable: true,
-            })
-            .collect(),
-    }))
+    let plan = analyze_select(select, catalog).map_err(|e| match e {
+        Error::PermissionDenied(_) => refused(),
+        other => other,
+    })?;
+    view.columns = plan
+        .projection
+        .into_iter()
+        .map(|p| nusadb_core::ColumnDef {
+            name: p.name,
+            ty: p.expr.ty,
+            nullable: true,
+        })
+        .collect();
+    Ok(Some(view))
 }
 
 /// Resolve a non-materialized view name to its analyzed body by parsing + analyzing its stored SQL,

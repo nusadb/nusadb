@@ -3165,7 +3165,8 @@ from the catalog: `CREATE OR REPLACE FUNCTION f(x integer, y text) ...`.
 
 `SHOW COLUMNS` returns `column`, `type` and `nullable` for a table or a materialized view, to a
 role that holds some privilege on it, and for a plain view the columns `SELECT * FROM` it reads,
-each nullable, to a role that may read the view (which reads the view's tables as that role). A
+each nullable, to a role that holds some privilege on the view and may read it (which reads the
+view's tables as that role); any other role is refused with `42501`, naming the view alone. A
 plain view's column types are the types of its expressions (a `VARCHAR` column shows as `TEXT`
 there; `information_schema.columns` keeps its declared type). The `nusadb_*` catalogs below exist in every database, a new one included, and a catalog
 nothing has been stored in yet has no rows; a name that is not one of them (`nusadb_matvewz`) is

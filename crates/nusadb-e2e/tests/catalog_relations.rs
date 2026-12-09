@@ -171,40 +171,50 @@ async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
     refused.unwrap_or_else(|| panic!("`{sql}` was not refused"))
 }
 
-/// `SHOW COLUMNS` lists the columns of a table or a materialized view; a plain view is not one it
-/// lists, so it is refused as a relation that is not there (`42P01`), naming the view and nothing
-/// it reads, whatever the role holds on the view or on its table.
+/// `SHOW COLUMNS` lists the columns of a plain view, as `SELECT *` from it reads them, to a role
+/// that holds a privilege on the view and may read it; any other role is refused with `42501`
+/// naming the view and nothing it reads.
 #[tokio::test]
-async fn show_columns_refuses_a_plain_view_naming_the_view_alone() {
+async fn show_columns_lists_a_plain_views_columns_naming_the_view_alone() {
     let mut db = Db::new().await;
     setup(&mut db.root).await;
     let check = |code: &str, message: &str, sql: &str| {
-        assert_eq!(code, "42P01", "`{sql}`: {message}");
+        assert_eq!(code, "42501", "`{sql}`: {message}");
         assert!(message.contains("v_c"), "`{sql}` said {message:?}");
         assert!(
             !message.contains("public.c") && !message.contains("`c`"),
             "`{sql}` named the view's table: {message:?}"
         );
     };
+    let sqls = [
+        "SHOW COLUMNS FROM v_c",
+        "SHOW COLUMNS FROM public.v_c",
+        "DESCRIBE v_c",
+    ];
+    for sql in sqls {
+        assert_eq!(
+            ok(&mut db.root, sql).await.len(),
+            4,
+            "`{sql}` should list the view's four columns"
+        );
+    }
     for grant in [
         "",
         "GRANT SELECT ON c TO alice",
+        "REVOKE SELECT ON c FROM alice",
         "GRANT SELECT ON v_c TO alice",
     ] {
         if !grant.is_empty() {
             ok(&mut db.root, grant).await;
         }
-        for sql in [
-            "SHOW COLUMNS FROM v_c",
-            "SHOW COLUMNS FROM public.v_c",
-            "DESCRIBE v_c",
-        ] {
-            for conn in [&mut db.root, &mut db.alice] {
-                let (code, message) = refusal(conn, sql).await;
-                check(&code, &message, sql);
-            }
+        for sql in sqls {
+            let (code, message) = refusal(&mut db.alice, sql).await;
+            check(&code, &message, sql);
         }
     }
+    // With SELECT on the view and on its table, the role reads the view and its columns.
+    ok(&mut db.root, "GRANT SELECT ON c TO alice").await;
+    assert_eq!(ok(&mut db.alice, "SHOW COLUMNS FROM v_c").await.len(), 4);
     // A materialized view answers as a table does, to a role with a privilege on it.
     assert_eq!(ok(&mut db.root, "SHOW COLUMNS FROM mv_c").await.len(), 3);
     refused(&mut db.alice, "SHOW COLUMNS FROM mv_c", DENIED).await;
