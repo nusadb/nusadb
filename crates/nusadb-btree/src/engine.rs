@@ -12691,6 +12691,49 @@ mod tests {
             .collect()
     }
 
+    /// A unique index under a key's name, on the key's table, that an earlier release gave the id
+    /// of the key's dropped index is not the key's when it is over other columns: the key reports
+    /// no index, and the index checks its own column, not the key's.
+    #[test]
+    fn a_namesake_over_other_columns_is_not_the_keys_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("btree.wal");
+        let id = {
+            let engine = BtreeEngine::open(&wal).unwrap();
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            let mut def = keyed_def("t");
+            def.columns.push(ColumnDef {
+                name: "w".to_owned(),
+                ty: ColumnType::Int,
+                nullable: false,
+            });
+            engine.create_table(txn, &def).unwrap();
+            let on = table(&engine, "t");
+            let key = engine
+                .add_unique_constraint(txn, on, "t_pkey", &["v".to_owned()], true, false)
+                .unwrap();
+            drop_index_alone(&engine, txn, key);
+            // As an earlier release re-derived the counter from the live indexes.
+            engine.catalog.write().unwrap().next_index_id = key.0;
+            let mut over_w = index_over_v("t_pkey", on, true, None);
+            over_w.columns = vec!["w".to_owned()];
+            assert_eq!(engine.create_index(txn, &over_w).unwrap(), key);
+            engine.commit(txn).unwrap();
+            key
+        };
+        for checkpoint in [false, true] {
+            if checkpoint {
+                drop(engine_opened_after_checkpoint(&wal));
+            }
+            let engine = BtreeEngine::open(&wal).unwrap();
+            assert_eq!(reported(&engine, "t"), vec![("t_pkey".to_owned(), None)]);
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            // The index is not the key's, so it may be dropped on its own.
+            engine.drop_index(txn, id).unwrap();
+            engine.rollback(txn).unwrap();
+        }
+    }
+
     /// In a database where an earlier release gave the id of a dropped constraint index to an
     /// index created since, that index is not the constraint's (a unique index of another table, a
     /// partial unique one under the key's name, one under another name, a non-unique one under the

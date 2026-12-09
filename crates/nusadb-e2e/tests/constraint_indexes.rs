@@ -39,6 +39,10 @@
 //! UNIQUE (id))` with 1 and 2, where the indexes of `ch_fk`, `z_pkey` and `y_u`, the last three
 //! created, are gone.
 //!
+//! The fixture `constraint_index_fk_namesake.wal` is the log of a directory holding `p (id PK)`
+//! with 1 and 2 and `ch (id PK, r, CONSTRAINT ch_fk FOREIGN KEY (r) REFERENCES p)` with (1, 1),
+//! where the indexes of `ch_fk` and `p_pkey` are gone.
+//!
 //! The directory `constraint_index_reused` holds `keep1 (id PK, u, w)` with (1, 1, 1) and
 //! (2, 2, 2), `a (id PK, v)`, `b (id PK, v)` with (1, 'a') and (2, 'b') and `c (id PK)` with 1
 //! and 2, whose key indexes are gone, then a checkpoint image; after a restart the same release
@@ -614,6 +618,32 @@ async fn a_key_held_in_two_partitions_is_rebuilt_once_the_duplicate_is_gone() {
     refused(&mut c, "INSERT INTO k4 VALUES (21, 2, 5)", "23505").await;
     ok(&mut c, "INSERT INTO k4 VALUES (22, 2, 8)").await;
     refused(&mut c, "DROP INDEX k4a_u", REQUIRED).await;
+}
+
+/// Rebuilding a key rebuilds the foreign keys that reference it, each under its own name: while an
+/// index created since holds the name of such a foreign key whose index is gone, `REINDEX` of the
+/// key's table fails with `42P07` naming that foreign key and changes nothing; once the index is
+/// dropped it succeeds and the foreign key is checked again.
+#[tokio::test]
+async fn a_key_is_not_rebuilt_while_another_index_holds_a_referencing_keys_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = fixture_log(dir.path(), "constraint_index_fk_namesake.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    ok(&mut c, "CREATE INDEX ch_fk ON ch (id)").await;
+    let (code, message) = refusal(&mut c, "REINDEX TABLE p").await;
+    assert_eq!(code, "42P07", "{message}");
+    assert!(
+        message.contains("constraint \"ch_fk\"") && message.contains("table \"ch\""),
+        "{message}"
+    );
+    assert_eq!(indexes_named(&mut c, "p_pkey").await, "0");
+    assert_eq!(indexes_named(&mut c, "ch_fk").await, "1");
+    ok(&mut c, "DROP INDEX ch_fk").await;
+    ok(&mut c, "REINDEX TABLE p").await;
+    assert_eq!(indexes_named(&mut c, "p_pkey").await, "1");
+    refused(&mut c, "INSERT INTO ch VALUES (2, 9)", "23503").await;
+    refused(&mut c, "DROP INDEX ch_fk", REQUIRED).await;
 }
 
 /// After a checkpoint and a restart, the indexes created next take new ids, never the id of an
