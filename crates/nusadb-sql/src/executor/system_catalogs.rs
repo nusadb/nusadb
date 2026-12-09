@@ -1,0 +1,221 @@
+//! The typed views over the `nusadb_*` system catalogs.
+//!
+//! Each catalog is stored as an ordinary table in the default schema, made by the first statement
+//! that writes one of its rows and grown by later releases one column at a time, every column text.
+//! A query does not read that table: it reads a view of the same name ([`SystemCatalog`]) that
+//!
+//! - exists from the start, holding no rows until the table is written;
+//! - gives each column its type: a flag is a `BOOLEAN`, a count an `INTEGER` or `BIGINT`;
+//! - reads every row shape an earlier release stored, a column that release did not keep showing
+//!   its default (`public` for a schema, `NULL` for a value not recorded).
+//!
+//! The stored tables keep their shape, so a release that reads them directly still reads them. A
+//! superuser's `INSERT`, `UPDATE` or `DELETE` on a catalog still writes the stored table.
+
+use super::*;
+use crate::planner::SystemCatalog;
+
+/// The rows of `catalog`'s view, in the view's column order.
+///
+/// # Errors
+/// Storage errors, and a stored row that does not decode.
+pub(super) fn rows(
+    catalog: SystemCatalog,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    match catalog {
+        SystemCatalog::Roles => roles(engine, txn),
+        SystemCatalog::Functions => functions(engine, txn),
+        SystemCatalog::Procedures => procedures(engine, txn),
+        _ => stored_rows(catalog, engine, txn),
+    }
+}
+
+/// A stored table's column names and its rows.
+type StoredTable = (Vec<String>, Vec<Row>);
+
+/// The rows of the stored table `name`, each with the stored table's column names, or `None` when
+/// the table does not exist. A row an earlier release wrote with fewer columns decodes with the
+/// columns it holds.
+fn stored_table(
+    name: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<StoredTable>, Error> {
+    let Some(table) = engine.lookup_table_as_of(txn, name)? else {
+        return Ok(None);
+    };
+    let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    let types: Vec<ColumnType> = table.columns.iter().map(|c| c.ty).collect();
+    let mut rows = Vec::new();
+    let mut scan = engine.scan(txn, table.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        rows.push(decode_leading(&bytes, &types)?);
+    }
+    Ok(Some((names, rows)))
+}
+
+/// Decode as many leading columns of `types` as the stored row holds: all of them for a row of the
+/// table's current shape, fewer for a row written before the later columns existed.
+fn decode_leading(bytes: &[u8], types: &[ColumnType]) -> Result<Row, Error> {
+    let mut last = None;
+    for len in (1..=types.len()).rev() {
+        let Some(prefix) = types.get(..len) else {
+            continue;
+        };
+        match row::decode(bytes, prefix) {
+            Ok(row) => return Ok(row),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or(Error::MalformedTuple { offset: 0 }))
+}
+
+/// A stored value as a column of type `ty`: text flags (`t`, `true`, `f`, `false`) read as
+/// booleans and text numbers as integers; anything that does not read is `NULL`.
+fn typed(value: Option<&ast::Value>, ty: ColumnType) -> ast::Value {
+    let Some(value) = value else {
+        return ast::Value::Null;
+    };
+    match (ty, value) {
+        (ColumnType::Bool, ast::Value::Text(text)) => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "t" | "true" | "on" | "yes" | "1" => ast::Value::Bool(true),
+                "f" | "false" | "off" | "no" | "0" => ast::Value::Bool(false),
+                _ => ast::Value::Null,
+            }
+        },
+        (ColumnType::Int | ColumnType::BigInt, ast::Value::Text(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map_or(ast::Value::Null, ast::Value::Int),
+        (ColumnType::Text, ast::Value::Text(_))
+        | (ColumnType::Bool, ast::Value::Bool(_))
+        | (ColumnType::Int | ColumnType::BigInt, ast::Value::Int(_)) => value.clone(),
+        _ => ast::Value::Null,
+    }
+}
+
+/// The value a view column shows for a row whose stored table has no such column: the default
+/// schema for a schema, `NULL` otherwise. A row-level security row an earlier release wrote names
+/// no schema and covers the tables of its name in every schema, so it keeps `NULL`.
+fn missing(catalog: SystemCatalog, column: &str) -> ast::Value {
+    if column == "schema" && catalog != SystemCatalog::Rls {
+        ast::Value::Text(nusadb_core::PUBLIC_SCHEMA.to_owned())
+    } else {
+        ast::Value::Null
+    }
+}
+
+/// The view rows of a catalog whose columns are the stored table's, retyped.
+fn stored_rows(
+    catalog: SystemCatalog,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    let Some((names, stored)) = stored_table(catalog.name(), engine, txn)? else {
+        return Ok(Vec::new());
+    };
+    let columns = catalog.columns();
+    let at: Vec<Option<usize>> = columns
+        .iter()
+        .map(|(name, _)| names.iter().position(|n| n == name))
+        .collect();
+    Ok(stored
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .zip(&at)
+                .map(|((name, ty), at)| match at {
+                    Some(at) if *at < row.len() => typed(row.get(*at), *ty),
+                    _ => missing(catalog, name),
+                })
+                .collect()
+        })
+        .collect())
+}
+
+/// `nusadb_roles`: the built-in superuser, then every role created, each flagged `builtin` or not.
+fn roles(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let builtin = crate::BOOTSTRAP_SUPERUSER;
+    let mut out = vec![vec![
+        ast::Value::Text(builtin.to_owned()),
+        ast::Value::Bool(true),
+        ast::Value::Bool(true),
+        ast::Value::Bool(true),
+        ast::Value::Bool(true),
+        ast::Value::Bool(true),
+        ast::Value::Bool(true),
+    ]];
+    for mut row in stored_rows(SystemCatalog::Roles, engine, txn)? {
+        if matches!(row.first(), Some(ast::Value::Text(name)) if name == builtin) {
+            continue;
+        }
+        if let Some(flag) = row.last_mut() {
+            *flag = ast::Value::Bool(false);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// A list of parameter types as a `TEXT[]` of their type names, an untyped parameter `NULL`.
+fn type_names(types: &[Option<ColumnType>]) -> ast::Value {
+    ast::Value::Array(
+        types
+            .iter()
+            .map(|ty| ty.map_or(ast::Value::Null, |ty| ast::Value::Text(ddl::type_name(ty))))
+            .collect(),
+    )
+}
+
+/// `nusadb_functions`: the stored columns, with `param_count` an integer and `param_types` the type
+/// name of each parameter (`NULL` for a function an earlier release stored without types).
+fn functions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let mut out = stored_rows(SystemCatalog::Functions, engine, txn)?;
+    let decoded = function::all_functions(engine, txn)?;
+    for (row, function) in out.iter_mut().zip(decoded) {
+        if let Some(types) = row.get_mut(7) {
+            *types = if function.param_count > 0 && function.param_types.iter().all(Option::is_none)
+            {
+                ast::Value::Null
+            } else {
+                type_names(&function.param_types)
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// `nusadb_procedures`: the stored columns, with `param_count` an integer, and the mode (`IN`,
+/// `OUT`, `INOUT`) and the type name of each parameter in order.
+fn procedures(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let mut out = stored_rows(SystemCatalog::Procedures, engine, txn)?;
+    let decoded = procedure::all_procedures(engine, txn)?;
+    for (row, procedure) in out.iter_mut().zip(decoded) {
+        let modes = procedure
+            .params
+            .iter()
+            .map(|p| {
+                ast::Value::Text(
+                    match p.mode {
+                        ast::ParamMode::In => "IN",
+                        ast::ParamMode::Out => "OUT",
+                        ast::ParamMode::InOut => "INOUT",
+                    }
+                    .to_owned(),
+                )
+            })
+            .collect();
+        let types: Vec<Option<ColumnType>> = procedure.params.iter().map(|p| p.ty).collect();
+        if let Some(slot) = row.get_mut(7) {
+            *slot = ast::Value::Array(modes);
+        }
+        if let Some(slot) = row.get_mut(8) {
+            *slot = type_names(&types);
+        }
+    }
+    Ok(out)
+}

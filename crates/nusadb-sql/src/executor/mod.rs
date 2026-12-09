@@ -202,6 +202,7 @@ mod unique_index;
 mod spill;
 // Pull-based streaming for the linear pipeline.
 mod stream;
+mod system_catalogs;
 use agg::*;
 use ddl::*;
 pub use ddl::{

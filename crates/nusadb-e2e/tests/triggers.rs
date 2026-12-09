@@ -713,10 +713,11 @@ fn legacy_seven_column_trigger_catalog_upgrades_in_place() {
         vec![("ins".to_owned(), 10), ("ins".to_owned(), 30)]
     );
 
-    // The upgraded catalog is a plain eight-column table: the enabled flag is selectable.
+    // The upgraded catalog is a plain eight-column table: the enabled flag is selectable, and the
+    // catalog's view reads it as a boolean.
     assert!(matches!(
         run(&engine, "SELECT enabled FROM nusadb_triggers"),
-        ExecutionResult::Rows { ref rows, .. } if rows == &[vec![Value::Text("t".to_owned())]]
+        ExecutionResult::Rows { ref rows, .. } if rows == &[vec![Value::Bool(true)]]
     ));
 }
 

@@ -744,71 +744,6 @@ fn is_table_function_ref(table: &ast::TableRef) -> bool {
         )
 }
 
-thread_local! {
-    /// Whether the materialized-view catalog is being read as itself, from within the derived
-    /// table [`matview_catalog_read`] puts in its place.
-    static READING_MATVIEW_CATALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Marks the materialized-view catalog as being read as itself until dropped.
-struct ReadingMatviewCatalog(bool);
-
-impl ReadingMatviewCatalog {
-    fn enter() -> Self {
-        Self(READING_MATVIEW_CATALOG.replace(true))
-    }
-}
-
-impl Drop for ReadingMatviewCatalog {
-    fn drop(&mut self) {
-        READING_MATVIEW_CATALOG.set(self.0);
-    }
-}
-
-/// A reference to the materialized-view catalog `nusadb_matviews` (bare or `public.`), to be read
-/// as the derived table `(SELECT name, def, 'public' AS schema FROM nusadb_matviews)` under the
-/// reference's name and alias: every materialized view lives in the default schema, and the
-/// catalog's rows keep the two columns an earlier release reads and writes. `None` for any other
-/// reference, and for the catalog read from within that derived table. Only a superuser may read
-/// the catalog, as any `nusadb_*` one; one that was never written to is not there (`42P01`), as
-/// before.
-fn matview_catalog_read(
-    table: &ast::TableRef,
-    catalog: &dyn Catalog,
-) -> Result<Option<ast::TableRef>, Error> {
-    if table.subquery.is_some()
-        || table.values.is_some()
-        || table.set_op.is_some()
-        || table.name != crate::executor::MATVIEW_CATALOG
-        || table
-            .schema
-            .as_deref()
-            .is_some_and(|s| s != nusadb_core::PUBLIC_SCHEMA)
-        || READING_MATVIEW_CATALOG.get()
-    {
-        return Ok(None);
-    }
-    enforce_system_catalog(&table.name, catalog)?;
-    if lookup_table_ref(Some(nusadb_core::PUBLIC_SCHEMA), &table.name, catalog)?.is_none() {
-        return Ok(None);
-    }
-    let sql = format!(
-        "SELECT name, def, 'public' AS \"schema\" FROM public.{}",
-        crate::executor::MATVIEW_CATALOG
-    );
-    let ast::Statement::Select(select) = crate::parse(&sql)? else {
-        return Err(Error::Internal(
-            "the materialized-view catalog read did not parse as a query".to_owned(),
-        ));
-    };
-    Ok(Some(ast::TableRef {
-        schema: None,
-        name: table.alias.clone().unwrap_or_else(|| table.name.clone()),
-        subquery: Some(Box::new(select)),
-        ..table.clone()
-    }))
-}
-
 fn resolve_join_input(
     table: &ast::TableRef,
     catalog: &dyn Catalog,
@@ -864,13 +799,13 @@ fn resolve_join_input(
             )),
         };
     }
-    if let Some(derived) = matview_catalog_read(table, catalog)? {
-        let _reading = ReadingMatviewCatalog::enter();
-        return resolve_join_input(&derived, catalog, ctes, left_scope);
-    }
-    // An `information_schema` view joined in is read as `(SELECT * FROM information_schema.x)`,
+    // An `information_schema` view or a system catalog joined in is read as `(SELECT * FROM x)`,
     // whose FROM base produces the view's rows; qualified by its alias, or by the view's own name.
-    if let Some(view) = crate::planner::InfoSchemaView::from_full_name(&table.name) {
+    if table.subquery.is_none()
+        && table.values.is_none()
+        && let Some(view) =
+            crate::planner::InfoSchemaView::from_table_ref(table.schema.as_deref(), &table.name)
+    {
         let mut base = table.clone();
         base.alias = None;
         base.column_aliases = Vec::new();
@@ -930,7 +865,8 @@ fn from_ref_is_real_table(
     if base.schema.is_none() && ctes.iter().any(|c| c.name == base.name) {
         return Ok(false);
     }
-    if crate::planner::InfoSchemaView::from_full_name(&base.name).is_some() {
+    if crate::planner::InfoSchemaView::from_table_ref(base.schema.as_deref(), &base.name).is_some()
+    {
         return Ok(false);
     }
     Ok(lookup_table_ref(base.schema.as_deref(), &base.name, catalog)?.is_some())
@@ -977,9 +913,34 @@ pub(super) fn resolve_aux_relation(
         let plan = apply_ordinality(analyze_select((**subquery).clone(), catalog)?, base)?;
         let schema = cte_schema(&base.name, &base.column_aliases, &plan)?;
         Ok(derived(schema, plan))
-    } else if let Some(read) = matview_catalog_read(base, catalog)? {
-        let _reading = ReadingMatviewCatalog::enter();
-        resolve_aux_relation(&read, catalog)
+    } else if let Some(view) =
+        crate::planner::InfoSchemaView::from_table_ref(base.schema.as_deref(), &base.name)
+    {
+        // An `information_schema` view or a system catalog is read as `(SELECT * FROM x)`.
+        let mut source = base.clone();
+        source.alias = None;
+        source.column_aliases = Vec::new();
+        source.only = false;
+        let select = ast::Select {
+            with: Vec::new(),
+            distinct: None,
+            projection: vec![ast::SelectItem::Wildcard],
+            from: Some(ast::FromClause {
+                base: source,
+                joins: Vec::new(),
+            }),
+            filter: None,
+            group_by: ast::GroupBy::Expressions(Vec::new()),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            limit_with_ties: false,
+            offset: None,
+            lock: None,
+        };
+        let plan = analyze_select(select, catalog)?;
+        let schema = cte_schema(view.view_name(), &base.column_aliases, &plan)?;
+        Ok(derived(schema, plan))
     } else {
         // A named aux table resolves through the search path / its explicit qualifier.
         let schema =
@@ -1078,17 +1039,16 @@ pub(super) fn resolve_from(
                 (cte.schema.clone(), None)
             },
         }
-    } else if let Some(view) = crate::planner::InfoSchemaView::from_full_name(&from.base.name) {
-        // An `information_schema.{tables,columns,...}` reference resolves to a synthetic table
-        // whose rows are produced by the executor. The alias (if any) overrides the
+    } else if let Some(view) =
+        crate::planner::InfoSchemaView::from_table_ref(from.base.schema.as_deref(), &from.base.name)
+    {
+        // An `information_schema.{tables,columns,...}` reference or a system catalog resolves to a
+        // synthetic table whose rows are produced by the executor. The alias (if any) overrides the
         // view's canonical name as the column qualifier.
+        if view.is_system_catalog() {
+            enforce_system_catalog(&from.base.name, catalog)?;
+        }
         (view.table_schema(), None)
-    } else if let Some(read) = matview_catalog_read(&from.base, catalog)? {
-        let _reading = ReadingMatviewCatalog::enter();
-        let subquery = read.subquery.as_deref().ok_or_else(|| {
-            Error::Internal("the materialized-view catalog read has no query".to_owned())
-        })?;
-        resolve_derived_base(&read, subquery, catalog)?
     } else {
         // The system-catalog namespace is reserved: a non-superuser SELECT on e.g.
         // `nusadb_policies` would leak every policy definition. (A CTE may shadow a `nusadb_*`
@@ -2562,10 +2522,10 @@ fn analyze_select_scoped(
     }
     // An information_schema view is computed, not stored: it has no rows to lock.
     if sel.lock.is_some()
-        && sel
-            .from
-            .as_ref()
-            .is_some_and(|f| crate::planner::InfoSchemaView::from_full_name(&f.base.name).is_some())
+        && sel.from.as_ref().is_some_and(|f| {
+            crate::planner::InfoSchemaView::from_table_ref(f.base.schema.as_deref(), &f.base.name)
+                .is_some()
+        })
     {
         return Err(Error::Unsupported(
             "FOR UPDATE / FOR SHARE cannot lock the rows of an information_schema view".to_owned(),

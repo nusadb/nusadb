@@ -423,11 +423,14 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
     } else {
         let width = select.table.as_ref().map_or(0, |t| t.columns.len());
         let op = match &select.table {
-            // An `information_schema` view: emit an InfoSchemaScan that produces metadata
-            // rows from the engine rather than going to storage. Detected by name — a real table or
-            // CTE can never be named `information_schema.*` (the parser only mints that name for the
-            // info-schema path), so this needs no reserved synthetic id.
-            Some(table) if InfoSchemaView::from_full_name(&table.name).is_some() => {
+            // An `information_schema` view or a system catalog's view: emit an InfoSchemaScan that
+            // produces metadata rows from the engine rather than going to storage. Detected by name
+            // and by the synthetic id the view's schema carries, so a scan of a stored catalog table
+            // of the same name (a superuser's DML on it) still reads the table.
+            Some(table)
+                if table.id == super::plan_types::info_schema_table_id()
+                    && InfoSchemaView::from_full_name(&table.name).is_some() =>
+            {
                 InfoSchemaView::from_full_name(&table.name).map_or_else(
                     || PhysicalOperator::SeqScan {
                         table: table.clone(),

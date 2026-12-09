@@ -1295,7 +1295,7 @@ that is not wanted:
 
 ```sql
 SELECT object, privilege, grantor FROM nusadb_privileges
- WHERE grantee = 'public' AND grantable = 't';
+ WHERE grantee = 'public' AND grantable;
 REVOKE GRANT OPTION FOR SELECT ON t FROM PUBLIC CASCADE;  -- PUBLIC keeps SELECT itself
 ```
 

@@ -106,7 +106,7 @@ pub(super) struct DecodedFunction {
     pub(super) schema: String,
     pub(super) name: String,
     pub(super) param_types: Vec<Option<ColumnType>>,
-    param_count: usize,
+    pub(super) param_count: usize,
     param_names: Vec<String>,
     pub(super) language: ast::FunctionLanguage,
     pub(super) return_type: ColumnType,

@@ -47,7 +47,7 @@ async fn granting_again_without_the_option_keeps_it() {
                 )
             )
             .await,
-            "owner:t",
+            "owner:true",
             "{table}"
         );
         ok(&mut carol, &format!("GRANT SELECT ON {table} TO dave")).await;

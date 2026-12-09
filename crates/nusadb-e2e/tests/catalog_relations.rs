@@ -95,8 +95,8 @@ async fn a_vector_columns_dimension_is_its_declared_length() {
 async fn the_materialized_view_catalog_names_each_views_schema() {
     let mut db = Db::new().await;
     let root = &mut db.root;
-    // Never written to: not there, as before.
-    refused(root, "SELECT * FROM nusadb_matviews", "42P01").await;
+    // Never written to: there, and empty.
+    assert!(ok(root, "SELECT * FROM nusadb_matviews").await.is_empty());
     setup(root).await;
     ok(root, "CREATE MATERIALIZED VIEW mv_two AS SELECT 2 AS a").await;
     let rows = ok(root, "SELECT * FROM nusadb_matviews ORDER BY name").await;

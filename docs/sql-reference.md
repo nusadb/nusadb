@@ -3134,19 +3134,46 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 `SHOW COLUMNS` returns `column`, `type` and `nullable` for a table or a materialized view, to a
 role that holds some privilege on it. A plain view is not a relation it lists: `SHOW COLUMNS FROM`
 a view is refused with `42P01`, naming the view and nothing it reads, for every role; a view's
-columns are the ones `SELECT * FROM view LIMIT 0` describes. The `nusadb_*` catalogs are plain tables:
-`nusadb_roles (name, superuser, login, createdb, createrole, inherit)`,
-`nusadb_triggers (name, table, timing, events, for_each, when, action, enabled, schema)`,
-`nusadb_policies (table, name, command, roles, using, check, permissive, schema)`,
-`nusadb_procedures (name, param_count, out_params, param_names, body, schema, params)` (`params`
-lists each parameter's mode, name and type), `nusadb_functions (name, param_count, param_names,
-body, language, return_type, schema, param_types)` (a catalog made by an earlier release keeps
-its columns, and its routines are in `public`), `nusadb_matviews (name, def, schema)` (`schema` is
-`public` for every materialized view, the schema they all live in),
-`nusadb_partitions (role, table, aux, lo, hi)`, `nusadb_inheritance (child, parent, seq)`,
-`nusadb_rls (table, schema)`, `nusadb_role_members (role, member, admin)`,
-`nusadb_dependencies (kind, schema, relation, name, routine_kind, routine_schema, routine_name,
-routine_args, source)`, `nusadb_sequences`, `nusadb_databases (name)`. Only a superuser may read a `nusadb_*` catalog; every other role uses
+columns are the ones `SELECT * FROM view LIMIT 0` describes. The `nusadb_*` catalogs below exist in every database, a new one included, and a catalog
+nothing has been stored in yet has no rows; a name that is not one of them (`nusadb_matvewz`) is
+refused with `42P01`. They are read in the default schema, bare or as `public.nusadb_roles`. Flags
+are `BOOLEAN` and counts integers:
+
+| catalog | columns |
+| --- | --- |
+| `nusadb_roles` | `name`, `superuser`, `login`, `createdb`, `createrole`, `inherit`, `builtin` (BOOLEAN each) |
+| `nusadb_role_members` | `role`, `member`, `admin` (BOOLEAN) |
+| `nusadb_privileges` | `grantee`, `kind`, `object`, `privilege`, `grantor`, `grantable` (BOOLEAN) |
+| `nusadb_column_privileges` | `grantee`, `object`, `column`, `privilege`, `grantor`, `grantable` (BOOLEAN) |
+| `nusadb_owners` | `kind`, `object`, `owner` |
+| `nusadb_triggers` | `name`, `table`, `timing`, `events`, `for_each`, `when`, `action`, `enabled` (BOOLEAN), `schema` |
+| `nusadb_policies` | `table`, `name`, `command`, `roles`, `using`, `check`, `permissive` (BOOLEAN), `schema` |
+| `nusadb_rls` | `table`, `schema` |
+| `nusadb_functions` | `name`, `param_count` (INTEGER), `param_names`, `body`, `language`, `return_type`, `schema`, `param_types` (TEXT[]) |
+| `nusadb_procedures` | `name`, `param_count` (INTEGER), `out_params`, `param_names`, `body`, `schema`, `params`, `param_modes` (TEXT[]), `param_types` (TEXT[]) |
+| `nusadb_matviews` | `name`, `def`, `schema` |
+| `nusadb_partitions` | `role`, `table`, `aux`, `kind`, `payload` |
+| `nusadb_inheritance` | `child`, `parent`, `seq` (INTEGER) |
+| `nusadb_dependencies` | `kind`, `schema`, `relation`, `name`, `routine_kind`, `routine_schema`, `routine_name`, `routine_args`, `source` |
+| `nusadb_sequences` | `name`, `start`, `increment`, `min_value`, `max_value` (BIGINT each), `cycle` (BOOLEAN) |
+| `nusadb_temp_sequences` | `schema`, `name`, `txn` (INTEGER) |
+| `nusadb_databases` | `name` |
+| `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
+
+`nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
+true; every role created has `builtin` false. A function's `param_count` counts its parameters and
+`param_names` joins their names with commas; `param_types` holds each parameter's type in order,
+as the function was declared with it (`{INT,"NUMERIC(10,2)"}`). A procedure's `param_count` counts
+its input (`IN`, `INOUT`) parameters, `out_params` and `param_names` name its output and input
+ones, and `param_modes` and `param_types` hold the mode (`IN`, `OUT`, `INOUT`) and the type of
+each parameter in order; `params` is the stored form of the same list. A routine an earlier
+release stored without types has `param_types` `NULL` (for a procedure, `NULL` elements), and
+one stored before routines had schemas is in `public`. A row an earlier release stored without a
+later column shows `NULL` there, except a missing `schema`, which is `public`. `nusadb_matviews`
+has `schema` `public` for every materialized view, the schema they all live in.
+Each catalog is stored as a table of its name, every column text, made by the first statement
+that writes it; a query reads the catalog's view of that table, while a superuser's `INSERT`,
+`UPDATE` or `DELETE` writes the table itself. Only a superuser may read a `nusadb_*` catalog; every other role uses
 `information_schema`. `nusadb_dependencies` holds one row for each stored definition and function
 it calls: `kind` is `view`, `materialized view`, `policy`, `trigger`, `column default`, `generated
 column`, `check constraint`, `index` or `domain`; a definition of a table has the table's `schema`
@@ -3163,8 +3190,8 @@ has its definitions recorded as it opens. `nusadb_rls` holds one row for each ta
 enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
 dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
 in every schema. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`
-made: `member` is a member of `role`, and `admin` is `t` when it was granted `WITH ADMIN OPTION`,
-else `f`. The `nusadb_` prefix is reserved for any other role in the names of tables,
+made: `member` is a member of `role`, and `admin` is true when it was granted `WITH ADMIN OPTION`,
+else false. The `nusadb_` prefix is reserved for any other role in the names of tables,
 views, sequences and indexes too, including the index of a primary key, unique or exclusion
 constraint: creating one so named is refused with `42501`. A sequence name that is already taken
 answers as any other taken name does (`42P07`, or a notice and nothing done with `IF NOT EXISTS`),

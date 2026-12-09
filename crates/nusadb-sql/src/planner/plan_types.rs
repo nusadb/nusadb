@@ -49,6 +49,213 @@ pub enum InfoSchemaView {
     /// `information_schema.nusadb_comments`: one row per `COMMENT ON` comment, with the kind,
     /// schema, owning table (for a table-scoped object) and name of the object it describes.
     NusadbComments,
+    /// A `nusadb_*` system catalog, read through its typed view (superusers only).
+    System(SystemCatalog),
+}
+
+/// The `nusadb_*` system catalogs, each read through a typed view.
+///
+/// The view exists whether or not its stored table has been written yet (no rows until then) and
+/// types its columns (`BOOLEAN` flags, `INTEGER` counts) whatever shape an earlier release stored
+/// them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemCatalog {
+    /// `nusadb_roles`: one row per role, the built-in superuser included.
+    Roles,
+    /// `nusadb_role_members`: one row per role membership.
+    RoleMembers,
+    /// `nusadb_privileges`: one row per object privilege granted.
+    Privileges,
+    /// `nusadb_column_privileges`: one row per column privilege granted.
+    ColumnPrivileges,
+    /// `nusadb_owners`: the owner of each object.
+    Owners,
+    /// `nusadb_triggers`: one row per trigger.
+    Triggers,
+    /// `nusadb_policies`: one row per row-level security policy.
+    Policies,
+    /// `nusadb_rls`: one row per table whose row-level security is enabled.
+    Rls,
+    /// `nusadb_functions`: one row per SQL function.
+    Functions,
+    /// `nusadb_procedures`: one row per procedure.
+    Procedures,
+    /// `nusadb_matviews`: one row per materialized view.
+    Matviews,
+    /// `nusadb_partitions`: the partition key of each partitioned table and the bound of each
+    /// partition, as stored.
+    Partitions,
+    /// `nusadb_inheritance`: one row per parent of a child table.
+    Inheritance,
+    /// `nusadb_dependencies`: the functions stored definitions call.
+    Dependencies,
+    /// `nusadb_sequences`: one row per sequence.
+    Sequences,
+    /// `nusadb_temp_sequences`: the sequences of temporary schemas.
+    TempSequences,
+}
+
+impl SystemCatalog {
+    /// Every system catalog.
+    pub const ALL: [Self; 16] = [
+        Self::Roles,
+        Self::RoleMembers,
+        Self::Privileges,
+        Self::ColumnPrivileges,
+        Self::Owners,
+        Self::Triggers,
+        Self::Policies,
+        Self::Rls,
+        Self::Functions,
+        Self::Procedures,
+        Self::Matviews,
+        Self::Partitions,
+        Self::Inheritance,
+        Self::Dependencies,
+        Self::Sequences,
+        Self::TempSequences,
+    ];
+
+    /// The catalog's name, e.g. `"nusadb_roles"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Roles => "nusadb_roles",
+            Self::RoleMembers => "nusadb_role_members",
+            Self::Privileges => "nusadb_privileges",
+            Self::ColumnPrivileges => "nusadb_column_privileges",
+            Self::Owners => "nusadb_owners",
+            Self::Triggers => "nusadb_triggers",
+            Self::Policies => "nusadb_policies",
+            Self::Rls => "nusadb_rls",
+            Self::Functions => "nusadb_functions",
+            Self::Procedures => "nusadb_procedures",
+            Self::Matviews => "nusadb_matviews",
+            Self::Partitions => "nusadb_partitions",
+            Self::Inheritance => "nusadb_inheritance",
+            Self::Dependencies => "nusadb_dependencies",
+            Self::Sequences => "nusadb_sequences",
+            Self::TempSequences => "nusadb_temp_sequences",
+        }
+    }
+
+    /// The catalog named `name`, if it is one.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// The view's columns, in order, with their types.
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one flat column list per catalog; splitting would scatter the definitions"
+    )]
+    pub fn columns(self) -> Vec<(&'static str, nusadb_core::ColumnType)> {
+        use nusadb_core::ColumnType::{BigInt, Bool, Int, Text};
+        let text_array = nusadb_core::ColumnType::Array(nusadb_core::engine::ArrayElem::Text);
+        match self {
+            Self::Roles => vec![
+                ("name", Text),
+                ("superuser", Bool),
+                ("login", Bool),
+                ("createdb", Bool),
+                ("createrole", Bool),
+                ("inherit", Bool),
+                ("builtin", Bool),
+            ],
+            Self::RoleMembers => vec![("role", Text), ("member", Text), ("admin", Bool)],
+            Self::Privileges => vec![
+                ("grantee", Text),
+                ("kind", Text),
+                ("object", Text),
+                ("privilege", Text),
+                ("grantor", Text),
+                ("grantable", Bool),
+            ],
+            Self::ColumnPrivileges => vec![
+                ("grantee", Text),
+                ("object", Text),
+                ("column", Text),
+                ("privilege", Text),
+                ("grantor", Text),
+                ("grantable", Bool),
+            ],
+            Self::Owners => vec![("kind", Text), ("object", Text), ("owner", Text)],
+            Self::Triggers => vec![
+                ("name", Text),
+                ("table", Text),
+                ("timing", Text),
+                ("events", Text),
+                ("for_each", Text),
+                ("when", Text),
+                ("action", Text),
+                ("enabled", Bool),
+                ("schema", Text),
+            ],
+            Self::Policies => vec![
+                ("table", Text),
+                ("name", Text),
+                ("command", Text),
+                ("roles", Text),
+                ("using", Text),
+                ("check", Text),
+                ("permissive", Bool),
+                ("schema", Text),
+            ],
+            Self::Rls => vec![("table", Text), ("schema", Text)],
+            Self::Functions => vec![
+                ("name", Text),
+                ("param_count", Int),
+                ("param_names", Text),
+                ("body", Text),
+                ("language", Text),
+                ("return_type", Text),
+                ("schema", Text),
+                ("param_types", text_array),
+            ],
+            Self::Procedures => vec![
+                ("name", Text),
+                ("param_count", Int),
+                ("out_params", Text),
+                ("param_names", Text),
+                ("body", Text),
+                ("schema", Text),
+                ("params", Text),
+                ("param_modes", text_array),
+                ("param_types", text_array),
+            ],
+            Self::Matviews => vec![("name", Text), ("def", Text), ("schema", Text)],
+            Self::Partitions => vec![
+                ("role", Text),
+                ("table", Text),
+                ("aux", Text),
+                ("kind", Text),
+                ("payload", Text),
+            ],
+            Self::Inheritance => vec![("child", Text), ("parent", Text), ("seq", Int)],
+            Self::Dependencies => vec![
+                ("kind", Text),
+                ("schema", Text),
+                ("relation", Text),
+                ("name", Text),
+                ("routine_kind", Text),
+                ("routine_schema", Text),
+                ("routine_name", Text),
+                ("routine_args", Text),
+                ("source", Text),
+            ],
+            Self::Sequences => vec![
+                ("name", Text),
+                ("start", BigInt),
+                ("increment", BigInt),
+                ("min_value", BigInt),
+                ("max_value", BigInt),
+                ("cycle", Bool),
+            ],
+            Self::TempSequences => vec![("schema", Text), ("name", Text), ("txn", Int)],
+        }
+    }
 }
 
 impl InfoSchemaView {
@@ -73,13 +280,33 @@ impl InfoSchemaView {
             Self::UserDefinedTypes => "user_defined_types",
             Self::Attributes => "attributes",
             Self::NusadbComments => "nusadb_comments",
+            Self::System(catalog) => catalog.name(),
         }
     }
 
-    /// The full canonical name, e.g. `"information_schema.tables"`.
+    /// The full canonical name, e.g. `"information_schema.tables"`, or a system catalog's own name.
     #[must_use]
     pub fn full_name(self) -> String {
-        format!("information_schema.{}", self.view_name())
+        match self {
+            Self::System(catalog) => catalog.name().to_owned(),
+            _ => format!("information_schema.{}", self.view_name()),
+        }
+    }
+
+    /// Whether this is a `nusadb_*` system catalog, which only a superuser may read.
+    #[must_use]
+    pub const fn is_system_catalog(self) -> bool {
+        matches!(self, Self::System(_))
+    }
+
+    /// The view a `FROM` reference names: an `information_schema` view, or a system catalog named
+    /// bare or in the default schema.
+    #[must_use]
+    pub fn from_table_ref(schema: Option<&str>, name: &str) -> Option<Self> {
+        match Self::from_full_name(name)? {
+            Self::System(_) if schema.is_some_and(|s| s != nusadb_core::PUBLIC_SCHEMA) => None,
+            view => Some(view),
+        }
     }
 
     /// The synthetic `TableSchema` for this view — defines the column names and types the view
@@ -245,6 +472,15 @@ impl InfoSchemaView {
                 // field whose `data_type` is `USER-DEFINED` (a nested composite or an enum).
                 text("attribute_udt_name"),
             ],
+            Self::System(catalog) => catalog
+                .columns()
+                .into_iter()
+                .map(|(name, ty)| ColumnDef {
+                    name: name.into(),
+                    ty,
+                    nullable: true,
+                })
+                .collect(),
             Self::NusadbComments => vec![
                 text("object_type"),
                 text("object_schema"),
@@ -285,16 +521,16 @@ impl InfoSchemaView {
             "information_schema.user_defined_types" => Some(Self::UserDefinedTypes),
             "information_schema.attributes" => Some(Self::Attributes),
             "information_schema.nusadb_comments" => Some(Self::NusadbComments),
-            _ => None,
+            _ => SystemCatalog::from_name(name).map(Self::System),
         }
     }
 }
 
-/// A placeholder [`nusadb_core::TableId`] for the synthetic `information_schema` view schemas
-/// It is never used to *detect* an info-schema scan — that is done by name at lowering,
-/// since a real table or CTE can never be named `information_schema.*` — so this id is inert and
-/// only fills the `TableSchema::id` field.
-const fn info_schema_table_id() -> nusadb_core::TableId {
+/// The [`nusadb_core::TableId`] of every synthetic view schema.
+///
+/// Lowering reads a scan as a view's when its table has this id and a view's name, so a scan of a
+/// stored system catalog table, which has the catalog's name, still reads that table.
+pub const fn info_schema_table_id() -> nusadb_core::TableId {
     nusadb_core::TableId(u64::MAX - 100)
 }
 
