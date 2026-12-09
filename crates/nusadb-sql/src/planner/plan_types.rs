@@ -101,11 +101,13 @@ pub enum SystemCatalog {
     Sequences,
     /// `nusadb_temp_sequences`: the sequences of temporary schemas.
     TempSequences,
+    /// `nusadb_indexes`: one row per index, with the statement that makes it again.
+    Indexes,
 }
 
 impl SystemCatalog {
     /// Every system catalog.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Roles,
         Self::RoleMembers,
         Self::Privileges,
@@ -122,6 +124,7 @@ impl SystemCatalog {
         Self::Dependencies,
         Self::Sequences,
         Self::TempSequences,
+        Self::Indexes,
     ];
 
     /// The catalog's name, e.g. `"nusadb_roles"`.
@@ -144,6 +147,7 @@ impl SystemCatalog {
             Self::Dependencies => "nusadb_dependencies",
             Self::Sequences => "nusadb_sequences",
             Self::TempSequences => "nusadb_temp_sequences",
+            Self::Indexes => "nusadb_indexes",
         }
     }
 
@@ -262,6 +266,15 @@ impl SystemCatalog {
                 ("cycle", Bool),
             ],
             Self::TempSequences => vec![("schema", Text), ("name", Text), ("txn", Int)],
+            Self::Indexes => vec![
+                ("schema", Text),
+                ("table", Text),
+                ("name", Text),
+                ("unique", Bool),
+                ("method", Text),
+                ("definition", Text),
+                ("constraint", Text),
+            ],
         }
     }
 }
@@ -904,6 +917,10 @@ pub struct CreateIndexPlan {
     /// The parts of the name the index is given when the statement names none (`def.name` and the
     /// vector index's name are then empty and chosen when it is created); `None` when named.
     pub name_parts: Option<Vec<String>>,
+    /// The access method `USING` named, as written (`None` for the default).
+    pub method: Option<String>,
+    /// Each key's declared order (see [`crate::ast::CreateIndex::key_orders`]).
+    pub key_orders: Vec<String>,
 }
 
 /// A resolved `CREATE INDEX ... USING hnsw (col)` vector index.

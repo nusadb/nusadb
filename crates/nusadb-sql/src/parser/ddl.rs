@@ -1051,6 +1051,7 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
     } else {
         None
     };
+    let key_orders = key_orders(&ci);
     // Without a name the index is named after its table and key when it is created (see
     // `parser::index_name`).
     let (name, name_parts) = match ci.name {
@@ -1090,6 +1091,7 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
     Ok(ast::CreateIndex {
         name,
         name_parts,
+        key_orders,
         table_schema,
         table,
         columns,
@@ -1102,6 +1104,19 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
         nulls_not_distinct,
         if_not_exists: ci.if_not_exists,
     })
+}
+
+/// Each key's declared order, as an index definition writes it (see `parser::key_order`).
+fn key_orders(ci: &sql::CreateIndex) -> Vec<String> {
+    ci.columns
+        .iter()
+        .map(|key| {
+            super::key_order(
+                key.column.options.asc.map(|asc| !asc),
+                key.column.options.nulls_first,
+            )
+        })
+        .collect()
 }
 
 /// The parts of the name an index the statement names none for is given: one per key and

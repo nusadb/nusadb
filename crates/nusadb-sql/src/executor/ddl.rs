@@ -3533,6 +3533,13 @@ pub(super) fn run_create_index(
         Error::Core(nusadb_core::Error::TableNotFound { .. }) => gone(),
         other => other,
     })?;
+    super::index_defs::record(
+        engine,
+        txn,
+        &plan.def,
+        plan.method.as_deref(),
+        &plan.key_orders,
+    )?;
     // An index on a partitioned table is built on each of its partitions too.
     if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
         super::partition_index::created_on(&table, &plan.def, engine, txn)?;
@@ -3657,6 +3664,7 @@ pub(super) fn run_drop_index(
             }
         }
         engine.drop_index(txn, id)?;
+        super::index_defs::forget(engine, txn, &plan.name)?;
     } else {
         // Not an engine B-tree index — it may be a `USING hnsw` vector index, recorded in
         // the SQL-layer catalog. Drop that if present; otherwise it truly does not exist.

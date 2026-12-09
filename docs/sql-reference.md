@@ -1345,9 +1345,10 @@ earlier release may hold a constraint whose index is gone; see
 Index methods: the scalar structure is always the B-tree. `USING btree` names it explicitly;
 `USING hash` and `USING brin` record the declared method with the same tree answering the scans
 (it covers at least what those methods promise); `USING gin`, `gist` and `spgist` back onto the
-default tree; `USING hnsw` selects the vector index. An unknown method is an error (`42704`). A per-key `NULLS FIRST` / `NULLS LAST` is accepted; it does not change results, because a
-query whose ordering column is nullable is served by an explicit sort that follows the query's own
-`NULLS` clause. The planner picks an index from
+default tree; `USING hnsw` selects the vector index. An unknown method is an error (`42704`). A per-key `DESC`, `NULLS FIRST` or `NULLS LAST` is accepted and kept in the index's definition
+(see `nusadb_indexes` under [Introspection](#introspection)); it does not change results, because
+a query whose ordering column is nullable is served by an explicit sort that follows the query's
+own `NULLS` clause. The planner picks an index from
 collected statistics, so run `ANALYZE` after a large load (see [Maintenance](#maintenance)).
 
 Some types cannot be an index key yet: `INTERVAL`, arrays, `VECTOR` (except under `USING hnsw`),
@@ -3206,8 +3207,34 @@ are `BOOLEAN` and counts integers:
 | `nusadb_dependencies` | `kind`, `schema`, `relation`, `name`, `routine_kind`, `routine_schema`, `routine_name`, `routine_args`, `source` |
 | `nusadb_sequences` | `name`, `start`, `increment`, `min_value`, `max_value` (BIGINT each), `cycle` (BOOLEAN) |
 | `nusadb_temp_sequences` | `schema`, `name`, `txn` (INTEGER) |
+| `nusadb_indexes` | `schema`, `table`, `name`, `unique` (BOOLEAN), `method`, `definition`, `constraint` |
 | `nusadb_databases` | `name` |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
+
+`nusadb_indexes` lists every index of every table, materialized view and vector column: its
+`method` (`btree`, `hash`, `brin`, `gin`, `gist`, `spgist` as declared, or `hnsw`), the
+`constraint` it belongs to (a primary key, unique, exclusion or foreign key constraint, named as
+`information_schema.table_constraints` names it; `NULL` for an index made by `CREATE INDEX`) and
+its `definition`: the `CREATE INDEX` statement that makes it again, with its keys and their order
+(`DESC`, `NULLS FIRST`, `NULLS LAST`), key expressions, operator class (a vector index's), `INCLUDE`
+columns, `NULLS NOT DISTINCT` and `WHERE` clause:
+
+```sql
+SELECT definition FROM nusadb_indexes WHERE "table" = 'orders';
+-- CREATE INDEX orders_big ON public.orders USING btree (customer) WHERE (total > 1000)
+-- CREATE INDEX orders_nulls ON public.orders USING btree (total DESC)
+```
+
+A key's order is written as the shortest form that means it: `NULLS FIRST` is the default for a
+`DESC` key and `NULLS LAST` for an ascending one, so `(total DESC NULLS FIRST)` reads `(total
+DESC)`.
+
+Dropping an index made by `CREATE INDEX` and running its `definition` gives back the same row and
+the same index. An index of a constraint is made again with the constraint instead. The order of a
+key and a `gin`, `gist` or `spgist` method of an index made by a release before 0.1.0-beta.22 were
+not kept, so its definition shows its keys ascending and its method as the one the index was built
+with (`btree`); a partitioned table's index is defined on the table, and building it there builds
+it on the partitions too.
 
 `nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
 true; every role created has `builtin` false. A function's `param_count` counts its parameters and

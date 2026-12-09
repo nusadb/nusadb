@@ -1618,6 +1618,39 @@ pub(crate) fn index_name_parts(def: &nusadb_core::IndexDef) -> Vec<String> {
     )
 }
 
+/// The order a key was declared with, as the definition writes it: `DESC` for a descending key, and
+/// `NULLS FIRST` / `NULLS LAST` when the placement is not the default for its direction (last for
+/// ascending, first for descending). Empty for a plain ascending key.
+#[must_use]
+pub(crate) fn key_order(descending: Option<bool>, nulls_first: Option<bool>) -> String {
+    let desc = descending == Some(true);
+    let mut out = String::new();
+    if desc {
+        out.push_str("DESC");
+    }
+    if let Some(first) = nulls_first
+        && first != desc
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(if first { "NULLS FIRST" } else { "NULLS LAST" });
+    }
+    out
+}
+
+/// Whether the SQL text `sql` is a single function call (`lower(email)`), which an index definition
+/// writes without parentheses of its own.
+pub(crate) fn is_function_call(sql: &str) -> bool {
+    let dialect = NusaParserDialect;
+    Parser::new(&dialect)
+        .with_recursion_limit(SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+        .ok()
+        .and_then(|mut parser| parser.parse_expr().ok())
+        .is_some_and(|expr| matches!(expr, sql::Expr::Function(_)))
+}
+
 /// The name an index of `table` over `parts` (see [`index_name_parts`]) is given: the first of
 /// `<table>_<parts>_idx`, `_idx1`, ... that `taken` says is free.
 ///

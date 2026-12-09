@@ -28,6 +28,7 @@ pub(super) fn rows(
         SystemCatalog::Roles => roles(engine, txn),
         SystemCatalog::Functions => functions(engine, txn),
         SystemCatalog::Procedures => procedures(engine, txn),
+        SystemCatalog::Indexes => index_defs::rows(engine, txn),
         _ => stored_rows(catalog, engine, txn),
     }
 }

@@ -315,6 +315,7 @@ fn ensure_on_partition(
             ..parent.clone()
         };
         super::ddl::build_index(&def, engine, txn)?;
+        super::index_defs::copy_to_partition(engine, txn, parent, &def)?;
         links.link(engine, txn, &def.name, &parent.name)?;
         def
     };

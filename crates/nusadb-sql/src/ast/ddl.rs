@@ -1307,6 +1307,10 @@ pub struct CreateIndex {
     /// The parts of the name the index is given when the statement names none: one per key and
     /// `INCLUDE` column, numbered where they repeat. `None` when a name was given.
     pub name_parts: Option<Vec<String>>,
+    /// Each key's declared order, as an index definition writes it (`DESC`, `NULLS FIRST`,
+    /// `DESC NULLS LAST`, ...), empty for a plain ascending key. The index is built ascending
+    /// either way; the order is recorded so the index's definition shows it.
+    pub key_orders: Vec<String>,
     /// Explicit schema qualifier of the target table: `Some(schema)` for `CREATE INDEX … ON
     /// schema.t`, `None` when unqualified (resolved through the search path).
     pub table_schema: Option<String>,

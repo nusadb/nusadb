@@ -553,6 +553,7 @@ pub(super) fn analyze_create_index(
         Some("brin") => IndexKind::Brin,
         _ => IndexKind::BTree,
     };
+    let method = ci.using.clone();
     Ok(CreateIndexPlan {
         def: IndexDef {
             name: ci.name,
@@ -572,6 +573,8 @@ pub(super) fn analyze_create_index(
         vector,
         if_not_exists: ci.if_not_exists,
         name_parts: ci.name_parts,
+        method,
+        key_orders: ci.key_orders,
     })
 }
 
