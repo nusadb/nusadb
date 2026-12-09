@@ -177,7 +177,8 @@ impl Resolver<'_> {
 
 /// Every view and materialized view whose text can reach the relation `name`, with what it reads:
 /// the ones whose text spells the name, then the ones whose text spells one of those, and so on. A
-/// definition whose text spells none of them reads none of them, so it is not loaded further.
+/// definition whose text spells none of them reads none of them, so it is not loaded further. An
+/// empty `name` reaches every one.
 fn definitions(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -197,8 +198,11 @@ fn definitions(
         }
     }
     let mut spelled: Vec<String> = vec![name.to_lowercase()];
-    let mut reached = vec![false; texts.len()];
+    let mut reached = vec![name.is_empty(); texts.len()];
     loop {
+        if name.is_empty() {
+            break;
+        }
         let mut grew = false;
         for ((_, _, bare, _, lower), reached) in texts.iter().zip(reached.iter_mut()) {
             if !*reached && spelled.iter().any(|name| lower.contains(name.as_str())) {
@@ -1010,4 +1014,26 @@ pub(super) fn reattach_after_rename(
     )?;
     super::move_column_type_tags(engine, txn, &table.schema, &table.name, from, Some(to))?;
     Ok(())
+}
+
+/// What each plain view's own text reads, as the engine resolves it: its schema, its name and the
+/// reads (see [`crate::analyzer::recording_reads`]). A view whose text no longer analyzes is left
+/// out.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn view_reads(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String, crate::analyzer::DefinitionReads)>, Error> {
+    let mut out = Vec::new();
+    for definition in definitions(engine, txn, "")? {
+        if definition.kind != "view" {
+            continue;
+        }
+        if let Some(reads) = analyzed_reads(&definition, engine, txn) {
+            out.push((definition.schema, definition.name, reads));
+        }
+    }
+    Ok(out)
 }

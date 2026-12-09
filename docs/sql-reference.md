@@ -3095,6 +3095,8 @@ SELECT * FROM information_schema.schemata;
 SELECT * FROM information_schema.table_privileges;
 SELECT * FROM information_schema.column_privileges;   -- per column, from column or table grants
 SELECT * FROM information_schema.schema_privileges;   -- USAGE and CREATE on schemas
+SELECT * FROM information_schema.view_table_usage;    -- tables and views each view reads
+SELECT * FROM information_schema.view_column_usage;   -- table columns each view reads
 SELECT * FROM information_schema.applicable_roles;
 SELECT * FROM information_schema.enabled_roles;
 
@@ -3148,6 +3150,17 @@ SCHEMA public FROM PUBLIC` (grantor `nusadb-root`). A grant to `PUBLIC` has gran
 superuser every grant, and to any other role the grants to `PUBLIC`, to a role it acts as (itself
 or a role it is a member of), and the ones such a role made; an owner's own rights on what it owns
 are not grants and are not listed.
+
+`information_schema.view_table_usage (view_catalog, view_schema, view_name, table_catalog,
+table_schema, table_name)` lists each table and view that a plain view's own text reads, and
+`information_schema.view_column_usage` (the same columns and `column_name`) each column of a table
+it reads, by name or through `*`. Both are worked out from the view's text the way the engine reads
+the view, so a name resolves to the schema it reads (`app.t` and `public.t` are told apart) and a
+dropped view or table takes its rows with it; what a view reads through another view is that
+view's, and `view_column_usage` lists no column of a view a view reads. A role sees the rows of
+the views it owns (through a role it is a member of); a superuser sees all. Materialized views are
+not listed, and neither are the tables a routine's body reads (`information_schema.routine_table_usage`
+does not exist).
 
 Every `*_catalog` column of `information_schema` (`table_catalog`, `constraint_catalog`,
 `sequence_catalog`, `catalog_name`, ...) holds the database the session is connected to, as

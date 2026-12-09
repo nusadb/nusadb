@@ -181,3 +181,94 @@ fn relation_columns(
         .map(|columns| columns.into_iter().map(|c| c.name).collect())
         .unwrap_or_default())
 }
+
+/// Whether the session may see what the plain view `schema.name` uses: a superuser, or a member
+/// of its owner, as the reference shows it.
+fn owns_view(
+    session: &crate::rbac::ResolvedSession,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    Ok(session.is_superuser()
+        || session.owns_object(engine, txn, ObjectKind::Table, &format!("{schema}.{name}"))?)
+}
+
+/// `information_schema.view_table_usage` (`view_column_usage` with `columns`): one row per table
+/// or view a plain view's own text reads (per column of a table it reads), resolved the way the
+/// engine reads the view, for the views the session owns.
+pub(super) fn view_usage(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    columns: bool,
+) -> Result<Vec<Row>, Error> {
+    let user = super::session_ctx::current_user();
+    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
+    let catalog = ast::Value::Text(super::session_ctx::current_database());
+    let attributed = super::object_schema::load(engine, txn)?;
+    let mut out: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
+    for (schema, name, reads) in super::column_deps::view_reads(engine, txn)? {
+        if !owns_view(&session, engine, txn, &schema, &name)? {
+            continue;
+        }
+        let table = |id: nusadb_core::TableId| -> Result<Option<(String, String)>, Error> {
+            // A system catalog is not a relation a view is listed as using.
+            Ok(super::dml::schema_by_id(engine, txn, id)?
+                .filter(|t| !t.name.starts_with(crate::SYSTEM_TABLE_PREFIX))
+                .map(|t| (t.schema, t.name)))
+        };
+        if columns {
+            for (id, column) in &reads.columns {
+                if let Some((t_schema, t_name)) = table(*id)? {
+                    out.insert((
+                        schema.clone(),
+                        name.clone(),
+                        t_schema,
+                        t_name,
+                        column.clone(),
+                    ));
+                }
+            }
+        } else {
+            for id in &reads.tables {
+                if let Some((t_schema, t_name)) = table(*id)? {
+                    out.insert((
+                        schema.clone(),
+                        name.clone(),
+                        t_schema,
+                        t_name,
+                        String::new(),
+                    ));
+                }
+            }
+            for key in &reads.views {
+                let (v_schema, v_name) = super::ops::split_view_key(&attributed, key);
+                out.insert((
+                    schema.clone(),
+                    name.clone(),
+                    v_schema,
+                    v_name,
+                    String::new(),
+                ));
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(schema, name, t_schema, t_name, column)| {
+            let mut row = vec![
+                catalog.clone(),
+                ast::Value::Text(schema),
+                ast::Value::Text(name),
+                catalog.clone(),
+                ast::Value::Text(t_schema),
+                ast::Value::Text(t_name),
+            ];
+            if columns {
+                row.push(ast::Value::Text(column));
+            }
+            row
+        })
+        .collect())
+}

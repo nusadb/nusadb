@@ -3989,6 +3989,8 @@ pub(super) fn run_info_schema(
         V::TablePrivileges => info_schema_table_privileges(engine, txn),
         V::ColumnPrivileges => super::info_privileges::column_privileges(engine, txn),
         V::SchemaPrivileges => super::info_privileges::schema_privileges(engine, txn),
+        V::ViewTableUsage => super::info_privileges::view_usage(engine, txn, false),
+        V::ViewColumnUsage => super::info_privileges::view_usage(engine, txn, true),
         V::ApplicableRoles => info_schema_applicable_roles(engine, txn),
         V::EnabledRoles => info_schema_enabled_roles(engine, txn),
         V::ReferentialConstraints => info_schema_referential_constraints(engine, txn),
@@ -4820,6 +4822,14 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
         }
     }
     Ok(rows)
+}
+
+/// The schema and the name within it of the plain view keyed `key`.
+pub(super) fn split_view_key(
+    attributed: &std::collections::HashMap<(String, String), String>,
+    key: &str,
+) -> (String, String) {
+    split_object_key(attributed, super::object_schema::VIEW, key)
 }
 
 /// The schema and the name within it of the view or sequence (`kind`) keyed `key`.
