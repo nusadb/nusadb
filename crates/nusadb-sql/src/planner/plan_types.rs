@@ -29,6 +29,11 @@ pub enum InfoSchemaView {
     Statistics,
     /// `information_schema.table_privileges` — one row per privilege granted on a table.
     TablePrivileges,
+    /// `information_schema.column_privileges`: one row per privilege on a column, granted on the
+    /// column or on its whole table.
+    ColumnPrivileges,
+    /// `information_schema.schema_privileges`: one row per privilege granted on a schema.
+    SchemaPrivileges,
     /// `information_schema.applicable_roles` — one row per role membership.
     ApplicableRoles,
     /// `information_schema.enabled_roles` — one row per role the current session effectively holds.
@@ -274,6 +279,8 @@ impl InfoSchemaView {
             Self::KeyColumnUsage => "key_column_usage",
             Self::Statistics => "statistics",
             Self::TablePrivileges => "table_privileges",
+            Self::ColumnPrivileges => "column_privileges",
+            Self::SchemaPrivileges => "schema_privileges",
             Self::ApplicableRoles => "applicable_roles",
             Self::EnabledRoles => "enabled_roles",
             Self::ReferentialConstraints => "referential_constraints",
@@ -418,6 +425,24 @@ impl InfoSchemaView {
                 text("privilege_type"),
                 text("is_grantable"),
             ],
+            Self::ColumnPrivileges => vec![
+                text("grantor"),
+                text("grantee"),
+                text("table_catalog"),
+                text("table_schema"),
+                text("table_name"),
+                text("column_name"),
+                text("privilege_type"),
+                text("is_grantable"),
+            ],
+            Self::SchemaPrivileges => vec![
+                text("grantor"),
+                text("grantee"),
+                text("catalog_name"),
+                text("schema_name"),
+                text("privilege_type"),
+                text("is_grantable"),
+            ],
             Self::ApplicableRoles => vec![text("grantee"), text("role_name"), text("is_grantable")],
             Self::EnabledRoles => vec![text("role_name")],
             Self::ReferentialConstraints => vec![
@@ -542,6 +567,8 @@ impl InfoSchemaView {
             "information_schema.key_column_usage" => Some(Self::KeyColumnUsage),
             "information_schema.statistics" => Some(Self::Statistics),
             "information_schema.table_privileges" => Some(Self::TablePrivileges),
+            "information_schema.column_privileges" => Some(Self::ColumnPrivileges),
+            "information_schema.schema_privileges" => Some(Self::SchemaPrivileges),
             "information_schema.applicable_roles" => Some(Self::ApplicableRoles),
             "information_schema.enabled_roles" => Some(Self::EnabledRoles),
             "information_schema.referential_constraints" => Some(Self::ReferentialConstraints),

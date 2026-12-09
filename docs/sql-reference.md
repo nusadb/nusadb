@@ -3092,6 +3092,8 @@ SELECT * FROM information_schema.statistics;          -- indexes
 SELECT * FROM information_schema.views;
 SELECT * FROM information_schema.schemata;
 SELECT * FROM information_schema.table_privileges;
+SELECT * FROM information_schema.column_privileges;   -- per column, from column or table grants
+SELECT * FROM information_schema.schema_privileges;   -- USAGE and CREATE on schemas
 SELECT * FROM information_schema.applicable_roles;
 SELECT * FROM information_schema.enabled_roles;
 
@@ -3132,6 +3134,19 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 `information_schema.columns`, a `VECTOR(n)` column has `data_type` `vector` and its dimension `n` in
 `character_maximum_length`, the column that holds the length a type is declared with, as it holds
 `VARCHAR(n)`'s.
+
+`information_schema.column_privileges (grantor, grantee, table_catalog, table_schema, table_name,
+column_name, privilege_type, is_grantable)` lists each privilege on a column: one granted on the
+column (`GRANT SELECT (email) ON customers TO auditor`) and, for each column of its table, one of
+`SELECT`, `INSERT`, `UPDATE` or `REFERENCES` granted on the whole table. A grant on a column is not
+listed in `information_schema.table_privileges`. `information_schema.schema_privileges (grantor,
+grantee, catalog_name, schema_name, privilege_type, is_grantable)` lists `USAGE` and `CREATE`
+granted on schemas, and the `CREATE` on `public` that `PUBLIC` holds until `REVOKE CREATE ON
+SCHEMA public FROM PUBLIC` (grantor `nusadb-root`). A grant to `PUBLIC` has grantee `public`, as in
+`table_privileges`. Like `table_privileges`, both list to a
+superuser every grant, and to any other role the grants to `PUBLIC`, to a role it acts as (itself
+or a role it is a member of), and the ones such a role made; an owner's own rights on what it owns
+are not grants and are not listed.
 
 Every `*_catalog` column of `information_schema` (`table_catalog`, `constraint_catalog`,
 `sequence_catalog`, `catalog_name`, ...) holds the database the session is connected to, as

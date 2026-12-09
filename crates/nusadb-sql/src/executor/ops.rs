@@ -3987,6 +3987,8 @@ pub(super) fn run_info_schema(
         V::KeyColumnUsage => info_schema_key_column_usage(engine, txn),
         V::Statistics => info_schema_statistics(engine, txn),
         V::TablePrivileges => info_schema_table_privileges(engine, txn),
+        V::ColumnPrivileges => super::info_privileges::column_privileges(engine, txn),
+        V::SchemaPrivileges => super::info_privileges::schema_privileges(engine, txn),
         V::ApplicableRoles => info_schema_applicable_roles(engine, txn),
         V::EnabledRoles => info_schema_enabled_roles(engine, txn),
         V::ReferentialConstraints => info_schema_referential_constraints(engine, txn),

@@ -1,0 +1,183 @@
+//! `information_schema.column_privileges` and `information_schema.schema_privileges`.
+//!
+//! Both list the privileges granted, each with its grantor, grantee and whether it may be passed
+//! on, under the rule `information_schema.table_privileges` follows: a superuser sees every row,
+//! any other role the rows whose grantee is `PUBLIC` or a role it acts as, and the rows a role it
+//! acts as granted. An owner's own privileges on what it owns are not grants and are not listed.
+
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::ast::{Grantee, ObjectKind, Privilege};
+
+/// The privileges a column can be granted.
+const COLUMN_PRIVILEGES: [Privilege; 4] = [
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Update,
+    Privilege::References,
+];
+
+/// Who the session is, for the visibility rule.
+struct Viewer {
+    superuser: bool,
+    effective: BTreeSet<String>,
+}
+
+impl Viewer {
+    fn current(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        let user = super::session_ctx::current_user();
+        Ok(Self {
+            superuser: crate::rbac::principal(engine, txn, &user)?.superuser,
+            effective: crate::rbac::effective_roles(engine, txn, &user)?
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    /// Whether the session sees a grant from `grantor` to `grantee`.
+    fn sees(&self, grantor: &str, grantee: &Grantee) -> bool {
+        self.superuser
+            || matches!(grantee, Grantee::Public)
+            || matches!(grantee, Grantee::Role(role) if self.effective.contains(role))
+            || self.effective.contains(grantor)
+    }
+}
+
+fn yes_no(flag: bool) -> ast::Value {
+    ast::Value::Text(if flag { "YES" } else { "NO" }.to_owned())
+}
+
+/// `information_schema.column_privileges`: one row per privilege on a column, from a grant on the
+/// column (`GRANT SELECT (email) ON customers TO ...`) or from a grant of `SELECT`, `INSERT`,
+/// `UPDATE` or `REFERENCES` on its whole table, which covers each of its columns.
+pub(super) fn column_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let viewer = Viewer::current(engine, txn)?;
+    // (grantor, grantee, schema, table, column, privilege, grantable), deduplicated and ordered.
+    let mut out: BTreeSet<(String, String, String, String, String, &'static str, bool)> =
+        BTreeSet::new();
+    for grant in crate::rbac::all_column_grants(engine, txn)? {
+        if !viewer.sees(&grant.grantor, &grant.grantee) {
+            continue;
+        }
+        let (schema, table) = split_object(&grant.object);
+        out.insert((
+            grant.grantor,
+            grant.grantee.as_str().to_owned(),
+            schema.to_owned(),
+            table.to_owned(),
+            grant.column,
+            grant.privilege.as_str(),
+            grant.grantable,
+        ));
+    }
+    for grant in crate::rbac::all_grants(engine, txn)? {
+        if grant.kind != ObjectKind::Table
+            || !COLUMN_PRIVILEGES.contains(&grant.privilege)
+            || !viewer.sees(&grant.grantor, &grant.grantee)
+        {
+            continue;
+        }
+        let (schema, table) = split_object(&grant.object);
+        for column in relation_columns(engine, txn, schema, table)? {
+            out.insert((
+                grant.grantor.clone(),
+                grant.grantee.as_str().to_owned(),
+                schema.to_owned(),
+                table.to_owned(),
+                column,
+                grant.privilege.as_str(),
+                grant.grantable,
+            ));
+        }
+    }
+    let catalog = ast::Value::Text(super::session_ctx::current_database());
+    Ok(out
+        .into_iter()
+        .map(
+            |(grantor, grantee, schema, table, column, privilege, grantable)| {
+                vec![
+                    ast::Value::Text(grantor),
+                    ast::Value::Text(grantee),
+                    catalog.clone(),
+                    ast::Value::Text(schema),
+                    ast::Value::Text(table),
+                    ast::Value::Text(column),
+                    ast::Value::Text(privilege.to_owned()),
+                    yes_no(grantable),
+                ]
+            },
+        )
+        .collect())
+}
+
+/// `information_schema.schema_privileges`: one row per privilege (`USAGE`, `CREATE`) granted on a
+/// schema, including the `CREATE` on `public` every role holds through `PUBLIC` until it is revoked.
+pub(super) fn schema_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let viewer = Viewer::current(engine, txn)?;
+    let mut out: BTreeSet<(String, String, String, &'static str, bool)> = BTreeSet::new();
+    for grant in crate::rbac::all_grants(engine, txn)? {
+        if grant.kind != ObjectKind::Schema || !viewer.sees(&grant.grantor, &grant.grantee) {
+            continue;
+        }
+        out.insert((
+            grant.grantor,
+            grant.grantee.as_str().to_owned(),
+            grant.object,
+            grant.privilege.as_str(),
+            grant.grantable,
+        ));
+    }
+    let public = nusadb_core::PUBLIC_SCHEMA;
+    if !crate::rbac::builtin_grant_revoked(
+        engine,
+        txn,
+        ObjectKind::Schema,
+        public,
+        Privilege::Create,
+    )? {
+        out.insert((
+            crate::BOOTSTRAP_SUPERUSER.to_owned(),
+            Grantee::Public.as_str().to_owned(),
+            public.to_owned(),
+            Privilege::Create.as_str(),
+            false,
+        ));
+    }
+    let catalog = ast::Value::Text(super::session_ctx::current_database());
+    Ok(out
+        .into_iter()
+        .map(|(grantor, grantee, schema, privilege, grantable)| {
+            vec![
+                ast::Value::Text(grantor),
+                ast::Value::Text(grantee),
+                catalog.clone(),
+                ast::Value::Text(schema),
+                ast::Value::Text(privilege.to_owned()),
+                yes_no(grantable),
+            ]
+        })
+        .collect())
+}
+
+/// The schema and the name a grant's `schema.name` object names.
+fn split_object(object: &str) -> (&str, &str) {
+    object
+        .split_once('.')
+        .unwrap_or((nusadb_core::PUBLIC_SCHEMA, object))
+}
+
+/// The column names of the table or plain view `schema.name`; none when it is gone.
+fn relation_columns(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<Vec<String>, Error> {
+    if let Some(table) = engine.lookup_table_as_of_in(txn, schema, name)? {
+        return Ok(table.columns.into_iter().map(|c| c.name).collect());
+    }
+    Ok(super::info_columns::view_columns(engine, txn, schema, name)
+        .map(|columns| columns.into_iter().map(|c| c.name).collect())
+        .unwrap_or_default())
+}
