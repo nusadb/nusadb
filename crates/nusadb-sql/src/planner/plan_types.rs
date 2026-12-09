@@ -103,11 +103,13 @@ pub enum SystemCatalog {
     TempSequences,
     /// `nusadb_indexes`: one row per index, with the statement that makes it again.
     Indexes,
+    /// `nusadb_table_stats`: each table's estimated row count and size.
+    TableStats,
 }
 
 impl SystemCatalog {
     /// Every system catalog.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Roles,
         Self::RoleMembers,
         Self::Privileges,
@@ -125,6 +127,7 @@ impl SystemCatalog {
         Self::Sequences,
         Self::TempSequences,
         Self::Indexes,
+        Self::TableStats,
     ];
 
     /// The catalog's name, e.g. `"nusadb_roles"`.
@@ -148,6 +151,7 @@ impl SystemCatalog {
             Self::Sequences => "nusadb_sequences",
             Self::TempSequences => "nusadb_temp_sequences",
             Self::Indexes => "nusadb_indexes",
+            Self::TableStats => "nusadb_table_stats",
         }
     }
 
@@ -274,6 +278,14 @@ impl SystemCatalog {
                 ("method", Text),
                 ("definition", Text),
                 ("constraint", Text),
+            ],
+            Self::TableStats => vec![
+                ("schema", Text),
+                ("table", Text),
+                ("estimated_rows", BigInt),
+                ("analyzed_rows", BigInt),
+                ("size_bytes", BigInt),
+                ("changes_since_analyze", BigInt),
             ],
         }
     }

@@ -3208,6 +3208,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_sequences` | `name`, `start`, `increment`, `min_value`, `max_value` (BIGINT each), `cycle` (BOOLEAN) |
 | `nusadb_temp_sequences` | `schema`, `name`, `txn` (INTEGER) |
 | `nusadb_indexes` | `schema`, `table`, `name`, `unique` (BOOLEAN), `method`, `definition`, `constraint` |
+| `nusadb_table_stats` | `schema`, `table`, `estimated_rows`, `analyzed_rows`, `size_bytes`, `changes_since_analyze` (BIGINT each) |
 | `nusadb_databases` | `name` |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
 
@@ -3235,6 +3236,22 @@ key and a `gin`, `gist` or `spgist` method of an index made by a release before 
 not kept, so its definition shows its keys ascending and its method as the one the index was built
 with (`btree`); a partitioned table's index is defined on the table, and building it there builds
 it on the partitions too.
+
+`nusadb_table_stats` has one row for each table and materialized view, with numbers that are
+estimates, not counts taken by the query that reads them:
+
+- `estimated_rows` is the engine's running count of the table's live rows, which every committed
+  insert and delete moves; the first read after the server starts counts the rows once. It can be
+  off by the rows of transactions that commit while it is being counted.
+- `analyzed_rows` is the live row count the last `ANALYZE` (by hand or by the background worker,
+  see [Maintenance](#maintenance)) measured, and `size_bytes` the bytes the rows that `ANALYZE` read
+  take as stored, rounded up to whole 8 KiB pages. Both are as of that `ANALYZE` and `NULL` before
+  the first one; `size_bytes` is also `NULL` for statistics taken by a release before 0.1.0-beta.22,
+  until the table is analyzed again. The size counts the live rows only: not the versions waiting
+  to be reclaimed, not the indexes, not the page and log overhead on disk.
+- `changes_since_analyze` counts the rows inserted, updated or deleted since that `ANALYZE` (since
+  the table was created when it has none), the number the background worker compares to decide
+  when to analyze the table again.
 
 `nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
 true; every role created has `builtin` false. A function's `param_count` counts its parameters and

@@ -29,6 +29,7 @@ pub(super) fn rows(
         SystemCatalog::Functions => functions(engine, txn),
         SystemCatalog::Procedures => procedures(engine, txn),
         SystemCatalog::Indexes => index_defs::rows(engine, txn),
+        SystemCatalog::TableStats => table_stats(engine, txn),
         _ => stored_rows(catalog, engine, txn),
     }
 }
@@ -217,6 +218,52 @@ fn procedures(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error>
         if let Some(slot) = row.get_mut(8) {
             *slot = type_names(&types);
         }
+    }
+    Ok(out)
+}
+
+/// `nusadb_table_stats`: one row per table and materialized view.
+///
+/// - `estimated_rows`: the engine's running count of live rows, kept current by every committed
+///   write (the first read after the server starts counts the table's rows once);
+/// - `analyzed_rows`: the live rows the last `ANALYZE` counted, `NULL` before the first one;
+/// - `size_bytes`: the bytes the rows `ANALYZE` read take as stored, rounded up to whole pages, as of
+///   that `ANALYZE` (`NULL` before the first one, and for statistics an earlier release took, which
+///   did not count them);
+/// - `changes_since_analyze`: rows inserted, updated or deleted since then.
+fn table_stats(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let page = i64::try_from(nusadb_core::PAGE_SIZE).unwrap_or(i64::MAX);
+    let count = |n: u64| ast::Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let mut out = Vec::new();
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+            continue;
+        }
+        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
+            continue;
+        };
+        let stats = engine.table_stats(table.id)?;
+        let size = stats.as_ref().map_or(ast::Value::Null, |s| {
+            if s.page_count == 0 && s.row_count > 0 {
+                ast::Value::Null
+            } else {
+                ast::Value::Int(
+                    i64::try_from(s.page_count)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(page),
+                )
+            }
+        });
+        out.push(vec![
+            ast::Value::Text(schema),
+            ast::Value::Text(name),
+            count(engine.approx_row_count(table.id)?),
+            stats
+                .as_ref()
+                .map_or(ast::Value::Null, |s| count(s.row_count)),
+            size,
+            count(engine.churn_since_analyze(table.id)?),
+        ]);
     }
     Ok(out)
 }

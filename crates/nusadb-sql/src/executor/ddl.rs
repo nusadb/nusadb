@@ -5217,7 +5217,17 @@ pub(super) fn run_analyze(
             columns: 0,
         });
     }
-    let rows = scan_table(&plan.table, engine, txn)?;
+    // The rows, and the bytes they take as stored, which give the table's size in pages.
+    let types = column_types(&plan.table);
+    let mut rows = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut scan = engine.scan(txn, plan.table.id)?;
+    while let Some((tid, tuple)) = scan.try_next()? {
+        crate::cancel::check()?;
+        bytes = bytes.saturating_add(u64::try_from(tuple.len()).unwrap_or(u64::MAX));
+        rows.push((tid, row::decode(&tuple, &types)?));
+    }
+    drop(scan);
     let mut columns = Vec::with_capacity(plan.columns.len());
     for &index in &plan.columns {
         let column = column_at(&plan.table, index)?;
@@ -5227,9 +5237,10 @@ pub(super) fn run_analyze(
             .collect();
         columns.push(stats::column_stats(&column.name, &values, column.ty)?);
     }
+    let page = u64::try_from(nusadb_core::PAGE_SIZE).unwrap_or(u64::MAX);
     let table_stats = TableStats {
         row_count: engine.row_count(plan.table.id)?,
-        page_count: 0,
+        page_count: bytes.div_ceil(page),
         columns,
     };
     engine.analyze_table(txn, plan.table.id, &table_stats)?;
