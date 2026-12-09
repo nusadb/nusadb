@@ -331,7 +331,7 @@ const KEYWORDS: &[&str] = &[
 
 /// `name` as the definition writes it: bare when it reads back as itself (lowercase letters, digits
 /// and underscores, not starting with a digit, and none of [`KEYWORDS`]), else quoted.
-fn ident(name: &str) -> String {
+pub(super) fn ident(name: &str) -> String {
     let plain = name
         .chars()
         .next()

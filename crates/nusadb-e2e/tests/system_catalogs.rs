@@ -20,7 +20,7 @@ use nusadb_core::StorageEngine;
 use wire_session::{Db, ROOT, ok, one, open, refused};
 
 /// Every system catalog a query may read.
-const CATALOGS: [&str; 18] = [
+const CATALOGS: [&str; 19] = [
     "nusadb_roles",
     "nusadb_role_members",
     "nusadb_privileges",
@@ -39,6 +39,7 @@ const CATALOGS: [&str; 18] = [
     "nusadb_temp_sequences",
     "nusadb_indexes",
     "nusadb_table_stats",
+    "nusadb_table_partitions",
 ];
 
 /// The rows of `sql` as text, each row's cells joined with `|` (`NULL` as `-`).

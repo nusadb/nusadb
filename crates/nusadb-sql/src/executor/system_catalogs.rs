@@ -30,6 +30,7 @@ pub(super) fn rows(
         SystemCatalog::Procedures => procedures(engine, txn),
         SystemCatalog::Indexes => index_defs::rows(engine, txn),
         SystemCatalog::TableStats => table_stats(engine, txn),
+        SystemCatalog::TablePartitions => partition::catalog_rows(engine, txn),
         _ => stored_rows(catalog, engine, txn),
     }
 }

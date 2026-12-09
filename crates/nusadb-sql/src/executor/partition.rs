@@ -1050,3 +1050,111 @@ fn ensure_catalog(engine: &dyn StorageEngine, txn: TxnId) -> Result<nusadb_core:
     super::global_unique::catalog_written(engine, txn);
     crate::executor::create_catalog_table(engine, txn, &def)
 }
+
+/// The schema and the name a catalog key names: `schema.name`, or a bare name of the default schema.
+fn split_key(key: &str) -> (String, String) {
+    key.split_once('.').map_or_else(
+        || (nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned()),
+        |(schema, name)| (schema.to_owned(), name.to_owned()),
+    )
+}
+
+/// A bound value as SQL: a number as is, `NULL`, anything else a quoted literal of its text form.
+fn bound_literal(value: &ast::Value) -> String {
+    match value {
+        ast::Value::Null => "NULL".to_owned(),
+        ast::Value::Int(_) | ast::Value::Float(_) | ast::Value::Numeric(_) => {
+            crate::display::value_text(value)
+        },
+        ast::Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        other => format!(
+            "'{}'",
+            crate::display::value_text(other).replace('\'', "''")
+        ),
+    }
+}
+
+/// A partition's bound as the `FOR VALUES` clause (or `DEFAULT`) that declares it.
+fn bound_sql(bound: &PartitionBound) -> String {
+    let edges = |edges: &[RangeEdge]| {
+        edges
+            .iter()
+            .map(|edge| match edge {
+                RangeEdge::Value(v) => bound_literal(v),
+                RangeEdge::Min => "MINVALUE".to_owned(),
+                RangeEdge::Max => "MAXVALUE".to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match bound {
+        PartitionBound::Range { lo, hi } => {
+            format!("FOR VALUES FROM ({}) TO ({})", edges(lo), edges(hi))
+        },
+        PartitionBound::List(values) => format!(
+            "FOR VALUES IN ({})",
+            values
+                .iter()
+                .map(bound_literal)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        PartitionBound::Hash { modulus, remainder } => {
+            format!("FOR VALUES WITH (MODULUS {modulus}, REMAINDER {remainder})")
+        },
+        PartitionBound::Default => "DEFAULT".to_owned(),
+    }
+}
+
+/// `nusadb_table_partitions`: one row per partition, `(parent_schema, parent, schema, partition,
+/// strategy, key, bound)`: the partitioned table, the partition, the parent's strategy (`RANGE`,
+/// `LIST`, `HASH`) and key as `PARTITION BY` declares them, and the partition's bound as the `FOR
+/// VALUES` clause (or `DEFAULT`) that declares it. A bound that no longer reads at its parent's key
+/// types (a key column dropped since) is `NULL`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn catalog_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let all = rows(engine, txn)?;
+    let mut out = Vec::new();
+    for row in all.iter().filter(|row| field(row, 0) == "part") {
+        let (partition, parent) = (field(row, 1), field(row, 2));
+        let Some(parent_row) = all
+            .iter()
+            .find(|r| field(r, 0) == "parent" && field(r, 1) == parent)
+        else {
+            continue;
+        };
+        let parts: Vec<KeyPart> = field(parent_row, 2)
+            .split(KEY_SEP)
+            .map(KeyPart::decode)
+            .collect();
+        let key = parts
+            .iter()
+            .map(|part| match part {
+                KeyPart::Column(name) => super::index_defs::ident(name),
+                KeyPart::Expression(sql) => format!("({sql})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (parent_schema, parent_name) = split_key(parent);
+        let (schema, name) = split_key(partition);
+        let key_tys = match engine.lookup_table_as_of_in(txn, &parent_schema, &parent_name)? {
+            Some(table) => compile_key_for_row(&parts, &table)?.map(|slots| slot_types(&slots)),
+            None => None,
+        };
+        let bound = key_tys
+            .and_then(|tys| decode_payload(field(row, 3), field(row, 4), &tys).ok())
+            .map_or(ast::Value::Null, |b| ast::Value::Text(bound_sql(&b)));
+        out.push(vec![
+            ast::Value::Text(parent_schema),
+            ast::Value::Text(parent_name),
+            ast::Value::Text(schema),
+            ast::Value::Text(name),
+            ast::Value::Text(field(parent_row, 3).to_ascii_uppercase()),
+            ast::Value::Text(key),
+            bound,
+        ]);
+    }
+    Ok(out)
+}

@@ -3208,6 +3208,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_sequences` | `name`, `start`, `increment`, `min_value`, `max_value` (BIGINT each), `cycle` (BOOLEAN) |
 | `nusadb_temp_sequences` | `schema`, `name`, `txn` (INTEGER) |
 | `nusadb_indexes` | `schema`, `table`, `name`, `unique` (BOOLEAN), `method`, `definition`, `constraint` |
+| `nusadb_table_partitions` | `parent_schema`, `parent`, `schema`, `partition`, `strategy`, `key`, `bound` |
 | `nusadb_table_stats` | `schema`, `table`, `estimated_rows`, `analyzed_rows`, `size_bytes`, `changes_since_analyze` (BIGINT each) |
 | `nusadb_databases` | `name` |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
@@ -3236,6 +3237,16 @@ key and a `gin`, `gist` or `spgist` method of an index made by a release before 
 not kept, so its definition shows its keys ascending and its method as the one the index was built
 with (`btree`); a partitioned table's index is defined on the table, and building it there builds
 it on the partitions too.
+
+`nusadb_table_partitions` has one row for each partition: the partitioned table and the partition,
+each with its schema, the partitioned table's `strategy` (`RANGE`, `LIST` or `HASH`) and `key` as
+`PARTITION BY` declares them (`d, n`, `(lower(t))`), and the partition's `bound` as the clause that
+declares it: `FOR VALUES FROM (0) TO (10)` (with `MINVALUE` / `MAXVALUE`), `FOR VALUES IN ('a',
+'b')`, `FOR VALUES WITH (MODULUS 4, REMAINDER 1)` or `DEFAULT`. A sub-partitioned partition is
+listed as a partition of its parent and as the parent of its own partitions. `nusadb_partitions`
+keeps the stored form of the same facts: a parent row (`role` `parent`, its key columns in `aux`,
+its strategy in `kind`) and a partition row (`role` `part`, the parent in `aux`, the bound's kind
+and its encoded `payload`), each table named `schema.name`, bare in the default schema.
 
 `nusadb_table_stats` has one row for each table and materialized view, with numbers that are
 estimates, not counts taken by the query that reads them:
