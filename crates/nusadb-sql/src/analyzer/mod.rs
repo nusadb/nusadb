@@ -1493,6 +1493,13 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // (the executor lists the engine's tables); COLUMNS resolves the table to its schema.
         ast::Statement::ShowTables => Ok(LogicalPlan::ShowTables),
         ast::Statement::ShowColumns(qualifier, table) => {
+            // A plain view lists the columns `SELECT *` from it reads, to a role that may read it.
+            if lookup_table_ref(qualifier.as_deref(), &table, catalog)?.is_none()
+                && let Some(view) =
+                    select::view_result_schema(qualifier.as_deref(), &table, catalog)?
+            {
+                return Ok(LogicalPlan::ShowColumns(view));
+            }
             let schema = resolve_table(qualifier.as_deref(), &table, catalog)?;
             // Enumerating a table's columns leaks its shape; require some relationship to it.
             dcl::require_table_metadata_access(catalog, &schema)?;

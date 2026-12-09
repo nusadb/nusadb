@@ -40,6 +40,9 @@ pub enum InfoSchemaView {
     CheckConstraints,
     /// `information_schema.routines` — one row per SQL function / procedure.
     Routines,
+    /// `information_schema.parameters`: one row per parameter of each routine the session may
+    /// call or owns.
+    Parameters,
     /// `information_schema.sequences` — one row per sequence with its bounds and increment.
     Sequences,
     /// `information_schema.user_defined_types`: one row per composite type (`CREATE TYPE ... AS`).
@@ -276,6 +279,7 @@ impl InfoSchemaView {
             Self::ReferentialConstraints => "referential_constraints",
             Self::CheckConstraints => "check_constraints",
             Self::Routines => "routines",
+            Self::Parameters => "parameters",
             Self::Sequences => "sequences",
             Self::UserDefinedTypes => "user_defined_types",
             Self::Attributes => "attributes",
@@ -352,6 +356,14 @@ impl InfoSchemaView {
                 // The column's DEFAULT expression as SQL text, or NULL if it has none. A SERIAL
                 // / IDENTITY column reports its `nextval('<sequence>')` default.
                 text("column_default"),
+                // The type's own name: `udt_name` is `int4`, `varchar`, ... for a built-in type
+                // (`udt_schema` NULL) and the type's name for an enum.
+                text("udt_catalog"),
+                text("udt_schema"),
+                text("udt_name"),
+                // `YES` and `ALWAYS` / `BY DEFAULT` for an identity column.
+                text("is_identity"),
+                text("identity_generation"),
             ],
             Self::Schemata => vec![
                 text("catalog_name"),
@@ -433,6 +445,24 @@ impl InfoSchemaView {
                 text("data_type"),
                 text("external_language"),
                 text("routine_definition"),
+            ],
+            Self::Parameters => vec![
+                text("specific_catalog"),
+                text("specific_schema"),
+                text("specific_name"),
+                int("ordinal_position"),
+                text("parameter_mode"),
+                text("is_result"),
+                text("as_locator"),
+                text("parameter_name"),
+                text("data_type"),
+                int("character_maximum_length"),
+                int("numeric_precision"),
+                int("numeric_scale"),
+                text("udt_catalog"),
+                text("udt_schema"),
+                text("udt_name"),
+                text("parameter_default"),
             ],
             Self::Sequences => vec![
                 text("sequence_catalog"),
@@ -517,6 +547,7 @@ impl InfoSchemaView {
             "information_schema.referential_constraints" => Some(Self::ReferentialConstraints),
             "information_schema.check_constraints" => Some(Self::CheckConstraints),
             "information_schema.routines" => Some(Self::Routines),
+            "information_schema.parameters" => Some(Self::Parameters),
             "information_schema.sequences" => Some(Self::Sequences),
             "information_schema.user_defined_types" => Some(Self::UserDefinedTypes),
             "information_schema.attributes" => Some(Self::Attributes),

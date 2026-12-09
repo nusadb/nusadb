@@ -2009,6 +2009,67 @@ pub(super) fn view_filed_here(
         .is_none_or(|filed| filed == schema))
 }
 
+/// The columns of the plain view `name` (in `schema`, or found through the search path), as
+/// `SELECT *` from it reads them, each nullable; `None` when no view has that name. Reading the
+/// view's columns needs what reading the view needs.
+///
+/// # Errors
+/// What analyzing `SELECT * FROM` the view reports: `42501` for a role that may not read it.
+pub(super) fn view_result_schema(
+    schema: Option<&str>,
+    name: &str,
+    catalog: &dyn Catalog,
+) -> Result<Option<TableSchema>, Error> {
+    let key = schema.map_or_else(|| name.to_owned(), |s| super::qualified_display(s, name));
+    if catalog.lookup_view(&key)?.is_none() && catalog.lookup_view(name)?.is_none() {
+        return Ok(None);
+    }
+    let select = ast::Select {
+        with: Vec::new(),
+        distinct: None,
+        projection: vec![ast::SelectItem::Wildcard],
+        from: Some(ast::FromClause {
+            base: ast::TableRef {
+                schema: schema.map(str::to_owned),
+                name: name.to_owned(),
+                alias: None,
+                subquery: None,
+                values: None,
+                set_op: None,
+                lateral: false,
+                column_aliases: Vec::new(),
+                with_ordinality: false,
+                only: false,
+                sample: None,
+            },
+            joins: Vec::new(),
+        }),
+        filter: None,
+        group_by: ast::GroupBy::Expressions(Vec::new()),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        limit_with_ties: false,
+        offset: None,
+        lock: None,
+    };
+    let plan = analyze_select(select, catalog)?;
+    Ok(Some(TableSchema {
+        schema: schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned(),
+        id: nusadb_core::TableId(0),
+        name: name.to_owned(),
+        columns: plan
+            .projection
+            .into_iter()
+            .map(|p| nusadb_core::ColumnDef {
+                name: p.name,
+                ty: p.expr.ty,
+                nullable: true,
+            })
+            .collect(),
+    }))
+}
+
 /// Resolve a non-materialized view name to its analyzed body by parsing + analyzing its stored SQL,
 /// so it can be inlined in place of a `FROM` base. Errors with `TableNotFound` if `name` is
 /// neither a base table nor a view, or `42P17` if the view reads itself through its own body.

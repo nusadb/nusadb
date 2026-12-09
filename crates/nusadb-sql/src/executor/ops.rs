@@ -3992,6 +3992,7 @@ pub(super) fn run_info_schema(
         V::ReferentialConstraints => info_schema_referential_constraints(engine, txn),
         V::CheckConstraints => info_schema_check_constraints(engine, txn),
         V::Routines => info_schema_routines(engine, txn),
+        V::Parameters => super::info_columns::parameters(engine, txn),
         V::Sequences => info_schema_sequences(engine, txn),
         V::UserDefinedTypes => info_schema_user_defined_types(engine, txn),
         V::Attributes => info_schema_attributes(engine, txn),
@@ -4000,6 +4001,11 @@ pub(super) fn run_info_schema(
     }?;
     hide_other_sessions_temp_schemas(view, engine, &mut rows);
     Ok(rows)
+}
+
+/// The value of every `*_catalog` column: the session's database.
+fn catalog_name() -> ast::Value {
+    ast::Value::Text(super::session_ctx::current_database())
 }
 
 /// Drop the rows of `view` that are about another session's temporary schema: a session lists only
@@ -4038,7 +4044,7 @@ fn info_schema_user_defined_types(
         .into_iter()
         .map(|(name, _)| {
             vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
                 ast::Value::Text(name),
                 ast::Value::Text("STRUCTURED".to_owned()),
@@ -4061,7 +4067,7 @@ fn info_schema_attributes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
             let ty = crate::parser::parse_column_type(&type_sql).ok();
             let data_type = ty.map_or("USER-DEFINED", info_schema_data_type);
             rows.push(vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
                 ast::Value::Text(type_name.clone()),
                 ast::Value::Text(field),
@@ -4130,10 +4136,10 @@ fn info_schema_referential_constraints(
             let unique_schema = super::dml::schema_by_id(engine, txn, fk.parent_table)?
                 .map_or_else(|| namespace.clone(), |parent| parent.schema);
             rows.push(vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(namespace.clone()),
                 ast::Value::Text(fk.name),
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(unique_schema),
                 unique_name.map_or(ast::Value::Null, ast::Value::Text),
                 ast::Value::Text("NONE".to_owned()),
@@ -4174,7 +4180,7 @@ fn info_schema_check_constraints(
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .unwrap_or_default();
             rows.push(vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(namespace.clone()),
                 ast::Value::Text(c.name),
                 ast::Value::Text(clause),
@@ -4194,7 +4200,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::FunctionLanguage::NusaScript => "NUSASCRIPT",
         };
         rows.push(vec![
-            ast::Value::Text("nusadb".to_owned()),
+            catalog_name(),
             ast::Value::Text(f.schema),
             ast::Value::Text(f.name),
             ast::Value::Text("FUNCTION".to_owned()),
@@ -4214,7 +4220,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             "SQL"
         };
         rows.push(vec![
-            ast::Value::Text("nusadb".to_owned()),
+            catalog_name(),
             ast::Value::Text(proc.schema),
             ast::Value::Text(proc.name),
             ast::Value::Text("PROCEDURE".to_owned()),
@@ -4250,7 +4256,7 @@ fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
         let (schema, name) =
             split_object_key(&attributed, super::object_schema::SEQUENCE, &def.name);
         rows.push(vec![
-            ast::Value::Text("nusadb".to_owned()),
+            catalog_name(),
             ast::Value::Text(schema),
             ast::Value::Text(name),
             ast::Value::Text("bigint".to_owned()),
@@ -4296,7 +4302,7 @@ fn info_schema_table_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
         rows.push(vec![
             ast::Value::Text(grant.grantor.clone()),
             ast::Value::Text(grant.grantee.as_str().to_owned()),
-            ast::Value::Text("nusadb".to_owned()),
+            catalog_name(),
             ast::Value::Text(schema.to_owned()),
             ast::Value::Text(name.to_owned()),
             ast::Value::Text(grant.privilege.as_str().to_owned()),
@@ -4380,10 +4386,10 @@ fn info_schema_table_constraints(
                 constraint_type_name(c.kind)
             };
             rows.push(vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(namespace.clone()),
                 ast::Value::Text(c.name),
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(namespace.clone()),
                 ast::Value::Text(name.clone()),
                 ast::Value::Text(kind.to_owned()),
@@ -4412,10 +4418,10 @@ fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Resul
         for c in engine.list_constraints_as_of(txn, schema.id)? {
             for (pos, col) in c.columns.iter().enumerate() {
                 rows.push(vec![
-                    ast::Value::Text("nusadb".to_owned()),
+                    catalog_name(),
                     ast::Value::Text(namespace.clone()),
                     ast::Value::Text(c.name.clone()),
-                    ast::Value::Text("nusadb".to_owned()),
+                    catalog_name(),
                     ast::Value::Text(namespace.clone()),
                     ast::Value::Text(name.clone()),
                     ast::Value::Text(col.clone()),
@@ -4435,7 +4441,7 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     let stat_row =
         |schema: &str, table: &str, non_unique: i64, index: &str, pos: usize, col: &str| {
             vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(schema.to_owned()),
                 ast::Value::Text(table.to_owned()),
                 ast::Value::Int(non_unique),
@@ -4509,7 +4515,7 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
             "BASE TABLE"
         };
         rows.push(vec![
-            ast::Value::Text("nusadb".to_owned()),
+            catalog_name(),
             // The table's real namespace, not a blanket `public`: a schema-qualified table
             // (`dev.t`) reports `dev`, letting driver/GUI catalog introspection place it correctly.
             ast::Value::Text(schema),
@@ -4564,8 +4570,13 @@ impl<'a> NameSet<'a> {
     }
 }
 
-/// `information_schema.columns`: one row per column of every user table.
+/// `information_schema.columns`: one row per column of every user table, then one per column of
+/// each plain view the session may see a column of (see `info_columns`). The type name and identity
+/// columns of a table's column are `NULL` where the reference would not show the session that
+/// column.
 fn info_schema_columns(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let user = super::session_ctx::current_user();
+    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
     let tables = engine.list_tables_qualified_as_of(txn)?;
     let mut rows = Vec::new();
     for (schema_name, name) in &tables {
@@ -4584,39 +4595,102 @@ fn info_schema_columns(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
             engine,
             txn,
         )?;
+        let object = format!("{schema_name}.{name}");
         for (pos, col) in schema.columns.iter().enumerate() {
-            // Standard `information_schema.columns.data_type` name (e.g. `integer`, `character
-            // varying`) so driver/ORM reflection maps the type correctly — distinct from the
-            // short `SHOW COLUMNS` spelling. The reflection columns are NULL when not applicable.
-            let nullable_int =
-                |v: Option<u32>| v.map_or(ast::Value::Null, |n| ast::Value::Int(i64::from(n)));
-            // `column_default` is the stored DEFAULT SQL, or NULL when the column has none. A SERIAL /
-            // IDENTITY column's default is stored as a sentinel; render it as `nextval('<seq>')`.
-            let column_default = defaults.iter().find(|(c, _)| *c == col.name).map_or(
-                ast::Value::Null,
-                |(_, sql)| {
-                    crate::executor::coldefault::serial_sequence(sql).map_or_else(
-                        || ast::Value::Text(sql.clone()),
-                        |seq| ast::Value::Text(format!("nextval('{seq}')")),
-                    )
-                },
+            let stored = defaults
+                .iter()
+                .find(|(c, _)| *c == col.name)
+                .map(|(_, sql)| sql.as_str());
+            let mut row = column_row(
+                schema_name,
+                name,
+                &col.name,
+                pos,
+                col.ty,
+                col.nullable,
+                stored,
             );
-            rows.push(vec![
-                ast::Value::Text("nusadb".to_owned()),
-                ast::Value::Text(schema_name.clone()),
-                ast::Value::Text(name.clone()),
-                ast::Value::Text(col.name.clone()),
-                ast::Value::Int(i64::try_from(pos + 1).unwrap_or(0)),
-                ast::Value::Text(info_schema_data_type(col.ty).to_owned()),
-                ast::Value::Text(if col.nullable { "YES" } else { "NO" }.to_owned()),
-                nullable_int(char_max_length(col.ty)),
-                nullable_int(numeric_precision(col.ty)),
-                nullable_int(numeric_scale(col.ty)),
-                column_default,
-            ]);
+            if super::info_columns::column_visible(&session, engine, txn, &object, &col.name)? {
+                let enum_type = if col.ty == ColumnType::Enum {
+                    super::lookup_enum_column(engine, txn, schema_name, name, &col.name)?
+                } else {
+                    None
+                };
+                row.extend(super::info_columns::udt_columns(
+                    col.ty,
+                    enum_type.as_deref(),
+                ));
+                row.extend(super::info_columns::identity_columns(stored, engine, txn)?);
+            } else {
+                row.extend(std::iter::repeat_n(ast::Value::Null, 5));
+            }
+            rows.push(row);
         }
     }
+    rows.extend(super::info_columns::view_column_rows(
+        engine, txn, &session,
+    )?);
     Ok(rows)
+}
+
+/// The leading columns of an `information_schema.columns` row, through `column_default`: the
+/// standard `data_type` name (`integer`, `character varying`, ...) so driver and ORM reflection maps
+/// the type, the reflection columns `NULL` where they do not apply, and the stored default as SQL
+/// (a `SERIAL` or identity column's as `nextval('<sequence>')`).
+pub(super) fn column_row(
+    schema: &str,
+    table: &str,
+    column: &str,
+    pos: usize,
+    ty: ColumnType,
+    nullable: bool,
+    stored_default: Option<&str>,
+) -> Row {
+    let nullable_int =
+        |v: Option<u32>| v.map_or(ast::Value::Null, |n| ast::Value::Int(i64::from(n)));
+    let column_default = stored_default.map_or(ast::Value::Null, |sql| {
+        crate::executor::coldefault::serial_sequence(sql).map_or_else(
+            || ast::Value::Text(sql.to_owned()),
+            |seq| ast::Value::Text(format!("nextval('{seq}')")),
+        )
+    });
+    vec![
+        catalog_name(),
+        ast::Value::Text(schema.to_owned()),
+        ast::Value::Text(table.to_owned()),
+        ast::Value::Text(column.to_owned()),
+        ast::Value::Int(i64::try_from(pos + 1).unwrap_or(0)),
+        ast::Value::Text(info_schema_data_type(ty).to_owned()),
+        ast::Value::Text(if nullable { "YES" } else { "NO" }.to_owned()),
+        nullable_int(char_max_length(ty)),
+        nullable_int(numeric_precision(ty)),
+        nullable_int(numeric_scale(ty)),
+        column_default,
+    ]
+}
+
+/// Every plain view, as its schema and its name within it.
+pub(super) fn all_plain_views(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut out = Vec::new();
+    if let Some(cat) = engine.lookup_table_as_of(txn, super::VIEW_CATALOG)? {
+        let attributed = super::object_schema::load(engine, txn)?;
+        let schema = [nusadb_core::ColumnType::Text, nusadb_core::ColumnType::Text];
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            let row = super::row::decode(&bytes, &schema)?;
+            if let Some(ast::Value::Text(key)) = row.first() {
+                out.push(split_object_key(
+                    &attributed,
+                    super::object_schema::VIEW,
+                    key,
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The standard `information_schema.columns.data_type` name for a column type. These are the
@@ -4672,7 +4746,7 @@ pub(crate) const fn info_schema_data_type(ty: ColumnType) -> &'static str {
 /// declared length of a type with one (a bit string's count of bits too). `numeric_precision`
 /// would read as a number's digits, so tools that show `(precision, scale)` would show a vector as
 /// a number.
-const fn char_max_length(ty: ColumnType) -> Option<u32> {
+pub(super) const fn char_max_length(ty: ColumnType) -> Option<u32> {
     match ty {
         ColumnType::VarChar(n) | ColumnType::Char(n) => Some(n),
         ColumnType::Vector(n) if n > 0 => Some(n),
@@ -4681,7 +4755,7 @@ const fn char_max_length(ty: ColumnType) -> Option<u32> {
 }
 
 /// `numeric_precision` for a `NUMERIC(p, s)` column (`None` when unconstrained or non-numeric).
-const fn numeric_precision(ty: ColumnType) -> Option<u32> {
+pub(super) const fn numeric_precision(ty: ColumnType) -> Option<u32> {
     match ty {
         ColumnType::Numeric { precision, .. } if precision > 0 => Some(precision as u32),
         _ => None,
@@ -4689,7 +4763,7 @@ const fn numeric_precision(ty: ColumnType) -> Option<u32> {
 }
 
 /// `numeric_scale` for a `NUMERIC(p, s)` column (`None` when unconstrained or non-numeric).
-const fn numeric_scale(ty: ColumnType) -> Option<u32> {
+pub(super) const fn numeric_scale(ty: ColumnType) -> Option<u32> {
     match ty {
         ColumnType::Numeric { precision, scale } if precision > 0 => Some(scale as u32),
         _ => None,
@@ -4711,7 +4785,7 @@ fn info_schema_schemata(engine: &dyn StorageEngine) -> Result<Vec<Row>, Error> {
         .iter()
         .map(|schema| {
             vec![
-                ast::Value::Text("nusadb".to_owned()),
+                catalog_name(),
                 ast::Value::Text(schema.clone()),
                 ast::Value::Text(crate::BOOTSTRAP_SUPERUSER.to_owned()),
             ]
@@ -4735,7 +4809,7 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
                 let (view_schema, name) =
                     split_object_key(&attributed, super::object_schema::VIEW, n);
                 rows.push(vec![
-                    ast::Value::Text("nusadb".to_owned()),
+                    catalog_name(),
                     ast::Value::Text(view_schema),
                     ast::Value::Text(name),
                     ast::Value::Text(def.clone()),

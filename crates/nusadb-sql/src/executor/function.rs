@@ -113,6 +113,13 @@ pub(super) struct DecodedFunction {
     pub(super) body: String,
 }
 
+impl DecodedFunction {
+    /// The parameter names, in order; empty for a function stored without them.
+    pub(super) fn param_names(&self) -> Vec<String> {
+        self.param_names.clone()
+    }
+}
+
 /// Every function-catalog row, decoded — for `information_schema.routines`. Empty when the catalog
 /// does not exist yet.
 pub(super) fn all_functions(

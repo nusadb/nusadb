@@ -337,6 +337,15 @@ async fn multiple_databases_create_isolate_and_drop_over_the_wire() {
         scalar(&mut def, "SELECT current_database()").await,
         "nusadb"
     );
+    // Every `*_catalog` column of `information_schema` holds the database too.
+    for sql in [
+        "SELECT DISTINCT table_catalog FROM information_schema.tables",
+        "SELECT DISTINCT table_catalog FROM information_schema.columns",
+        "SELECT DISTINCT udt_catalog FROM information_schema.columns",
+        "SELECT DISTINCT catalog_name FROM information_schema.schemata",
+    ] {
+        assert_eq!(scalar(&mut shop, sql).await, "shop", "{sql}");
+    }
 
     // Connecting to a database that does not exist is refused at startup (3D000).
     assert_eq!(connect(addr, "ghost").await.unwrap_err(), "3D000");

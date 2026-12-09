@@ -201,6 +201,7 @@ mod unique_index;
 // would otherwise hold their whole input.
 mod spill;
 // Pull-based streaming for the linear pipeline.
+mod info_columns;
 mod stream;
 mod system_catalogs;
 use agg::*;
