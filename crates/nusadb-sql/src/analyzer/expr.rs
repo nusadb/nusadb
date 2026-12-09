@@ -1389,6 +1389,12 @@ pub(super) fn analyze_scalar_function(
     use ColumnType::{Int, Text};
     use ast::ScalarFunc as F;
     use nusadb_core::engine::GeomKind;
+    if matches!(func, F::TsRank | F::TsRankCd)
+        && let Some(typed) =
+            analyze_weighted_rank(func, args, scope, catalog, aggregates.as_deref_mut())?
+    {
+        return Ok(typed);
+    }
     // GROUPING(key, ...) — super-aggregate indicator. Its arguments must be GROUP BY key
     // expressions, but the grouping sets are not in scope here; so we only type-check the arguments
     // against the source scope (they reference source columns, not aggregates) and carry them through
@@ -2314,6 +2320,65 @@ pub(super) fn analyze_scalar_function(
         // the result would not meet an integer or numeric operand the way a `REAL` column does.
         ty: super::expr_type(result),
     })
+}
+
+/// Analyze `ts_rank` / `ts_rank_cd` called with a weights array first: `(weights, tsvector,
+/// tsquery [, normalization])`. `None` for the call without one (its second argument is not a
+/// document), which the signature table analyzes.
+fn analyze_weighted_rank(
+    func: ast::ScalarFunc,
+    args: &[ast::Expr],
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+    mut aggregates: Option<&mut Vec<AggregateCall>>,
+) -> Result<Option<TypedExpr>, Error> {
+    use nusadb_core::engine::ArrayElem;
+    let weighted = match args {
+        [_, _, _, _] => true,
+        [_, document, _] => {
+            analyze_expr_agg(document, scope, catalog, None, None)?.ty == ColumnType::Tsvector
+        },
+        _ => false,
+    };
+    if !weighted {
+        return Ok(None);
+    }
+    let name = func.name();
+    let expected = [
+        ColumnType::Array(ArrayElem::Float),
+        ColumnType::Tsvector,
+        ColumnType::Tsquery,
+        ColumnType::Int,
+    ];
+    let mut typed_args = Vec::with_capacity(args.len());
+    for (i, (arg, want)) in args.iter().zip(expected).enumerate() {
+        let typed = analyze_expr_agg(arg, scope, catalog, Some(want), aggregates.as_deref_mut())?;
+        let typed = coerce_text_literal_to(typed, want);
+        let fits = typed.ty == want
+            || is_null_literal(&typed)
+            || (i == 0
+                && matches!(
+                    typed.ty,
+                    ColumnType::Array(ArrayElem::Int | ArrayElem::Numeric)
+                ))
+            || (i == 1 && typed.ty == ColumnType::Text)
+            || (i == 2 && typed.ty == ColumnType::Text);
+        if !fits {
+            return Err(Error::TypeMismatch {
+                context: format!("{name}() argument {}", i + 1),
+                expected: want,
+                found: typed.ty,
+            });
+        }
+        typed_args.push(typed);
+    }
+    Ok(Some(TypedExpr {
+        kind: TypedExprKind::ScalarFunction {
+            func,
+            args: typed_args,
+        },
+        ty: super::expr_type(ColumnType::Real),
+    }))
 }
 
 /// Analyze `TO_JSON(value)` / `JSON_BUILD_OBJECT(k1, v1, ...)` / `JSON_BUILD_ARRAY(v1, ...)`.

@@ -1510,6 +1510,27 @@ fn eval_scalar_function(
                 Int(m),
             ],
         ) => real_value(crate::fts::ts_rank_cd(v, q, *m as i32)?),
+        // The forms with a `{D, C, B, A}` weights array first.
+        (
+            F::TsRank | F::TsRankCd,
+            [
+                ast::Value::Array(weights),
+                ast::Value::Tsvector(v) | Text(v),
+                ast::Value::Tsquery(q) | Text(q),
+                rest @ ..,
+            ],
+        ) if rest.len() <= 1 => {
+            let weights = crate::fts::weights_from(&rank_weights(weights)?)?;
+            let method = match rest {
+                [Int(m)] => *m as i32,
+                _ => 0,
+            };
+            real_value(if func == F::TsRank {
+                crate::fts::ts_rank_weighted(&weights, v, q, method)?
+            } else {
+                crate::fts::ts_rank_cd_weighted(&weights, v, q, method)?
+            })
+        },
         // NUMNODE(tsquery) → node count; STRIP(tsvector) → lexemes only; SETWEIGHT(tsvector, weight)
         // → every position reweighted. A text operand is accepted too (parsed as the target type).
         (F::Numnode, [ast::Value::Tsquery(q) | Text(q)]) => Int(i64::from(crate::fts::numnode(q)?)),
@@ -8706,6 +8727,27 @@ fn to_i64(v: &ast::Value) -> Result<i64, Error> {
             "integer arithmetic on a non-integer value: {other:?}"
         ))),
     }
+}
+
+/// The elements of a `ts_rank` weights array as numbers, `None` for a `NULL` element.
+fn rank_weights(array: &[ast::Value]) -> Result<Vec<Option<f64>>, Error> {
+    array
+        .iter()
+        .map(|value| match value {
+            ast::Value::Null => Ok(None),
+            ast::Value::Float(f) => Ok(Some(*f)),
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a weight is a small number read as a real"
+            )]
+            ast::Value::Int(i) => Ok(Some(*i as f64)),
+            ast::Value::Numeric(d) => Ok(Some(d.to_f64())),
+            _ => Err(Error::Coded {
+                message: "the weights of ts_rank must be numbers".to_owned(),
+                sqlstate: "42804",
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]

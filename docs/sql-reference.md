@@ -2199,7 +2199,16 @@ mirror the word positions (`phraseto_tsquery('the cat and the rat')` is `'cat' <
 is position-accurate: `to_tsvector('a b c') @@ 'a <2> c'` holds, `'a <-> c'` does not, and a
 `strip()`-ed vector never matches a phrase. Ranking: `ts_rank`, `ts_rank_cd`, each a `REAL` that
 compares and computes with integers and numerics like any `REAL` (`ts_rank(v, q) > 0`,
-`ORDER BY ts_rank(v, q) * 2`).
+`ORDER BY ts_rank(v, q) * 2`). Both take `([weights,] vector, query [, normalization])`: `weights`
+is an array `{D, C, B, A}` of the weight of each class (default `{0.1, 0.2, 0.4, 1.0}`; a negative
+element keeps its class's default, fewer than four elements is `2202E`, a `NULL` among them
+`22004`, a weight above 1 `22023`), and `normalization` is the bit mask that divides the rank by
+the document's length (1: log of the length plus one, 2: the length), by the mean distance between
+covers (4, `ts_rank_cd` only), by the number of unique words (8) or by the base-2 log of that
+number plus one (16), and 32 maps the rank to `rank / (rank + 1)`. For a query with `!`, the
+words the query excludes count for nothing: `ts_rank` ranks the document by the query's other
+words, and `ts_rank_cd` counts only the stretches of the document that hold the wanted words and
+none of the excluded ones.
 `setweight(vector, 'A')` marks lexemes, `strip(vector)` drops positions. Other configurations
 and prefix matching are refused with a clear error rather than approximated.
 For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` fuses two rankings.

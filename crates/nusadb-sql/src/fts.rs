@@ -2098,16 +2098,49 @@ pub fn ts_match(tsvector: &str, tsquery: &str) -> Result<bool, Error> {
 // same `f64` intermediates the reference engine's C uses) to keep the result bit-for-bit comparable; the caller
 // renders it as the shortest float4 decimal, matching the reference engine's output.
 
-/// The default term weight for a weight class (`D`/`C`/`B`/`A`, numbered 0..=3), in the reference engine's order
-/// `{D:0.1, C:0.2, B:0.4, A:1.0}`. Used unless an explicit `{D,C,B,A}` array is given — that
-/// four-argument overload is a follow-up.
-const fn default_weight(class: u8) -> f32 {
-    match class {
-        3 => 1.0,
-        2 => 0.4,
-        1 => 0.2,
-        _ => 0.1,
+/// The weight of each weight class (`D`/`C`/`B`/`A`, numbered 0..=3).
+pub type Weights = [f32; 4];
+
+/// The weights used unless a `{D, C, B, A}` array is given: `{0.1, 0.2, 0.4, 1.0}`.
+pub const DEFAULT_WEIGHTS: Weights = [0.1, 0.2, 0.4, 1.0];
+
+/// The weight of `class` (0..=3) in `weights`.
+fn class_weight(weights: &Weights, class: u8) -> f32 {
+    weights.get(usize::from(class)).copied().unwrap_or(0.0)
+}
+
+/// The weights a `{D, C, B, A}` array gives: its first four elements, a negative one standing for
+/// the default weight of its class.
+///
+/// # Errors
+/// `2202E` for an array of fewer than four elements, `22004` for a `NULL` among the four, and
+/// `22023` for a weight above 1.
+pub fn weights_from(array: &[Option<f64>]) -> Result<Weights, Error> {
+    let coded = |message: &str, sqlstate: &'static str| Error::Coded {
+        message: message.to_owned(),
+        sqlstate,
+    };
+    if array.len() < 4 {
+        return Err(coded("array of weight is too short", "2202E"));
     }
+    let mut weights = DEFAULT_WEIGHTS;
+    for (slot, value) in weights.iter_mut().zip(array) {
+        let Some(value) = *value else {
+            return Err(coded("array of weight must not contain nulls", "22004"));
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a weight is a real (float4), as the array holds it"
+        )]
+        let value = value as f32;
+        if value >= 0.0 {
+            *slot = value;
+        }
+        if *slot > 1.0 {
+            return Err(coded("weight out of range", "22023"));
+        }
+    }
+    Ok(weights)
 }
 
 /// Map a `tsvector` weight letter to its class number (0..=3), defaulting to `D` (0).
@@ -2297,7 +2330,7 @@ fn collect_operands(q: &TsQuery, out: &mut std::collections::BTreeSet<String>) {
     clippy::cast_precision_loss,
     reason = "positions and operand counts are small; the float4 score is defined in these widths"
 )]
-fn calc_rank_or(map: &DocMap<'_>, operands: &[String]) -> f32 {
+fn calc_rank_or(map: &DocMap<'_>, operands: &[String], weights: &Weights) -> f32 {
     let mut res: f32 = 0.0;
     for op in operands {
         let posvec: &[WordPos] = match map.get(op.as_str()).copied() {
@@ -2309,7 +2342,7 @@ fn calc_rank_or(map: &DocMap<'_>, operands: &[String]) -> f32 {
         let mut wjm: f32 = -1.0;
         let mut jm: usize = 0;
         for (j, wp) in posvec.iter().enumerate() {
-            let w = default_weight(wp.weight);
+            let w = class_weight(weights, wp.weight);
             let idx = (j + 1) as f32;
             resj += w / (idx * idx);
             if w > wjm {
@@ -2340,9 +2373,9 @@ fn calc_rank_or(map: &DocMap<'_>, operands: &[String]) -> f32 {
     reason = "the fused multiply-add would change the double rounding versus the reference engine's separate \
               multiply and subtract, breaking float4 parity"
 )]
-fn calc_rank_and(map: &DocMap<'_>, operands: &[String]) -> f32 {
+fn calc_rank_and(map: &DocMap<'_>, operands: &[String], weights: &Weights) -> f32 {
     if operands.len() < 2 {
-        return calc_rank_or(map, operands);
+        return calc_rank_or(map, operands, weights);
     }
     let slots: Vec<Option<(&[WordPos], bool)>> = operands
         .iter()
@@ -2365,8 +2398,8 @@ fn calc_rank_and(map: &DocMap<'_>, operands: &[String]) -> f32 {
                         if dist == 0 {
                             dist = MAXENTRYPOS;
                         }
-                        let arg: f32 = default_weight(wl.weight)
-                            * default_weight(wp.weight)
+                        let arg: f32 = class_weight(weights, wl.weight)
+                            * class_weight(weights, wp.weight)
                             * word_distance(dist);
                         let curw: f32 = f64::from(arg).sqrt() as f32;
                         res = if res < 0.0 {
@@ -2389,7 +2422,7 @@ fn calc_rank_and(map: &DocMap<'_>, operands: &[String]) -> f32 {
     clippy::cast_possible_wrap,
     reason = "word/lexeme counts are small; the float4 score is defined in these widths"
 )]
-fn calc_rank(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
+fn calc_rank(entries: &[TsvEntry], query: &TsQuery, method: i32, weights: &Weights) -> f32 {
     if entries.is_empty() {
         return 0.0;
     }
@@ -2401,9 +2434,9 @@ fn calc_rank(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
     let operands: Vec<String> = ops.into_iter().collect();
     let map = build_map(entries);
     let mut res = if matches!(query, TsQuery::And(..) | TsQuery::Phrase(..)) {
-        calc_rank_and(&map, &operands)
+        calc_rank_and(&map, &operands, weights)
     } else {
-        calc_rank_or(&map, &operands)
+        calc_rank_or(&map, &operands, weights)
     };
     if res < 0.0 {
         res = 1e-20_f32;
@@ -2437,12 +2470,25 @@ fn calc_rank(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
 /// A `42601`-coded [`Error::Coded`] for a malformed `tsvector`/`tsquery`, or [`Error::Unsupported`]
 /// for an unimplemented `tsquery` weight form.
 pub fn ts_rank(tsvector: &str, tsquery: &str, method: i32) -> Result<f32, Error> {
+    ts_rank_weighted(&DEFAULT_WEIGHTS, tsvector, tsquery, method)
+}
+
+/// [`ts_rank`] with the weight of each weight class given (see [`weights_from`]).
+///
+/// # Errors
+/// As [`ts_rank`].
+pub fn ts_rank_weighted(
+    weights: &Weights,
+    tsvector: &str,
+    tsquery: &str,
+    method: i32,
+) -> Result<f32, Error> {
     if tsquery.trim().is_empty() {
         return Ok(0.0);
     }
     let entries = parse_tsvector_entries(tsvector)?;
     let query = parse_tsquery_ast(tsquery)?;
-    Ok(calc_rank(&entries, &query.query, method))
+    Ok(calc_rank(&entries, &query.query, method, weights))
 }
 
 /// One matched occurrence in the document representation used by cover-density ranking.
@@ -2480,13 +2526,13 @@ fn get_docrep(map: &DocMap<'_>, operands: &[String]) -> Vec<DocRep> {
 }
 
 /// Whether the query is satisfied by the operand occurrences seen so far in a candidate cover.
-/// `!` is treated as satisfied (the reference engine does not evaluate negation when scanning
-/// for covers); a phrase operator checks the real positions, so a cover only forms where the
-/// words actually sit at the phrase distance — `ts_rank_cd('a x b', 'a <-> b')` is 0.
+/// `!x` holds while no occurrence of `x` has been seen, so a cover never takes in a word the
+/// query excludes; a phrase operator checks the real positions, so a cover only forms where the
+/// words actually sit at the phrase distance: `ts_rank_cd('a x b', 'a <-> b')` is 0.
 fn cover_eval(q: &TsQuery, present: &std::collections::HashMap<&str, Vec<WordPos>>) -> bool {
     match q {
         TsQuery::Lexeme(l) => present.contains_key(l.as_str()),
-        TsQuery::Not(_) => true,
+        TsQuery::Not(inner) => !cover_eval(inner, present),
         TsQuery::And(operands) => operands.iter().all(|side| cover_eval(side, present)),
         TsQuery::Or(operands) => operands.iter().any(|side| cover_eval(side, present)),
         TsQuery::Phrase(..) => {
@@ -2574,14 +2620,15 @@ fn next_cover(doc: &[DocRep], operands: &[String], query: &TsQuery, ext: &mut Ex
 }
 
 /// The `ts_rank_cd` cover-density score: sum over minimal covers of `coverlen / sum(1/weight)`
-/// discounted by the noise in the cover, optionally normalized. `log`-based bits use natural log,
+/// discounted by the noise in the cover, optionally normalized. Bit 1 divides by the natural log of
+/// the length plus one and bit 16 by the base-2 log of the count of unique words plus one,
 /// matching the reference engine's `ts_rank_cd`.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_wrap,
     reason = "cover lengths, positions, and word counts are small; the score is defined in these widths"
 )]
-fn calc_rank_cd(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
+fn calc_rank_cd(entries: &[TsvEntry], query: &TsQuery, method: i32, weights: &Weights) -> f32 {
     if entries.is_empty() {
         return 0.0;
     }
@@ -2611,7 +2658,7 @@ fn calc_rank_cd(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
         let mut invsum: f64 = 0.0;
         for k in ext.begin..=ext.end {
             if let Some(d) = doc.get(k) {
-                invsum += 1.0 / f64::from(default_weight(d.weight));
+                invsum += 1.0 / f64::from(class_weight(weights, d.weight));
             }
         }
         let coverlen = (ext.end - ext.begin + 1) as f64;
@@ -2645,7 +2692,7 @@ fn calc_rank_cd(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
         wdoc /= f64::from(size);
     }
     if method & 0x10 != 0 && size > 0 {
-        wdoc /= f64::from(size + 1).ln();
+        wdoc /= f64::from(size + 1).ln() / std::f64::consts::LN_2;
     }
     if method & 0x20 != 0 {
         wdoc /= wdoc + 1.0;
@@ -2660,12 +2707,25 @@ fn calc_rank_cd(entries: &[TsvEntry], query: &TsQuery, method: i32) -> f32 {
 /// A `42601`-coded [`Error::Coded`] for a malformed `tsvector`/`tsquery`, or [`Error::Unsupported`]
 /// for an unimplemented `tsquery` weight form.
 pub fn ts_rank_cd(tsvector: &str, tsquery: &str, method: i32) -> Result<f32, Error> {
+    ts_rank_cd_weighted(&DEFAULT_WEIGHTS, tsvector, tsquery, method)
+}
+
+/// [`ts_rank_cd`] with the weight of each weight class given (see [`weights_from`]).
+///
+/// # Errors
+/// As [`ts_rank_cd`].
+pub fn ts_rank_cd_weighted(
+    weights: &Weights,
+    tsvector: &str,
+    tsquery: &str,
+    method: i32,
+) -> Result<f32, Error> {
     if tsquery.trim().is_empty() {
         return Ok(0.0);
     }
     let entries = parse_tsvector_entries(tsvector)?;
     let query = parse_tsquery_ast(tsquery)?;
-    Ok(calc_rank_cd(&entries, &query.query, method))
+    Ok(calc_rank_cd(&entries, &query.query, method, weights))
 }
 
 #[cfg(test)]
@@ -3166,6 +3226,53 @@ mod tests {
             format!("{:?}", ts_rank_cd(&apart, "a <-> b", 0).unwrap()),
             "0.0"
         );
+    }
+
+    #[test]
+    fn a_cover_never_takes_in_a_word_the_query_excludes() {
+        let rank_cd = |text: &str, query: &str, method: i32| {
+            let doc = to_tsvector("simple", text).unwrap();
+            format!("{:?}", ts_rank_cd(&doc, query, method).unwrap())
+        };
+        // A document holding the excluded word forms no cover for `!word` alone.
+        assert_eq!(rank_cd("kopi teh susu", "!teh", 0), "0.0");
+        assert_eq!(rank_cd("kopi kopi kopi teh", "!kopi", 0), "0.0");
+        // `c & !d`: the second `c` comes after a `d`, so only the first one is a cover.
+        assert_eq!(rank_cd("a b c d e f g h a b c", "c & !d", 0), "0.1");
+        assert_eq!(rank_cd("a b c d e f g h a b c", "a <-> b & !c", 0), "0.1");
+        assert_eq!(rank_cd("biji kopi", "kopi & !teh", 0), "0.1");
+        // Bit 16 divides by the base-2 log of the count of unique words plus one.
+        assert_eq!(rank_cd("biji kopi", "kopi", 16), "0.06309298");
+    }
+
+    #[test]
+    fn a_weights_array_sets_each_classs_weight() {
+        let doc = to_tsvector("simple", "biji kopi").unwrap();
+        let ones = weights_from(&[Some(1.0); 4]).unwrap();
+        assert_eq!(
+            format!("{:?}", ts_rank_weighted(&ones, &doc, "kopi", 0).unwrap()),
+            "0.6079271"
+        );
+        assert_eq!(
+            format!("{:?}", ts_rank_cd_weighted(&ones, &doc, "kopi", 0).unwrap()),
+            "1.0"
+        );
+        // A negative weight stands for its class's default; a fifth element is ignored.
+        let defaults = weights_from(&[Some(-1.0), Some(-1.0), Some(-1.0), Some(-1.0), Some(5.0)]);
+        assert_eq!(
+            defaults.unwrap().map(f32::to_bits),
+            DEFAULT_WEIGHTS.map(f32::to_bits)
+        );
+        for (array, code) in [
+            (vec![Some(0.1); 3], "2202E"),
+            (vec![Some(0.1), None, Some(0.1), Some(0.1)], "22004"),
+            (vec![Some(0.1), Some(0.1), Some(0.1), Some(1.5)], "22023"),
+        ] {
+            let Err(Error::Coded { sqlstate, .. }) = weights_from(&array) else {
+                panic!("{array:?} should be refused");
+            };
+            assert_eq!(sqlstate, code);
+        }
     }
 
     #[test]

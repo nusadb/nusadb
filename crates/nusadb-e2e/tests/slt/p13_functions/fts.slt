@@ -533,3 +533,31 @@ query I
 SELECT '[1,5]'::int4range && '[3,9]'::int4range
 ----
 1
+
+# A weights array {D, C, B, A} first sets each class's weight; a negative one keeps its default.
+query T
+SELECT ts_rank('{1, 1, 1, 1}', to_tsvector('simple', 'biji kopi'), to_tsquery('simple', 'kopi'))::text
+----
+0.6079271
+
+query R
+SELECT ts_rank_cd(ARRAY[0.1, 0.2, 0.4, 0.5], setweight(to_tsvector('simple', 'a b'), 'A'), to_tsquery('simple', 'a & b'), 4)
+----
+0.500
+
+query T
+SELECT ts_rank('{-1, -1, -1, -1}', to_tsvector('simple', 'biji kopi'), to_tsquery('simple', 'kopi'), 1)::text
+----
+0.03835593
+
+statement error array of weight is too short
+SELECT ts_rank('{1, 1, 1}', to_tsvector('simple', 'a'), to_tsquery('simple', 'a'))
+
+statement error weight out of range
+SELECT ts_rank_cd('{1, 1, 1, 2}', to_tsvector('simple', 'a'), to_tsquery('simple', 'a'))
+
+# A cover never takes in a word the query excludes.
+query RR
+SELECT ts_rank_cd(to_tsvector('simple', 'kopi teh susu'), to_tsquery('simple', '!teh')), ts_rank_cd(to_tsvector('simple', 'a b c d e f g h a b c'), to_tsquery('simple', 'c & !d'))
+----
+0.000 0.100
