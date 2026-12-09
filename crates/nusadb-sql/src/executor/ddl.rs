@@ -3458,6 +3458,15 @@ pub(super) fn run_create_index(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    // An index the statement names none for is named after its table and key now.
+    let named;
+    let plan = match &plan.name_parts {
+        Some(parts) => {
+            named = with_generated_name(plan, parts, engine, txn)?;
+            &named
+        },
+        None => plan,
+    };
     // A `USING hnsw` vector index is recorded in the SQL-layer vector-index catalog rather
     // than created as an engine B-tree index; its graph is built on demand at query time.
     if let Some(spec) = &plan.vector {
@@ -3529,6 +3538,44 @@ pub(super) fn run_create_index(
         super::partition_index::created_on(&table, &plan.def, engine, txn)?;
     }
     Ok(ExecutionResult::IndexCreated)
+}
+
+/// `plan` with the name an index of its table over `parts` is given (see
+/// [`crate::parser::choose_index_name`]).
+fn with_generated_name(
+    plan: &CreateIndexPlan,
+    parts: &[String],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<CreateIndexPlan, Error> {
+    let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? else {
+        return Err(Error::Coded {
+            message: "the table of the index no longer exists".to_owned(),
+            sqlstate: "42P01",
+        });
+    };
+    let name = crate::parser::choose_index_name(&table.name, parts, |name| {
+        index_name_taken(engine, txn, &table.schema, name)
+    })?;
+    let mut plan = plan.clone();
+    plan.def.name.clone_from(&name);
+    if let Some(vector) = &mut plan.vector {
+        vector.name = name;
+    }
+    plan.name_parts = None;
+    Ok(plan)
+}
+
+/// Whether an index, a vector index, or a table, view or sequence of `schema` holds `name`.
+pub(super) fn index_name_taken(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<bool, Error> {
+    Ok(engine.lookup_index(name)?.is_some()
+        || super::vector_index_exists(engine, txn, name)?
+        || super::relation_named(engine, txn, schema, name)?.is_some())
 }
 
 /// Create the B-tree index `def` and fill it with the rows its table already holds.

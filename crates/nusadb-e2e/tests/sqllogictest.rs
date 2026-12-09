@@ -549,6 +549,11 @@ fn slt_p1_constraint_indexes() {
 }
 
 #[test]
+fn slt_p1_index_default_names() {
+    run_slt("tests/slt/p1_ddl/index_default_names.slt");
+}
+
+#[test]
 fn slt_p1_session_guc() {
     run_slt("tests/slt/p1_ddl/session_guc.slt");
 }

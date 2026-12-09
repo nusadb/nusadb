@@ -997,9 +997,9 @@ INSERT INTO ledger_1 (region) VALUES (1);   -- id 2, status 'open'
 An index created on a partitioned table is built on each of its partitions, at every level of
 sub-partitioning, and on every partition created (`PARTITION OF`) or attached (`ATTACH PARTITION`)
 later, so a query through the parent reads each partition through its own index. A partial index
-keeps its `WHERE` clause and an expression index its expressions. A partition's index is named
-after the partition and the key, `<partition>_<column>_idx` (`expr` for a key expression), with a
-number appended when that name is taken (`orders_q1_total_idx1`). An attached table that already
+keeps its `WHERE` clause and an expression index its expressions. A partition's index is named as
+an index of the partition created without a name is (see [Indexes](#indexes)), for example
+`orders_q1_total_idx`, with a number appended when that name is taken (`orders_q1_total_idx1`). An attached table that already
 has an equivalent index (same method, key, `WHERE` clause and `INCLUDE` columns) keeps it in place
 of a new one.
 
@@ -1306,7 +1306,8 @@ dropping several columns in one statement, `ADD CONSTRAINT ... NOT VALID`, `ALTE
 CREATE INDEX orders_customer ON orders (customer);
 CREATE INDEX orders_big      ON orders (customer) WHERE total > 1000;   -- partial
 CREATE INDEX orders_lower    ON customers ((lower(email)));             -- expression
-CREATE UNIQUE INDEX customers_email ON customers (email);   -- an index needs a name
+CREATE UNIQUE INDEX customers_email ON customers (email);
+CREATE INDEX ON orders (placed_at);                        -- named orders_placed_at_idx
 CREATE INDEX orders_desc     ON orders (total DESC);
 CREATE INDEX IF NOT EXISTS orders_total ON orders (total) INCLUDE (customer);
 CREATE INDEX orders_btree ON orders USING btree (customer);      -- btree is the default anyway
@@ -1314,6 +1315,15 @@ CREATE INDEX orders_nulls ON orders (total DESC NULLS FIRST);
 CREATE UNIQUE INDEX orders_ref ON orders (ref) NULLS NOT DISTINCT;  -- at most one NULL ref
 DROP INDEX IF EXISTS orders_desc;
 ```
+
+An index created without a name is named `<table>_<part>[_<part>...]_idx`, with one part for each
+key and `INCLUDE` column in order: a key column's name, the function's name for a key that calls a
+function (`lower` for `(lower(email))`), the column's name for a cast of a column (`(code::text)`),
+and `expr` for any other expression. A part that repeats in one index is numbered (`expr`, `expr1`).
+The table name and the parts are shortened to keep the name within 63 bytes. When an index, a table,
+a view or a sequence holds that name already, a number is appended to the suffix: `_idx1`, `_idx2`,
+and so on. Index names are shared by every schema, so an index of `s.orders` does not take the name
+an index of `public.orders` holds. `CREATE INDEX IF NOT EXISTS` needs a name (`42601` without one).
 
 `DROP INDEX` drops an index made with `CREATE INDEX`. The index a constraint holds goes only with
 the constraint: the index of a `PRIMARY KEY` or `UNIQUE` constraint, the one an `EXCLUDE`

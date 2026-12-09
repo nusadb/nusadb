@@ -1301,8 +1301,12 @@ pub enum ReferentialAction {
 /// names are required so the downstream catalog has a stable handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateIndex {
-    /// Index name (required).
+    /// Index name; empty when the statement names none ([`name_parts`](Self::name_parts) is then
+    /// set).
     pub name: String,
+    /// The parts of the name the index is given when the statement names none: one per key and
+    /// `INCLUDE` column, numbered where they repeat. `None` when a name was given.
+    pub name_parts: Option<Vec<String>>,
     /// Explicit schema qualifier of the target table: `Some(schema)` for `CREATE INDEX … ON
     /// schema.t`, `None` when unqualified (resolved through the search path).
     pub table_schema: Option<String>,

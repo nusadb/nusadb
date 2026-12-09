@@ -607,6 +607,9 @@ pub struct CreateIndexPlan {
     pub vector: Option<VectorIndexSpec>,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// The parts of the name the index is given when the statement names none (`def.name` and the
+    /// vector index's name are then empty and chosen when it is created); `None` when named.
+    pub name_parts: Option<Vec<String>>,
 }
 
 /// A resolved `CREATE INDEX ... USING hnsw (col)` vector index.

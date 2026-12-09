@@ -1,0 +1,120 @@
+# CREATE INDEX without a name names the index after its table and key: one part per key and
+# INCLUDE column (a column's name, a function's name for a function call, `expr` for any other
+# expression), numbered where parts repeat, and `_idx`, `_idx1`, ... until the name is free.
+
+statement ok
+CREATE TABLE ix (id INT, a INT, b TEXT, "Mixed" INT)
+
+statement ok
+CREATE INDEX ON ix (id)
+
+statement ok
+CREATE INDEX ON ix (id)
+
+statement ok
+CREATE UNIQUE INDEX ON ix (a, b)
+
+statement ok
+CREATE INDEX ON ix (id) INCLUDE (a, b)
+
+statement ok
+CREATE INDEX ON ix USING hash (b)
+
+statement ok
+CREATE INDEX ON ix (a DESC) WHERE a > 0
+
+query TI
+SELECT DISTINCT index_name, non_unique FROM information_schema.statistics WHERE table_name = 'ix' ORDER BY 1
+----
+ix_a_b_idx 0
+ix_a_idx 1
+ix_b_idx 1
+ix_id_a_b_idx 1
+ix_id_idx 1
+ix_id_idx1 1
+
+# A table holding the next name makes the index take the one after it.
+statement ok
+CREATE TABLE ix_id_idx2 (x INT)
+
+statement ok
+CREATE INDEX ON ix (id)
+
+statement ok
+DROP INDEX ix_id_idx3
+
+# Expression keys.
+statement ok
+CREATE INDEX ON ix (lower(b))
+
+statement ok
+CREATE INDEX ON ix (lower(b), upper(b), lower(b))
+
+statement ok
+CREATE INDEX ON ix ((a + 1))
+
+statement ok
+CREATE INDEX ON ix ((a + 1), (a - 1))
+
+statement ok
+CREATE INDEX ON ix ((b::TEXT))
+
+statement ok
+CREATE INDEX ON ix (("Mixed"))
+
+statement ok
+CREATE INDEX ON ix (coalesce(a, 0))
+
+statement ok
+DROP INDEX ix_lower_idx, ix_lower_upper_lower1_idx, ix_expr_idx, ix_expr_expr1_idx, ix_b_idx1, "ix_Mixed_idx", ix_coalesce_idx
+
+statement error syntax error
+CREATE INDEX IF NOT EXISTS ON ix (id)
+
+# The table name and the parts are shortened to keep the name within 63 bytes.
+statement ok
+CREATE TABLE a_long_table_name_that_goes_on_for_quite_a_while_longer_than_most (a_long_column_name_here INT, another_long_column INT)
+
+statement ok
+CREATE INDEX ON a_long_table_name_that_goes_on_for_quite_a_while_longer_than_most (a_long_column_name_here, another_long_column)
+
+statement ok
+CREATE INDEX ON a_long_table_name_that_goes_on_for_quite_a_while_longer_than_most (a_long_column_name_here, another_long_column)
+
+query T
+SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_name LIKE 'a_long%' ORDER BY 1
+----
+a_long_table_name_that_goes_o_a_long_column_name_here_anot_idx1
+a_long_table_name_that_goes_o_a_long_column_name_here_anoth_idx
+
+# A partitioned table's index and its partitions' indexes are named the same way.
+statement ok
+CREATE TABLE pt (k INT, v TEXT) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE INDEX ON pt (k)
+
+statement ok
+CREATE INDEX ON pt (lower(v)) INCLUDE (k)
+
+statement ok
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)
+
+query TT
+SELECT DISTINCT table_name, index_name FROM information_schema.statistics WHERE table_name LIKE 'pt%' ORDER BY 1, 2
+----
+pt pt_k_idx
+pt1 pt1_k_idx
+pt2 pt2_k_idx
+
+statement error cannot drop index "pt1_lower_k_idx"
+DROP INDEX pt1_lower_k_idx
+
+statement ok
+DROP INDEX pt_lower_k_idx
+
+statement error index not found
+DROP INDEX pt2_lower_k_idx

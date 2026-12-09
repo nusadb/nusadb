@@ -571,6 +571,7 @@ pub(super) fn analyze_create_index(
         },
         vector,
         if_not_exists: ci.if_not_exists,
+        name_parts: ci.name_parts,
     })
 }
 

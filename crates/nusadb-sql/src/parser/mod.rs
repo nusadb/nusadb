@@ -43,6 +43,7 @@ mod dml;
 mod exclusion;
 mod expr;
 mod fk_set_columns;
+mod index_name;
 mod query;
 mod script;
 mod select;
@@ -1593,6 +1594,41 @@ pub(crate) fn is_exclusion_spec(stored: &[u8]) -> bool {
 /// `parser::exclusion`).
 pub(crate) fn tag_exclusion_spec(spec: &str) -> String {
     exclusion::tag(spec)
+}
+
+/// The parts of the name of an index of `def`'s key and `INCLUDE` columns, numbered where they
+/// repeat (see `parser::index_name`): a column's name, or the part a key expression names.
+pub(crate) fn index_name_parts(def: &nusadb_core::IndexDef) -> Vec<String> {
+    let expressions = def.key_exprs.iter().map(|sql| {
+        let dialect = NusaParserDialect;
+        Parser::new(&dialect)
+            .with_recursion_limit(SQL_RECURSION_LIMIT)
+            .try_with_sql(sql)
+            .ok()
+            .and_then(|mut parser| parser.parse_expr().ok())
+            .and_then(|expr| index_name::expression_part(&expr))
+            .unwrap_or_else(|| "expr".to_owned())
+    });
+    index_name::distinct_parts(
+        def.columns
+            .iter()
+            .cloned()
+            .chain(expressions)
+            .chain(def.include.iter().cloned()),
+    )
+}
+
+/// The name an index of `table` over `parts` (see [`index_name_parts`]) is given: the first of
+/// `<table>_<parts>_idx`, `_idx1`, ... that `taken` says is free.
+///
+/// # Errors
+/// What `taken` returns.
+pub(crate) fn choose_index_name<E>(
+    table: &str,
+    parts: &[String],
+    taken: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<String, E> {
+    index_name::choose(table, parts, taken)
 }
 
 /// The predicate text a `CREATE INDEX` is cataloged with, carrying `NULLS NOT DISTINCT` behind a

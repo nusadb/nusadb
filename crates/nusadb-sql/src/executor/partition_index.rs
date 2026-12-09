@@ -25,9 +25,9 @@
 //!
 //! # Names
 //!
-//! A partition's index is named after the partition and the key, the way the reference engine
-//! names it: `<partition>_<column>[_<column>...]_idx`, with `expr` standing for each key
-//! expression, and a number appended (`_idx1`, `_idx2`, ...) when the name is taken.
+//! A partition's index is named as `CREATE INDEX` names an index of the partition it is given no
+//! name for: `<partition>_<part>[_<part>...]_idx`, one part per key and `INCLUDE` column, and a
+//! number appended (`_idx1`, `_idx2`, ...) when the name is taken (see `parser::index_name`).
 //!
 //! # Earlier releases
 //!
@@ -257,46 +257,18 @@ fn equivalent(a: &IndexDef, b: &IndexDef) -> bool {
         && a.include == b.include
 }
 
-/// The name a new index of `partition` copied from `def` takes: `<partition>_<key>_idx`, numbered
-/// when that is taken by an index, a vector index or a table of the partition's schema.
+/// The name a new index of `partition` copied from `def` takes: the name `CREATE INDEX` gives an
+/// index of the partition over the same key and `INCLUDE` columns when it names none.
 fn child_index_name(
     partition: &TableSchema,
     def: &IndexDef,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<String, Error> {
-    // One label per key part: the column's name, or `expr` for an expression; a repeated label is
-    // numbered so the parts stay apart.
-    let mut labels: Vec<String> = Vec::new();
-    let parts = def
-        .columns
-        .iter()
-        .map(String::as_str)
-        .chain(def.key_exprs.iter().map(|_| "expr"));
-    for part in parts {
-        let mut label = part.to_owned();
-        let mut n = 0;
-        while labels.contains(&label) {
-            n += 1;
-            label = format!("{part}{n}");
-        }
-        labels.push(label);
-    }
-    let base = format!("{}_{}_idx", partition.name, labels.join("_"));
-    let taken = |name: &str| -> Result<bool, Error> {
-        Ok(engine.lookup_index(name)?.is_some()
-            || super::vector_index_exists(engine, txn, name)?
-            || engine
-                .lookup_table_as_of_in(txn, &partition.schema, name)?
-                .is_some())
-    };
-    let mut name = base.clone();
-    let mut n = 0u32;
-    while taken(&name)? {
-        n += 1;
-        name = format!("{base}{n}");
-    }
-    Ok(name)
+    let parts = crate::parser::index_name_parts(def);
+    crate::parser::choose_index_name(&partition.name, &parts, |name| {
+        super::ddl::index_name_taken(engine, txn, &partition.schema, name)
+    })
 }
 
 /// Give `partition` its index for the index `parent` of the partitioned table it belongs to, and

@@ -1051,9 +1051,11 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
     } else {
         None
     };
-    let name = match ci.name {
-        Some(n) => object_name(&n)?,
-        None => return unsupported("CREATE INDEX without an index name"),
+    // Without a name the index is named after its table and key when it is created (see
+    // `parser::index_name`).
+    let (name, name_parts) = match ci.name {
+        Some(n) => (object_name(&n)?, None),
+        None => (String::new(), Some(generated_name_parts(&ci))),
     };
     let (table_schema, table) = table_ref_name(&ci.table_name)?;
     // Each key is either a plain column or an expression (functional index). If EVERY key is a
@@ -1087,6 +1089,7 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
     let include = ci.include.iter().map(fold_ident).collect();
     Ok(ast::CreateIndex {
         name,
+        name_parts,
         table_schema,
         table,
         columns,
@@ -1099,6 +1102,16 @@ pub(super) fn convert_create_index(ci: sql::CreateIndex) -> Result<ast::CreateIn
         nulls_not_distinct,
         if_not_exists: ci.if_not_exists,
     })
+}
+
+/// The parts of the name an index the statement names none for is given: one per key and
+/// `INCLUDE` column (see `parser::index_name`).
+fn generated_name_parts(ci: &sql::CreateIndex) -> Vec<String> {
+    let keys = ci.columns.iter().map(|key| match &key.column.expr {
+        sql::Expr::Identifier(ident) => fold_ident(ident),
+        expr => super::index_name::expression_part(expr).unwrap_or_else(|| "expr".to_owned()),
+    });
+    super::index_name::distinct_parts(keys.chain(ci.include.iter().map(fold_ident)))
 }
 
 /// Whether an index-key entry is a (non-column) expression — a functional/expression index key,
