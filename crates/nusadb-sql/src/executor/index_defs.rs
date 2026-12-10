@@ -5,9 +5,15 @@
 //! An index is always built ascending, and `USING gin`, `gist` and `spgist` back onto the B-tree,
 //! so the engine's index catalog keeps neither a key's `DESC` / `NULLS FIRST` / `NULLS LAST` nor
 //! those method names. `CREATE INDEX` records them in the SQL-layer catalog
-//! `nusadb_index_options`, one row per index that has any (`(name, def)`), naming the table and the
-//! key the index was made over. A row counts only while the index of its name is on that table
-//! over that key; `DROP INDEX` removes it, and a partition's index copies its parent index's.
+//! `nusadb_index_options`, one row per index that has any (`(name, def)`). Index names are unique
+//! in the engine's catalog and an index keeps its name through every operation that rebuilds it
+//! (`TRUNCATE`, `REINDEX`, a column type change), so the row is the index's for as long as it
+//! stands. Every statement that drops an index removes the row with it (`DROP INDEX`, also of the
+//! partitions' indexes it takes along, `DROP TABLE`, `DROP SCHEMA ... CASCADE`, `ALTER TABLE ...
+//! DROP COLUMN`, dropping a materialized view or an exclusion constraint), all in the dropping
+//! transaction. A partition's index copies its parent index's row, and an index made by
+//! `CREATE INDEX` replaces any row under its name. A constraint's index is always built ascending
+//! with the default method, so no row is read for one.
 //!
 //! # `nusadb_indexes`
 //!
@@ -35,10 +41,6 @@ const ITEM_SEP: char = '\u{1f}';
 /// What `CREATE INDEX` was given that the index catalog does not keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IndexOptions {
-    /// The table the index was made on.
-    table: u64,
-    /// Its key: column names or key expressions, in order.
-    keys: Vec<String>,
     /// The declared method, when the catalog's kind does not name it (`gin`, `gist`, `spgist`).
     method: Option<String>,
     /// Each key's order (`DESC`, `NULLS FIRST`, `DESC NULLS LAST`, ...), empty for the default.
@@ -49,9 +51,7 @@ impl IndexOptions {
     fn encode(&self) -> String {
         let join = |items: &[String]| items.join(&ITEM_SEP.to_string());
         format!(
-            "1{FIELD_SEP}{}{FIELD_SEP}{}{FIELD_SEP}{}{FIELD_SEP}{}",
-            self.table,
-            join(&self.keys),
+            "2{FIELD_SEP}{}{FIELD_SEP}{}",
             self.method.as_deref().unwrap_or(""),
             join(&self.orders)
         )
@@ -59,10 +59,9 @@ impl IndexOptions {
 
     fn decode(text: &str) -> Option<Self> {
         let mut fields = text.split(FIELD_SEP);
-        if fields.next()? != "1" {
+        if fields.next()? != "2" {
             return None;
         }
-        let table = fields.next()?.parse().ok()?;
         let split = |field: &str| -> Vec<String> {
             if field.is_empty() {
                 Vec::new()
@@ -70,35 +69,26 @@ impl IndexOptions {
                 field.split(ITEM_SEP).map(str::to_owned).collect()
             }
         };
-        let keys = split(fields.next()?);
         let method = Some(fields.next()?.to_owned()).filter(|m| !m.is_empty());
         let orders = split(fields.next()?);
-        Some(Self {
-            table,
-            keys,
-            method,
-            orders,
-        })
+        Some(Self { method, orders })
     }
 
-    /// Whether these options are `def`'s: made on its table over its key.
-    fn belong_to(&self, def: &IndexDef) -> bool {
-        self.table == def.table.0 && self.keys == key_of(def)
-    }
-}
-
-/// The key of `def`: its columns, or its key expressions.
-fn key_of(def: &IndexDef) -> Vec<String> {
-    if def.columns.is_empty() {
-        def.key_exprs.clone()
-    } else {
-        def.columns.clone()
+    /// Whether these options fit `def`: no orders or one per key, and a declared method only over
+    /// a B-tree.
+    fn fit(&self, def: &IndexDef) -> bool {
+        let keys = if def.columns.is_empty() {
+            def.key_exprs.len()
+        } else {
+            def.columns.len()
+        };
+        (self.orders.is_empty() || self.orders.len() == keys)
+            && (self.method.is_none() || def.kind == nusadb_core::IndexKind::BTree)
     }
 }
 
 /// Record what `CREATE INDEX` gave the index `def` beyond its catalog entry: the declared method
-/// when it is not the catalog's kind, and each key's order. An index with neither keeps no row, and
-/// a row left under its name by an earlier index goes.
+/// when it is not the catalog's kind, and each key's order. An index with neither keeps no row.
 ///
 /// # Errors
 /// Storage errors.
@@ -116,8 +106,6 @@ pub(super) fn record(
         return forget(engine, txn, &def.name);
     }
     let options = IndexOptions {
-        table: def.table.0,
-        keys: key_of(def),
         method,
         orders: orders.to_vec(),
     };
@@ -129,14 +117,61 @@ pub(super) fn record(
 /// # Errors
 /// Storage errors.
 pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
-    if engine.lookup_table_as_of(txn, OPTIONS_CATALOG)?.is_some() {
-        delete_view_def(engine, txn, OPTIONS_CATALOG, name)?;
+    forget_all(engine, txn, &[name])
+}
+
+/// Forget what was recorded for each of the indexes `names` (they were dropped), in one pass over
+/// the catalog.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn forget_all<S: AsRef<str>>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: &[S],
+) -> Result<(), Error> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let Some(cat) = engine.lookup_table_as_of(txn, OPTIONS_CATALOG)? else {
+        return Ok(());
+    };
+    let names: std::collections::HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
+    let mut gone = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let Some(ast::Value::Text(name)) = row::decode(&bytes, &OPTIONS_SCHEMA)?.first()
+            && names.contains(name.as_str())
+        {
+            gone.push(tid);
+        }
+    }
+    drop(scan);
+    for tid in gone {
+        engine.delete(txn, cat.id, tid)?;
     }
     Ok(())
 }
 
+/// Forget what was recorded for every index of `table` (it is being dropped).
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn forget_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: nusadb_core::TableId,
+) -> Result<(), Error> {
+    let names: Vec<String> = engine
+        .list_indexes_as_of(txn, table)?
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    forget_all(engine, txn, &names)
+}
+
 /// Give the partition index `child`, just built from the index `parent` of its partitioned table,
-/// what was recorded for `parent`.
+/// what was recorded for `parent` (or nothing, when nothing was).
 ///
 /// # Errors
 /// Storage errors.
@@ -146,19 +181,16 @@ pub(super) fn copy_to_partition(
     parent: &IndexDef,
     child: &IndexDef,
 ) -> Result<(), Error> {
-    let Some(options) = load_view_def(engine, txn, OPTIONS_CATALOG, &parent.name)?
+    let options = load_view_def(engine, txn, OPTIONS_CATALOG, &parent.name)?
         .as_deref()
         .and_then(IndexOptions::decode)
-        .filter(|o| o.belong_to(parent))
-    else {
-        return Ok(());
-    };
+        .filter(|o| o.fit(parent));
     record(
         engine,
         txn,
         child,
-        options.method.as_deref(),
-        &options.orders,
+        options.as_ref().and_then(|o| o.method.as_deref()),
+        options.as_ref().map_or(&[], |o| o.orders.as_slice()),
     )
 }
 
@@ -462,20 +494,29 @@ pub(super) fn rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, E
         if indexes.is_empty() {
             continue;
         }
-        let constraints: Vec<String> = engine
-            .list_constraints_as_of(txn, table.id)?
+        let keys = engine.list_constraints_as_of(txn, table.id)?;
+        let backing: std::collections::HashSet<nusadb_core::IndexId> =
+            keys.iter().filter_map(|c| c.index).collect();
+        let foreign_keys: Vec<String> = engine
+            .list_foreign_keys_as_of(txn, table.id)?
+            .into_iter()
+            .filter(|fk| fk.child_table == table.id)
+            .map(|fk| fk.name)
+            .collect();
+        let constraints: Vec<String> = keys
             .into_iter()
             .map(|c| c.name)
-            .chain(
-                engine
-                    .list_foreign_keys_as_of(txn, table.id)?
-                    .into_iter()
-                    .filter(|fk| fk.child_table == table.id)
-                    .map(|fk| fk.name),
-            )
+            .chain(foreign_keys.iter().cloned())
             .collect();
         for def in indexes {
-            let own = options.get(&def.name).filter(|o| o.belong_to(&def));
+            // A constraint's index is built ascending with the default method.
+            let backs_constraint = foreign_keys.contains(&def.name)
+                || engine
+                    .lookup_index(&def.name)?
+                    .is_some_and(|id| backing.contains(&id));
+            let own = options
+                .get(&def.name)
+                .filter(|o| !backs_constraint && o.fit(&def));
             let method = own
                 .and_then(|o| o.method.clone())
                 .unwrap_or_else(|| method_name(def.kind).to_owned());
@@ -538,10 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn stored_options_read_back_and_belong_to_their_index_only() {
+    fn stored_options_read_back_and_fit_their_index_only() {
         let options = IndexOptions {
-            table: 7,
-            keys: vec!["a".to_owned(), "lower(b)".to_owned()],
             method: Some("gin".to_owned()),
             orders: vec![String::new(), "DESC".to_owned()],
         };
@@ -559,13 +598,29 @@ mod tests {
             kind: nusadb_core::IndexKind::BTree,
             unique: false,
         };
-        assert!(options.belong_to(&def));
-        def.table = nusadb_core::TableId(8);
-        assert!(!options.belong_to(&def));
-        def.table = nusadb_core::TableId(7);
+        assert!(options.fit(&def));
+        def.kind = nusadb_core::IndexKind::Hash;
+        assert!(!options.fit(&def));
+        def.kind = nusadb_core::IndexKind::BTree;
         def.key_exprs.pop();
-        assert!(!options.belong_to(&def));
-        assert_eq!(IndexOptions::decode("2\t7\ta\t\t"), None);
+        assert!(!options.fit(&def));
+        let no_orders = IndexOptions {
+            method: Some("gin".to_owned()),
+            orders: Vec::new(),
+        };
+        assert!(no_orders.fit(&def));
+        def.key_exprs.clear();
+        def.columns = vec!["a".to_owned(), "b".to_owned()];
+        assert!(options.fit(&def));
+        // A row of another shape is not read.
+        assert_eq!(IndexOptions::decode("1\t7\ta\t\t"), None);
+        assert_eq!(
+            IndexOptions::decode("2\t\t"),
+            Some(IndexOptions {
+                method: None,
+                orders: Vec::new()
+            })
+        );
     }
 
     #[test]

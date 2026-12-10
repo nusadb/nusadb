@@ -150,3 +150,222 @@ async fn only_a_superuser_reads_the_index_catalog() {
         ["CREATE INDEX mine_a ON public.mine USING btree (a DESC)"]
     );
 }
+
+/// The names `nusadb_index_options` holds a row for, sorted.
+async fn recorded(conn: &mut Conn) -> Vec<String> {
+    lines(conn, "SELECT name FROM nusadb_index_options ORDER BY 1").await
+}
+
+#[tokio::test]
+async fn every_drop_takes_the_key_order_of_the_indexes_it_drops() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    let all = [
+        "ix_desc",
+        "ix_expr",
+        "ix_gin",
+        "ix_pt",
+        "pt1_k_idx",
+        "pt2_k_idx",
+    ];
+    assert_eq!(recorded(root).await, all);
+    // The partitioned table's index takes its partitions' indexes and their rows with it.
+    ok(root, "DROP INDEX ix_pt").await;
+    assert_eq!(recorded(root).await, ["ix_desc", "ix_expr", "ix_gin"]);
+    ok(root, "CREATE INDEX ix_pt ON pt (k DESC)").await;
+    assert_eq!(recorded(root).await, all);
+    // A partition dropped on its own takes its index's row.
+    ok(root, "DROP TABLE pt2").await;
+    assert_eq!(
+        recorded(root).await,
+        ["ix_desc", "ix_expr", "ix_gin", "ix_pt", "pt1_k_idx"]
+    );
+    // A detached partition keeps its index and its order; dropping the partitioned table takes
+    // the rest.
+    ok(root, "ALTER TABLE pt DETACH PARTITION pt1").await;
+    ok(root, "DROP TABLE pt").await;
+    assert_eq!(
+        recorded(root).await,
+        ["ix_desc", "ix_expr", "ix_gin", "pt1_k_idx"]
+    );
+    assert_eq!(
+        lines(
+            root,
+            "SELECT definition FROM nusadb_indexes WHERE \"table\" = 'pt1'"
+        )
+        .await,
+        ["CREATE INDEX pt1_k_idx ON public.pt1 USING btree (k DESC)"]
+    );
+    ok(root, "DROP TABLE pt1").await;
+    // A dropped column takes the indexes over it.
+    ok(root, "ALTER TABLE app.orders DROP COLUMN amount").await;
+    assert_eq!(recorded(root).await, ["ix_expr", "ix_gin"]);
+    // A dropped schema takes its tables' indexes.
+    ok(root, "DROP SCHEMA app CASCADE").await;
+    assert!(recorded(root).await.is_empty());
+    // So does a dropped materialized view.
+    ok(root, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM items").await;
+    ok(root, "CREATE INDEX ix_mv ON mv (id DESC)").await;
+    assert_eq!(recorded(root).await, ["ix_mv"]);
+    ok(root, "DROP MATERIALIZED VIEW mv").await;
+    assert!(recorded(root).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_rolled_back_drop_keeps_the_key_order() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    let before = lines(root, ROWS).await;
+    for drop in [
+        "DROP INDEX ix_pt",
+        "DROP TABLE pt",
+        "DROP TABLE pt1",
+        "DROP SCHEMA app CASCADE",
+        "ALTER TABLE app.orders DROP COLUMN amount",
+        "ALTER TABLE pt DETACH PARTITION pt1",
+    ] {
+        ok(root, "BEGIN").await;
+        ok(root, drop).await;
+        ok(root, "ROLLBACK").await;
+        assert_eq!(
+            lines(root, ROWS).await,
+            before,
+            "after a rolled back `{drop}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_index_kept_through_a_rebuild_or_rename_keeps_its_key_order() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT, b INT)").await;
+    ok(root, "CREATE INDEX ix_a ON t (a DESC)").await;
+    ok(root, "CREATE INDEX ix_b ON t (b NULLS FIRST)").await;
+    ok(root, "TRUNCATE t").await;
+    ok(root, "ALTER TABLE t ALTER COLUMN b TYPE BIGINT").await;
+    ok(root, "ALTER TABLE t RENAME COLUMN a TO aa").await;
+    ok(root, "ALTER TABLE t RENAME TO t2").await;
+    ok(root, "REINDEX TABLE t2").await;
+    assert_eq!(
+        lines(root, "SELECT definition FROM nusadb_indexes ORDER BY name").await,
+        [
+            "CREATE INDEX ix_a ON public.t2 USING btree (aa DESC)",
+            "CREATE INDEX ix_b ON public.t2 USING btree (b NULLS FIRST)",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_row_under_a_new_indexs_name_is_not_its_key_order() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE t (a INT, b INT)").await;
+    ok(root, "CREATE INDEX ix_seed ON t (b DESC)").await;
+    // Rows under names no index holds, as no statement leaves them.
+    for name in ["ix", "t_pkey", "t_b_key", "p_ix"] {
+        ok(
+            root,
+            &format!(
+                "INSERT INTO nusadb_index_options VALUES ('{name}', '2' || chr(9) || chr(9) || 'DESC')"
+            ),
+        )
+        .await;
+    }
+    // An index made by CREATE INDEX replaces it, a constraint's index never reads it, and a
+    // partition's index made from an index with no order replaces it too.
+    ok(root, "CREATE INDEX ix ON t (a)").await;
+    ok(root, "ALTER TABLE t ADD PRIMARY KEY (a)").await;
+    ok(root, "ALTER TABLE t ADD CONSTRAINT t_b_key UNIQUE (b)").await;
+    ok(root, "CREATE TABLE p (k INT) PARTITION BY LIST (k)").await;
+    ok(root, "CREATE TABLE p_ix PARTITION OF p FOR VALUES IN (1)").await;
+    ok(root, "CREATE INDEX ix_p ON p (k)").await;
+    assert_eq!(
+        lines(
+            root,
+            "SELECT name, definition FROM nusadb_indexes ORDER BY name"
+        )
+        .await,
+        [
+            "ix|CREATE INDEX ix ON public.t USING btree (a)",
+            "ix_p|CREATE INDEX ix_p ON public.p USING btree (k)",
+            "ix_seed|CREATE INDEX ix_seed ON public.t USING btree (b DESC)",
+            "p_ix_k_idx|CREATE INDEX p_ix_k_idx ON public.p_ix USING btree (k)",
+            "t_b_key|CREATE UNIQUE INDEX t_b_key ON public.t USING btree (b)",
+            "t_pkey|CREATE UNIQUE INDEX t_pkey ON public.t USING btree (a)",
+        ]
+    );
+}
+
+/// Close every session of `engine` and drop it, so its data directory can be opened again.
+async fn close(engine: std::sync::Arc<dyn nusadb_core::StorageEngine>, conns: Vec<Conn>) {
+    drop(conns);
+    for _ in 0..500 {
+        if std::sync::Arc::strong_count(&engine) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        std::sync::Arc::strong_count(&engine),
+        1,
+        "a session still holds the engine"
+    );
+    drop(engine);
+}
+
+#[tokio::test]
+async fn key_orders_and_their_removal_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let open_engine = || -> std::sync::Arc<dyn nusadb_core::StorageEngine> {
+        std::sync::Arc::new(nusadb_btree::BtreeEngine::open(&path).unwrap())
+    };
+    let engine = open_engine();
+    let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+    setup(&mut root).await;
+    ok(&mut root, "DROP INDEX ix_pt").await;
+    ok(&mut root, "ALTER TABLE app.orders DROP COLUMN amount").await;
+    let before = lines(&mut root, ROWS).await;
+    assert_eq!(recorded(&mut root).await, ["ix_expr", "ix_gin"]);
+    close(engine, vec![root]).await;
+
+    let engine = open_engine();
+    let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+    assert_eq!(lines(&mut root, ROWS).await, before);
+    assert_eq!(recorded(&mut root).await, ["ix_expr", "ix_gin"]);
+    // Dropped after the restart, the rows go; an index made again under a dropped name keeps no
+    // order it was not given, and one with an order keeps it through the next restart.
+    ok(&mut root, "DROP SCHEMA app CASCADE").await;
+    ok(&mut root, "CREATE INDEX ix_pt ON pt (k)").await;
+    ok(
+        &mut root,
+        "CREATE TABLE pt3 PARTITION OF pt FOR VALUES FROM (20) TO (30)",
+    )
+    .await;
+    ok(&mut root, "CREATE INDEX ix_k ON pt3 (k DESC)").await;
+    assert_eq!(recorded(&mut root).await, ["ix_k"]);
+    close(engine, vec![root]).await;
+
+    let engine = open_engine();
+    let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+    assert_eq!(recorded(&mut root).await, ["ix_k"]);
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT name, definition FROM nusadb_indexes ORDER BY name"
+        )
+        .await,
+        [
+            "ix_hnsw|CREATE INDEX ix_hnsw ON public.items USING hnsw (emb vector_l2_ops)",
+            "ix_k|CREATE INDEX ix_k ON public.pt3 USING btree (k DESC)",
+            "ix_pt|CREATE INDEX ix_pt ON public.pt USING btree (k)",
+            "pt1_k_idx|CREATE INDEX pt1_k_idx ON public.pt1 USING btree (k)",
+            "pt2_k_idx|CREATE INDEX pt2_k_idx ON public.pt2 USING btree (k)",
+            "pt3_k_idx|CREATE INDEX pt3_k_idx ON public.pt3 USING btree (k)",
+        ]
+    );
+    close(engine, vec![root]).await;
+}

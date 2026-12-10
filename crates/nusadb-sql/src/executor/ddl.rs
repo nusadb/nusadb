@@ -2535,6 +2535,7 @@ fn drop_table_with(
             // ("index `<t>_pkey` already exists"), breaking idempotent migrations / redeploys. A
             // PRIMARY KEY/UNIQUE/FK constraint's drop also drops its backing index, so only the
             // *secondary* (non-backing) indexes are dropped directly here — avoiding a double drop.
+            super::index_defs::forget_table(engine, txn, schema.id)?;
             let constraints = engine.list_constraints_as_of(txn, schema.id)?;
             let backing: std::collections::HashSet<_> =
                 constraints.iter().filter_map(|c| c.index).collect();

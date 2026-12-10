@@ -540,5 +540,7 @@ pub(super) fn dropping(
     }
     let mut names: HashSet<&str> = children.iter().map(|(_, child)| child.as_str()).collect();
     names.insert(name);
+    let dropped: Vec<&str> = names.iter().copied().collect();
+    super::index_defs::forget_all(engine, txn, &dropped)?;
     forget_all(engine, txn, &names)
 }

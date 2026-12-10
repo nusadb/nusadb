@@ -766,6 +766,7 @@ pub(super) fn drop_column_dependents(
         {
             engine.drop_index(txn, id)?;
             super::partition_index::forget(engine, txn, &def.name)?;
+            super::index_defs::forget(engine, txn, &def.name)?;
         }
     }
     for c in &constraints {

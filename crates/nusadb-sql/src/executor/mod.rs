@@ -7528,6 +7528,7 @@ fn drop_backing_table(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
+    index_defs::forget_table(engine, txn, table.id)?;
     for def in engine.list_indexes_as_of(txn, table.id)? {
         if let Some(id) = engine.lookup_index(&def.name)? {
             engine.drop_index(txn, id)?;
@@ -8335,6 +8336,7 @@ fn run_drop_database(
     // Drop the originals (never the freshly-created backups — they are not in `originals`).
     for name in &originals {
         if let Some(schema) = engine.lookup_table_as_of(txn, name)? {
+            index_defs::forget_table(engine, txn, schema.id)?;
             engine.drop_table(txn, schema.id)?;
         }
     }

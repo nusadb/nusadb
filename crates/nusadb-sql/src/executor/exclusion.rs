@@ -1069,6 +1069,7 @@ pub(super) fn drop_owned_index(
         .any(|def| def.name == index);
     if on_this_table && let Some(id) = engine.lookup_index(&index)? {
         engine.drop_index(txn, id)?;
+        super::index_defs::forget(engine, txn, &index)?;
     }
     Ok(())
 }

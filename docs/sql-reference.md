@@ -3245,7 +3245,11 @@ A key's order is written as the shortest form that means it: `NULLS FIRST` is th
 DESC)`.
 
 Dropping an index made by `CREATE INDEX` and running its `definition` gives back the same row and
-the same index. An index of a constraint is made again with the constraint instead. The order of a
+the same index. An index of a constraint is made again with the constraint instead, and its keys
+are always ascending. The order and method of a key stay with the index through `TRUNCATE`,
+`REINDEX`, renaming its table or a column and changing a column's type, and go with the index
+whenever it is dropped, by `DROP INDEX` or with its table, schema, column or partitioned table's
+index. The order of a
 key and a `gin`, `gist` or `spgist` method of an index made by a release before 0.1.0-beta.22 were
 not kept, so its definition shows its keys ascending and its method as the one the index was built
 with (`btree`); a partitioned table's index is defined on the table, and building it there builds
