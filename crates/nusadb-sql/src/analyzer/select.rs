@@ -1010,6 +1010,8 @@ pub(super) fn resolve_from(
     // The base source: a CTE (shadows a same-named table) or a catalog table. A non-recursive CTE
     // is inlined via `base_cte`; a recursive one resolves to its synthetic table (scanned at
     // execution from the working-set registry), so it takes the plain-table path.
+    // The plain view the FROM base reads, whose output columns the scope then names.
+    let mut base_view: Option<String> = None;
     let (base, base_cte) = if let Some(set_op) = &from.base.set_op {
         // A `(SELECT ... UNION ...) AS x` base: build the set-op plan and inline it like a derived
         // table.
@@ -1135,6 +1137,7 @@ pub(super) fn resolve_from(
             let plan = resolve_view(&view_key, catalog)?;
             let explicit = catalog.lookup_view_columns(&view_key)?;
             let schema = cte_schema(&from.base.name, &explicit, &plan)?;
+            base_view = Some(view_key);
             (schema, Some(plan))
         } else {
             return Err(Error::TableNotFound {
@@ -1153,6 +1156,11 @@ pub(super) fn resolve_from(
     let base_gates = from_ref_is_real_table(&from.base, ctes, catalog)?;
     let mut scope: Vec<ScopedColumn> =
         super::base_scope(&base, &base_qualifier, catalog, base_gates)?;
+    if let Some(key) = base_view {
+        for col in &mut scope {
+            col.view = Some(key.clone());
+        }
+    }
     let mut joins = Vec::with_capacity(from.joins.len());
     // Each FROM item's qualifier names it once: a repeat would leave `name.col` and `name.*`
     // meaning either source.
@@ -1303,6 +1311,7 @@ pub(super) fn single_table_scope(table: &TableSchema) -> Vec<ScopedColumn> {
             // table — column-scoped SELECT never gates it.
             select_granted: true,
             whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
         })
         .collect()
 }
@@ -1754,6 +1763,7 @@ pub(super) fn analyze_set_operation(
             // table — column-scoped SELECT never gates it.
             select_granted: true,
             whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
         })
         .collect();
     let mut order_by = Vec::with_capacity(so.order_by.len());
@@ -2323,6 +2333,7 @@ fn analyze_select_scoped(
             // table — column-scoped SELECT never gates it.
             select_granted: true,
             whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
         }))
         .collect();
 

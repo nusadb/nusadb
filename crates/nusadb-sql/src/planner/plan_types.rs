@@ -36,8 +36,12 @@ pub enum InfoSchemaView {
     SchemaPrivileges,
     /// `information_schema.view_table_usage`: one row per table or view a plain view reads.
     ViewTableUsage,
-    /// `information_schema.view_column_usage`: one row per table column a plain view reads.
+    /// `information_schema.view_column_usage`: one row per table or view column a plain view
+    /// reads.
     ViewColumnUsage,
+    /// `information_schema.routine_table_usage`: one row per table a routine's recorded body
+    /// depends on. A routine body is text read when the routine runs, so none is recorded.
+    RoutineTableUsage,
     /// `information_schema.applicable_roles` — one row per role membership.
     ApplicableRoles,
     /// `information_schema.enabled_roles` — one row per role the current session effectively holds.
@@ -325,6 +329,7 @@ impl InfoSchemaView {
             Self::SchemaPrivileges => "schema_privileges",
             Self::ViewTableUsage => "view_table_usage",
             Self::ViewColumnUsage => "view_column_usage",
+            Self::RoutineTableUsage => "routine_table_usage",
             Self::ApplicableRoles => "applicable_roles",
             Self::EnabledRoles => "enabled_roles",
             Self::ReferentialConstraints => "referential_constraints",
@@ -504,6 +509,17 @@ impl InfoSchemaView {
                 text("table_name"),
                 text("column_name"),
             ],
+            Self::RoutineTableUsage => vec![
+                text("specific_catalog"),
+                text("specific_schema"),
+                text("specific_name"),
+                text("routine_catalog"),
+                text("routine_schema"),
+                text("routine_name"),
+                text("table_catalog"),
+                text("table_schema"),
+                text("table_name"),
+            ],
             Self::ApplicableRoles => vec![text("grantee"), text("role_name"), text("is_grantable")],
             Self::EnabledRoles => vec![text("role_name")],
             Self::ReferentialConstraints => vec![
@@ -632,6 +648,7 @@ impl InfoSchemaView {
             "information_schema.schema_privileges" => Some(Self::SchemaPrivileges),
             "information_schema.view_table_usage" => Some(Self::ViewTableUsage),
             "information_schema.view_column_usage" => Some(Self::ViewColumnUsage),
+            "information_schema.routine_table_usage" => Some(Self::RoutineTableUsage),
             "information_schema.applicable_roles" => Some(Self::ApplicableRoles),
             "information_schema.enabled_roles" => Some(Self::EnabledRoles),
             "information_schema.referential_constraints" => Some(Self::ReferentialConstraints),

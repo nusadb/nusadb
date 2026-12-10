@@ -3159,6 +3159,7 @@ pub(crate) fn stored_calls(
                 enum_type: None,
                 select_granted: true,
                 whole_row_rank: IN_SCOPE_ORDER,
+                view: None,
             };
             analyze_expr(&expr, &[value], catalog, None).map(drop)
         },
@@ -3682,6 +3683,9 @@ pub(crate) struct ScopedColumn {
     /// The table the column is a column of, for a base table's column in a `SELECT` scope; `None`
     /// for a derived column (CTE, view, subquery, projection). What [`recording_reads`] records.
     table: Option<nusadb_core::TableId>,
+    /// The catalog key of the plain view the column is an output column of, for a view read as a
+    /// `FROM` source; `None` otherwise. What [`recording_reads`] records of a view.
+    view: Option<String>,
 }
 
 /// What a stored definition's own text reads, as its analysis resolves it (see
@@ -3695,6 +3699,9 @@ pub(crate) struct DefinitionReads {
     /// The columns of those tables it reads, by table id and name: named, taken by `*` or a whole
     /// row, or compared by a `USING` / `NATURAL` join.
     pub columns: std::collections::HashSet<(nusadb_core::TableId, String)>,
+    /// The output columns of those views it reads, by view catalog key and column name, read the
+    /// same ways.
+    pub view_columns: std::collections::HashSet<(String, String)>,
 }
 
 thread_local! {
@@ -3733,7 +3740,13 @@ fn note_read(note: impl FnOnce(&mut DefinitionReads)) {
 
 /// Note that the definition being recorded reads `col`.
 fn note_column_read(col: &ScopedColumn) {
-    if let Some(table) = col.table {
+    if let Some(view) = &col.view {
+        note_read(|reads| {
+            reads
+                .view_columns
+                .insert((view.clone(), col.def.name.clone()));
+        });
+    } else if let Some(table) = col.table {
         note_read(|reads| {
             reads.columns.insert((table, col.def.name.clone()));
         });
@@ -3837,6 +3850,7 @@ pub(crate) fn base_scope(
             enum_type,
             select_granted,
             whole_row_rank: IN_SCOPE_ORDER,
+            view: None,
             table: Some(table.id),
         });
     }
@@ -3903,6 +3917,7 @@ pub(crate) fn scope_of_aliased(table: &TableSchema, qualifier: &str) -> Vec<Scop
             // (see `gate_target_scope`) unless the statement needs SELECT on the whole table.
             select_granted: true,
             whole_row_rank: IN_SCOPE_ORDER,
+            view: None,
         })
         .collect()
 }

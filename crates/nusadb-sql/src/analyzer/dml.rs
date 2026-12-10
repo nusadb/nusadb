@@ -400,6 +400,7 @@ fn upsert_scope(table: &TableSchema) -> Vec<ScopedColumn> {
         // The `EXCLUDED` pseudo-relation of `ON CONFLICT` is the proposed row, not a base-table read.
         select_granted: true,
         whole_row_rank: IN_SCOPE_ORDER,
+        view: None,
     }));
     scope
 }
@@ -1299,6 +1300,7 @@ fn aux_scope(table: &TableSchema, qualifier: &str, readable: &[bool]) -> Vec<Sco
             composite_type: None,
             select_granted,
             whole_row_rank: IN_SCOPE_ORDER,
+            view: None,
             enum_type: None,
         })
         .collect()

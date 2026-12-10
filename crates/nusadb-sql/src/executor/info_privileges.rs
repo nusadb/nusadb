@@ -182,9 +182,9 @@ fn relation_columns(
         .unwrap_or_default())
 }
 
-/// Whether the session may see what the plain view `schema.name` uses: a superuser, or a member
-/// of its owner, as the reference shows it.
-fn owns_view(
+/// Whether the session may see that a view uses the table or view `schema.name`: a superuser, or
+/// a member of the used relation's owner, as the reference shows it.
+fn owns_used(
     session: &crate::rbac::ResolvedSession,
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -196,8 +196,8 @@ fn owns_view(
 }
 
 /// `information_schema.view_table_usage` (`view_column_usage` with `columns`): one row per table
-/// or view a plain view's own text reads (per column of a table it reads), resolved the way the
-/// engine reads the view, for the views the session owns.
+/// or view a plain view's own text reads (per column it reads of a table or view), resolved the
+/// way the engine reads the view, for the used relations the session owns.
 pub(super) fn view_usage(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -207,51 +207,41 @@ pub(super) fn view_usage(
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
     let catalog = ast::Value::Text(super::session_ctx::current_database());
     let attributed = super::object_schema::load(engine, txn)?;
-    let mut out: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
+    let mut used: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
     for (schema, name, reads) in super::column_deps::view_reads(engine, txn)? {
-        if !owns_view(&session, engine, txn, &schema, &name)? {
-            continue;
-        }
         let table = |id: nusadb_core::TableId| -> Result<Option<(String, String)>, Error> {
             // A system catalog is not a relation a view is listed as using.
             Ok(super::dml::schema_by_id(engine, txn, id)?
                 .filter(|t| !t.name.starts_with(crate::SYSTEM_TABLE_PREFIX))
                 .map(|t| (t.schema, t.name)))
         };
+        let mut add = |(t_schema, t_name): (String, String), column: String| {
+            used.insert((schema.clone(), name.clone(), t_schema, t_name, column));
+        };
         if columns {
             for (id, column) in &reads.columns {
-                if let Some((t_schema, t_name)) = table(*id)? {
-                    out.insert((
-                        schema.clone(),
-                        name.clone(),
-                        t_schema,
-                        t_name,
-                        column.clone(),
-                    ));
+                if let Some(relation) = table(*id)? {
+                    add(relation, column.clone());
                 }
+            }
+            for (key, column) in &reads.view_columns {
+                add(super::ops::split_view_key(&attributed, key), column.clone());
             }
         } else {
             for id in &reads.tables {
-                if let Some((t_schema, t_name)) = table(*id)? {
-                    out.insert((
-                        schema.clone(),
-                        name.clone(),
-                        t_schema,
-                        t_name,
-                        String::new(),
-                    ));
+                if let Some(relation) = table(*id)? {
+                    add(relation, String::new());
                 }
             }
             for key in &reads.views {
-                let (v_schema, v_name) = super::ops::split_view_key(&attributed, key);
-                out.insert((
-                    schema.clone(),
-                    name.clone(),
-                    v_schema,
-                    v_name,
-                    String::new(),
-                ));
+                add(super::ops::split_view_key(&attributed, key), String::new());
             }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for row in used {
+        if owns_used(&session, engine, txn, &row.2, &row.3)? {
+            out.insert(row);
         }
     }
     Ok(out

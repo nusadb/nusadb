@@ -423,6 +423,7 @@ fn create_table_scope(ct: &ast::CreateTable) -> Vec<ScopedColumn> {
             // Not a user `SELECT` read of a base table, so column-scoped SELECT never gates it.
             select_granted: true,
             whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
         })
         .collect()
 }
@@ -648,6 +649,7 @@ fn resolve_column_defaults(
             // Not a user `SELECT` read of a base table, so column-scoped SELECT never gates it.
             select_granted: true,
             whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
         })
         .collect();
     let mut defaults = Vec::new();

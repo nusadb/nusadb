@@ -3991,6 +3991,10 @@ pub(super) fn run_info_schema(
         V::SchemaPrivileges => super::info_privileges::schema_privileges(engine, txn),
         V::ViewTableUsage => super::info_privileges::view_usage(engine, txn, false),
         V::ViewColumnUsage => super::info_privileges::view_usage(engine, txn, true),
+        // A routine body is text the engine reads when the routine runs, so a routine records no
+        // table it depends on (dropping a table its body reads is allowed, as it is for a body
+        // given as a string in the reference).
+        V::RoutineTableUsage => Ok(Vec::new()),
         V::ApplicableRoles => info_schema_applicable_roles(engine, txn),
         V::EnabledRoles => info_schema_enabled_roles(engine, txn),
         V::ReferentialConstraints => info_schema_referential_constraints(engine, txn),

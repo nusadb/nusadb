@@ -3095,7 +3095,7 @@ SELECT * FROM information_schema.table_privileges;
 SELECT * FROM information_schema.column_privileges;   -- per column, from column or table grants
 SELECT * FROM information_schema.schema_privileges;   -- USAGE and CREATE on schemas
 SELECT * FROM information_schema.view_table_usage;    -- tables and views each view reads
-SELECT * FROM information_schema.view_column_usage;   -- table columns each view reads
+SELECT * FROM information_schema.view_column_usage;   -- table and view columns each view reads
 SELECT * FROM information_schema.applicable_roles;
 SELECT * FROM information_schema.enabled_roles;
 
@@ -3153,13 +3153,18 @@ are not grants and are not listed.
 `information_schema.view_table_usage (view_catalog, view_schema, view_name, table_catalog,
 table_schema, table_name)` lists each table and view that a plain view's own text reads, and
 `information_schema.view_column_usage` (the same columns and `column_name`) each column of a table
-it reads, by name or through `*`. Both are worked out from the view's text the way the engine reads
-the view, so a name resolves to the schema it reads (`app.t` and `public.t` are told apart) and a
-dropped view or table takes its rows with it; what a view reads through another view is that
-view's, and `view_column_usage` lists no column of a view a view reads. A role sees the rows of
-the views it owns (through a role it is a member of); a superuser sees all. Materialized views are
-not listed, and neither are the tables a routine's body reads (`information_schema.routine_table_usage`
-does not exist).
+or view it reads, by name or through `*`. Both are worked out from the view's text the way the
+engine reads the view, so a name resolves to the schema it reads (`app.t` and `public.t` are told
+apart) and a dropped view or table takes its rows with it; what a view reads through another view
+is that view's. A row is shown to the owner of the table or view it names as used (and to a role
+that is a member of that owner), whoever owns the view; a superuser sees all. Materialized views
+are not listed.
+
+`information_schema.routine_table_usage (specific_catalog, specific_schema, specific_name,
+routine_catalog, routine_schema, routine_name, table_catalog, table_schema, table_name)` lists no
+rows: a function's or procedure's body is text the engine reads each time the routine runs, so no
+table is recorded as one it depends on, and a table its body reads can be dropped (a later call then
+fails with `42P01`).
 
 Every `*_catalog` column of `information_schema` (`table_catalog`, `constraint_catalog`,
 `sequence_catalog`, `catalog_name`, ...) holds the database the session is connected to, as
