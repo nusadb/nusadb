@@ -299,6 +299,36 @@ async fn a_row_under_a_new_indexs_name_is_not_its_key_order() {
     );
 }
 
+#[tokio::test]
+async fn a_row_that_does_not_fit_its_index_is_not_read() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE u (a INT, b INT)").await;
+    ok(root, "CREATE INDEX u_one ON u (a)").await;
+    ok(root, "CREATE INDEX u_hash ON u USING hash (a)").await;
+    ok(root, "CREATE INDEX u_seed ON u (b DESC)").await;
+    // Two orders for a one-key index, and a method for an index that is not a B-tree.
+    ok(
+        root,
+        "INSERT INTO nusadb_index_options VALUES \
+         ('u_one', '2' || chr(9) || chr(9) || 'DESC' || chr(31) || 'DESC'), \
+         ('u_hash', '2' || chr(9) || 'gin' || chr(9))",
+    )
+    .await;
+    assert_eq!(
+        lines(
+            root,
+            "SELECT name, definition FROM nusadb_indexes WHERE \"table\" = 'u' ORDER BY name"
+        )
+        .await,
+        [
+            "u_hash|CREATE INDEX u_hash ON public.u USING hash (a)",
+            "u_one|CREATE INDEX u_one ON public.u USING btree (a)",
+            "u_seed|CREATE INDEX u_seed ON public.u USING btree (b DESC)",
+        ]
+    );
+}
+
 /// Close every session of `engine` and drop it, so its data directory can be opened again.
 async fn close(engine: std::sync::Arc<dyn nusadb_core::StorageEngine>, conns: Vec<Conn>) {
     drop(conns);
