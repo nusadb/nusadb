@@ -151,7 +151,7 @@ fn analyze_insert_named(
                 if is_null_literal(&proj.expr) {
                     proj.expr.ty = column.ty;
                 }
-                if !super::typecheck::assignable_to_column(column.ty, proj.expr.ty) {
+                if !super::typecheck::assignable_value(column.ty, &proj.expr) {
                     return Err(Error::TypeMismatch {
                         context: format!("INSERT ... SELECT into column `{}`", column.name),
                         expected: column.ty,

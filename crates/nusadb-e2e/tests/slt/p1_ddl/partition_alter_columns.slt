@@ -42,7 +42,7 @@ SELECT a, c FROM pa_2_lo WHERE d = 7
 statement ok
 ALTER TABLE pa ADD COLUMN q SMALLINT CHECK (q > 0)
 
-statement error nusadb_typeck_q
+statement error smallint out of range
 INSERT INTO pa VALUES (1, 8, 1, 'z', 1, 40000)
 
 statement error violates check constraint

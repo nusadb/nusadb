@@ -8,7 +8,7 @@ use super::*;
 // === Type rules ===========================================================
 
 pub(super) fn check_assignable(column: &ColumnDef, value: &TypedExpr) -> Result<(), Error> {
-    if assignable_to_column(column.ty, value.ty) {
+    if assignable_value(column.ty, value) {
         Ok(())
     } else {
         Err(Error::TypeMismatch {
@@ -19,29 +19,63 @@ pub(super) fn check_assignable(column: &ColumnDef, value: &TypedExpr) -> Result<
     }
 }
 
-/// Whether a `source`-typed value may be stored into a `target`-typed column by `INSERT`/`UPDATE`:
-/// [`assignable`], plus the assignment casts a write performs that an expression context does not
-/// (a function argument, say): a `DATE` into a timestamp column (midnight), and a `NUMERIC` or
-/// `FLOAT` into an integer column (rounded, range-checked). The write converts the value in
-/// `row::adopt_column_type`. (A bit string of any kind and width is already [`assignable`] to a bit
-/// column; its length is checked against the column's width when the row is encoded.)
+/// Whether `value` may be stored into a `target`-typed column: [`assignable_to_column`], except
+/// that a `TEXT` value other than a quoted literal goes only into a text or vector column. A quoted
+/// literal has no type until it meets the column and is read as the column's type; an expression of
+/// type `TEXT` (a text column, `'a' || 'b'`, `'5'::text`, `COALESCE('5', '6')`) is text, and text
+/// is assigned to no other type. A vector column still reads a text value as the vector it spells.
+///
+/// A number or boolean written as a bare literal is not stored as text either: a parameter sent
+/// without a type is bound as the literal its text reads as (`007` as the integer 7), and storing
+/// that literal's text form would silently change what was sent. It is refused, quoted or cast it
+/// goes in.
+pub(super) fn assignable_value(target: ColumnType, value: &TypedExpr) -> bool {
+    let literal = matches!(value.kind, TypedExprKind::Literal(_));
+    let typed_text = value.ty.physical() == ColumnType::Text
+        && !matches!(target.physical(), ColumnType::Text | ColumnType::Vector(_))
+        && !literal;
+    let bare_literal_as_text = target.physical() == ColumnType::Text
+        && matches!(
+            value.kind,
+            TypedExprKind::Literal(
+                ast::Value::Int(_)
+                    | ast::Value::Float(_)
+                    | ast::Value::Numeric(_)
+                    | ast::Value::Bool(_)
+            )
+        );
+    !typed_text && !bare_literal_as_text && assignable_to_column(target, value.ty)
+}
+
+/// Whether a `source`-typed value may be stored into a `target`-typed column by `INSERT`, `UPDATE`,
+/// `MERGE`, `ON CONFLICT DO UPDATE` or a column `DEFAULT`: [`assignable`], plus the assignment casts
+/// a write performs that an expression context does not (a function argument, say). Those are the
+/// reference's: a `DATE` into a timestamp column (midnight); a `NUMERIC` or `FLOAT` into an integer
+/// column (rounded, range-checked); a timestamp into a `DATE` (its date) or a `TIME` (its time of
+/// day); a `TIMESTAMPTZ` or `TIME` into a `TIMETZ` and a `TIMETZ` or `INTERVAL` into a `TIME`; a
+/// `TIME` into an `INTERVAL`; an `INET` into a `CIDR` and back; and a value of any type into a text,
+/// `VARCHAR` or `CHAR` column, as its text form (a `VARCHAR(n)` / `CHAR(n)` length is then checked
+/// as for any text). The write converts the value in `row::adopt_column_type`. (A bit string of any
+/// kind and width is already [`assignable`] to a bit column; its length is checked against the
+/// column's width when the row is encoded.)
 pub(super) fn assignable_to_column(target: ColumnType, source: ColumnType) -> bool {
+    use ColumnType as T;
     assignable(target, source)
         // A vector of any dimension (a cast whose dimension only the value tells) is checked
         // against the column's when the row is encoded.
-        || matches!((target, source), (ColumnType::Vector(_), ColumnType::Vector(0)))
-        // A value of a type written as a string stores its text form in a text column
-        // (`row::adopt_column_type`).
-        || (target.physical() == ColumnType::Text && written_as_string(source))
+        || matches!((target, source), (T::Vector(_), T::Vector(0)))
+        // Any value stores its text form in a text column (`row::adopt_column_type`).
+        || target.physical() == T::Text
         || matches!(
             (target.physical(), source.physical()),
-            (
-                ColumnType::Timestamp | ColumnType::TimestampTz,
-                ColumnType::Date
-            ) | (
-                ColumnType::Int,
-                ColumnType::Numeric { .. } | ColumnType::Float
-            )
+            (T::Timestamp | T::TimestampTz, T::Date)
+                | (T::Int, T::Numeric { .. } | T::Float)
+                | (T::Date, T::Timestamp | T::TimestampTz)
+                | (T::Time, T::Timestamp | T::TimestampTz | T::TimeTz | T::Interval)
+                | (T::TimeTz, T::TimestampTz | T::Time)
+                | (T::Interval, T::Time)
+                | (T::Inet, T::Cidr)
+                | (T::Cidr, T::Inet)
         )
 }
 
@@ -63,8 +97,8 @@ pub(super) fn assignable(target: ColumnType, source: ColumnType) -> bool {
         || (source == ColumnType::Text && is_temporal_or_uuid(target))
         // TIMESTAMP ↔ TIMESTAMPTZ: an assignment cast in either direction, so the ubiquitous
         // `DEFAULT CURRENT_TIMESTAMP` (a `timestamptz`) fills a plain `timestamp` column. The two
-        // differ only by the session time zone, which is fixed at UTC here, so the instant is
-        // preserved exactly; the conversion happens in `row::adopt_column_type`.
+        // differ by the session time zone: the conversion in `row::adopt_column_type` reads a
+        // timestamp as the session zone's wall time, as the cast does.
         || matches!(
             (target, source),
             (ColumnType::Timestamp, ColumnType::TimestampTz)

@@ -97,12 +97,6 @@ pub(crate) fn adopt_column_type(value: &mut ast::Value, ty: ColumnType) -> Resul
     use ColumnType as T;
     use ast::Value as V;
     match (&*value, ty.physical()) {
-        (V::TimestampTz(t), T::Timestamp) => {
-            *value = V::Timestamp(*t);
-        },
-        (V::Timestamp(t), T::TimestampTz) => {
-            *value = V::TimestampTz(*t);
-        },
         // A value whose runtime type differs from the column's stored type is coerced to the column
         // type here — before the index key, uniqueness check, RLS, and RETURNING ever see the row —
         // so all of them (and the stored bytes, and a later read) agree. Without this, e.g. an INT
@@ -114,7 +108,32 @@ pub(crate) fn adopt_column_type(value: &mut ast::Value, ty: ColumnType) -> Resul
         // comparing it with a JSON value sees a JSON value too.
         // A DATE written to a timestamp column is its midnight; a NUMERIC or FLOAT written to an
         // integer column is rounded and range-checked by the cast, whose error is the write's.
-        (V::Date(_), T::Timestamp | T::TimestampTz) | (V::Numeric(_) | V::Float(_), T::Int) => {
+        // So is each other assignment cast between kinds of one family: a timestamp to its date or
+        // time of day, a time with or without its zone, a time to an interval and back, an address
+        // to a network and back. An integer is range-checked against a `SMALLINT` or `INTEGER`
+        // column (`22003`), as the cast does.
+        (V::Int(_) | V::Numeric(_) | V::Float(_), T::Int) if ty == T::SmallInt => {
+            *value = super::eval::cast_value(value.clone(), ty).map_err(|e| match e {
+                Error::IntegerOutOfRange => Error::Coded {
+                    message: "smallint out of range".to_owned(),
+                    sqlstate: "22003",
+                },
+                other => other,
+            })?;
+        },
+        // A timestamp with a zone becomes the session zone's wall time and back, as the cast does.
+        (V::TimestampTz(_), T::Timestamp)
+        | (V::Timestamp(_), T::TimestampTz)
+        | (V::Date(_), T::Timestamp | T::TimestampTz)
+        | (V::Numeric(_) | V::Float(_), T::Int)
+        | (V::Timestamp(_) | V::TimestampTz(_), T::Date)
+        | (V::Timestamp(_) | V::TimestampTz(_) | V::TimeTz(_) | V::Interval(_), T::Time)
+        | (V::TimestampTz(_) | V::Time(_), T::TimeTz)
+        | (V::Time(_), T::Interval)
+        | (V::Inet(_), T::Inet | T::Cidr) => {
+            *value = super::eval::cast_value(value.clone(), ty)?;
+        },
+        (V::Int(_), T::Int) if ty == T::Int => {
             *value = super::eval::cast_value(value.clone(), ty)?;
         },
         (V::Int(_) | V::Numeric(_) | V::Float(_) | V::Text(_), T::Numeric { .. })
@@ -136,21 +155,12 @@ pub(crate) fn adopt_column_type(value: &mut ast::Value, ty: ColumnType) -> Resul
                 *value = coerced;
             }
         },
-        // A value of a type written as a string (an INET, a range, an array, ...) written to a
-        // text column is stored as its text form, the one a cast to TEXT gives.
-        (
-            V::Inet(_)
-            | V::Range(_)
-            | V::Array(_)
-            | V::Bit(_)
-            | V::Bytes(_)
-            | V::Vector(_)
-            | V::Geometry(_)
-            | V::Tsvector(_)
-            | V::Tsquery(_)
-            | V::Xml(_),
-            T::Text,
-        ) => {
+        // A value of any other type written to a text, `VARCHAR` or `CHAR` column is stored as its
+        // text form, the one a cast to TEXT gives (an enum value as its label).
+        (V::Enum { label, .. }, T::Text) => {
+            *value = V::Text(label.clone());
+        },
+        (v, T::Text) if !matches!(v, V::Text(_) | V::Null) => {
             *value = super::eval::cast_value(value.clone(), T::Text)?;
         },
         _ => {},

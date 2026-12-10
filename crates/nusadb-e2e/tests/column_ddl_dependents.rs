@@ -378,17 +378,17 @@ fn type_change_replaces_the_range_check() {
     let mut c = Conn::new(&engine);
     c.run("CREATE TABLE tg (v SMALLINT, s VARCHAR(3))");
     c.run("INSERT INTO tg VALUES (1, 'abc')");
-    c.fails("INSERT INTO tg VALUES (40000, 'a')", "23514");
+    c.fails("INSERT INTO tg VALUES (40000, 'a')", "22003");
     c.run("ALTER TABLE tg ALTER COLUMN v TYPE integer");
     c.run("INSERT INTO tg VALUES (40000, 'a')");
-    c.fails("INSERT INTO tg VALUES (3000000000, 'a')", "23514");
+    c.fails("INSERT INTO tg VALUES (3000000000, 'a')", "22003");
     c.run("ALTER TABLE tg ALTER COLUMN v TYPE bigint");
     c.run("INSERT INTO tg VALUES (3000000000, 'a')");
     // Narrowing checks the rows already there.
     c.fails("ALTER TABLE tg ALTER COLUMN v TYPE integer", "22003");
     c.run("DELETE FROM tg WHERE v > 32767");
     c.run("ALTER TABLE tg ALTER COLUMN v TYPE smallint");
-    c.fails("INSERT INTO tg VALUES (40000, 'a')", "23514");
+    c.fails("INSERT INTO tg VALUES (40000, 'a')", "22003");
     // Lengths: widen, then narrow below a stored value.
     c.fails("INSERT INTO tg VALUES (1, 'abcdef')", "22001");
     c.run("ALTER TABLE tg ALTER COLUMN s TYPE varchar(10)");
@@ -400,7 +400,7 @@ fn type_change_replaces_the_range_check() {
     c.run("BEGIN");
     c.run("ALTER TABLE tg ALTER COLUMN v TYPE bigint");
     c.run("ROLLBACK");
-    c.fails("INSERT INTO tg VALUES (40000, 'a')", "23514");
+    c.fails("INSERT INTO tg VALUES (40000, 'a')", "22003");
 }
 
 /// The sequence of an identity or serial column goes with the column, its default or its table,

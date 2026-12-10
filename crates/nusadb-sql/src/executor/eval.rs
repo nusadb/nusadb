@@ -5597,6 +5597,35 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
             .checked_add(session_zone_micros())
             .map(|wall| ast::Value::Time(wall.rem_euclid(MICROS_PER_DAY)))
             .ok_or_else(timestamp_overflow),
+        // A time with a zone keeps its local time without it; a time without one, or a timestamp
+        // with one, takes the session's zone.
+        (ast::Value::TimeTz(packed), ColumnType::Time) => Ok(ast::Value::Time(
+            crate::temporal::timetz_local_micros(*packed).rem_euclid(MICROS_PER_DAY),
+        )),
+        (ast::Value::Time(t), ColumnType::TimeTz) => Ok(ast::Value::TimeTz(
+            crate::temporal::pack_timetz(*t, super::statement_tz_offset_secs()),
+        )),
+        (ast::Value::TimestampTz(t), ColumnType::TimeTz) => t
+            .checked_add(session_zone_micros())
+            .map(|wall| {
+                ast::Value::TimeTz(crate::temporal::pack_timetz(
+                    wall.rem_euclid(MICROS_PER_DAY),
+                    super::statement_tz_offset_secs(),
+                ))
+            })
+            .ok_or_else(timestamp_overflow),
+        // An interval's time part, within one day, is a time of day; a time is the interval since
+        // midnight.
+        (ast::Value::Interval(iv), ColumnType::Time) => {
+            Ok(ast::Value::Time(iv.micros.rem_euclid(MICROS_PER_DAY)))
+        },
+        (ast::Value::Time(t), ColumnType::Interval) => {
+            Ok(ast::Value::Interval(crate::interval::Interval {
+                months: 0,
+                days: 0,
+                micros: *t,
+            }))
+        },
         (ast::Value::Date(d), ColumnType::Timestamp) => i64::from(*d)
             .checked_mul(MICROS_PER_DAY)
             .map(ast::Value::Timestamp)

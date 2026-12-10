@@ -121,19 +121,25 @@ SELECT 5 UNION ALL SELECT NULL ORDER BY 1
 5
 NULL
 
-# A NULL already typed as TEXT goes where a TEXT value may be stored: a DATE column takes it, a
-# BOOLEAN column refuses it.
+# A NULL already typed as TEXT is a TEXT value, which no column of another type takes, a DATE
+# column included; a cast gives it the column's type.
 statement ok
 CREATE TABLE ns_text (id INT, d DATE, b BOOL)
 
-statement ok
+statement error type mismatch in INSERT \.\.\. SELECT into column `d`
 INSERT INTO ns_text (id, d) SELECT 1, (SELECT NULL)
 
-statement ok
+statement error type mismatch in INSERT \.\.\. SELECT into column `d`
 INSERT INTO ns_text (id, d) SELECT 2, NULL UNION SELECT 3, '2024-02-02'
 
 statement error type mismatch in INSERT \.\.\. SELECT into column `b`
 INSERT INTO ns_text (id, b) SELECT 4, (SELECT NULL)
+
+statement ok
+INSERT INTO ns_text (id, d) SELECT 1, (SELECT NULL)::date
+
+statement ok
+INSERT INTO ns_text (id, d) SELECT 2, NULL UNION SELECT 3, '2024-02-02'::date
 
 query IT
 SELECT id, d FROM ns_text ORDER BY id

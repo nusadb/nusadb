@@ -1855,11 +1855,10 @@ SELECT ...`). A bare `NULL` in the select list takes the type of the column it g
 (`SELECT NULL UNION ALL SELECT 5` is an integer column). A `NULL` that something else has already
 typed is `TEXT`: one inside `CASE` or `COALESCE` with no typed branch, a scalar subquery, the column
 of a derived table or CTE, and a set-operation column that is `NULL` in both branches. It goes
-wherever a `TEXT` value may be stored: a column of an integer, floating-point or boolean type
-refuses it with `42804`, while a column that takes a text value, such as a date/time, `INTERVAL`,
-`NUMERIC`, `UUID`, `JSON`, array or range column, accepts it and stores `NULL` (a text value there
-is read as that type, so `SELECT 1, NULL UNION SELECT 2, '2024-02-02'` into a `DATE` column also
-works). Cast the `NULL` (`NULL::BIGINT`) to give it a type.
+wherever a `TEXT` value may be stored, which is a text or vector column: a column of any other
+type refuses it with `42804`, as it refuses `SELECT 1, NULL UNION SELECT 2, '2024-02-02'` into a
+`DATE` column (the set operation makes both values text). Cast the `NULL` (`NULL::BIGINT`), or the
+value (`'2024-02-02'::date`), to give it the column's type.
 
 Every expression of a `SET` list reads the row as it was before the statement changed it, so the
 assignments take effect together: `UPDATE t SET a = b, b = a` swaps the two columns, and `SET a =
@@ -4079,8 +4078,32 @@ literal is read as the statement is analyzed, so a statement that would write no
 too, and so is one `PREPARE` prepares ([Prepared statements](#prepared-statements)).
 Only a literal is converted: an
 expression of type `TEXT`, such as a text column, `'a' || 'b'`, `'5'::text` or `COALESCE('5', '6')`,
-assigned to a column of another type is refused with `42804`. A parameter bound as text is a
+assigned to a column of another type is refused with `42804`, except that a vector column reads it
+as the vector it spells. A parameter bound as text is a
 literal here, as it is in `INSERT` and in a comparison.
+
+A value of another type written to a column (by `INSERT ... VALUES`, `INSERT ... SELECT`, `UPDATE`,
+`ON CONFLICT DO UPDATE` or `MERGE`) is converted when the pair has an assignment cast, and refused
+with `42804` otherwise:
+
+| Column | Takes, converted |
+| --- | --- |
+| `TEXT`, `VARCHAR(n)`, `CHAR(n)` | a value of any type, as its text form (`1 = 1` is stored as `true`); the length rule then applies, so `70000::int` into `VARCHAR(3)` is `22001` |
+| `SMALLINT`, `INTEGER`, `BIGINT` | a wider integer, `NUMERIC`, `REAL` or `DOUBLE PRECISION`, rounded half away from zero for `NUMERIC` and to even for a float; a value past the column's range is `22003` |
+| `NUMERIC`, `REAL`, `DOUBLE PRECISION` | any number |
+| `DATE` | a `TIMESTAMP` or `TIMESTAMPTZ` (its date) |
+| `TIMESTAMP`, `TIMESTAMPTZ` | a `DATE` (midnight) or the other timestamp type |
+| `TIME` | a `TIMESTAMP`, `TIMESTAMPTZ`, `TIMETZ` (its time of day) or `INTERVAL` (its time part) |
+| `TIMETZ` | a `TIMESTAMPTZ` (its time in the session zone) or a `TIME` (in the session zone) |
+| `INTERVAL` | a `TIME` |
+| `INET`, `CIDR` | the other one |
+
+A pair not in the table, such as a `TIME` into a `DATE`, a `BOOLEAN` into an integer column or a
+`TIMESTAMP` into a `TIMETZ`, is refused. So is a number or boolean written as a bare literal into a
+text column (`INSERT INTO t (s) VALUES (42)`): a parameter sent without a type is bound as the
+literal its text reads as, `'007'` as the integer `7`, and storing `7` would change what was sent.
+Quote the value or cast it (`42::int`). `COPY ... FROM` reads each field as the column's type from
+its text instead.
 
 ### `SERIAL` columns are `integer`
 
