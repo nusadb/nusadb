@@ -71,6 +71,8 @@ const CASES: &[(&str, &str, Result<&str, &str>)] = &[
     ("TIME", "TIMESTAMP '2025-01-01 10:30:00'", Ok("10:30:00")),
     ("TIME", "'10:30:00+02'::timetz", Ok("10:30:00")),
     ("TIME", "INTERVAL '1 day 02:00:00'", Ok("02:00:00")),
+    ("TIME", "INTERVAL '26:00:00'", Ok("02:00:00")),
+    ("TIME", "INTERVAL '-01:00:00'", Ok("23:00:00")),
     (
         "TIMETZ",
         "TIMESTAMPTZ '2025-01-01 10:30:00+00'",
