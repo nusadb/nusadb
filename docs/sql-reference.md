@@ -569,6 +569,13 @@ CREATE TABLE recent AS SELECT * FROM orders WHERE total > 100;
 DROP TABLE IF EXISTS recent;
 ```
 
+`CREATE TABLE ... AS` and `SELECT ... INTO` give each column the type of the value the query
+returns: a column read straight from a table keeps its type, a count, a sum of `SMALLINT` or
+`INTEGER` values, `row_number()` and `rank()` are `BIGINT`, and a character column is `TEXT`. A
+`SMALLINT` or `INTEGER` column of the new table refuses a value outside its range (`22003`), as a
+declared one does. A table made this way by a release before 0.1.0-beta.22 keeps its columns: an
+`INTEGER` column of a count or a sum there takes any 64-bit value, as it did.
+
 `LIKE` needs `SELECT` on the whole source table: a grant on some of its columns is not enough, since
 the copy reads the definition of every column. The bare `LIKE` copies columns with their types,
 widths and `NOT NULL`. The options add more:
@@ -1288,6 +1295,29 @@ those find the table by name and would stop resolving. Drop that object, rename,
 A definition that names the table with its schema holds up only that table; one that names it
 without a schema holds up a permanent table of that name in any schema, but not a session's
 temporary table, which only a policy or trigger on that temporary schema's tables can name so.
+
+`ADD COLUMN` of an enum or a domain type adds the column `CREATE TABLE` declares for it: an enum
+column, or a column of the domain's base type under the domain's `NOT NULL` and checks. The rows
+already in the table take the column's default, checked as an `INSERT` checks it: a label the enum
+does not have is refused (`22P02`), as is a value a domain check refuses (`23514`) or a `NULL` a
+`NOT NULL` domain refuses (`23502`). A default or generation expression of another type is refused
+when the column is declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
+
+A release before 0.1.0-beta.22 added such a column as a plain `TEXT` column, which keeps taking any
+text. To make it a column of its type, add one, copy the values, and drop the old column:
+
+```sql
+ALTER TABLE orders ADD COLUMN status_new order_status;
+UPDATE orders SET status_new = 'open' WHERE status = 'open';      -- one UPDATE per label
+UPDATE orders SET status_new = 'closed' WHERE status = 'closed';
+ALTER TABLE orders DROP COLUMN status;
+ALTER TABLE orders RENAME COLUMN status_new TO status;
+```
+
+A row whose old value is no label of the enum keeps `NULL` in the new column; before dropping the
+old one, `SELECT ... WHERE status_new IS NULL AND status IS NOT NULL` finds such rows. For a domain
+column, `UPDATE orders SET qty_new = CAST(qty AS INT)` copies the values once every stored text
+reads as the base type and passes the domain's checks; correct or clear the others first.
 
 `ADD COLUMN ... GENERATED ALWAYS AS (expr) STORED` computes the column for every existing row as
 part of the statement, and every later insert or update recomputes it; an explicit value for it is
@@ -3157,8 +3187,9 @@ or view it reads, by name or through `*`. Both are worked out from the view's te
 engine reads the view, so a name resolves to the schema it reads (`app.t` and `public.t` are told
 apart) and a dropped view or table takes its rows with it; what a view reads through another view
 is that view's. A row is shown to the owner of the table or view it names as used (and to a role
-that is a member of that owner), whoever owns the view; a superuser sees all. Materialized views
-are not listed.
+that is a member of that owner), whoever owns the view; a superuser sees all. A materialized view
+that a plain view reads is listed like a table it reads; the query of a materialized view itself
+is not listed.
 
 `information_schema.routine_table_usage (specific_catalog, specific_schema, specific_name,
 routine_catalog, routine_schema, routine_name, table_catalog, table_schema, table_name)` lists no
@@ -3180,8 +3211,10 @@ and `udt_name`, which name the column's type: a built-in type by its short name 
 column, with `identity_generation` `ALWAYS` or `BY DEFAULT`, and `NO` (`identity_generation`
 `NULL`) for every other column, a `SERIAL` one included; an identity column's `column_default`
 still shows the `nextval('<sequence>')` it draws from. A plain view's column has the type of its
-expression, or the declared type of the table column it reads directly (`VARCHAR(5)` with its
-length, an enum with its name), and `is_nullable` `YES`. A role sees a view's columns, and the
+expression (a count, a sum of integers, `row_number()` and `rank()` are `bigint`), the declared
+type of the table column it reads directly (`VARCHAR(5)` with its length, an enum with its name),
+or the type a `CAST` computing it names, with its length, precision and scale, and `is_nullable`
+`YES`. `SHOW COLUMNS FROM` a view lists the same types. A role sees a view's columns, and the
 `udt_*` and identity columns of a table's column, when it owns the table or view (through a role
 it is a member of) or holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on that column;
 otherwise a table's column is listed with those five columns `NULL`, and a view's is not listed.
@@ -3256,7 +3289,8 @@ whenever it is dropped, by `DROP INDEX` or with its table, schema, column or par
 index. The order of a
 key and a `gin`, `gist` or `spgist` method of an index made by a release before 0.1.0-beta.22 were
 not kept, so its definition shows its keys ascending and its method as the one the index was built
-with (`btree`); a partitioned table's index is defined on the table, and building it there builds
+with (`btree` for `gin`, `gist` and `spgist`), as it does for an index such a release dropped and
+made again under the same name; a partitioned table's index is defined on the table, and building it there builds
 it on the partitions too.
 
 `nusadb_table_partitions` has one row for each partition: the partitioned table and the partition,
@@ -3283,7 +3317,8 @@ estimates, not counts taken by the query that reads them:
   to be reclaimed, not the indexes, not the page and log overhead on disk.
 - `changes_since_analyze` counts the rows inserted, updated or deleted since that `ANALYZE` (since
   the table was created when it has none), the number the background worker compares to decide
-  when to analyze the table again.
+  when to analyze the table again. The count is kept in memory only: it starts again at 0 when the
+  server starts.
 
 `nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
 true; every role created has `builtin` false. A function's `param_count` counts its parameters and
