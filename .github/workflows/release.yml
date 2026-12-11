@@ -121,7 +121,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The image is built once into the local image store and tested there; the push below
-      # reuses the build from this builder's cache.
+      # reuses the build from this builder's cache. Both steps must pass the same build-args and
+      # cache-from, or the push builds a different image (test-release-scripts.sh checks this).
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -160,7 +161,9 @@ jobs:
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
+          build-args: NUSADB_VERSION=${{ needs.version.outputs.version }}
           provenance: false
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Check that the pushed image is the tested one
         env:

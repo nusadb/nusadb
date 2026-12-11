@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check the release scripts against known answers: the version a tag names, the commits a tag
-# may point at, and the image tags a release sets.
+# may point at, the image tags a release sets, the version the binaries report, and that the
+# release workflow pushes the image it tested.
 #
 #   .github/scripts/test-release-scripts.sh
 #
@@ -108,6 +109,114 @@ expect "a binary of the workspace version only" refused \
 expect "a binary of another version" refused "$(binary_version 0.1.0-beta.21 "$bins/nusadb-server")"
 expect "a binary that does not run" refused "$(binary_version 0.1.0-beta.22 "$bins/failing")"
 expect "no binary" refused "$(binary_version 0.1.0-beta.22)"
+
+# The release workflow: every docker/build-push-action step builds with the same build-args and
+# cache-from, so the step that pushes reuses the tested build and pushes the image that was tested.
+# Each step prints one line: its build-args, then its cache-from ("-" when it has none).
+build_steps() {
+    awk '
+        function flush() {
+            if (bp) print (args == "" ? "-" : args) " | " (cache == "" ? "-" : cache)
+            bp = 0; args = ""; cache = ""; key = ""
+        }
+        /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); next }
+        /^[[:space:]]*- [A-Za-z-]+:/ { flush() }
+        {
+            line = $0
+            indent = match(line, /[^ ]/) - 1
+            if (key != "" && indent > keyindent) {
+                sub(/^[[:space:]]+/, "", line)
+                if (key == "build-args") args = args (args == "" ? "" : " ") line
+                else cache = cache (cache == "" ? "" : " ") line
+                next
+            }
+            key = ""
+        }
+        /uses:[[:space:]]*docker\/build-push-action@/ { bp = 1 }
+        /^[[:space:]]*(build-args|cache-from):/ {
+            name = $0; sub(/^[[:space:]]*/, "", name); sub(/:.*/, "", name)
+            value = $0; sub(/^[^:]*:[[:space:]]*/, "", value)
+            if (value == "|" || value == ">" || value == "") {
+                key = name; keyindent = match($0, /[^ ]/) - 1
+            } else if (name == "build-args") {
+                args = value
+            } else {
+                cache = value
+            }
+        }
+        END { flush() }
+    ' "$1"
+}
+same_build() {
+    local steps
+    steps="$(build_steps "$1")"
+    if [ "$(printf '%s\n' "$steps" | grep -c .)" -lt 2 ]; then
+        echo "fewer than two build steps"
+    elif [ "$(printf '%s\n' "$steps" | sort -u | wc -l | tr -d ' ')" != 1 ]; then
+        echo "build steps differ"
+    elif ! grep -q 'NUSADB_VERSION=' <<<"$steps"; then
+        echo "no NUSADB_VERSION"
+    else
+        echo same
+    fi
+}
+expect "release workflow builds every image the same way" same \
+    "$(same_build "$dir/../workflows/release.yml")"
+# step NAME CACHE [ARG...]: a build step; one ARG is written on the build-args line, several as a
+# block under it.
+step() {
+    local name="$1" cache="$2"
+    shift 2
+    printf '      - name: %s\n        uses: docker/build-push-action@0000 # v7\n        with:\n' "$name"
+    printf '          context: .\n'
+    if [ "$#" = 1 ]; then
+        printf '          build-args: %s\n' "$1"
+    elif [ "$#" -gt 1 ]; then
+        printf '          build-args: |\n'
+        printf '            %s\n' "$@"
+    fi
+    [ -n "$cache" ] && printf '          cache-from: %s\n' "$cache"
+    printf '          provenance: false\n'
+}
+# shellcheck disable=SC2016 # the workflow expressions are meant to stay unexpanded
+{
+    {
+        printf 'jobs:\n  docker:\n    steps:\n'
+        step Build type=gha 'NUSADB_VERSION=${{ v }}'
+        printf '      - name: Smoke test\n        run: true\n'
+        step Push type=gha
+    } > "$work/push-without-args.yml"
+    {
+        printf 'jobs:\n  docker:\n    steps:\n'
+        step Build type=gha 'NUSADB_VERSION=${{ v }}'
+        step Push '' 'NUSADB_VERSION=${{ v }}'
+    } > "$work/push-without-cache.yml"
+    {
+        printf 'jobs:\n  docker:\n    steps:\n'
+        step Build type=gha 'NUSADB_VERSION=${{ v }}' CARGO_BUILD_JOBS=4
+        step Push type=gha 'NUSADB_VERSION=${{ v }}'
+    } > "$work/push-with-fewer-args.yml"
+    {
+        printf 'jobs:\n  docker:\n    steps:\n'
+        step Build type=gha 'NUSADB_VERSION=${{ v }}' CARGO_BUILD_JOBS=4
+        step Push type=gha 'NUSADB_VERSION=${{ v }}' CARGO_BUILD_JOBS=4
+    } > "$work/same-multi-line.yml"
+    {
+        printf 'jobs:\n  docker:\n    steps:\n'
+        step Build type=gha 'NUSADB_VERSION=${{ v }}'
+        printf '  other:\n    steps:\n'
+        step Push type=gha 'NUSADB_VERSION=${{ w }}'
+    } > "$work/push-in-another-job.yml"
+}
+expect "a push without the build-args of the build" "build steps differ" \
+    "$(same_build "$work/push-without-args.yml")"
+expect "a push without the cache-from of the build" "build steps differ" \
+    "$(same_build "$work/push-without-cache.yml")"
+expect "a push with fewer build-args than the build" "build steps differ" \
+    "$(same_build "$work/push-with-fewer-args.yml")"
+expect "build-args written over several lines" same "$(same_build "$work/same-multi-line.yml")"
+expect "a push with another version" "build steps differ" \
+    "$(same_build "$work/push-in-another-job.yml")"
 
 echo "$checks checks, $failed failed"
 [ "$failed" = 0 ]
