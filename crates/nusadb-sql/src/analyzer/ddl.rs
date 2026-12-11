@@ -675,12 +675,8 @@ fn resolve_column_defaults(
                     "a GENERATED column may not also have a DEFAULT".to_owned(),
                 ));
             }
-            let typed = analyze_expr(
-                &generated.expr,
-                &non_generated_scope,
-                catalog,
-                Some(column.ty),
-            )?;
+            let ty = checked_column_type(column, catalog)?;
+            let typed = analyze_expr(&generated.expr, &non_generated_scope, catalog, Some(ty))?;
             if crate::executor::ops::contains_subquery(&typed) {
                 return Err(Error::Unsupported(
                     "a GENERATED column expression may not contain a subquery".to_owned(),
@@ -689,7 +685,7 @@ fn resolve_column_defaults(
             super::require_immutable(&typed, "generation expression")?;
             let col = ColumnDef {
                 name: column.name.clone(),
-                ty: column.ty,
+                ty,
                 nullable: column.nullable,
             };
             super::typecheck::check_assignable(&col, &typed)?;
@@ -722,21 +718,58 @@ fn resolve_column_defaults(
         let (Some(expr), Some(sql)) = (&column.default, &column.default_sql) else {
             continue;
         };
-        let typed = analyze_expr(expr, &[], catalog, Some(column.ty))?;
-        if crate::executor::ops::contains_subquery(&typed) {
-            return Err(Error::Unsupported(
-                "a column DEFAULT may not contain a subquery".to_owned(),
-            ));
-        }
-        let col = ColumnDef {
-            name: column.name.clone(),
-            ty: column.ty,
-            nullable: column.nullable,
-        };
-        super::typecheck::check_assignable(&col, &typed)?;
+        check_column_default(column, expr, catalog)?;
         defaults.push((column.name.clone(), sql.clone()));
     }
     Ok(defaults)
+}
+
+/// The type the values of `column` are checked as: an enum column's `ENUM`, a domain column's base
+/// type, else its declared type. (The parser holds a user-defined type as text until the executor
+/// resolves it, too late for the column's default.)
+fn checked_column_type(
+    column: &ast::ColumnDef,
+    catalog: &dyn Catalog,
+) -> Result<ColumnType, Error> {
+    let Some(udt) = &column.udt_name else {
+        return Ok(column.ty);
+    };
+    if catalog.enum_labels(udt)?.is_some() {
+        return Ok(ColumnType::Enum);
+    }
+    Ok(catalog.domain_base_type(udt)?.unwrap_or(column.ty))
+}
+
+/// Check the `DEFAULT expr` of `column` as a value written to the column is checked: the value's
+/// type must be one the column takes, and a label for an enum column must be one of the enum's.
+///
+/// # Errors
+/// `0A000` for a subquery; `42804` for a value of a type the column does not take; `22P02` for a
+/// label the enum does not have.
+fn check_column_default(
+    column: &ast::ColumnDef,
+    expr: &ast::Expr,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
+    let ty = checked_column_type(column, catalog)?;
+    let typed = analyze_expr(expr, &[], catalog, Some(ty))?;
+    if crate::executor::ops::contains_subquery(&typed) {
+        return Err(Error::Unsupported(
+            "a column DEFAULT may not contain a subquery".to_owned(),
+        ));
+    }
+    let col = ColumnDef {
+        name: column.name.clone(),
+        ty,
+        nullable: column.nullable,
+    };
+    super::typecheck::check_assignable(&col, &typed)?;
+    if ty == ColumnType::Enum
+        && let Some(udt) = &column.udt_name
+    {
+        super::expr::coerce_text_literal_to_enum(typed, udt, catalog)?;
+    }
+    Ok(())
 }
 
 /// Resolve the `FOREIGN KEY` constraints of a `CREATE TABLE`. Child columns must exist on
@@ -1130,11 +1163,12 @@ pub(super) fn analyze_alter_table(
                         "a GENERATED column may not also have a DEFAULT".to_owned(),
                     ));
                 }
+                let ty = checked_column_type(&column, catalog)?;
                 let typed = analyze_expr(
                     &generated.expr,
                     &super::select::single_table_scope(&table),
                     catalog,
-                    Some(column.ty),
+                    Some(ty),
                 )?;
                 if crate::executor::ops::contains_subquery(&typed) {
                     return Err(Error::Unsupported(
@@ -1143,11 +1177,17 @@ pub(super) fn analyze_alter_table(
                 }
                 let col = ColumnDef {
                     name: column.name.clone(),
-                    ty: column.ty,
+                    ty,
                     nullable: column.nullable,
                 };
                 super::typecheck::check_assignable(&col, &typed)?;
                 super::require_immutable(&typed, "generation expression")?;
+            }
+            // The default of a column of an enum or a domain is checked as `CREATE TABLE` checks it.
+            if column.udt_name.is_some()
+                && let Some(default) = &column.default
+            {
+                check_column_default(&column, default, catalog)?;
             }
             if constraints.is_empty() && !column.unique {
                 AlterColumnOp::AddColumn(column)

@@ -6870,6 +6870,13 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::lookup_enum(self.engine, self.txn, name)
     }
 
+    fn domain_base_type(
+        &self,
+        name: &str,
+    ) -> Result<Option<nusadb_core::ColumnType>, nusadb_sql::Error> {
+        nusadb_sql::domain_base_type(self.engine, self.txn, name)
+    }
+
     fn partitions_to_prune(
         &self,
         parent: &str,

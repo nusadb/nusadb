@@ -3697,6 +3697,9 @@ impl Catalog for CteCatalog<'_> {
         // Enum types are engine-global; delegate.
         self.inner.enum_labels(name)
     }
+    fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
+        self.inner.domain_base_type(name)
+    }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.inner.prepared_transactions()

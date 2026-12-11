@@ -4380,20 +4380,15 @@ fn apply_column_op(
         _ => {},
     }
 
+    if let AlterColumnOp::AddColumn(column) = op
+        && let Some(udt) = &column.udt_name
+        && super::lookup_composite(engine, txn, udt)?.is_none()
+    {
+        return add_enum_or_domain_column(table, column, udt, engine, txn);
+    }
     let old_types = column_types(table);
     let core_op = match op {
         AlterColumnOp::AddColumn(column) => {
-            // A user-defined type name the parser deferred must name a type that exists, as
-            // `CREATE TABLE` requires: an unknown one is `42704`, not a silently untyped column.
-            if let Some(udt) = &column.udt_name
-                && super::lookup_enum(engine, txn, udt)?.is_none()
-                && super::lookup_composite(engine, txn, udt)?.is_none()
-                && super::lookup_domain(engine, txn, udt)?.is_none()
-            {
-                return Err(Error::ObjectNotFound(format!(
-                    "type \"{udt}\" does not exist"
-                )));
-            }
             rewrite_add_column(table, column, &old_types, engine, txn)?;
             AlterOp::AddColumn(ColumnDef {
                 name: column.name.clone(),
@@ -4932,6 +4927,75 @@ fn validate_add_unique_constraint(
 /// later inserts fill it too; a column with no default is backfilled with `NULL`. A `NOT NULL`
 /// column is allowed only with a default (which fills the rows) or on an empty table — a
 /// `NOT NULL` add with no default on a non-empty table is rejected (parity with the reference engine).
+/// `ADD COLUMN` of a column of an enum or a domain: the column `CREATE TABLE` declares of it. An
+/// enum column holds the enum's values; a domain column holds the domain's base type under the
+/// domain's `NOT NULL` and checks. The rows already there take the column's default, checked as a
+/// write of it is.
+///
+/// # Errors
+/// `42704` when `udt` names no type; `22P02` for a default that is no label of the enum; `23514`
+/// for a default the domain refuses; storage errors.
+fn add_enum_or_domain_column(
+    table: &TableSchema,
+    column: &ast::ColumnDef,
+    udt: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let mut column = column.clone();
+    let mut domain_checks = Vec::new();
+    let is_enum = super::lookup_enum(engine, txn, udt)?.is_some();
+    if is_enum {
+        column.ty = ColumnType::Enum;
+    } else if let Some(domain) = super::lookup_domain(engine, txn, udt)? {
+        column.ty = crate::parser::parse_column_type(&domain.base_type_sql)?;
+        column.nullable = column.nullable && !domain.not_null;
+        for (i, check) in domain.checks.iter().enumerate() {
+            domain_checks.push((
+                format!("{}{}_{i}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name),
+                crate::parser::substitute_check_value(check, &column.name)?,
+            ));
+        }
+    } else {
+        return Err(Error::ObjectNotFound(format!(
+            "type \"{udt}\" does not exist"
+        )));
+    }
+    rewrite_add_column(table, &column, &column_types(table), engine, txn)?;
+    engine.alter_table(
+        txn,
+        table.id,
+        &AlterOp::AddColumn(ColumnDef {
+            name: column.name.clone(),
+            ty: column.ty,
+            nullable: column.nullable,
+        }),
+    )?;
+    if is_enum {
+        super::store_enum_column(engine, txn, &table.schema, &table.name, &column.name, udt)?;
+    }
+    if domain_checks.is_empty() {
+        return Ok(());
+    }
+    let current = reread_table(table, engine, txn)?;
+    let rows = scan_rows(&current, engine, txn)?;
+    for (name, predicate_sql) in &domain_checks {
+        let predicate =
+            crate::analyzer::analyze_check_predicate(predicate_sql, &current, &dml::EmptyCatalog)?;
+        for row in &rows {
+            if matches!(eval::eval(&predicate, row)?, ast::Value::Bool(false)) {
+                return Err(nusadb_core::Error::ConstraintViolation(format!(
+                    "value for domain {udt} violates check constraint \"{name}\" in a row of \"{}\"",
+                    table.name
+                ))
+                .into());
+            }
+        }
+        engine.add_check_constraint(txn, table.id, name, predicate_sql.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub(super) fn rewrite_add_column(
     table: &TableSchema,
     column: &ast::ColumnDef,
@@ -4946,6 +5010,7 @@ pub(super) fn rewrite_add_column(
     // backfilled row by row; every later write recomputes it from the sentinel persisted below.
     if let Some(generated) = &column.generated {
         let expr = generated_add_column_expr(table, column, &generated.sql, engine, txn)?;
+        let labels = enum_labels_of(column, engine, txn)?;
         super::coldefault::set_default(
             &key,
             &column.name,
@@ -4960,6 +5025,9 @@ pub(super) fn rewrite_add_column(
             // Stored as the column's type, as a write stores it (an array into a TEXT column is
             // its text form).
             row::adopt_column_type(&mut value, column.ty)?;
+            if let Some((udt, labels)) = &labels {
+                row::coerce_enum(&mut value, labels, udt)?;
+            }
             if !column.nullable && matches!(value, ast::Value::Null) {
                 return Err(Error::NotNullViolation {
                     column: column.name.clone(),
@@ -4981,12 +5049,18 @@ pub(super) fn rewrite_add_column(
     // refused by the analyzer and never reach here.
     let backfill = match &column.default_sql {
         Some(sql) => {
-            let typed =
-                crate::analyzer::analyze_default_expr(sql, column.ty, &super::dml::EmptyCatalog)?;
+            let typed = crate::analyzer::analyze_default_expr(
+                sql,
+                column.ty,
+                &super::coldefault::StoredExprCatalog { engine, txn },
+            )?;
             let mut value = eval::eval(&typed, &Vec::new())?;
             // Stored as the column's type, as an `INSERT` taking the default stores it (an array
-            // into a TEXT column is its text form).
+            // into a TEXT column is its text form, a label into an enum column its value).
             row::adopt_column_type(&mut value, column.ty)?;
+            if let Some((udt, labels)) = enum_labels_of(column, engine, txn)? {
+                row::coerce_enum(&mut value, &labels, &udt)?;
+            }
             value
         },
         None => ast::Value::Null,
@@ -5025,6 +5099,20 @@ pub(super) fn rewrite_add_column(
 /// against the table with the new column appended (so it evaluates over a row of the new width).
 /// As at `CREATE TABLE`, it may read only the table's ordinary columns: neither another generated
 /// column nor the new column itself.
+/// The enum type of `column` and its labels, when it is an enum column.
+fn enum_labels_of(
+    column: &ast::ColumnDef,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<(String, Vec<String>)>, Error> {
+    match &column.udt_name {
+        Some(udt) if column.ty == ColumnType::Enum => {
+            Ok(super::lookup_enum(engine, txn, udt)?.map(|labels| (udt.clone(), labels)))
+        },
+        _ => Ok(None),
+    }
+}
+
 fn generated_add_column_expr(
     table: &TableSchema,
     column: &ast::ColumnDef,
@@ -5042,7 +5130,7 @@ fn generated_add_column_expr(
         expr_sql,
         &widened,
         column.ty,
-        &super::dml::EmptyCatalog,
+        &super::coldefault::StoredExprCatalog { engine, txn },
     )?;
     let generated = super::coldefault::generated_column_ordinals(table, engine, txn)?;
     let mut reads = Vec::new();

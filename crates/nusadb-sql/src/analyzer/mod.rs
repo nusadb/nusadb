@@ -403,6 +403,14 @@ pub trait Catalog {
         Ok(None)
     }
 
+    /// The base type of a user-defined domain named `name`, or `None` if no such domain exists.
+    /// Default `None`; the production adapter reads the domain registry. Used to type-check a
+    /// column default or generation expression of a domain column as its values are checked.
+    fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
+        let _ = name;
+        Ok(None)
+    }
+
     /// The prepared transactions of the database, for the `nusadb_prepared_xacts` view (see
     /// [`crate::two_phase`]). The default, for a catalog with no engine behind it, is none; the
     /// production adapters ask the engine.

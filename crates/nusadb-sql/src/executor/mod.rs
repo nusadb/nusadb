@@ -7024,6 +7024,10 @@ impl crate::Catalog for ExecCatalog<'_> {
         lookup_enum(self.engine, self.txn, name)
     }
 
+    fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
+        domain_base_type(self.engine, self.txn, name)
+    }
+
     // Access control, answered for the role in the `user` field: see the note on it.
 
     fn is_superuser(&self) -> bool {
@@ -7377,6 +7381,10 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn enum_labels(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
         lookup_enum(self.engine, self.txn, name)
+    }
+
+    fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
+        domain_base_type(self.engine, self.txn, name)
     }
 
     fn is_superuser(&self) -> bool {
@@ -9686,6 +9694,20 @@ fn run_drop_domain(
         crate::notice::skipped_missing(&format!("type \"{}\"", p.name));
     }
     Ok(ExecutionResult::DomainDropped)
+}
+
+/// The base type of the domain `name`, or `None` when there is no such domain.
+///
+/// # Errors
+/// Storage errors; the domain's stored base type not reading as a type.
+pub fn domain_base_type(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Option<ColumnType>, Error> {
+    lookup_domain(engine, txn, name)?
+        .map(|domain| crate::parser::parse_column_type(&domain.base_type_sql))
+        .transpose()
 }
 
 /// The definition of a user-defined domain, or `None` if no such domain exists.

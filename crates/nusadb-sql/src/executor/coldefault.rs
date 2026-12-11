@@ -777,7 +777,7 @@ pub(super) fn column_fills(
                 gen_sql,
                 table,
                 col.ty,
-                &super::dml::EmptyCatalog,
+                &StoredExprCatalog { engine, txn },
             )?)
         } else if let Some(seq) = serial_sequence(&sql) {
             let id = engine.lookup_sequence(seq)?.ok_or_else(|| {
@@ -800,7 +800,7 @@ pub(super) fn column_fills(
             ColumnFill::Expr(crate::analyzer::analyze_default_expr(
                 &sql,
                 col.ty,
-                &super::dml::EmptyCatalog,
+                &StoredExprCatalog { engine, txn },
             )?)
         };
         if let Some(slot) = fills.get_mut(index) {
@@ -980,4 +980,99 @@ fn repair_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<DefaultRepair, Er
     }
     engine.insert(txn, cat.id, &marker_row()?)?;
     Ok(report)
+}
+
+/// The catalog a stored column default or generation expression is analyzed under: no table, no
+/// access, as under [`EmptyCatalog`](crate::analyzer::EmptyCatalog), but the database's
+/// user-defined types, so a default that casts to an enum or composite type (`'a'::mood`) reads
+/// as it did when the column was declared.
+pub(super) struct StoredExprCatalog<'a> {
+    pub(super) engine: &'a dyn StorageEngine,
+    pub(super) txn: TxnId,
+}
+
+impl crate::Catalog for StoredExprCatalog<'_> {
+    fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+        crate::analyzer::EmptyCatalog.lookup_table(name)
+    }
+    fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
+        self
+    }
+    fn is_superuser(&self) -> bool {
+        false
+    }
+    fn current_user(&self) -> String {
+        String::new()
+    }
+    fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        crate::analyzer::EmptyCatalog.rls_enabled(schema, name)
+    }
+    fn lookup_policies(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<crate::analyzer::PolicyDef>, Error> {
+        crate::analyzer::EmptyCatalog.lookup_policies(schema, name)
+    }
+    fn has_privilege(
+        &self,
+        kind: ast::ObjectKind,
+        object: &str,
+        privilege: ast::Privilege,
+    ) -> Result<bool, Error> {
+        crate::analyzer::EmptyCatalog.has_privilege(kind, object, privilege)
+    }
+    fn has_column_privilege(
+        &self,
+        object: &str,
+        column: &str,
+        privilege: ast::Privilege,
+    ) -> Result<bool, Error> {
+        crate::analyzer::EmptyCatalog.has_column_privilege(object, column, privilege)
+    }
+    fn has_any_column_privilege(
+        &self,
+        object: &str,
+        privilege: ast::Privilege,
+    ) -> Result<bool, Error> {
+        crate::analyzer::EmptyCatalog.has_any_column_privilege(object, privilege)
+    }
+    fn may_grant_object(
+        &self,
+        kind: ast::ObjectKind,
+        object: &str,
+        privilege: ast::Privilege,
+    ) -> Result<bool, Error> {
+        crate::analyzer::EmptyCatalog.may_grant_object(kind, object, privilege)
+    }
+    fn may_create_role(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn may_create_database(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn may_administer_role(&self, _role: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn may_assume_role(&self, _role: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn role_exists(&self, _name: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn owns_object(&self, _kind: ast::ObjectKind, _object: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn lookup_composite(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<(String, crate::composite::FieldType)>>, Error> {
+        super::lookup_composite(self.engine, self.txn, name)
+    }
+    fn enum_labels(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
+        super::lookup_enum(self.engine, self.txn, name)
+    }
+    fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
+        super::domain_base_type(self.engine, self.txn, name)
+    }
 }

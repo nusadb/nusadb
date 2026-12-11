@@ -456,6 +456,9 @@ impl Catalog for RecordingCatalog<'_> {
     fn enum_labels(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
         self.inner.enum_labels(name)
     }
+    fn domain_base_type(&self, name: &str) -> Result<Option<nusadb_core::ColumnType>, Error> {
+        self.inner.domain_base_type(name)
+    }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }

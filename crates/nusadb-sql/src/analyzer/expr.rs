@@ -4573,7 +4573,7 @@ fn reject_mixed_enum_operands<'a>(
 
 /// If `operand` is a bare text literal, resolve it to the value of enum type `enum_type` (an unknown
 /// label is `22P02`); otherwise return it unchanged. Coerces the literal in `enum_col = 'label'`.
-fn coerce_text_literal_to_enum(
+pub(super) fn coerce_text_literal_to_enum(
     operand: TypedExpr,
     enum_type: &str,
     catalog: &dyn Catalog,
