@@ -189,6 +189,9 @@ pub(super) fn run_create_table(
                 // to this column (the CHECK's `VALUE` placeholder rewritten to the column name).
                 ty = crate::parser::parse_column_type(&domain.base_type_sql)?;
                 nullable = nullable && !domain.not_null;
+                // A domain over `SMALLINT` or `INTEGER` holds its column to that range, as a
+                // column declared of the base type is.
+                domain_checks.extend(super::int_width_check(&c.name, ty));
                 for (i, check) in domain.checks.iter().enumerate() {
                     let predicate = crate::parser::substitute_check_value(check, &c.name)?;
                     let name = format!("{}{}_{i}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, c.name);
@@ -4933,8 +4936,9 @@ fn validate_add_unique_constraint(
 /// write of it is.
 ///
 /// # Errors
-/// `42704` when `udt` names no type; `22P02` for a default that is no label of the enum; `23514`
-/// for a default the domain refuses; storage errors.
+/// `42704` when `udt` names no type; `22P02` for a default that is no label of the enum; `22003`
+/// for a default outside the range of a domain over `SMALLINT` or `INTEGER`; `23514` for a default
+/// the domain's checks refuse; storage errors.
 fn add_enum_or_domain_column(
     table: &TableSchema,
     column: &ast::ColumnDef,
@@ -4950,6 +4954,7 @@ fn add_enum_or_domain_column(
     } else if let Some(domain) = super::lookup_domain(engine, txn, udt)? {
         column.ty = crate::parser::parse_column_type(&domain.base_type_sql)?;
         column.nullable = column.nullable && !domain.not_null;
+        domain_checks.extend(super::int_width_check(&column.name, column.ty));
         for (i, check) in domain.checks.iter().enumerate() {
             domain_checks.push((
                 format!("{}{}_{i}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name),
@@ -4982,8 +4987,20 @@ fn add_enum_or_domain_column(
     for (name, predicate_sql) in &domain_checks {
         let predicate =
             crate::analyzer::analyze_check_predicate(predicate_sql, &current, &dml::EmptyCatalog)?;
+        let width_check = *name == format!("{}{}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name);
         for row in &rows {
             if matches!(eval::eval(&predicate, row)?, ast::Value::Bool(false)) {
+                if width_check {
+                    return Err(Error::Coded {
+                        message: if column.ty == ColumnType::SmallInt {
+                            "smallint out of range"
+                        } else {
+                            "integer out of range"
+                        }
+                        .to_owned(),
+                        sqlstate: "22003",
+                    });
+                }
                 return Err(nusadb_core::Error::ConstraintViolation(format!(
                     "value for domain {udt} violates check constraint \"{name}\" in a row of \"{}\"",
                     table.name

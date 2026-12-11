@@ -1752,7 +1752,10 @@ does not move the sequence. With `CYCLE` it wraps to the opposite bound instead.
 sequence where it was.
 
 `CREATE DOMAIN` accepts a base type and a `CHECK`; a `DEFAULT` or `COLLATE` on a domain is not
-accepted yet. A domain's `CHECK` follows the same [volatility](#volatility) rule as a table's.
+accepted yet. A domain's `CHECK` follows the same [volatility](#volatility) rule as a table's. A
+column of a domain over `SMALLINT` or `INTEGER` refuses a value outside that range (`22003`), as a
+column declared of the base type does; such a column made by a release before 0.1.0-beta.22 keeps
+taking any 64-bit value, as it did.
 
 ### Comments
 

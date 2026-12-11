@@ -129,6 +129,46 @@ async fn an_added_domain_column_takes_the_values_of_the_domain() {
 }
 
 #[tokio::test]
+async fn a_domain_column_holds_the_range_of_its_base_type() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    types(root).await;
+    ok(root, "CREATE DOMAIN small AS SMALLINT").await;
+    ok(root, "CREATE DOMAIN wide AS BIGINT").await;
+    ok(root, "CREATE TABLE t (id INT, p posint, s small, w wide)").await;
+    for (sql, code) in [
+        ("INSERT INTO t (id, p) VALUES (1, 5000000000)", "22003"),
+        (
+            "INSERT INTO t (id, p) VALUES (1, CAST(5000000000 AS BIGINT))",
+            "22003",
+        ),
+        ("INSERT INTO t (id, s) VALUES (1, 70000)", "22003"),
+        ("INSERT INTO t (id, p) VALUES (1, 0)", "23514"),
+    ] {
+        refused(root, sql, code).await;
+    }
+    ok(
+        root,
+        "INSERT INTO t VALUES (1, 2147483647, 32767, 5000000000)",
+    )
+    .await;
+    refused(root, "UPDATE t SET p = p + 1", "22003").await;
+    // A column `ADD COLUMN` adds holds the same range, and so does its default for the rows there.
+    refused(
+        root,
+        "ALTER TABLE t ADD COLUMN q posint DEFAULT 5000000000",
+        "22003",
+    )
+    .await;
+    ok(root, "ALTER TABLE t ADD COLUMN q small").await;
+    refused(root, "UPDATE t SET q = 40000", "22003").await;
+    assert_eq!(
+        lines(root, "SELECT id, p, s, w, q FROM t").await,
+        ["1|2147483647|32767|5000000000|-"]
+    );
+}
+
+#[tokio::test]
 async fn a_declared_default_or_generation_of_an_enum_or_domain_column_is_checked() {
     let mut db = Db::new().await;
     let root = &mut db.root;

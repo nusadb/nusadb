@@ -1559,8 +1559,9 @@ pub(super) struct ColumnCoercion {
     /// it ([`row::fit_array_elements`]).
     array_element: Option<ColumnType>,
     /// For a `SMALLINT` or `INTEGER` column without the range check its declared type adds (a
-    /// column `CREATE TABLE ... AS` made before its columns had one, a `SERIAL` column, a column of
-    /// a domain): its values are written as the 64-bit integers it has always taken.
+    /// `SERIAL` column, or a column that `CREATE TABLE ... AS` or a domain gave an earlier release
+    /// before such columns had one): its values are written as the 64-bit integers it has always
+    /// taken.
     unranged: bool,
 }
 

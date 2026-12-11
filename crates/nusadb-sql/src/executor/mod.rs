@@ -8353,6 +8353,21 @@ fn run_drop_database(
     Ok(ExecutionResult::DatabaseDropped)
 }
 
+/// The synthetic check, as `(name, predicate)`, that holds a `SMALLINT` or `INTEGER` column named
+/// `column` to the range of its width (`nusadb_typeck_<column>`, the check `CREATE TABLE` gives a
+/// column it declares of that type), or `None` for any other type.
+pub(super) fn int_width_check(column: &str, ty: ColumnType) -> Option<(String, String)> {
+    let (lo, hi) = match ty {
+        ColumnType::SmallInt => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        ColumnType::Int => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => return None,
+    };
+    Some((
+        format!("{}{column}", crate::SYNTHETIC_TYPE_CHECK_PREFIX),
+        format!("\"{}\" BETWEEN {lo} AND {hi}", column.replace('"', "\"\"")),
+    ))
+}
+
 /// `CREATE TABLE [IF NOT EXISTS] name [(cols)] AS <select>`: create a fresh table from the
 /// query's derived schema and seed it with the query's rows. Unlike a materialized view, the result
 /// is an independent table — no recorded definition, no incremental maintenance. With `IF NOT EXISTS`
@@ -8395,17 +8410,9 @@ fn run_create_table_as(
     // A `SMALLINT` or `INTEGER` column takes the range check of its width, as one `CREATE TABLE`
     // declares does, so a later write past the range is refused as there.
     for column in &def.columns {
-        let (lo, hi) = match column.ty {
-            ColumnType::SmallInt => (i64::from(i16::MIN), i64::from(i16::MAX)),
-            ColumnType::Int => (i64::from(i32::MIN), i64::from(i32::MAX)),
-            _ => continue,
-        };
-        let predicate = format!(
-            "\"{}\" BETWEEN {lo} AND {hi}",
-            column.name.replace('"', "\"\"")
-        );
-        let name = format!("{}{}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name);
-        engine.add_check_constraint(txn, table_id, &name, predicate.as_bytes())?;
+        if let Some((name, predicate)) = int_width_check(&column.name, column.ty) {
+            engine.add_check_constraint(txn, table_id, &name, predicate.as_bytes())?;
+        }
     }
     // Record the creator as owner, exactly as `run_create_table` does — without it a CTAS table
     // falls back to the bootstrap-superuser default and its own creator cannot read it. Like it,
