@@ -8,6 +8,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::indexing_slicing,
     reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
 )]
 
