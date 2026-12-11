@@ -1639,49 +1639,205 @@ pub(crate) fn key_order(descending: Option<bool>, nulls_first: Option<bool>) -> 
     out
 }
 
-/// The type each result column of the stored query `sql` is cast to, by position: the type a
-/// `CAST(... AS t)` or `...::t` making the whole column names, its length, precision and scale
-/// included, else `None`. Empty when `sql` is not one plain `SELECT` listing its columns one by one.
-pub(crate) fn projection_cast_types(sql: &str) -> Vec<Option<ColumnType>> {
+/// Where a result column of a stored query comes from, as the query's text says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnSource {
+    /// A `CAST(... AS t)` or `...::t` making the whole column: `t`, its length, precision and scale
+    /// included.
+    Cast(ColumnType),
+    /// The column `column` of a relation of the `FROM` list, read through `qualifier` (the
+    /// relation's alias, or its name) when the reference names one.
+    Column {
+        /// The relation the reference names, if it names one.
+        qualifier: Option<String>,
+        /// The column's name.
+        column: String,
+    },
+    /// Every column of the relation `qualifier` names (`x.*`), or of every relation (`*`).
+    All(Option<String>),
+    /// Anything else.
+    Other,
+}
+
+/// A relation of a stored query's `FROM` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FromRelation {
+    /// The schema a qualified name names.
+    pub(crate) schema: Option<String>,
+    /// The relation's name; for a derived table, its alias.
+    pub(crate) name: String,
+    /// The alias it is read through, if it has one.
+    pub(crate) alias: Option<String>,
+    /// Whether the alias renames its columns (`AS x (a, b)`), which hides the relation's own names.
+    pub(crate) renamed: bool,
+    /// For a derived table `(SELECT ...) AS x`, its own shape.
+    pub(crate) derived: Option<Box<QueryShape>>,
+}
+
+/// What the text of a stored query says of its result columns: where each comes from, and the
+/// relations of its `FROM` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueryShape {
+    /// Each item of the select list, in order, with the name it is listed under when the text
+    /// gives one (an alias, or the name of the column it reads).
+    pub(crate) columns: Vec<(Option<String>, ColumnSource)>,
+    /// The relations of the `FROM` list, in order.
+    pub(crate) relations: Vec<FromRelation>,
+    /// Whether a join lists a column of two relations once (`USING`, `NATURAL`), so `*` does
+    /// not list every column of each.
+    pub(crate) merges: bool,
+}
+
+/// The [`QueryShape`] of the stored query `sql`, or `None` when it is not one plain `SELECT`.
+pub(crate) fn query_shape(sql: &str) -> Option<QueryShape> {
     let dialect = NusaParserDialect;
-    let Ok(mut parser) = Parser::new(&dialect)
+    let mut parser = Parser::new(&dialect)
         .with_recursion_limit(SQL_RECURSION_LIMIT)
         .try_with_sql(sql)
-    else {
-        return Vec::new();
-    };
+        .ok()?;
     let Ok(sql::Statement::Query(query)) = parser.parse_statement() else {
-        return Vec::new();
+        return None;
     };
+    query_body_shape(&query)
+}
+
+/// [`query_shape`] of a parsed query.
+fn query_body_shape(query: &sql::Query) -> Option<QueryShape> {
+    if query.with.is_some() {
+        return None;
+    }
     let sql::SetExpr::Select(select) = query.body.as_ref() else {
-        return Vec::new();
+        return None;
     };
-    let mut types = Vec::with_capacity(select.projection.len());
+    let mut columns = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
-        let (sql::SelectItem::UnnamedExpr(expr) | sql::SelectItem::ExprWithAlias { expr, .. }) =
-            item
-        else {
-            return Vec::new();
-        };
-        types.push(match expr {
-            sql::Expr::Cast { data_type, .. } => {
-                let data_type =
-                    ddl::bpchar_as_character(data_type).unwrap_or_else(|| data_type.clone());
-                expr::char_cast_limit(&data_type).map_or_else(
-                    || convert_data_type(&data_type).ok(),
-                    |(n, blank_padded)| {
-                        Some(if blank_padded {
-                            ColumnType::Char(n)
-                        } else {
-                            ColumnType::VarChar(n)
-                        })
-                    },
-                )
+        columns.push(match item {
+            sql::SelectItem::UnnamedExpr(expr) => {
+                let source = column_source(expr);
+                let name = match &source {
+                    ColumnSource::Column { column, .. } => Some(column.clone()),
+                    _ => None,
+                };
+                (name, source)
             },
-            _ => None,
+            sql::SelectItem::ExprWithAlias { expr, alias } => {
+                (Some(fold_ident(alias)), column_source(expr))
+            },
+            sql::SelectItem::Wildcard(_) => (None, ColumnSource::All(None)),
+            sql::SelectItem::QualifiedWildcard(
+                sql::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => {
+                let last = name.0.last()?;
+                (None, ColumnSource::All(Some(fold_part(last).ok()?)))
+            },
+            _ => return None,
         });
     }
-    types
+    let mut relations = Vec::new();
+    let mut merges = false;
+    for from in &select.from {
+        relations.push(from_relation(&from.relation)?);
+        for join in &from.joins {
+            let (sql::JoinOperator::Join(constraint)
+            | sql::JoinOperator::Inner(constraint)
+            | sql::JoinOperator::Left(constraint)
+            | sql::JoinOperator::LeftOuter(constraint)
+            | sql::JoinOperator::Right(constraint)
+            | sql::JoinOperator::RightOuter(constraint)
+            | sql::JoinOperator::FullOuter(constraint)
+            | sql::JoinOperator::CrossJoin(constraint)) = &join.join_operator
+            else {
+                return None;
+            };
+            merges |= matches!(
+                constraint,
+                sql::JoinConstraint::Using(_) | sql::JoinConstraint::Natural
+            );
+            relations.push(from_relation(&join.relation)?);
+        }
+    }
+    Some(QueryShape {
+        columns,
+        relations,
+        merges,
+    })
+}
+
+/// Where the select-list expression `expr` comes from.
+fn column_source(expr: &sql::Expr) -> ColumnSource {
+    match expr {
+        sql::Expr::Nested(inner) => column_source(inner),
+        sql::Expr::Identifier(ident) => ColumnSource::Column {
+            qualifier: None,
+            column: fold_ident(ident),
+        },
+        sql::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let column = parts.last().map(fold_ident).unwrap_or_default();
+            let qualifier = parts.get(parts.len() - 2).map(fold_ident);
+            ColumnSource::Column { qualifier, column }
+        },
+        sql::Expr::Cast { data_type, .. } => {
+            let data_type =
+                ddl::bpchar_as_character(data_type).unwrap_or_else(|| data_type.clone());
+            let ty = expr::char_cast_limit(&data_type).map_or_else(
+                || convert_data_type(&data_type).ok(),
+                |(n, blank_padded)| {
+                    Some(if blank_padded {
+                        ColumnType::Char(n)
+                    } else {
+                        ColumnType::VarChar(n)
+                    })
+                },
+            );
+            ty.map_or(ColumnSource::Other, ColumnSource::Cast)
+        },
+        _ => ColumnSource::Other,
+    }
+}
+
+/// The [`FromRelation`] a `FROM` item names, or `None` for one that is neither a named relation
+/// nor a derived table.
+fn from_relation(factor: &sql::TableFactor) -> Option<FromRelation> {
+    let (alias, renamed) = match factor {
+        sql::TableFactor::Table { alias, .. } | sql::TableFactor::Derived { alias, .. } => (
+            alias.as_ref().map(|a| fold_ident(&a.name)),
+            alias.as_ref().is_some_and(|a| !a.columns.is_empty()),
+        ),
+        _ => return None,
+    };
+    match factor {
+        sql::TableFactor::Table {
+            name, args: None, ..
+        } => {
+            let parts = name
+                .0
+                .iter()
+                .map(fold_part)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let (schema, name) = match parts.as_slice() {
+                [name] => (None, name.clone()),
+                [schema, name] => (Some(schema.clone()), name.clone()),
+                _ => return None,
+            };
+            Some(FromRelation {
+                schema,
+                name,
+                alias,
+                renamed,
+                derived: None,
+            })
+        },
+        sql::TableFactor::Derived { subquery, .. } => Some(FromRelation {
+            schema: None,
+            name: alias.clone()?,
+            alias,
+            renamed,
+            derived: Some(Box::new(query_body_shape(subquery)?)),
+        }),
+        _ => None,
+    }
 }
 
 /// Whether the SQL text `sql` is a single function call (`lower(email)`), which an index definition

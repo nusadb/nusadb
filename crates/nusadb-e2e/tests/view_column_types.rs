@@ -133,3 +133,63 @@ async fn a_materialized_view_stores_its_counts_and_sums_whole() {
         ["3|6000000000|2"]
     );
 }
+
+#[tokio::test]
+async fn a_column_read_through_views_keeps_the_type_its_cast_names() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE VIEW app.cast_to AS SELECT CAST(i AS NUMERIC(4, 1)) AS n83 FROM src",
+        "CREATE VIEW once AS SELECT v3 FROM cast_to",
+        "CREATE VIEW twice AS SELECT x.v3 AS w, x.n83 FROM cast_to x JOIN src s ON s.v = x.v",
+        "CREATE VIEW thrice AS SELECT w FROM twice WHERE w IS NOT NULL",
+        "CREATE VIEW every AS SELECT * FROM cast_to",
+        "CREATE VIEW derived AS SELECT d.v3 FROM (SELECT v3, r FROM cast_to) AS d",
+        "CREATE VIEW computed AS SELECT upper(v3) AS u, v3 || 'x' AS vx FROM cast_to",
+        "CREATE VIEW other AS SELECT n83 FROM app.cast_to",
+        "CREATE MATERIALIZED VIEW stored AS SELECT v3, CAST(v AS CHAR(4)) AS c4, r FROM cast_to",
+        "CREATE VIEW over_stored AS SELECT v3, c4, r FROM stored",
+        "CREATE VIEW over_over AS SELECT s.c4 FROM over_stored s",
+    ] {
+        ok(root, sql).await;
+    }
+    let types = |table: &str| {
+        format!(
+            "SELECT column_name, data_type, character_maximum_length, numeric_precision, \
+             numeric_scale FROM information_schema.columns WHERE table_name = '{table}' \
+             AND table_schema = 'public' ORDER BY ordinal_position"
+        )
+    };
+    let varchar3 = "character varying|3|-|-";
+    for (table, expected) in [
+        ("once", vec![format!("v3|{varchar3}")]),
+        (
+            "twice",
+            vec![format!("w|{varchar3}"), "n83|numeric|-|8|3".to_owned()],
+        ),
+        ("thrice", vec![format!("w|{varchar3}")]),
+        ("derived", vec![format!("v3|{varchar3}")]),
+        (
+            "computed",
+            vec!["u|text|-|-|-".to_owned(), "vx|text|-|-|-".to_owned()],
+        ),
+        ("other", vec!["n83|numeric|-|4|1".to_owned()]),
+        (
+            "over_stored",
+            vec![
+                format!("v3|{varchar3}"),
+                "c4|character|4|-|-".to_owned(),
+                "r|real|-|-|-".to_owned(),
+            ],
+        ),
+        ("over_over", vec!["c4|character|4|-|-".to_owned()]),
+    ] {
+        assert_eq!(lines(root, &types(table)).await, expected, "{table}");
+    }
+    let every = lines(root, &types("every")).await;
+    let cast_to = lines(root, &types("cast_to")).await;
+    assert_eq!(every, cast_to);
+    assert!(every.contains(&format!("v3|{varchar3}")), "{every:?}");
+}

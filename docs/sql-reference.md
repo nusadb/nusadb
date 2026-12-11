@@ -3228,7 +3228,9 @@ still shows the `nextval('<sequence>')` it draws from. A plain view's column has
 expression (a count, a sum of integers, `row_number()` and `rank()` are `bigint`), the declared
 type of the table column it reads directly (`VARCHAR(5)` with its length, an enum with its name),
 or the type a `CAST` computing it names, with its length, precision and scale, and `is_nullable`
-`YES`. `SHOW COLUMNS FROM` a view lists the same types. A role sees a view's columns, and the
+`YES`. A column it reads directly from another view, a materialized view or a derived table has
+that column's type, the length, precision and scale a `CAST` gave it included, through any depth
+of views. `SHOW COLUMNS FROM` a view lists the same types. A role sees a view's columns, and the
 `udt_*` and identity columns of a table's column, when it owns the table or view (through a role
 it is a member of) or holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on that column;
 otherwise a table's column is listed with those five columns `NULL`, and a view's is not listed.
