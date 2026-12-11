@@ -120,12 +120,18 @@ fn stored_rows(
     let Some((names, stored)) = stored_table(catalog.name(), engine, txn)? else {
         return Ok(Vec::new());
     };
+    Ok(typed_rows(catalog, &names, &stored))
+}
+
+/// The rows of `catalog` from the rows `stored` of its stored table, whose columns are `names`:
+/// each column of the view typed from the stored column of its name, or its missing value.
+fn typed_rows(catalog: SystemCatalog, names: &[String], stored: &[Row]) -> Vec<Row> {
     let columns = catalog.columns();
     let at: Vec<Option<usize>> = columns
         .iter()
         .map(|(name, _)| names.iter().position(|n| n == name))
         .collect();
-    Ok(stored
+    stored
         .iter()
         .map(|row| {
             columns
@@ -137,7 +143,7 @@ fn stored_rows(
                 })
                 .collect()
         })
-        .collect())
+        .collect()
 }
 
 /// `nusadb_roles`: the built-in superuser, then every role created, each flagged `builtin` or not.
@@ -177,15 +183,23 @@ fn type_names(types: &[Option<ColumnType>]) -> ast::Value {
 /// `nusadb_functions`: the stored columns, with `param_count` an integer and `param_types` the type
 /// name of each parameter (`NULL` for a function an earlier release stored without types).
 fn functions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
-    let mut out = stored_rows(SystemCatalog::Functions, engine, txn)?;
-    let decoded = function::all_functions(engine, txn)?;
-    for (row, function) in out.iter_mut().zip(decoded) {
-        if let Some(types) = row.get_mut(7) {
-            *types = if function.param_count > 0 && function.param_types.iter().all(Option::is_none)
-            {
+    let catalog = SystemCatalog::Functions;
+    let Some((names, stored)) = stored_table(catalog.name(), engine, txn)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = typed_rows(catalog, &names, &stored);
+    let types_at = names.iter().position(|name| name == "param_types");
+    for (row, raw) in out.iter_mut().zip(&stored) {
+        let has_params = matches!(row.get(1), Some(ast::Value::Int(count)) if *count > 0);
+        let types = match types_at.and_then(|at| raw.get(at)) {
+            Some(ast::Value::Text(text)) => function::decode_param_types(text),
+            _ => Vec::new(),
+        };
+        if let Some(slot) = row.get_mut(7) {
+            *slot = if has_params && types.iter().all(Option::is_none) {
                 ast::Value::Null
             } else {
-                type_names(&function.param_types)
+                type_names(&types)
             };
         }
     }
