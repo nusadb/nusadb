@@ -10,6 +10,9 @@
 //! flags) are `NULL` on a row the reference would not show the role, and a view's columns are
 //! listed only to a role the reference would show them to.
 
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
 use super::*;
 use crate::rbac::ResolvedSession;
 
@@ -169,12 +172,13 @@ pub(super) fn view_column_rows(
     if views.is_empty() {
         return Ok(rows);
     }
+    let fingerprint = catalog_fingerprint(engine, txn)?;
     for (schema, name) in views {
         let object = format!("{schema}.{name}");
-        let Some(columns) = view_columns(engine, txn, &schema, &name) else {
+        let Some(columns) = cached_view_columns(engine, txn, &schema, &name, fingerprint) else {
             continue;
         };
-        for (pos, column) in columns.into_iter().enumerate() {
+        for (pos, column) in columns.iter().enumerate() {
             if !column_visible(session, engine, txn, &object, &column.name)? {
                 continue;
             }
@@ -199,6 +203,7 @@ pub(super) fn view_column_rows(
 }
 
 /// One result column of a view.
+#[derive(Debug, Clone)]
 pub(super) struct ViewColumn {
     /// The column's name.
     pub(super) name: String,
@@ -254,6 +259,144 @@ pub(super) fn view_columns(
             })
             .collect(),
     )
+}
+
+/// The views whose result columns [`cached_view_columns`] keeps, most.
+const MAX_CACHED_VIEWS: usize = 4096;
+
+/// The result columns of views as last worked out, shared by every session of the process.
+static VIEW_COLUMNS: LazyLock<Mutex<HashMap<ViewKey, CachedView>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The two hashers [`catalog_fingerprint`] combines, keyed once per process.
+static FINGERPRINT_HASHERS: LazyLock<(std::hash::RandomState, std::hash::RandomState)> =
+    LazyLock::new(|| (std::hash::RandomState::new(), std::hash::RandomState::new()));
+
+/// What the result columns of a view are worked out from besides the catalog: the database, the
+/// view, and the session's names (its search path, current schema and temporary schema), which a
+/// view made without a record of its names resolves them through.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ViewKey {
+    database: String,
+    schema: String,
+    name: String,
+    search_path: Vec<String>,
+    current_schema: String,
+    temp_schema: Option<String>,
+}
+
+/// A view's result columns and the catalog they were worked out under.
+struct CachedView {
+    fingerprint: u128,
+    columns: Arc<[ViewColumn]>,
+}
+
+/// The catalogs a view's result columns cannot depend on: who owns or may use what, the comments,
+/// the column defaults, and the state of sequences and indexes. Leaving them out keeps a grant, a
+/// comment or a `nextval` from making every view's columns be worked out again.
+const UNTYPED_CATALOGS: &[&str] = &[
+    crate::rbac::OWNER_CATALOG,
+    crate::rbac::PRIVILEGE_CATALOG,
+    crate::rbac::COLUMN_PRIVILEGE_CATALOG,
+    crate::rbac::REVOKED_DEFAULT_CATALOG,
+    crate::rbac::ROLE_CATALOG,
+    crate::rbac::ROLE_MEMBER_CATALOG,
+    crate::rbac::LEGACY_SEQUENCE_CATALOG,
+    super::comment::COMMENT_CATALOG,
+    super::seqcatalog::SEQUENCE_CATALOG,
+    super::coldefault::DEFAULT_CATALOG,
+    super::char_canon::CANON_CATALOG,
+    super::ops::VECTOR_GRAPH_CATALOG,
+];
+
+/// A digest of everything in the catalog, as `txn` sees it, that the result columns of a view can
+/// depend on: the name, id and columns of every table, and every row of each other catalog but
+/// those in [`UNTYPED_CATALOGS`]. Two transactions that see the same digest work out the same
+/// columns for a view.
+///
+/// # Errors
+/// Propagates storage errors.
+fn catalog_fingerprint(engine: &dyn StorageEngine, txn: TxnId) -> Result<u128, Error> {
+    /// Feeds formatted text to both hashers.
+    struct Both<'h>(&'h mut dyn Hasher, &'h mut dyn Hasher);
+    impl std::fmt::Write for Both<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.write(text.as_bytes());
+            self.1.write(text.as_bytes());
+            Ok(())
+        }
+    }
+    let (first, second) = &*FINGERPRINT_HASHERS;
+    let mut a = first.build_hasher();
+    let mut b = second.build_hasher();
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        if UNTYPED_CATALOGS.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
+            continue;
+        };
+        let mut both = Both(&mut a, &mut b);
+        std::fmt::Write::write_fmt(
+            &mut both,
+            format_args!("{schema}\0{name}\0{}\0{:?}\0", table.id.0, table.columns),
+        )
+        .map_err(|e| Error::Internal(e.to_string()))?;
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+            let mut scan = engine.scan(txn, table.id)?;
+            while let Some((_, bytes)) = scan.try_next()? {
+                bytes.len().hash(&mut a);
+                bytes.len().hash(&mut b);
+                a.write(&bytes);
+                b.write(&bytes);
+            }
+        }
+    }
+    Ok(u128::from(a.finish()) << 64 | u128::from(b.finish()))
+}
+
+/// [`view_columns`] of the view `schema.name`, as last worked out under the catalog digest
+/// `fingerprint` (see [`catalog_fingerprint`]) when that is the digest the columns were worked out
+/// under, and worked out (and kept) otherwise.
+fn cached_view_columns(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    fingerprint: u128,
+) -> Option<Arc<[ViewColumn]>> {
+    let catalog = ExecCatalog::new(engine, txn);
+    let key = ViewKey {
+        database: super::session_ctx::current_database(),
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+        search_path: crate::Catalog::search_path(&catalog),
+        current_schema: crate::Catalog::current_schema(&catalog),
+        temp_schema: crate::Catalog::temp_schema(&catalog),
+    };
+    let held = VIEW_COLUMNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .filter(|cached| cached.fingerprint == fingerprint)
+        .map(|cached| Arc::clone(&cached.columns));
+    if held.is_some() {
+        return held;
+    }
+    let columns: Arc<[ViewColumn]> = view_columns(engine, txn, schema, name)?.into();
+    let mut cache = VIEW_COLUMNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_CACHED_VIEWS && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedView {
+            fingerprint,
+            columns: Arc::clone(&columns),
+        },
+    );
+    drop(cache);
+    Some(columns)
 }
 
 /// The type each result column of the view `schema.name` is cast to by its definition, by position,

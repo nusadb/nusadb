@@ -2926,7 +2926,7 @@ pub(super) fn warm_vector_index(
 /// kept.
 // The chunked-format catalog uses a distinct name from any earlier single-tuple `…_graphs` table,
 // so a fresh 3-column table is always created and an old table (a different shape) is never touched.
-const VECTOR_GRAPH_CATALOG: &str = "nusadb_vector_index_graph_chunks";
+pub(super) const VECTOR_GRAPH_CATALOG: &str = "nusadb_vector_index_graph_chunks";
 const VECTOR_GRAPH_SCHEMA: [ColumnType; 3] = [ColumnType::Text, ColumnType::Int, ColumnType::Bytes];
 /// Max bytes of graph blob per catalog row, chosen so a chunk row stays inline in one leaf (about
 /// 8 KB) with room for the row's name, chunk number, and encoding framing.
