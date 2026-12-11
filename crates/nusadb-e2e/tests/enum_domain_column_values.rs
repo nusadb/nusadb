@@ -389,3 +389,40 @@ async fn an_added_default_is_read_as_its_column_type() {
     }
     assert_eq!(lines(root, "SELECT count(*) FROM bare").await, ["0"]);
 }
+
+#[tokio::test]
+async fn a_declared_default_is_read_as_its_column_type() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE DOMAIN pos AS INT CHECK (VALUE > 0)",
+        "CREATE TABLE c (id INT, i INT DEFAULT '0', b BOOLEAN DEFAULT 't', p pos DEFAULT '5')",
+        "INSERT INTO c (id) VALUES (1)",
+        "CREATE TABLE full (id INT)",
+        "INSERT INTO full VALUES (1)",
+        "ALTER TABLE full ADD COLUMN p pos DEFAULT '5'",
+        "CREATE TABLE bare (id INT)",
+        "ALTER TABLE bare ADD COLUMN p pos DEFAULT '6'",
+        "INSERT INTO bare (id) VALUES (1)",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(
+        lines(root, "SELECT id, i, b, p FROM c").await,
+        ["1|0|true|5"]
+    );
+    assert_eq!(lines(root, "SELECT id, p FROM full").await, ["1|5"]);
+    assert_eq!(lines(root, "SELECT id, p FROM bare").await, ["1|6"]);
+    // A quoted integer out of the column's range is refused where the column is declared, whether
+    // the table has rows or not.
+    for (column, code) in [
+        ("c SMALLINT DEFAULT '40000'", "22003"),
+        ("c INT DEFAULT '2147483648'", "22003"),
+        ("c pos DEFAULT '2147483648'", "22003"),
+    ] {
+        refused(root, &format!("CREATE TABLE d ({column})"), code).await;
+        refused(root, &format!("ALTER TABLE full ADD COLUMN {column}"), code).await;
+        refused(root, &format!("ALTER TABLE bare ADD COLUMN {column}"), code).await;
+    }
+}
+

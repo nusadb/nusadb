@@ -5114,6 +5114,13 @@ pub(super) fn rewrite_add_column(
             // Stored as the column's type, as an `INSERT` taking the default stores it (an array
             // into a TEXT column is its text form, a label into an enum column its value).
             row::adopt_column_type(&mut value, column.ty)?;
+            // A quoted integer out of a `SMALLINT` or `INTEGER` column's range is refused, rows or
+            // not, as it is when the column is declared by `CREATE TABLE`.
+            if let ast::Value::Text(text) = &value
+                && let Some(error) = crate::analyzer::quoted_integer_range_error(text, column.ty)
+            {
+                return Err(error);
+            }
             // With no row to fill, a volatile default is not one value (each row would take its
             // own), and one that does not read as the column's type is refused when a row takes it.
             if has_rows()?

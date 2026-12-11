@@ -691,6 +691,33 @@ pub(crate) fn analyze_default_expr(
     Ok(expr::coerce_default_literal(typed, target))
 }
 
+/// The error a quoted integer `text` gives as a value of a `SMALLINT` or `INTEGER` column of type
+/// `column` when it is outside the column's range (`22003`); `None` when it is in range, is no
+/// integer, or the column is of another type.
+pub(crate) fn quoted_integer_range_error(text: &str, column: ColumnType) -> Option<Error> {
+    if !matches!(column, ColumnType::SmallInt | ColumnType::Int) {
+        return None;
+    }
+    let out_of_range =
+        match crate::executor::eval::cast_value(ast::Value::Text(text.to_owned()), ColumnType::Int)
+        {
+            Ok(ast::Value::Int(value)) => match column {
+                ColumnType::SmallInt => i16::try_from(value).is_err(),
+                _ => i32::try_from(value).is_err(),
+            },
+            Err(Error::IntegerOutOfRange) => true,
+            _ => false,
+        };
+    match (out_of_range, column) {
+        (false, _) => None,
+        (true, ColumnType::SmallInt) => Some(Error::Coded {
+            message: "smallint out of range".to_owned(),
+            sqlstate: "22003",
+        }),
+        (true, _) => Some(Error::IntegerOutOfRange),
+    }
+}
+
 /// Whether a value of `expr` may differ from one evaluation to the next: it calls a volatile
 /// built-in (`random()`, `clock_timestamp()`, ...) or a user-defined function, which carries no
 /// volatility of its own and so counts as volatile.

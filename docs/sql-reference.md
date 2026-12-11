@@ -1310,9 +1310,11 @@ type's length, precision, range and labels even when the table has no rows. Two 
 are checked only when a row takes them if the table is empty: a volatile one such as `random()`,
 which gives each row a value of its own, and one that does not read as the column's type (a
 timestamp's `'infinity'`, a date's `'today'`); with rows in the table they are checked at once.
-The domain's checks and `NOT NULL` are checked against the rows there are. In `CREATE TABLE` the
-default and the generated value are checked when a row takes them. A default or generation expression of another type is refused when the column is
-declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
+The domain's checks and `NOT NULL` are checked against the rows there are. In `CREATE TABLE` a
+quoted default is read as the column's type too, a quoted integer out of a `SMALLINT` or `INTEGER`
+column's range is refused when the column is declared (`22003`), and the default and the generated
+value are otherwise checked when a row takes them. A default or generation expression of another
+type is refused when the column is declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
 
 A release before 0.1.0-beta.22 added such a column as a plain `TEXT` column, which keeps taking any
 text. To make it a column of its type, add one, copy the values, and drop the old column:

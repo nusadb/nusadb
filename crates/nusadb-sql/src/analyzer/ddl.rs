@@ -741,11 +741,13 @@ fn checked_column_type(
 }
 
 /// Check the `DEFAULT expr` of `column` as a value written to the column is checked: the value's
-/// type must be one the column takes, and a label for an enum column must be one of the enum's.
+/// type must be one the column takes, and a label for an enum column must be one of the enum's. A
+/// quoted literal that reads as the column's type is one of that type (`INT DEFAULT '0'`).
 ///
 /// # Errors
-/// `0A000` for a subquery; `42804` for a value of a type the column does not take; `22P02` for a
-/// label the enum does not have.
+/// `0A000` for a subquery; `42804` for a value of a type the column does not take; `22003` for a
+/// quoted integer out of a `SMALLINT` or `INTEGER` column's range; `22P02` for a label the enum
+/// does not have.
 fn check_column_default(
     column: &ast::ColumnDef,
     expr: &ast::Expr,
@@ -753,6 +755,14 @@ fn check_column_default(
 ) -> Result<(), Error> {
     let ty = checked_column_type(column, catalog)?;
     let typed = analyze_expr(expr, &[], catalog, Some(ty))?;
+    // A quoted integer read as a `SMALLINT` or `INTEGER` is held to the column's width here, as the
+    // value is when a row takes it.
+    if let TypedExprKind::Literal(ast::Value::Text(text)) = &typed.kind
+        && let Some(error) = super::quoted_integer_range_error(text, ty)
+    {
+        return Err(error);
+    }
+    let typed = super::expr::coerce_default_literal(typed, ty);
     if crate::executor::ops::contains_subquery(&typed) {
         return Err(Error::Unsupported(
             "a column DEFAULT may not contain a subquery".to_owned(),
