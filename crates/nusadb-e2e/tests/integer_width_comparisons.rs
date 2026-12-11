@@ -142,6 +142,38 @@ async fn a_subquery_comparison_takes_an_integer_of_any_width() {
         .await,
         "true"
     );
+    // The subquery's column is read in the common type too: a date meets a TIMESTAMPTZ probe as
+    // the midnight of the session's time zone, so the answer follows the zone as `=` does.
+    ok(root, "SET TIME ZONE '+07'").await;
+    for (sql, expected) in [
+        (
+            "SELECT TIMESTAMPTZ '2024-01-02 00:00:00+07' IN (SELECT DATE '2024-01-02')",
+            "true",
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2024-01-02 00:00:00+00' IN (SELECT DATE '2024-01-02')",
+            "false",
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2024-01-02 00:00:00+07' = ANY (SELECT DATE '2024-01-02')",
+            "true",
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2024-01-02 00:00:00+00' > ALL (SELECT DATE '2024-01-02')",
+            "true",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-02 12:00:00' > ALL (SELECT DATE '2024-01-02')",
+            "true",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-02 00:00:00' IN (SELECT DATE '2024-01-02')",
+            "true",
+        ),
+    ] {
+        assert_eq!(one(root, sql).await, expected, "{sql}");
+    }
+    ok(root, "SET TIME ZONE 'UTC'").await;
     // Types a comparison refuses are still refused.
     refused(root, "SELECT i FROM p WHERE i IN (SELECT 'x')", "42804").await;
     refused(
