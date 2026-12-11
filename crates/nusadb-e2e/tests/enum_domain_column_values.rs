@@ -375,6 +375,7 @@ async fn an_added_default_is_read_as_its_column_type() {
     // A default that reads as the type is still held to its length, precision, bit length and
     // labels on an empty table.
     ok(root, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    ok(root, "CREATE TABLE bare (id INT)").await;
     for (column, code) in [
         ("c VARCHAR(3) DEFAULT 'abcd'", "22001"),
         ("c NUMERIC(5, 2) DEFAULT '1234.5'", "22003"),
@@ -384,11 +385,7 @@ async fn an_added_default_is_read_as_its_column_type() {
         ("c SMALLINT DEFAULT '40000'", "22003"),
         ("c mood DEFAULT 'happy'", "22P02"),
     ] {
-        refused(
-            root,
-            &format!("ALTER TABLE empty ADD COLUMN {column}"),
-            code,
-        )
-        .await;
+        refused(root, &format!("ALTER TABLE bare ADD COLUMN {column}"), code).await;
     }
+    assert_eq!(lines(root, "SELECT count(*) FROM bare").await, ["0"]);
 }
