@@ -109,7 +109,7 @@ async fn show_columns_lists_a_views_columns_to_a_role_that_may_read_it() {
         lines(&mut db.owner, "SHOW COLUMNS FROM v").await,
         [
             "i|INT|true",
-            "b|TEXT|true",
+            "b|VARCHAR(5)|true",
             "n2|NUMERIC|true",
             "m|ENUM|true",
             "lb|TEXT|true"

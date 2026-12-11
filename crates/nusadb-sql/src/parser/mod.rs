@@ -1639,6 +1639,51 @@ pub(crate) fn key_order(descending: Option<bool>, nulls_first: Option<bool>) -> 
     out
 }
 
+/// The type each result column of the stored query `sql` is cast to, by position: the type a
+/// `CAST(... AS t)` or `...::t` making the whole column names, its length, precision and scale
+/// included, else `None`. Empty when `sql` is not one plain `SELECT` listing its columns one by one.
+pub(crate) fn projection_cast_types(sql: &str) -> Vec<Option<ColumnType>> {
+    let dialect = NusaParserDialect;
+    let Ok(mut parser) = Parser::new(&dialect)
+        .with_recursion_limit(SQL_RECURSION_LIMIT)
+        .try_with_sql(sql)
+    else {
+        return Vec::new();
+    };
+    let Ok(sql::Statement::Query(query)) = parser.parse_statement() else {
+        return Vec::new();
+    };
+    let sql::SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let mut types = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let (sql::SelectItem::UnnamedExpr(expr) | sql::SelectItem::ExprWithAlias { expr, .. }) =
+            item
+        else {
+            return Vec::new();
+        };
+        types.push(match expr {
+            sql::Expr::Cast { data_type, .. } => {
+                let data_type =
+                    ddl::bpchar_as_character(data_type).unwrap_or_else(|| data_type.clone());
+                expr::char_cast_limit(&data_type).map_or_else(
+                    || convert_data_type(&data_type).ok(),
+                    |(n, blank_padded)| {
+                        Some(if blank_padded {
+                            ColumnType::Char(n)
+                        } else {
+                            ColumnType::VarChar(n)
+                        })
+                    },
+                )
+            },
+            _ => None,
+        });
+    }
+    types
+}
+
 /// Whether the SQL text `sql` is a single function call (`lower(email)`), which an index definition
 /// writes without parentheses of its own.
 pub(crate) fn is_function_call(sql: &str) -> bool {

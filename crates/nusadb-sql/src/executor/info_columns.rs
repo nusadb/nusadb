@@ -189,8 +189,8 @@ pub(super) fn view_column_rows(
 pub(super) struct ViewColumn {
     /// The column's name.
     pub(super) name: String,
-    /// Its type: the declared type of the table column it reads straight from, else the type of
-    /// the expression computing it.
+    /// Its type: the declared type of the table column it reads straight from, else the type a
+    /// `CAST` computing it names, else the type of the expression computing it.
     pub(super) ty: ColumnType,
     /// The table column it reads straight from, if any.
     origin: Option<describe::ColumnOrigin>,
@@ -220,13 +220,19 @@ pub(super) fn view_columns(
         return None;
     };
     let origins = describe::plan_column_origins(&physical, engine, txn).unwrap_or_default();
+    let casts = cast_types(&catalog, schema, name);
     Some(
         plan.projection
             .into_iter()
             .enumerate()
             .map(|(at, p)| {
                 let origin = origins.get(at).cloned().flatten();
-                let ty = origin.as_ref().map_or(p.expr.ty, |o| o.declared);
+                let cast = casts.get(at).copied().flatten();
+                let ty = origin
+                    .as_ref()
+                    .map(|o| o.declared)
+                    .or(cast)
+                    .unwrap_or(p.expr.ty);
                 ViewColumn {
                     name: p.name,
                     ty,
@@ -235,6 +241,51 @@ pub(super) fn view_columns(
             })
             .collect(),
     )
+}
+
+/// The type each result column of the view `schema.name` is cast to by its definition, by position,
+/// where that type says more than the cast expression's type does: a length, a precision and
+/// scale, or `REAL`. Empty when the definition is not a single `SELECT` listing its columns one by
+/// one.
+fn cast_types(catalog: &dyn crate::Catalog, schema: &str, name: &str) -> Vec<Option<ColumnType>> {
+    let key = crate::analyzer::qualified_display(schema, name);
+    let Ok(Some(sql)) = catalog.lookup_view(&key) else {
+        return Vec::new();
+    };
+    crate::parser::projection_cast_types(&sql)
+        .into_iter()
+        .map(|ty| {
+            ty.filter(|ty| {
+                matches!(
+                    ty,
+                    ColumnType::VarChar(_)
+                        | ColumnType::Char(_)
+                        | ColumnType::Real
+                        | ColumnType::Numeric { .. }
+                )
+            })
+        })
+        .collect()
+}
+
+/// `schema` with each column typed as `information_schema.columns` types it when `schema` is the
+/// result of a plain view (see [`view_columns`]), and unchanged otherwise.
+pub(super) fn with_view_column_types(
+    mut schema: TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> TableSchema {
+    if schema.id != nusadb_core::TableId(0) {
+        return schema;
+    }
+    if let Some(columns) = view_columns(engine, txn, &schema.schema, &schema.name)
+        && columns.len() == schema.columns.len()
+    {
+        for (column, typed) in schema.columns.iter_mut().zip(columns) {
+            column.ty = typed.ty;
+        }
+    }
+    schema
 }
 
 /// `information_schema.parameters`: one row per parameter of every function and procedure the

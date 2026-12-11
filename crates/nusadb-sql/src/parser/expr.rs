@@ -1702,7 +1702,7 @@ fn convert_ceil_floor(
 /// (`TEXT`, `VARCHAR`/`CHAR` without a length, or `VARCHAR(MAX)`). An explicit cast truncates to `n`
 /// characters; for `CHAR(n)` (bpchar) the second tuple field is `true`, so the caller additionally
 /// strips trailing blanks (they are insignificant), while `VARCHAR(n)` keeps them.
-fn char_cast_limit(ty: &sql::DataType) -> Option<(u32, bool)> {
+pub(super) fn char_cast_limit(ty: &sql::DataType) -> Option<(u32, bool)> {
     use sql::DataType as D;
     // `blank_padded` is `true` for `CHAR(n)`/`CHARACTER(n)` (bpchar — trailing blanks are
     // insignificant) and `false` for the `VARCHAR(n)` family.
