@@ -72,43 +72,30 @@ SELECT b & NULL, NULL | b, s << NULL, ~CAST(NULL AS bigint) FROM bw WHERE id = 1
 ----
 NULL NULL NULL NULL
 
-# An INT- or SMALLINT-typed value that has outgrown its width (a SUM past 2^31 or 2^15) is refused
-# by every bitwise operator rather than truncated, as arithmetic refuses it.
+# A SUM of INT or SMALLINT values is a BIGINT, so a total past 2^31 or 2^15 takes part in every
+# bitwise operator and in arithmetic at 64 bits.
 statement ok
 CREATE TABLE wide (x INT, sm SMALLINT)
 
 statement ok
 INSERT INTO wide VALUES (2000000000, 30000), (2000000000, 30000)
 
-statement error integer out of range
-SELECT SUM(x) >> 1 FROM wide
-
-statement error integer out of range
-SELECT SUM(x) << 1 FROM wide
-
-statement error integer out of range
-SELECT SUM(x) & 1 FROM wide
-
-statement error integer out of range
-SELECT 1 | SUM(x) FROM wide
-
-statement error integer out of range
-SELECT ~SUM(x) FROM wide
-
-statement error integer out of range
-SELECT SUM(sm) >> 0 FROM wide
-
-statement error integer out of range
-SELECT SUM(sm) & CAST(1 AS smallint) FROM wide
-
-# Against an INT the result is an INT, which 60000 fits.
-query I
-SELECT SUM(sm) & 1 FROM wide
+query IIIII
+SELECT SUM(x) >> 1, SUM(x) << 1, SUM(x) & 1, 1 | SUM(x), ~SUM(x) FROM wide
 ----
-0
+2000000000 8000000000 0 4000000001 -4000000001
+
+query IIII
+SELECT SUM(sm) >> 0, SUM(sm) & CAST(1 AS smallint), SUM(sm) & 1, SUM(x) + 1 FROM wide
+----
+60000 0 0 4000000001
+
+# A total cast back to INT is checked against the INT range.
+statement error integer out of range
+SELECT CAST(SUM(x) AS int) FROM wide
 
 statement error integer out of range
-SELECT SUM(x) + 1 FROM wide
+SELECT CAST(SUM(x) AS int) >> 1 FROM wide
 
 # Cast to BIGINT for a 64-bit operation.
 query III

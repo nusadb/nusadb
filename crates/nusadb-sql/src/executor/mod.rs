@@ -8382,6 +8382,21 @@ fn run_create_table_as(
             .collect(),
     };
     let table_id = engine.create_table(txn, &def)?;
+    // A `SMALLINT` or `INTEGER` column takes the range check of its width, as one `CREATE TABLE`
+    // declares does, so a later write past the range is refused as there.
+    for column in &def.columns {
+        let (lo, hi) = match column.ty {
+            ColumnType::SmallInt => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            ColumnType::Int => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => continue,
+        };
+        let predicate = format!(
+            "\"{}\" BETWEEN {lo} AND {hi}",
+            column.name.replace('"', "\"\"")
+        );
+        let name = format!("{}{}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name);
+        engine.add_check_constraint(txn, table_id, &name, predicate.as_bytes())?;
+    }
     // Record the creator as owner, exactly as `run_create_table` does — without it a CTAS table
     // falls back to the bootstrap-superuser default and its own creator cannot read it. Like it,
     // the table takes no grant left under its name.

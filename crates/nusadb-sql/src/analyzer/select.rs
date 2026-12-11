@@ -4492,9 +4492,10 @@ pub(super) fn analyze_projection(
                     projection.push(Projection {
                         expr: TypedExpr {
                             kind: TypedExprKind::Column(index),
-                            // Physical type: VARCHAR/CHAR project as TEXT (declared length is
-                            // catalog metadata only).
-                            ty: col.def.ty.physical(),
+                            // The type a reference to the column has: VARCHAR/CHAR project as
+                            // TEXT (the declared length is catalog metadata only) and an integer
+                            // keeps its width.
+                            ty: super::expr_type(col.def.ty),
                         },
                         name: col.def.name.clone(),
                     });
@@ -4512,9 +4513,10 @@ pub(super) fn analyze_projection(
                     projection.push(Projection {
                         expr: TypedExpr {
                             kind: TypedExprKind::Column(index),
-                            // Physical type: VARCHAR/CHAR project as TEXT (declared length is
-                            // catalog metadata only).
-                            ty: col.def.ty.physical(),
+                            // The type a reference to the column has: VARCHAR/CHAR project as
+                            // TEXT (the declared length is catalog metadata only) and an integer
+                            // keeps its width.
+                            ty: super::expr_type(col.def.ty),
                         },
                         name: col.def.name.clone(),
                     });
@@ -4692,23 +4694,32 @@ fn analyze_set_returning(
                     ty: element_ty,
                 });
             }
-            // Integer form.
-            if start.ty != Int && !is_null_literal(&start) {
+            // Integer form: integers of any width; the elements take the widest of them.
+            if !super::expr::is_integer_type(start.ty) && !is_null_literal(&start) {
                 return Err(Error::TypeMismatch {
                     context: format!("{}() argument", func.name()),
                     expected: Int,
                     found: start.ty,
                 });
             }
+            // At least INTEGER, as the reference has no SMALLINT series.
+            let mut element_ty = if is_null_literal(&start) {
+                Int
+            } else {
+                super::wider_int(Int, start.ty)
+            };
             let mut typed_args = vec![start];
             for arg in rest {
                 let typed = analyze_expr(arg, scope, catalog, Some(Int))?;
-                if typed.ty != Int && !is_null_literal(&typed) {
+                if !super::expr::is_integer_type(typed.ty) && !is_null_literal(&typed) {
                     return Err(Error::TypeMismatch {
                         context: format!("{}() argument", func.name()),
                         expected: Int,
                         found: typed.ty,
                     });
+                }
+                if !is_null_literal(&typed) {
+                    element_ty = super::wider_int(element_ty, typed.ty);
                 }
                 typed_args.push(typed);
             }
@@ -4717,7 +4728,7 @@ fn analyze_set_returning(
                     func,
                     args: typed_args,
                 },
-                ty: Int,
+                ty: element_ty,
             });
         },
         // REGEXP_SPLIT_TO_TABLE(s, pattern [, flags]): two or three TEXT arguments → one TEXT per
@@ -4839,12 +4850,12 @@ pub(super) fn analyze_aggregate(
     // aggregate — the inner aggregate is computed at the group level and the window runs over the
     // grouped rows (double aggregation).
     match (func, arg) {
-        // COUNT(*) — no arg; counts every input row.
-        (ast::AggregateFunc::Count, None) => Ok((None, ColumnType::Int)),
+        // COUNT(*): no arg; counts every input row. A count is a BIGINT, as in the reference.
+        (ast::AggregateFunc::Count, None) => Ok((None, ColumnType::BigInt)),
         // COUNT(expr) — counts non-NULL `expr`.
         (ast::AggregateFunc::Count, Some(arg)) => {
             let typed = analyze_expr_agg(arg, scope, catalog, None, aggregates.as_deref_mut())?;
-            Ok((Some(typed), ColumnType::Int))
+            Ok((Some(typed), ColumnType::BigInt))
         },
         // SUM(expr) / AVG(expr) over a numeric or INTERVAL argument. SUM(Int)→Int, SUM(Float)→Float.
         (ast::AggregateFunc::Sum | ast::AggregateFunc::Avg, Some(arg)) => {
@@ -4862,11 +4873,10 @@ pub(super) fn analyze_aggregate(
                     found: typed.ty,
                 });
             }
-            // SUM keeps the argument type (Int->Int, Float->Float, Numeric->Numeric), except
-            // SUM(BIGINT) promotes to NUMERIC: a total over 64-bit values can exceed the 64-bit
-            // range, and NUMERIC holds the exact large sum instead of overflowing. SUM(INT)/
-            // SUM(SMALLINT) stay integer — their sum's target is the wider 64-bit integer, which
-            // still errors on the (far rarer) overflow past it. AVG over an exact type (Int /
+            // SUM of SMALLINT or INT is a BIGINT, and SUM(BIGINT) a NUMERIC: a total can exceed
+            // the range of its arguments' type, so it takes a wider one, as in the reference. SUM
+            // of FLOAT stays FLOAT and SUM of NUMERIC is a NUMERIC without the argument's
+            // precision and scale (the total may need more digits). AVG over an exact type (Int /
             // NUMERIC) is exact NUMERIC — `AVG(int)` must not lose precision in f64; only AVG of
             // FLOAT stays FLOAT.
             let unconstrained_numeric = ColumnType::Numeric {
@@ -4883,14 +4893,31 @@ pub(super) fn analyze_aggregate(
                 },
                 // Only SUM reaches these arms (AVG is handled above).
                 ast::AggregateFunc::Sum if typed.ty == ColumnType::BigInt => unconstrained_numeric,
+                ast::AggregateFunc::Sum if matches!(typed.ty, ColumnType::Numeric { .. }) => {
+                    unconstrained_numeric
+                },
+                ast::AggregateFunc::Sum
+                    if matches!(typed.ty, ColumnType::SmallInt | ColumnType::Int) =>
+                {
+                    ColumnType::BigInt
+                },
                 _ => typed.ty,
             };
             Ok((Some(typed), result_ty))
         },
-        // MIN(expr) / MAX(expr) — any comparable type; result keeps the type.
+        // MIN(expr) / MAX(expr): any comparable type; result keeps the type, a NUMERIC without
+        // the argument's precision and scale (an aggregate's result has none, as in the reference).
         (ast::AggregateFunc::Min | ast::AggregateFunc::Max, Some(arg)) => {
             let typed = analyze_expr_agg(arg, scope, catalog, None, aggregates.as_deref_mut())?;
-            Ok((Some(typed.clone()), typed.ty))
+            let ty = if matches!(typed.ty, ColumnType::Numeric { .. }) {
+                ColumnType::Numeric {
+                    precision: 0,
+                    scale: 0,
+                }
+            } else {
+                typed.ty
+            };
+            Ok((Some(typed), ty))
         },
         // ARRAY_AGG(expr) — collect values into an array; the element type is `expr`'s type, which
         // must be array-able (a scalar; not NUMERIC/JSON/nested-array).
@@ -4956,14 +4983,16 @@ pub(super) fn analyze_aggregate(
                 Some(ColumnType::Int),
                 aggregates.as_deref_mut(),
             )?;
-            if typed.ty != ColumnType::Int {
+            if !super::expr::is_integer_type(typed.ty) {
                 return Err(Error::TypeMismatch {
                     context: format!("{func:?} requires an integer argument"),
                     expected: ColumnType::Int,
                     found: typed.ty,
                 });
             }
-            Ok((Some(typed), ColumnType::Int))
+            // The result has the argument's width, as in the reference.
+            let ty = typed.ty;
+            Ok((Some(typed), ty))
         },
         // STRING_AGG(expr, sep) — concatenate TEXT inputs; TEXT argument, TEXT result. The separator
         // is resolved in the aggregate analysis arm (it is a constant, not a per-row value).
@@ -5040,9 +5069,9 @@ pub(super) fn analyze_aggregate(
                     found: typed.ty,
                 });
             }
-            // REGR_COUNT yields the INT pair count; every other two-argument statistic is FLOAT.
+            // REGR_COUNT yields the BIGINT pair count; every other two-argument statistic is FLOAT.
             let result_ty = if func == ast::AggregateFunc::RegrCount {
-                ColumnType::Int
+                ColumnType::BigInt
             } else {
                 ColumnType::Float
             };

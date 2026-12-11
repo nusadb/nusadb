@@ -911,7 +911,10 @@ fn finalize_updated_row(
         set_at(&mut row, index, value)?;
     }
     for (index, (value, column)) in row.iter_mut().zip(&table.columns).enumerate() {
-        row::adopt_column_type(value, column.ty)?;
+        let write_type = coercions
+            .get(index)
+            .map_or(column.ty, |c| c.write_type(column.ty));
+        row::adopt_column_type(value, write_type)?;
         // Enforce the `VARCHAR(n)`/`CHAR(n)` length after the SET assignments, matching INSERT.
         row::coerce_char_length(value, column.ty)?;
         // Resolve a text value assigned to an enum column into its ordinal (22P02 if unknown), and
@@ -1555,9 +1558,23 @@ pub(super) struct ColumnCoercion {
     /// (`SMALLINT[]`, `INTEGER[]`, `NUMERIC(p, s)[]`), that element type: each element is brought to
     /// it ([`row::fit_array_elements`]).
     array_element: Option<ColumnType>,
+    /// For a `SMALLINT` or `INTEGER` column without the range check its declared type adds (a
+    /// column `CREATE TABLE ... AS` made before its columns had one, a `SERIAL` column, a column of
+    /// a domain): its values are written as the 64-bit integers it has always taken.
+    unranged: bool,
 }
 
 impl ColumnCoercion {
+    /// The type a value written to a column of type `ty` is converted to: `ty`, or `BIGINT` for an
+    /// integer column without a range check of its declared width.
+    pub(super) const fn write_type(&self, ty: ColumnType) -> ColumnType {
+        if self.unranged && matches!(ty, ColumnType::SmallInt | ColumnType::Int) {
+            ColumnType::BigInt
+        } else {
+            ty
+        }
+    }
+
     /// Apply the coercion to `value`, a value of a column of type `ty` about to be written.
     fn apply(&self, value: &mut ast::Value, ty: ColumnType) -> Result<(), Error> {
         if let Some((enum_type, labels)) = &self.enum_type {
@@ -1582,8 +1599,9 @@ impl ColumnCoercion {
 
 /// For each column of `table` (indexed by ordinal), what a write does to its value: an enum
 /// column's type and labels (the per-column enum catalog gives the type name, the enum type registry
-/// the labels), and the declared element of an array column narrower than the array keeps (named by
-/// the column's synthetic `nusadb_array_fits` check).
+/// the labels), the declared element of an array column narrower than the array keeps (named by
+/// the column's synthetic `nusadb_array_fits` check), and whether a `SMALLINT` or `INTEGER` column
+/// has the synthetic range check of its declared width (named for the column alone).
 fn column_coercions(
     table: &TableSchema,
     engine: &dyn StorageEngine,
@@ -1609,8 +1627,21 @@ fn column_coercions(
             )
         )
     });
-    if narrowable {
+    let narrow_ints = table
+        .columns
+        .iter()
+        .any(|c| matches!(c.ty, ColumnType::SmallInt | ColumnType::Int));
+    if narrowable || narrow_ints {
+        for (coercion, col) in coercions.iter_mut().zip(&table.columns) {
+            coercion.unranged = matches!(col.ty, ColumnType::SmallInt | ColumnType::Int);
+        }
         for constraint in engine.list_constraints_as_of(txn, table.id)? {
+            if let Some(column) = range_checked_column(&constraint)
+                && let Some(at) = table.columns.iter().position(|c| c.name == column)
+                && let Some(coercion) = coercions.get_mut(at)
+            {
+                coercion.unranged = false;
+            }
             let Some((column, elem)) = narrowed_array_column(&constraint)? else {
                 continue;
             };
@@ -1622,6 +1653,18 @@ fn column_coercions(
         }
     }
     Ok(coercions)
+}
+
+/// The column a synthetic type check named for the column alone guards (`nusadb_typeck_<col>`):
+/// the range check of an integer column's declared width, or the length check of a character
+/// column. `None` for any other constraint.
+fn range_checked_column(constraint: &nusadb_core::engine::Constraint) -> Option<&str> {
+    if constraint.kind != nusadb_core::ConstraintKind::Check {
+        return None;
+    }
+    constraint
+        .name
+        .strip_prefix(crate::SYNTHETIC_TYPE_CHECK_PREFIX)
 }
 
 /// The array column and declared element type a synthetic `nusadb_array_fits("col", 'type')` check
@@ -1780,7 +1823,8 @@ fn prepare_insert_rows(
         // type here, before uniqueness/RLS/`RETURNING` ever see the row — so all three agree with
         // what a later read decodes.
         for (idx, (value, ty)) in full.iter_mut().zip(&schema).enumerate() {
-            row::adopt_column_type(value, *ty)?;
+            let write_type = coercions.get(idx).map_or(*ty, |c| c.write_type(*ty));
+            row::adopt_column_type(value, write_type)?;
             // A `VARCHAR(n)`/`CHAR(n)` value over the declared length errors (`22001`) here, before
             // the row is written, unless the overflow is all trailing blanks (then it is truncated).
             row::coerce_char_length(value, *ty)?;

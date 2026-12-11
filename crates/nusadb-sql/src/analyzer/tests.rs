@@ -1612,7 +1612,7 @@ fn window_function_is_extracted_and_referenced_as_appended_column() {
     assert_eq!(p.windows.len(), 1);
     assert_eq!(p.windows[0].partition.len(), 1);
     assert_eq!(p.windows[0].order.len(), 1);
-    assert_eq!(p.windows[0].result_ty, ColumnType::Int);
+    assert_eq!(p.windows[0].result_ty, ColumnType::BigInt);
     // The projection references the window result as a plain appended column.
     assert_eq!(p.projection.len(), 2);
     assert_eq!(p.projection[1].expr.kind, TypedExprKind::Column(5));
@@ -1629,7 +1629,7 @@ fn window_aggregate_keeps_argument_type() {
         panic!("expected Select plan");
     };
     assert_eq!(p.windows.len(), 1);
-    assert_eq!(p.windows[0].result_ty, ColumnType::Int); // SUM(Int) -> Int
+    assert_eq!(p.windows[0].result_ty, ColumnType::BigInt); // SUM(Int) -> BigInt
     assert_eq!(p.projection[0].name, "s");
 }
 
@@ -2863,7 +2863,7 @@ fn count_over_a_row_value_carries_its_fields() {
             panic!("expected Select plan for `{sql}`");
         };
         let call = &p.aggregates[0];
-        assert_eq!(call.result_ty, ColumnType::Int, "for `{sql}`");
+        assert_eq!(call.result_ty, ColumnType::BigInt, "for `{sql}`");
         assert_eq!(call.row_args.len(), 2, "for `{sql}`");
         assert!(call.arg.is_none(), "for `{sql}`");
         assert_eq!(call.distinct, sql.contains("DISTINCT"), "for `{sql}`");

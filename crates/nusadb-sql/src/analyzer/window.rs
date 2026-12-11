@@ -375,7 +375,7 @@ pub(super) fn resolve_window(
                     "ranking window functions take no arguments".to_owned(),
                 ));
             }
-            (Vec::new(), ColumnType::Int)
+            (Vec::new(), ColumnType::BigInt)
         },
         // CUME_DIST / PERCENT_RANK: no arguments, relative position in [0, 1].
         W::CumeDist | W::PercentRank => {
@@ -651,9 +651,9 @@ fn resolve_navigation_offset(
     Ok((args, result_ty))
 }
 
-/// Require an `Int`-typed argument (offsets / positions / bucket counts).
+/// Require an integer argument of any width (offsets / positions / bucket counts).
 fn require_int(expr: &TypedExpr, what: &str) -> Result<(), Error> {
-    if expr.ty == ColumnType::Int {
+    if super::expr::is_integer_type(expr.ty) {
         Ok(())
     } else {
         Err(Error::TypeMismatch {

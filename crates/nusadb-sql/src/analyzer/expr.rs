@@ -623,7 +623,7 @@ pub(super) fn analyze_expr_agg(
                     // nested aggregate without a window is rejected.
                     analyze_aggregate(*func, arg.as_deref(), scope, catalog, None)?
                 } else {
-                    (None, ColumnType::Int)
+                    (None, ColumnType::BigInt)
                 };
                 // `ORDER BY` keys reference source rows (the pre-aggregation scope), not aggregates,
                 // so they are resolved against `scope` with no aggregate sink.
@@ -2300,7 +2300,10 @@ pub(super) fn analyze_scalar_function(
                 && matches!(
                     typed.ty,
                     ColumnType::Int | ColumnType::SmallInt | ColumnType::BigInt
-                ));
+                ))
+            // An INTEGER parameter takes an integer of any width (a count is a BIGINT); the value
+            // is the same 64-bit integer whatever its width.
+            || (expected == ColumnType::Int && is_integer_type(typed.ty));
         if typed.ty != expected && !coercible && !is_null_literal(&typed) {
             return Err(Error::TypeMismatch {
                 context: format!("{name}() argument {}", i + 1),
@@ -2595,7 +2598,7 @@ fn analyze_array_function(
         (ColumnType::Int, ColumnType::Int)
     };
     let second = analyze_expr_agg(second_expr, scope, catalog, Some(second_ty), aggregates)?;
-    if second.ty != second_ty && !is_null_literal(&second) {
+    if !same_or_integer(second.ty, second_ty) && !is_null_literal(&second) {
         return Err(Error::TypeMismatch {
             context: format!("{name}() second argument"),
             expected: second_ty,
@@ -3259,7 +3262,7 @@ fn analyze_bit_function(
         let ok = if i == 0 {
             is_bit_type(t.ty) || matches!(t.ty, ColumnType::Bytes)
         } else {
-            matches!(t.ty, ColumnType::Int)
+            is_integer_type(t.ty)
         };
         if !ok && !is_null_literal(&t) {
             return Err(Error::TypeMismatch {
@@ -3523,7 +3526,7 @@ fn analyze_inet_function(
                 ))
             })?;
             let n = analyze_expr_agg(n_expr, scope, catalog, None, aggregates)?;
-            if !matches!(n.ty, ColumnType::Int) && !is_null_literal(&n) {
+            if !is_integer_type(n.ty) && !is_null_literal(&n) {
                 return Err(Error::TypeMismatch {
                     context: format!("{name}() mask length"),
                     expected: ColumnType::Int,
@@ -3670,7 +3673,7 @@ fn analyze_subscript(
         },
     };
     let index_t = analyze_expr_agg(index, scope, catalog, Some(ColumnType::Int), aggregates)?;
-    if index_t.ty != ColumnType::Int && !is_null_literal(&index_t) {
+    if !is_integer_type(index_t.ty) && !is_null_literal(&index_t) {
         return Err(Error::TypeMismatch {
             context: "array subscript index".to_owned(),
             expected: ColumnType::Int,
@@ -3715,7 +3718,7 @@ fn analyze_array_slice(
             Some(ColumnType::Int),
             aggregates.as_deref_mut(),
         )?;
-        if t.ty != ColumnType::Int && !is_null_literal(&t) {
+        if !is_integer_type(t.ty) && !is_null_literal(&t) {
             return Err(Error::TypeMismatch {
                 context: "array slice bound".to_owned(),
                 expected: ColumnType::Int,
@@ -3915,7 +3918,7 @@ fn analyze_hypothetical_set(
         hypothetical_args.push(arg);
     }
     let result_ty = if matches!(func, F::Rank | F::DenseRank) {
-        ColumnType::Int
+        ColumnType::BigInt
     } else {
         ColumnType::Float
     };
@@ -6675,7 +6678,7 @@ fn analyze_substring(
                 .to_owned(),
         ));
     }
-    if !regex_form && second.ty != ColumnType::Int && !is_null_literal(&second) {
+    if !regex_form && !is_integer_type(second.ty) && !is_null_literal(&second) {
         return Err(Error::TypeMismatch {
             context: "substring() argument 2".to_owned(),
             expected: ColumnType::Int,
@@ -6685,7 +6688,7 @@ fn analyze_substring(
     typed_args.push(second);
     if let Some(len) = rest.first() {
         let len = analyze_expr_agg(len, scope, catalog, Some(ColumnType::Int), aggregates)?;
-        if len.ty != ColumnType::Int && !is_null_literal(&len) {
+        if !is_integer_type(len.ty) && !is_null_literal(&len) {
             return Err(Error::TypeMismatch {
                 context: "substring() argument 3".to_owned(),
                 expected: ColumnType::Int,
@@ -6995,7 +6998,7 @@ pub(super) fn check_json(
     }
     match op {
         ast::BinaryOp::JsonGet | ast::BinaryOp::JsonGetText => {
-            if !matches!(right, ColumnType::Text | ColumnType::Int) {
+            if right != ColumnType::Text && !is_integer_type(right) {
                 return Err(Error::TypeMismatch {
                     context: "JSON `->`/`->>` key".to_owned(),
                     expected: ColumnType::Text,
@@ -7276,11 +7279,17 @@ pub(super) fn check_bitwise(
 }
 
 /// Whether `ty` is one of the integer widths (`SMALLINT`/`INT`/`BIGINT`).
-const fn is_integer_type(ty: ColumnType) -> bool {
+pub(super) const fn is_integer_type(ty: ColumnType) -> bool {
     matches!(
         ty,
         ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt
     )
+}
+
+/// Whether an argument of type `found` fits a parameter of type `expected`: the same type, or an
+/// integer of any width for an `INT` parameter.
+fn same_or_integer(found: ColumnType, expected: ColumnType) -> bool {
+    found == expected || (expected == ColumnType::Int && is_integer_type(found))
 }
 
 /// Type rule for array overlap `&&`: both operands must be arrays of the *same* element type; the

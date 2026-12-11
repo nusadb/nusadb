@@ -3759,14 +3759,16 @@ fn aggregate_as_window_function_argument() {
     let rows = |sql: &str| rows_of(run(sql, &engine).unwrap()).1;
 
     // Per group: count(*) = {2, 1}; the window sums the two grouped rows to 3, repeated per row.
+    // A count is a BIGINT and so is a SUM of INT, so the window's SUM of either is a NUMERIC.
+    let numeric = |n: i64| Value::Numeric(crate::numeric::Decimal::from_i64(n));
     assert_eq!(
         rows("SELECT sum(count(*)) OVER () FROM t GROUP BY id"),
-        vec![vec![Value::Int(3)], vec![Value::Int(3)]]
+        vec![vec![numeric(3)], vec![numeric(3)]]
     );
     // Per group: sum(v) = {7, 3}; the window sums them to 10.
     assert_eq!(
         rows("SELECT sum(sum(v)) OVER () FROM t GROUP BY id"),
-        vec![vec![Value::Int(10)], vec![Value::Int(10)]]
+        vec![vec![numeric(10)], vec![numeric(10)]]
     );
     // A nested aggregate with no window is still rejected — the plain-aggregate rule is unchanged.
     assert!(run("SELECT sum(count(*)) FROM t GROUP BY id", &engine).is_err());
