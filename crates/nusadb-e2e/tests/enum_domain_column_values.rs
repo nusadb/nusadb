@@ -426,3 +426,38 @@ async fn a_declared_default_is_read_as_its_column_type() {
     }
 }
 
+#[tokio::test]
+async fn an_added_array_default_takes_the_declared_element() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE full (id INT)",
+        "INSERT INTO full VALUES (1)",
+        "ALTER TABLE full ADD COLUMN n NUMERIC(3, 1)[] DEFAULT ARRAY[12.34, 1.25]",
+        "INSERT INTO full (id) VALUES (2)",
+        "CREATE TABLE bare (id INT)",
+    ] {
+        ok(root, sql).await;
+    }
+    // The rows there are take the default as a row added later does, each element rounded.
+    assert_eq!(
+        lines(root, "SELECT id, n FROM full ORDER BY id").await,
+        ["1|{12.3,1.3}", "2|{12.3,1.3}"]
+    );
+    // An element out of the declared element's range is refused, rows or not.
+    for table in ["full", "bare"] {
+        for (column, code) in [
+            ("c INT[] DEFAULT ARRAY[3000000000]", "22003"),
+            ("c SMALLINT[] DEFAULT ARRAY[40000]", "22003"),
+            ("c NUMERIC(3, 1)[] DEFAULT ARRAY[123.4]", "22003"),
+        ] {
+            refused(
+                root,
+                &format!("ALTER TABLE {table} ADD COLUMN {column}"),
+                code,
+            )
+            .await;
+        }
+    }
+    assert_eq!(lines(root, "SELECT count(*) FROM bare").await, ["0"]);
+}

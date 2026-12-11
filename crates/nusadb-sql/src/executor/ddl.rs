@@ -3778,7 +3778,14 @@ pub(super) fn run_alter_table(
         // The column first, then its constraints, each validating the rows (with the column's
         // DEFAULT backfilled). An error leaves nothing of the statement: the column goes with it.
         AlterTablePlan::AddColumnWithConstraints { add, constraints } => {
-            run_alter_table(*add, engine, txn)?;
+            // A column declared as an array narrower than an array keeps (`NUMERIC(p, s)[]`,
+            // `INTEGER[]`) fills its rows with a default whose elements are brought to the declared
+            // element, as an `INSERT` brings them.
+            let element = added_array_element(&add, &constraints)?;
+            let previous = ADDED_ARRAY_ELEMENT.with(|cell| cell.replace(element));
+            let added = run_alter_table(*add, engine, txn);
+            ADDED_ARRAY_ELEMENT.with(|cell| cell.set(previous));
+            added?;
             for constraint in constraints {
                 // The column's type-range check: the partitions and children that just gained
                 // the column take it too (constraint propagation leaves these out, since each
@@ -4398,7 +4405,8 @@ fn apply_column_op(
     let old_types = column_types(table);
     let core_op = match op {
         AlterColumnOp::AddColumn(column) => {
-            rewrite_add_column(table, column, &old_types, None, engine, txn)?;
+            let element = ADDED_ARRAY_ELEMENT.with(std::cell::Cell::get);
+            rewrite_add_column(table, column, &old_types, element, engine, txn)?;
             AlterOp::AddColumn(ColumnDef {
                 name: column.name.clone(),
                 ty: column.ty,
@@ -5157,6 +5165,42 @@ pub(super) fn rewrite_add_column(
         dml::insert_into_indexes(&index_targets, &row, new_tid, engine, txn)?;
     }
     Ok(())
+}
+
+thread_local! {
+    /// The declared element of the array column the running `ADD COLUMN` adds, when that array is
+    /// narrower than an array keeps; read where the column's default fills the rows.
+    static ADDED_ARRAY_ELEMENT: std::cell::Cell<Option<ColumnType>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The element type named by the synthetic element check that `constraints` give the column `add`
+/// adds, if any.
+fn added_array_element(
+    add: &AlterTablePlan,
+    constraints: &[AlterTablePlan],
+) -> Result<Option<ColumnType>, Error> {
+    let AlterTablePlan::Apply {
+        op: AlterColumnOp::AddColumn(column),
+        ..
+    } = add
+    else {
+        return Ok(None);
+    };
+    for constraint in constraints {
+        if let AlterTablePlan::AddCheck {
+            name,
+            predicate_sql,
+            ..
+        } = constraint
+            && name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX)
+            && let Some((checked, element)) = dml::narrowed_array_check(predicate_sql)?
+            && checked == column.name
+        {
+            return Ok(Some(element));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `value`, a default evaluated for a column of type `ty`, reads as a value of the type with

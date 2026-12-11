@@ -1314,7 +1314,10 @@ The domain's checks and `NOT NULL` are checked against the rows there are. In `C
 quoted default is read as the column's type too, a quoted integer out of a `SMALLINT` or `INTEGER`
 column's range is refused when the column is declared (`22003`), and the default and the generated
 value are otherwise checked when a row takes them. A default or generation expression of another
-type is refused when the column is declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
+type is refused when the column is declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`. An
+array column's default has each element brought to the declared element, as an `INSERT` brings it:
+a `NUMERIC(3, 1)[]` column stores `ARRAY[12.34]` as `{12.3}` and refuses `ARRAY[123.4]` with
+`22003`, whether the table has rows or not.
 
 A release before 0.1.0-beta.22 added such a column as a plain `TEXT` column, which keeps taking any
 text. To make it a column of its type, add one, copy the values, and drop the old column:
