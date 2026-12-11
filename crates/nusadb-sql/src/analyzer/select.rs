@@ -3211,10 +3211,11 @@ fn analyze_modifying_cte(
     Ok((resolved, def))
 }
 
-/// Check that each column of a recursive term has the base term's type. An integer of another
-/// width is converted to the base term's width (a value out of its range is `22003`), so a count
-/// or an integer sum, which is a BIGINT, still feeds an INTEGER column as it did when it was an
-/// INTEGER. Any other difference is a mismatch.
+/// Check that each column of a recursive term has the base term's type. A BIGINT under an INTEGER
+/// or SMALLINT column of the base term is converted to that width (a value out of its range is
+/// `22003`), so a count or an integer sum, which is a BIGINT, still feeds the column it fed when it
+/// was an INTEGER (or, for a sum of SMALLINT values, a SMALLINT). Any other difference is a
+/// mismatch.
 fn fit_recursive_columns(
     name: &str,
     base: &SelectPlan,
@@ -3222,9 +3223,8 @@ fn fit_recursive_columns(
 ) -> Result<(), Error> {
     for (base_col, rec_col) in base.projection.iter().zip(&mut recursive.projection) {
         let base_ty = base_col.expr.ty;
-        if base_ty != rec_col.expr.ty
-            && super::expr::is_integer_type(base_ty)
-            && super::expr::is_integer_type(rec_col.expr.ty)
+        if matches!(base_ty, ColumnType::Int | ColumnType::SmallInt)
+            && rec_col.expr.ty == ColumnType::BigInt
         {
             let placeholder = TypedExpr {
                 kind: TypedExprKind::Literal(ast::Value::Null),

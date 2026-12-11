@@ -175,6 +175,26 @@ async fn a_recursive_term_and_numeric_arguments_take_a_count() {
         "22003",
     )
     .await;
+    // A sum of SMALLINT values feeds a SMALLINT column as it did when it was a SMALLINT.
+    assert_eq!(
+        column(
+            root,
+            "WITH RECURSIVE r(x) AS (SELECT s FROM p WHERE i = 1 UNION ALL \
+             SELECT x + (SELECT sum(si) FROM t) FROM r WHERE x < 5) SELECT x FROM r ORDER BY 1"
+        )
+        .await,
+        ["1", "7"]
+    );
+    // An INTEGER or NUMERIC recursive term under a SMALLINT or INTEGER column is a mismatch, as
+    // it always was.
+    for sql in [
+        "WITH RECURSIVE r(x) AS (SELECT s FROM p WHERE i = 1 UNION ALL \
+         SELECT x + 1 FROM r WHERE x < 5) SELECT x FROM r",
+        "WITH RECURSIVE r(x) AS (SELECT i FROM p WHERE i = 1 UNION ALL \
+         SELECT x + 1.5 FROM r WHERE x < 5) SELECT x FROM r",
+    ] {
+        refused(root, sql, "42804").await;
+    }
     assert_eq!(
         one(
             root,
