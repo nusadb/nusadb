@@ -322,18 +322,11 @@ pub(super) fn analyze_expr_agg(
             subquery,
         } => {
             let probe = analyze_expr_agg(expr, scope, catalog, None, aggregates)?;
-            let plan = {
+            let mut plan = {
                 let _outer = push_outer_scope(scope);
                 analyze_select((**subquery).clone(), catalog)?
             };
-            let elem_ty = single_subquery_column(&plan, "IN (subquery)")?;
-            if probe.ty != elem_ty && !is_null_literal(&probe) {
-                return Err(Error::TypeMismatch {
-                    context: "IN (subquery)".to_owned(),
-                    expected: probe.ty,
-                    found: elem_ty,
-                });
-            }
+            let probe = compare_with_subquery_column(probe, &mut plan, "IN (subquery)")?;
             Ok(TypedExpr {
                 kind: TypedExprKind::InSubquery {
                     expr: Box::new(probe),
@@ -350,18 +343,11 @@ pub(super) fn analyze_expr_agg(
             subquery,
         } => {
             let probe = analyze_expr_agg(expr, scope, catalog, None, aggregates)?;
-            let plan = {
+            let mut plan = {
                 let _outer = push_outer_scope(scope);
                 analyze_select((**subquery).clone(), catalog)?
             };
-            let elem_ty = single_subquery_column(&plan, "quantified subquery")?;
-            if probe.ty != elem_ty && !is_null_literal(&probe) {
-                return Err(Error::TypeMismatch {
-                    context: "quantified comparison (subquery)".to_owned(),
-                    expected: probe.ty,
-                    found: elem_ty,
-                });
-            }
+            let probe = compare_with_subquery_column(probe, &mut plan, "quantified subquery")?;
             Ok(TypedExpr {
                 kind: TypedExprKind::QuantifiedSubquery {
                     expr: Box::new(probe),
@@ -2290,10 +2276,11 @@ pub(super) fn analyze_scalar_function(
         // same widening `assignable` allows, and needed since a plain decimal literal now types as
         // NUMERIC, e.g. `SETSEED(0.5)`. An unconstrained NUMERIC parameter likewise accepts
         // any NUMERIC (regardless of declared precision/scale) or an INT, e.g. `SCALE(12.34)`.
+        // Either takes an integer of any width, as an INT one does.
         let coercible = (expected == ColumnType::Float
-            && matches!(typed.ty, ColumnType::Int | ColumnType::Numeric { .. }))
+            && (is_integer_type(typed.ty) || matches!(typed.ty, ColumnType::Numeric { .. })))
             || (matches!(expected, ColumnType::Numeric { .. })
-                && matches!(typed.ty, ColumnType::Int | ColumnType::Numeric { .. }))
+                && (is_integer_type(typed.ty) || matches!(typed.ty, ColumnType::Numeric { .. })))
             // TO_HEX accepts any integer width (int2/int4/int8): the evaluator masks int2/int4 to
             // 32 bits and renders int8 with all 64, mirroring the reference engine's two overloads.
             || (func == ast::ScalarFunc::ToHex
@@ -2988,7 +2975,7 @@ fn analyze_numeric_function(
     // ROUND's / TRUNC's optional second argument is an integer count of decimal places.
     if matches!(func, F::Round | F::Trunc)
         && let Some(d) = typed_args.get(1)
-        && d.ty != Int
+        && !is_integer_type(d.ty)
         && !is_null_literal(d)
     {
         return Err(Error::TypeMismatch {
@@ -3808,10 +3795,7 @@ fn analyze_within_group(
             // Per-percentile result type (shared by the scalar and array-of-fractions forms).
             let elem_ty = if func == F::PercentileCont {
                 // Continuous interpolation requires a numeric ordering value and yields FLOAT.
-                if !matches!(
-                    order_value.ty,
-                    ColumnType::Int | ColumnType::Float | ColumnType::Numeric { .. }
-                ) {
+                if !is_numeric(order_value.ty) {
                     return Err(Error::TypeMismatch {
                         context: "PERCENTILE_CONT ordering value".to_owned(),
                         expected: ColumnType::Float,
@@ -4192,9 +4176,7 @@ fn analyze_temporal_function(
                 return Err(Error::FunctionArgs(format!("{name}() expects 1 argument")));
             };
             let arg = analyze_expr_agg(epoch, scope, catalog, None, aggregates.as_deref_mut())?;
-            if !matches!(arg.ty, Float | ColumnType::Int | ColumnType::Numeric { .. })
-                && !is_null_literal(&arg)
-            {
+            if !is_numeric(arg.ty) && !is_null_literal(&arg) {
                 return Err(Error::TypeMismatch {
                     context: format!("{name}() epoch"),
                     expected: Float,
@@ -7423,6 +7405,46 @@ pub(super) fn analyze_unary(
 /// The element type of a subquery that must yield exactly one column (scalar
 /// and `IN` subqueries/). A different arity is a static error rather
 /// than a run-time surprise.
+/// Type the probe of `x IN (subquery)` / `x op ANY|ALL (subquery)` against the subquery's one
+/// column by the rule of a plain comparison: the same type, two numeric types (an integer of any
+/// width, `NUMERIC` or `FLOAT`, whose values compare exactly), two bit strings, or two date/time
+/// types, which both sides are promoted to the common type of. A bare `NULL` probe takes any
+/// column. Anything else is a mismatch (`42804`).
+fn compare_with_subquery_column(
+    probe: TypedExpr,
+    plan: &mut SelectPlan,
+    context: &str,
+) -> Result<TypedExpr, Error> {
+    let elem_ty = single_subquery_column(plan, context)?;
+    if probe.ty == elem_ty
+        || is_null_literal(&probe)
+        || (is_numeric(probe.ty) && is_numeric(elem_ty))
+        || (is_bit_type(probe.ty) && is_bit_type(elem_ty))
+    {
+        return Ok(probe);
+    }
+    let Some(common) = temporal_common(probe.ty, elem_ty) else {
+        return Err(Error::TypeMismatch {
+            context: if context == "IN (subquery)" {
+                context.to_owned()
+            } else {
+                "quantified comparison (subquery)".to_owned()
+            },
+            expected: probe.ty,
+            found: elem_ty,
+        });
+    };
+    if let [only] = plan.projection.as_mut_slice() {
+        let placeholder = TypedExpr {
+            kind: TypedExprKind::Literal(ast::Value::Null),
+            ty: common,
+        };
+        let column = std::mem::replace(&mut only.expr, placeholder);
+        only.expr = promote_temporal(column, common);
+    }
+    Ok(promote_temporal(probe, common))
+}
+
 fn single_subquery_column(plan: &SelectPlan, context: &str) -> Result<ColumnType, Error> {
     match plan.projection.as_slice() {
         [only] => Ok(only.expr.ty),

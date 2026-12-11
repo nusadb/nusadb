@@ -3211,6 +3211,42 @@ fn analyze_modifying_cte(
     Ok((resolved, def))
 }
 
+/// Check that each column of a recursive term has the base term's type. An integer of another
+/// width is converted to the base term's width (a value out of its range is `22003`), so a count
+/// or an integer sum, which is a BIGINT, still feeds an INTEGER column as it did when it was an
+/// INTEGER. Any other difference is a mismatch.
+fn fit_recursive_columns(
+    name: &str,
+    base: &SelectPlan,
+    recursive: &mut SelectPlan,
+) -> Result<(), Error> {
+    for (base_col, rec_col) in base.projection.iter().zip(&mut recursive.projection) {
+        let base_ty = base_col.expr.ty;
+        if base_ty != rec_col.expr.ty
+            && super::expr::is_integer_type(base_ty)
+            && super::expr::is_integer_type(rec_col.expr.ty)
+        {
+            let placeholder = TypedExpr {
+                kind: TypedExprKind::Literal(ast::Value::Null),
+                ty: base_ty,
+            };
+            let value = std::mem::replace(&mut rec_col.expr, placeholder);
+            rec_col.expr = TypedExpr {
+                kind: TypedExprKind::Cast(Box::new(value), false),
+                ty: base_ty,
+            };
+        }
+        if base_ty != rec_col.expr.ty {
+            return Err(Error::TypeMismatch {
+                context: format!("recursive CTE `{name}` column"),
+                expected: base_ty,
+                found: rec_col.expr.ty,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a `WITH RECURSIVE` CTE of the form `<base> UNION [ALL] <recursive>`. The base
 /// term fixes the CTE's column shape; the recursive term is resolved against a catalog that knows
 /// the CTE's synthetic table (so its self-reference type-checks), and must produce the same shape.
@@ -3293,7 +3329,7 @@ fn analyze_recursive_cte(
         name: &cte.name,
         schema: &schema,
     };
-    let recursive_plan = analyze_select(rec_owned, &cte_catalog)?;
+    let mut recursive_plan = analyze_select(rec_owned, &cte_catalog)?;
     if recursive_plan.projection.len() != base_plan.projection.len() {
         // The anchor and recursive terms are the two branches of the CTE's `UNION ALL`, so a width
         // disagreement here is the same malformed-query error as any other set operation's, and
@@ -3304,15 +3340,7 @@ fn analyze_recursive_cte(
             found: recursive_plan.projection.len(),
         });
     }
-    for (base_col, rec_col) in base_plan.projection.iter().zip(&recursive_plan.projection) {
-        if base_col.expr.ty != rec_col.expr.ty {
-            return Err(Error::TypeMismatch {
-                context: format!("recursive CTE `{}` column", cte.name),
-                expected: base_col.expr.ty,
-                found: rec_col.expr.ty,
-            });
-        }
-    }
+    fit_recursive_columns(&cte.name, &base_plan, &mut recursive_plan)?;
     let def = RecursiveCteDef {
         id: schema.id,
         base: Box::new(base_plan),
