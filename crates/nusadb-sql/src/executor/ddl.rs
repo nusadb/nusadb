@@ -5039,7 +5039,9 @@ fn add_enum_or_domain_column(
 /// write brings it. A value longer than a `VARCHAR(n)` or
 /// `CHAR(n)` column takes is refused (`22001`), one out of a `NUMERIC(p, s)` column's range or of
 /// `array_element`, the declared element of an array column, is refused (`22003`), and so is one a
-/// `BIT(n)` column does not fit. The default is checked even when the table has no rows.
+/// `BIT(n)` column does not fit. The default is checked this way even when the table has no rows,
+/// unless it is volatile (a row would take a value of its own) or it does not read as the column's
+/// type; such a default is checked when a row takes it.
 pub(super) fn rewrite_add_column(
     table: &TableSchema,
     column: &ast::ColumnDef,
@@ -5090,6 +5092,17 @@ pub(super) fn rewrite_add_column(
     // (the reference engine backfills existing rows with the default, e.g.
     // `ADD COLUMN b INT DEFAULT 9` fills every old row with 9, not NULL). SERIAL columns are
     // refused by the analyzer and never reach here.
+    // Whether the table has a row, read at most once (short-circuit: the table is not
+    // materialized just to test non-emptiness).
+    let mut rows_seen = None;
+    let mut has_rows = || -> Result<bool, Error> {
+        if let Some(seen) = rows_seen {
+            return Ok(seen);
+        }
+        let seen = engine.scan(txn, table.id)?.try_next()?.is_some();
+        rows_seen = Some(seen);
+        Ok(seen)
+    };
     let backfill = match &column.default_sql {
         Some(sql) => {
             let typed = crate::analyzer::analyze_default_expr(
@@ -5101,20 +5114,22 @@ pub(super) fn rewrite_add_column(
             // Stored as the column's type, as an `INSERT` taking the default stores it (an array
             // into a TEXT column is its text form, a label into an enum column its value).
             row::adopt_column_type(&mut value, column.ty)?;
-            let labels = enum_labels_of(column, engine, txn)?;
-            fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
+            // With no row to fill, a volatile default is not one value (each row would take its
+            // own), and one that does not read as the column's type is refused when a row takes it.
+            if has_rows()?
+                || (!crate::analyzer::expr_is_volatile(&typed)
+                    && reads_as_column_type(&value, column.ty))
+            {
+                let labels = enum_labels_of(column, engine, txn)?;
+                fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
+            }
             value
         },
         None => ast::Value::Null,
     };
     // A `NOT NULL` column with no default cannot backfill non-empty rows (the reference engine rejects it too); a
     // `NOT NULL DEFAULT <expr>` is fine — every row gets the default.
-    if !column.nullable
-        && matches!(backfill, ast::Value::Null)
-        // Only an error if there actually is a row to leave null (short-circuit: don't
-        // materialize the table just to test non-emptiness).
-        && engine.scan(txn, table.id)?.try_next()?.is_some()
-    {
+    if !column.nullable && matches!(backfill, ast::Value::Null) && has_rows()? {
         return Err(Error::NotNullViolation {
             column: column.name.clone(),
         });
@@ -5135,6 +5150,29 @@ pub(super) fn rewrite_add_column(
         dml::insert_into_indexes(&index_targets, &row, new_tid, engine, txn)?;
     }
     Ok(())
+}
+
+/// Whether `value`, a default evaluated for a column of type `ty`, reads as a value of the type with
+/// no length, precision or range of its own: text the type parses (`'2026-01-02'` for a `DATE`),
+/// or a value that is not text. A text value for a text, `VARCHAR`, `CHAR` or enum column reads as
+/// one; its length or label is the column's to check.
+fn reads_as_column_type(value: &ast::Value, ty: ColumnType) -> bool {
+    let ast::Value::Text(text) = value else {
+        return true;
+    };
+    let unbounded = match ty {
+        ColumnType::Text | ColumnType::VarChar(_) | ColumnType::Char(_) | ColumnType::Enum => {
+            return true;
+        },
+        ColumnType::Vector(_) => return crate::vector::parse(text).is_some(),
+        ColumnType::Numeric { .. } => ColumnType::Numeric {
+            precision: 0,
+            scale: 0,
+        },
+        ColumnType::Bit(_) | ColumnType::VarBit(_) => ColumnType::VarBit(None),
+        other => other,
+    };
+    row::encode(std::slice::from_ref(value), &[unbounded]).is_ok()
 }
 
 /// Bring a value about to fill an added column of type `ty` to the column's declared length, array

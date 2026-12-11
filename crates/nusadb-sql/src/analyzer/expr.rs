@@ -5542,6 +5542,16 @@ pub(super) fn coerce_assigned_literal(
     })
 }
 
+/// [`coerce_assigned_literal`] for a column's stored `DEFAULT`: a quoted literal that reads as the
+/// column's type is taken as that type, as an `INSERT` takes it, and one that does not is left as
+/// it is, so it is refused only when a row takes the default.
+pub(super) fn coerce_default_literal(typed: TypedExpr, column: ColumnType) -> TypedExpr {
+    if !matches!(typed.kind, TypedExprKind::Literal(ast::Value::Text(_))) {
+        return typed;
+    }
+    coerce_assigned_literal(typed.clone(), column).unwrap_or(typed)
+}
+
 /// Coerce a bare `TEXT` literal argument to a function's declared parameter type when the reference
 /// engine's implicit unknown-literal rule allows it (`assignable(expected, TEXT)`: `JSON`, arrays,
 /// temporal/UUID, interval, vector, bytea, numeric). A string literal is "unknown"-typed, so

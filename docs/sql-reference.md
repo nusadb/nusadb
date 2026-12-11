@@ -1304,10 +1304,14 @@ checked as an `INSERT` checks it: a value longer than a `VARCHAR(n)` or `CHAR(n)
 is refused (`22001`), as is a value out of the range of a `NUMERIC(p, s)`, `SMALLINT` or `INTEGER`
 base type or array element (`22003`), a bit string of another length than a `BIT(n)` (`22026`), a
 label the enum does not have (`22P02`), a value a domain check refuses (`23514`) and a `NULL` a
-`NOT NULL` domain refuses (`23502`). The default meets the type's length, precision, range and
-labels even when the table has no rows; the domain's checks and `NOT NULL` are checked against the
-rows there are. In `CREATE TABLE` the default and the generated value are checked when a row
-takes them. A default or generation expression of another type is refused when the column is
+`NOT NULL` domain refuses (`23502`). The default is read as the column's type as an `INSERT`
+reads a value (`INT DEFAULT '0'` stores `0`, `BOOLEAN DEFAULT 't'` stores `true`), and it meets the
+type's length, precision, range and labels even when the table has no rows. Two kinds of default
+are checked only when a row takes them if the table is empty: a volatile one such as `random()`,
+which gives each row a value of its own, and one that does not read as the column's type (a
+timestamp's `'infinity'`, a date's `'today'`); with rows in the table they are checked at once.
+The domain's checks and `NOT NULL` are checked against the rows there are. In `CREATE TABLE` the
+default and the generated value are checked when a row takes them. A default or generation expression of another type is refused when the column is
 declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
 
 A release before 0.1.0-beta.22 added such a column as a plain `TEXT` column, which keeps taking any

@@ -677,13 +677,38 @@ pub(crate) const fn written_as_string(ty: ColumnType) -> bool {
 /// comes from the column-default catalog; it was validated subquery-free and assignable at `CREATE`
 /// time, so it is analyzed against an empty scope (a default references no column) and `catalog` is
 /// consulted only defensively.
+///
+/// A quoted literal that reads as the target type is taken as that type, as an `INSERT` writing it
+/// takes it (`'0'` for an `INTEGER`, `'t'` for a `BOOLEAN`); one that does not stays text and is
+/// refused when a row takes it.
 pub(crate) fn analyze_default_expr(
     default_sql: &str,
     target: ColumnType,
     catalog: &dyn Catalog,
 ) -> Result<TypedExpr, Error> {
     let expr = crate::parser::parse_expression(default_sql)?;
-    analyze_expr(&expr, &[], catalog, Some(target))
+    let typed = analyze_expr(&expr, &[], catalog, Some(target))?;
+    Ok(expr::coerce_default_literal(typed, target))
+}
+
+/// Whether a value of `expr` may differ from one evaluation to the next: it calls a volatile
+/// built-in (`random()`, `clock_timestamp()`, ...) or a user-defined function, which carries no
+/// volatility of its own and so counts as volatile.
+pub(crate) fn expr_is_volatile(expr: &TypedExpr) -> bool {
+    use crate::planner::TypedExprKind as K;
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            K::ScalarFunction { func, args }
+                if scalar_func_volatility(*func, args.len()) == Volatility::Volatile =>
+            {
+                return true;
+            },
+            K::ScalarUdf { .. } | K::NusaCall { .. } => return true,
+            _ => push_children(node, &mut stack),
+        }
+    }
+    false
 }
 
 /// Re-parse and type-check a stored `GENERATED ALWAYS AS (<expr>) STORED` column expression against

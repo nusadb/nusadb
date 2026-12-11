@@ -293,3 +293,102 @@ async fn a_domain_column_holds_the_length_and_precision_of_its_base_type() {
     ok(root, "CREATE TABLE d (id INT, c code DEFAULT 'abcd')").await;
     refused(root, "INSERT INTO d (id) VALUES (1)", "22001").await;
 }
+
+#[tokio::test]
+async fn an_added_default_is_read_as_its_column_type() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE full (id INT)",
+        "INSERT INTO full VALUES (1)",
+        "CREATE TABLE empty (id INT)",
+    ] {
+        ok(root, sql).await;
+    }
+    // A quoted default is read as the column's type, as an INSERT reads it, for the rows there
+    // are and for each row added later.
+    for table in ["full", "empty"] {
+        for sql in [
+            "ADD COLUMN i INT DEFAULT '0'",
+            "ADD COLUMN s SMALLINT DEFAULT '7'",
+            "ADD COLUMN b BIGINT DEFAULT '-5'",
+            "ADD COLUMN t BOOLEAN DEFAULT 't'",
+            "ADD COLUMN y BOOLEAN DEFAULT 'yes'",
+            "ADD COLUMN n NUMERIC(5, 2) DEFAULT '1.239'",
+        ] {
+            ok(root, &format!("ALTER TABLE {table} {sql}")).await;
+        }
+        ok(root, &format!("INSERT INTO {table} (id) VALUES (2)")).await;
+    }
+    for table in ["full", "empty"] {
+        assert_eq!(
+            lines(
+                root,
+                &format!("SELECT id, i, s, b, t, y, n FROM {table} ORDER BY id")
+            )
+            .await,
+            if table == "full" {
+                vec!["1|0|7|-5|true|true|1.24", "2|0|7|-5|true|true|1.24"]
+            } else {
+                vec!["2|0|7|-5|true|true|1.24"]
+            },
+            "{table}"
+        );
+    }
+    // A default that does not read as the column's type is refused when a row takes it: at once
+    // when there are rows to fill, and at the first row that takes it on an empty table, which a
+    // row that names the column does not.
+    for (column, code) in [
+        ("c TIMESTAMP DEFAULT 'infinity'", "22007"),
+        ("c DATE DEFAULT 'today'", "22007"),
+        ("c NUMERIC DEFAULT 'Infinity'", "22003"),
+        ("c INTERVAL DEFAULT 'P1Y'", "22P02"),
+        ("c MONEY DEFAULT '$1.50'", "22P02"),
+        ("c INT DEFAULT 'zero'", "42804"),
+    ] {
+        refused(root, &format!("ALTER TABLE full ADD COLUMN {column}"), code).await;
+        ok(root, "CREATE TABLE e (id INT)").await;
+        ok(root, &format!("ALTER TABLE e ADD COLUMN {column}")).await;
+        refused(root, "INSERT INTO e (id) VALUES (1)", code).await;
+        ok(root, "INSERT INTO e (id, c) VALUES (2, NULL)").await;
+        assert_eq!(
+            lines(root, "SELECT id, c FROM e").await,
+            ["2|-"],
+            "{column}"
+        );
+        ok(root, "DROP TABLE e").await;
+    }
+    // A volatile default fills each row with a value of its own, so with no row to fill it is
+    // not checked yet; with rows it is.
+    let volatile = "c VARCHAR(3) DEFAULT left(md5(random()::text), 4)";
+    refused(
+        root,
+        &format!("ALTER TABLE full ADD COLUMN {volatile}"),
+        "22001",
+    )
+    .await;
+    ok(root, "CREATE TABLE e (id INT)").await;
+    ok(root, &format!("ALTER TABLE e ADD COLUMN {volatile}")).await;
+    refused(root, "INSERT INTO e (id) VALUES (1)", "22001").await;
+    ok(root, "INSERT INTO e (id, c) VALUES (2, 'abc')").await;
+    ok(root, "DROP TABLE e").await;
+    // A default that reads as the type is still held to its length, precision, bit length and
+    // labels on an empty table.
+    ok(root, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    for (column, code) in [
+        ("c VARCHAR(3) DEFAULT 'abcd'", "22001"),
+        ("c NUMERIC(5, 2) DEFAULT '1234.5'", "22003"),
+        ("c NUMERIC(5, 2) DEFAULT 1234.5", "22003"),
+        ("c BIT(3) DEFAULT '1010'", "22026"),
+        ("c BIT(3) DEFAULT B'1010'", "22026"),
+        ("c SMALLINT DEFAULT '40000'", "22003"),
+        ("c mood DEFAULT 'happy'", "22P02"),
+    ] {
+        refused(
+            root,
+            &format!("ALTER TABLE empty ADD COLUMN {column}"),
+            code,
+        )
+        .await;
+    }
+}
