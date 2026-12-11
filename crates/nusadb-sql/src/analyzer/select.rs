@@ -1137,6 +1137,7 @@ pub(super) fn resolve_from(
             let plan = resolve_view(&view_key, catalog)?;
             let explicit = catalog.lookup_view_columns(&view_key)?;
             let schema = cte_schema(&from.base.name, &explicit, &plan)?;
+            super::note_inlined_view(&view_key, &schema);
             base_view = Some(view_key);
             (schema, Some(plan))
         } else {

@@ -3343,6 +3343,50 @@ pub(crate) fn resolving_tables<R>(work: impl FnOnce() -> R) -> (R, Resolved) {
     (result, resolved)
 }
 
+/// The result columns of plain views, each as a name and the type of the expression computing it,
+/// by the view's key (`schema.name`, or the bare name in `public`).
+pub(crate) type InlinedViews = std::collections::HashMap<String, Vec<(String, ColumnType)>>;
+
+thread_local! {
+    /// The plain views inlined while [`collecting_inlined_views`] runs on this thread, or `None`
+    /// when nothing asks.
+    static INLINED_VIEWS: std::cell::RefCell<Option<InlinedViews>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work`, returning with its result the result columns of every plain view its analysis
+/// inlined: the views a query reads, and the views their bodies read, at any depth.
+pub(crate) fn collecting_inlined_views<R>(work: impl FnOnce() -> R) -> (R, InlinedViews) {
+    /// Puts back what an enclosing call was collecting, also when `work` unwinds.
+    struct Restore(Option<InlinedViews>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INLINED_VIEWS.with(|cell| cell.replace(self.0.take()));
+        }
+    }
+    let restore = Restore(INLINED_VIEWS.with(|cell| cell.replace(Some(InlinedViews::new()))));
+    let result = work();
+    let inlined = INLINED_VIEWS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+    drop(restore);
+    (result, inlined)
+}
+
+/// Note that the plain view `key` was inlined with the result columns of `schema`, for
+/// [`collecting_inlined_views`].
+pub(super) fn note_inlined_view(key: &str, schema: &TableSchema) {
+    INLINED_VIEWS.with(|cell| {
+        if let Some(inlined) = cell.borrow_mut().as_mut() {
+            inlined.entry(key.to_owned()).or_insert_with(|| {
+                schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.ty))
+                    .collect()
+            });
+        }
+    });
+}
+
 /// Refuse a materialized view whose body reads one of the session's temporary tables.
 ///
 /// The view is permanent and readable by every role granted it, so rows it took from a temporary

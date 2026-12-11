@@ -172,10 +172,10 @@ pub(super) fn view_column_rows(
     if views.is_empty() {
         return Ok(rows);
     }
-    let fingerprint = catalog_fingerprint(engine, txn)?;
+    let resolver = Resolver::new(engine, txn, Some(catalog_fingerprint(engine, txn)?));
     for (schema, name) in views {
         let object = format!("{schema}.{name}");
-        let Some(columns) = cached_view_columns(engine, txn, &schema, &name, fingerprint) else {
+        let Some(columns) = resolver.listed(&schema, &name) else {
             continue;
         };
         for (pos, column) in columns.iter().enumerate() {
@@ -222,92 +222,12 @@ pub(super) fn view_columns(
     schema: &str,
     name: &str,
 ) -> Option<Vec<ViewColumn>> {
-    view_columns_at(engine, txn, schema, name, 0)
+    Resolver::new(engine, txn, None)
+        .listed(schema, name)
+        .map(|columns| columns.to_vec())
 }
 
-/// How many views and materialized views deep [`defined_types`] follows a column read from
-/// another one.
-const MAX_VIEW_DEPTH: usize = 32;
-
-/// [`view_columns`] of a view read `depth` views deep by the one whose columns are being worked out.
-fn view_columns_at(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    name: &str,
-    depth: usize,
-) -> Option<Vec<ViewColumn>> {
-    let catalog = ExecCatalog {
-        user: crate::BOOTSTRAP_SUPERUSER.to_owned(),
-        ..ExecCatalog::new(engine, txn)
-    };
-    let sql = format!(
-        "SELECT * FROM {}.{}",
-        crate::analyzer::quote_identifier(schema),
-        crate::analyzer::quote_identifier(name)
-    );
-    let statement = crate::parse(&sql).ok()?;
-    let logical = crate::analyzer::analyze(statement, &catalog).ok()?;
-    let physical = crate::planner::plan(logical.clone());
-    let crate::planner::LogicalPlan::Select(plan) = logical else {
-        return None;
-    };
-    let origins = describe::plan_column_origins(&physical, engine, txn).unwrap_or_default();
-    let key = crate::analyzer::qualified_display(schema, name);
-    // Only a text, a double or a `NUMERIC` column can say less than the definition does.
-    let refinable = plan.projection.iter().enumerate().any(|(at, p)| {
-        let found = origins
-            .get(at)
-            .and_then(Option::as_ref)
-            .map_or(p.expr.ty, |o| o.declared);
-        matches!(
-            found,
-            ColumnType::Text | ColumnType::Float | ColumnType::Numeric { .. }
-        )
-    });
-    let defined = lookup_view_definition(engine, txn, &key)
-        .ok()
-        .flatten()
-        .filter(|_| refinable)
-        .map(|sql| {
-            let bindings = lookup_view_bindings(engine, txn, &key, &sql).ok().flatten();
-            let path = |relation: &str| {
-                bindings
-                    .as_ref()
-                    .and_then(|b| b.relation_schema(relation))
-                    .map_or_else(
-                        || crate::Catalog::search_path(&catalog),
-                        |schema| vec![schema.to_owned()],
-                    )
-            };
-            defined_types(engine, txn, &sql, &path, depth)
-        })
-        .filter(|types| types.len() == plan.projection.len())
-        .unwrap_or_default();
-    Some(
-        plan.projection
-            .into_iter()
-            .enumerate()
-            .map(|(at, p)| {
-                let origin = origins.get(at).cloned().flatten();
-                let found = origin.as_ref().map_or(p.expr.ty, |o| o.declared);
-                let ty = defined
-                    .get(at)
-                    .copied()
-                    .flatten()
-                    .filter(|defined| refines(found, *defined))
-                    .unwrap_or(found);
-                ViewColumn {
-                    name: p.name,
-                    ty,
-                    origin,
-                }
-            })
-            .collect(),
-    )
-}
-
-/// The views whose result columns [`cached_view_columns`] keeps, most.
+/// The most views whose result columns [`VIEW_COLUMNS`] keeps.
 const MAX_CACHED_VIEWS: usize = 4096;
 
 /// The result columns of views as last worked out, shared by every session of the process.
@@ -401,50 +321,6 @@ fn catalog_fingerprint(engine: &dyn StorageEngine, txn: TxnId) -> Result<u128, E
     Ok(u128::from(a.finish()) << 64 | u128::from(b.finish()))
 }
 
-/// [`view_columns`] of the view `schema.name`, as last worked out under the catalog digest
-/// `fingerprint` (see [`catalog_fingerprint`]) when that is the digest the columns were worked out
-/// under, and worked out (and kept) otherwise.
-fn cached_view_columns(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    name: &str,
-    fingerprint: u128,
-) -> Option<Arc<[ViewColumn]>> {
-    let catalog = ExecCatalog::new(engine, txn);
-    let key = ViewKey {
-        database: super::session_ctx::current_database(),
-        schema: schema.to_owned(),
-        name: name.to_owned(),
-        search_path: crate::Catalog::search_path(&catalog),
-        current_schema: crate::Catalog::current_schema(&catalog),
-        temp_schema: crate::Catalog::temp_schema(&catalog),
-    };
-    let held = VIEW_COLUMNS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .filter(|cached| cached.fingerprint == fingerprint)
-        .map(|cached| Arc::clone(&cached.columns));
-    if held.is_some() {
-        return held;
-    }
-    let columns: Arc<[ViewColumn]> = view_columns(engine, txn, schema, name)?.into();
-    let mut cache = VIEW_COLUMNS.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= MAX_CACHED_VIEWS && !cache.contains_key(&key) {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        CachedView {
-            fingerprint,
-            columns: Arc::clone(&columns),
-        },
-    );
-    drop(cache);
-    Some(columns)
-}
-
 /// The result columns of a relation or query: each with the name it is listed under, if it has
 /// one, and the type [`defined_types`] gives it, if it gives one.
 type NamedTypes = Vec<(Option<String>, Option<ColumnType>)>;
@@ -463,163 +339,410 @@ const fn refines(found: ColumnType, defined: ColumnType) -> bool {
     )
 }
 
-/// The type the text of the stored query `sql` gives each of its result columns, by position:
-/// the type a `CAST` making the whole column names, or the type of the column of a view, a
-/// materialized view or a table it reads straight from (a view's or a materialized view's own
-/// column typed the same way, through any depth of them). `None` for a column the text says
-/// nothing of; empty when the query is not one plain `SELECT` or its `*` cannot be listed.
-///
-/// `path` gives the schemas an unqualified relation name of the query is looked for in, in order;
-/// `depth` is how many views deep the query is read.
-fn defined_types(
-    engine: &dyn StorageEngine,
+/// Works out the result columns of views for one listing (a read of `information_schema.columns`,
+/// a `SHOW COLUMNS`), so that the work grows with the number of views and not with how deep they
+/// read one another: each view listed is analyzed once, the analysis of one view gives the result
+/// columns of every view it reads at any depth, and the text of each view's and materialized view's
+/// definition is read for the types it names at most once.
+struct Resolver<'e> {
+    engine: &'e dyn StorageEngine,
     txn: TxnId,
-    sql: &str,
-    path: &dyn Fn(&str) -> Vec<String>,
-    depth: usize,
-) -> Vec<Option<ColumnType>> {
-    if depth >= MAX_VIEW_DEPTH {
-        return Vec::new();
-    }
-    crate::parser::query_shape(sql)
-        .and_then(|shape| shape_types(engine, txn, &shape, path, depth))
-        .map(|columns| columns.into_iter().map(|(_, ty)| ty).collect())
-        .unwrap_or_default()
+    /// The catalog digest (see [`catalog_fingerprint`]) the listed views' columns are kept under in
+    /// [`VIEW_COLUMNS`] between listings, when the listing keeps them there.
+    fingerprint: Option<u128>,
+    found: std::cell::RefCell<Found>,
 }
 
-/// The result columns of a query of `shape`, each with the name it is listed under and the type
-/// [`defined_types`] gives it; `None` when its `*` cannot be listed.
-fn shape_types(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    shape: &crate::parser::QueryShape,
-    path: &dyn Fn(&str) -> Vec<String>,
-    depth: usize,
-) -> Option<NamedTypes> {
-    use crate::parser::ColumnSource;
-    let mut read: Vec<Option<NamedTypes>> = vec![None; shape.relations.len()];
-    let mut relation = |at: usize| -> Option<NamedTypes> {
-        if let Some(columns) = read.get(at).cloned().flatten() {
-            return Some(columns);
+/// What a [`Resolver`] has found so far, by the key of a view or materialized view
+/// (`schema.name`, or the bare name in `public`).
+#[derive(Default)]
+struct Found {
+    /// The result columns of each plain view an analysis inlined, by name and by the type of the
+    /// expression computing each.
+    inlined: crate::analyzer::InlinedViews,
+    /// The views analyzed on their own because no analysis had inlined them yet.
+    analyzed: HashSet<String>,
+    /// The types the text of each view's definition gives its result columns, by position.
+    defined: HashMap<String, Vec<Option<ColumnType>>>,
+    /// The same for each materialized view.
+    matview_defined: HashMap<String, Vec<Option<ColumnType>>>,
+    /// The views and materialized views whose text is being read, outermost first: one met again
+    /// reads itself, and says nothing of its columns.
+    open: Vec<String>,
+}
+
+impl<'e> Resolver<'e> {
+    fn new(engine: &'e dyn StorageEngine, txn: TxnId, fingerprint: Option<u128>) -> Self {
+        Self {
+            engine,
+            txn,
+            fingerprint,
+            found: std::cell::RefCell::new(Found::default()),
         }
-        let columns = relation_types(engine, txn, shape.relations.get(at)?, path, depth)?;
-        if let Some(slot) = read.get_mut(at) {
-            *slot = Some(columns.clone());
+    }
+
+    /// The result columns of the view `schema.name` as `information_schema.columns` lists them,
+    /// as last worked out under this listing's catalog digest when [`VIEW_COLUMNS`] holds them, and
+    /// worked out (and kept there) otherwise. `None` when its definition no longer analyzes.
+    fn listed(&self, schema: &str, name: &str) -> Option<Arc<[ViewColumn]>> {
+        let Some(fingerprint) = self.fingerprint else {
+            return self.work_out(schema, name).map(Into::into);
+        };
+        let catalog = ExecCatalog::new(self.engine, self.txn);
+        let key = ViewKey {
+            database: super::session_ctx::current_database(),
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            search_path: crate::Catalog::search_path(&catalog),
+            current_schema: crate::Catalog::current_schema(&catalog),
+            temp_schema: crate::Catalog::temp_schema(&catalog),
+        };
+        let held = VIEW_COLUMNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .filter(|cached| cached.fingerprint == fingerprint)
+            .map(|cached| Arc::clone(&cached.columns));
+        if held.is_some() {
+            return held;
         }
-        Some(columns)
-    };
-    let named = |at: usize, qualifier: &str| {
-        shape.relations.get(at).is_some_and(|r| {
-            r.alias
-                .as_deref()
-                .map_or(r.name == qualifier, |a| a == qualifier)
-        })
-    };
-    let mut out = Vec::with_capacity(shape.columns.len());
-    for (name, source) in &shape.columns {
-        match source {
-            ColumnSource::Cast(ty) => out.push((name.clone(), Some(*ty))),
-            ColumnSource::Other => out.push((name.clone(), None)),
-            ColumnSource::Column { qualifier, column } => {
-                let candidates: Vec<usize> = qualifier.as_ref().map_or_else(
-                    || (0..shape.relations.len()).collect(),
-                    |q| {
-                        (0..shape.relations.len())
-                            .filter(|&at| named(at, q))
-                            .collect()
-                    },
-                );
-                let mut found = Vec::new();
-                for at in candidates {
-                    if shape.relations.get(at).is_some_and(|r| r.renamed) {
-                        found.push(None);
-                        continue;
-                    }
-                    if let Some(columns) = relation(at)
-                        && let Some((_, ty)) =
-                            columns.iter().find(|(n, _)| n.as_deref() == Some(column))
-                    {
-                        found.push(*ty);
-                    }
-                }
-                let ty = match found.as_slice() {
-                    [only] => *only,
-                    _ => None,
-                };
-                out.push((name.clone(), ty));
+        let columns: Arc<[ViewColumn]> = self.work_out(schema, name)?.into();
+        let mut cache = VIEW_COLUMNS.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_VIEWS && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedView {
+                fingerprint,
+                columns: Arc::clone(&columns),
             },
-            ColumnSource::All(qualifier) => {
-                if shape.merges {
-                    return None;
-                }
-                for at in 0..shape.relations.len() {
-                    if qualifier.as_deref().is_some_and(|q| !named(at, q)) {
-                        continue;
+        );
+        drop(cache);
+        Some(columns)
+    }
+
+    /// Analyze `SELECT * FROM schema.name` as the bootstrap superuser, keeping the result columns
+    /// of every view the analysis inlines.
+    fn analyze(&self, schema: &str, name: &str) -> Option<crate::planner::LogicalPlan> {
+        let catalog = ExecCatalog {
+            user: crate::BOOTSTRAP_SUPERUSER.to_owned(),
+            ..ExecCatalog::new(self.engine, self.txn)
+        };
+        let sql = format!(
+            "SELECT * FROM {}.{}",
+            crate::analyzer::quote_identifier(schema),
+            crate::analyzer::quote_identifier(name)
+        );
+        let statement = crate::parse(&sql).ok()?;
+        let (logical, inlined) = crate::analyzer::collecting_inlined_views(|| {
+            crate::analyzer::analyze(statement, &catalog)
+        });
+        let mut found = self.found.borrow_mut();
+        for (key, columns) in inlined {
+            found.inlined.entry(key).or_insert(columns);
+        }
+        drop(found);
+        logical.ok()
+    }
+
+    /// The result columns of the view `schema.name`: each column's name, and its type, which is
+    /// the declared type of the table column it reads straight from, else the type its expression
+    /// computes, refined by the type the view's definition names for it ([`refines`]).
+    fn work_out(&self, schema: &str, name: &str) -> Option<Vec<ViewColumn>> {
+        let logical = self.analyze(schema, name)?;
+        let physical = crate::planner::plan(logical.clone());
+        let crate::planner::LogicalPlan::Select(plan) = logical else {
+            return None;
+        };
+        let origins =
+            describe::plan_column_origins(&physical, self.engine, self.txn).unwrap_or_default();
+        // Only a text, a double or a `NUMERIC` column can say less than the definition does.
+        let refinable = plan.projection.iter().enumerate().any(|(at, p)| {
+            let found = origins
+                .get(at)
+                .and_then(Option::as_ref)
+                .map_or(p.expr.ty, |o| o.declared);
+            matches!(
+                found,
+                ColumnType::Text | ColumnType::Float | ColumnType::Numeric { .. }
+            )
+        });
+        let defined = if refinable {
+            self.view_defined(&crate::analyzer::qualified_display(schema, name))
+        } else {
+            Vec::new()
+        };
+        let defined = if defined.len() == plan.projection.len() {
+            defined
+        } else {
+            Vec::new()
+        };
+        Some(
+            plan.projection
+                .into_iter()
+                .enumerate()
+                .map(|(at, p)| {
+                    let origin = origins.get(at).cloned().flatten();
+                    let found = origin.as_ref().map_or(p.expr.ty, |o| o.declared);
+                    let ty = defined
+                        .get(at)
+                        .copied()
+                        .flatten()
+                        .filter(|defined| refines(found, *defined))
+                        .unwrap_or(found);
+                    ViewColumn {
+                        name: p.name,
+                        ty,
+                        origin,
                     }
-                    if shape.relations.get(at).is_some_and(|r| r.renamed) {
+                })
+                .collect(),
+        )
+    }
+
+    /// The columns of the view `schema.name` as another view's definition reads them: each name,
+    /// and the type its expression computes, refined by the type the view's definition names for
+    /// it. `None` when it does not analyze.
+    fn read_view(&self, schema: &str, name: &str) -> Option<NamedTypes> {
+        let key = crate::analyzer::qualified_display(schema, name);
+        let inlined = |found: &Found| found.inlined.get(&key).cloned();
+        let mut columns = inlined(&self.found.borrow());
+        if columns.is_none() && self.found.borrow_mut().analyzed.insert(key.clone()) {
+            self.analyze(schema, name)?;
+            columns = inlined(&self.found.borrow());
+        }
+        let columns = columns?;
+        let defined = self.view_defined(&key);
+        let defined = if defined.len() == columns.len() {
+            defined
+        } else {
+            Vec::new()
+        };
+        Some(
+            columns
+                .into_iter()
+                .enumerate()
+                .map(|(at, (name, found))| {
+                    let ty = defined
+                        .get(at)
+                        .copied()
+                        .flatten()
+                        .filter(|defined| refines(found, *defined))
+                        .unwrap_or(found);
+                    (Some(name), Some(ty))
+                })
+                .collect(),
+        )
+    }
+
+    /// [`Self::defined_types`] of the definition of the view `key`, read through the names it
+    /// was bound to (through the search path for one made without a record of them).
+    fn view_defined(&self, key: &str) -> Vec<Option<ColumnType>> {
+        if let Some(defined) = self.found.borrow().defined.get(key) {
+            return defined.clone();
+        }
+        let defined = self.reading(key, || {
+            let Ok(Some(sql)) = lookup_view_definition(self.engine, self.txn, key) else {
+                return Vec::new();
+            };
+            let bindings = lookup_view_bindings(self.engine, self.txn, key, &sql)
+                .ok()
+                .flatten();
+            let search_path = crate::Catalog::search_path(&ExecCatalog::new(self.engine, self.txn));
+            let path = |relation: &str| {
+                bindings
+                    .as_ref()
+                    .and_then(|b| b.relation_schema(relation))
+                    .map_or_else(|| search_path.clone(), |schema| vec![schema.to_owned()])
+            };
+            self.defined_types(&sql, &path)
+        });
+        if let Some(defined) = &defined {
+            self.found
+                .borrow_mut()
+                .defined
+                .insert(key.to_owned(), defined.clone());
+        }
+        defined.unwrap_or_default()
+    }
+
+    /// [`Self::defined_types`] of the stored definition of the materialized view `key`, read
+    /// through the search path it was made under.
+    fn matview_defined(&self, key: &str, sql: &str) -> Vec<Option<ColumnType>> {
+        if let Some(defined) = self.found.borrow().matview_defined.get(key) {
+            return defined.clone();
+        }
+        let defined = self.reading(key, || {
+            let stored = matview_search_path(self.engine, self.txn, key).unwrap_or_default();
+            self.defined_types(sql, &|_| stored.clone())
+        });
+        if let Some(defined) = &defined {
+            self.found
+                .borrow_mut()
+                .matview_defined
+                .insert(key.to_owned(), defined.clone());
+        }
+        defined.unwrap_or_default()
+    }
+
+    /// Run `read`, the reading of the definition of `key`, unless that definition is being read
+    /// already (it reads itself): `None` then.
+    fn reading<R>(&self, key: &str, read: impl FnOnce() -> R) -> Option<R> {
+        if self.found.borrow().open.iter().any(|open| open == key) {
+            return None;
+        }
+        self.found.borrow_mut().open.push(key.to_owned());
+        let result = crate::stack::grow_if_short(read);
+        self.found.borrow_mut().open.pop();
+        Some(result)
+    }
+
+    /// The type the text of the stored query `sql` gives each of its result columns, by
+    /// position: the type a `CAST` making the whole column names, or the type of the column of a
+    /// view, a materialized view or a table it reads straight from (a view's or a materialized
+    /// view's own column typed the same way, through any depth of them). `None` for a column the
+    /// text says nothing of; empty when the query is not one plain `SELECT` or its `*` cannot be
+    /// listed.
+    ///
+    /// `path` gives the schemas an unqualified relation name of the query is looked for in, in
+    /// order.
+    fn defined_types(
+        &self,
+        sql: &str,
+        path: &dyn Fn(&str) -> Vec<String>,
+    ) -> Vec<Option<ColumnType>> {
+        crate::parser::query_shape(sql)
+            .and_then(|shape| self.shape_types(&shape, path))
+            .map(|columns| columns.into_iter().map(|(_, ty)| ty).collect())
+            .unwrap_or_default()
+    }
+
+    /// The result columns of a query of `shape`, each with the name it is listed under and the
+    /// type [`Self::defined_types`] gives it; `None` when its `*` cannot be listed.
+    fn shape_types(
+        &self,
+        shape: &crate::parser::QueryShape,
+        path: &dyn Fn(&str) -> Vec<String>,
+    ) -> Option<NamedTypes> {
+        use crate::parser::ColumnSource;
+        let mut read: Vec<Option<NamedTypes>> = vec![None; shape.relations.len()];
+        let mut relation = |at: usize| -> Option<NamedTypes> {
+            if let Some(columns) = read.get(at).cloned().flatten() {
+                return Some(columns);
+            }
+            let columns = self.relation_types(shape.relations.get(at)?, path)?;
+            if let Some(slot) = read.get_mut(at) {
+                *slot = Some(columns.clone());
+            }
+            Some(columns)
+        };
+        let named = |at: usize, qualifier: &str| {
+            shape.relations.get(at).is_some_and(|r| {
+                r.alias
+                    .as_deref()
+                    .map_or(r.name == qualifier, |a| a == qualifier)
+            })
+        };
+        let mut out = Vec::with_capacity(shape.columns.len());
+        for (name, source) in &shape.columns {
+            match source {
+                ColumnSource::Cast(ty) => out.push((name.clone(), Some(*ty))),
+                ColumnSource::Other => out.push((name.clone(), None)),
+                ColumnSource::Column { qualifier, column } => {
+                    let candidates: Vec<usize> = qualifier.as_ref().map_or_else(
+                        || (0..shape.relations.len()).collect(),
+                        |q| {
+                            (0..shape.relations.len())
+                                .filter(|&at| named(at, q))
+                                .collect()
+                        },
+                    );
+                    let mut found = Vec::new();
+                    for at in candidates {
+                        if shape.relations.get(at).is_some_and(|r| r.renamed) {
+                            found.push(None);
+                            continue;
+                        }
+                        if let Some(columns) = relation(at)
+                            && let Some((_, ty)) =
+                                columns.iter().find(|(n, _)| n.as_deref() == Some(column))
+                        {
+                            found.push(*ty);
+                        }
+                    }
+                    let ty = match found.as_slice() {
+                        [only] => *only,
+                        _ => None,
+                    };
+                    out.push((name.clone(), ty));
+                },
+                ColumnSource::All(qualifier) => {
+                    if shape.merges {
                         return None;
                     }
-                    out.extend(relation(at)?);
-                }
-            },
+                    for at in 0..shape.relations.len() {
+                        if qualifier.as_deref().is_some_and(|q| !named(at, q)) {
+                            continue;
+                        }
+                        if shape.relations.get(at).is_some_and(|r| r.renamed) {
+                            return None;
+                        }
+                        out.extend(relation(at)?);
+                    }
+                },
+            }
         }
+        Some(out)
     }
-    Some(out)
-}
 
-/// The columns of the relation `relation` of a query's `FROM` list, each with its name and the
-/// type [`defined_types`] gives it: a table's declared types, a view's as `information_schema`
-/// lists them, a materialized view's refined by its definition, a derived table's from its text.
-/// `None` when no relation of that name is found.
-fn relation_types(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    relation: &crate::parser::FromRelation,
-    path: &dyn Fn(&str) -> Vec<String>,
-    depth: usize,
-) -> Option<NamedTypes> {
-    if let Some(derived) = &relation.derived {
-        return shape_types(engine, txn, derived, path, depth);
-    }
-    let schemas = relation
-        .schema
-        .as_ref()
-        .map_or_else(|| path(&relation.name), |schema| vec![schema.clone()]);
-    for schema in schemas {
-        let key = crate::analyzer::qualified_display(&schema, &relation.name);
-        if let Ok(Some(table)) = engine.lookup_table_as_of_in(txn, &schema, &relation.name) {
-            let mut columns: NamedTypes = table
-                .columns
-                .iter()
-                .map(|c| (Some(c.name.clone()), Some(c.ty)))
-                .collect();
-            if let Ok(Some(sql)) = load_view_def(engine, txn, MATVIEW_CATALOG, &key) {
-                let stored = matview_search_path(engine, txn, &key).unwrap_or_default();
-                let defined = defined_types(engine, txn, &sql, &|_| stored.clone(), depth + 1);
-                if defined.len() == columns.len() {
-                    for ((_, ty), defined) in columns.iter_mut().zip(defined) {
-                        if let (Some(found), Some(defined)) = (*ty, defined)
-                            && refines(found, defined)
-                        {
-                            *ty = Some(defined);
+    /// The columns of the relation `relation` of a query's `FROM` list, each with its name and the
+    /// type [`Self::defined_types`] gives it: a table's declared types, a view's as
+    /// [`Self::read_view`] reads them, a materialized view's refined by its definition, a derived
+    /// table's from its text. `None` when no relation of that name is found.
+    fn relation_types(
+        &self,
+        relation: &crate::parser::FromRelation,
+        path: &dyn Fn(&str) -> Vec<String>,
+    ) -> Option<NamedTypes> {
+        if let Some(derived) = &relation.derived {
+            return self.shape_types(derived, path);
+        }
+        let schemas = relation
+            .schema
+            .as_ref()
+            .map_or_else(|| path(&relation.name), |schema| vec![schema.clone()]);
+        for schema in schemas {
+            let key = crate::analyzer::qualified_display(&schema, &relation.name);
+            if let Ok(Some(table)) =
+                self.engine
+                    .lookup_table_as_of_in(self.txn, &schema, &relation.name)
+            {
+                let mut columns: NamedTypes = table
+                    .columns
+                    .iter()
+                    .map(|c| (Some(c.name.clone()), Some(c.ty)))
+                    .collect();
+                if let Ok(Some(sql)) = load_view_def(self.engine, self.txn, MATVIEW_CATALOG, &key) {
+                    let defined = self.matview_defined(&key, &sql);
+                    if defined.len() == columns.len() {
+                        for ((_, ty), defined) in columns.iter_mut().zip(defined) {
+                            if let (Some(found), Some(defined)) = (*ty, defined)
+                                && refines(found, defined)
+                            {
+                                *ty = Some(defined);
+                            }
                         }
                     }
                 }
+                return Some(columns);
             }
-            return Some(columns);
+            if let Ok(Some(_)) = lookup_view_definition(self.engine, self.txn, &key) {
+                return self.read_view(&schema, &relation.name);
+            }
         }
-        if let Ok(Some(_)) = lookup_view_definition(engine, txn, &key) {
-            return view_columns_at(engine, txn, &schema, &relation.name, depth + 1).map(
-                |columns| {
-                    columns
-                        .into_iter()
-                        .map(|c| (Some(c.name), Some(c.ty)))
-                        .collect()
-                },
-            );
-        }
+        None
     }
-    None
 }
 
 /// `schema` with each column typed as `information_schema.columns` types it when `schema` is the

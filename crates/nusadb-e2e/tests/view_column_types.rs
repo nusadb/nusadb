@@ -193,3 +193,65 @@ async fn a_column_read_through_views_keeps_the_type_its_cast_names() {
     assert_eq!(every, cast_to);
     assert!(every.contains(&format!("v3|{varchar3}")), "{every:?}");
 }
+
+#[tokio::test]
+async fn a_cast_keeps_its_type_through_any_number_of_views() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    ok(root, "CREATE TABLE base (id INT, s TEXT, n NUMERIC)").await;
+    ok(
+        root,
+        "CREATE VIEW c0 AS SELECT id, s::VARCHAR(20) AS s, n::NUMERIC(8, 2) AS n FROM base",
+    )
+    .await;
+    // Two hundred views over one another, with a materialized view in the middle.
+    for depth in 1..200 {
+        let sql = if depth == 100 {
+            "CREATE MATERIALIZED VIEW c100 AS SELECT id, s, n FROM c99".to_owned()
+        } else {
+            format!(
+                "CREATE VIEW c{depth} AS SELECT id, s, n FROM c{}",
+                depth - 1
+            )
+        };
+        ok(root, &sql).await;
+    }
+    let listed = lines(
+        root,
+        "SELECT table_name, column_name, data_type, character_maximum_length, \
+         numeric_precision, numeric_scale FROM information_schema.columns \
+         WHERE table_name IN ('c32', 'c33', 'c99', 'c100', 'c199') AND column_name <> 'id' \
+         ORDER BY table_name, ordinal_position",
+    )
+    .await;
+    // The materialized view lists the types it stores; the views over it read the cast below.
+    let mut expected = vec![
+        "c100|s|text|-|-|-".to_owned(),
+        "c100|n|numeric|-|8|2".to_owned(),
+    ];
+    for view in ["c199", "c32", "c33", "c99"] {
+        expected.push(format!("{view}|s|character varying|20|-|-"));
+        expected.push(format!("{view}|n|numeric|-|8|2"));
+    }
+    assert_eq!(listed, expected);
+    assert_eq!(
+        lines(root, "SHOW COLUMNS FROM c199").await,
+        ["id|INT|true", "s|VARCHAR(20)|true", "n|NUMERIC(8,2)|true"]
+    );
+    // A view that reads itself through others lists no columns, and the others still list theirs.
+    ok(root, "CREATE VIEW loop_a AS SELECT id FROM base").await;
+    ok(root, "CREATE VIEW loop_b AS SELECT id FROM loop_a").await;
+    ok(
+        root,
+        "CREATE OR REPLACE VIEW loop_a AS SELECT id FROM loop_b",
+    )
+    .await;
+    assert_eq!(
+        lines(
+            root,
+            "SELECT count(*) FROM information_schema.columns WHERE table_name LIKE 'c%'"
+        )
+        .await,
+        ["600"]
+    );
+}
