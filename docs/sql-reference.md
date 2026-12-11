@@ -1297,11 +1297,18 @@ without a schema holds up a permanent table of that name in any schema, but not 
 temporary table, which only a policy or trigger on that temporary schema's tables can name so.
 
 `ADD COLUMN` of an enum or a domain type adds the column `CREATE TABLE` declares for it: an enum
-column, or a column of the domain's base type under the domain's `NOT NULL` and checks. The rows
-already in the table take the column's default, checked as an `INSERT` checks it: a label the enum
-does not have is refused (`22P02`), as is a value a domain check refuses (`23514`) or a `NULL` a
-`NOT NULL` domain refuses (`23502`). A default or generation expression of another type is refused
-when the column is declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
+column, or a column of the domain's base type under the domain's `NOT NULL` and checks, its length,
+precision and range included (a domain over `NUMERIC(3, 1)[]` holds each element to
+`NUMERIC(3, 1)`). The rows already in the table take the column's default, or its generated value,
+checked as an `INSERT` checks it: a value longer than a `VARCHAR(n)` or `CHAR(n)` base type allows
+is refused (`22001`), as is a value out of the range of a `NUMERIC(p, s)`, `SMALLINT` or `INTEGER`
+base type or array element (`22003`), a bit string of another length than a `BIT(n)` (`22026`), a
+label the enum does not have (`22P02`), a value a domain check refuses (`23514`) and a `NULL` a
+`NOT NULL` domain refuses (`23502`). The default meets the type's length, precision, range and
+labels even when the table has no rows; the domain's checks and `NOT NULL` are checked against the
+rows there are. In `CREATE TABLE` the default and the generated value are checked when a row
+takes them. A default or generation expression of another type is refused when the column is
+declared (`42804`), in `CREATE TABLE` as in `ADD COLUMN`.
 
 A release before 0.1.0-beta.22 added such a column as a plain `TEXT` column, which keeps taking any
 text. To make it a column of its type, add one, copy the values, and drop the old column:
@@ -1755,7 +1762,11 @@ sequence where it was.
 accepted yet. A domain's `CHECK` follows the same [volatility](#volatility) rule as a table's. A
 column of a domain over `SMALLINT` or `INTEGER` refuses a value outside that range (`22003`), as a
 column declared of the base type does; such a column made by a release before 0.1.0-beta.22 keeps
-taking any 64-bit value, as it did.
+taking any 64-bit value, as it did. So does a column of a domain over `SMALLINT[]`, `INTEGER[]` or
+`NUMERIC(p, s)[]` refuse an element its element type does not hold, and round a `NUMERIC` element to
+its scale; one made by an earlier release keeps its elements as it did. A domain over
+`VARCHAR(n)`, `CHAR(n)`, `NUMERIC(p, s)` or `BIT(n)` holds its columns to that length, precision or
+range as the base type does.
 
 ### Comments
 

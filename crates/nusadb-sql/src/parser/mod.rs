@@ -4235,6 +4235,33 @@ pub fn parse_column_type(text: &str) -> Result<nusadb_core::ColumnType, Error> {
     ddl::convert_data_type(&dt)
 }
 
+/// The synthetic element check of a column of the array type `type_sql`, as `(name, predicate)`.
+///
+/// Only an array narrower than the one an array keeps (`SMALLINT[]`, `INTEGER[]`,
+/// `NUMERIC(p, s)[]`) has one; any other type gives `None`. A domain over such an array holds its
+/// columns to that element, as a column declared of the base type is held.
+pub fn array_element_type_check(
+    column: &str,
+    type_sql: &str,
+) -> Result<Option<(String, String)>, Error> {
+    use sqlparser::parser::ParserError;
+    let syntax = |e: ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(type_sql)
+        .map_err(syntax)?;
+    let dt = parser.parse_data_type().map_err(syntax)?;
+    Ok(match ddl::array_element_check(column, &dt)? {
+        Some(ast::TableConstraint::Check {
+            name: Some(name),
+            predicate_sql,
+            ..
+        }) => Some((name, predicate_sql)),
+        _ => None,
+    })
+}
+
 /// Rewrite a domain `CHECK` predicate for a specific column.
 ///
 /// Every unquoted `VALUE` identifier is replaced with `column`, double-quoted. Only `Word` tokens

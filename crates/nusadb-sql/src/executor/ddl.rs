@@ -192,6 +192,12 @@ pub(super) fn run_create_table(
                 // A domain over `SMALLINT` or `INTEGER` holds its column to that range, as a
                 // column declared of the base type is.
                 domain_checks.extend(super::int_width_check(&c.name, ty));
+                // A domain over a narrow array holds its column to the element type, as a column
+                // declared of the base type is held.
+                domain_checks.extend(crate::parser::array_element_type_check(
+                    &c.name,
+                    &domain.base_type_sql,
+                )?);
                 for (i, check) in domain.checks.iter().enumerate() {
                     let predicate = crate::parser::substitute_check_value(check, &c.name)?;
                     let name = format!("{}{}_{i}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, c.name);
@@ -4392,7 +4398,7 @@ fn apply_column_op(
     let old_types = column_types(table);
     let core_op = match op {
         AlterColumnOp::AddColumn(column) => {
-            rewrite_add_column(table, column, &old_types, engine, txn)?;
+            rewrite_add_column(table, column, &old_types, None, engine, txn)?;
             AlterOp::AddColumn(ColumnDef {
                 name: column.name.clone(),
                 ty: column.ty,
@@ -4948,6 +4954,7 @@ fn add_enum_or_domain_column(
 ) -> Result<(), Error> {
     let mut column = column.clone();
     let mut domain_checks = Vec::new();
+    let mut array_element = None;
     let is_enum = super::lookup_enum(engine, txn, udt)?.is_some();
     if is_enum {
         column.ty = ColumnType::Enum;
@@ -4955,6 +4962,12 @@ fn add_enum_or_domain_column(
         column.ty = crate::parser::parse_column_type(&domain.base_type_sql)?;
         column.nullable = column.nullable && !domain.not_null;
         domain_checks.extend(super::int_width_check(&column.name, column.ty));
+        if let Some((name, predicate)) =
+            crate::parser::array_element_type_check(&column.name, &domain.base_type_sql)?
+        {
+            array_element = dml::narrowed_array_check(&predicate)?.map(|(_, elem)| elem);
+            domain_checks.push((name, predicate));
+        }
         for (i, check) in domain.checks.iter().enumerate() {
             domain_checks.push((
                 format!("{}{}_{i}", crate::SYNTHETIC_TYPE_CHECK_PREFIX, column.name),
@@ -4966,7 +4979,14 @@ fn add_enum_or_domain_column(
             "type \"{udt}\" does not exist"
         )));
     }
-    rewrite_add_column(table, &column, &column_types(table), engine, txn)?;
+    rewrite_add_column(
+        table,
+        &column,
+        &column_types(table),
+        array_element,
+        engine,
+        txn,
+    )?;
     engine.alter_table(
         txn,
         table.id,
@@ -5013,10 +5033,18 @@ fn add_enum_or_domain_column(
     Ok(())
 }
 
+/// Add `column` to every row of `table`.
+///
+/// Each row takes the column's default, or its generated value, brought to the column's type as a
+/// write brings it. A value longer than a `VARCHAR(n)` or
+/// `CHAR(n)` column takes is refused (`22001`), one out of a `NUMERIC(p, s)` column's range or of
+/// `array_element`, the declared element of an array column, is refused (`22003`), and so is one a
+/// `BIT(n)` column does not fit. The default is checked even when the table has no rows.
 pub(super) fn rewrite_add_column(
     table: &TableSchema,
     column: &ast::ColumnDef,
     old_types: &[ColumnType],
+    array_element: Option<ColumnType>,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
@@ -5042,9 +5070,7 @@ pub(super) fn rewrite_add_column(
             // Stored as the column's type, as a write stores it (an array into a TEXT column is
             // its text form).
             row::adopt_column_type(&mut value, column.ty)?;
-            if let Some((udt, labels)) = &labels {
-                row::coerce_enum(&mut value, labels, udt)?;
-            }
+            fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
             if !column.nullable && matches!(value, ast::Value::Null) {
                 return Err(Error::NotNullViolation {
                     column: column.name.clone(),
@@ -5075,9 +5101,8 @@ pub(super) fn rewrite_add_column(
             // Stored as the column's type, as an `INSERT` taking the default stores it (an array
             // into a TEXT column is its text form, a label into an enum column its value).
             row::adopt_column_type(&mut value, column.ty)?;
-            if let Some((udt, labels)) = enum_labels_of(column, engine, txn)? {
-                row::coerce_enum(&mut value, &labels, &udt)?;
-            }
+            let labels = enum_labels_of(column, engine, txn)?;
+            fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
             value
         },
         None => ast::Value::Null,
@@ -5109,6 +5134,26 @@ pub(super) fn rewrite_add_column(
         let new_tid = engine.update(txn, table.id, tid, &bytes)?;
         dml::insert_into_indexes(&index_targets, &row, new_tid, engine, txn)?;
     }
+    Ok(())
+}
+
+/// Bring a value about to fill an added column of type `ty` to the column's declared length, array
+/// element and enum `labels` (the type's name and labels), and check that the column can store
+/// it, as an `INSERT` does.
+fn fit_added_value(
+    value: &mut ast::Value,
+    ty: ColumnType,
+    array_element: Option<ColumnType>,
+    labels: Option<&(String, Vec<String>)>,
+) -> Result<(), Error> {
+    row::coerce_char_length(value, ty)?;
+    if let Some(elem) = array_element {
+        row::fit_array_elements(value, elem)?;
+    }
+    if let Some((udt, labels)) = labels {
+        row::coerce_enum(value, labels, udt)?;
+    }
+    row::encode(std::slice::from_ref(value), &[ty])?;
     Ok(())
 }
 

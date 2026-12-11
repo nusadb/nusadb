@@ -1687,6 +1687,12 @@ fn narrowed_array_column(
     else {
         return Ok(None);
     };
+    narrowed_array_check(sql)
+}
+
+/// The array column and declared element type the predicate of a synthetic
+/// `nusadb_array_fits("col", 'type')` check names, or `None` for any other predicate.
+pub(super) fn narrowed_array_check(sql: &str) -> Result<Option<(String, ColumnType)>, Error> {
     if !sql.starts_with("nusadb_array_fits(") {
         return Ok(None);
     }

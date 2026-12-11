@@ -204,3 +204,92 @@ async fn a_declared_default_or_generation_of_an_enum_or_domain_column_is_checked
     ok(root, "INSERT INTO g (id) VALUES (9)").await;
     assert_eq!(lines(root, "SELECT id, p FROM g").await, ["9|4"]);
 }
+
+#[tokio::test]
+async fn a_domain_column_holds_the_length_and_precision_of_its_base_type() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE DOMAIN code AS VARCHAR(3)",
+        "CREATE DOMAIN pair AS CHAR(2)",
+        "CREATE DOMAIN price AS NUMERIC(5, 2)",
+        "CREATE DOMAIN flags AS BIT(3)",
+        "CREATE DOMAIN scores AS NUMERIC(3, 1)[]",
+        "CREATE DOMAIN shorts AS SMALLINT[]",
+        "CREATE TABLE t (id INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE empty (id INT)",
+    ] {
+        ok(root, sql).await;
+    }
+    // A default the base type does not hold is refused, whether or not there are rows to fill.
+    for table in ["t", "empty"] {
+        for (column, code) in [
+            ("c code DEFAULT 'abcd'", "22001"),
+            ("c pair DEFAULT 'abc'", "22001"),
+            ("c price DEFAULT 1234.567", "22003"),
+            ("c flags DEFAULT B'1010'", "22026"),
+            ("c scores DEFAULT ARRAY[123.4]", "22003"),
+            ("c shorts DEFAULT ARRAY[40000]", "22003"),
+        ] {
+            refused(
+                root,
+                &format!("ALTER TABLE {table} ADD COLUMN {column}"),
+                code,
+            )
+            .await;
+        }
+    }
+    // So is a generated value of a row there is.
+    refused(
+        root,
+        "ALTER TABLE t ADD COLUMN g code GENERATED ALWAYS AS ('abcd' || id) STORED",
+        "22001",
+    )
+    .await;
+    refused(
+        root,
+        "ALTER TABLE t ADD COLUMN g price GENERATED ALWAYS AS (id * 1000.005) STORED",
+        "22003",
+    )
+    .await;
+    ok(
+        root,
+        "ALTER TABLE empty ADD COLUMN g code GENERATED ALWAYS AS ('abcd' || id) STORED",
+    )
+    .await;
+    refused(root, "INSERT INTO empty (id) VALUES (1)", "22001").await;
+    // A value that fits is stored as the base type stores it: blanks past the length are cut, a
+    // number is rounded to its scale.
+    for sql in [
+        "ALTER TABLE t ADD COLUMN c code DEFAULT 'ab   '",
+        "ALTER TABLE t ADD COLUMN p price DEFAULT 1.239",
+        "ALTER TABLE t ADD COLUMN s scores DEFAULT ARRAY[12.34]",
+        "ALTER TABLE t ADD COLUMN g price GENERATED ALWAYS AS (id * 1.005) STORED",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(
+        lines(root, "SELECT c, length(c), p, s, g FROM t").await,
+        ["ab |3|1.24|{12.3}|1.01"]
+    );
+    // A column `CREATE TABLE` declares holds an array element as the base type does.
+    ok(root, "CREATE TABLE a (id INT, s scores, h shorts)").await;
+    refused(
+        root,
+        "INSERT INTO a (id, s) VALUES (1, ARRAY[123.4])",
+        "22003",
+    )
+    .await;
+    refused(
+        root,
+        "INSERT INTO a (id, h) VALUES (1, ARRAY[40000])",
+        "22003",
+    )
+    .await;
+    ok(root, "INSERT INTO a VALUES (1, ARRAY[12.34], ARRAY[7])").await;
+    assert_eq!(lines(root, "SELECT s, h FROM a").await, ["{12.3}|{7}"]);
+    // Its default is checked when a row takes it.
+    ok(root, "CREATE TABLE d (id INT, c code DEFAULT 'abcd')").await;
+    refused(root, "INSERT INTO d (id) VALUES (1)", "22001").await;
+}

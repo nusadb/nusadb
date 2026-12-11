@@ -569,7 +569,7 @@ fn int_range_check(
 /// into a synthetic `CHECK (nusadb_array_fits("col", 'type'))`. A write brings each element to the
 /// declared type first (rounding a `NUMERIC` to its scale) and refuses one out of its range with
 /// `22003`; the check names the declared type for it and guards every row.
-fn array_element_check(
+pub(super) fn array_element_check(
     name: &str,
     data_type: &sql::DataType,
 ) -> Result<Option<ast::TableConstraint>, Error> {
