@@ -6353,12 +6353,18 @@ fn like_match(subject: &str, pattern: &str, escape: Option<char>, case_insensiti
 
 /// Three-valued IN: TRUE if any item equals; FALSE if no items equal and no
 /// NULL items; otherwise NULL. `negated` flips TRUE↔FALSE (NOT IN).
+///
+/// An empty list (a subquery that returned no rows) holds no value, so nothing is a member of it,
+/// a `NULL` included: IN is FALSE and NOT IN is TRUE, and the probe is not evaluated.
 fn eval_in_list(
     expr: &TypedExpr,
     list: &[TypedExpr],
     negated: bool,
     row: &Row,
 ) -> Result<ast::Value, Error> {
+    if list.is_empty() {
+        return Ok(ast::Value::Bool(negated));
+    }
     let target = eval(expr, row)?;
     if matches!(target, ast::Value::Null) {
         return Ok(ast::Value::Null);

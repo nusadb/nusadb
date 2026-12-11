@@ -2022,7 +2022,9 @@ in both tables, however the output is used.
 Subqueries may be scalar, `IN` / `NOT IN`, `EXISTS`, quantified (`ANY` / `SOME` / `ALL`), correlated,
 and used in `FROM` as a derived table. `IN (subquery)` and a quantified comparison require the same
 type on both sides (`BIGINT` against `BIGINT`, `NUMERIC(12,2)` against `NUMERIC(12,2)`); cast when
-they differ.
+they differ. Nothing is a member of an empty set, a `NULL` included: when the subquery or array
+holds no value, `IN` and `= ANY` are false and `NOT IN`, `<> ALL` and `> ALL` are true, whatever
+the left side is. Against a set that is not empty, a `NULL` on the left gives `NULL`.
 
 ### Pattern matching
 
