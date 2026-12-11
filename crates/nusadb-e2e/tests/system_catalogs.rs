@@ -213,6 +213,21 @@ async fn a_catalog_of_an_earlier_shape_reads_with_defaults() {
         lines(&mut root, "SELECT * FROM nusadb_functions").await,
         ["old|1|x|SELECT x|sql|INT|public|-"]
     );
+    // A function this release adds to that table lists the types of its parameters.
+    ok(
+        &mut root,
+        "CREATE FUNCTION fresh(q NUMERIC(6,1), r VARCHAR(4)) RETURNS INT LANGUAGE SQL \
+         AS 'SELECT 1'",
+    )
+    .await;
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT name, param_types FROM nusadb_functions ORDER BY name"
+        )
+        .await,
+        ["fresh|{\"NUMERIC(6,1)\",VARCHAR(4)}", "old|-"]
+    );
     assert_eq!(
         lines(
             &mut root,

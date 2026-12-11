@@ -188,22 +188,38 @@ fn functions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> 
         return Ok(Vec::new());
     };
     let mut out = typed_rows(catalog, &names, &stored);
-    let types_at = names.iter().position(|name| name == "param_types");
+    let Some(types_at) = names.iter().position(|name| name == "param_types") else {
+        // A table an earlier release made has no `param_types` column, while the rows this release
+        // writes into it still carry their types: decode each row whole for them.
+        let decoded = function::all_functions(engine, txn)?;
+        for (row, function) in out.iter_mut().zip(decoded) {
+            if let Some(slot) = row.get_mut(7) {
+                *slot = listed_types(function.param_count > 0, &function.param_types);
+            }
+        }
+        return Ok(out);
+    };
     for (row, raw) in out.iter_mut().zip(&stored) {
         let has_params = matches!(row.get(1), Some(ast::Value::Int(count)) if *count > 0);
-        let types = match types_at.and_then(|at| raw.get(at)) {
+        let types = match raw.get(types_at) {
             Some(ast::Value::Text(text)) => function::decode_param_types(text),
             _ => Vec::new(),
         };
         if let Some(slot) = row.get_mut(7) {
-            *slot = if has_params && types.iter().all(Option::is_none) {
-                ast::Value::Null
-            } else {
-                type_names(&types)
-            };
+            *slot = listed_types(has_params, &types);
         }
     }
     Ok(out)
+}
+
+/// The `param_types` value of a function: `NULL` for one with parameters stored without types, the
+/// type names otherwise.
+fn listed_types(has_params: bool, types: &[Option<ColumnType>]) -> ast::Value {
+    if has_params && types.iter().all(Option::is_none) {
+        ast::Value::Null
+    } else {
+        type_names(types)
+    }
 }
 
 /// `nusadb_procedures`: the stored columns, with `param_count` an integer, and the mode (`IN`,
