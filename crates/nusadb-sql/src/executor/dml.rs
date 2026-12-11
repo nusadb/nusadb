@@ -7237,6 +7237,7 @@ fn truncate_rebuild(
     // Pass 0: read every definition before touching anything.
     let saved = truncate_snapshot(members, engine, txn)?;
     // Drop every foreign key first, then the rest, then the tables.
+    let mut old_index_ids: HashMap<String, nusadb_core::IndexId> = HashMap::new();
     for (table, s) in members.iter().zip(&saved) {
         for fk in &s.fks {
             engine.drop_constraint(txn, table.id, &fk.name)?;
@@ -7249,6 +7250,7 @@ fn truncate_rebuild(
         for def in &s.indexes {
             if let Some(id) = engine.lookup_index(&def.name)? {
                 engine.drop_index(txn, id)?;
+                old_index_ids.insert(def.name.clone(), id);
             }
         }
         engine.drop_table(txn, table.id)?;
@@ -7300,7 +7302,11 @@ fn truncate_rebuild(
         for def in &s.indexes {
             let mut def = def.clone();
             def.table = id;
-            engine.create_index(txn, &def)?;
+            let new = engine.create_index(txn, &def)?;
+            // The index keeps its key order and method.
+            if let Some(&old) = old_index_ids.get(&def.name) {
+                super::index_defs::carry(engine, txn, &def.name, old, new)?;
+            }
         }
     }
     Ok(())

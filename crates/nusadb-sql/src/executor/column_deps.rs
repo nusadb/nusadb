@@ -807,8 +807,8 @@ pub(super) struct Detached {
     uniques: Vec<Constraint>,
     /// `CHECK` constraints naming the column, as `(name, predicate SQL)`.
     checks: Vec<(String, String)>,
-    /// Secondary indexes keying on, carrying or filtering by the column.
-    indexes: Vec<IndexDef>,
+    /// Secondary indexes keying on, carrying or filtering by the column, each with the id it had.
+    indexes: Vec<(IndexDef, nusadb_core::IndexId)>,
     /// Foreign keys with the column on either side.
     fks: Vec<ForeignKeyDef>,
 }
@@ -863,7 +863,7 @@ pub(super) fn detach_for_rename(
             && index_names_column(&def, column)
         {
             engine.drop_index(txn, id)?;
-            detached.indexes.push(def);
+            detached.indexes.push((def, id));
         }
     }
     for c in constraints {
@@ -943,7 +943,7 @@ pub(super) fn reattach_after_rename(
             )?;
         }
     }
-    for mut def in detached.indexes {
+    for (mut def, old) in detached.indexes {
         def.columns = rename(&def.columns);
         def.include = rename(&def.include);
         def.key_exprs = def
@@ -958,7 +958,9 @@ pub(super) fn reattach_after_rename(
                 .transpose()?,
             nulls_not_distinct,
         );
-        engine.create_index(txn, &def)?;
+        let new = engine.create_index(txn, &def)?;
+        // The index keeps its key order and method.
+        super::index_defs::carry(engine, txn, &def.name, old, new)?;
         backfill_named_index(&renamed, &def.name, engine, txn)?;
     }
     for (name, sql) in detached.checks {

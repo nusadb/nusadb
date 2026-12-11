@@ -11,6 +11,8 @@
 
 mod wire_session;
 
+use nusadb_core::IsolationLevel;
+use nusadb_core::engine::{IndexDef, IndexKind};
 use wire_session::{Conn, Db, ok, refused};
 
 const ROWS: &str = "SELECT \"table\", name, \"unique\", method, definition, \"constraint\" \
@@ -151,6 +153,28 @@ async fn only_a_superuser_reads_the_index_catalog() {
     );
 }
 
+/// A row of `nusadb_index_options` for the index `name`, naming the index the engine now holds
+/// under that name, or the id `999999` when it holds none, with the method `method` and the key
+/// orders `orders`.
+fn options_row(db: &Db, name: &str, method: &str, orders: &[&str]) -> String {
+    let id = db
+        .engine
+        .lookup_index(name)
+        .unwrap()
+        .map_or(999_999, |id| id.0);
+    let orders = orders
+        .iter()
+        .map(|o| format!("'{o}'"))
+        .collect::<Vec<_>>()
+        .join(" || chr(31) || ");
+    let orders = if orders.is_empty() {
+        "''".to_owned()
+    } else {
+        orders
+    };
+    format!("('{name}', '3' || chr(9) || '{id}' || chr(9) || '{method}' || chr(9) || {orders})")
+}
+
 /// The names `nusadb_index_options` holds a row for, sorted.
 async fn recorded(conn: &mut Conn) -> Vec<String> {
     lines(conn, "SELECT name FROM nusadb_index_options ORDER BY 1").await
@@ -261,19 +285,18 @@ async fn an_index_kept_through_a_rebuild_or_rename_keeps_its_key_order() {
 #[tokio::test]
 async fn a_row_under_a_new_indexs_name_is_not_its_key_order() {
     let mut db = Db::new().await;
-    let root = &mut db.root;
-    ok(root, "CREATE TABLE t (a INT, b INT)").await;
-    ok(root, "CREATE INDEX ix_seed ON t (b DESC)").await;
+    ok(&mut db.root, "CREATE TABLE t (a INT, b INT)").await;
+    ok(&mut db.root, "CREATE INDEX ix_seed ON t (b DESC)").await;
     // Rows under names no index holds, as no statement leaves them.
     for name in ["ix", "t_pkey", "t_b_key", "p_ix"] {
+        let row = options_row(&db, name, "", &["DESC"]);
         ok(
-            root,
-            &format!(
-                "INSERT INTO nusadb_index_options VALUES ('{name}', '2' || chr(9) || chr(9) || 'DESC')"
-            ),
+            &mut db.root,
+            &format!("INSERT INTO nusadb_index_options VALUES {row}"),
         )
         .await;
     }
+    let root = &mut db.root;
     // An index made by CREATE INDEX replaces it, a constraint's index never reads it, and a
     // partition's index made from an index with no order replaces it too.
     ok(root, "CREATE INDEX ix ON t (a)").await;
@@ -302,17 +325,26 @@ async fn a_row_under_a_new_indexs_name_is_not_its_key_order() {
 #[tokio::test]
 async fn a_row_that_does_not_fit_its_index_is_not_read() {
     let mut db = Db::new().await;
-    let root = &mut db.root;
-    ok(root, "CREATE TABLE u (a INT, b INT)").await;
-    ok(root, "CREATE INDEX u_one ON u (a)").await;
-    ok(root, "CREATE INDEX u_hash ON u USING hash (a)").await;
-    ok(root, "CREATE INDEX u_seed ON u (b DESC)").await;
+    for sql in [
+        "CREATE TABLE u (a INT, b INT)",
+        "CREATE INDEX u_one ON u (a)",
+        "CREATE INDEX u_hash ON u USING hash (a)",
+        "CREATE INDEX u_seed ON u (b DESC)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
     // Two orders for a one-key index, and a method for an index that is not a B-tree.
+    let rows = [
+        options_row(&db, "u_one", "", &["DESC", "DESC"]),
+        options_row(&db, "u_hash", "gin", &[]),
+    ];
+    let root = &mut db.root;
     ok(
         root,
-        "INSERT INTO nusadb_index_options VALUES \
-         ('u_one', '2' || chr(9) || chr(9) || 'DESC' || chr(31) || 'DESC'), \
-         ('u_hash', '2' || chr(9) || 'gin' || chr(9))",
+        &format!(
+            "INSERT INTO nusadb_index_options VALUES {}",
+            rows.join(", ")
+        ),
     )
     .await;
     assert_eq!(
@@ -326,6 +358,99 @@ async fn a_row_that_does_not_fit_its_index_is_not_read() {
             "u_one|CREATE INDEX u_one ON public.u USING btree (a)",
             "u_seed|CREATE INDEX u_seed ON public.u USING btree (b DESC)",
         ]
+    );
+}
+
+/// Drop the index `name` and make `def` under its name, through the engine alone, as an earlier
+/// release that keeps no key orders does: the row of the dropped index stays behind.
+fn remake_as_earlier_release(db: &Db, name: &str, def: Option<IndexDef>) {
+    let txn = db.engine.begin(IsolationLevel::default()).unwrap();
+    let id = db.engine.lookup_index(name).unwrap().unwrap();
+    db.engine.drop_index(txn, id).unwrap();
+    if let Some(def) = def {
+        db.engine.create_index(txn, &def).unwrap();
+    }
+    db.engine.commit(txn).unwrap();
+}
+
+/// An index of `table` named `name` over `columns`, ascending, as a B-tree.
+fn plain_index(db: &Db, table: &str, name: &str, columns: &[&str], unique: bool) -> IndexDef {
+    IndexDef {
+        name: name.to_owned(),
+        table: db.engine.lookup_table(table).unwrap().unwrap().id,
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        key_exprs: Vec::new(),
+        predicate: None,
+        include: Vec::new(),
+        kind: IndexKind::BTree,
+        unique,
+    }
+}
+
+#[tokio::test]
+async fn an_index_an_earlier_release_made_again_under_a_name_is_listed_as_made() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE t (a INT, b INT, c TEXT)",
+        "CREATE INDEX x ON t (b DESC)",
+        "CREATE INDEX y ON t USING gin (c)",
+        "CREATE INDEX z ON t (a DESC, c NULLS FIRST)",
+        "CREATE INDEX k ON t (a DESC)",
+        "CREATE TABLE p (v INT) PARTITION BY LIST (v)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE INDEX pi ON p (v DESC)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    remake_as_earlier_release(&db, "x", Some(plain_index(&db, "t", "x", &["a"], false)));
+    remake_as_earlier_release(&db, "y", Some(plain_index(&db, "t", "y", &["c"], false)));
+    remake_as_earlier_release(
+        &db,
+        "z",
+        Some(plain_index(&db, "t", "z", &["c", "a"], false)),
+    );
+    remake_as_earlier_release(&db, "pi", Some(plain_index(&db, "p", "pi", &["v"], false)));
+    remake_as_earlier_release(
+        &db,
+        "p1_v_idx",
+        Some(plain_index(&db, "p1", "p1_v_idx", &["v"], false)),
+    );
+    // A constraint made under the name of a dropped index.
+    remake_as_earlier_release(&db, "k", None);
+    let txn = db.engine.begin(IsolationLevel::default()).unwrap();
+    let t = db.engine.lookup_table("t").unwrap().unwrap().id;
+    db.engine
+        .add_unique_constraint(txn, t, "k", &["a".to_owned()], false, false)
+        .unwrap();
+    db.engine.commit(txn).unwrap();
+    assert_eq!(
+        lines(
+            &mut db.root,
+            "SELECT name, method, definition FROM nusadb_indexes ORDER BY name"
+        )
+        .await,
+        [
+            "k|btree|CREATE UNIQUE INDEX k ON public.t USING btree (a)",
+            "p1_v_idx|btree|CREATE INDEX p1_v_idx ON public.p1 USING btree (v)",
+            "pi|btree|CREATE INDEX pi ON public.p USING btree (v)",
+            "x|btree|CREATE INDEX x ON public.t USING btree (a)",
+            "y|btree|CREATE INDEX y ON public.t USING btree (c)",
+            "z|btree|CREATE INDEX z ON public.t USING btree (c, a)",
+        ]
+    );
+    // A partition attached later takes no order from the stale row of its parent's index.
+    ok(
+        &mut db.root,
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+    )
+    .await;
+    assert_eq!(
+        lines(
+            &mut db.root,
+            "SELECT definition FROM nusadb_indexes WHERE \"table\" = 'p2'"
+        )
+        .await,
+        ["CREATE INDEX p2_v_idx ON public.p2 USING btree (v)"]
     );
 }
 

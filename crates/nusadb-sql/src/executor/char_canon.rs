@@ -773,6 +773,7 @@ fn rebuild_index(
     // duplicate through the engine's own check), or an exclusion constraint's own.
     engine.drop_index(txn, id)?;
     let new = engine.create_index(txn, def)?;
+    super::index_defs::carry(engine, txn, &def.name, id, new)?;
     backfill(engine, txn, table, new, &def.name).map_err(|e| match e {
         Error::Core(nusadb_core::Error::ConstraintViolation(message)) => Error::Coded {
             message: format!(
