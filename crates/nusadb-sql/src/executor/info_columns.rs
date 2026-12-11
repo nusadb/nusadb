@@ -151,12 +151,25 @@ pub(super) fn identity_columns(
 /// result type (a column read straight from a table keeps that column's declared type, its length
 /// and its enum type), nullable, with no default and not an identity column.
 pub(super) fn view_column_rows(
+    scope: &crate::planner::InfoSchemaScope,
     engine: &dyn StorageEngine,
     txn: TxnId,
     session: &ResolvedSession,
 ) -> Result<Vec<Row>, Error> {
+    let mut views = super::ops::all_plain_views(engine, txn)?;
+    views.retain(|(schema, name)| scope.admits(schema, name));
+    if !session.is_superuser() {
+        let objects: Vec<(crate::ast::ObjectKind, String)> = views
+            .iter()
+            .map(|(schema, name)| (crate::ast::ObjectKind::Table, format!("{schema}.{name}")))
+            .collect();
+        session.read_ahead(engine, txn, &objects)?;
+    }
     let mut rows = Vec::new();
-    for (schema, name) in super::ops::all_plain_views(engine, txn)? {
+    if views.is_empty() {
+        return Ok(rows);
+    }
+    for (schema, name) in views {
         let object = format!("{schema}.{name}");
         let Some(columns) = view_columns(engine, txn, &schema, &name) else {
             continue;

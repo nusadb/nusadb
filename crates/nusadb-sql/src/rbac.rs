@@ -673,6 +673,8 @@ struct AccessReads {
     grants: HashMap<(TxnId, ObjectKind, String), Arc<[GrantRecord]>>,
     /// The recorded owners of the objects asked about.
     owners: HashMap<(TxnId, ObjectKind, String), Option<String>>,
+    /// Every column grant, once read.
+    column_grants: Option<(TxnId, Arc<[ColumnGrantRecord]>)>,
 }
 
 /// A session resolved to the roles it effectively holds and whether it is a superuser — the two
@@ -828,7 +830,7 @@ impl ResolvedSession {
     ) -> Result<ColumnAccess, Error> {
         let owner = self.owner_of(engine, txn, ObjectKind::Table, object)?;
         let table_grants = self.grants(engine, txn, ObjectKind::Table, object)?;
-        let column_grants = latest_column_grants(engine, txn)?;
+        let column_grants = self.column_grants(engine, txn)?;
         // A table-wide grant (or ownership, via `decide`) covers every column.
         let table_wide = self.decide(
             &owner,
@@ -839,7 +841,7 @@ impl ResolvedSession {
             false,
         );
         let columns = column_grants
-            .into_iter()
+            .iter()
             .filter(|g| {
                 g.object == object
                     && g.privilege == privilege
@@ -848,7 +850,7 @@ impl ResolvedSession {
                         Grantee::Role(name) => self.effective.contains(name),
                     }
             })
-            .map(|g| g.column)
+            .map(|g| g.column.clone())
             .collect();
         Ok(ColumnAccess {
             table_wide,
@@ -881,6 +883,22 @@ impl ResolvedSession {
         let covered = access.covers(column);
         self.reads().columns.insert(key, access);
         Ok(covered)
+    }
+
+    /// Every column grant, as this session last read them in `txn`.
+    fn column_grants(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Arc<[ColumnGrantRecord]>, Error> {
+        if let Some((of, grants)) = &self.reads().column_grants
+            && *of == txn
+        {
+            return Ok(Arc::clone(grants));
+        }
+        let grants: Arc<[ColumnGrantRecord]> = latest_column_grants(engine, txn)?.into();
+        self.reads().column_grants = Some((txn, Arc::clone(&grants)));
+        Ok(grants)
     }
 
     /// What has been read of the access catalogs so far.

@@ -4527,7 +4527,7 @@ fn format_op_step(
             lines.push(format!("{indent}SetOperation"));
             format_set_tree(&set_op.tree, depth + 1, &mut lines, actuals, engine, txn);
         },
-        PhysicalOperator::InfoSchemaScan { view } => {
+        PhysicalOperator::InfoSchemaScan { view, .. } => {
             lines.push(format!("{indent}InfoSchemaScan: {}", view.view_name()));
         },
         PhysicalOperator::Filter { input, .. } => {

@@ -7,6 +7,27 @@ use super::*;
 
 // === information_schema views ==================================
 
+/// The rows of an `information_schema` scan its query's filter can keep.
+///
+/// Those are the rows of the schema and the table that filter compares `table_schema` and
+/// `table_name` equal to, when it does. The filter still runs over the rows the scan yields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InfoSchemaScope {
+    /// The `table_schema` every kept row has, if the filter names one.
+    pub schema: Option<String>,
+    /// The `table_name` every kept row has, if the filter names one.
+    pub table: Option<String>,
+}
+
+impl InfoSchemaScope {
+    /// Whether a row of table `schema.table` can be kept.
+    #[must_use]
+    pub fn admits(&self, schema: &str, table: &str) -> bool {
+        self.schema.as_deref().is_none_or(|s| s == schema)
+            && self.table.as_deref().is_none_or(|t| t == table)
+    }
+}
+
 /// The `information_schema` views NusaDB exposes for driver/ORM introspection. Each
 /// variant maps to a synthetic table whose rows are produced by the executor from engine metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3995,6 +4016,8 @@ pub enum PhysicalOperator {
     InfoSchemaScan {
         /// Which `information_schema` view to produce metadata for.
         view: InfoSchemaView,
+        /// The tables the query's filter keeps rows of; the scan may leave out the rest.
+        scope: InfoSchemaScope,
     },
     /// Vector k-nearest-neighbours: the top-`k` rows of `table` ordered by `column <=> query`
     /// (cosine distance), ascending. The planner emits this for `ORDER BY col <=> q LIMIT k`

@@ -2587,7 +2587,9 @@ fn execute_op_inner(
                 txn,
             )
         },
-        PhysicalOperator::InfoSchemaScan { view } => run_info_schema(*view, engine, txn),
+        PhysicalOperator::InfoSchemaScan { view, scope } => {
+            run_info_schema(*view, scope, engine, txn)
+        },
         PhysicalOperator::VectorKnn {
             table,
             column_ordinal,
@@ -3974,13 +3976,14 @@ fn generate_series_temporal(
 /// Propagates engine errors from table listing and schema lookup.
 pub(super) fn run_info_schema(
     view: crate::planner::InfoSchemaView,
+    scope: &crate::planner::InfoSchemaScope,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     use crate::planner::InfoSchemaView as V;
     let mut rows = match view {
         V::Tables => info_schema_tables(engine, txn),
-        V::Columns => info_schema_columns(engine, txn),
+        V::Columns => info_schema_columns(scope, engine, txn),
         V::Schemata => info_schema_schemata(engine),
         V::Views => info_schema_views(engine, txn),
         V::TableConstraints => info_schema_table_constraints(engine, txn),
@@ -4582,15 +4585,27 @@ impl<'a> NameSet<'a> {
 /// each plain view the session may see a column of (see `info_columns`). The type name and identity
 /// columns of a table's column are `NULL` where the reference would not show the session that
 /// column.
-fn info_schema_columns(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+fn info_schema_columns(
+    scope: &crate::planner::InfoSchemaScope,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
     let user = super::session_ctx::current_user();
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
-    let tables = engine.list_tables_qualified_as_of(txn)?;
+    let mut tables = engine.list_tables_qualified_as_of(txn)?;
+    tables.retain(|(schema_name, name)| {
+        !name.starts_with(crate::SYSTEM_TABLE_PREFIX) && scope.admits(schema_name, name)
+    });
+    if !session.is_superuser() {
+        // The owner and grants of every listed table in one pass over each access catalog.
+        let objects: Vec<(ast::ObjectKind, String)> = tables
+            .iter()
+            .map(|(schema_name, name)| (ast::ObjectKind::Table, format!("{schema_name}.{name}")))
+            .collect();
+        session.read_ahead(engine, txn, &objects)?;
+    }
     let mut rows = Vec::new();
     for (schema_name, name) in &tables {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
-            continue;
-        }
         // Resolve within the table's own namespace so a schema-qualified table's columns are read
         // from that table (not a same-named one in `public`).
         let Some(schema) = engine.lookup_table_as_of_in(txn, schema_name, name)? else {
@@ -4636,7 +4651,7 @@ fn info_schema_columns(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
         }
     }
     rows.extend(super::info_columns::view_column_rows(
-        engine, txn, &session,
+        scope, engine, txn, &session,
     )?);
     Ok(rows)
 }

@@ -436,7 +436,14 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
                         table: table.clone(),
                         columns: Vec::new(),
                     },
-                    |view| PhysicalOperator::InfoSchemaScan { view },
+                    |view| PhysicalOperator::InfoSchemaScan {
+                        scope: if select.joins.is_empty() {
+                            info_schema_scope(view, select.filter.as_ref())
+                        } else {
+                            InfoSchemaScope::default()
+                        },
+                        view,
+                    },
                 )
             },
             // Prefer an index scan when there are no joins (so the `WHERE` predicate references only
@@ -1943,4 +1950,46 @@ fn lateral_input_reruns(plan: &SelectPlan) -> bool {
     };
     let rendered = format!("{outputs:?}");
     crate::executor::rendered_plan_is_volatile(&rendered) || rendered.contains("NusaCall")
+}
+
+/// The scope of an `information_schema` scan of `view` under `filter`: the schema and table its
+/// top-level `AND` conjuncts compare `table_schema` and `table_name` equal to as text literals.
+/// Only `columns` is scoped; any other view reads every row.
+fn info_schema_scope(view: InfoSchemaView, filter: Option<&TypedExpr>) -> InfoSchemaScope {
+    let mut scope = InfoSchemaScope::default();
+    if view != InfoSchemaView::Columns {
+        return scope;
+    }
+    let Some(filter) = filter else {
+        return scope;
+    };
+    let mut conjuncts = Vec::new();
+    super::join::split_conjuncts(filter.clone(), &mut conjuncts);
+    for conjunct in &conjuncts {
+        let TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::Eq,
+            right,
+        } = &conjunct.kind
+        else {
+            continue;
+        };
+        let (column, value) = match (&left.kind, &right.kind) {
+            (TypedExprKind::Column(column), TypedExprKind::Literal(ast::Value::Text(value)))
+            | (TypedExprKind::Literal(ast::Value::Text(value)), TypedExprKind::Column(column)) => {
+                (*column, value)
+            },
+            _ => continue,
+        };
+        // `table_schema` and `table_name` of `information_schema.columns`.
+        let slot = match column {
+            1 => &mut scope.schema,
+            2 => &mut scope.table,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = Some(value.clone());
+        }
+    }
+    scope
 }

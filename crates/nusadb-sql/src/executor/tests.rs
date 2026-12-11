@@ -5013,10 +5013,10 @@ fn grants_fixture() -> MockEngine {
     engine
 }
 
-/// Whatever the number of columns a statement checks, the grants are read once per table and
-/// privilege, on one table as under the partitions of a parent.
+/// Whatever the number of columns, tables and privileges a statement checks, the column grants are
+/// read once, on one table as under the partitions of a parent.
 #[test]
-fn a_statement_reads_the_column_grants_once_per_table_and_privilege() {
+fn a_statement_reads_the_column_grants_once() {
     let engine = grants_fixture();
     let reads = [
         "DELETE FROM wide WHERE id = 1",
@@ -5025,7 +5025,7 @@ fn a_statement_reads_the_column_grants_once_per_table_and_privilege() {
         "UPDATE parts SET v = v + 1 WHERE id >= 0",
     ]
     .map(|sql| column_grant_reads(&engine, "restricted", sql));
-    assert_eq!(reads, [1, 2, 1, 2]);
+    assert_eq!(reads, [1, 1, 1, 1]);
 }
 
 /// A statement asks about several privileges on its target, and about SELECT more than once when an
