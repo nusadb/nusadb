@@ -253,7 +253,7 @@ NusaDB holds several databases, each with its own directory under `<data-dir>/ba
 schemas within a database. One connection targets one database; a query cannot cross databases.
 
 ```sql
-CREATE DATABASE app;              -- a separate physical database
+CREATE DATABASE app;              -- a separate physical database, owned by the role creating it
 CREATE SCHEMA tenant;             -- a namespace inside this database
 CREATE TABLE tenant.t (id INT);
 SELECT * FROM tenant.t;           -- resolved through search_path, then public
@@ -261,6 +261,10 @@ SELECT * FROM tenant.t;           -- resolved through search_path, then public
 SET search_path = tenant, public;
 SELECT * FROM nusadb_databases;   -- what exists (superuser)
 ```
+
+Creating a database needs a superuser or a role with `CREATEDB` (`CREATE ROLE app LOGIN CREATEDB`),
+and only its owner or a superuser may drop it; see
+[databases](sql-reference.md#views-sequences-domains-schemas-databases).
 
 ```bash
 nusadb-cli --database app

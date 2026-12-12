@@ -1575,8 +1575,33 @@ CREATE TABLE reporting.facts (id INT);
 DROP SCHEMA reporting CASCADE;          -- RESTRICT (the default) refuses a non-empty schema
 
 CREATE DATABASE app;                    -- a separate physical database; connect to it by name
+ALTER DATABASE app OWNER TO alice;      -- a superuser gives it to another role
 DROP DATABASE app;
 ```
+
+`CREATE DATABASE` needs the `CREATEDB` attribute, or a superuser, and the role that runs it owns the
+new database; `nusadb_databases` lists each database with its `owner`. `DROP DATABASE` and
+`ALTER DATABASE` are for the database's owner or a superuser. `ALTER DATABASE ... RENAME TO` also
+needs `CREATEDB`, and `ALTER DATABASE ... OWNER TO role` gives the database to another role, which
+only a superuser may do; `role` must be a role of the database the session is connected to
+(`42704` otherwise). Anyone else is refused with `42501`. A database that does not exist is
+reported as such (`3D000`) to anyone, and `DROP DATABASE IF EXISTS` of one does nothing.
+
+Roles are kept per database, so these statements look only at the database the session is
+connected to. There, the role the session acts as counts with its own `SUPERUSER` and `CREATEDB`
+attributes; a membership in a role that holds them does not lend them. A database is owned by the
+role it records, matched against the name the session logged in as: a member of that role does not
+own it, nor does a session that changed role with `SET ROLE`. An owner may connect to any database
+to drop its own.
+
+`CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` run outside a transaction
+block only (`25001`). A database cannot be dropped while the session is connected to it or another
+session uses it (`55006`), and the default database cannot be dropped. `ALTER DATABASE` forms other
+than `OWNER TO` (`RENAME TO`, `SET`, `RESET`, `WITH ...`) are accepted and change nothing; inside a
+transaction block, one refused fails the block like any other statement.
+
+A database that an earlier release created has no recorded owner, and its `owner` is NULL: only a
+superuser may drop or alter it until `ALTER DATABASE name OWNER TO role` gives it one.
 
 A `DROP` of tables, views, materialized views, indexes, sequences, schemas or roles takes a list of
 names (`DROP TABLE a, b`) and drops them in one transaction: without `IF EXISTS` a missing name
@@ -3127,8 +3152,9 @@ exist: each name, quoted, schema-qualified or bare as in `ANALYZE`, resolves thr
 `ANALYZE`) names columns of the table. A name that resolves to a view is passed over with a
 `WARNING`. The options are `FULL` and `ANALYZE`, in the parenthesized form with an optional boolean
 value (`VACUUM (ANALYZE true, FULL off)`); any other option, such as `VERBOSE` or `FREEZE`, is
-refused with `0A000` naming it. `CHECKPOINT` refuses while any transaction is in flight, including one on
-the connection that issues it; see [deployment](deployment.md#checkpoints-backup-and-restore).
+refused with `0A000` naming it. `CHECKPOINT` is for a superuser (any other role is refused with
+`42501`), and it refuses while any transaction is in flight, including one on the connection that
+issues it; see [deployment](deployment.md#checkpoints-backup-and-restore).
 
 ---
 
@@ -3169,7 +3195,7 @@ FROM   information_schema.attributes;                 -- fields of composite typ
 SELECT * FROM information_schema.user_defined_types;  -- composite types
 SELECT * FROM information_schema.nusadb_comments;     -- COMMENT ON comments
 
-SELECT * FROM nusadb_databases;       -- every database in this server
+SELECT * FROM nusadb_databases;       -- every database in this server, with its owner
 SELECT * FROM nusadb_prepared_xacts;  -- prepared transactions (transaction, gid, prepared, owner, database)
 SELECT * FROM nusadb_triggers;        -- likewise nusadb_roles, nusadb_policies, nusadb_procedures,
                                       -- nusadb_functions, nusadb_matviews, nusadb_rls,
@@ -3288,7 +3314,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_indexes` | `schema`, `table`, `name`, `unique` (BOOLEAN), `method`, `definition`, `constraint` |
 | `nusadb_table_partitions` | `parent_schema`, `parent`, `schema`, `partition`, `strategy`, `key`, `bound` |
 | `nusadb_table_stats` | `schema`, `table`, `estimated_rows`, `analyzed_rows`, `size_bytes`, `changes_since_analyze` (BIGINT each) |
-| `nusadb_databases` | `name` |
+| `nusadb_databases` | `name`, `owner` (NULL when none is recorded) |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
 
 `nusadb_indexes` lists every index of every table, materialized view and vector column: its
@@ -3785,8 +3811,9 @@ CREATE TABLE evil (id BIGINT);                -- as a role without the grant:
 The revoke is stored in the catalog and survives a restart; `GRANT CREATE ON SCHEMA public TO
 PUBLIC` restores the default. Temporary tables need no grant. `CREATE INDEX` needs ownership of the
 table and `CREATE TRIGGER` the `TRIGGER` privilege on it. `CREATE SCHEMA` and `CREATE DATABASE` need
-the `CREATEDB` role attribute. `USAGE` on a schema can be granted and revoked but is not checked
-when a name is looked up.
+the `CREATEDB` role attribute; for `CREATE DATABASE` the role must hold it itself, not through a
+membership (see [databases](#views-sequences-domains-schemas-databases)). `USAGE` on a schema can
+be granted and revoked but is not checked when a name is looked up.
 
 The role that creates a table, view, materialized view, sequence, function, procedure, type or
 domain owns it, and so does every member of that role. Replacing, changing or removing an object is

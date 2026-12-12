@@ -110,6 +110,20 @@ strong password, since with authentication on it cannot connect otherwise. Witho
 `--auth-user` the server runs trust-on-startup: any name is accepted with no password. That is fine
 on a laptop and wrong for anything reachable by others; the start-up log says so in capitals.
 
+Databases are created by a superuser or by a role with `CREATEDB` in the database the session is
+connected to, and the role that creates one owns it. Only that owner or a superuser may drop it or
+run `ALTER DATABASE` on it (renaming also needs `CREATEDB`), and only a superuser gives it to
+another role with `ALTER DATABASE ... OWNER TO`. A login with no role of its own, which may connect
+and create its own tables, can do none of this. To let an application user create its databases:
+
+```sql
+-- as nusadb-root
+CREATE ROLE app LOGIN CREATEDB;
+```
+
+`CHECKPOINT` is a superuser's too. The full rules are in the
+[SQL reference](sql-reference.md#views-sequences-domains-schemas-databases).
+
 ---
 
 ## Memory limits and capacity
@@ -698,7 +712,7 @@ page directory while the engine is paused, and now and then every page (see the 
 section above); on a large database, raise the threshold so the pause is paid less often. Watch the server log at `info` for
 `runtime checkpoint folded the log` and at `debug` for the busy retries. Set either flag to `0` to
 turn the worker off and instead issue `CHECKPOINT` from a cron job over an otherwise idle
-connection:
+connection, as a superuser (any other role is refused with `42501`):
 
 ```bash
 NUSADB_PASSWORD=... nusadb-cli --user nusadb-root -c "CHECKPOINT"
@@ -773,7 +787,10 @@ grows, so a copy taken without an explicit `CHECKPOINT` is still consistent, jus
 **Restore.** The database must be registered in the cluster (it is, if it was created there; in a
 fresh data directory run `CREATE DATABASE shop` first), and its directory must hold no log
 (`btree.wal`): with the server stopped, remove that database's log if one exists, place the copy,
-and start the server. It opens the image with an empty log tail.
+and start the server. It opens the image with an empty log tail. The database keeps the owner
+recorded where it is restored (`base/shop/owner` is not part of the copy); in a fresh data
+directory it belongs to the role that ran `CREATE DATABASE`, and a superuser can give it to
+another with `ALTER DATABASE shop OWNER TO role`.
 
 ```bash
 rm -rf "$DATA_DIR/base/shop/btree.wal" "$DATA_DIR/base/shop/btree.wal.ckpt" \
@@ -808,6 +825,7 @@ DIR/20261007T020000Z/
   base/<db>/btree.wal.pages/  the page segments it reads from,
   base/<db>/btree.wal.format  and its data format
   base/<db>/btree.wal.key     an encrypted database's data key, sealed under the master key
+  base/<db>/owner             the role that owns the database, when one is recorded
 ```
 
 For each database the server first takes a checkpoint, holding new transactions for at most
@@ -1109,6 +1127,31 @@ ALTER TABLE public.e ALTER COLUMN flag DROP DEFAULT;  -- if public.e should not 
 The repair runs once per database; `information_schema.columns` shows the defaults each table has.
 The server prints log lines only for the levels `RUST_LOG` enables, so start it with, for example,
 `RUST_LOG=info` (or `RUST_LOG=warn`) to see these messages.
+
+**Database owners.** This release records who owns each database: the role that ran
+`CREATE DATABASE`, kept in the file `owner` in the database's directory and listed by
+`SELECT name, owner FROM nusadb_databases`. A database that an earlier release created, the default
+database of a data directory an earlier release made among them, has no recorded owner (`owner` is
+NULL). Only a superuser may drop such a database or run `ALTER DATABASE` on it, until a superuser
+gives it an owner; the role must be a role of the database the session is connected to:
+
+```sql
+-- as nusadb-root, connected to any database where the role app exists
+ALTER DATABASE shop OWNER TO app;
+SELECT name, owner FROM nusadb_databases WHERE owner IS NULL;   -- the ones still without one
+```
+
+Scripts and tools that create or drop databases as a role that is not a superuser now need that
+role to hold `CREATEDB` (`CREATE ROLE app LOGIN CREATEDB`, or `ALTER ROLE app CREATEDB`) and, to
+drop or alter a database, to own it; until then they are refused with `42501`. The same holds for
+first-start scripts in `/docker-entrypoint-initdb.d`, which run as `NUSADB_USER`: a container whose
+`NUSADB_USER` has no role stops at a script that creates a database, so provision it with
+`NUSADB_USER=nusadb-root` and create the application's role in the script. `CHECKPOINT` is
+refused to a role that is not a superuser. A backup taken by `--backup-dir` and a copy made by
+`--encrypt-from` keep each database's owner. A data directory written by this release opens with
+the release before it, which ignores the `owner` files; a database dropped there loses its file
+with its directory, and one created there has none, so back on this release it has no owner until
+a superuser gives it one.
 
 **Object owners from earlier releases.** Releases before owner records for views, materialized
 views, sequences, functions, procedures, types and domains created those objects without an owner;
