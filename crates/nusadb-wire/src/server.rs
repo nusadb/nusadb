@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use nusadb_core::{IsolationLevel, StorageEngine, TableSchema, TxnId};
-use nusadb_sql::ast::{OwnedKind, Value};
+use nusadb_sql::ast::{OwnedKind, RenamedAs, Value};
 use nusadb_sql::executor::{deferred, read_only};
 use nusadb_sql::{
     Catalog, ExecutionResult, INTERNAL_ERROR, IndexInfo, RowSink, RowsCommand, StreamOutcome,
@@ -7795,6 +7795,10 @@ where
 }
 
 /// The `CommandComplete` tag for a result (e.g. `SELECT 3`, `INSERT 1`, `CREATE TABLE`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per result, every tag spelled out where the documentation check reads them"
+)]
 fn command_tag(result: &ExecutionResult) -> String {
     match result {
         ExecutionResult::Rows { rows, command, .. } => match command {
@@ -7881,7 +7885,14 @@ fn command_tag(result: &ExecutionResult) -> String {
             OwnedKind::Schema => "ALTER SCHEMA",
         }
         .to_owned(),
-        ExecutionResult::RelationRenamed(written) => format!("ALTER {}", written.keyword()),
+        ExecutionResult::RelationRenamed(written) => match written {
+            RenamedAs::Table => "ALTER TABLE",
+            RenamedAs::View => "ALTER VIEW",
+            RenamedAs::MaterializedView => "ALTER MATERIALIZED VIEW",
+            RenamedAs::Sequence => "ALTER SEQUENCE",
+            RenamedAs::Index => "ALTER INDEX",
+        }
+        .to_owned(),
         ExecutionResult::SequenceDropped => "DROP SEQUENCE".to_owned(),
         ExecutionResult::IndexCreated => "CREATE INDEX".to_owned(),
         ExecutionResult::IndexDropped => "DROP INDEX".to_owned(),

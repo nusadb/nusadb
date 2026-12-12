@@ -2296,8 +2296,9 @@ pub enum AlterTablePlan {
         /// The table's bare name before the rename, for the catalogs keyed by `(schema, name)`
         /// whose rows travel with the table.
         old: String,
-        /// Written `ALTER MATERIALIZED VIEW`: the relation must be a materialized view.
-        materialized: bool,
+        /// The statement the rename was written as: `ALTER MATERIALIZED VIEW` requires a
+        /// materialized view, and the statement's command tag follows it.
+        written: crate::ast::RenamedAs,
     },
 }
 

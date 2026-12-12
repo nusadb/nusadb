@@ -326,13 +326,13 @@ The tag is a human-readable completion string. Known forms (1.0):
 | `CREATE` / `DROP` / `REFRESH MATERIALIZED VIEW` | `CREATE MATERIALIZED VIEW` / `DROP MATERIALIZED VIEW` / `REFRESH MATERIALIZED VIEW` |
 | `CREATE` / `DROP TYPE` (enum and composite) | `CREATE TYPE` / `DROP TYPE` |
 | `CREATE` / `DROP DOMAIN` | `CREATE DOMAIN` / `DROP DOMAIN` |
-| `CREATE` / `DROP POLICY` | `CREATE POLICY` / `DROP POLICY` |
+| `CREATE` / `DROP` / `ALTER POLICY` | `CREATE POLICY` / `DROP POLICY` / `ALTER POLICY` |
 | `CREATE` / `DROP` / `ALTER TRIGGER` | `CREATE TRIGGER` / `DROP TRIGGER` / `ALTER TRIGGER` |
 | `CREATE` / `DROP PROCEDURE`, `CALL` | `CREATE PROCEDURE` / `DROP PROCEDURE` / `CALL` |
 | `CREATE` / `DROP FUNCTION` | `CREATE FUNCTION` / `DROP FUNCTION` |
 | `CREATE` / `DROP SCHEMA` | `CREATE SCHEMA` / `DROP SCHEMA` |
 | `CREATE` / `DROP` / `ALTER SEQUENCE` | `CREATE SEQUENCE` / `DROP SEQUENCE` / `ALTER SEQUENCE` |
-| `CREATE` / `DROP INDEX` | `CREATE INDEX` / `DROP INDEX` |
+| `CREATE` / `DROP INDEX`, `ALTER INDEX ... RENAME TO` | `CREATE INDEX` / `DROP INDEX` / `ALTER INDEX` |
 | `CREATE EXTENSION` (accepted, no-op) | `CREATE EXTENSION` |
 | `CREATE` / `DROP` / `ALTER DATABASE` | `CREATE DATABASE` / `DROP DATABASE` / `ALTER DATABASE` |
 | `CREATE` / `DROP` / `ALTER ROLE` | `CREATE ROLE` / `DROP ROLE` / `ALTER ROLE` |
@@ -349,7 +349,7 @@ The tag is a human-readable completion string. Known forms (1.0):
 | `VACUUM` / `ANALYZE` / `COMMENT` | `VACUUM` / `ANALYZE` / `COMMENT` |
 | `REINDEX` / `CHECKPOINT` | `REINDEX` / `CHECKPOINT` |
 | `CLUSTER` (accepted, no-op) | `CLUSTER` |
-| `ALTER VIEW` / `ALTER MATERIALIZED VIEW` ... `OWNER TO` | `ALTER VIEW` / `ALTER MATERIALIZED VIEW` |
+| `ALTER VIEW` / `ALTER MATERIALIZED VIEW` ... `OWNER TO` or `RENAME TO` | `ALTER VIEW` / `ALTER MATERIALIZED VIEW` |
 | `ALTER FUNCTION` / `ALTER PROCEDURE` ... `OWNER TO` | `ALTER FUNCTION` / `ALTER PROCEDURE` |
 | `ALTER TYPE` / `ALTER DOMAIN` / `ALTER SCHEMA` ... `OWNER TO` | `ALTER TYPE` / `ALTER DOMAIN` / `ALTER SCHEMA` |
 
@@ -360,6 +360,10 @@ A statement with `RETURNING` still reports its own action, not `SELECT`: an
 Each kind of object reports its own tag. A statement that creates a view says `CREATE VIEW`, not
 `CREATE TABLE` — earlier builds reported the table tag for views, types, domains and policies alike,
 so a client that branched on the tag was told the wrong thing.
+
+A rename reports the statement as it was written, not the kind of relation it renamed:
+`ALTER INDEX t RENAME TO t2` of a table completes with `ALTER INDEX`, and `ALTER TABLE v RENAME TO
+v2` of a view with `ALTER TABLE`.
 
 A driver MUST treat the tag as informational text: parse the trailing count where it needs an
 affected-row number, but tolerate tags it does not recognise.

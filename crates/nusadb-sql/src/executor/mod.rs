@@ -394,7 +394,9 @@ pub enum ExecutionResult {
     SequenceAltered,
     /// `ALTER <kind> ... OWNER TO` succeeded (or `IF EXISTS` made it a no-op).
     OwnerChanged(ast::OwnedKind),
-    /// `ALTER <kind> name RENAME TO new_name` renamed a view (or `IF EXISTS` made it a no-op).
+    /// `ALTER <kind> name RENAME TO new_name` renamed a view, or renamed a table through `ALTER
+    /// INDEX` or `ALTER MATERIALIZED VIEW` (or `IF EXISTS` made it a no-op). A table renamed with
+    /// `ALTER TABLE` reports [`Self::Altered`].
     RelationRenamed(ast::RenamedAs),
     /// `DROP SEQUENCE` succeeded (or `IF EXISTS` made it a no-op).
     SequenceDropped,

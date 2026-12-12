@@ -1333,7 +1333,7 @@ pub(super) fn analyze_alter_table(
                 &table.schema,
                 &table.name,
                 name,
-                written == ast::RenamedAs::MaterializedView,
+                written,
                 catalog,
             );
         },
@@ -1488,7 +1488,7 @@ fn analyze_rename_table(
     schema: &str,
     current_name: &str,
     name: String,
-    materialized: bool,
+    written: ast::RenamedAs,
     catalog: &dyn Catalog,
 ) -> Result<AlterTablePlan, Error> {
     enforce_system_catalog(&name, catalog)?;
@@ -1503,7 +1503,7 @@ fn analyze_rename_table(
         schema: schema.to_owned(),
         name,
         old: current_name.to_owned(),
-        materialized,
+        written,
     })
 }
 

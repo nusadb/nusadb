@@ -3798,7 +3798,9 @@ pub(super) fn run_alter_table(
                     name: crate::analyzer::qualified_display(schema, bare),
                 }
             })?;
-            return Ok(ExecutionResult::Altered);
+            return Ok(ExecutionResult::RelationRenamed(
+                crate::ast::RenamedAs::MaterializedView,
+            ));
         },
         // The column first, then its constraints, each validating the rows (with the column's
         // DEFAULT backfilled). An error leaves nothing of the statement: the column goes with it.
@@ -4014,13 +4016,13 @@ pub(super) fn run_alter_table(
             from,
             schema,
             old,
-            materialized,
+            written,
         } => {
             let to = format!("{schema}.{name}");
             // A materialized view's table is always the default schema's, and its definition and
             // the records kept for it travel with it.
             let matview = super::is_materialized_view(engine, txn, &schema, &old)?;
-            if materialized && !matview {
+            if written == crate::ast::RenamedAs::MaterializedView && !matview {
                 return Err(Error::WrongObjectType(format!(
                     "\"{old}\" is not a materialized view"
                 )));
@@ -4063,7 +4065,12 @@ pub(super) fn run_alter_table(
             super::rename_column_type_tags(engine, txn, &schema, &old, &name)?;
             // The comments on the table and on its columns, constraints, indexes and triggers.
             super::comment::rename_table(engine, txn, &schema, &old, &name)?;
-            return Ok(ExecutionResult::Altered);
+            // The result names the statement as written (`ALTER INDEX` and `ALTER MATERIALIZED
+            // VIEW` may rename a table too), which is what the command tag reports.
+            if written == crate::ast::RenamedAs::Table {
+                return Ok(ExecutionResult::Altered);
+            }
+            return Ok(ExecutionResult::RelationRenamed(written));
         },
         // DROP CONSTRAINT [IF EXISTS]. A missing constraint is a no-op only with IF EXISTS;
         // otherwise it is `undefined_object`, the user's mistake rather than the engine's.

@@ -2145,6 +2145,71 @@ async fn each_kind_of_object_reports_its_own_command_tag() {
 }
 
 #[tokio::test]
+async fn a_rename_reports_the_statement_it_was_written_as() {
+    // `ALTER INDEX` and `ALTER MATERIALIZED VIEW` may rename a table, and `ALTER TABLE` a view:
+    // the tag names the statement as written, whatever the relation turned out to be.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let mut c = connect_as(addr, "nusadb", "nusadb-root")
+        .await
+        .expect("connect");
+    let cases: &[(&str, &str)] = &[
+        ("CREATE TABLE t (id INT)", "CREATE TABLE"),
+        ("CREATE TABLE u (id INT)", "CREATE TABLE"),
+        ("CREATE VIEW v AS SELECT id FROM u", "CREATE VIEW"),
+        (
+            "CREATE MATERIALIZED VIEW mv AS SELECT id FROM u",
+            "CREATE MATERIALIZED VIEW",
+        ),
+        ("ALTER TABLE t RENAME TO t2", "ALTER TABLE"),
+        ("ALTER INDEX t2 RENAME TO t3", "ALTER INDEX"),
+        ("ALTER VIEW v RENAME TO v2", "ALTER VIEW"),
+        ("ALTER TABLE v2 RENAME TO v3", "ALTER TABLE"),
+        (
+            "ALTER MATERIALIZED VIEW mv RENAME TO mv2",
+            "ALTER MATERIALIZED VIEW",
+        ),
+        (
+            "ALTER MATERIALIZED VIEW IF EXISTS gone RENAME TO gone2",
+            "ALTER MATERIALIZED VIEW",
+        ),
+        ("ALTER INDEX IF EXISTS gone RENAME TO gone2", "ALTER INDEX"),
+        (
+            "ALTER SEQUENCE IF EXISTS gone RENAME TO gone2",
+            "ALTER SEQUENCE",
+        ),
+        ("ALTER TABLE t3 ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
+        ("CREATE POLICY p ON t3 USING (id > 0)", "CREATE POLICY"),
+        ("ALTER POLICY p ON t3 RENAME TO p2", "ALTER POLICY"),
+        ("CREATE ROLE r1", "CREATE ROLE"),
+        ("ALTER ROLE r1 RENAME TO r2", "ALTER ROLE"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, want) in cases {
+        match run(&mut c, sql).await {
+            Outcome::Done(tag) if tag == *want => {},
+            other => wrong.push(format!("  {sql}\n    got {other:?}, wanted `{want}`")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} statements reported the wrong command tag:\n{}",
+        wrong.len(),
+        cases.len(),
+        wrong.join("\n")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn returning_reports_the_dml_command_tag_not_select() {
     // A statement with RETURNING sends its result rows AND still announces what it did: an
     // `INSERT ... RETURNING` reports `INSERT <n>`, not `SELECT <n>`, so a client reading the
