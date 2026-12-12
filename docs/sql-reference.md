@@ -3777,6 +3777,8 @@ CREATE USER app;                            -- USER is ROLE with LOGIN on
 CREATE ROLE readers;                        -- a group: NOLOGIN by default
 ALTER ROLE analyst NOLOGIN;
 ALTER ROLE analyst LOGIN;
+ALTER ROLE readers RENAME TO report_readers;
+ALTER ROLE report_readers RENAME TO readers;
 GRANT readers TO analyst;
 REVOKE readers FROM analyst;
 GRANT readers TO analyst;
@@ -3793,6 +3795,25 @@ INSERT INTO orders (customer, total) VALUES (1, 5);
 -- ERROR 42501: permission denied: INSERT on column `customer` of table `public.orders`
 RESET ROLE;
 ```
+
+`ALTER ROLE r RENAME TO s` (or `ALTER USER`) renames a role in the database it runs in. Roles are
+known by name, so everything that names the role names `s` afterwards: the grants it holds and the
+grants it made, on tables, columns, schemas, sequences and routines, its memberships on both sides,
+the objects it owns (the `public` schema included) and the role lists of row-level security
+policies. There are no per-role defaults or other settings to carry. A superuser may rename any
+role; a role with `CREATEROLE`, or with the admin option on the role, may rename any role but a
+superuser role and the roles that belong to one, as for the other role statements. Anyone else is
+refused with `42501`. The session's own login and the role it is acting as cannot be renamed
+(`0A000`), nor can a role that prepared transactions not yet committed or rolled back (`55006`). A
+role that does not exist is `42704`, a name another role holds (or the role's own) `42710`, and
+`public` or `nusadb-root` on either side `42601`.
+
+A rename changes nothing about logging in, which the server's `--auth-user` list decides by name:
+after `ALTER ROLE alice RENAME TO alice2`, a login as `alice` still succeeds and acts as a role that
+no longer exists, with only what `PUBLIC` holds, and `alice2` can log in once the server is
+restarted with credentials for that name (the statement says so in a notice). A session already
+connected as `alice`, or switched to it with `SET ROLE`, goes on as `alice` in the same way, and a
+role created later under the old name starts with nothing of the renamed role's.
 
 Privileges: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `ALL`.
 `SELECT`, `INSERT`, `UPDATE` and `REFERENCES` may name columns in parentheses. Role attributes:

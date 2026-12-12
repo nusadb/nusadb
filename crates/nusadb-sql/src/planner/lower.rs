@@ -94,6 +94,7 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
         LogicalPlan::CreateRole(p) => PhysicalPlan::CreateRole(p),
         LogicalPlan::DropRole(p) => PhysicalPlan::DropRole(p),
         LogicalPlan::AlterRole(p) => PhysicalPlan::AlterRole(p),
+        LogicalPlan::RenameRole(p) => PhysicalPlan::RenameRole(p),
         LogicalPlan::SetRole(p) => PhysicalPlan::SetRole(p),
         LogicalPlan::AlterTable(p) => PhysicalPlan::AlterTable(p),
         LogicalPlan::Insert(p) => PhysicalPlan::Insert(p),

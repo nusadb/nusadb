@@ -336,6 +336,8 @@ pub enum Statement {
     DropRole(DropRole),
     /// `ALTER ROLE name [options]`.
     AlterRole(AlterRole),
+    /// `ALTER ROLE | USER name RENAME TO new_name`.
+    RenameRole(RenameRole),
     /// `SET ROLE name | NONE` / `RESET ROLE` — switch the privileges the session runs with.
     SetRole(SetRole),
     /// `CREATE SCHEMA [IF NOT EXISTS] name`.

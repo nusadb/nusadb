@@ -12,7 +12,7 @@ use crate::ast::{self, Grantee, ObjectKind, Privilege};
 use crate::error::Error;
 use crate::planner::{
     AlterRolePlan, CreateRolePlan, DropRolePlan, GrantPlan, GrantRolePlan, GrantTargetsPlan,
-    RevokePlan, RevokeRolePlan, SetRolePlan,
+    RenameRolePlan, RevokePlan, RevokeRolePlan, SetRolePlan,
 };
 
 use super::Catalog;
@@ -823,6 +823,21 @@ pub(super) fn analyze_alter_role(
     Ok(AlterRolePlan {
         name: a.name,
         options: a.options,
+    })
+}
+
+/// Analyze `ALTER ROLE ... RENAME TO`: neither name may be a reserved one. Who may rename the
+/// role, and whether the names are taken, is decided by the executor, which reads the session's
+/// own login and the role catalog as last committed.
+///
+/// # Errors
+/// [`Error::InvalidStatement`] for a reserved or empty name.
+pub(super) fn analyze_rename_role(r: ast::RenameRole) -> Result<RenameRolePlan, Error> {
+    crate::rbac::validate_role_name(&r.name)?;
+    crate::rbac::validate_role_name(&r.new_name)?;
+    Ok(RenameRolePlan {
+        name: r.name,
+        new_name: r.new_name,
     })
 }
 

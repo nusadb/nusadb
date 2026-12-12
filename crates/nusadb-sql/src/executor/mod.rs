@@ -3638,6 +3638,7 @@ fn dispatch_plan(
         PhysicalPlan::CreateRole(p) => dcl::run_create_role(&p, engine, txn),
         PhysicalPlan::DropRole(p) => dcl::run_drop_role(&p, engine, txn),
         PhysicalPlan::AlterRole(p) => dcl::run_alter_role(&p, engine, txn),
+        PhysicalPlan::RenameRole(p) => dcl::run_rename_role(&p, engine, txn),
         PhysicalPlan::SetRole(p) => dcl::run_set_role(&p, engine, txn),
         PhysicalPlan::CreatePolicy(p) => run_create_policy(&p, engine, txn),
         PhysicalPlan::DropPolicy(p) => run_drop_policy(&p, engine, txn),
@@ -4274,6 +4275,10 @@ fn format_plan_step(
             vec![format!("{indent}DropRole: {}", p.names.join(", "))]
         },
         PhysicalPlan::AlterRole(p) => vec![format!("{indent}AlterRole: {}", p.name)],
+        PhysicalPlan::RenameRole(p) => vec![format!(
+            "{indent}RenameRole: {} RENAME TO {}",
+            p.name, p.new_name
+        )],
         PhysicalPlan::SetRole(p) => vec![format!(
             "{indent}SetRole: {}",
             p.role.as_deref().unwrap_or("NONE")
@@ -6455,6 +6460,51 @@ pub(super) fn rename_policies_for_table(
         // current width.
         let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
         engine.insert(txn, cat.id, &bytes)?;
+    }
+    Ok(())
+}
+
+/// `ALTER ROLE ... RENAME TO`: every policy whose role list names the role `old` names `new` in its
+/// place. A row an earlier release wrote keeps its width.
+pub(super) fn rename_role_in_policies(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, POLICY_CATALOG)? else {
+        return Ok(());
+    };
+    let mut rewrites = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, old) {
+            continue;
+        }
+        let (mut row, width): (Vec<ast::Value>, &[ColumnType]) =
+            match row::decode(&bytes, &POLICY_CATALOG_SCHEMA) {
+                Ok(row) => (row, &POLICY_CATALOG_SCHEMA),
+                Err(_) => (
+                    row::decode(&bytes, &POLICY_CATALOG_SCHEMA_LEGACY)?,
+                    &POLICY_CATALOG_SCHEMA_LEGACY,
+                ),
+            };
+        let Some(ast::Value::Text(roles)) = row.get_mut(3) else {
+            continue;
+        };
+        if roles.is_empty() || !roles.split(',').any(|role| role == old) {
+            continue;
+        }
+        *roles = roles
+            .split(',')
+            .map(|role| if role == old { new } else { role })
+            .collect::<Vec<_>>()
+            .join(",");
+        rewrites.push((tid, row::encode(&row, width)?));
+    }
+    drop(scan);
+    for (tid, bytes) in rewrites {
+        engine.update(txn, cat.id, tid, &bytes)?;
     }
     Ok(())
 }

@@ -1,0 +1,339 @@
+//! `ALTER ROLE r RENAME TO s` (or `ALTER USER`) gives a role a new name. Roles are known by name, so
+//! everything that names the role names the new one afterwards: the grants it holds and the ones it
+//! made, its memberships on both sides, the objects it owns and the policies that apply to it. A
+//! session keeps the name it logged in or switched to, so a session acting as the old name acts as
+//! a role that no longer exists.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use std::sync::Arc;
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::StorageEngine;
+use wire_session::{Conn, DENIED, Db, ok, one, refused, session};
+
+/// Every role name the role, membership, privilege, column privilege, owner and policy catalogs
+/// hold, sorted and without repeats.
+async fn names(conn: &mut Conn) -> String {
+    one(
+        conn,
+        "SELECT coalesce(string_agg(DISTINCT n, ',' ORDER BY n), '') FROM ( \
+         SELECT name AS n FROM nusadb_roles \
+         UNION ALL SELECT role FROM nusadb_role_members \
+         UNION ALL SELECT member FROM nusadb_role_members \
+         UNION ALL SELECT grantee FROM nusadb_privileges \
+         UNION ALL SELECT grantor FROM nusadb_privileges \
+         UNION ALL SELECT grantee FROM nusadb_column_privileges \
+         UNION ALL SELECT grantor FROM nusadb_column_privileges \
+         UNION ALL SELECT owner FROM nusadb_owners \
+         UNION ALL SELECT roles FROM nusadb_policies) AS all_names",
+    )
+    .await
+}
+
+/// `alice` holds and makes grants of every kind, belongs to `team` and has `carol` as a member,
+/// owns objects of every kind and is named by a policy.
+async fn alice_everywhere(db: &mut Db) {
+    for sql in [
+        "CREATE ROLE bob LOGIN",
+        "CREATE ROLE carol LOGIN",
+        "CREATE ROLE team",
+        "CREATE ROLE maker LOGIN CREATEDB",
+        "GRANT team TO alice",
+        "GRANT alice TO carol",
+        "GRANT CREATE ON SCHEMA public TO alice",
+        "CREATE SCHEMA s",
+        "GRANT USAGE, CREATE ON SCHEMA s TO alice",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES (1, 1), (2, 20)",
+        "GRANT SELECT ON t TO alice WITH GRANT OPTION",
+        "GRANT UPDATE (v) ON t TO alice",
+        "CREATE SEQUENCE sq",
+        "GRANT USAGE ON SEQUENCE sq TO alice",
+        "CREATE FUNCTION twice(x INT) RETURNS INT LANGUAGE SQL AS $$ SELECT x * 2 $$",
+        "GRANT EXECUTE ON FUNCTION twice(INT) TO alice",
+        "CREATE TABLE r (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO r VALUES (1, 1), (2, 20)",
+        "GRANT SELECT ON r TO alice, bob",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY mine ON r FOR SELECT TO bob, alice USING (v > 10)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "GRANT SELECT ON t TO bob",
+        "CREATE TABLE at (id INT)",
+        "INSERT INTO at VALUES (7)",
+        "GRANT SELECT ON at TO bob",
+        "GRANT SELECT (id) ON at TO carol",
+        "CREATE VIEW av AS SELECT id FROM at",
+        "CREATE SEQUENCE s.asq",
+        "CREATE FUNCTION s.af() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+        "CREATE TYPE mood AS ENUM ('ok')",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn everything_naming_a_role_names_its_new_name() {
+    let mut db = Db::new().await;
+    alice_everywhere(&mut db).await;
+    let before = names(&mut db.root).await;
+    assert!(before.contains("alice"), "{before}");
+    let owned = "SELECT string_agg(kind || ' ' || object, ',' ORDER BY kind, object) \
+                 FROM nusadb_owners WHERE owner =";
+    let owned_before = one(&mut db.root, &format!("{owned} 'alice'")).await;
+    assert_eq!(
+        owned_before,
+        "FUNCTION s.af,SEQUENCE s.asq,TABLE public.at,TABLE public.av,TYPE mood"
+    );
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO alice2").await;
+    assert_eq!(
+        names(&mut db.root).await,
+        before.replace("alice", "alice2"),
+        "every row names the new name"
+    );
+    assert_eq!(
+        one(&mut db.root, &format!("{owned} 'alice2'")).await,
+        owned_before
+    );
+
+    // A new session as the new name has all of it.
+    let mut alice2 = session(&db, "alice2").await;
+    assert_eq!(one(&mut alice2, "SELECT count(*) FROM t").await, "2");
+    ok(&mut alice2, "UPDATE t SET v = v WHERE id = 1").await;
+    assert_eq!(one(&mut alice2, "SELECT nextval('sq')").await, "1");
+    assert_eq!(one(&mut alice2, "SELECT twice(2)").await, "4");
+    assert_eq!(one(&mut alice2, "SELECT count(*) FROM r").await, "1");
+    ok(&mut alice2, "CREATE TABLE s.more (id INT)").await;
+    // It may pass on what it holds with the option, and take back what it gave.
+    ok(&mut alice2, "REVOKE SELECT ON t FROM bob").await;
+    ok(&mut alice2, "GRANT SELECT ON t TO bob").await;
+    refused(&mut db.root, "REVOKE SELECT ON t FROM alice2", "2BP01").await;
+    // Its memberships hold on both sides.
+    ok(&mut alice2, "SET ROLE team").await;
+    ok(&mut alice2, "RESET ROLE").await;
+    let mut carol = session(&db, "carol").await;
+    ok(&mut carol, "SET ROLE alice2").await;
+    assert_eq!(one(&mut carol, "SELECT count(*) FROM at").await, "1");
+    // And what it owns stays its own.
+    ok(&mut alice2, "DROP VIEW av").await;
+    ok(&mut alice2, "ALTER TABLE at RENAME TO at2").await;
+    ok(&mut alice2, "DROP TYPE mood").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT grantor || ':' || grantee || ':' || privilege_type FROM information_schema.table_privileges \
+             WHERE table_name = 't' AND grantee = 'alice2'",
+        )
+        .await,
+        "nusadb-root:alice2:SELECT"
+    );
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT array_to_string(roles, ',') FROM information_schema.nusadb_policies",
+        )
+        .await,
+        "bob,alice2"
+    );
+}
+
+#[tokio::test]
+async fn a_session_acting_as_the_old_name_keeps_none_of_the_roles_rights() {
+    let mut db = Db::new().await;
+    alice_everywhere(&mut db).await;
+    // `alice` is connected and switched to nothing else; `carol` acts as `alice`.
+    let mut carol = session(&db, "carol").await;
+    ok(&mut carol, "SET ROLE alice").await;
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM t").await, "2");
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO alice2").await;
+    for conn in [&mut db.alice, &mut carol] {
+        assert_eq!(one(conn, "SELECT current_user").await, "alice");
+        refused(conn, "SELECT count(*) FROM t", DENIED).await;
+        refused(conn, "SELECT count(*) FROM r", DENIED).await;
+        refused(conn, "DROP TABLE at", DENIED).await;
+        refused(conn, "GRANT SELECT ON t TO bob", DENIED).await;
+    }
+    // `carol` still belongs to the renamed role under its new name.
+    ok(&mut carol, "SET ROLE alice2").await;
+    assert_eq!(one(&mut carol, "SELECT count(*) FROM t").await, "2");
+    // A new role under the old name starts with nothing of the renamed one's.
+    ok(&mut db.root, "CREATE ROLE alice LOGIN").await;
+    refused(&mut db.alice, "SELECT count(*) FROM t", DENIED).await;
+    let mut fresh = session(&db, "alice").await;
+    refused(&mut fresh, "SELECT count(*) FROM at", DENIED).await;
+}
+
+#[tokio::test]
+async fn who_may_rename_which_role() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE boss SUPERUSER LOGIN",
+        "CREATE ROLE admin CREATEROLE LOGIN",
+        "CREATE ROLE keeper LOGIN",
+        "CREATE ROLE kept LOGIN",
+        "CREATE ROLE other LOGIN",
+        "GRANT kept TO keeper WITH ADMIN OPTION",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut boss = session(&db, "boss").await;
+    let mut admin = session(&db, "admin").await;
+    let mut keeper = session(&db, "keeper").await;
+    // The session's login and the role it acts as cannot be renamed, by anyone.
+    refused(&mut db.alice, "ALTER ROLE alice RENAME TO a2", "0A000").await;
+    refused(&mut boss, "ALTER ROLE boss RENAME TO b2", "0A000").await;
+    ok(&mut boss, "SET ROLE alice").await;
+    refused(&mut boss, "ALTER ROLE alice RENAME TO a2", "0A000").await;
+    ok(&mut boss, "RESET ROLE").await;
+    // A role without CREATEROLE or the admin option may not rename another.
+    refused(&mut db.alice, "ALTER ROLE other RENAME TO o2", DENIED).await;
+    refused(&mut db.alice, "ALTER ROLE nosuch RENAME TO o2", DENIED).await;
+    // The admin option on a role lets its holder rename that role, and no other.
+    ok(&mut keeper, "ALTER ROLE kept RENAME TO kept2").await;
+    refused(&mut keeper, "ALTER ROLE other RENAME TO o2", DENIED).await;
+    // CREATEROLE renames any role but a superuser one.
+    ok(&mut admin, "ALTER USER other RENAME TO other2").await;
+    refused(&mut admin, "ALTER ROLE boss RENAME TO boss2", DENIED).await;
+    refused(&mut admin, "ALTER ROLE nosuch RENAME TO x", "42704").await;
+    // A superuser renames any role, a superuser one included.
+    ok(&mut db.root, "ALTER ROLE boss RENAME TO chief").await;
+    refused(&mut db.root, "ALTER ROLE nosuch RENAME TO x", "42704").await;
+    refused(&mut db.root, "ALTER ROLE kept2 RENAME TO keeper", "42710").await;
+    refused(&mut db.root, "ALTER ROLE kept2 RENAME TO kept2", "42710").await;
+    for sql in [
+        "ALTER ROLE kept2 RENAME TO public",
+        "ALTER ROLE kept2 RENAME TO \"nusadb-root\"",
+        "ALTER ROLE public RENAME TO x",
+        "ALTER ROLE \"nusadb-root\" RENAME TO x",
+        "ALTER ROLE kept2 RENAME TO \"\"",
+        "ALTER ROLE kept2 RENAME",
+        "ALTER ROLE kept2 RENAME TO x LOGIN",
+    ] {
+        refused(&mut db.root, sql, "42601").await;
+    }
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(name || ':' || superuser, ',' ORDER BY name) FROM nusadb_roles",
+        )
+        .await,
+        "admin:false,alice:false,chief:true,keeper:false,kept2:false,nusadb-root:true,\
+         other2:false,owner:false"
+    );
+    // The renamed superuser is one under its new name.
+    let mut chief = session(&db, "chief").await;
+    ok(&mut chief, "CREATE ROLE made LOGIN").await;
+    // A read-only transaction refuses it.
+    ok(&mut db.root, "BEGIN READ ONLY").await;
+    refused(&mut db.root, "ALTER ROLE made RENAME TO m2", "25006").await;
+    ok(&mut db.root, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn a_rename_rolls_back_with_its_transaction_or_savepoint() {
+    let mut db = Db::new().await;
+    alice_everywhere(&mut db).await;
+    let before = names(&mut db.root).await;
+    ok(&mut db.root, "BEGIN").await;
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO a1").await;
+    ok(&mut db.root, "SAVEPOINT s").await;
+    ok(&mut db.root, "ALTER ROLE a1 RENAME TO a2").await;
+    ok(&mut db.root, "ROLLBACK TO SAVEPOINT s").await;
+    assert_eq!(names(&mut db.root).await, before.replace("alice", "a1"));
+    // Another session goes on as before until the commit.
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM t").await, "2");
+    ok(&mut db.root, "ROLLBACK").await;
+    assert_eq!(names(&mut db.root).await, before);
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM t").await, "2");
+    ok(&mut db.root, "BEGIN").await;
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO a1").await;
+    ok(&mut db.root, "COMMIT").await;
+    assert_eq!(names(&mut db.root).await, before.replace("alice", "a1"));
+}
+
+#[tokio::test]
+async fn a_role_with_prepared_transactions_is_not_renamed() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE TABLE p (id INT)").await;
+    ok(&mut db.root, "GRANT INSERT ON p TO alice").await;
+    ok(&mut db.alice, "BEGIN").await;
+    ok(&mut db.alice, "INSERT INTO p VALUES (1)").await;
+    ok(&mut db.alice, "PREPARE TRANSACTION 'pending'").await;
+    refused(&mut db.root, "ALTER ROLE alice RENAME TO a2", "55006").await;
+    ok(&mut db.alice, "COMMIT PREPARED 'pending'").await;
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO a2").await;
+}
+
+/// The owner of `public` recorded when the database was made is a role like any other owner.
+#[tokio::test]
+async fn the_owner_of_public_follows_the_rename() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "ALTER SCHEMA public OWNER TO owner").await;
+    ok(&mut db.root, "ALTER ROLE owner RENAME TO keeper").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT schema_owner FROM information_schema.schemata WHERE schema_name = 'public'",
+        )
+        .await,
+        "keeper"
+    );
+    let mut keeper = session(&db, "keeper").await;
+    ok(&mut keeper, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&mut db.alice, "CREATE TABLE made_here (id INT)").await;
+}
+
+/// A renamed role, and everything that names it, is what a reopened database has.
+#[tokio::test]
+async fn a_renamed_role_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&path).unwrap());
+        let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+        for sql in [
+            "CREATE ROLE alice LOGIN",
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO t VALUES (1, 1), (2, 20)",
+            "GRANT SELECT ON t TO alice",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON t FOR SELECT TO alice USING (v > 10)",
+            "ALTER ROLE alice RENAME TO alice2",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        drop(root);
+        for _ in 0..1000 {
+            if Arc::strong_count(&engine) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&engine), 1, "the session did not end");
+    }
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&path).unwrap());
+    let mut root = wire_session::open(&engine, wire_session::ROOT).await;
+    let mut alice2 = wire_session::open(&engine, "alice2").await;
+    let mut alice = wire_session::open(&engine, "alice").await;
+    assert_eq!(
+        one(
+            &mut alice2,
+            "SELECT string_agg(CAST(id AS TEXT), ',') FROM t"
+        )
+        .await,
+        "2"
+    );
+    refused(&mut alice, "SELECT id FROM t", DENIED).await;
+    assert_eq!(names(&mut root).await, "alice2,nusadb-root");
+}

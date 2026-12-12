@@ -427,6 +427,77 @@ pub fn delete_role_row(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Re
     Ok(present)
 }
 
+/// `ALTER ROLE old RENAME TO new` in the role catalogs.
+///
+/// Every row of the role, membership, privilege, column privilege and owner catalogs that names
+/// `old` names `new` instead, read as last committed (plus `txn`'s own writes). The caller has
+/// checked that `old` exists and `new` does not.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn rename_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    for (catalog, schema, columns) in [
+        (ROLE_CATALOG, &ROLE_SCHEMA[..], &[0][..]),
+        (ROLE_MEMBER_CATALOG, &MEMBER_SCHEMA[..], &[0, 1][..]),
+        (PRIVILEGE_CATALOG, &PRIVILEGE_SCHEMA[..], &[0, 4][..]),
+        (
+            COLUMN_PRIVILEGE_CATALOG,
+            &COLUMN_PRIVILEGE_SCHEMA[..],
+            &[0, 4][..],
+        ),
+        (OWNER_CATALOG, &OWNER_SCHEMA[..], &[2][..]),
+    ] {
+        rename_in_catalog(engine, txn, catalog, schema, columns, old, new)?;
+    }
+    Ok(())
+}
+
+/// Rewrite each row of `catalog` whose text in one of `columns` is `old` to hold `new` there.
+fn rename_in_catalog(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    schema: &[ColumnType],
+    columns: &[usize],
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+        return Ok(());
+    };
+    let mut rewrites = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if !may_name(&bytes, old) {
+            continue;
+        }
+        let mut row = row::decode(&bytes, schema)?;
+        let mut renamed = false;
+        for &column in columns {
+            if let Some(ast::Value::Text(name)) = row.get_mut(column)
+                && name == old
+            {
+                new.clone_into(name);
+                renamed = true;
+            }
+        }
+        if renamed {
+            rewrites.push((tid, row::encode(&row, schema)?));
+        }
+    }
+    drop(scan);
+    for (tid, bytes) in rewrites {
+        engine.update(txn, cat.id, tid, &bytes)?;
+    }
+    Ok(())
+}
+
 // === Membership ===========================================================
 
 /// One membership edge.

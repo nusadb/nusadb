@@ -668,7 +668,7 @@ pub(super) fn recognize_alter_role(sql: &str) -> Option<Result<ast::Statement, E
     starts_with_any(sql, "alter", &["role", "user"]).then(|| parse_alter_role(sql))
 }
 
-/// Drive `ALTER {ROLE | USER} name [attributes]`.
+/// Drive `ALTER {ROLE | USER} name [attributes]` and `ALTER {ROLE | USER} name RENAME TO new_name`.
 fn parse_alter_role(sql: &str) -> Result<ast::Statement, Error> {
     let mut parser = parser_for(sql)?;
     parser
@@ -676,6 +676,15 @@ fn parse_alter_role(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(|e| syntax(&e))?;
     eat_word(&mut parser);
     let name = fold_ident(&parser.parse_identifier().map_err(|e| syntax(&e))?);
+    if parser.parse_keyword(Keyword::RENAME) {
+        parser.expect_keyword(Keyword::TO).map_err(|e| syntax(&e))?;
+        let new_name = fold_ident(&parser.parse_identifier().map_err(|e| syntax(&e))?);
+        expect_statement_end(&mut parser)?;
+        return Ok(ast::Statement::RenameRole(ast::RenameRole {
+            name,
+            new_name,
+        }));
+    }
     let (options, in_role) = parse_role_options(&mut parser)?;
     if !in_role.is_empty() {
         return unsupported(

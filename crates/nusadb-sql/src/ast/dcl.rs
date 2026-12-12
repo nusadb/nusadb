@@ -400,6 +400,15 @@ pub struct AlterRole {
     pub options: RoleOptions,
 }
 
+/// `ALTER ROLE | USER name RENAME TO new_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameRole {
+    /// The role to rename.
+    pub name: String,
+    /// Its new name.
+    pub new_name: String,
+}
+
 /// `SET ROLE name` / `SET ROLE NONE` / `RESET ROLE`.
 ///
 /// `None` restores the session's login role. Switching is only permitted to a role the session

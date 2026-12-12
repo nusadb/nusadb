@@ -363,7 +363,7 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         P::RevokeRole(_) => Some("REVOKE ROLE"),
         P::CreateRole(_) => Some("CREATE ROLE"),
         P::DropRole(_) => Some("DROP ROLE"),
-        P::AlterRole(_) => Some("ALTER ROLE"),
+        P::AlterRole(_) | P::RenameRole(_) => Some("ALTER ROLE"),
         P::AlterTable(_) => Some("ALTER TABLE"),
         P::Comment(_) => Some("COMMENT"),
         P::CreateSchema(_) => Some("CREATE SCHEMA"),

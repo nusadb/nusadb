@@ -1302,6 +1302,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         ast::Statement::AlterRole(a) => {
             dcl::analyze_alter_role(a, catalog).map(LogicalPlan::AlterRole)
         },
+        ast::Statement::RenameRole(r) => dcl::analyze_rename_role(r).map(LogicalPlan::RenameRole),
         ast::Statement::SetRole(s) => dcl::analyze_set_role(s, catalog).map(LogicalPlan::SetRole),
         ast::Statement::CreatePolicy(cp) => analyze_create_policy(cp, catalog),
         ast::Statement::DropPolicy(dp) => {

@@ -837,6 +837,8 @@ pub enum LogicalPlan {
     DropRole(DropRolePlan),
     /// `ALTER ROLE`.
     AlterRole(AlterRolePlan),
+    /// `ALTER ROLE ... RENAME TO`.
+    RenameRole(RenameRolePlan),
     /// `SET ROLE` / `RESET ROLE`.
     SetRole(SetRolePlan),
     /// `ALTER TABLE`.
@@ -2003,6 +2005,15 @@ pub struct AlterRolePlan {
     pub name: String,
     /// Attributes to change; unmentioned ones keep their stored value.
     pub options: crate::ast::RoleOptions,
+}
+
+/// `ALTER ROLE | USER name RENAME TO new_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameRolePlan {
+    /// The role to rename.
+    pub name: String,
+    /// Its new name.
+    pub new_name: String,
 }
 
 /// `SET ROLE name | NONE` / `RESET ROLE`.
@@ -3596,6 +3607,8 @@ pub enum PhysicalPlan {
     DropRole(DropRolePlan),
     /// `ALTER ROLE`.
     AlterRole(AlterRolePlan),
+    /// `ALTER ROLE ... RENAME TO`.
+    RenameRole(RenameRolePlan),
     /// `SET ROLE` / `RESET ROLE`.
     SetRole(SetRolePlan),
     /// `ALTER TABLE`.

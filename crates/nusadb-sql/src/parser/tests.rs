@@ -7135,3 +7135,34 @@ fn alter_database_reads_rename_and_owner_and_accepts_any_other_tail() {
         assert_eq!(action(sql), ("shop".to_owned(), A::Other), "{sql}");
     }
 }
+
+#[test]
+fn alter_role_rename_parse() {
+    // ROLE and USER spell the same statement; RENAME TO stands alone and its name folds.
+    for sql in [
+        "ALTER ROLE Alice RENAME TO \"Bob\"",
+        "ALTER USER alice RENAME TO \"Bob\";",
+    ] {
+        let ast::Statement::RenameRole(r) = parse(sql).expect("parse rename role") else {
+            panic!("expected RenameRole for {sql}");
+        };
+        assert_eq!(r.name, "alice");
+        assert_eq!(r.new_name, "Bob");
+    }
+    for sql in [
+        "ALTER ROLE alice RENAME",
+        "ALTER ROLE alice RENAME bob",
+        "ALTER ROLE alice RENAME TO bob LOGIN",
+        "ALTER ROLE alice RENAME TO a.b",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax(_))),
+            "{sql} should be a syntax error"
+        );
+    }
+    // The attribute form is unchanged.
+    assert!(matches!(
+        parse("ALTER ROLE alice NOLOGIN"),
+        Ok(ast::Statement::AlterRole(_))
+    ));
+}

@@ -17,7 +17,7 @@ use crate::ast::{Grantee, ObjectKind, Privilege};
 use crate::error::Error;
 use crate::planner::{
     AlterRolePlan, CreateRolePlan, DropRolePlan, GrantPlan, GrantRolePlan, GrantTargetsPlan,
-    RevokePlan, RevokeRolePlan, SetRolePlan,
+    RenameRolePlan, RevokePlan, RevokeRolePlan, SetRolePlan,
 };
 use crate::rbac::{self, ColumnGrantRecord, GrantRecord, RoleRecord};
 
@@ -722,6 +722,75 @@ pub(super) fn run_alter_role(
     record.create_role = options.create_role.unwrap_or(record.create_role);
     record.inherit = options.inherit.unwrap_or(record.inherit);
     rbac::update_role(engine, txn, &record)?;
+    Ok(ExecutionResult::RoleAltered)
+}
+
+/// `ALTER ROLE | USER old RENAME TO new`.
+///
+/// Roles are known by name, so every catalog row naming `old` names `new` afterwards: the role row,
+/// memberships on both sides, grants held and grants made (on tables, columns, schemas, sequences,
+/// routines, types and databases), ownership of every kind of object, and the role lists of
+/// row-level security policies. The rows are read as last committed, as privilege checks read them,
+/// so a grant committed after a `REPEATABLE READ` transaction's snapshot moves too.
+///
+/// A session keeps the name it logged in or switched to: one acting as `old` acts as a role that
+/// no longer exists, with what `PUBLIC` holds, until it switches or reconnects. That is why the
+/// session's own login and current role cannot be renamed, and a role that prepared transactions
+/// still waiting to be finished cannot either: they are finished by the name that prepared them.
+///
+/// # Errors
+/// `0A000` for the session user or the current user, `42501` when the session may not administer
+/// the role, `42704` when it does not exist, `42710` when the new name is taken (or is the old
+/// one), `55006` while it has prepared transactions; storage errors.
+pub(super) fn run_rename_role(
+    plan: &RenameRolePlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    let (old, new) = (plan.name.as_str(), plan.new_name.as_str());
+    let in_use = |who: &str| Error::Coded {
+        message: format!("the {who} cannot be renamed"),
+        sqlstate: "0A000",
+    };
+    if old == session_ctx::session_user() {
+        return Err(in_use("session user"));
+    }
+    let actor = actor();
+    if old == actor {
+        return Err(in_use("current user"));
+    }
+    // A superuser role needs a superuser; any other needs `CREATEROLE` or the admin option on it.
+    if !rbac::may_administer_role(engine, txn, &actor, old)? {
+        return Err(Error::PermissionDenied(format!(
+            "cannot rename role `{old}`: renaming a role needs a superuser or a role with \
+             CREATEROLE or the admin option on it, and renaming a superuser role needs a superuser"
+        )));
+    }
+    let _latest = rbac::LatestReads::begin(engine, txn)?;
+    if rbac::lookup_role(engine, txn, old)?.is_none() {
+        return Err(Error::ObjectNotFound(format!(
+            "role `{old}` does not exist"
+        )));
+    }
+    if old == new || rbac::lookup_role(engine, txn, new)?.is_some() {
+        return Err(Error::ObjectExists(format!("role `{new}` already exists")));
+    }
+    if engine.list_prepared()?.iter().any(|p| p.owner == old) {
+        return Err(Error::Coded {
+            message: format!(
+                "role `{old}` has prepared transactions waiting for COMMIT PREPARED or ROLLBACK \
+                 PREPARED; finish them before renaming it"
+            ),
+            sqlstate: "55006",
+        });
+    }
+    rbac::rename_role(engine, txn, old, new)?;
+    super::rename_role_in_policies(engine, txn, old, new)?;
+    crate::notice::notice(format!(
+        "a session that logs in as \"{old}\" no longer acts as this role, and a server that \
+         authenticates its users lets \"{new}\" log in only once it is given credentials for \
+         that name"
+    ));
     Ok(ExecutionResult::RoleAltered)
 }
 

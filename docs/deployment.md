@@ -88,6 +88,8 @@ Authentication and authorization are two separate lists.
   role with the same name as the `--auth-user` entry and grant it what it needs; `PASSWORD` in
   `CREATE ROLE` is refused because it would never be checked. A user with no matching role reads
   nothing it was not granted, and creates in `public` only as its owner or with a grant (below).
+  Renaming a role with `ALTER ROLE ... RENAME TO` does not rename its login: give the new name an
+  `--auth-user` entry and restart, or the role cannot be logged in as.
 
 ```bash
 nusadb-server --data-dir /var/lib/nusadb \
