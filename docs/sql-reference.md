@@ -2029,9 +2029,10 @@ Join types: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL`, `LATERAL`, and
 `USING` and `NATURAL` read each column they join on from both sides, so a role needs `SELECT` on it
 in both tables, however the output is used.
 Subqueries may be scalar, `IN` / `NOT IN`, `EXISTS`, quantified (`ANY` / `SOME` / `ALL`), correlated,
-and used in `FROM` as a derived table. `IN (subquery)` and a quantified comparison require the same
-type on both sides (`BIGINT` against `BIGINT`, `NUMERIC(12,2)` against `NUMERIC(12,2)`); cast when
-they differ. Nothing is a member of an empty set, a `NULL` included: when the subquery or array
+and used in `FROM` as a derived table. `IN (subquery)` and a quantified comparison take the same
+pairs of types as `=`: integers of any width, an integer against `NUMERIC` or `REAL`, `DATE` against
+`TIMESTAMP`, `TEXT` against `VARCHAR`. A pair `=` refuses, such as `INTEGER` against `TEXT`, is
+refused with 42804; cast one side. Nothing is a member of an empty set, a `NULL` included: when the subquery or array
 holds no value, `IN` and `= ANY` are false and `NOT IN`, `<> ALL` and `> ALL` are true, whatever
 the left side is. Against a set that is not empty, a `NULL` on the left gives `NULL`.
 
@@ -4175,8 +4176,7 @@ its text instead.
 ### `SERIAL` columns are `integer`
 
 `SERIAL`, `BIGSERIAL` and `SMALLSERIAL` all report their type as `integer`. Declare
-`BIGINT GENERATED ALWAYS AS IDENTITY` when the key must be a `BIGINT`, for example because it is
-compared with a `BIGINT` column in `IN (subquery)`, which requires both sides to have the same type.
+`BIGINT GENERATED ALWAYS AS IDENTITY` when the key must be reported as a `BIGINT`.
 
 ### Identifiers fold to lower case
 
