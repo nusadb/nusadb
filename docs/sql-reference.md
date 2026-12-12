@@ -1731,8 +1731,15 @@ last `CREATE OR REPLACE`), at every `REFRESH` and in incremental maintenance ali
 the name created later in a schema earlier on that path, or found first by the refreshing session's
 `search_path`, is never called in its place; the function cannot be dropped while the view calls it.
 The body of that function resolves its own names through the `search_path` of the session that
-refreshes the view, or that writes the table an incrementally maintained view is kept from, as it
-does when a statement calls the function directly.
+refreshes the view, as it does when a statement calls the function directly. As an incrementally
+maintained view is kept up to date, the body (and the body of each function it calls in turn)
+resolves them through the `search_path` the view was made under instead, whatever the path of the
+session writing the table (`"$user"` in it names the schema of the role that made the view). A
+function of the same name that the writer's path finds first is not called, and a writer whose path
+does not find the body's names writes the table all the same. The view then holds what its owner's
+`REFRESH` gives under the path the view was made under; a `REFRESH` under another path can give
+other rows, and the next write to the table is applied through the path the view was made under
+again.
 A table, view or materialized view that a materialized view reads, directly or through a view,
 cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
 later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
@@ -2407,7 +2414,9 @@ and as it is kept up to date incrementally: a function the text calls by its nam
 the `search_path` of the session making it found. In a definition an earlier release made, a
 function called by its name alone is the default schema's. These are the definition's own calls:
 the body of a function it calls resolves its names through the `search_path` of the session
-reading, writing or refreshing, as when a statement calls the function directly.
+reading, writing or refreshing, as when a statement calls the function directly, except as a
+materialized view is kept up to date incrementally, when it resolves them through the `search_path`
+the view was made under.
 A call in a stored definition needs `EXECUTE` on
 the function for the role whose statement reads the definition (the reader of a view or of a table
 with a policy, the writer a trigger fires for, the owner refreshing a materialized view) and no

@@ -6626,6 +6626,9 @@ struct ExecCatalog<'a> {
     /// Whether the catalog resolves the statements of a routine body (see
     /// [`for_routine_body`](Self::for_routine_body)).
     routine_body: bool,
+    /// The `search_path` the body of a function the definition calls resolves through, in place of
+    /// the session's (see [`Self::resolving_bodies_through`]); `None` follows the session.
+    body_path: Option<Vec<String>>,
     /// The session's search path, once [`session_search_path`](Self::session_search_path) has
     /// read it: one statement's analysis reads it once.
     session_path: OnceCell<Vec<String>>,
@@ -6644,6 +6647,7 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
+            body_path: None,
             session_path: OnceCell::new(),
         }
     }
@@ -6705,6 +6709,7 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
+            body_path: None,
             session_path: OnceCell::new(),
         }
     }
@@ -6722,6 +6727,16 @@ impl<'a> ExecCatalog<'a> {
     /// view made with `names` reads it.
     fn binding(mut self, names: crate::analyzer::NameBindings) -> Self {
         self.names = Some(names);
+        self
+    }
+
+    /// Resolve the names in the body of a function the definition calls, and in the bodies that
+    /// body calls in turn, through `path` alone, never through the search path or the temporary
+    /// schema of the session running the statement: the body of a function an incrementally
+    /// maintained view calls reads what it read for the view's owner, whoever writes the base
+    /// table.
+    fn resolving_bodies_through(mut self, path: Vec<String>) -> Self {
+        self.body_path = Some(path);
         self
     }
 
@@ -6793,6 +6808,9 @@ impl crate::Catalog for ExecCatalog<'_> {
 
     fn search_path(&self) -> Vec<String> {
         if self.follows_session() {
+            if let Some(path) = &self.body_path {
+                return path.clone();
+            }
             return self.session_search_path();
         }
         self.stored_path
@@ -6801,7 +6819,7 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn temp_schema(&self) -> Option<String> {
-        if self.stored_path.is_some() && !self.follows_session() {
+        if self.body_path.is_some() || (self.stored_path.is_some() && !self.follows_session()) {
             return None;
         }
         session_ctx::current_temp_schema()

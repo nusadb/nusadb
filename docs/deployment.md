@@ -1280,6 +1280,14 @@ its base table. `CREATE MATERIALIZED VIEW ... WITH (incremental = true)` over a 
 row-level security applies to the creator is now refused (`0A000`), also when every policy reads
 only the row; create it without `incremental` and refresh it.
 
+**Function bodies in incremental maintenance.** As an incrementally maintained view is kept up to
+date, the body of a function its definition calls now resolves its names through the `search_path`
+the view was made under, not through the path of the session writing the base table, so it holds
+what its owner's `REFRESH` gives under that path. A view whose maintenance depended on the writer's
+path may hold rows written before the upgrade that differ from that; `REFRESH MATERIALIZED VIEW`
+brings them in line. The data directory is unchanged, and an earlier release opening it again
+maintains such a view as it did before.
+
 **Indexes of constraints.** `DROP INDEX` now refuses the index of a primary key, unique, foreign
 key or exclusion constraint with `2BP01`, naming the constraint to drop instead. Releases up to
 0.1.0-beta.20 dropped such an index and kept the constraint, and `DROP TABLE` of that table then

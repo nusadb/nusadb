@@ -863,9 +863,10 @@ async fn a_trigger_keeps_the_functions_of_its_when_across_renames() {
 }
 
 /// The names a function's body calls resolve where the function is called, through the search
-/// path of the session reading, refreshing or writing, whether a statement calls the function or a
-/// view, a materialized view, a policy or a trigger's `WHEN` does; the definition's own calls keep
-/// the functions its creation found.
+/// path of the session reading or refreshing, whether a statement calls the function or a view, a
+/// materialized view, a policy or a trigger's `WHEN` does (an incrementally maintained view is kept
+/// through the path it was made under); the definition's own calls keep the functions its creation
+/// found.
 #[tokio::test]
 async fn a_function_a_definition_calls_resolves_its_body_through_the_session_search_path() {
     let (engine, mut su) = setup().await;

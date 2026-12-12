@@ -14,11 +14,12 @@
 //! are simply not registered and stay full-refresh-only. Maintenance writes the view's backing
 //! table directly (not through the DML path), so it never re-fires triggers or cascades into other
 //! views. It resolves the view's stored definition, and projects each row, on behalf of the view's
-//! owner, with an unqualified name looked up only in the base table's schema. A view that can no
-//! longer be maintained row by row is let go instead, and the write goes ahead: when row-level
-//! security on the base applies to the owner, or when the definition no longer reads the base table
-//! alone (a permanent table inherits from it or is a partition of it). It is then refreshed like any
-//! other materialized view.
+//! owner, with an unqualified name looked up only in the base table's schema, and the body of a
+//! function the definition calls resolving its names through the search path the view was created
+//! under. A view that can no longer be maintained row by row is let go instead, and the write goes
+//! ahead: when row-level security on the base applies to the owner, or when the definition no longer
+//! reads the base table alone (a permanent table inherits from it or is a partition of it). It is
+//! then refreshed like any other materialized view.
 //!
 //! An earlier release recorded the base by bare name in `nusadb_ivm_views`. Rows are still written
 //! there for a base in the default schema, so that release keeps maintaining the view after a
@@ -321,7 +322,10 @@ impl IvmBase {
 
 /// Resolve the stored definition `def_sql` of the incrementally maintained view `view` on behalf
 /// of the view's owner, with an unqualified name looked up in the base table's schema alone, and
-/// decide whether the view can still be maintained.
+/// decide whether the view can still be maintained. The body of a function the definition calls
+/// resolves its names through the search path recorded for the view when it was created, never
+/// through the search path or the temporary tables of the session writing the base table, so a
+/// writer neither changes what the view computes nor ends its maintenance.
 ///
 /// It cannot when row-level security on the base applies to the owner: a policy decides per
 /// session and may read other tables, so no row-by-row upkeep reproduces what the owner's refresh
@@ -332,7 +336,8 @@ impl IvmBase {
 ///
 /// # Errors
 /// What analyzing the definition as the owner raises (`42501` when the owner has lost access to the
-/// table); storage errors.
+/// table, `42883` when a name in a called function's body no longer resolves through the recorded
+/// path); storage errors.
 pub(super) fn upkeep(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -362,6 +367,10 @@ pub(super) fn upkeep(
         "",
         &view.name,
     )?;
+    // The body of a function the definition calls resolves its names through the search path the
+    // view was created under, as its owner's `REFRESH` under that path does, never through the
+    // path of the session writing the base table.
+    let bodies = super::matview_search_path(engine, txn, &view.name)?;
     let catalog = ExecCatalog::for_stored_definition(
         engine,
         txn,
@@ -369,7 +378,8 @@ pub(super) fn upkeep(
         vec![view.base.schema.clone()],
     )
     .passing_over_temporary_descendants()
-    .binding(functions);
+    .binding(functions)
+    .resolving_bodies_through(bodies);
     let analyzed = session_ctx::acting_as(&owner, || {
         crate::analyzer::reading_stored_text(true, || {
             crate::analyze(crate::parse(def_sql)?, &catalog)
@@ -712,13 +722,16 @@ fn legacy_base(
     let Some(backing) = engine.lookup_table_as_of(txn, name)? else {
         return Ok(Err("the view was dropped".to_owned()));
     };
+    // A called function's body resolves as it does in the view's maintenance.
+    let bodies = super::matview_search_path(engine, txn, name)?;
     let read_by = |path: Vec<String>| -> Option<IvmBase> {
         let catalog = ExecCatalog::for_stored_definition(
             engine,
             txn,
             crate::BOOTSTRAP_SUPERUSER.to_owned(),
             path,
-        );
+        )
+        .resolving_bodies_through(bodies.clone());
         let parsed = crate::parse(&def_sql).ok()?;
         match crate::analyze(parsed, &catalog).ok()? {
             LogicalPlan::Select(select) => select.table.map(|t| IvmBase {

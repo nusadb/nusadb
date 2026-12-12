@@ -423,6 +423,11 @@ async fn a_child_of_the_base_ends_maintenance_and_writes_go_on() {
 /// Connect as the bootstrap superuser at protocol minor 3, which receives the notices a statement
 /// raises.
 async fn open_with_notices(db: &Db) -> Conn {
+    open_with_notices_as(db, wire_session::ROOT).await
+}
+
+/// Connect as `user` at protocol minor 3, which receives the notices a statement raises.
+async fn open_with_notices_as(db: &Db, user: &str) -> Conn {
     let (client, server) = tokio::io::duplex(64 * 1024);
     tokio::spawn(nusadb_wire::handle_client(
         server,
@@ -434,7 +439,7 @@ async fn open_with_notices(db: &Db) -> Conn {
         nusadb_wire::FrontendMessage::Startup {
             major: 1,
             minor: 3,
-            user: wire_session::ROOT.to_owned(),
+            user: user.to_owned(),
             database: "d".to_owned(),
         },
     )
@@ -1693,4 +1698,244 @@ async fn a_drop_refused_part_of_the_way_names_nothing() {
     assert_eq!(raised.len(), 4, "{raised:?}");
     let raised = notices(&mut conn, "DROP TABLE t, u CASCADE").await;
     assert_eq!(raised.len(), 1, "{raised:?}");
+}
+
+/// Copy the tab-separated `data` into `table` with `COPY ... FROM STDIN` and return the notices
+/// the statement raises.
+async fn copy_in(conn: &mut Conn, table: &str, data: &str) -> Vec<(String, String, String)> {
+    use nusadb_wire::{BackendMessage, FrontendMessage};
+    wire_session::send(
+        conn,
+        FrontendMessage::Query {
+            sql: format!("COPY {table} FROM STDIN"),
+        },
+    )
+    .await;
+    loop {
+        match wire_session::next(conn).await {
+            BackendMessage::CopyInResponse { .. } => break,
+            BackendMessage::Error { code, message } => {
+                panic!("COPY refused with {code}: {message}")
+            },
+            _ => {},
+        }
+    }
+    wire_session::send(
+        conn,
+        FrontendMessage::CopyData {
+            data: data.as_bytes().to_vec(),
+        },
+    )
+    .await;
+    wire_session::send(conn, FrontendMessage::CopyDone).await;
+    let mut out = Vec::new();
+    loop {
+        match wire_session::next(conn).await {
+            BackendMessage::NoticeResponse {
+                severity,
+                code,
+                message,
+            } => out.push((severity, code, message)),
+            BackendMessage::Error { code, message } => {
+                panic!("COPY refused with {code}: {message}")
+            },
+            BackendMessage::ReadyForQuery(_) => return out,
+            _ => {},
+        }
+    }
+}
+
+/// An owner's incrementally maintained view over functions of schema `app`, made under the path
+/// `app, public`: `m` calls `calc`, whose body calls `helper`; `mn` calls `nest`, whose body calls
+/// `calc`, and filters on `calc`; `ms` calls `calc2`, whose body calls `helper2`. `alice` may write
+/// the base table and create functions in `public`.
+async fn views_over_app_functions(db: &mut Db) {
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT USAGE ON SCHEMA app TO owner",
+        "GRANT CREATE ON SCHEMA public TO owner, alice",
+        "CREATE FUNCTION app.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'",
+        "CREATE FUNCTION app.calc(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper(v)'",
+        "CREATE FUNCTION app.nest(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT calc(v) * 10'",
+        "CREATE FUNCTION app.helper2(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 2'",
+        "CREATE FUNCTION app.calc2(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper2(v)'",
+    ] {
+        ok(root, sql).await;
+    }
+    let owner = &mut db.owner;
+    for sql in [
+        "CREATE TABLE tb (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO tb VALUES (1, 1)",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON tb TO alice",
+        "SET search_path = app, public",
+        "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT id, calc(v) AS c FROM tb",
+        "CREATE MATERIALIZED VIEW mn WITH (incremental = true) AS \
+         SELECT id, nest(v) AS c FROM tb WHERE calc(v) > 2",
+        "CREATE MATERIALIZED VIEW ms WITH (incremental = true) AS SELECT id, calc2(v) AS c FROM tb",
+        "RESET search_path",
+    ] {
+        ok(owner, sql).await;
+    }
+}
+
+/// What the three views of [`views_over_app_functions`] hold, as `id:c` lists.
+async fn app_view_rows(root: &mut Conn) -> [String; 3] {
+    let mut out = [String::new(), String::new(), String::new()];
+    for (slot, view) in out.iter_mut().zip(["m", "mn", "ms"]) {
+        *slot = ok(root, &format!("SELECT id, c FROM {view} ORDER BY id"))
+            .await
+            .into_iter()
+            .map(|row| format!("{}:{}", row[0].clone().unwrap(), row[1].clone().unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    out
+}
+
+/// The owner refreshes each view of [`views_over_app_functions`] under the path it was made
+/// under, and what the views hold is what incremental maintenance gave them.
+async fn refreshing_changes_nothing(db: &mut Db) {
+    let kept = app_view_rows(&mut db.root).await;
+    ok(&mut db.owner, "SET search_path = app, public").await;
+    for view in ["m", "mn", "ms"] {
+        ok(&mut db.owner, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+    }
+    ok(&mut db.owner, "RESET search_path").await;
+    assert_eq!(app_view_rows(&mut db.root).await, kept);
+}
+
+/// The body of a function an incrementally maintained view calls resolves its names through the
+/// path the view was made under, whatever the path of the session writing the base table: a
+/// function of the same name that the writer puts ahead on its own path neither changes the rows
+/// nor ends the maintenance, whichever statement writes.
+#[tokio::test]
+async fn a_writers_search_path_does_not_reach_a_called_functions_body() {
+    let mut db = Db::new().await;
+    views_over_app_functions(&mut db).await;
+    ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
+    let mut alice = open_with_notices_as(&db, "alice").await;
+    for sql in [
+        "SET search_path = public, app",
+        "CREATE FUNCTION public.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1000'",
+        "CREATE FUNCTION public.helper2(v INT) RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN 5; END $$",
+    ] {
+        notices(&mut alice, sql).await;
+    }
+    // A statement of the session calling the function directly resolves the body through its own
+    // path.
+    assert_eq!(one(&mut alice, "SELECT app.calc(1)").await, "1000");
+    for sql in [
+        "INSERT INTO tb VALUES (2, 2), (3, 3)",
+        "UPDATE tb SET v = v + 10 WHERE id = 1",
+        "DELETE FROM tb WHERE id = 2",
+        "INSERT INTO tb VALUES (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "MERGE INTO tb USING (SELECT 4 AS id, 4 AS v) s ON tb.id = s.id \
+         WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+        "BEGIN",
+        "INSERT INTO tb VALUES (5, 5)",
+        "SAVEPOINT s",
+        "INSERT INTO tb VALUES (6, 6)",
+        "ROLLBACK TO SAVEPOINT s",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO tb VALUES (7, 7)",
+        "ROLLBACK",
+    ] {
+        let raised = notices(&mut alice, sql).await;
+        assert!(raised.is_empty(), "{sql}: {raised:?}");
+    }
+    let raised = copy_in(&mut alice, "tb", "8\t8\n").await;
+    assert!(raised.is_empty(), "{raised:?}");
+    for view in ["m", "mn", "ms"] {
+        assert!(maintained(&mut db.root, view).await, "{view}");
+    }
+    assert_eq!(
+        app_view_rows(&mut db.root).await,
+        [
+            "1:12,3:31,4:5,5:6,8:9",
+            "1:120,3:310,4:50,5:60,8:90",
+            "1:13,3:32,4:6,5:7,8:10",
+        ]
+        .map(str::to_owned)
+    );
+    refreshing_changes_nothing(&mut db).await;
+}
+
+/// A writer whose path does not find the names of a called function's body, nor has any right on
+/// their schema, writes the base table, and the view is kept as its owner's refresh keeps it.
+#[tokio::test]
+async fn a_writer_whose_path_lacks_the_bodys_schema_writes_the_base() {
+    let mut db = Db::new().await;
+    views_over_app_functions(&mut db).await;
+    for sql in [
+        "INSERT INTO tb VALUES (2, 2)",
+        "UPDATE tb SET v = 3 WHERE id = 2",
+        "DELETE FROM tb WHERE id = 1",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    assert!(copy_in(&mut db.alice, "tb", "4\t4\n").await.is_empty());
+    for view in ["m", "mn", "ms"] {
+        assert!(maintained(&mut db.root, view).await, "{view}");
+    }
+    assert_eq!(
+        app_view_rows(&mut db.root).await,
+        ["2:4,4:5", "2:40,4:50", "2:5,4:6"].map(str::to_owned)
+    );
+    refreshing_changes_nothing(&mut db).await;
+}
+
+/// A view made under the default path keeps no recorded path: a called function's body resolves in
+/// the default schema, not in a schema the writer's `"$user"` or its own path puts first.
+#[tokio::test]
+async fn a_view_made_under_the_default_path_resolves_bodies_in_the_default_schema() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA alice",
+        "GRANT USAGE, CREATE ON SCHEMA alice TO alice",
+        "CREATE FUNCTION public.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'",
+        "CREATE FUNCTION public.calc(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper(v)'",
+        "CREATE TABLE tb (id INT PRIMARY KEY, v INT)",
+        "GRANT INSERT ON tb TO alice",
+        "CREATE MATERIALIZED VIEW md WITH (incremental = true) AS SELECT id, calc(v) AS c FROM tb",
+        // A view made under another path, which is recorded.
+        "SET search_path = alice, public",
+        "CREATE MATERIALIZED VIEW mo AS SELECT 1 AS x",
+        "RESET search_path",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_matview_search_paths WHERE name = 'mo'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_matview_search_paths WHERE name = 'md'"
+        )
+        .await,
+        "0"
+    );
+    let alice = &mut db.alice;
+    ok(
+        alice,
+        "CREATE FUNCTION alice.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1000'",
+    )
+    .await;
+    assert_eq!(one(alice, "SELECT calc(1)").await, "1000");
+    ok(alice, "INSERT INTO tb VALUES (1, 1)").await;
+    ok(alice, "SET search_path = alice, public").await;
+    ok(alice, "INSERT INTO tb VALUES (2, 2)").await;
+    assert!(maintained(&mut db.root, "md").await);
+    assert_eq!(
+        list(&mut db.root, "SELECT c FROM md ORDER BY id").await,
+        "2,3"
+    );
 }
