@@ -821,6 +821,8 @@ pub enum LogicalPlan {
     CreatePolicy(CreatePolicyPlan),
     /// `DROP POLICY [IF EXISTS] name ON table`.
     DropPolicy(DropPolicyPlan),
+    /// `ALTER POLICY name ON table RENAME TO new_name`.
+    RenamePolicy(RenamePolicyPlan),
     /// `GRANT privileges ON objects TO grantees`.
     Grant(GrantPlan),
     /// `REVOKE privileges ON objects FROM grantees`.
@@ -1888,6 +1890,19 @@ pub struct DropPolicyPlan {
     pub table: String,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
+}
+
+/// `ALTER POLICY name ON table RENAME TO new_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamePolicyPlan {
+    /// The namespace of the table the policy is attached to, as `CREATE POLICY` filed it.
+    pub schema: String,
+    /// Current policy name.
+    pub name: String,
+    /// The table the policy is attached to.
+    pub table: String,
+    /// The new policy name.
+    pub new_name: String,
 }
 
 /// The objects a `GRANT`/`REVOKE` names, after the analyzer has resolved what it can.
@@ -3565,6 +3580,8 @@ pub enum PhysicalPlan {
     CreatePolicy(CreatePolicyPlan),
     /// `DROP POLICY [IF EXISTS] name ON table`.
     DropPolicy(DropPolicyPlan),
+    /// `ALTER POLICY name ON table RENAME TO new_name`.
+    RenamePolicy(RenamePolicyPlan),
     /// `GRANT privileges ON objects TO grantees`.
     Grant(GrantPlan),
     /// `REVOKE privileges ON objects FROM grantees`.

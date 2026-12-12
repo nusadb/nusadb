@@ -797,6 +797,21 @@ pub struct AlterPolicy {
     pub check: Option<String>,
 }
 
+/// `ALTER POLICY name ON [schema.]table RENAME TO new_name`: the policy keeps everything but its
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamePolicy {
+    /// Current policy name.
+    pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
+    /// The table the policy is attached to.
+    pub table: String,
+    /// The new policy name.
+    pub new_name: String,
+}
+
 /// `CREATE SCHEMA [IF NOT EXISTS] name`.
 ///
 /// Only the plain named form is modelled; the `AUTHORIZATION <role>` variants

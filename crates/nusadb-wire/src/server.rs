@@ -7739,6 +7739,7 @@ fn command_tag(result: &ExecutionResult) -> String {
         ExecutionResult::ViewDropped => "DROP VIEW".to_owned(),
         ExecutionResult::PolicyCreated => "CREATE POLICY".to_owned(),
         ExecutionResult::PolicyDropped => "DROP POLICY".to_owned(),
+        ExecutionResult::PolicyAltered => "ALTER POLICY".to_owned(),
         ExecutionResult::TypeCreated => "CREATE TYPE".to_owned(),
         ExecutionResult::TypeDropped => "DROP TYPE".to_owned(),
         ExecutionResult::DomainCreated => "CREATE DOMAIN".to_owned(),

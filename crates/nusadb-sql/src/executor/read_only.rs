@@ -356,6 +356,7 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         P::DropFunction(_) => Some("DROP FUNCTION"),
         P::CreatePolicy(_) => Some("CREATE POLICY"),
         P::DropPolicy(_) => Some("DROP POLICY"),
+        P::RenamePolicy(_) => Some("ALTER POLICY"),
         P::Grant(_) => Some("GRANT"),
         P::Revoke(_) => Some("REVOKE"),
         P::GrantRole(_) => Some("GRANT ROLE"),

@@ -36,9 +36,9 @@ use crate::planner::{
     DropViewPlan, ForeignKeySpec, FrameBound, IndexMeta, InsertPlan, InsertSource, IvmBase,
     JoinPlan, LogicalPlan, MaterializedViewPlan, MergeMatchedAction, MergePlan, MergeWhen,
     ModifyingCteDef, OnConflictPlan, OrderByKey, OrderedSetKey, Projection, RecursiveCteDef,
-    SelectPlan, SetOpPlan, SetOpTree, TruncateCascadePlan, TxnCharacteristics, TypedCaseBranch,
-    TypedExpr, TypedExprKind, UniqueConstraintSpec, UpdatePlan, VectorIndexSpec, WindowExpr,
-    WindowFrame,
+    RenamePolicyPlan, SelectPlan, SetOpPlan, SetOpTree, TruncateCascadePlan, TxnCharacteristics,
+    TypedCaseBranch, TypedExpr, TypedExprKind, UniqueConstraintSpec, UpdatePlan, VectorIndexSpec,
+    WindowExpr, WindowFrame,
 };
 
 mod cte_refs;
@@ -1322,6 +1322,23 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         },
         // ALTER POLICY: merge the changed clauses onto the existing policy, then re-persist.
         ast::Statement::AlterPolicy(ap) => analyze_alter_policy(ap, catalog),
+        ast::Statement::RenamePolicy(rp) => {
+            require_rls_admin(catalog, "rename a row-level-security policy")?;
+            let table =
+                lookup_table_ref(rp.schema.as_deref(), &rp.table, catalog)?.ok_or_else(|| {
+                    Error::TableNotFound {
+                        name: qualified_display_opt(rp.schema.as_deref(), &rp.table),
+                    }
+                })?;
+            // Whether the policy exists and the new name is free is checked by the executor
+            // against the policy catalog, as for `DROP POLICY`.
+            Ok(LogicalPlan::RenamePolicy(RenamePolicyPlan {
+                schema: table.schema,
+                name: rp.name,
+                table: table.name,
+                new_name: rp.new_name,
+            }))
+        },
         // CREATE/DROP SCHEMA: the catalog/engine path exists, so resolve the
         // statement shape; the executor calls the engine (and resolves the name → id for DROP).
         ast::Statement::CreateSchema(cs) => {

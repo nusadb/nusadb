@@ -3879,7 +3879,7 @@ fn every_block_opener_counts_one_level() {
 #[test]
 fn alter_policy_parse() {
     // ALTER POLICY captures the changed clauses; omitted ones are None (the analyzer keeps the
-    // existing parts). At least one of TO / USING / WITH CHECK is required; RENAME TO is rejected.
+    // existing parts). At least one of TO / USING / WITH CHECK is required.
     let ast::Statement::AlterPolicy(ap) =
         parse("ALTER POLICY own ON doc USING (owner = CURRENT_USER)").expect("parse alter policy")
     else {
@@ -3901,9 +3901,41 @@ fn alter_policy_parse() {
     assert!(ap.using.is_none());
     assert!(ap.check.is_some());
 
-    // No clause to change is rejected, and RENAME TO is not yet supported.
+    // No clause to change is rejected.
     assert!(parse("ALTER POLICY own ON doc").is_err());
-    assert!(parse("ALTER POLICY own ON doc RENAME TO other").is_err());
+}
+
+#[test]
+fn alter_policy_rename_parse() {
+    // RENAME TO stands alone: the new name, folded like any identifier, and the table as written.
+    let ast::Statement::RenamePolicy(rp) =
+        parse("ALTER POLICY Own ON app.Doc RENAME TO \"Mine\";").expect("parse rename")
+    else {
+        panic!("expected RenamePolicy");
+    };
+    assert_eq!(rp.name, "own");
+    assert_eq!(rp.schema.as_deref(), Some("app"));
+    assert_eq!(rp.table, "doc");
+    assert_eq!(rp.new_name, "Mine");
+    let ast::Statement::RenamePolicy(rp) =
+        parse("ALTER POLICY own ON doc RENAME TO other").expect("parse unqualified rename")
+    else {
+        panic!("expected RenamePolicy");
+    };
+    assert_eq!(rp.schema, None);
+    assert_eq!(rp.new_name, "other");
+    for sql in [
+        "ALTER POLICY own ON doc RENAME",
+        "ALTER POLICY own ON doc RENAME other",
+        "ALTER POLICY own ON doc RENAME TO",
+        "ALTER POLICY own ON doc RENAME TO a USING (true)",
+        "ALTER POLICY own ON doc RENAME TO a.b",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax(_))),
+            "{sql} should be a syntax error"
+        );
+    }
 }
 
 #[test]

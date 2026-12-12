@@ -280,6 +280,8 @@ pub enum ExecutionResult {
     PolicyCreated,
     /// `DROP POLICY` succeeded (or `IF EXISTS` made it a no-op).
     PolicyDropped,
+    /// `ALTER POLICY ... RENAME TO` succeeded.
+    PolicyAltered,
     /// `CREATE TYPE` succeeded — either the `AS ENUM` or the `AS (...)` composite form.
     TypeCreated,
     /// `DROP TYPE` succeeded (or `IF EXISTS` made it a no-op).
@@ -3639,6 +3641,7 @@ fn dispatch_plan(
         PhysicalPlan::SetRole(p) => dcl::run_set_role(&p, engine, txn),
         PhysicalPlan::CreatePolicy(p) => run_create_policy(&p, engine, txn),
         PhysicalPlan::DropPolicy(p) => run_drop_policy(&p, engine, txn),
+        PhysicalPlan::RenamePolicy(p) => run_rename_policy(&p, engine, txn),
         PhysicalPlan::AlterTable(p) => run_alter_table(p, engine, txn),
         PhysicalPlan::Insert(p) => {
             claim_write_target(engine, txn, p.table.id)?;
@@ -4244,6 +4247,10 @@ fn format_plan_step(
         PhysicalPlan::DropPolicy(p) => {
             vec![format!("{indent}DropPolicy: {} ON {}", p.name, p.table)]
         },
+        PhysicalPlan::RenamePolicy(p) => vec![format!(
+            "{indent}RenamePolicy: {} ON {} RENAME TO {}",
+            p.name, p.table, p.new_name
+        )],
         // Access-control statements have no operator tree; the plan line names the statement and
         // how many grantees or roles it touches, which is all EXPLAIN can usefully say.
         PhysicalPlan::Grant(p) => {
@@ -6508,6 +6515,66 @@ fn run_drop_policy(
         ));
     }
     Ok(ExecutionResult::PolicyDropped)
+}
+
+/// `ALTER POLICY name ON table RENAME TO new_name`: the policy keeps its command, roles and
+/// predicates, and the names its predicates were bound to, under the new name. The new name must be
+/// free on the table (`42710`, also when it is the policy's own name) and the policy must exist
+/// (`42704`).
+fn run_rename_policy(
+    p: &crate::planner::RenamePolicyPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    let cat = ensure_policy_catalog(engine, txn)?;
+    let mut renaming = Vec::new();
+    let mut taken = false;
+    let mut scan = engine.scan(txn, cat)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = decode_policy_row(&bytes)?;
+        if !policy_row_is_for(&row, &p.schema, &p.table) {
+            continue;
+        }
+        match row.get(1) {
+            Some(ast::Value::Text(name)) if *name == p.new_name => taken = true,
+            Some(ast::Value::Text(name)) if *name == p.name => renaming.push((tid, row)),
+            _ => {},
+        }
+    }
+    drop(scan);
+    if taken {
+        return Err(Error::ObjectExists(format!(
+            "policy `{}` already exists on `{}`",
+            p.new_name, p.table
+        )));
+    }
+    if renaming.is_empty() {
+        return Err(Error::ObjectNotFound(format!(
+            "policy `{}` does not exist on `{}`",
+            p.name, p.table
+        )));
+    }
+    for (tid, mut row) in renaming {
+        if let Some(name) = row.get_mut(1) {
+            *name = ast::Value::Text(p.new_name.clone());
+        }
+        // `decode_policy_row` appends the schema to a legacy row, so the row is written back at
+        // the current width.
+        let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
+        engine.update(txn, cat, tid, &bytes)?;
+    }
+    // The policy keeps the names it was bound to; a record left under the new name by a policy
+    // that is gone is not taken over.
+    let old_key = policy_binding_key(&p.schema, &p.table, &p.name);
+    let new_key = policy_binding_key(&p.schema, &p.table, &p.new_name);
+    let record = load_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
+    delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &new_key)?;
+    if let Some(record) = record {
+        delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
+        store_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &new_key, &record)?;
+    }
+    routine_deps::rename_policy(engine, txn, &p.schema, &p.table, &p.name, &p.new_name)?;
+    Ok(ExecutionResult::PolicyAltered)
 }
 
 /// The row-level-security policies defined on `table`, read under `txn`'s snapshot. Used by the

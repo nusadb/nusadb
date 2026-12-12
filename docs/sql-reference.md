@@ -4059,7 +4059,8 @@ CREATE POLICY own_rows ON orders
 CREATE POLICY no_refunds ON orders AS RESTRICTIVE FOR UPDATE USING (total >= 0);
 
 ALTER POLICY own_rows ON orders USING (customer = current_setting('app.customer')::BIGINT);
-DROP POLICY no_refunds ON orders;
+ALTER POLICY no_refunds ON orders RENAME TO keep_totals;
+DROP POLICY keep_totals ON orders;
 
 SET app.customer = '1';
 SET ROLE analyst;
@@ -4070,7 +4071,14 @@ RESET ROLE;
 `CREATE POLICY`, `ALTER POLICY` and `DROP POLICY` take the table as `ON [schema.]table`, resolved
 as a trigger's table is: a qualified name in that schema only, a bare one through the temporary
 schema and the `search_path`. A policy belongs to the one table it was made on, so tables of one
-name in two schemas each keep their own policies, under the same names if wanted.
+name in two schemas each keep their own policies, under the same names if wanted. Only a superuser
+may create, alter, rename or drop a policy, the table's owner included (`42501`).
+
+`ALTER POLICY p ON t RENAME TO q` gives the policy a new name and keeps everything else: its
+command, roles and expressions, what the names in them were bound to (below), and the functions
+they call, which stay protected from `DROP FUNCTION`. A name another policy of the table holds, or
+the policy's own, is refused with `42710`, a policy the table does not have with `42704`, and a
+table that does not exist with `42P01`.
 
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.

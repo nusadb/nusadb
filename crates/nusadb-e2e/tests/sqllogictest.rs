@@ -362,6 +362,7 @@ fn to_slt_output(result: ExecutionResult) -> DBOutput<DefaultColumnType> {
         | ExecutionResult::MaterializedViewDropped
         | ExecutionResult::PolicyCreated
         | ExecutionResult::PolicyDropped
+        | ExecutionResult::PolicyAltered
         | ExecutionResult::TypeCreated
         | ExecutionResult::TypeDropped
         | ExecutionResult::DomainCreated

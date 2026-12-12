@@ -3816,9 +3816,10 @@ fn parse_drop_policy(sql: &str) -> Result<ast::Statement, Error> {
     }))
 }
 
-/// Drive `ALTER POLICY name ON table [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)]`. At
-/// least one of `TO` / `USING` / `WITH CHECK` must be given; the `RENAME TO` form is not yet
-/// supported. An omitted clause leaves that part of the policy unchanged (the analyzer merges).
+/// Drive `ALTER POLICY name ON table [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)]` and
+/// `ALTER POLICY name ON table RENAME TO new_name`. The first form needs at least one of `TO` /
+/// `USING` / `WITH CHECK`; an omitted clause leaves that part of the policy unchanged (the analyzer
+/// merges).
 fn parse_alter_policy(sql: &str) -> Result<ast::Statement, Error> {
     use sqlparser::keywords::Keyword;
     use sqlparser::parser::ParserError;
@@ -3837,7 +3838,15 @@ fn parse_alter_policy(sql: &str) -> Result<ast::Statement, Error> {
     let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     if parser.parse_keyword(Keyword::RENAME) {
-        return unsupported("ALTER POLICY ... RENAME TO is not yet supported");
+        parser.expect_keyword(Keyword::TO).map_err(syntax)?;
+        let new_name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+        expect_statement_end(&mut parser)?;
+        return Ok(ast::Statement::RenamePolicy(ast::RenamePolicy {
+            name,
+            schema,
+            table,
+            new_name,
+        }));
     }
 
     let roles = if parser.parse_keyword(Keyword::TO) {

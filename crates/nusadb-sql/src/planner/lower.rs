@@ -84,6 +84,7 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
         LogicalPlan::RefreshMaterializedView(name) => PhysicalPlan::RefreshMaterializedView(name),
         LogicalPlan::CreatePolicy(p) => PhysicalPlan::CreatePolicy(p),
         LogicalPlan::DropPolicy(p) => PhysicalPlan::DropPolicy(p),
+        LogicalPlan::RenamePolicy(p) => PhysicalPlan::RenamePolicy(p),
         // Access-control statements carry no expressions to lower — the analyzer already resolved
         // every name it could, so the physical form is the logical one.
         LogicalPlan::Grant(p) => PhysicalPlan::Grant(p),

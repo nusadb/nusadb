@@ -319,6 +319,8 @@ pub enum Statement {
     DropPolicy(DropPolicy),
     /// `ALTER POLICY name ON table [TO ...] [USING ...] [WITH CHECK ...]`. Custom-parsed.
     AlterPolicy(AlterPolicy),
+    /// `ALTER POLICY name ON table RENAME TO new_name`. Custom-parsed.
+    RenamePolicy(RenamePolicy),
     /// `GRANT privileges ON objects TO grantees [WITH GRANT OPTION]`.
     Grant(Grant),
     /// `REVOKE [GRANT OPTION FOR] privileges ON objects FROM grantees [CASCADE | RESTRICT]`.

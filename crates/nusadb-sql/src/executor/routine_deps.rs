@@ -1025,6 +1025,24 @@ pub(super) fn rename_trigger(
     })
 }
 
+/// The policy `old` on the table `table` of `schema` is renamed to `new`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_policy(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    move_rows(engine, txn, |d| {
+        (d.kind == Kind::Policy && d.schema == schema && d.relation == table && d.name == old)
+            .then(|| Dependent::on(Kind::Policy, schema, table, new))
+    })
+}
+
 /// The materialized view `old` is renamed to `new`.
 ///
 /// # Errors
@@ -1376,6 +1394,10 @@ pub(super) fn touched_by(
         PhysicalPlan::DropTable(p) => vec![table(&p.schema, &p.table)],
         PhysicalPlan::CreatePolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
         PhysicalPlan::DropPolicy(p) => vec![one(Kind::Policy, &p.schema, &p.table, &p.name)],
+        PhysicalPlan::RenamePolicy(p) => vec![
+            one(Kind::Policy, &p.schema, &p.table, &p.name),
+            one(Kind::Policy, &p.schema, &p.table, &p.new_name),
+        ],
         PhysicalPlan::DropTrigger(p) => vec![one(Kind::Trigger, &p.schema, &p.table, &p.name)],
         PhysicalPlan::AlterTrigger(p) => vec![
             one(Kind::Trigger, &p.schema, &p.table, &p.name),
