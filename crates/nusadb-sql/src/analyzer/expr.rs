@@ -2071,6 +2071,7 @@ pub(super) fn analyze_scalar_function(
         F::CurrentUser | F::SessionUser | F::Version | F::CurrentDatabase | F::CurrentSchema => {
             ScalarSig::Fixed(&[], &[], Text)
         },
+        F::BackendPid => ScalarSig::Fixed(&[], &[], ColumnType::BigInt),
         // PI() → FLOAT (niladic constant); RANDOM() → FLOAT (niladic, volatile).
         F::Pi | F::Random => ScalarSig::Fixed(&[], &[], ColumnType::Float),
         // SETSEED(x: FLOAT) → BOOL.

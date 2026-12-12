@@ -947,6 +947,10 @@ pub enum ScalarFunc {
     /// `CURRENT_SCHEMA()` — the name of the current schema (namespace) as `TEXT`. Niladic;
     /// read from the session, stable for every row of one statement.
     CurrentSchema,
+    /// `NUSADB_BACKEND_PID()`: the process id of the session's connection as `BIGINT`, the one
+    /// its cancel key carries and `nusadb_sessions.pid` lists; `NULL` with no connection behind
+    /// the session. Niladic; stable for every row of one statement.
+    BackendPid,
     /// `JSON_TYPEOF(json)` / `JSONB_TYPEOF(json)` — the JSON type name as `TEXT`
     /// (`null`/`boolean`/`number`/`string`/`array`/`object`).
     JsonTypeof,
@@ -1321,6 +1325,7 @@ impl ScalarFunc {
             Self::NusadbTypeof => "nusadb_typeof",
             Self::CurrentDatabase => "current_database",
             Self::CurrentSchema => "current_schema",
+            Self::BackendPid => "nusadb_backend_pid",
             Self::JsonTypeof => "json_typeof",
             Self::JsonArrayLength => "json_array_length",
             Self::ToJson => "to_json",

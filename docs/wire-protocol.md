@@ -270,7 +270,8 @@ Immediately after `AuthOk` the server sends, in order:
 
 1. `BackendKeyData` (type `K`): `[ pid : u32 ][ secret : u32 ]` — this connection's
    cancellation key. The client SHOULD store it to later cancel an in-flight statement (§13). The
-   `secret` is a CSPRNG value.
+   `secret` is a CSPRNG value. The `pid` is also what SQL calls the session's process id:
+   `nusadb_backend_pid()` returns it and the `nusadb_sessions` view lists the session under it.
 2. `ReadyForQuery` (type `Z`): `[ status : u8 ]` — the server is now idle and ready. The status
    byte is the transaction state (§8.1).
 

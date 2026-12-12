@@ -4978,7 +4978,7 @@ fn catalog_reads(engine: &MockEngine, catalog_table: &str, user: &str, sql: &str
         TxnId(1),
         user,
         crate::search_path_schemas(None),
-        None,
+        &HashMap::new(),
     );
     analyze(parse(sql).unwrap(), &catalog).unwrap();
     engine.scans_of(catalog_table) - before
@@ -5405,7 +5405,7 @@ fn a_revoke_reaches_the_next_statement_of_the_transaction() {
         TxnId(1),
         "restricted",
         crate::search_path_schemas(None),
-        None,
+        &HashMap::new(),
     );
     let refused = analyze(parse(allowed).unwrap(), &catalog).unwrap_err();
     assert!(matches!(refused, Error::PermissionDenied(_)), "{refused:?}");

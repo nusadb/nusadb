@@ -685,6 +685,7 @@ The endpoint is unauthenticated, so bind it to a private address.
 | `nusadb_connections_active` | gauge | connections currently open |
 | `nusadb_queries_total` | counter | statements executed, over the simple and the extended protocol: each statement of a query string, `LISTEN`, `NOTIFY` and `COPY` included, and an extended-protocol statement once however many `Execute` messages fetch its rows |
 | `nusadb_query_errors_total` | counter | those of them that returned an error, one refused when its portal is described included |
+| `nusadb_start_time_seconds` | gauge | when the server process started, in seconds since the Unix epoch, to the millisecond |
 | `nusadb_database_stopped{database="..."}` | gauge | `1` once that database has stopped after a storage error, `0` while it serves; listed for each database opened since start |
 | `nusadb_backup_last_success_timestamp_seconds` | gauge | when the last scheduled backup completed (`0` before the first) |
 | `nusadb_backup_last_duration_seconds` | gauge | how long the last completed backup took |
@@ -692,7 +693,8 @@ The endpoint is unauthenticated, so bind it to a private address.
 | `nusadb_archive_prune_failures_total` | counter | archive prunes that failed |
 
 With scheduled backups on, alert when `time() - nusadb_backup_last_success_timestamp_seconds`
-exceeds about twice `--backup-interval`. Alert on `nusadb_database_stopped == 1`: a stopped database refuses every statement until the
+exceeds about twice `--backup-interval`. `time() - nusadb_start_time_seconds` is the server's
+uptime, and a change of `nusadb_start_time_seconds` is a restart. Alert on `nusadb_database_stopped == 1`: a stopped database refuses every statement until the
 server restarts (see "When a storage error interrupts a change" under
 [Checkpoints, backup and restore](#checkpoints-backup-and-restore)).
 The rest is enough to see whether the server is up and busy, and not enough for latency analysis:
@@ -719,7 +721,12 @@ running ones end, checkpoints, and resumes. Clients see a short wait on their ne
 autocommit statement, never an error. A transaction held open longer than the pause budget, such
 as an idle client inside `BEGIN`, defeats the pause: the worker logs a warning with the active
 count, doubles the number of busy checks it waits before pausing again (up to about sixteen
-minutes between attempts), and the log keeps growing until that transaction ends. The pause is
+minutes between attempts), and the log keeps growing until that transaction ends. A superuser
+finds the sessions holding a transaction open the longest with
+`SELECT pid, user_name, database, client_addr, xact_start, state, query FROM nusadb_sessions
+WHERE xact_start IS NOT NULL ORDER BY xact_start`: `client_addr` and `query` point at the client
+to fix. Ending that client's connection rolls its transaction back, and `--idle-timeout` closes
+any connection that waits on its client longer than that, inside a transaction block too. The pause is
 capped at 60 seconds. A prepared transaction (two-phase commit, see
 [transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
 on its coordinator indefinitely, so the checkpoint carries it into the new image instead of

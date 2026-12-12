@@ -1637,6 +1637,7 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         // `current_catalog` is the SQL-standard spelling of the current database name.
         "current_database" | "current_catalog" => F::CurrentDatabase,
         "current_schema" => F::CurrentSchema,
+        "nusadb_backend_pid" => F::BackendPid,
         // JSON inspection + construction scalars.
         "json_typeof" | "jsonb_typeof" => F::JsonTypeof,
         "json_array_length" | "jsonb_array_length" => F::JsonArrayLength,

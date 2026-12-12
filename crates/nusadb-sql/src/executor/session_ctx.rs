@@ -295,6 +295,18 @@ pub(super) fn session_user() -> String {
         .unwrap_or_else(current_user)
 }
 
+/// The process id of the connection the pinned statement runs for, as the wire stamped it; `None`
+/// for an execution path with no connection of its own.
+pub(super) fn connection_pid() -> Option<u32> {
+    SESSION_CONTEXT.with(|cell| {
+        cell.borrow().as_ref().and_then(|ctx| {
+            ctx.settings
+                .get(crate::CONNECTION_PID_SETTING)
+                .and_then(|pid| pid.parse().ok())
+        })
+    })
+}
+
 /// The pinned current database, or [`DEFAULT_DATABASE`] if nothing has been pinned.
 pub(super) fn current_database() -> String {
     SESSION_CONTEXT.with(|cell| {

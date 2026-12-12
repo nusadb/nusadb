@@ -152,6 +152,7 @@ async fn reserved_settings_cannot_be_shown_or_read() {
         nusadb_sql::TRANSACTION_START_SETTING,
         nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING,
         nusadb_sql::CONNECTION_DATABASE_SETTING,
+        nusadb_sql::CONNECTION_PID_SETTING,
     ] {
         let show = format!("SHOW \"{key}\"");
         let simple = q(&mut c, &show).await;

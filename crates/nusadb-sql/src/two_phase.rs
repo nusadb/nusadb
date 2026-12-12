@@ -201,52 +201,65 @@ fn view_select(rows: &[PreparedTransaction]) -> Result<ast::Select, Error> {
 /// # Errors
 /// A catalog failure listing the prepared transactions.
 pub(crate) fn rewrite_view(stmt: &mut ast::Statement, catalog: &dyn Catalog) -> Result<(), Error> {
+    let mut rows = None;
+    replace_live_view(stmt, PREPARED_XACTS_VIEW, &mut || {
+        if rows.is_none() {
+            rows = Some(visible_rows(catalog)?);
+        }
+        view_select(rows.as_deref().unwrap_or_default())
+    })
+}
+
+/// Replace every `FROM` use of the unqualified table `view` in `stmt` (the query's own `FROM` and
+/// joins, and the derived tables inside them) with the query `build` makes, keeping the alias the
+/// query gave that use. `build` is called once per use; a statement that names no such table is
+/// left alone and `build` is not called.
+///
+/// # Errors
+/// What `build` returns.
+pub(crate) fn replace_live_view(
+    stmt: &mut ast::Statement,
+    view: &str,
+    build: &mut dyn FnMut() -> Result<ast::Select, Error>,
+) -> Result<(), Error> {
     let ast::Statement::Select(select) = stmt else {
         return Ok(());
     };
-    let mut rows = None;
-    rewrite_select(select, catalog, &mut rows)
+    rewrite_select(select, view, build)
 }
 
 fn rewrite_select(
     select: &mut ast::Select,
-    catalog: &dyn Catalog,
-    rows: &mut Option<Vec<PreparedTransaction>>,
+    view: &str,
+    build: &mut dyn FnMut() -> Result<ast::Select, Error>,
 ) -> Result<(), Error> {
     let Some(from) = select.from.as_mut() else {
         return Ok(());
     };
-    rewrite_table(&mut from.base, catalog, rows)?;
+    rewrite_table(&mut from.base, view, build)?;
     for join in &mut from.joins {
-        rewrite_table(&mut join.table, catalog, rows)?;
+        rewrite_table(&mut join.table, view, build)?;
     }
     Ok(())
 }
 
 fn rewrite_table(
     table: &mut ast::TableRef,
-    catalog: &dyn Catalog,
-    rows: &mut Option<Vec<PreparedTransaction>>,
+    view: &str,
+    build: &mut dyn FnMut() -> Result<ast::Select, Error>,
 ) -> Result<(), Error> {
     if let Some(sub) = table.subquery.as_mut() {
-        return rewrite_select(sub, catalog, rows);
+        return rewrite_select(sub, view, build);
     }
-    let named = table.subquery.is_none()
-        && table.values.is_none()
+    let named = table.values.is_none()
         && table.set_op.is_none()
         && table.schema.is_none()
-        && table.name.eq_ignore_ascii_case(PREPARED_XACTS_VIEW);
+        && table.name.eq_ignore_ascii_case(view);
     if !named {
         return Ok(());
     }
-    if rows.is_none() {
-        *rows = Some(visible_rows(catalog)?);
-    }
-    let select = view_select(rows.as_deref().unwrap_or_default())?;
-    let alias = table
-        .alias
-        .clone()
-        .unwrap_or_else(|| PREPARED_XACTS_VIEW.to_owned());
+    let select = build()?;
+    let alias = table.alias.clone().unwrap_or_else(|| view.to_owned());
     table.name.clone_from(&alias);
     table.alias = Some(alias);
     table.subquery = Some(Box::new(select));

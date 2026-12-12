@@ -1140,6 +1140,8 @@ fn encryption_setup(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // What `nusadb_start_time_seconds` reports: the moment the process started.
+    let started = std::time::SystemTime::now();
     limit_system_allocator_arenas();
     let args = Args::parse();
     // Every thread that runs statements has the statement stack: the runtime's workers (statements
@@ -1151,11 +1153,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .thread_stack_size(nusadb_sql::stack::statement_stack_size())
         .build()?
-        .block_on(serve_from_args(args))
+        .block_on(serve_from_args(args, started))
 }
 
 /// Run the server [`main`] parsed `args` for, on the runtime it built.
-async fn serve_from_args(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve_from_args(
+    args: Args,
+    started: std::time::SystemTime,
+) -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -1232,7 +1237,7 @@ async fn serve_from_args(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
-    let metrics = Arc::new(Metrics::new());
+    let metrics = Arc::new(Metrics::started_at(started));
     let auth = build_auth(&args.auth_users)?;
     if auth.is_none() {
         // Trust-on-startup accepts any connecting user without a password. Fine for local/dev/test,

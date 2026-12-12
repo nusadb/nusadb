@@ -418,6 +418,13 @@ pub trait Catalog {
         Ok(Vec::new())
     }
 
+    /// The server's sessions this session may list, for the `nusadb_sessions` view (see
+    /// [`crate::sessions`]). The default, for a catalog with no connection behind it, is none; the
+    /// production adapters read the server's session registry.
+    fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
+        Ok(Vec::new())
+    }
+
     /// The catalog to analyze a stored definition under: the text of a view, a policy or another
     /// object the catalog holds, as opposed to the text of the statement being analyzed.
     ///
@@ -973,6 +980,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
     let mut stmt = stmt;
     // The prepared-transaction view is the engine's live state, read into the query here.
     crate::two_phase::rewrite_view(&mut stmt, catalog)?;
+    // So is the session view, read from the server's session registry.
+    crate::sessions::rewrite_view(&mut stmt, catalog)?;
     match stmt {
         ast::Statement::CreateTable(ct) => {
             analyze_create_table(ct, catalog).map(LogicalPlan::CreateTable)
@@ -2343,7 +2352,8 @@ pub(crate) const fn scalar_func_volatility(func: ast::ScalarFunc, arity: usize) 
         | F::CurrentSetting
         | F::Version
         | F::CurrentDatabase
-        | F::CurrentSchema => Volatility::Stable,
+        | F::CurrentSchema
+        | F::BackendPid => Volatility::Stable,
         // `AGE(value)` measures from the current date; `AGE(end, start)` reads only its arguments.
         F::Age if arity == 1 => Volatility::Stable,
         _ => Volatility::Immutable,

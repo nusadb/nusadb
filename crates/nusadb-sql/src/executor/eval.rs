@@ -1126,6 +1126,12 @@ fn eval_scalar_function(
         F::CurrentDatabase => {
             return Ok(Text(super::session_ctx::current_database()));
         },
+        F::BackendPid => {
+            return Ok(super::session_ctx::connection_pid()
+                .map_or(crate::ast::Value::Null, |pid| {
+                    crate::ast::Value::Int(i64::from(pid))
+                }));
+        },
         F::CurrentSchema => {
             return Ok(
                 super::temp_schemas::current_schema_pinned().map_or(crate::ast::Value::Null, Text)

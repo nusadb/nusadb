@@ -42,6 +42,7 @@ pub mod planner;
 pub mod range;
 pub mod rbac;
 pub mod retry;
+pub mod sessions;
 pub(crate) mod sqlstate;
 pub mod stack;
 pub mod temporal;
@@ -163,6 +164,14 @@ pub const CONNECTION_DATABASE_SETTING: &str = "\u{0}conn_database";
 /// `ALTER ... OWNER TO SESSION_USER` names. Like every [reserved setting](is_reserved_setting), a
 /// client can neither `SET` nor read it.
 pub const CONNECTION_SESSION_USER_SETTING: &str = "\u{0}conn_session_user";
+
+/// The reserved settings-snapshot key the wire stamps with the connection's process id, the one
+/// its cancel key carries.
+///
+/// `nusadb_backend_pid()` reads it, and the `nusadb_sessions` view finds the connection's own
+/// server and database through it (see [`sessions`]). Like every [reserved
+/// setting](is_reserved_setting), a client can neither `SET` nor read it.
+pub const CONNECTION_PID_SETTING: &str = "\u{0}conn_pid";
 
 /// The prefix of the schema names kept for the system.
 ///

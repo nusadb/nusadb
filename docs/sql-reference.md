@@ -3256,6 +3256,7 @@ SELECT * FROM information_schema.nusadb_matviews;     -- materialized views and 
 
 SELECT * FROM nusadb_databases;       -- every database in this server, with its owner
 SELECT * FROM nusadb_prepared_xacts;  -- prepared transactions (transaction, gid, prepared, owner, database)
+SELECT * FROM nusadb_sessions;        -- the server's sessions and what each runs
 SELECT * FROM nusadb_triggers;        -- likewise nusadb_roles, nusadb_policies, nusadb_procedures,
                                       -- nusadb_functions, nusadb_matviews, nusadb_rls,
                                       -- nusadb_role_members, nusadb_dependencies
@@ -3420,6 +3421,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_table_stats` | `schema`, `table`, `estimated_rows`, `analyzed_rows`, `size_bytes`, `changes_since_analyze` (BIGINT each) |
 | `nusadb_databases` | `name`, `owner` (NULL when none is recorded) |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
+| `nusadb_sessions` | `pid` (BIGINT), `user_name`, `database`, `client_addr`, `backend_start`, `xact_start`, `query_start` (TIMESTAMPTZ each), `state`, `query` |
 
 `nusadb_indexes` lists every index of every table, materialized view and vector column: its
 `method` (`btree`, `hash`, `brin`, `gin`, `gist`, `spgist` as declared, or `hnsw`), the
@@ -3513,10 +3515,28 @@ else false. The `nusadb_` prefix is reserved for any other role in the names of 
 views, sequences and indexes too, including the index of a primary key, unique or exclusion
 constraint: creating one so named is refused with `42501`. A sequence name that is already taken
 answers as any other taken name does (`42P07`, or a notice and nothing done with `IF NOT EXISTS`),
-once the role may create in the schema. Two are views every role may read: `nusadb_databases`, and
+once the role may create in the schema. Three are views every role may read: `nusadb_databases`;
 `nusadb_prepared_xacts`, which shows a superuser every prepared transaction of the database and
-any other role its own. A catalog that has never been written to may not exist yet, in which case
-selecting from it reports `42P01`.
+any other role its own; and `nusadb_sessions`, described below. A catalog that has never been
+written to may not exist yet, in which case selecting from it reports `42P01`.
+
+`nusadb_sessions` lists the server's sessions as they stand when the statement reading it starts.
+A superuser sees every session of the server, in every database. Any other role sees the sessions
+of its own database whose role is itself or a role whose privileges it inherits; it does not see a
+superuser's session, nor the sessions of a role it is a member of without inheriting. A session's
+role, in `user_name`, is the role it logged in as, which `SET ROLE` does not change; the role
+reading the view is the one its statement acts as, so after `SET ROLE` it sees what that role
+sees. `pid` is the session's process id, the one its cancel key carries and `nusadb_backend_pid()`
+returns. `client_addr` is the client's address and port (`NULL` for a session that did not come
+over the network), `backend_start` when the session connected, `query_start` when its last
+statement started and `query` that statement's text, cut to its first 1024 bytes. `state` is
+`active` while a statement runs, `idle` between statements, `idle in transaction` inside a
+transaction block and `idle in transaction (aborted)` inside one that failed. `xact_start` is when
+the session's open transaction began (its `BEGIN`, or the running statement's start in
+autocommit) and `NULL` when it has none, so the sessions holding a transaction open the longest
+come first in `ORDER BY xact_start`. The view is read where a query names it in its `FROM` list, a
+join or a derived table there; named elsewhere (a subquery in `WHERE`, a `WITH` query, a view's
+definition) it is refused, `42501` for a role that is not a superuser.
 
 In `nusadb-cli`, `\dt` runs `SHOW TABLES`, `\d name` runs `SHOW COLUMNS FROM name`, and `\l` lists
 databases.
@@ -3606,7 +3626,7 @@ Every built-in function belongs to one of three classes, which decide where it m
 - **Stable**: fixed within a statement or transaction but not across them or across sessions: the
   transaction clock (`now()`, `current_timestamp`, `current_date`, `current_time`, `localtimestamp`, `localtime`,
   `statement_timestamp()`), `age(value)`, `current_user`, `session_user`, `current_setting`,
-  `current_database`, `current_schema`, `version()`.
+  `current_database`, `current_schema`, `version()`, `nusadb_backend_pid()`.
 - **Volatile**: may change on every call: `clock_timestamp()`, `random()`, `setseed()`,
   `gen_random_uuid()` and `uuid_generate_v4()`, `uuidv7()`, `nextval`, `currval`, `setval`, and the
   advisory-lock functions.
@@ -3716,7 +3736,9 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 ### System
 
 `version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
-`current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`. `current_user`,
+`current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`,
+`nusadb_backend_pid()`. `nusadb_backend_pid()` is the process id of the session's connection, a
+`BIGINT`: the `pid` it is listed under in `nusadb_sessions`. `current_user`,
 `current_role` and `user` name the role the statement acts as, which `SET ROLE` changes;
 `session_user` names the role the session logged in as, which it does not. Written without
 parentheses these are keywords only when bare: a column of the same name is read when it is

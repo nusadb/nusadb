@@ -3733,6 +3733,9 @@ impl Catalog for CteCatalog<'_> {
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.inner.prepared_transactions()
     }
+    fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
+        self.inner.sessions()
+    }
 
     // The security context is the inner catalog's, with one exception: the synthetic table is the
     // term's own working set, which the statement computed itself. Reading it takes no grant, and

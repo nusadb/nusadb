@@ -545,6 +545,12 @@ impl Catalog for RecordingCatalog<'_> {
         self.saw_unversioned_dep.set(true);
         self.inner.prepared_transactions()
     }
+    fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
+        // The sessions are read into the plan as they stand now: never cached, like the
+        // prepared-transaction view.
+        self.saw_unversioned_dep.set(true);
+        self.inner.sessions()
+    }
     fn lookup_policies(&self, schema: &str, name: &str) -> Result<Vec<PolicyDef>, Error> {
         self.inner.lookup_policies(schema, name)
     }

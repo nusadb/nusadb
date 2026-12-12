@@ -312,7 +312,7 @@ where
             _ => None,
         };
 
-        let (socket, _peer) = tokio::select! {
+        let (socket, peer) = tokio::select! {
             // Prefer shutdown over accepting a fresh connection when both are ready.
             biased;
             () = &mut shutdown => break,
@@ -370,6 +370,7 @@ where
                 Some(cfg) => {
                     serve_tls(
                         socket,
+                        peer,
                         cfg,
                         cluster,
                         idle,
@@ -385,6 +386,7 @@ where
                 None => {
                     serve_connection(
                         socket,
+                        Some(peer),
                         cluster,
                         idle,
                         Some(rx),
@@ -510,6 +512,7 @@ async fn reject_connection(
 )]
 async fn serve_tls(
     socket: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     cluster: Arc<dyn DatabaseCluster>,
     idle: Option<Duration>,
@@ -539,6 +542,7 @@ async fn serve_tls(
     };
     serve_connection(
         stream,
+        Some(peer),
         cluster,
         idle,
         Some(shutdown),
@@ -647,6 +651,7 @@ where
     // A bare engine is single-database mode: wrap it so every requested database resolves to it.
     serve_connection(
         stream,
+        None,
         Arc::new(crate::cluster::SingleDatabase::new(engine)),
         idle_timeout,
         shutdown,
@@ -675,6 +680,7 @@ where
 )]
 async fn serve_connection<S>(
     stream: S,
+    peer: Option<std::net::SocketAddr>,
     cluster: Arc<dyn DatabaseCluster>,
     idle_timeout: Option<Duration>,
     mut shutdown: Option<watch::Receiver<bool>>,
@@ -802,6 +808,15 @@ where
     // checked by the executor; the registration deregisters on drop at connection end.
     let cancel_token: nusadb_sql::cancel::CancelToken = Arc::new(AtomicBool::new(false));
     let (key, _registration) = cancel::register(Arc::clone(&cancel_token));
+    // List the session in the server's session registry (`nusadb_sessions`) until it ends. Every
+    // connection of one server shares its cluster, so the cluster's address names the server.
+    let session = nusadb_sql::sessions::register(nusadb_sql::sessions::SessionStart {
+        pid: key.pid,
+        server: Arc::as_ptr(&cluster).cast::<()>().addr(),
+        user: user.clone(),
+        database: database.clone(),
+        client_addr: peer.map(|addr| addr.to_string()),
+    });
     conn.write_frame(
         &BackendMessage::BackendKeyData {
             pid: key.pid,
@@ -865,6 +880,11 @@ where
             nusadb_sql::CONNECTION_SESSION_USER_SETTING.to_owned(),
             user.clone(),
         );
+        // The connection's process id, for `nusadb_backend_pid()` and `nusadb_sessions`.
+        store.insert(
+            nusadb_sql::CONNECTION_PID_SETTING.to_owned(),
+            key.pid.to_string(),
+        );
         if column_meta {
             store.insert(COLUMN_META_SETTING.to_owned(), String::new());
         }
@@ -919,7 +939,14 @@ where
     // mid-extended-query-pipeline. While idle the `select!` delivers a queued notification (then loops
     // back, still idle); otherwise it reads the next client frame.
     let mut idle = true;
+    // Whether the session registry already shows the connection waiting at this boundary.
+    let mut listed_waiting = true;
     loop {
+        if idle && !listed_waiting {
+            let (state, block_start) = waiting_state(*txn_state);
+            session.waiting(state, block_start);
+            listed_waiting = true;
+        }
         let frame = tokio::select! {
             maybe_notif = notif_rx.recv(), if idle => {
                 match maybe_notif {
@@ -946,6 +973,8 @@ where
         idle = false;
         match FrontendMessage::decode(&frame).map_err(io::Error::other)? {
             FrontendMessage::Query { sql } => {
+                session.statement_started(&sql, block_start(*txn_state));
+                listed_waiting = false;
                 failed = false; // a simple query abandons any half-built extended pipeline
                 // A simple query runs in the unnamed portal, so the client's unnamed portal is gone.
                 portals.portals.remove("");
@@ -1271,6 +1300,14 @@ where
                 if failed {
                     continue;
                 }
+                let described = match target {
+                    DescribeTarget::Statement => statements.get(&name).map(|(sql, _)| sql),
+                    DescribeTarget::Portal => portals.portals.get(&name).map(|p| &p.sql),
+                };
+                if let Some(sql) = described {
+                    session.statement_started(sql, block_start(*txn_state));
+                    listed_waiting = false;
+                }
                 match target {
                     DescribeTarget::Statement => {
                         if let Some((sql, declared)) = statements.get(&name) {
@@ -1407,6 +1444,10 @@ where
             FrontendMessage::Execute { portal, max_rows } => {
                 if failed {
                     continue;
+                }
+                if let Some(p) = portals.portals.get(&portal) {
+                    session.statement_started(&p.sql, block_start(*txn_state));
+                    listed_waiting = false;
                 }
                 // A fresh fetch-all `Execute` (`max_rows == 0`) over a text-format portal
                 // streams its rows straight to the socket instead of
@@ -4486,6 +4527,25 @@ impl TxnState {
     }
 }
 
+/// The start of the transaction block `state` holds open, if any, for the session registry.
+const fn block_start(state: TxnState) -> Option<i64> {
+    match state.open_block() {
+        Some((_, started)) => Some(started),
+        None => None,
+    }
+}
+
+/// How the session registry lists a connection waiting for its client in `state`, with the start
+/// of the block it holds open.
+const fn waiting_state(state: TxnState) -> (nusadb_sql::sessions::SessionState, Option<i64>) {
+    use nusadb_sql::sessions::SessionState;
+    match state {
+        TxnState::Auto => (SessionState::Idle, None),
+        TxnState::Active { started, .. } => (SessionState::IdleInTransaction, Some(started)),
+        TxnState::Failed { started, .. } => (SessionState::IdleInFailedTransaction, Some(started)),
+    }
+}
+
 /// Stamp the connection's transaction state into a GUC snapshot.
 ///
 /// The **effective** isolation: inside a transaction block, the level the engine transaction was
@@ -6945,6 +7005,9 @@ struct EngineCatalog<'a> {
     /// plan-time constant evaluation pins THIS connection's zone (the thread-local session
     /// context may hold another connection's on a reused pool thread).
     timezone: Option<String>,
+    /// The connection's process id, read from the reserved settings key the wire stamps: the
+    /// `nusadb_sessions` view finds the connection's server and database through it.
+    pid: Option<u32>,
     /// The resolved session (effective roles + superuser flag), computed once and reused for every
     /// privilege question this statement asks. A fresh `EngineCatalog` is built per statement over a
     /// fixed transaction snapshot, so the cache is exactly statement-scoped and never outlives the
@@ -6970,6 +7033,9 @@ impl<'a> EngineCatalog<'a> {
             .get(nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING)
             .cloned();
         let timezone = settings.get("timezone").cloned();
+        let pid = settings
+            .get(nusadb_sql::CONNECTION_PID_SETTING)
+            .and_then(|pid| pid.parse().ok());
         // A catalog is built once per statement, before it is analyzed: mark the start of the
         // statement so the engine can tell this statement's table resolutions from the previous
         // statement's (the snapshot is refreshed again when the statement runs). A failure only
@@ -6983,6 +7049,7 @@ impl<'a> EngineCatalog<'a> {
             search_path,
             temp_schema,
             timezone,
+            pid,
             resolved: std::cell::RefCell::new(None),
         }
     }
@@ -7340,6 +7407,13 @@ impl Catalog for EngineCatalog<'_> {
         &self,
     ) -> Result<Vec<nusadb_core::PreparedTransaction>, nusadb_sql::Error> {
         self.engine.list_prepared().map_err(Into::into)
+    }
+
+    fn sessions(&self) -> Result<Vec<nusadb_sql::sessions::SessionRow>, nusadb_sql::Error> {
+        Ok(nusadb_sql::sessions::visible_rows(
+            self.pid,
+            &self.resolved()?,
+        ))
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, nusadb_sql::Error> {

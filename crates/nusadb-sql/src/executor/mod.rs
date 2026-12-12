@@ -1294,7 +1294,7 @@ pub fn execute_in_txn_as_streaming_with_prepared(
                     settings.get("search_path").map(String::as_str),
                     user,
                 ),
-                settings.get("timezone").cloned(),
+                settings,
             );
             let logical = crate::analyze(bound, &catalog)?;
             let physical = crate::plan(logical);
@@ -2028,7 +2028,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 /// `ScalarUdf`, so a genuine volatile call is never missed; an incidental match (e.g. a quoted
 /// identifier) only skips caching, which is always safe. Keep in step with the analyzer's
 /// `is_volatile_scalar_func`.
-const VOLATILE_PLAN_MARKERS: [&str; 26] = [
+const VOLATILE_PLAN_MARKERS: [&str; 27] = [
     "ScalarUdf",
     // Sequence built-ins advance / read engine + session state per call, so a memoized result would
     // hand out a stale (or duplicate) value — never cache a plan that mentions one.
@@ -2058,6 +2058,7 @@ const VOLATILE_PLAN_MARKERS: [&str; 26] = [
     "Version",
     "CurrentDatabase",
     "CurrentSchema",
+    "BackendPid",
     // `AGE(ts)` (one-argument) is relative to the current date, so its result must not be cached
     // across days (the two-argument form is deterministic, but the plan rendering cannot distinguish
     // them by name; skipping the cache for both is safe). The CamelCase `Age` is case-sensitive, so a
@@ -2550,7 +2551,7 @@ impl<'engine> Session<'engine> {
             txn,
             &self.current_user,
             self.search_path(),
-            self.variables.get("timezone").cloned(),
+            &self.variables,
         );
         let logical = crate::analyze(stmt, &catalog)?;
         let physical = crate::plan(logical);
@@ -7189,6 +7190,15 @@ impl crate::Catalog for ExecCatalog<'_> {
         self.engine.list_prepared().map_err(Into::into)
     }
 
+    fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
+        // A nested body runs inside the statement that reached it, whose connection is pinned.
+        let session = statement_session(&self.session, self.engine, self.txn, &self.user)?;
+        Ok(crate::sessions::visible_rows(
+            session_ctx::connection_pid(),
+            session,
+        ))
+    }
+
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
         rls_table_enabled(self.engine, self.txn, schema, name)
     }
@@ -7305,25 +7315,32 @@ struct SessionCatalog<'a> {
     /// default would lag one statement behind a `SET TIME ZONE` (it is re-pinned only when the
     /// NEXT statement executes, after this analysis).
     timezone: Option<String>,
+    /// The process id of the connection the statement runs for, from the settings the wire stamps
+    /// ([`crate::CONNECTION_PID_SETTING`]); `None` for a session with no connection.
+    pid: Option<u32>,
     /// The role resolved for this statement's column checks.
     session: OnceCell<crate::rbac::ResolvedSession>,
 }
 
 impl<'a> SessionCatalog<'a> {
-    /// A catalog for one statement of `user`, analyzed under `txn`.
-    const fn new(
+    /// A catalog for one statement of `user`, analyzed under `txn`, for the session whose settings
+    /// are `settings`.
+    fn new(
         engine: &'a dyn StorageEngine,
         txn: TxnId,
         user: &'a str,
         search_path: Vec<String>,
-        timezone: Option<String>,
+        settings: &HashMap<String, String>,
     ) -> Self {
         Self {
             engine,
             txn,
             user,
             search_path,
-            timezone,
+            timezone: settings.get("timezone").cloned(),
+            pid: settings
+                .get(crate::CONNECTION_PID_SETTING)
+                .and_then(|pid| pid.parse().ok()),
             session: OnceCell::new(),
         }
     }
@@ -7547,6 +7564,11 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.engine.list_prepared().map_err(Into::into)
+    }
+
+    fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
+        let session = statement_session(&self.session, self.engine, self.txn, self.user)?;
+        Ok(crate::sessions::visible_rows(self.pid, session))
     }
 
     fn has_privilege(

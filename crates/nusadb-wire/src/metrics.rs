@@ -7,21 +7,53 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Server-wide counters (connections + queries). Cheap, lock-free, shared via `Arc`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
     connections_total: AtomicU64,
     connections_active: AtomicU64,
     queries_total: AtomicU64,
     query_errors_total: AtomicU64,
+    /// When the server started, in milliseconds since the Unix epoch.
+    start_time_millis: u64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Metrics {
-    /// A fresh zeroed metrics set.
+    /// A fresh zeroed metrics set for a server that starts now.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::started_at(SystemTime::now())
+    }
+
+    /// A fresh zeroed metrics set for a server that started at `start`.
+    #[must_use]
+    pub fn started_at(start: SystemTime) -> Self {
+        let start_time_millis = start
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        Self {
+            connections_total: AtomicU64::new(0),
+            connections_active: AtomicU64::new(0),
+            queries_total: AtomicU64::new(0),
+            query_errors_total: AtomicU64::new(0),
+            start_time_millis,
+        }
+    }
+
+    /// When the server started, in milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn start_time_millis(&self) -> u64 {
+        self.start_time_millis
     }
 
     /// Record an accepted connection (bumps the total and the active gauge).
@@ -102,6 +134,18 @@ impl Metrics {
             "Total statements that returned an error to the client.",
             self.query_errors_total(),
         );
+        let _ = writeln!(
+            out,
+            "# HELP nusadb_start_time_seconds When the server started, in seconds since the Unix \
+             epoch."
+        );
+        let _ = writeln!(out, "# TYPE nusadb_start_time_seconds gauge");
+        let _ = writeln!(
+            out,
+            "nusadb_start_time_seconds {}.{:03}",
+            self.start_time_millis / 1000,
+            self.start_time_millis % 1000
+        );
         out
     }
 }
@@ -138,6 +182,7 @@ mod tests {
         assert!(text.contains("nusadb_connections_active 1"));
         assert!(text.contains("nusadb_queries_total 1"));
         assert!(text.contains("nusadb_query_errors_total 1"));
+        assert!(text.contains("# TYPE nusadb_start_time_seconds gauge"));
         // Well-formed exposition: every line is a comment or `name value`.
         for line in text.lines() {
             assert!(
@@ -145,5 +190,16 @@ mod tests {
                 "malformed exposition line: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_start_time_is_reported_in_seconds_to_the_millisecond() {
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_550_000_042);
+        let m = Metrics::started_at(start);
+        assert_eq!(m.start_time_millis(), 1_765_550_000_042);
+        assert!(
+            m.render_prometheus()
+                .contains("\nnusadb_start_time_seconds 1765550000.042\n")
+        );
     }
 }

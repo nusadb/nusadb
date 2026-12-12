@@ -3127,7 +3127,7 @@ fn run_copy_query_to(
             settings.get("search_path").map(String::as_str),
             user,
         ),
-        settings.get("timezone").cloned(),
+        settings,
     );
     let logical = crate::analyze(ast::Statement::Select(query.clone()), &catalog)?;
     let physical = crate::plan(logical);
