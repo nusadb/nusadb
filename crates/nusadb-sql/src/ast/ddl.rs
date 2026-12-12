@@ -493,8 +493,8 @@ impl TriggerForEach {
     }
 }
 
-/// `CREATE [OR REPLACE] TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE}[ OR ...] ON table
-/// [FOR EACH {ROW|STATEMENT}] [WHEN (cond)] <triggered-statement>`.
+/// `CREATE [OR REPLACE] TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE}[ OR ...] ON
+/// [schema.]table [FOR EACH {ROW|STATEMENT}] [WHEN (cond)] <triggered-statement>`.
 ///
 /// The triggered action is stored verbatim as text and may reference the affected row through the
 /// `NEW.col` / `OLD.col` pseudo-columns, substituted with the row's values when the trigger fires.
@@ -512,6 +512,9 @@ pub struct CreateTrigger {
     pub timing: TriggerTiming,
     /// The events it fires on (one or more, joined by `OR`); never empty.
     pub events: Vec<TriggerEvent>,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the trigger is attached to.
     pub table: String,
     /// Per-row or per-statement granularity.
@@ -522,18 +525,21 @@ pub struct CreateTrigger {
     pub action: String,
 }
 
-/// `DROP TRIGGER [IF EXISTS] name ON table`.
+/// `DROP TRIGGER [IF EXISTS] name ON [schema.]table`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropTrigger {
     /// Trigger name.
     pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the trigger is attached to.
     pub table: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
 }
 
-/// `ALTER TRIGGER name ON table RENAME TO new_name` — rename a trigger in place.
+/// `ALTER TRIGGER name ON [schema.]table RENAME TO new_name`: rename a trigger in place.
 ///
 /// Renaming is the only `ALTER TRIGGER` form (matching the reference surface); enabling and
 /// disabling ride `ALTER TABLE ... {ENABLE|DISABLE} TRIGGER` instead
@@ -542,6 +548,9 @@ pub struct DropTrigger {
 pub struct AlterTrigger {
     /// Current trigger name.
     pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the trigger is attached to.
     pub table: String,
     /// The new trigger name.
@@ -724,8 +733,8 @@ impl PolicyCommand {
     }
 }
 
-/// `CREATE POLICY name ON table [AS { PERMISSIVE | RESTRICTIVE }] [FOR command] [TO role[, ...]]
-/// [USING (expr)] [WITH CHECK (expr)]` — a row-level-security policy.
+/// `CREATE POLICY name ON [schema.]table [AS { PERMISSIVE | RESTRICTIVE }] [FOR command]
+/// [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)]`, a row-level-security policy.
 ///
 /// `USING`/`WITH CHECK` expressions are captured as canonical SQL text and re-analyzed against the
 /// target table. A permissive policy *grants* access (the applicable permissive policies are
@@ -735,6 +744,9 @@ impl PolicyCommand {
 pub struct CreatePolicy {
     /// Policy name (unique per table).
     pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the policy governs.
     pub table: String,
     /// `true` for `AS PERMISSIVE` (the default when `AS` is omitted); `false` for `AS RESTRICTIVE`.
@@ -749,18 +761,21 @@ pub struct CreatePolicy {
     pub check: Option<String>,
 }
 
-/// `DROP POLICY [IF EXISTS] name ON table`.
+/// `DROP POLICY [IF EXISTS] name ON [schema.]table`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropPolicy {
     /// Policy name.
     pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the policy is attached to.
     pub table: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
 }
 
-/// `ALTER POLICY name ON table [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)]`.
+/// `ALTER POLICY name ON [schema.]table [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)]`.
 ///
 /// Each optional clause is `None` when omitted, meaning the existing policy keeps that part; a
 /// `Some` replaces it. The policy's kind (permissive/restrictive) and command cannot be changed by
@@ -769,6 +784,9 @@ pub struct DropPolicy {
 pub struct AlterPolicy {
     /// Policy name (must already exist on `table`).
     pub name: String,
+    /// The schema the statement names the table in, or `None` for an unqualified name, which
+    /// resolves through the session's temporary schema and then the `search_path`.
+    pub schema: Option<String>,
     /// The table the policy is attached to.
     pub table: String,
     /// New `TO role[, ...]` list, or `None` to keep the existing roles. An empty list is `PUBLIC`.

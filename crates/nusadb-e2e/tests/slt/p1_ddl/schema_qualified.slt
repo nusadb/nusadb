@@ -774,8 +774,9 @@ SELECT id FROM vw.in_vw_view ORDER BY id
 statement ok
 RESET search_path
 
-# A schema-qualified MATERIALIZED view is rejected loudly (a later increment), not silently public.
-statement error
+# A materialized view lives in the default schema: another qualifier is refused, never silently
+# placed in public.
+statement error live in the default schema
 CREATE MATERIALIZED VIEW vw.mv AS SELECT id FROM vw.t
 
 # A bare materialized view stays public-keyed even under a non-public search path, and is still

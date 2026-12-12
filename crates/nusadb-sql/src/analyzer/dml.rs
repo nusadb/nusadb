@@ -1614,7 +1614,13 @@ fn instead_of_view(
 ) -> Result<(TableSchema, SelectPlan), Error> {
     let body = super::select::resolve_view(key, catalog)?;
     let explicit = catalog.lookup_view_columns(key)?;
-    let schema = super::select::cte_schema(view_name, &explicit, &body)?;
+    let mut schema = super::select::cte_schema(view_name, &explicit, &body)?;
+    // The view's own schema, read from its key as the trigger gate reads it, so the firing looks
+    // up the triggers of this view and not those of a namesake in the default schema.
+    super::split_qualified(key)
+        .0
+        .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+        .clone_into(&mut schema.schema);
     Ok((schema, body))
 }
 

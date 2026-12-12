@@ -320,7 +320,7 @@ pub(super) fn convert_column_def(
     } else {
         match convert_data_type(&col.data_type) {
             Ok(ty) => (ty, None),
-            Err(e) => match deferred_udt_name(&col.data_type) {
+            Err(e) => match deferred_udt_name(&col.data_type)? {
                 Some(name) => (ColumnType::Text, Some(name)),
                 None => return Err(e),
             },
@@ -476,18 +476,23 @@ pub(super) fn convert_column_def(
 }
 
 /// The bare user-defined type name to defer to the executor when `convert_data_type` rejects a
-/// column type: a single-identifier `Custom` type with no modifiers (e.g. an `ENUM` name).
-/// `None` for anything else — a modifier'd or multi-part name is not a user-defined type reference,
-/// so the original "unsupported type" error stands.
-pub(super) fn deferred_udt_name(ty: &sql::DataType) -> Option<String> {
+/// column type: a `Custom` type with no modifiers named by a single identifier (e.g. an `ENUM`
+/// name) or by a `public.` one. `None` for anything else, so the original "unsupported type" error
+/// stands. A name in another schema is refused, since types live in the default schema only.
+pub(super) fn deferred_udt_name(ty: &sql::DataType) -> Result<Option<String>, Error> {
     let sql::DataType::Custom(name, modifiers) = ty else {
-        return None;
+        return Ok(None);
     };
-    let [part] = name.0.as_slice() else {
-        return None;
-    };
-    let ident = part.as_ident()?;
-    modifiers.is_empty().then(|| fold_ident(ident))
+    if !modifiers.is_empty() {
+        return Ok(None);
+    }
+    match name.0.as_slice() {
+        [part] => Ok(part.as_ident().map(fold_ident)),
+        [schema, part] if schema.as_ident().is_some() && part.as_ident().is_some() => {
+            super::default_schema_name(name, "a type").map(Some)
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Desugar a `VARCHAR(n)` / `CHAR(n)` length limit into a synthetic `CHECK (length("col") <= n)`.

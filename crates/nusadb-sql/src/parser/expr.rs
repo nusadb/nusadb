@@ -716,7 +716,7 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
                     target,
                     try_cast,
                 }),
-                Err(e) => match deferred_udt_name(&data_type) {
+                Err(e) => match deferred_udt_name(&data_type)? {
                     Some(type_name) => Ok(ast::Expr::CastNamed {
                         expr: Box::new(convert_expr(*expr)?),
                         type_name,

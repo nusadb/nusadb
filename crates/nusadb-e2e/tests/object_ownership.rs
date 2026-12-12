@@ -1420,6 +1420,11 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
         "CREATE INDEX ix ON app.t (x)",
         "GRANT SELECT ON app.audit TO owner",
         "GRANT SELECT ON TABLE app.t TO owner",
+        "CREATE POLICY p ON app.t USING (true)",
+        "CREATE TRIGGER tr BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION nothing()",
+        "CREATE TRIGGER tr INSTEAD OF INSERT ON app.audit FOR EACH ROW INSERT INTO sink VALUES ('x')",
+        "DROP TRIGGER tr ON app.t",
+        "DROP POLICY p ON app.t",
     ] {
         refused(&mut db.root, sql, "42P01").await;
     }
@@ -1427,8 +1432,6 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
         "GRANT USAGE ON SEQUENCE app.s TO owner",
         "CREATE TABLE app.typed (c app.e)",
         "CALL app.f()",
-        "CREATE POLICY p ON app.t USING (true)",
-        "CREATE TRIGGER tr BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION nothing()",
         "DROP SEQUENCE app.s",
         "ALTER SEQUENCE app.s RESTART",
         "COMMENT ON SEQUENCE app.s IS 'x'",

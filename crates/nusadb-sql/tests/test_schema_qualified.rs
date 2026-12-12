@@ -259,53 +259,95 @@ fn a_qualifier_that_cannot_mean_anything_is_refused_as_such() {
     );
 }
 
-/// A qualifier that the catalog could not honour is refused for that reason, not as unfinished
-/// plumbing.
-///
-/// Both catalogs now carry a schema column, so the original blocker — one row serving two
-/// same-named tables in different namespaces — is gone. What is not yet done is the statement side:
-/// nothing resolves the qualifier into a namespace to file the row under, and `CREATE POLICY` in
-/// particular still resolves its table through a lookup that reaches only the default one. So the
-/// refusal stands, and the message still names the catalog because that is where the remaining
-/// work is; it is no longer a hard limit, which is worth knowing before someone quotes it.
-///
-/// The generic message says a qualifier "does not resolve one yet", which reads as work in
-/// progress across the board. These statements have a specific reason, and it is still true.
+/// The table of a trigger or a policy statement takes a schema like any table reference: the
+/// qualifier is kept for the analyzer, which resolves the table in that schema only. `public.` is
+/// kept as `public` rather than dropped, so it names the default schema whatever the search path.
 #[test]
-fn a_qualifier_the_catalog_cannot_hold_says_so() {
-    for (sql, catalog) in [
-        ("CREATE POLICY p ON app.t USING (true)", "policy catalog"),
-        ("DROP POLICY p ON app.t", "policy catalog"),
-        ("ALTER POLICY p ON app.t TO alice", "policy catalog"),
+fn trigger_and_policy_statements_keep_the_table_schema() {
+    let schema_of = |sql: &str| -> (Option<String>, String) {
+        match parse(sql).unwrap_or_else(|e| panic!("`{sql}` should parse: {e}")) {
+            nusadb_sql::ast::Statement::CreateTrigger(s) => (s.schema, s.table),
+            nusadb_sql::ast::Statement::DropTrigger(s) => (s.schema, s.table),
+            nusadb_sql::ast::Statement::AlterTrigger(s) => (s.schema, s.table),
+            nusadb_sql::ast::Statement::CreatePolicy(s) => (s.schema, s.table),
+            nusadb_sql::ast::Statement::DropPolicy(s) => (s.schema, s.table),
+            nusadb_sql::ast::Statement::AlterPolicy(s) => (s.schema, s.table),
+            other => panic!("`{sql}` parsed as {other:?}"),
+        }
+    };
+    for (sql, schema) in [
+        ("CREATE POLICY p ON app.t USING (true)", Some("app")),
+        ("DROP POLICY p ON App.T", Some("app")),
+        ("ALTER POLICY p ON public.t TO alice", Some("public")),
         (
             "CREATE TRIGGER tg BEFORE INSERT ON app.t EXECUTE FUNCTION f()",
-            "trigger catalog",
+            Some("app"),
         ),
-        ("DROP TRIGGER tg ON app.t", "trigger catalog"),
-        ("ALTER TRIGGER tg ON app.t DISABLE", "trigger catalog"),
-        // `public.` is refused here too, where the old helper collapsed it to a bare name. That
-        // collapse is not harmless: the analyzer re-resolves the bare name through the search
-        // path, so under `SET search_path = app` an explicit `public.t` would have attached the
-        // policy to `app.t`. Pinned because it is a narrowing of what parsed before, and a
-        // narrowing nobody pinned is one nobody notices.
-        ("CREATE POLICY p ON public.t USING (true)", "policy catalog"),
-        ("DROP TRIGGER tg ON public.t", "trigger catalog"),
+        ("DROP TRIGGER IF EXISTS tg ON public.t", Some("public")),
+        ("ALTER TRIGGER tg ON \"App\".t RENAME TO tg2", Some("App")),
+        ("DROP POLICY p ON t", None),
+        ("CREATE TRIGGER tg AFTER DELETE ON t DELETE FROM log", None),
     ] {
-        let Err(Error::Unsupported(message)) = parse(sql) else {
-            panic!("expected `{sql}` to be refused while the catalog is unqualified");
-        };
-        assert!(
-            message.contains(catalog),
-            "`{sql}` should name the {catalog} as the blocker, got: {message}"
-        );
-        assert!(
-            !message.contains("does not resolve one yet"),
-            "`{sql}` still reports a catalog limit as unfinished plumbing: {message}"
-        );
-        // The same generated-continuation defect that has reached a user before.
-        assert!(
-            !message.contains("  "),
-            "`{sql}` carries a run of spaces in its message: {message}"
+        assert_eq!(
+            schema_of(sql),
+            (schema.map(str::to_owned), "t".to_owned()),
+            "{sql}"
         );
     }
+    // The only `ALTER TRIGGER` form is still `RENAME TO`, qualified or not.
+    assert!(parse("ALTER TRIGGER tg ON app.t DISABLE").is_err());
+    for sql in [
+        "CREATE POLICY p ON db.app.t USING (true)",
+        "DROP TRIGGER tg ON db.app.t",
+        "ALTER POLICY p ON db.app.t TO alice",
+    ] {
+        assert!(rejected(sql), "{sql}");
+    }
+}
+
+/// Types, domains and materialized views live in the default schema: `public.` names it, and any
+/// other schema is refused with a message that says where they live, whichever statement names one.
+#[test]
+fn a_type_outside_the_default_schema_is_refused_saying_where_types_live() {
+    for sql in [
+        "CREATE TYPE app.mood AS ENUM ('x')",
+        "CREATE TYPE app.pair AS (a INT)",
+        "CREATE TYPE pair AS (m app.mood)",
+        "DROP TYPE IF EXISTS app.mood",
+        "CREATE DOMAIN app.pos AS INT",
+        "DROP DOMAIN app.pos",
+        "CREATE TABLE t (m app.mood)",
+        "SELECT 'x'::app.mood",
+        "COMMENT ON TYPE app.mood IS 'x'",
+        "COMMENT ON DOMAIN app.pos IS 'x'",
+        "COMMENT ON MATERIALIZED VIEW app.mv IS 'x'",
+        "ALTER TYPE app.mood OWNER TO alice",
+        "ALTER DOMAIN app.pos OWNER TO alice",
+    ] {
+        let Err(Error::Unsupported(message)) = parse(sql) else {
+            panic!("expected `{sql}` to be refused as unsupported");
+        };
+        assert!(
+            message.contains("in schema \"app\"") && message.contains("live in the default schema"),
+            "`{sql}`: {message}"
+        );
+    }
+    for sql in [
+        "CREATE TYPE public.mood AS ENUM ('x')",
+        "CREATE TYPE public.pair AS (a INT, m public.mood)",
+        "DROP TYPE public.mood",
+        "CREATE DOMAIN public.pos AS INT",
+        "DROP DOMAIN IF EXISTS public.pos",
+        "CREATE TABLE t (m public.mood)",
+        "SELECT 'x'::public.mood",
+        "COMMENT ON TYPE public.mood IS 'x'",
+        "COMMENT ON MATERIALIZED VIEW public.mv IS 'x'",
+        "ALTER DOMAIN public.pos OWNER TO alice",
+    ] {
+        assert!(parse(sql).is_ok(), "`{sql}` should parse");
+    }
+    let Ok(nusadb_sql::ast::Statement::DropType(dropped)) = parse("DROP TYPE public.mood") else {
+        panic!("expected a DROP TYPE");
+    };
+    assert_eq!(dropped.name, "mood");
 }

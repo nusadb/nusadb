@@ -3713,10 +3713,7 @@ fn parse_create_policy(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::POLICY).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        POLICY_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     // `AS PERMISSIVE | AS RESTRICTIVE` (PERMISSIVE/RESTRICTIVE are not sqlparser keywords, so they
     // arrive as identifiers); the default when `AS` is omitted is PERMISSIVE.
@@ -3782,6 +3779,7 @@ fn parse_create_policy(sql: &str) -> Result<ast::Statement, Error> {
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::CreatePolicy(ast::CreatePolicy {
         name,
+        schema,
         table,
         permissive,
         command,
@@ -3808,13 +3806,11 @@ fn parse_drop_policy(sql: &str) -> Result<ast::Statement, Error> {
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        POLICY_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::DropPolicy(ast::DropPolicy {
         name,
+        schema,
         table,
         if_exists,
     }))
@@ -3838,10 +3834,7 @@ fn parse_alter_policy(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::POLICY).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        POLICY_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     if parser.parse_keyword(Keyword::RENAME) {
         return unsupported("ALTER POLICY ... RENAME TO is not yet supported");
@@ -3876,6 +3869,7 @@ fn parse_alter_policy(sql: &str) -> Result<ast::Statement, Error> {
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::AlterPolicy(ast::AlterPolicy {
         name,
+        schema,
         table,
         roles,
         using,
@@ -4242,7 +4236,7 @@ fn parse_create_type_enum(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
-    let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+    let name = default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
     parser.expect_keyword(Keyword::AS).map_err(syntax)?;
     parser.expect_keyword(Keyword::ENUM).map_err(syntax)?;
     parser.expect_token(&Token::LParen).map_err(syntax)?;
@@ -4290,8 +4284,8 @@ fn convert_create_composite(
         let type_sql = match ddl::convert_data_type(&attr.data_type) {
             Ok(_) => attr.data_type.to_string(),
             Err(Error::ObjectNotFound(msg)) => match &attr.data_type {
-                sql::DataType::Custom(n, args) if args.is_empty() && n.0.len() == 1 => {
-                    object_name(n)?
+                sql::DataType::Custom(n, args) if args.is_empty() && n.0.len() <= 2 => {
+                    default_schema_name(n, "a type")?
                 },
                 _ => return Err(Error::ObjectNotFound(msg)),
             },
@@ -4300,7 +4294,7 @@ fn convert_create_composite(
         fields.push((fold_ident(&attr.name), type_sql));
     }
     Ok(ast::Statement::CreateComposite(ast::CreateComposite {
-        name: object_name(name)?,
+        name: default_schema_name(name, "a type")?,
         fields,
     }))
 }
@@ -4319,7 +4313,7 @@ fn parse_drop_type(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+    let name = default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
     Ok(ast::Statement::DropType(ast::DropType { name, if_exists }))
 }
 
@@ -4349,7 +4343,10 @@ fn parse_create_domain(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
-    let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+    let name = default_schema_name(
+        &parser.parse_object_name(false).map_err(syntax)?,
+        "a domain",
+    )?;
     let _ = parser.parse_keyword(Keyword::AS); // `AS` is optional
     let base = parser.parse_data_type().map_err(syntax)?;
     // The base must be a built-in type — resolve it now so an unknown/unsupported one is a loud
@@ -4411,7 +4408,10 @@ fn parse_drop_domain(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+    let name = default_schema_name(
+        &parser.parse_object_name(false).map_err(syntax)?,
+        "a domain",
+    )?;
     Ok(ast::Statement::DropDomain(ast::DropDomain {
         name,
         if_exists,
@@ -4720,10 +4720,7 @@ fn parse_create_trigger(sql: &str) -> Result<ast::Statement, Error> {
     }
 
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        TRIGGER_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
 
     // `FOR EACH ROW | STATEMENT` is optional; it defaults to ROW (the form that binds NEW/OLD).
     let for_each = if parser.parse_keyword(Keyword::FOR) {
@@ -4753,6 +4750,7 @@ fn parse_create_trigger(sql: &str) -> Result<ast::Statement, Error> {
         or_replace,
         timing,
         events,
+        schema,
         table,
         for_each,
         when,
@@ -4828,13 +4826,11 @@ fn parse_drop_trigger(sql: &str) -> Result<ast::Statement, Error> {
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        TRIGGER_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::DropTrigger(ast::DropTrigger {
         name,
+        schema,
         table,
         if_exists,
     }))
@@ -4858,10 +4854,7 @@ fn parse_alter_trigger(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::TRIGGER).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
     parser.expect_keyword(Keyword::ON).map_err(syntax)?;
-    let table = unqualified_object_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        TRIGGER_TABLE_IS_UNQUALIFIED,
-    )?;
+    let (schema, table) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
     if !parser.parse_keywords(&[Keyword::RENAME, Keyword::TO]) {
         return unsupported(
             "ALTER TRIGGER supports only RENAME TO; use ALTER TABLE ... {ENABLE|DISABLE} TRIGGER \
@@ -4872,6 +4865,7 @@ fn parse_alter_trigger(sql: &str) -> Result<ast::Statement, Error> {
     expect_statement_end(&mut parser)?;
     Ok(ast::Statement::AlterTrigger(ast::AlterTrigger {
         name,
+        schema,
         table,
         new_name,
     }))
@@ -5487,7 +5481,9 @@ fn finish_alter_owner(
         | ast::OwnedKind::Sequence
         | ast::OwnedKind::Function
         | ast::OwnedKind::Procedure => table_ref_name(object)?,
-        _ => (None, object_name(object)?),
+        ast::OwnedKind::Type => (None, default_schema_name(object, "a type")?),
+        ast::OwnedKind::Domain => (None, default_schema_name(object, "a domain")?),
+        ast::OwnedKind::Schema => (None, object_name(object)?),
     };
     parser.expect_keyword(Keyword::TO).map_err(syntax)?;
     let new_owner = match parser.peek_token().token {
@@ -5833,7 +5829,10 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
     } else if parser.parse_keyword(Keyword::PROCEDURE) {
         ast::CommentTarget::Procedure(parse_routine_ref(parser)?)
     } else if parser.parse_keywords(&[Keyword::MATERIALIZED, Keyword::VIEW]) {
-        let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+        let name = default_schema_name(
+            &parser.parse_object_name(false).map_err(syntax)?,
+            "a materialized view",
+        )?;
         ast::CommentTarget::MaterializedView { name }
     } else if parser.parse_keyword(Keyword::VIEW) {
         let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
@@ -5845,10 +5844,14 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
         let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
         ast::CommentTarget::Sequence { schema, name }
     } else if parser.parse_keyword(Keyword::TYPE) {
-        let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+        let name =
+            default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
         ast::CommentTarget::Type { name }
     } else if parser.parse_keyword(Keyword::DOMAIN) {
-        let name = object_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+        let name = default_schema_name(
+            &parser.parse_object_name(false).map_err(syntax)?,
+            "a domain",
+        )?;
         ast::CommentTarget::Domain { name }
     } else {
         return unsupported(
@@ -7818,53 +7821,6 @@ fn guc_name(name: &sql::ObjectName) -> Result<String, Error> {
 ///
 /// The exception is the `information_schema` schema: `information_schema.tables` is accepted and
 /// joined with a `.`.
-/// Why a policy's table cannot carry a schema yet — see [`unqualified_object_name`].
-const POLICY_TABLE_IS_UNQUALIFIED: &str = concat!(
-    "the policy catalog stores its table by bare name, so one row would serve ",
-    "two same-named tables in different schemas"
-);
-
-/// Why a trigger's table cannot carry a schema yet — see [`unqualified_object_name`].
-const TRIGGER_TABLE_IS_UNQUALIFIED: &str = concat!(
-    "the trigger catalog stores its table by bare name, so one row would serve ",
-    "two same-named tables in different schemas"
-);
-
-/// Like [`object_name`], but refusing a qualifier with a stated reason.
-///
-/// The shared message says a qualifier "does not resolve one yet", which reads as plumbing nobody
-/// has finished. For these statements that is false in a way that matters: the catalog holding the
-/// object keys it by a bare name, so a qualifier could be parsed here and then never honoured —
-/// and for a policy or a trigger it would be worse than dropped, because two same-named tables in
-/// different schemas share one catalog row. Opening them needs a schema column in that catalog,
-/// not a wider parser.
-///
-/// **This refuses `public.` and `information_schema.` too, which [`object_name`] accepted**, and
-/// that is deliberate rather than a side effect of checking the part count.
-///
-/// `object_name` collapses `public.t` to the bare `t`, and the bare name is what reaches the
-/// catalog — so the explicit `public.` buys nothing: it writes the same row `t` writes, and that
-/// row governs or fires on every schema's `t`. On `CREATE TRIGGER` it is worse than nothing,
-/// because that one site resolves through `lookup_table_ref`, which consults the session temp
-/// schema and then the search path: under `SET search_path = app`, an explicit `public.t` attaches
-/// the trigger to `app.t`. The other five never take that path: `CREATE POLICY` and `ALTER POLICY`
-/// look up in the public namespace only, and `DROP POLICY`, `DROP TRIGGER` and `ALTER TRIGGER` do
-/// not resolve the table at all.
-///
-/// `information_schema.` is refused for a separate reason. `object_name` passed it through as the
-/// flat name `information_schema.tables`, but no catalog table has that name — those views are
-/// resolved from a name only on the `SELECT` path, never here. The three sites that resolve their
-/// table therefore ended in `TableNotFound`; the three that do not went through to the executor and
-/// answered `policy ... does not exist` or `TriggerNotFound` — or, under `IF EXISTS`, reported
-/// **success** for a statement naming a table that has never existed. Refusing here replaces four
-/// different misleading answers with one true one.
-fn unqualified_object_name(name: &sql::ObjectName, why: &str) -> Result<String, Error> {
-    if name.0.len() > 1 {
-        return unsupported(&format!("a schema qualifier here ({why})"));
-    }
-    object_name(name)
-}
-
 fn object_name(name: &sql::ObjectName) -> Result<String, Error> {
     match name.0.as_slice() {
         [part] => fold_part(part),
@@ -7891,6 +7847,25 @@ fn object_name(name: &sql::ObjectName) -> Result<String, Error> {
              here)",
         ),
     }
+}
+
+/// Why a type, a domain or a materialized view cannot be named in another schema.
+pub(crate) const DEFAULT_SCHEMA_ONLY: &str =
+    "types, domains and materialized views live in the default schema `public`";
+
+/// Extract the name of a type, a domain or a materialized view, which live in the default schema
+/// only: a bare name or a `public.` one gives the bare name, and any other schema is refused,
+/// saying so ([`DEFAULT_SCHEMA_ONLY`]). `what` names the object for the message.
+fn default_schema_name(name: &sql::ObjectName, what: &str) -> Result<String, Error> {
+    if let [schema_part, _] = name.0.as_slice() {
+        let schema = fold_part(schema_part)?;
+        if schema != PUBLIC_SCHEMA {
+            return unsupported(&format!(
+                "{what} in schema \"{schema}\" ({DEFAULT_SCHEMA_ONLY})"
+            ));
+        }
+    }
+    object_name(name)
 }
 
 /// Resolve a **table-reference** object name into `(schema, name)`. An unqualified name yields

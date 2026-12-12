@@ -1024,17 +1024,18 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // re-evaluate on read and are not yet implemented.
         ast::Statement::CreateView(mut cv) => {
             if cv.materialized {
-                // A materialized view backs onto a table; keying its backing table by a schema is a
-                // later increment, so a non-public qualifier is rejected loudly (never silently
-                // placed in public). A bare/public matview keeps its bare name.
-                if cv
+                // A materialized view lives in the default schema, keyed by its bare name, so a
+                // non-public qualifier is refused (never silently placed in public). A bare or
+                // `public.` one keeps its bare name.
+                if let Some(schema) = cv
                     .schema
                     .as_deref()
-                    .is_some_and(|s| s != nusadb_core::PUBLIC_SCHEMA)
+                    .filter(|s| *s != nusadb_core::PUBLIC_SCHEMA)
                 {
-                    return Err(Error::Unsupported(
-                        "schema-qualified MATERIALIZED VIEW".to_owned(),
-                    ));
+                    return Err(Error::Unsupported(format!(
+                        "a materialized view in schema \"{schema}\" ({})",
+                        crate::parser::DEFAULT_SCHEMA_ONLY
+                    )));
                 }
                 dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
             } else {
@@ -1140,7 +1141,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // are kept as text and re-analyzed (with NEW/OLD bound) when the trigger fires.
         ast::Statement::CreateTrigger(ct) => analyze_create_trigger(ct, catalog),
         ast::Statement::DropTrigger(dt) => {
-            let schema = trigger_target_schema(&dt.table, dt.if_exists, catalog)?;
+            let schema =
+                trigger_target_schema(dt.schema.as_deref(), &dt.table, dt.if_exists, catalog)?;
             Ok(LogicalPlan::DropTrigger(DropTriggerPlan {
                 schema,
                 name: dt.name,
@@ -1151,7 +1153,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // ALTER TRIGGER ... RENAME TO: existence of the trigger (and absence of the new name) is
         // checked by the executor against the trigger catalog, like DROP TRIGGER.
         ast::Statement::AlterTrigger(at) => {
-            let schema = trigger_target_schema(&at.table, false, catalog)?;
+            let schema = trigger_target_schema(at.schema.as_deref(), &at.table, false, catalog)?;
             Ok(LogicalPlan::AlterTrigger(AlterTriggerPlan {
                 schema,
                 name: at.name,
@@ -1309,7 +1311,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             // lookup could reach nothing but `public` — a coupling held by a comment, which is
             // exactly how the trigger side broke: the row moved and the drop kept looking in the
             // old place, deleting a same-named policy belonging to someone else.
-            let schema = policy_target_schema(&dp.table, dp.if_exists, catalog)?;
+            let schema =
+                policy_target_schema(dp.schema.as_deref(), &dp.table, dp.if_exists, catalog)?;
             Ok(LogicalPlan::DropPolicy(DropPolicyPlan {
                 schema,
                 name: dp.name,
@@ -1682,26 +1685,27 @@ fn analyze_create_trigger(
     // An `INSTEAD OF` trigger attaches to a VIEW (the executor validates timing × object kind);
     // a `BEFORE`/`AFTER` trigger attaches to a real table. Either needs the TRIGGER privilege on
     // what it attaches to, which its owner holds.
-    let schema = if let Some(key) = select::view_lookup_key(None, &ct.table, catalog)? {
-        // The stored key is schema-qualified for a non-public schema, bare for public.
-        let (schema, view) = crate::analyzer::split_qualified(&key);
-        let schema = schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
-        if !catalog.is_superuser() {
-            dcl::require_privilege(
-                catalog,
-                ast::ObjectKind::Table,
-                &format!("{schema}.{view}"),
-                ast::Privilege::Trigger,
-            )?;
-        }
-        schema.to_owned()
-    } else {
-        let table = resolve_table(None, &ct.table, catalog)?;
-        // Attaching a trigger needs the TRIGGER privilege on the table (the grantable right that
-        // exists for exactly this).
-        dcl::require_table_privilege(catalog, &table, ast::Privilege::Trigger)?;
-        table.schema
-    };
+    let schema =
+        if let Some(key) = select::view_lookup_key(ct.schema.as_deref(), &ct.table, catalog)? {
+            // The stored key is schema-qualified for a non-public schema, bare for public.
+            let (schema, view) = crate::analyzer::split_qualified(&key);
+            let schema = schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+            if !catalog.is_superuser() {
+                dcl::require_privilege(
+                    catalog,
+                    ast::ObjectKind::Table,
+                    &format!("{schema}.{view}"),
+                    ast::Privilege::Trigger,
+                )?;
+            }
+            schema.to_owned()
+        } else {
+            let table = resolve_table(ct.schema.as_deref(), &ct.table, catalog)?;
+            // Attaching a trigger needs the TRIGGER privilege on the table (the grantable right that
+            // exists for exactly this).
+            dcl::require_table_privilege(catalog, &table, ast::Privilege::Trigger)?;
+            table.schema
+        };
     // A subquery in WHEN would read relations by name each time the trigger fires, resolved where
     // the firing statement runs; refused, as a CHECK or a DEFAULT refuses one.
     if let Some(when) = &ct.when {
@@ -3526,20 +3530,22 @@ impl Drop for AllowGuard {
 /// The namespace a policy statement's table resolves into.
 ///
 /// Deliberately the same lookup `analyze_create_policy` uses, so the two cannot answer differently:
-/// the session's temporary table of the name first, then the `search_path`, as any reference to a
-/// table is resolved.
-/// `absent_is_ok` keeps `DROP POLICY IF EXISTS` a no-op on a table that does not exist, which is
-/// what it did before the table was consulted at all.
+/// an explicit qualifier names that schema; an unqualified name finds the session's temporary
+/// table of the name first, then the `search_path`, as any reference to a table is resolved.
+/// `absent_is_ok` keeps `DROP POLICY IF EXISTS` a no-op on a table that does not exist.
 fn policy_target_schema(
+    schema: Option<&str>,
     table: &str,
     absent_is_ok: bool,
     catalog: &dyn Catalog,
 ) -> Result<String, Error> {
-    match lookup_table_ref(None, table, catalog)? {
+    match lookup_table_ref(schema, table, catalog)? {
         Some(found) => Ok(found.schema),
-        None if absent_is_ok => Ok(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
+        None if absent_is_ok => Ok(schema
+            .unwrap_or(nusadb_core::engine::PUBLIC_SCHEMA)
+            .to_owned()),
         None => Err(Error::TableNotFound {
-            name: table.to_owned(),
+            name: qualified_display_opt(schema, table),
         }),
     }
 }
@@ -3553,29 +3559,33 @@ fn policy_target_schema(
 /// instead — the same cross-namespace confusion the schema column exists to end, reintroduced from
 /// the other side.
 ///
-/// `absent_is_ok` keeps `DROP TRIGGER IF EXISTS` a no-op on a table that does not exist, which is
-/// what it did before the table was consulted at all.
+/// An explicit qualifier names that schema, for the table as for the view.
+///
+/// `absent_is_ok` keeps `DROP TRIGGER IF EXISTS` a no-op on a table that does not exist.
 fn trigger_target_schema(
+    schema: Option<&str>,
     table: &str,
     absent_is_ok: bool,
     catalog: &dyn Catalog,
 ) -> Result<String, Error> {
-    if let Some(found) = lookup_table_ref(None, table, catalog)? {
+    if let Some(found) = lookup_table_ref(schema, table, catalog)? {
         return Ok(found.schema);
     }
     // The target may be a VIEW (an INSTEAD OF trigger's home); its stored key is
     // schema-qualified for a non-public schema, bare for public.
-    if let Some(key) = select::view_lookup_key(None, table, catalog)? {
+    if let Some(key) = select::view_lookup_key(schema, table, catalog)? {
         return Ok(crate::analyzer::split_qualified(&key)
             .0
             .unwrap_or(nusadb_core::engine::PUBLIC_SCHEMA)
             .to_owned());
     }
     if absent_is_ok {
-        Ok(nusadb_core::engine::PUBLIC_SCHEMA.to_owned())
+        Ok(schema
+            .unwrap_or(nusadb_core::engine::PUBLIC_SCHEMA)
+            .to_owned())
     } else {
         Err(Error::TableNotFound {
-            name: table.to_owned(),
+            name: qualified_display_opt(schema, table),
         })
     }
 }
@@ -3628,10 +3638,11 @@ fn analyze_create_policy(
     catalog: &dyn Catalog,
 ) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "create a row-level-security policy")?;
-    let table =
-        lookup_table_ref(None, &cp.table, catalog)?.ok_or_else(|| Error::TableNotFound {
-            name: cp.table.clone(),
-        })?;
+    let table = lookup_table_ref(cp.schema.as_deref(), &cp.table, catalog)?.ok_or_else(|| {
+        Error::TableNotFound {
+            name: qualified_display_opt(cp.schema.as_deref(), &cp.table),
+        }
+    })?;
     let scope = single_table_scope(&table);
     // The names the predicates read are bound to what they resolve to now.
     let (analyzed, bindings) = recording_bindings(|| {
@@ -3668,10 +3679,11 @@ fn analyze_create_policy(
 /// over the table's columns. Lowered to a row replacement so it reuses the `CreatePolicy` path.
 fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "alter a row-level-security policy")?;
-    let table =
-        lookup_table_ref(None, &ap.table, catalog)?.ok_or_else(|| Error::TableNotFound {
-            name: ap.table.clone(),
-        })?;
+    let table = lookup_table_ref(ap.schema.as_deref(), &ap.table, catalog)?.ok_or_else(|| {
+        Error::TableNotFound {
+            name: qualified_display_opt(ap.schema.as_deref(), &ap.table),
+        }
+    })?;
     let existing = catalog
         .lookup_policies(&table.schema, &table.name)?
         .into_iter()

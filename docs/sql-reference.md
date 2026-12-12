@@ -461,6 +461,12 @@ DROP TABLE t;
 DROP TYPE point3;
 ```
 
+Types and domains live in the default schema. Every statement takes their names bare or as
+`public.name` (`CREATE TYPE public.mood ...`, a column `m public.mood`, `'ok'::public.mood`,
+`DROP DOMAIN public.positive_int`), and one that names a type or a domain in another schema is
+refused with `0A000`. An unqualified `CREATE TYPE` or `CREATE DOMAIN` makes it in `public` whatever
+the `search_path`.
+
 An enum value outside its label list is rejected on insert (`22P02`). Enum comparison and
 `MIN` / `MAX` follow the declaration order of the labels, not the label text, and mixing two
 different enum types in a comparison, `CASE`, `COALESCE`, `GREATEST` / `LEAST` or `NULLIF` is
@@ -1705,8 +1711,8 @@ A materialized view holds the result of its last `REFRESH`. Incremental maintena
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
 
-A materialized view lives in the default schema: `CREATE MATERIALIZED VIEW` takes no other
-qualifier (`0A000`). `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` take its name bare or
+A materialized view lives in the default schema: `CREATE MATERIALIZED VIEW` and `COMMENT ON
+MATERIALIZED VIEW` take its name bare or as `public.name` and refuse any other schema (`0A000`). `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` take its name bare or
 as `public.name`, either part quoted. A bare name resolves as it does in a `SELECT`: the session's
 temporary table of that name, else the first schema of the `search_path` holding a relation of the
 name. A name that resolves to a table or a plain view is refused with `42809`, and one that
@@ -1831,8 +1837,9 @@ COMMENT ON TABLE orders IS NULL;        -- remove
 
 Names resolve the way the object's own statements resolve them: a table (and the table of a
 column, constraint or trigger) through the search path or an explicit schema, a view or sequence
-in the current schema unless qualified, and functions, procedures, materialized views, types and
-domains in `public`. An object that does not exist is refused with the SQLSTATE its `DROP` would
+in the current schema unless qualified, functions and procedures through the search path or an
+explicit schema, and materialized views, types and domains in `public` (named bare or with
+`public.`; another schema is `0A000`). An object that does not exist is refused with the SQLSTATE its `DROP` would
 report: `42P01` for a table or view, `42703` for a column, `42704` for a constraint, index,
 trigger, sequence, type or domain, `42883` for a function or procedure and `3F000` for a schema.
 `IS NULL` or `IS ''` removes a comment, and setting one again replaces it. A materialized view
@@ -2706,7 +2713,13 @@ DROP TRIGGER log_stock ON stock;
 ```
 
 Syntax: `CREATE [OR REPLACE] TRIGGER name {BEFORE | AFTER} {INSERT | UPDATE | DELETE} [OR ...] ON
-table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. The `WHEN` condition may not
+[schema.]table FOR EACH {ROW | STATEMENT} [WHEN (condition)] <action>`. A table named with its
+schema is looked up in that schema only, so `public.t` is the default schema's `t` whatever the
+`search_path`; a bare name resolves to the session's temporary table of that name, else through the
+`search_path`. `DROP TRIGGER name ON [schema.]table`, `ALTER TRIGGER name ON [schema.]table RENAME
+TO new_name`, `ALTER TABLE [schema.]table {ENABLE | DISABLE} TRIGGER {name | ALL}` and `COMMENT ON TRIGGER name
+ON [schema.]table` find the table the same way and reach only its triggers: tables of one name in
+two schemas each keep their own, and one trigger name may be used on both. The `WHEN` condition may not
 contain a subquery (`0A000`), and it is analyzed when the trigger is created, or replaced with `OR
 REPLACE`: a function it calls must exist (`42883`), found through the `search_path` of the session
 creating the trigger, and a column it reads must exist (`42703`). It may name only the rows its
@@ -3889,8 +3902,8 @@ dropped, by a superuser either (`42501`).
 
 Creating a table, view, materialized view, sequence, function, procedure, type or domain needs
 `CREATE` on the schema it lands in. A schema's owner (the role that created it) always has it, and
-other roles need a grant. Functions, procedures, types, domains and materialized views always live
-in `public`.
+other roles need a grant. Functions and procedures may live in any schema. Types, domains and
+materialized views live in `public`.
 
 Who may create in `public` is set when the server creates the database. A server that authenticates
 its users (any `--auth-user`, or `NUSADB_USER`) creates every database with `CREATE` on `public`
@@ -4053,6 +4066,11 @@ SET ROLE analyst;
 SELECT id, customer FROM orders;       -- only customer 1's rows
 RESET ROLE;
 ```
+
+`CREATE POLICY`, `ALTER POLICY` and `DROP POLICY` take the table as `ON [schema.]table`, resolved
+as a trigger's table is: a qualified name in that schema only, a bare one through the temporary
+schema and the `search_path`. A policy belongs to the one table it was made on, so tables of one
+name in two schemas each keep their own policies, under the same names if wanted.
 
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
