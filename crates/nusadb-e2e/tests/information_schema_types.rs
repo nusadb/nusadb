@@ -76,29 +76,18 @@ async fn columns_name_their_type_and_tell_identity_columns() {
     ];
     assert_eq!(lines(&mut db.owner, COLUMNS).await, owner);
     assert_eq!(lines(&mut db.root, COLUMNS).await, owner);
-    // `alice` holds SELECT on `v` and on `t (b)`: the type names of the rest of `t` stay hidden.
-    let mut alice: Vec<String> = owner.iter().map(|s| (*s).to_owned()).collect();
-    for row in alice
-        .iter_mut()
-        .filter(|r| r.starts_with("t|") && !r.starts_with("t|b|"))
-    {
-        let cells: Vec<&str> = row.split('|').collect();
-        *row = format!(
-            "{}|{}|{}|{}|-|-|-|-",
-            cells[0], cells[1], cells[2], cells[3]
-        );
-    }
+    // `alice` holds SELECT on `v` and on `t (b)`: the rest of `t` is not listed to her.
+    let alice: Vec<&str> = owner
+        .iter()
+        .copied()
+        .filter(|r| !r.starts_with("t|") || r.starts_with("t|b|"))
+        .collect();
     assert_eq!(lines(&mut db.alice, COLUMNS).await, alice);
-    // A role with no privilege sees no column of the view.
+    // A role with no privilege sees no column of the table or of the view.
     ok(&mut db.root, "CREATE ROLE bob LOGIN").await;
     let mut bob = wire_session::session(&db, "bob").await;
     let rows = lines(&mut bob, COLUMNS).await;
-    assert!(
-        rows.iter()
-            .all(|r| r.starts_with("t|") && r.ends_with("|-|-|-|-")),
-        "{rows:?}"
-    );
-    assert_eq!(rows.len(), 8);
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 #[tokio::test]

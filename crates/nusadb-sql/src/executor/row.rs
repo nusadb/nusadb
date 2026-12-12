@@ -303,6 +303,23 @@ pub(crate) fn leading_text(bytes: &[u8]) -> Option<&str> {
     }
 }
 
+/// The first `N` columns of a stored tuple when each is a present text value, read in place
+/// without decoding the rest of the row or copying the text; `None` when one of them is `NULL`,
+/// missing or not a well-formed text value.
+pub(crate) fn leading_texts<const N: usize>(bytes: &[u8]) -> Option<[&str; N]> {
+    let mut out = [""; N];
+    let mut pos = 0;
+    for slot in &mut out {
+        if bytes.get(pos) != Some(&TAG_PRESENT) {
+            return None;
+        }
+        let (text, next) = read_text_field(bytes, pos + 1).ok()?;
+        *slot = text;
+        pos = next;
+    }
+    Some(out)
+}
+
 /// Decode a stored tuple back into a [`Row`].
 pub(crate) fn decode(bytes: &[u8], schema: &[ColumnType]) -> Result<Row, Error> {
     let mut row = Vec::with_capacity(schema.len());
@@ -1345,7 +1362,7 @@ pub(crate) fn array_elem_checked(items: &[ast::Value]) -> Result<ArrayElem, Erro
 mod tests {
     use super::{
         ArrayTextError, TAG_ARRAY, TAG_PRESENT, array_elem_checked, decode, encode, leading_text,
-        parse_array_text_checked,
+        leading_texts, parse_array_text_checked,
     };
     use crate::ast::Value;
     use crate::error::Error;
@@ -1354,6 +1371,29 @@ mod tests {
 
     /// The first column of a stored row is read in place when it is present text, and refused
     /// otherwise: `NULL`, another type, or a row cut short.
+    #[test]
+    fn the_leading_texts_of_a_row_are_read_in_place() {
+        let row = encode(
+            &[
+                Value::Text("a".to_owned()),
+                Value::Text("bc".to_owned()),
+                Value::Text(String::new()),
+            ],
+            &[ColumnType::Text; 3],
+        )
+        .unwrap();
+        assert_eq!(leading_texts::<3>(&row), Some(["a", "bc", ""]));
+        assert_eq!(leading_texts::<2>(&row), Some(["a", "bc"]));
+        assert_eq!(leading_texts::<4>(&row), None);
+        let null = encode(
+            &[Value::Text("a".to_owned()), Value::Null],
+            &[ColumnType::Text; 2],
+        )
+        .unwrap();
+        assert_eq!(leading_texts::<2>(&null), None);
+        assert_eq!(leading_texts::<1>(row.get(..3).unwrap()), None);
+    }
+
     #[test]
     fn the_leading_text_of_a_row_is_its_first_text_column() {
         let both = [ColumnType::Text, ColumnType::Text];

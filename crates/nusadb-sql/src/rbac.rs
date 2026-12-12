@@ -1146,6 +1146,237 @@ impl ResolvedSession {
     }
 }
 
+/// What one session may do to every object, read once from the access catalogs as last committed.
+///
+/// A statement that decides for many objects at once (an `information_schema` view lists every
+/// table, routine or trigger the session may see) asks this book instead of reading the catalogs
+/// per object: loading it reads the owner, grant, column grant and revoked-default catalogs once
+/// each, keeping only the grants held by a role the session acts as or by `PUBLIC`. Every answer
+/// is the one [`ResolvedSession::has_privilege`] gives for the same object.
+#[derive(Debug)]
+pub struct AccessBook {
+    /// The session the book answers for.
+    session: ResolvedSession,
+    /// The recorded owner of each object with an owner row, per object name and kind (two rows
+    /// that disagree read as the bootstrap superuser's, as in [`recorded_owner`]).
+    owners: HashMap<String, Vec<(ObjectKind, String)>>,
+    /// The privileges the session holds through a grant, per object name.
+    held: HashMap<String, Vec<(ObjectKind, Privilege)>>,
+    /// The column privileges the session holds through a column grant, per table.
+    column_held: HashMap<String, Vec<(String, Privilege)>>,
+    /// The built-in `PUBLIC` grants that have been revoked, per object name.
+    revoked: HashMap<String, Vec<(ObjectKind, Privilege)>>,
+    /// The sequences recorded as predating owner records, if that record exists.
+    legacy_sequences: Option<HashSet<String>>,
+}
+
+impl AccessBook {
+    /// Read the access catalogs for `user`. A superuser's book reads nothing more than the role
+    /// catalogs: it holds everything.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub fn load(engine: &dyn StorageEngine, txn: TxnId, user: &str) -> Result<Self, Error> {
+        let session = ResolvedSession::resolve(engine, txn, user)?;
+        let mut book = Self {
+            session,
+            owners: HashMap::new(),
+            held: HashMap::new(),
+            column_held: HashMap::new(),
+            revoked: HashMap::new(),
+            legacy_sequences: None,
+        };
+        if book.session.is_superuser() {
+            return Ok(book);
+        }
+        let _latest = LatestReads::begin(engine, txn)?;
+        book.read_owners(engine, txn)?;
+        // Only the grants held by a role the session acts as or by `PUBLIC` are kept, read in place
+        // so the rows of every other grantee are not copied.
+        if let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? {
+            let mut scan = engine.scan(txn, cat.id)?;
+            while let Some((_, bytes)) = scan.try_next()? {
+                if let Some([grantee, kind, object, privilege]) = row::leading_texts(&bytes)
+                    && book.holder(&Grantee::from_catalog(grantee))
+                    && let Some(kind) = ObjectKind::from_catalog(kind)
+                    && let Some(privilege) = Privilege::from_catalog(privilege)
+                {
+                    book.held
+                        .entry(object.to_owned())
+                        .or_default()
+                        .push((kind, privilege));
+                }
+            }
+        }
+        if let Some(cat) = engine.lookup_table_as_of(txn, COLUMN_PRIVILEGE_CATALOG)? {
+            let mut scan = engine.scan(txn, cat.id)?;
+            while let Some((_, bytes)) = scan.try_next()? {
+                if let Some([grantee, object, column, privilege]) = row::leading_texts(&bytes)
+                    && book.holder(&Grantee::from_catalog(grantee))
+                    && let Some(privilege) = Privilege::from_catalog(privilege)
+                {
+                    book.column_held
+                        .entry(object.to_owned())
+                        .or_default()
+                        .push((column.to_owned(), privilege));
+                }
+            }
+        }
+        if let Some(cat) = engine.lookup_table_as_of(txn, REVOKED_DEFAULT_CATALOG)? {
+            let mut scan = engine.scan(txn, cat.id)?;
+            while let Some((_, bytes)) = scan.try_next()? {
+                if let Some([kind, object, privilege]) = row::leading_texts(&bytes)
+                    && let Some(kind) = ObjectKind::from_catalog(kind)
+                    && let Some(privilege) = Privilege::from_catalog(privilege)
+                {
+                    book.revoked
+                        .entry(object.to_owned())
+                        .or_default()
+                        .push((kind, privilege));
+                }
+            }
+        }
+        book.legacy_sequences = legacy_sequence_names(engine, txn)?;
+        Ok(book)
+    }
+
+    /// Whether a grant to `grantee` is held by the session.
+    fn holder(&self, grantee: &Grantee) -> bool {
+        match grantee {
+            Grantee::Public => true,
+            Grantee::Role(name) => self.session.effective.contains(name),
+        }
+    }
+
+    /// Read the owners that decide anything for the session: the owner rows naming a role it acts
+    /// as. A row naming any other owner only matters when it disagrees with one of those (two rows
+    /// that disagree read as the bootstrap superuser's), so of those rows only a hash of the object
+    /// is kept, and an object both kinds of row name is read again exactly.
+    fn read_owners(&mut self, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+        let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
+            return Ok(());
+        };
+        let hash = |kind: &str, object: &str| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&(kind, object), &mut hasher);
+            std::hash::Hasher::finish(&hasher)
+        };
+        let mut others: HashSet<u64> = HashSet::new();
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            let Some([k, object, owner]) = row::leading_texts(&bytes) else {
+                continue;
+            };
+            let Some(kind) = ObjectKind::from_catalog(k) else {
+                continue;
+            };
+            if !self.session.effective.contains(owner) {
+                others.insert(hash(kind.as_str(), object));
+                continue;
+            }
+            let kinds = self.owners.entry(object.to_owned()).or_default();
+            match kinds.iter_mut().find(|(seen_kind, _)| *seen_kind == kind) {
+                Some((_, seen)) if seen != owner => {
+                    crate::BOOTSTRAP_SUPERUSER.clone_into(seen);
+                },
+                Some(_) => {},
+                None => kinds.push((kind, owner.to_owned())),
+            }
+        }
+        drop(scan);
+        if others.is_empty() {
+            return Ok(());
+        }
+        for (object, kinds) in &mut self.owners {
+            for (kind, owner) in kinds.iter_mut() {
+                if others.contains(&hash(kind.as_str(), object)) {
+                    *owner = recorded_owner(engine, txn, *kind, object)?
+                        .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the session is a superuser.
+    #[must_use]
+    pub const fn is_superuser(&self) -> bool {
+        self.session.is_superuser()
+    }
+
+    /// The owner recorded for `object`, if it has an owner row.
+    fn recorded_owner(&self, kind: ObjectKind, object: &str) -> Option<&str> {
+        self.owners
+            .get(object)?
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, owner)| owner.as_str())
+    }
+
+    /// Whether the session owns `object` (a role it acts as is its owner) or is a superuser, which
+    /// counts as a member of every role.
+    #[must_use]
+    pub fn owns(&self, kind: ObjectKind, object: &str) -> bool {
+        self.session.is_superuser()
+            || self.session.owns(
+                self.recorded_owner(kind, object)
+                    .unwrap_or(crate::BOOTSTRAP_SUPERUSER),
+            )
+    }
+
+    /// Whether the session holds any of `privileges` on `object`: a superuser, its owner, a grant
+    /// to a role it acts as or to `PUBLIC`, or a built-in `PUBLIC` grant that has not been
+    /// revoked.
+    #[must_use]
+    pub fn holds_any(&self, kind: ObjectKind, object: &str, privileges: &[Privilege]) -> bool {
+        if self.owns(kind, object) {
+            return true;
+        }
+        if self.held.get(object).is_some_and(|held| {
+            held.iter()
+                .any(|(k, p)| *k == kind && privileges.contains(p))
+        }) {
+            return true;
+        }
+        privileges.iter().any(|&privilege| {
+            let builtin = is_builtin_public_grant(kind, object, privilege)
+                || (kind == ObjectKind::Sequence
+                    && privilege.applies_to(kind)
+                    && self.recorded_owner(kind, object).is_none()
+                    && self
+                        .legacy_sequences
+                        .as_ref()
+                        .is_some_and(|names| names.contains(object)));
+            builtin
+                && !self
+                    .revoked
+                    .get(object)
+                    .is_some_and(|revoked| revoked.contains(&(kind, privilege)))
+        })
+    }
+
+    /// Whether the session holds any of `privileges` on column `column` of table `object`: on the
+    /// whole table (ownership included) or through a grant on the column.
+    #[must_use]
+    pub fn holds_on_column(&self, object: &str, column: &str, privileges: &[Privilege]) -> bool {
+        self.holds_any(ObjectKind::Table, object, privileges)
+            || self.column_held.get(object).is_some_and(|held| {
+                held.iter()
+                    .any(|(c, p)| c == column && privileges.contains(p))
+            })
+    }
+
+    /// Whether the session holds any of `privileges` on table `object` or on some column of it.
+    #[must_use]
+    pub fn holds_on_any_column(&self, object: &str, privileges: &[Privilege]) -> bool {
+        self.holds_any(ObjectKind::Table, object, privileges)
+            || self
+                .column_held
+                .get(object)
+                .is_some_and(|held| held.iter().any(|(_, p)| privileges.contains(p)))
+    }
+}
+
 /// Whether granting membership in `role` to `member` would close a cycle — that is, whether
 /// `role` is already reachable from `member`'s side of the graph.
 ///

@@ -1288,6 +1288,16 @@ path may hold rows written before the upgrade that differ from that; `REFRESH MA
 brings them in line. The data directory is unchanged, and an earlier release opening it again
 maintains such a view as it did before.
 
+**What `information_schema` lists to a role.** The `information_schema` views now list an object
+to a role that is not a superuser only when it owns the object (itself or through a role it is a
+member of) or holds a privilege on it, a grant to `PUBLIC` included: `tables`, `columns`, `views`,
+`routines`, `schemata`, `statistics`, the constraint views and `nusadb_comments` listed every
+object to every role before. A view's query, a routine's body and a table's CHECK clauses are shown
+to the owner only, and `schemata.schema_owner` names each schema's owner where it named
+`nusadb-root`. [Introspection](sql-reference.md#introspection) gives the rule of each view. Nothing
+needs to be run on upgrade; a tool that reads these views as a role other than the owner of the
+objects it looks for needs a privilege on them, or a superuser login.
+
 **Indexes of constraints.** `DROP INDEX` now refuses the index of a primary key, unique, foreign
 key or exclusion constraint with `2BP01`, naming the constraint to drop instead. Releases up to
 0.1.0-beta.20 dropped such an index and kept the constraint, and `DROP TABLE` of that table then

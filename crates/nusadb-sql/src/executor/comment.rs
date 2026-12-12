@@ -1020,16 +1020,40 @@ pub(super) fn rename_trigger(
     )
 }
 
+/// Whether the session may see the object the comment `row` describes (see [`info_schema_rows`]).
+fn comment_visible(book: &crate::rbac::AccessBook, row: &StoredComment) -> bool {
+    use crate::ast::ObjectKind;
+    let table = || super::info_access::table_object(&row.schema, &row.object);
+    match row.kind.as_str() {
+        kind if table_scoped(kind) || kind == MATERIALIZED_VIEW || kind == VIEW => {
+            super::info_access::sees_table(book, &table())
+        },
+        FUNCTION => super::info_access::sees_routine(book, ObjectKind::Function, &row.object),
+        PROCEDURE => super::info_access::sees_routine(book, ObjectKind::Procedure, &row.object),
+        SEQUENCE => super::info_access::sees_sequence(
+            book,
+            &super::function::routine_key(&row.schema, &row.object),
+        ),
+        SCHEMA => super::info_access::sees_schema(book, &row.object),
+        TYPE | DOMAIN => true,
+        // A kind this build does not know is shown to superusers only.
+        _ => false,
+    }
+}
+
 /// `information_schema.nusadb_comments`: one row per comment the session may see,
 /// `(object_type, object_schema, table_name, object_name, description)`. `table_name` is the table
 /// a column, constraint, index or trigger belongs to (and the table itself for a table comment),
 /// `NULL` for the other kinds; `object_name` is the commented object's own name (the column's, for a
 /// column comment).
 ///
-/// A comment on something in another session's temporary schema is never shown. A comment on a
-/// table, or on anything that belongs to one, is shown only to a session with some relationship to
-/// the table (a superuser, its owner, or a holder of any privilege on it), the rule that guards a
-/// table's column list.
+/// A comment on something in another session's temporary schema is never shown. A comment is
+/// shown to a session that may see what it describes, as the `information_schema` view listing
+/// that object shows it (see `info_access`): a table, view or materialized view (or anything that
+/// belongs to one) to its owner or a holder of a privilege on it or on one of its columns, a
+/// routine to its owner or a role that may call it, a sequence or a schema to its owner or a holder
+/// of a privilege on it. A comment on a type or a domain, which carry no privileges, is shown to
+/// every role.
 ///
 /// # Errors
 /// Propagates storage and decode errors.
@@ -1039,43 +1063,9 @@ pub(super) fn info_schema_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result
     };
     let mut rows = catalog.rows(engine, txn, None)?;
     rows.retain(|r| !foreign_temp_schema(engine, &r.schema));
-    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &session_ctx::current_user())?;
-    if !session.is_superuser() {
-        let grants = crate::rbac::all_grants(engine, txn)?;
-        let mut visible: HashMap<(String, String), bool> = HashMap::new();
-        let mut keep = Vec::with_capacity(rows.len());
-        for row in rows {
-            if !(table_scoped(&row.kind) || row.kind == MATERIALIZED_VIEW) {
-                keep.push(row);
-                continue;
-            }
-            let owner = (row.schema.clone(), row.object.clone());
-            let shown = if let Some(shown) = visible.get(&owner) {
-                *shown
-            } else {
-                let object = format!("{}.{}", row.schema, row.object);
-                let kind = crate::ast::ObjectKind::Table;
-                let owner_name = crate::rbac::object_owner(engine, txn, kind, &object)?;
-                let mut shown = false;
-                for privilege in crate::ast::Privilege::all_for(kind) {
-                    if session.decide(&owner_name, &grants, kind, &object, privilege, false)
-                        || (crate::rbac::is_builtin_public_grant(kind, &object, privilege)
-                            && !crate::rbac::builtin_grant_revoked(
-                                engine, txn, kind, &object, privilege,
-                            )?)
-                    {
-                        shown = true;
-                        break;
-                    }
-                }
-                visible.insert(owner, shown);
-                shown
-            };
-            if shown {
-                keep.push(row);
-            }
-        }
-        rows = keep;
+    let book = super::info_access::book(engine, txn)?;
+    if !book.is_superuser() {
+        rows.retain(|row| comment_visible(&book, row));
     }
     rows.sort_by(|a, b| {
         (&a.kind, &a.schema, &a.object, &a.sub).cmp(&(&b.kind, &b.schema, &b.object, &b.sub))

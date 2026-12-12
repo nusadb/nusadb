@@ -1780,7 +1780,7 @@ other sessions.
 `NO MAXVALUE`, `START [WITH]`, `RESTART [[WITH] n]`, `CACHE n` (accepted, no effect) and
 `CYCLE` / `NO CYCLE`, validates the merged definition, and `IF EXISTS` makes a missing sequence a
 no-op. The change takes effect at once and a rollback of its transaction does not undo it, although
-`information_schema.sequences` goes back to showing the old definition. `information_schema.sequences` lists every sequence with its bounds, under the schema
+`information_schema.sequences` goes back to showing the old definition. `information_schema.sequences` lists each sequence a role owns or holds a privilege on with its bounds, under the schema
 it was created in and its name there (a sequence created on an older release appears there after
 its first `ALTER SEQUENCE`). The sequence of a `SERIAL` or identity column is dropped with its table;
 `DROP SEQUENCE` on it alone is refused with `2BP01`. Sequence functions take the sequence name as a text literal and may only appear where they
@@ -1858,9 +1858,10 @@ transactions writing the comment of one object, or one commenting on an object w
 drops or alters it, conflict: the second fails with `40001` and can retry.
 
 Comments are read back from `information_schema.nusadb_comments`, one row per comment. A comment on
-another session's temporary object is never listed, and a comment on a table, or on anything that
-belongs to one, is listed only to a session that owns the table, holds a privilege on it, or is a
-superuser:
+another session's temporary object is never listed. A comment on a table, view, materialized view,
+function, procedure, sequence or schema, or on anything that belongs to a table, is listed to a
+superuser and to a role the `information_schema` view of that object lists it to (see
+[Introspection](#introspection)); a comment on a type or a domain to every role:
 
 | Column | Meaning |
 |---|---|
@@ -3235,6 +3236,30 @@ view with `MATERIALIZED VIEW`; plain views are listed in `information_schema.vie
 `character_maximum_length`, the column that holds the length a type is declared with, as it holds
 `VARCHAR(n)`'s.
 
+A superuser sees every row of every `information_schema` view. Any other role sees an object when
+it owns it (itself, or through a role it is a member of and inherits from) or holds a privilege on
+it, a grant to `PUBLIC` included; a privilege on the object is what counts, not `USAGE` on its
+schema. Which privileges count depends on the view:
+
+| View | Rows a role that is not a superuser sees |
+| --- | --- |
+| `tables`, `statistics` | the tables and materialized views it owns or holds any privilege on, on the table or on one of its columns |
+| `columns` | each column of a table or view it owns, or on which it holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES`, on the table or on that column |
+| `views` | the views it owns or holds a privilege on; `view_definition` is `NULL` unless it owns the view |
+| `routines`, `parameters` | the functions and procedures it owns or may call (`EXECUTE`, which `PUBLIC` holds until it is revoked); `routine_definition` is `NULL` unless it owns the routine |
+| `sequences` | the sequences it owns or holds `USAGE`, `SELECT` or `UPDATE` on |
+| `schemata` | `public`, `information_schema`, its own temporary schema, and the schemas it owns or holds `USAGE` or `CREATE` on |
+| `table_constraints`, `referential_constraints` | the constraints of the tables it owns or holds `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` or `TRIGGER` on, or `INSERT`, `UPDATE` or `REFERENCES` on one of their columns (`SELECT` alone is not enough) |
+| `key_column_usage` | each key column that `columns` lists to it |
+| `check_constraints` | the CHECK constraints of the tables it owns |
+| `nusadb_comments` | the comments on what the views above list to it, and every comment on a type or a domain |
+| `user_defined_types`, `attributes` | every composite type: types carry no privileges |
+
+`schemata.schema_owner` names each schema's owner (`nusadb-root` for `public`, `information_schema`
+and a schema no role was made owner of). The privilege views, `view_table_usage`,
+`view_column_usage`, `applicable_roles` and `enabled_roles` follow the rules given with each below.
+The `nusadb_*` catalogs are read by superusers only.
+
 `information_schema.column_privileges (grantor, grantee, table_catalog, table_schema, table_name,
 column_name, privilege_type, is_grantable)` lists each privilege on a column: one granted on the
 column (`GRANT SELECT (email) ON customers TO auditor`) and, for each column of its table, one of
@@ -3269,8 +3294,8 @@ Every `*_catalog` column of `information_schema` (`table_catalog`, `constraint_c
 `sequence_catalog`, `catalog_name`, ...) holds the database the session is connected to, as
 `current_database()` names it.
 
-`information_schema.columns` lists the columns of every table and materialized view, and of each
-plain view a role may see a column of. After `column_default` it has `udt_catalog`, `udt_schema`
+`information_schema.columns` lists the columns of tables, materialized views and plain views, each
+to the roles that may see it (see above). After `column_default` it has `udt_catalog`, `udt_schema`
 and `udt_name`, which name the column's type: a built-in type by its short name (`int4`, `int8`,
 `varchar`, `bpchar`, `numeric`, `text`, `bool`, `timestamptz`, `_int4` for `INT[]`, ...) with
 `udt_schema` `NULL`, as built-in types belong to no schema, and an enum by its own name and schema
@@ -3284,10 +3309,7 @@ type of the table column it reads directly (`VARCHAR(5)` with its length, an enu
 or the type a `CAST` computing it names, with its length, precision and scale, and `is_nullable`
 `YES`. A column it reads directly from another view, a materialized view or a derived table has
 that column's type, the length, precision and scale a `CAST` gave it included, through any depth
-of views. `SHOW COLUMNS FROM` a view lists the same types. A role sees a view's columns, and the
-`udt_*` and identity columns of a table's column, when it owns the table or view (through a role
-it is a member of) or holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on that column;
-otherwise a table's column is listed with those five columns `NULL`, and a view's is not listed.
+of views. `SHOW COLUMNS FROM` a view lists the same types.
 
 `information_schema.parameters` lists one row per parameter of each function and procedure a role
 may call (`EXECUTE`, which every role holds on every routine until it is revoked from `PUBLIC`) or

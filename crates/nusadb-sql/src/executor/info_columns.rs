@@ -3,44 +3,16 @@
 //!
 //! # Visibility
 //!
-//! The reference shows a column to a role that is a member of its table's owner or holds
-//! `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it (on the table or on the column). This engine
-//! has listed every table's columns to every role, with their name, position, type and default.
-//! It keeps doing so, but the columns added since (the type's `udt_*` names and the identity
-//! flags) are `NULL` on a row the reference would not show the role, and a view's columns are
-//! listed only to a role the reference would show them to.
+//! A column is listed to a role that owns its table or view (itself or through a role it is a
+//! member of) or holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it, on the table or on the
+//! column; a routine's parameters to a role that owns the routine or may call it (see
+//! `info_access`).
 
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use super::*;
-use crate::rbac::ResolvedSession;
-
-/// The privileges any of which shows a column to a role.
-const COLUMN_PRIVILEGES: [crate::ast::Privilege; 4] = [
-    crate::ast::Privilege::Select,
-    crate::ast::Privilege::Insert,
-    crate::ast::Privilege::Update,
-    crate::ast::Privilege::References,
-];
-
-/// Whether the reference shows `column` of the table or view `object` (`schema.name`) to the
-/// session: it owns it (through a role it is a member of), is a superuser, or holds one of
-/// [`COLUMN_PRIVILEGES`] on the table or on the column.
-pub(super) fn column_visible(
-    session: &ResolvedSession,
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    object: &str,
-    column: &str,
-) -> Result<bool, Error> {
-    for privilege in COLUMN_PRIVILEGES {
-        if session.has_column_privilege(engine, txn, object, column, privilege)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+use crate::rbac::AccessBook;
 
 /// The reference's name of a built-in type (`udt_name`); `None` for an enum, which is named by
 /// its own type.
@@ -157,29 +129,25 @@ pub(super) fn view_column_rows(
     scope: &crate::planner::InfoSchemaScope,
     engine: &dyn StorageEngine,
     txn: TxnId,
-    session: &ResolvedSession,
+    book: &AccessBook,
 ) -> Result<Vec<Row>, Error> {
     let mut views = super::ops::all_plain_views(engine, txn)?;
-    views.retain(|(schema, name)| scope.admits(schema, name));
-    if !session.is_superuser() {
-        let objects: Vec<(crate::ast::ObjectKind, String)> = views
-            .iter()
-            .map(|(schema, name)| (crate::ast::ObjectKind::Table, format!("{schema}.{name}")))
-            .collect();
-        session.read_ahead(engine, txn, &objects)?;
-    }
+    views.retain(|(schema, name)| {
+        scope.admits(schema, name)
+            && super::info_access::sees_table(book, &super::info_access::table_object(schema, name))
+    });
     let mut rows = Vec::new();
     if views.is_empty() {
         return Ok(rows);
     }
     let resolver = Resolver::new(engine, txn, Some(catalog_fingerprint(engine, txn)?));
     for (schema, name) in views {
-        let object = format!("{schema}.{name}");
+        let object = super::info_access::table_object(&schema, &name);
         let Some(columns) = resolver.listed(&schema, &name) else {
             continue;
         };
         for (pos, column) in columns.iter().enumerate() {
-            if !column_visible(session, engine, txn, &object, &column.name)? {
+            if !super::info_access::sees_column(book, &object, &column.name) {
                 continue;
             }
             let enum_type = match (&column.origin, column.ty) {
@@ -770,8 +738,7 @@ pub(super) fn with_view_column_types(
 /// owns, as the reference shows them. `specific_name` is the routine's name, which is unique in its
 /// schema. A parameter of a routine an earlier release stored without types has no type (`NULL`).
 pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
-    let user = super::session_ctx::current_user();
-    let session = ResolvedSession::resolve(engine, txn, &user)?;
+    let book = super::info_access::book(engine, txn)?;
     let mut rows = Vec::new();
     let mut push =
         |schema: &str, name: &str, params: Vec<(String, Option<String>, Option<ColumnType>)>| {
@@ -809,10 +776,9 @@ pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
                 rows.push(row);
             }
         };
-    let execute = crate::ast::Privilege::Execute;
     for f in function::all_functions(engine, txn)? {
         let key = function::routine_key(&f.schema, &f.name);
-        if !session.has_privilege(engine, txn, crate::ast::ObjectKind::Function, &key, execute)? {
+        if !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Function, &key) {
             continue;
         }
         let names = f.param_names();
@@ -829,13 +795,7 @@ pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
     }
     for p in procedure::all_procedures(engine, txn)? {
         let key = function::routine_key(&p.schema, &p.name);
-        if !session.has_privilege(
-            engine,
-            txn,
-            crate::ast::ObjectKind::Procedure,
-            &key,
-            execute,
-        )? {
+        if !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Procedure, &key) {
             continue;
         }
         let params = p

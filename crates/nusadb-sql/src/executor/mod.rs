@@ -202,6 +202,7 @@ mod unique_index;
 mod spill;
 // Pull-based streaming for the linear pipeline.
 mod index_defs;
+mod info_access;
 mod info_columns;
 mod info_privileges;
 mod stream;

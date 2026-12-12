@@ -5305,6 +5305,93 @@ fn owners_read_in_one_pass_match_those_read_one_at_a_time() {
     }
 }
 
+/// The access book read for a whole statement answers as the session does object by object: an
+/// owner row naming the role owns, two rows that disagree read as the bootstrap superuser's in
+/// either order, a grant to `PUBLIC` holds, and a built-in `PUBLIC` grant holds until revoked.
+#[test]
+fn the_access_book_answers_as_the_session_does() {
+    use crate::ast::{ObjectKind, Privilege};
+    use crate::rbac::{AccessBook, OWNER_CATALOG, ResolvedSession, set_owner};
+
+    let engine = MockEngine::new();
+    for sql in [
+        "CREATE ROLE erin",
+        "CREATE ROLE dave",
+        "CREATE TABLE a1 (a INT)",
+        "CREATE TABLE a2 (a INT)",
+        "CREATE TABLE a3 (a INT)",
+        "CREATE TABLE a4 (a INT)",
+        "GRANT SELECT ON a4 TO PUBLIC",
+    ] {
+        run(sql, &engine).unwrap();
+    }
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.a1", "erin").unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.a2", "erin").unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.a3", "dave").unwrap();
+    crate::rbac::set_builtin_grant_revoked(
+        &engine,
+        txn,
+        ObjectKind::Function,
+        "fb",
+        Privilege::Execute,
+        true,
+    )
+    .unwrap();
+    let catalog = engine
+        .lookup_table_as_of(txn, OWNER_CATALOG)
+        .unwrap()
+        .unwrap();
+    // A second row naming another owner for `a2` (after erin's) and for `a3` (before erin's).
+    for (object, owner) in [("public.a2", "dave"), ("public.a3", "erin")] {
+        let row = super::row::encode(
+            &[
+                Value::Text(ObjectKind::Table.as_str().to_owned()),
+                Value::Text(object.to_owned()),
+                Value::Text(owner.to_owned()),
+            ],
+            &[ColumnType::Text, ColumnType::Text, ColumnType::Text],
+        )
+        .unwrap();
+        engine.insert(txn, catalog.id, &row).unwrap();
+    }
+    engine.commit(txn).unwrap();
+
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let book = AccessBook::load(&engine, txn, "erin").unwrap();
+    let session = ResolvedSession::resolve(&engine, txn, "erin").unwrap();
+    for (kind, object, privilege, expected) in [
+        (ObjectKind::Table, "public.a1", Privilege::Delete, true),
+        (ObjectKind::Table, "public.a2", Privilege::Select, false),
+        (ObjectKind::Table, "public.a3", Privilege::Select, false),
+        (ObjectKind::Table, "public.a4", Privilege::Select, true),
+        (ObjectKind::Table, "public.a4", Privilege::Insert, false),
+        (ObjectKind::Function, "fa", Privilege::Execute, true),
+        (ObjectKind::Function, "fb", Privilege::Execute, false),
+    ] {
+        assert_eq!(
+            book.holds_any(kind, object, &[privilege]),
+            expected,
+            "{object} {privilege:?}"
+        );
+        assert_eq!(
+            session
+                .has_privilege(&engine, txn, kind, object, privilege)
+                .unwrap(),
+            expected,
+            "{object} {privilege:?}"
+        );
+    }
+    assert!(book.owns(ObjectKind::Table, "public.a1"));
+    assert!(!book.owns(ObjectKind::Table, "public.a2"));
+    assert!(!book.owns(ObjectKind::Table, "public.a3"));
+    assert!(
+        AccessBook::load(&engine, txn, crate::BOOTSTRAP_SUPERUSER)
+            .unwrap()
+            .owns(ObjectKind::Table, "public.a2")
+    );
+}
+
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches
 /// the next statement of that transaction, for a statement that was allowed before.
 #[test]

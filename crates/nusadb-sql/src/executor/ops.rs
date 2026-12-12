@@ -4008,7 +4008,7 @@ pub(super) fn run_info_schema(
     let mut rows = match view {
         V::Tables => info_schema_tables(engine, txn),
         V::Columns => info_schema_columns(scope, engine, txn),
-        V::Schemata => info_schema_schemata(engine),
+        V::Schemata => info_schema_schemata(engine, txn),
         V::Views => info_schema_views(engine, txn),
         V::TableConstraints => info_schema_table_constraints(engine, txn),
         V::KeyColumnUsage => info_schema_key_column_usage(engine, txn),
@@ -4131,17 +4131,24 @@ const fn fk_rule_text(action: nusadb_core::FkAction) -> &'static str {
     }
 }
 
-/// `information_schema.referential_constraints`: one row per FOREIGN KEY, with the parent's
-/// PRIMARY KEY / UNIQUE constraint it references and the ON UPDATE / ON DELETE rules.
+/// `information_schema.referential_constraints`: one row per FOREIGN KEY of a table whose constraints
+/// the session may see, with the parent's PRIMARY KEY / UNIQUE constraint it references and the
+/// ON UPDATE / ON DELETE rules.
 /// `match_option` is always `NONE` (the only match form in surface).
 fn info_schema_referential_constraints(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
+    let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !super::info_access::sees_table_rules(
+                &book,
+                &super::info_access::table_object(namespace, name),
+            )
+        {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, namespace, name)? else {
@@ -4186,17 +4193,24 @@ fn info_schema_referential_constraints(
     Ok(rows)
 }
 
-/// `information_schema.check_constraints`: one row per user CHECK constraint with its predicate
-/// text. Synthetic type-bound checks (a VARCHAR(n) length / narrow-int range) are an implementation
+/// `information_schema.check_constraints`: one row per user CHECK constraint of a table the session
+/// owns, with its predicate text. Synthetic type-bound checks (a VARCHAR(n) length / narrow-int range) are an implementation
 /// detail of the declared type and stay hidden, as in `table_constraints`.
 fn info_schema_check_constraints(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
+    let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        // A CHECK constraint's clause is shown to its table's owner only.
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !book.owns(
+                ast::ObjectKind::Table,
+                &super::info_access::table_object(namespace, name),
+            )
+        {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, namespace, name)? else {
@@ -4225,11 +4239,26 @@ fn info_schema_check_constraints(
     Ok(rows)
 }
 
-/// `information_schema.routines`: one row per SQL function and procedure. A function reports its
-/// return type and language; a procedure has no return type (`data_type` NULL) and is always `SQL`.
+/// `information_schema.routines`: one row per SQL function and procedure the session owns or may
+/// call (see `info_access`), with its body for a session that owns it (`NULL` for any other). A
+/// function reports its return type and language; a procedure has no return type (`data_type`
+/// NULL).
 fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let book = super::info_access::book(engine, txn)?;
+    // A routine's body is shown to its owner only.
+    let body = |kind: ast::ObjectKind, key: &str, body: String| {
+        if book.owns(kind, key) {
+            ast::Value::Text(body)
+        } else {
+            ast::Value::Null
+        }
+    };
     let mut rows = Vec::new();
     for f in super::function::all_functions(engine, txn)? {
+        let key = super::function::routine_key(&f.schema, &f.name);
+        if !super::info_access::sees_routine(&book, ast::ObjectKind::Function, &key) {
+            continue;
+        }
         let language = match f.language {
             ast::FunctionLanguage::Sql => "SQL",
             ast::FunctionLanguage::NusaScript => "NUSASCRIPT",
@@ -4241,15 +4270,19 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("FUNCTION".to_owned()),
             ast::Value::Text(info_schema_data_type(f.return_type).to_owned()),
             ast::Value::Text(language.to_owned()),
-            ast::Value::Text(f.body),
+            body(ast::ObjectKind::Function, &key, f.body),
         ]);
     }
     for proc in super::procedure::all_procedures(engine, txn)? {
-        let body = proc.body;
+        let key = super::function::routine_key(&proc.schema, &proc.name);
+        if !super::info_access::sees_routine(&book, ast::ObjectKind::Procedure, &key) {
+            continue;
+        }
+        let text = proc.body;
         // A procedure's language is not stored, but its body reveals it: a script `BEGIN … END`
         // block runs through the interpreter, a plain statement list is SQL. Report it the same way
         // a function does, rather than always claiming SQL.
-        let language = if crate::parser::is_script(&body) {
+        let language = if crate::parser::is_script(&text) {
             "NUSASCRIPT"
         } else {
             "SQL"
@@ -4261,7 +4294,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("PROCEDURE".to_owned()),
             ast::Value::Null,
             ast::Value::Text(language.to_owned()),
-            ast::Value::Text(body),
+            body(ast::ObjectKind::Procedure, &key, text),
         ]);
     }
     Ok(rows)
@@ -4272,20 +4305,13 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
 /// altered). Every sequence is a 64-bit integer counter, so the numeric columns are fixed.
 fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
-    let user = super::session_ctx::current_user();
-    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
-    let kind = crate::ast::ObjectKind::Sequence;
-    let privileges = crate::ast::Privilege::all_for(kind);
+    let book = super::info_access::book(engine, txn)?;
     // A sequence of a schema other than the default one is keyed `schema.name`: the view reports
     // the schema it was made in and the name within it.
     let attributed = super::object_schema::load(engine, txn)?;
     for def in super::seqcatalog::list(engine, txn)? {
-        // A sequence is listed for a role with some privilege on it.
-        let mut visible = false;
-        for &privilege in &privileges {
-            visible = visible || session.has_privilege(engine, txn, kind, &def.name, privilege)?;
-        }
-        if !visible {
+        // A sequence is listed for a role that owns it or holds some privilege on it.
+        if !super::info_access::sees_sequence(&book, &def.name) {
             continue;
         }
         let (schema, name) =
@@ -4386,8 +4412,9 @@ const fn constraint_type_name(kind: nusadb_core::engine::ConstraintKind) -> &'st
     }
 }
 
-/// `information_schema.table_constraints`: one row per PK/UNIQUE/FK/CHECK constraint of every user
-/// table, sourced from the engine's catalog.
+/// `information_schema.table_constraints`: one row per PK/UNIQUE/FK/CHECK constraint of each user
+/// table whose constraints the session may see (see `info_access`), sourced from the engine's
+/// catalog.
 fn info_schema_table_constraints(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -4395,9 +4422,15 @@ fn info_schema_table_constraints(
     let mut rows = Vec::new();
     let deferral = super::deferred::all_rows(engine, txn)?;
     let yes_no = |b: bool| ast::Value::Text(if b { "YES" } else { "NO" }.to_owned());
+    let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !super::info_access::sees_table_rules(
+                &book,
+                &super::info_access::table_object(namespace, name),
+            )
+        {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, namespace, name)? else {
@@ -4437,14 +4470,18 @@ fn info_schema_table_constraints(
     Ok(rows)
 }
 
-/// `information_schema.key_column_usage`: one row per (key constraint, key column) with the column's
-/// 1-based position in the key. `CHECK` constraints have no key columns, so they do not
-/// appear. Backs JDBC `getPrimaryKeys`.
+/// `information_schema.key_column_usage`: one row per (key constraint, key column) the session may
+/// see the column of, with the column's 1-based position in the key. `CHECK` constraints have no
+/// key columns, so they do not appear. Backs JDBC `getPrimaryKeys`.
 fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
+    let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        let object = super::info_access::table_object(namespace, name);
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !super::info_access::sees_table(&book, &object)
+        {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, namespace, name)? else {
@@ -4452,6 +4489,10 @@ fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Resul
         };
         for c in engine.list_constraints_as_of(txn, schema.id)? {
             for (pos, col) in c.columns.iter().enumerate() {
+                // A key column is listed to a session that may see that column.
+                if !super::info_access::sees_column(&book, &object, col) {
+                    continue;
+                }
                 rows.push(vec![
                     catalog_name(),
                     ast::Value::Text(namespace.clone()),
@@ -4468,8 +4509,8 @@ fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Resul
     Ok(rows)
 }
 
-/// `information_schema.statistics`: one row per (index, key column) with the column's 1-based
-/// position — an index-metadata view. `non_unique` is 0 for a unique index, 1 otherwise.
+/// `information_schema.statistics`: one row per (index, key column) of each table the session may
+/// see, with the column's 1-based position: an index-metadata view. `non_unique` is 0 for a unique index, 1 otherwise.
 /// Backs JDBC `getIndexInfo`.
 fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
@@ -4485,8 +4526,12 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
                 ast::Value::Text(col.to_owned()),
             ]
         };
+    let book = super::info_access::book(engine, txn)?;
+    let sees = |schema: &str, table: &str| {
+        super::info_access::sees_table(&book, &super::info_access::table_object(schema, table))
+    };
     for (schema_name, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !sees(schema_name, name) {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, schema_name, name)? else {
@@ -4510,6 +4555,9 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     // enumerate them too; otherwise a vector index is invisible to catalog introspection, only
     // showing up in `EXPLAIN`. A vector index is never unique.
     for vidx in crate::executor::list_vector_indexes(engine, txn)? {
+        if !sees(&vidx.schema, &vidx.table) {
+            continue;
+        }
         let Some(schema) = engine.lookup_table_as_of_in(txn, &vidx.schema, &vidx.table)? else {
             continue;
         };
@@ -4528,11 +4576,13 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
 }
 
 /// `information_schema.tables`: one row per user table, `table_type` `BASE TABLE`, and per
-/// materialized view, `table_type` `MATERIALIZED VIEW`. A materialized view's rows are held in a
-/// table of its name in the default schema, which the materialized-view catalog names; a plain view
-/// holds no rows and is listed in `information_schema.views`.
+/// materialized view, `table_type` `MATERIALIZED VIEW`, that the session may see (see
+/// `info_access`). A materialized view's rows are held in a table of its name in the default
+/// schema, which the materialized-view catalog names; a plain view holds no rows and is listed in
+/// `information_schema.views`.
 fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let tables = engine.list_tables_qualified_as_of(txn)?;
+    let book = super::info_access::book(engine, txn)?;
     let catalog_rows = super::ddl::scan_catalog_tuples(engine, txn, super::MATVIEW_CATALOG)?;
     let mut matviews = NameSet::with_capacity(catalog_rows.len());
     for tuple in &catalog_rows {
@@ -4541,7 +4591,12 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
     let mut rows = Vec::with_capacity(tables.len());
     for (schema, name) in tables {
         // Skip system tables (nusadb_* prefix) from the engine's list.
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !super::info_access::sees_table(
+                &book,
+                &super::info_access::table_object(&schema, &name),
+            )
+        {
             continue;
         }
         let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(&name) {
@@ -4605,29 +4660,24 @@ impl<'a> NameSet<'a> {
     }
 }
 
-/// `information_schema.columns`: one row per column of every user table, then one per column of
-/// each plain view the session may see a column of (see `info_columns`). The type name and identity
-/// columns of a table's column are `NULL` where the reference would not show the session that
-/// column.
+/// `information_schema.columns`: one row per column of a user table, then one per column of a plain
+/// view, that the session may see: it owns the table or view, or holds `SELECT`, `INSERT`,
+/// `UPDATE` or `REFERENCES` on it or on the column (see `info_access`).
 fn info_schema_columns(
     scope: &crate::planner::InfoSchemaScope,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
-    let user = super::session_ctx::current_user();
-    let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
+    let book = super::info_access::book(engine, txn)?;
     let mut tables = engine.list_tables_qualified_as_of(txn)?;
     tables.retain(|(schema_name, name)| {
-        !name.starts_with(crate::SYSTEM_TABLE_PREFIX) && scope.admits(schema_name, name)
+        !name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            && scope.admits(schema_name, name)
+            && super::info_access::sees_table(
+                &book,
+                &super::info_access::table_object(schema_name, name),
+            )
     });
-    if !session.is_superuser() {
-        // The owner and grants of every listed table in one pass over each access catalog.
-        let objects: Vec<(ast::ObjectKind, String)> = tables
-            .iter()
-            .map(|(schema_name, name)| (ast::ObjectKind::Table, format!("{schema_name}.{name}")))
-            .collect();
-        session.read_ahead(engine, txn, &objects)?;
-    }
     let mut rows = Vec::new();
     for (schema_name, name) in &tables {
         // Resolve within the table's own namespace so a schema-qualified table's columns are read
@@ -4642,8 +4692,11 @@ fn info_schema_columns(
             engine,
             txn,
         )?;
-        let object = format!("{schema_name}.{name}");
+        let object = super::info_access::table_object(schema_name, name);
         for (pos, col) in schema.columns.iter().enumerate() {
+            if !super::info_access::sees_column(&book, &object, &col.name) {
+                continue;
+            }
             let stored = defaults
                 .iter()
                 .find(|(c, _)| *c == col.name)
@@ -4657,25 +4710,21 @@ fn info_schema_columns(
                 col.nullable,
                 stored,
             );
-            if super::info_columns::column_visible(&session, engine, txn, &object, &col.name)? {
-                let enum_type = if col.ty == ColumnType::Enum {
-                    super::lookup_enum_column(engine, txn, schema_name, name, &col.name)?
-                } else {
-                    None
-                };
-                row.extend(super::info_columns::udt_columns(
-                    col.ty,
-                    enum_type.as_deref(),
-                ));
-                row.extend(super::info_columns::identity_columns(stored, engine, txn)?);
+            let enum_type = if col.ty == ColumnType::Enum {
+                super::lookup_enum_column(engine, txn, schema_name, name, &col.name)?
             } else {
-                row.extend(std::iter::repeat_n(ast::Value::Null, 5));
-            }
+                None
+            };
+            row.extend(super::info_columns::udt_columns(
+                col.ty,
+                enum_type.as_deref(),
+            ));
+            row.extend(super::info_columns::identity_columns(stored, engine, txn)?);
             rows.push(row);
         }
     }
     rows.extend(super::info_columns::view_column_rows(
-        scope, engine, txn, &session,
+        scope, engine, txn, &book,
     )?);
     Ok(rows)
 }
@@ -4817,10 +4866,10 @@ pub(super) const fn numeric_scale(ty: ColumnType) -> Option<u32> {
     }
 }
 
-/// `information_schema.schemata`: one row per schema — the implicit `public` namespace, the synthetic
-/// `information_schema` catalog namespace, plus every `CREATE SCHEMA` namespace. Emitted sorted
-/// by name for deterministic output.
-fn info_schema_schemata(engine: &dyn StorageEngine) -> Result<Vec<Row>, Error> {
+/// `information_schema.schemata`: one row per schema the session may see (see `info_access`), with
+/// its owner: the implicit `public` namespace, the synthetic `information_schema` catalog
+/// namespace, plus every `CREATE SCHEMA` namespace. Emitted sorted by name for deterministic output.
+fn info_schema_schemata(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     // `public` and the synthetic `information_schema` always exist; created namespaces add to them.
     let mut names: Vec<String> = vec![
         nusadb_core::PUBLIC_SCHEMA.to_owned(),
@@ -4828,22 +4877,35 @@ fn info_schema_schemata(engine: &dyn StorageEngine) -> Result<Vec<Row>, Error> {
     ];
     names.extend(engine.list_schemas()?.into_iter().map(|(_, n)| n));
     names.sort();
-    Ok(names
+    names.dedup();
+    let book = super::info_access::book(engine, txn)?;
+    names.retain(|name| super::info_access::sees_schema(&book, name));
+    let objects: Vec<(ast::ObjectKind, String)> = names
         .iter()
+        .map(|name| (ast::ObjectKind::Schema, name.clone()))
+        .collect();
+    let mut owners = crate::rbac::latest_owners(engine, txn, &objects)?;
+    Ok(names
+        .into_iter()
         .map(|schema| {
+            let owner = owners
+                .remove(&(ast::ObjectKind::Schema, schema.clone()))
+                .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned());
             vec![
                 catalog_name(),
-                ast::Value::Text(schema.clone()),
-                ast::Value::Text(crate::BOOTSTRAP_SUPERUSER.to_owned()),
+                ast::Value::Text(schema),
+                ast::Value::Text(owner),
             ]
         })
         .collect())
 }
 
-/// `information_schema.views`: one row per non-materialized view with its defining SQL. Materialized
-/// views are intentionally excluded (per the SQL standard they are not `information_schema.views`;
-/// they surface as `BASE TABLE`s in `information_schema.tables` via their backing table).
+/// `information_schema.views`: one row per non-materialized view the session may see (see
+/// `info_access`), with its defining SQL for a session that owns it (`NULL` for any other).
+/// Materialized views are intentionally excluded (per the SQL standard they are not
+/// `information_schema.views`; they surface in `information_schema.tables`).
 fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let book = super::info_access::book(engine, txn)?;
     let mut rows = Vec::new();
     // Non-materialized views are stored in the `nusadb_views` catalog table; scan it directly.
     if let Some(cat) = engine.lookup_table(super::VIEW_CATALOG)? {
@@ -4855,11 +4917,20 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
             if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice() {
                 let (view_schema, name) =
                     split_object_key(&attributed, super::object_schema::VIEW, n);
+                let object = super::info_access::table_object(&view_schema, &name);
+                if !super::info_access::sees_table(&book, &object) {
+                    continue;
+                }
+                let definition = if book.owns(ast::ObjectKind::Table, &object) {
+                    ast::Value::Text(def.clone())
+                } else {
+                    ast::Value::Null
+                };
                 rows.push(vec![
                     catalog_name(),
                     ast::Value::Text(view_schema),
                     ast::Value::Text(name),
-                    ast::Value::Text(def.clone()),
+                    definition,
                 ]);
             }
         }

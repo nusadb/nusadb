@@ -1,6 +1,7 @@
 //! A read of `information_schema.columns` that names its schema or table returns exactly the rows
 //! of the full read that match, to a role that may use some columns and not others, for tables and
-//! for views, whatever the case or quoting of the names.
+//! for views, whatever the case or quoting of the names. A role is listed only the columns it may
+//! use.
 
 #![allow(
     clippy::unwrap_used,
@@ -117,7 +118,8 @@ async fn a_filtered_read_returns_the_matching_rows_of_the_full_read() {
             either
         );
     }
-    // Every table's columns are listed to every role; the type names only of those it may use.
+    // A role is listed the columns it may use: those of a table it holds a privilege on, and those
+    // a column grant names.
     assert_eq!(
         lines(
             &mut db.alice,
@@ -125,12 +127,15 @@ async fn a_filtered_read_returns_the_matching_rows_of_the_full_read() {
              WHERE table_name = 't'"
         )
         .await,
-        [
-            "app|a|-",
-            "app|secret|text",
-            "public|a|int4",
-            "public|b|-",
-            "public|c|numeric"
-        ]
+        ["app|secret|text", "public|a|int4", "public|c|numeric"]
+    );
+    // A table it holds nothing on is not listed at all.
+    assert!(
+        lines(
+            &mut db.alice,
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'u'"
+        )
+        .await
+        .is_empty()
     );
 }
