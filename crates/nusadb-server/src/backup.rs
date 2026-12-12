@@ -239,6 +239,10 @@ fn build(
         let info = engine
             .backup_into(&target)
             .map_err(|e| io::Error::other(format!("database {db}: {e}")))?;
+        // The database's owner, which the restored copy keeps.
+        if let Some(dir) = target.parent() {
+            manager.copy_owner(&db, dir)?;
+        }
         // The directories between the backup and the database's files, made durable below.
         let mut dir = target.parent();
         while let Some(d) = dir.filter(|d| *d != partial) {
@@ -464,6 +468,9 @@ mod tests {
     use super::*;
     use crate::database_manager::{AutoAnalyzeConfig, DurabilityOptions};
 
+    /// The bootstrap superuser, who owns what these tests create.
+    const ROOT: &str = nusadb_sql::BOOTSTRAP_SUPERUSER;
+
     fn manager(dir: &Path, archive: Option<&Path>) -> DatabaseManager {
         DatabaseManager::open(
             dir,
@@ -486,7 +493,7 @@ mod tests {
     /// Database `db` with table `t` holding rows `0..n`.
     fn with_rows(m: &DatabaseManager, db: &str, n: u32) {
         if db != "nusadb" {
-            m.create(db, false).unwrap();
+            m.create(db, false, ROOT).unwrap();
         }
         let engine = m.open(db).unwrap().unwrap();
         let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
@@ -570,6 +577,14 @@ mod tests {
         std::fs::remove_file(restored.path().join("BACKUP")).unwrap();
         let r = manager(restored.path(), None);
         assert_eq!(r.list(), vec!["nusadb".to_owned(), "shop".to_owned()]);
+        // Each database keeps its owner.
+        assert_eq!(
+            r.list_owners(),
+            vec![
+                ("nusadb".to_owned(), Some(ROOT.to_owned())),
+                ("shop".to_owned(), Some(ROOT.to_owned())),
+            ]
+        );
         assert_eq!(row_count(&r, "nusadb"), 30);
         assert_eq!(row_count(&r, "shop"), 70);
     }

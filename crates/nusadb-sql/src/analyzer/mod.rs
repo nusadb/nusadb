@@ -1368,9 +1368,15 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 if_not_exists: cd.if_not_exists,
             }))
         },
-        ast::Statement::AlterDatabase(ad) => Ok(LogicalPlan::AlterDatabase(AlterDatabasePlan {
-            name: ad.name,
-        })),
+        ast::Statement::AlterDatabase(ad) => {
+            // A server answers ALTER DATABASE itself, against the database's owner. A session with
+            // no server behind it knows no owner, so it allows only what a database without a
+            // recorded owner allows: a superuser.
+            dcl::require_superuser(catalog, "alter a database")?;
+            Ok(LogicalPlan::AlterDatabase(AlterDatabasePlan {
+                name: ad.name,
+            }))
+        },
         // DROP DATABASE empties the single database's tables (backing them up first unless FIX); the
         // executor does the work against the engine.
         ast::Statement::DropDatabase(dd) => {

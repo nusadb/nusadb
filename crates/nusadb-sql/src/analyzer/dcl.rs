@@ -274,9 +274,9 @@ pub(super) fn require_routine_execute(
     )))
 }
 
-/// Emptying the whole database (`DROP DATABASE`) is a cluster-level operation with no finer
-/// ownership model yet, so it is restricted to a superuser — fail-closed until a database-owner
-/// model exists.
+/// A database statement run by a session with no server behind it (`DROP DATABASE`, which empties
+/// the database, and `ALTER DATABASE`): no database owner is known there, so it is restricted to a
+/// superuser. A server answers these itself, against the database's recorded owner.
 pub(super) fn require_superuser(catalog: &dyn Catalog, action: &str) -> Result<(), Error> {
     if catalog.is_superuser() {
         return Ok(());

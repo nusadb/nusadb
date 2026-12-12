@@ -836,14 +836,28 @@ pub struct DropDatabase {
     pub force: bool,
 }
 
-/// `ALTER DATABASE name ...` — a single-database compatibility no-op.
+/// `ALTER DATABASE name ...`.
 ///
-/// NusaDB has one database per data directory with no database-level options to alter, so any
-/// `ALTER DATABASE` is accepted and ignored, letting ecosystem scripts run unchanged.
+/// `OWNER TO` records the database's new owner. Every other form is accepted and changes nothing
+/// (there are no database-level options to apply), letting ecosystem scripts run unchanged; each is
+/// still allowed only to whom the statement would be allowed to change the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterDatabase {
-    /// Database name (recorded for the command tag / EXPLAIN; otherwise unused).
+    /// Database name.
     pub name: String,
+    /// What the statement asks for.
+    pub action: AlterDatabaseAction,
+}
+
+/// What an [`AlterDatabase`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterDatabaseAction {
+    /// `RENAME TO new_name`.
+    Rename(String),
+    /// `OWNER TO role`.
+    Owner(crate::ast::RoleSpec),
+    /// Anything else (`SET`, `RESET`, `WITH ...`): accepted and ignored.
+    Other,
 }
 
 /// `CREATE SEQUENCE [IF NOT EXISTS] name [options...]`.

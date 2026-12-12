@@ -21,7 +21,7 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
 use nusadb_wire::{
     BackendMessage, ClusterError, Connection, DatabaseCluster, FrontendMessage, PROTOCOL_VERSION,
-    ServerConfig, serve_cluster_with_shutdown,
+    Requester, ServerConfig, serve_cluster_with_shutdown,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -29,6 +29,8 @@ use tokio::net::{TcpListener, TcpStream};
 /// database, isolation, the same create/drop guards) without touching the filesystem.
 struct MockCluster {
     engines: Mutex<HashMap<String, Arc<dyn StorageEngine>>>,
+    /// The recorded owner of each database created through the wire.
+    owners: Mutex<HashMap<String, String>>,
 }
 
 impl MockCluster {
@@ -37,6 +39,7 @@ impl MockCluster {
         engines.insert("nusadb".to_owned(), Arc::new(BtreeEngine::new()));
         Self {
             engines: Mutex::new(engines),
+            owners: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -46,7 +49,7 @@ impl DatabaseCluster for MockCluster {
         Ok(self.engines.lock().unwrap().get(name).cloned())
     }
 
-    fn create(&self, name: &str, if_not_exists: bool) -> Result<bool, ClusterError> {
+    fn create(&self, name: &str, if_not_exists: bool, owner: &str) -> Result<bool, ClusterError> {
         let mut engines = self.engines.lock().unwrap();
         if engines.contains_key(name) {
             return if if_not_exists {
@@ -56,6 +59,10 @@ impl DatabaseCluster for MockCluster {
             };
         }
         engines.insert(name.to_owned(), Arc::new(BtreeEngine::new()));
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), owner.to_owned());
         Ok(true)
     }
 
@@ -64,7 +71,18 @@ impl DatabaseCluster for MockCluster {
         name: &str,
         if_exists: bool,
         connected: &str,
+        requester: &Requester,
     ) -> Result<bool, ClusterError> {
+        let mut engines = self.engines.lock().unwrap();
+        if !engines.contains_key(name) {
+            return if if_exists {
+                Ok(false)
+            } else {
+                Err(ClusterError::NotFound(name.to_owned()))
+            };
+        }
+        let owner = self.owners.lock().unwrap().get(name).cloned();
+        requester.may_alter(name, owner.as_deref())?;
         if name == connected {
             return Err(ClusterError::InUse(name.to_owned()));
         }
@@ -73,14 +91,42 @@ impl DatabaseCluster for MockCluster {
                 "cannot drop the default database".to_owned(),
             ));
         }
-        let mut engines = self.engines.lock().unwrap();
-        if engines.remove(name).is_some() {
-            Ok(true)
-        } else if if_exists {
-            Ok(false)
-        } else {
-            Err(ClusterError::NotFound(name.to_owned()))
+        engines.remove(name);
+        self.owners.lock().unwrap().remove(name);
+        Ok(true)
+    }
+
+    fn owner(&self, name: &str) -> Result<Option<String>, ClusterError> {
+        if !self.engines.lock().unwrap().contains_key(name) {
+            return Err(ClusterError::NotFound(name.to_owned()));
         }
+        Ok(self.owners.lock().unwrap().get(name).cloned())
+    }
+
+    fn set_owner(
+        &self,
+        name: &str,
+        new_owner: &str,
+        requester: &Requester,
+    ) -> Result<(), ClusterError> {
+        let owner = self.owner(name)?;
+        requester.may_give(name, owner.as_deref(), new_owner)?;
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), new_owner.to_owned());
+        Ok(())
+    }
+
+    fn list_owners(&self) -> Vec<(String, Option<String>)> {
+        let owners = self.owners.lock().unwrap();
+        self.list()
+            .into_iter()
+            .map(|name| {
+                let owner = owners.get(&name).cloned();
+                (name, owner)
+            })
+            .collect()
     }
 
     fn list(&self) -> Vec<String> {
@@ -297,7 +343,9 @@ async fn multiple_databases_create_isolate_and_drop_over_the_wire() {
     ));
 
     // Connecting to the bootstrap default works; CREATE DATABASE registers a new one.
-    let mut def = connect(addr, "nusadb").await.expect("connect default");
+    let mut def = connect_as(addr, "nusadb", "nusadb-root")
+        .await
+        .expect("connect default");
     assert_eq!(
         run(&mut def, "CREATE DATABASE shop").await,
         Outcome::Done("CREATE DATABASE".to_owned())
@@ -380,7 +428,9 @@ async fn nusadb_databases_catalog_lists_the_cluster() {
         std::future::pending::<()>(),
     ));
 
-    let mut def = connect(addr, "nusadb").await.expect("connect default");
+    let mut def = connect_as(addr, "nusadb", "nusadb-root")
+        .await
+        .expect("connect default");
     // `SHOW` reads only a configuration parameter, so `SHOW DATABASES` — a non-standard listing
     // statement, not a parameter — is rejected loudly (unrecognized-parameter error), while
     // `SHOW <config-param>` still works.
@@ -443,7 +493,9 @@ async fn database_ops_are_refused_inside_a_transaction_block() {
         std::future::pending::<()>(),
     ));
 
-    let mut c = connect(addr, "nusadb").await.expect("connect");
+    let mut c = connect_as(addr, "nusadb", "nusadb-root")
+        .await
+        .expect("connect");
     assert_eq!(
         run(&mut c, "CREATE DATABASE keepme").await,
         Outcome::Done("CREATE DATABASE".to_owned())
@@ -493,6 +545,199 @@ async fn database_ops_are_refused_inside_a_transaction_block() {
         Outcome::Done("DROP DATABASE".to_owned())
     );
     assert!(!cluster.list().contains(&"keepme".to_owned()));
+
+    server.abort();
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cluster walked through each role and statement in order"
+)]
+async fn database_statements_need_the_owner_or_the_attribute_they_name() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE alice LOGIN CREATEDB",
+        "CREATE ROLE plain LOGIN",
+        "CREATE ROLE team CREATEDB",
+        "GRANT alice TO plain",
+        "GRANT team TO plain",
+        "CREATE DATABASE rootdb",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+
+    // A role with CREATEDB creates a database and owns it; the catalog says so.
+    let mut alice = connect_as(addr, "nusadb", "alice").await.unwrap();
+    assert_eq!(
+        run(&mut alice, "CREATE DATABASE adb").await,
+        done("CREATE DATABASE")
+    );
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT owner FROM nusadb_databases WHERE name = 'adb'"
+        )
+        .await,
+        "alice"
+    );
+
+    // Neither a role without CREATEDB, nor a login with no role, nor a member of a role that has
+    // it creates one; a member of the owner does not own it.
+    for user in ["plain", "nobody"] {
+        let mut c = connect_as(addr, "nusadb", user).await.unwrap();
+        assert_eq!(
+            run(&mut c, "CREATE DATABASE theirs").await,
+            err("42501"),
+            "{user}"
+        );
+        assert_eq!(
+            run(&mut c, "CREATE DATABASE IF NOT EXISTS adb").await,
+            err("42501")
+        );
+        for sql in [
+            "DROP DATABASE adb",
+            "DROP DATABASE IF EXISTS adb",
+            "DROP DATABASE rootdb",
+            "ALTER DATABASE adb RENAME TO stolen",
+            "ALTER DATABASE adb OWNER TO plain",
+            "ALTER DATABASE adb SET work_mem = '64kB'",
+            "ALTER DATABASE adb RESET ALL",
+        ] {
+            assert_eq!(run(&mut c, sql).await, err("42501"), "{user}: {sql}");
+        }
+        // A missing database answers as missing, as it does for anyone.
+        assert_eq!(run(&mut c, "DROP DATABASE ghost").await, err("3D000"));
+        assert_eq!(
+            run(&mut c, "DROP DATABASE IF EXISTS ghost").await,
+            done("DROP DATABASE")
+        );
+        assert_eq!(
+            run(&mut c, "ALTER DATABASE ghost SET x = 1").await,
+            err("3D000")
+        );
+    }
+    assert!(cluster.list().contains(&"adb".to_owned()));
+
+    // A role acting through SET ROLE uses that role's attributes, and owns nothing by it.
+    let mut plain = connect_as(addr, "nusadb", "plain").await.unwrap();
+    assert_eq!(run(&mut plain, "SET ROLE alice").await, done("SET"));
+    assert_eq!(run(&mut plain, "DROP DATABASE adb").await, err("42501"));
+    assert_eq!(run(&mut plain, "SET ROLE team").await, done("SET"));
+    assert_eq!(
+        run(&mut plain, "CREATE DATABASE tdb").await,
+        done("CREATE DATABASE")
+    );
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT owner FROM nusadb_databases WHERE name = 'tdb'"
+        )
+        .await,
+        "team"
+    );
+
+    // The owner alters and renames its own database (both accepted, neither changes anything
+    // else), may not give it away, and drops it. A database of another role stays out of reach.
+    for sql in [
+        "ALTER DATABASE adb SET work_mem = '64kB'",
+        "ALTER DATABASE adb RENAME TO adb2",
+        "ALTER DATABASE adb OWNER TO alice",
+        "ALTER DATABASE adb OWNER TO CURRENT_USER",
+    ] {
+        assert_eq!(run(&mut alice, sql).await, done("ALTER DATABASE"), "{sql}");
+    }
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE adb OWNER TO plain").await,
+        err("42501")
+    );
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE adb OWNER TO ghost").await,
+        err("42704")
+    );
+    assert_eq!(run(&mut alice, "DROP DATABASE rootdb").await, err("42501"));
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE rootdb SET x = 1").await,
+        err("42501")
+    );
+    // Inside a block a refusal fails the block; OWNER TO is not run there at all.
+    assert_eq!(run(&mut alice, "BEGIN").await, done("BEGIN"));
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE adb SET x = 1").await,
+        done("ALTER DATABASE")
+    );
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE adb OWNER TO alice").await,
+        err("25001")
+    );
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE adb SET x = 1").await,
+        err("25P02")
+    );
+    assert_eq!(run(&mut alice, "ROLLBACK").await, done("ROLLBACK"));
+    assert_eq!(run(&mut alice, "BEGIN").await, done("BEGIN"));
+    assert_eq!(
+        run(&mut alice, "ALTER DATABASE rootdb SET x = 1").await,
+        err("42501")
+    );
+    assert_eq!(run(&mut alice, "SELECT 1").await, err("25P02"));
+    assert_eq!(run(&mut alice, "ROLLBACK").await, done("ROLLBACK"));
+    assert_eq!(
+        run(&mut alice, "DROP DATABASE adb").await,
+        done("DROP DATABASE")
+    );
+
+    // Without CREATEDB an owner may still drop its database but not rename it.
+    assert_eq!(
+        run(&mut root, "CREATE DATABASE given").await,
+        done("CREATE DATABASE")
+    );
+    assert_eq!(
+        run(&mut root, "ALTER DATABASE given OWNER TO plain").await,
+        done("ALTER DATABASE")
+    );
+    let mut plain = connect_as(addr, "nusadb", "plain").await.unwrap();
+    assert_eq!(
+        run(&mut plain, "ALTER DATABASE given RENAME TO g2").await,
+        err("42501")
+    );
+    assert_eq!(
+        run(&mut plain, "ALTER DATABASE given SET x = 1").await,
+        done("ALTER DATABASE")
+    );
+    assert_eq!(
+        run(&mut plain, "DROP DATABASE given").await,
+        done("DROP DATABASE")
+    );
+
+    // A superuser acts on every database, and gives one to an existing role only.
+    assert_eq!(
+        run(&mut root, "ALTER DATABASE rootdb OWNER TO ghost").await,
+        err("42704")
+    );
+    assert_eq!(
+        run(&mut root, "DROP DATABASE tdb").await,
+        done("DROP DATABASE")
+    );
+    assert_eq!(
+        run(&mut root, "DROP DATABASE rootdb").await,
+        done("DROP DATABASE")
+    );
 
     server.abort();
 }
@@ -601,7 +846,9 @@ async fn notify_is_scoped_per_database_and_self_delivers() {
         std::future::pending::<()>(),
     ));
 
-    let mut def = connect(addr, "nusadb").await.expect("connect default");
+    let mut def = connect_as(addr, "nusadb", "nusadb-root")
+        .await
+        .expect("connect default");
     run(&mut def, "CREATE DATABASE shop").await;
 
     // A listener on `nusadb`; a notifier on `shop` sends the same channel name.

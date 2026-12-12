@@ -3507,13 +3507,16 @@ fn run_statement_streaming(
     // Parsed (and parameter-bound) by the caller on the reactor — a parse error never reaches
     // this function.
     let mut stmt = stmt;
-    // CREATE/DROP DATABASE are cluster operations handled by the server, not the engine.
+    // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
     // They produce a command tag (no rows), like a transaction-control statement.
-    if let Some(result) = intercept_database_stmt(
+    if let Some((result, state)) = intercept_database_stmt(
         cluster,
+        engine,
         database,
-        in_transaction_block(&state),
+        state,
         effective_read_only(engine, state, settings),
+        user,
+        settings,
         &stmt,
     ) {
         return StreamedRun::Done((
@@ -5230,15 +5233,18 @@ fn run_query_txn(
         Ok(stmt) => stmt,
         Err(e) => return (Err(e), state),
     };
-    // CREATE/DROP DATABASE are cluster operations handled by the server, not the engine.
-    if let Some(result) = intercept_database_stmt(
+    // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
+    if let Some(outcome) = intercept_database_stmt(
         cluster,
+        engine,
         database,
-        in_transaction_block(&state),
+        state,
         effective_read_only(engine, state, settings),
+        user,
+        settings,
         &stmt,
     ) {
-        return (result, state);
+        return outcome;
     }
     // `SELECT ... FROM nusadb_databases` lists the cluster (cross-engine wire-layer state); rewrite
     // it to an inline VALUES relation so the executor serves it with full SQL semantics.
@@ -5960,8 +5966,9 @@ fn show_result(
 }
 
 /// Rewrite a query's reference to the [`DATABASES_CATALOG`] (`nusadb_databases`) system catalog
-/// into an inline `(VALUES ...) AS nusadb_databases(name)` derived table sourced from
-/// `cluster.list()`.
+/// into an inline `(VALUES ...) AS nusadb_databases(name, owner)` derived table sourced from
+/// `cluster.list_owners()`: each database and its owner, NULL for a database with no recorded
+/// owner.
 ///
 /// The cluster's database list is wire-layer state (cross-database, spanning every engine), not
 /// any single engine's catalog, so a `SELECT ... FROM nusadb_databases` cannot resolve through the
@@ -5987,9 +5994,10 @@ fn rewrite_database_catalog(
 }
 
 /// Replace a bare `nusadb_databases` table reference with a `VALUES` relation of the cluster's
-/// database names (one `name` column). A no-op for anything else (including a derived table that
-/// merely shares the name). Never rewrites to an empty `VALUES` (unsupported) — there is always at
-/// least the default database, but the guard keeps it correct if the list is somehow empty.
+/// databases (`name`, and `owner`, NULL when none is recorded). A no-op for anything else
+/// (including a derived table that merely shares the name). Never rewrites to an empty `VALUES`
+/// (unsupported): there is always at least the default database, but the guard keeps it correct
+/// if the list is somehow empty.
 fn rewrite_databases_table_ref(
     table: &mut nusadb_sql::ast::TableRef,
     cluster: &dyn DatabaseCluster,
@@ -6003,9 +6011,21 @@ fn rewrite_databases_table_ref(
         return false;
     }
     let rows: Vec<Vec<nusadb_sql::ast::Expr>> = cluster
-        .list()
+        .list_owners()
         .into_iter()
-        .map(|db| vec![nusadb_sql::ast::Expr::Literal(Value::Text(db))])
+        .map(|(db, owner)| {
+            vec![
+                nusadb_sql::ast::Expr::Literal(Value::Text(db)),
+                // Typed, so a list where no database has an owner still has a text column.
+                nusadb_sql::ast::Expr::Cast {
+                    expr: Box::new(nusadb_sql::ast::Expr::Literal(
+                        owner.map_or(Value::Null, Value::Text),
+                    )),
+                    target: nusadb_core::ColumnType::Text,
+                    try_cast: false,
+                },
+            ]
+        })
         .collect();
     if rows.is_empty() {
         return false;
@@ -6019,7 +6039,7 @@ fn rewrite_databases_table_ref(
     table.name.clone_from(&alias);
     table.alias = Some(alias);
     table.values = Some(rows);
-    table.column_aliases = vec!["name".to_owned()];
+    table.column_aliases = vec!["name".to_owned(), "owner".to_owned()];
     true
 }
 
@@ -6076,47 +6096,245 @@ const fn in_transaction_block(state: &TxnState) -> bool {
     !matches!(state, TxnState::Auto)
 }
 
-/// Intercept `CREATE`/`DROP DATABASE` at the wire: these are cluster operations a
-/// single-engine SQL executor cannot perform, so the server runs them against its [`DatabaseCluster`]
-/// — mirroring the `SET`/`SHOW` interception. Returns `Some(result)` when `stmt` is a database
-/// statement (the caller skips the executor), `None` otherwise. `connected` is the connection's
-/// database (a connection cannot drop the database it is in); `in_transaction` rejects the operation
-/// inside a transaction block (active or aborted), since these are non-transactional.
+/// Intercept `CREATE`, `DROP` and `ALTER DATABASE` at the wire: these act on the
+/// [`DatabaseCluster`], which a single-engine SQL executor cannot reach, so the server runs them
+/// itself, mirroring the `SET`/`SHOW` interception. Returns `Some((result, state))` when `stmt` is a
+/// database statement (the caller skips the executor), `None` otherwise. `connected` is the
+/// connection's database (a connection cannot drop the database it is in); `CREATE` and `DROP` are
+/// refused inside a transaction block (active or aborted), since they are non-transactional.
+///
+/// Each is allowed only as [`Requester`](crate::cluster::Requester) says: `login` is the role the
+/// connection logged in as, and the role it acts as (`SET ROLE`) is read from `settings`; both are
+/// looked up in `engine`'s role catalog, under the open transaction block when there is one.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the statement's connection context: cluster, engine, database, state, user, settings"
+)]
 fn intercept_database_stmt(
     cluster: &dyn DatabaseCluster,
+    engine: &dyn StorageEngine,
     connected: &str,
-    in_transaction: bool,
+    state: TxnState,
     read_only: bool,
+    login: &str,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
     stmt: &nusadb_sql::ast::Statement,
-) -> Option<Result<ExecutionResult, nusadb_sql::Error>> {
+) -> Option<(Result<ExecutionResult, nusadb_sql::Error>, TxnState)> {
     use nusadb_sql::ast::Statement;
-    let (verb, name, flag, created) = match stmt {
-        Statement::CreateDatabase(cd) => ("CREATE DATABASE", &cd.name, cd.if_not_exists, true),
-        Statement::DropDatabase(dd) => ("DROP DATABASE", &dd.name, dd.if_exists, false),
+    let verb = match stmt {
+        Statement::CreateDatabase(_) => "CREATE DATABASE",
+        Statement::DropDatabase(_) => "DROP DATABASE",
+        Statement::AlterDatabase(ad) => {
+            return Some(alter_database_txn(
+                cluster, engine, state, read_only, login, settings, ad,
+            ));
+        },
         _ => return None,
     };
     if read_only {
-        return Some(Err(read_only::refusal(verb)));
+        return Some((Err(read_only::refusal(verb)), state));
     }
-    if in_transaction {
-        return Some(Err(nusadb_sql::Error::Coded {
-            message: format!("{verb} cannot run inside a transaction block"),
-            sqlstate: "25001", // active_sql_transaction
-        }));
+    if in_transaction_block(&state) {
+        return Some((
+            Err(nusadb_sql::Error::Coded {
+                message: format!("{verb} cannot run inside a transaction block"),
+                sqlstate: "25001", // active_sql_transaction
+            }),
+            state,
+        ));
     }
-    let outcome = if created {
-        cluster
-            .create(name, flag)
-            .map(|_| ExecutionResult::DatabaseCreated)
-    } else {
-        cluster
-            .drop_database(name, flag, connected)
-            .map(|_| ExecutionResult::DatabaseDropped)
+    let requester = match database_requester(engine, state, login, settings, None) {
+        Ok((requester, _)) => requester,
+        Err(e) => return Some((Err(e), state)),
     };
-    Some(outcome.map_err(|e| nusadb_sql::Error::Coded {
+    let outcome = match stmt {
+        Statement::CreateDatabase(cd) => requester
+            .may_create()
+            .and_then(|()| cluster.create(&cd.name, cd.if_not_exists, &requester.role))
+            .map(|_| ExecutionResult::DatabaseCreated),
+        Statement::DropDatabase(dd) => cluster
+            .drop_database(&dd.name, dd.if_exists, connected, &requester)
+            .map(|_| ExecutionResult::DatabaseDropped),
+        _ => return None,
+    };
+    Some((outcome.map_err(|e| cluster_error(&e)), state))
+}
+
+/// A cluster refusal as the SQL error the client sees, with its SQLSTATE.
+fn cluster_error(e: &crate::cluster::ClusterError) -> nusadb_sql::Error {
+    nusadb_sql::Error::Coded {
         message: e.to_string(),
         sqlstate: e.sqlstate(),
-    }))
+    }
+}
+
+/// Who runs a database statement on this connection ([`Requester`](crate::cluster::Requester)):
+/// the login, the role it acts as, and that role's own `SUPERUSER` and `CREATEDB` attributes in the
+/// connected database. With `role_named`, also whether a role of that name exists there (the
+/// bootstrap superuser always does). Read as [`role_attributes`] reads them.
+fn database_requester(
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    login: &str,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    role_named: Option<&str>,
+) -> Result<(crate::cluster::Requester, bool), nusadb_sql::Error> {
+    let role = effective_user(login, settings);
+    let ((superuser, createdb), exists) = role_attributes(engine, state, &role, role_named)?;
+    Ok((
+        crate::cluster::Requester {
+            login: login.to_owned(),
+            role,
+            superuser,
+            createdb,
+        },
+        exists,
+    ))
+}
+
+/// `role`'s own `(SUPERUSER, CREATEDB)` attributes in `engine`'s role catalog
+/// ([`database_attributes`](nusadb_sql::rbac::database_attributes)), and with `role_named` whether
+/// a role of that name exists there (the bootstrap superuser always does). Read under the open
+/// transaction block when there is one, so a role changed earlier in the block counts as the block
+/// sees it; otherwise under a short transaction of its own that writes nothing.
+fn role_attributes(
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    role: &str,
+    role_named: Option<&str>,
+) -> Result<((bool, bool), bool), nusadb_sql::Error> {
+    let read = |txn: TxnId| -> Result<((bool, bool), bool), nusadb_sql::Error> {
+        let attributes = nusadb_sql::rbac::database_attributes(engine, txn, role)?;
+        let exists = match role_named {
+            Some(name) => {
+                name == nusadb_sql::BOOTSTRAP_SUPERUSER
+                    || nusadb_sql::rbac::lookup_role(engine, txn, name)?.is_some()
+            },
+            None => false,
+        };
+        Ok((attributes, exists))
+    };
+    if let Some(txn) = state.open_txn() {
+        return read(txn);
+    }
+    let txn = engine.begin(IsolationLevel::default())?;
+    let _unwind = RollbackOnUnwind::new(engine, txn);
+    let answer = read(txn);
+    let _ = deferred::rollback(engine, txn);
+    answer
+}
+
+/// `ALTER DATABASE` ([`alter_database`]) in the connection's transaction state: nothing runs in an
+/// aborted block, and inside an open one a refusal fails the block as any failed statement does.
+fn alter_database_txn(
+    cluster: &dyn DatabaseCluster,
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    read_only: bool,
+    login: &str,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    ad: &nusadb_sql::ast::AlterDatabase,
+) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    if matches!(state, TxnState::Failed { .. }) {
+        return (
+            Err(nusadb_sql::Error::TransactionAborted(
+                "current transaction is aborted, commands ignored until end of transaction block"
+                    .to_owned(),
+            )),
+            state,
+        );
+    }
+    let outcome = alter_database(cluster, engine, state, read_only, login, settings, ad);
+    match state {
+        TxnState::Active {
+            txn,
+            isolation,
+            started,
+            ..
+        } => match outcome {
+            Ok(result) => (
+                Ok(result),
+                TxnState::Active {
+                    txn,
+                    dirty: true,
+                    isolation,
+                    started,
+                },
+            ),
+            Err(e) => (
+                Err(e),
+                TxnState::Failed {
+                    txn,
+                    isolation,
+                    started,
+                },
+            ),
+        },
+        _ => (outcome, state),
+    }
+}
+
+/// `ALTER DATABASE name ...`. `OWNER TO` records the new owner (outside a transaction block only:
+/// the record is not part of any transaction); every other form changes nothing. Each is allowed
+/// only as [`Requester`](crate::cluster::Requester) says for it, against the database's recorded
+/// owner: a missing database answers `3D000` first, and a role `OWNER TO` names must exist in the
+/// connected database (`42704`).
+fn alter_database(
+    cluster: &dyn DatabaseCluster,
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    read_only: bool,
+    login: &str,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    ad: &nusadb_sql::ast::AlterDatabase,
+) -> Result<ExecutionResult, nusadb_sql::Error> {
+    use nusadb_sql::ast::{AlterDatabaseAction, RoleSpec};
+    if read_only {
+        return Err(read_only::refusal("ALTER DATABASE"));
+    }
+    match &ad.action {
+        AlterDatabaseAction::Owner(spec) => {
+            if in_transaction_block(&state) {
+                return Err(nusadb_sql::Error::Coded {
+                    message: "ALTER DATABASE ... OWNER TO cannot run inside a transaction block"
+                        .to_owned(),
+                    sqlstate: "25001", // active_sql_transaction
+                });
+            }
+            let assumed = effective_user(login, settings);
+            let named = match spec {
+                RoleSpec::Named(name) => name.clone(),
+                RoleSpec::CurrentUser => assumed,
+                RoleSpec::SessionUser => login.to_owned(),
+            };
+            let (requester, exists) =
+                database_requester(engine, state, login, settings, Some(&named))?;
+            if !exists {
+                return Err(nusadb_sql::Error::Coded {
+                    message: format!("role \"{named}\" does not exist"),
+                    sqlstate: "42704", // undefined_object
+                });
+            }
+            cluster
+                .set_owner(&ad.name, &named, &requester)
+                .map_err(|e| cluster_error(&e))?;
+        },
+        AlterDatabaseAction::Rename(_) => {
+            let (requester, _) = database_requester(engine, state, login, settings, None)?;
+            let owner = cluster.owner(&ad.name).map_err(|e| cluster_error(&e))?;
+            requester
+                .may_rename(&ad.name, owner.as_deref())
+                .map_err(|e| cluster_error(&e))?;
+        },
+        AlterDatabaseAction::Other => {
+            let (requester, _) = database_requester(engine, state, login, settings, None)?;
+            let owner = cluster.owner(&ad.name).map_err(|e| cluster_error(&e))?;
+            requester
+                .may_alter(&ad.name, owner.as_deref())
+                .map_err(|e| cluster_error(&e))?;
+        },
+    }
+    Ok(ExecutionResult::DatabaseAltered)
 }
 
 /// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE]`: open a transaction in `Auto`, at the

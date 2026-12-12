@@ -41,6 +41,9 @@ pub enum ClusterError {
     /// which every connection falls back to. The name is right and the caller has the rights; the
     /// cluster reserves it.
     Protected(String),
+    /// The session may not do this to the database: it is not a superuser and does not own it, or
+    /// lacks the `CREATEDB` attribute the statement needs. The message says which.
+    PermissionDenied(String),
     /// An I/O error opening, creating, or removing a database's on-disk storage.
     Io(String),
 }
@@ -52,7 +55,9 @@ impl std::fmt::Display for ClusterError {
             Self::NotFound(n) => write!(f, "database \"{n}\" does not exist"),
             Self::InUse(n) => write!(f, "cannot drop the currently open database \"{n}\""),
             Self::InvalidName(n) => write!(f, "invalid database name \"{n}\""),
-            Self::Unsupported(m) | Self::Protected(m) => write!(f, "{m}"),
+            Self::Unsupported(m) | Self::Protected(m) | Self::PermissionDenied(m) => {
+                write!(f, "{m}")
+            },
             Self::Io(m) => write!(f, "database storage error: {m}"),
         }
     }
@@ -64,8 +69,8 @@ impl ClusterError {
     /// The SQLSTATE the wire reports for this error. `3D000` is *invalid catalog name* (unknown
     /// database); `42P04` is *duplicate database*; `55006` is *object in use*, which also answers a
     /// database the cluster reserves; `0A000` is *feature not supported*, which single-database mode
-    /// genuinely is; and `58030` is `io_error`, which is the caller's cue that the disk, not the
-    /// statement, is the problem. None of these is `internal_error` any more: the last two used to
+    /// genuinely is; `42501` is *insufficient privilege*; and `58030` is `io_error`, which is the
+    /// caller's cue that the disk, not the statement, is the problem. None of these is `internal_error` any more: the last two used to
     /// be, and both told a caller the engine had faulted when it had not.
     #[must_use]
     pub const fn sqlstate(&self) -> &'static str {
@@ -75,8 +80,116 @@ impl ClusterError {
             Self::InvalidName(_) => "42602",
             Self::InUse(_) | Self::Protected(_) => "55006",
             Self::Unsupported(_) => "0A000",
+            Self::PermissionDenied(_) => "42501",
             Self::Io(_) => "58030",
         }
+    }
+}
+
+/// Who runs a database statement, as the role catalog of the database the session is connected
+/// to describes them.
+///
+/// Roles are kept per database, so what a role is in one database says nothing about another:
+/// `superuser` and `createdb` are the acting role's own attributes there (a membership does not
+/// lend them), and the owner of a database is matched by name against the role the session logged
+/// in as. A session that switched to another role with `SET ROLE` acts with that role's attributes
+/// and owns no database, since a role of the same name in the connected database is not the
+/// login that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requester {
+    /// The role the session logged in as.
+    pub login: String,
+    /// The role the session acts as: the one `SET ROLE` chose, else `login`.
+    pub role: String,
+    /// Whether the acting role is a superuser.
+    pub superuser: bool,
+    /// Whether the acting role holds the `CREATEDB` attribute.
+    pub createdb: bool,
+}
+
+impl Requester {
+    /// A superuser session logged in as `name`, for the server's own work and for tests.
+    #[must_use]
+    pub fn superuser(name: &str) -> Self {
+        Self {
+            login: name.to_owned(),
+            role: name.to_owned(),
+            superuser: true,
+            createdb: true,
+        }
+    }
+
+    /// Whether the session owns a database whose recorded owner is `owner`: it acts as the role it
+    /// logged in as, and that role is the owner. A database with no recorded owner (one an earlier
+    /// release created) is owned by no session; only a superuser acts on it.
+    #[must_use]
+    pub fn owns(&self, owner: Option<&str>) -> bool {
+        self.role == self.login && owner == Some(self.role.as_str())
+    }
+
+    /// `CREATE DATABASE`: a superuser, or a role with `CREATEDB`.
+    ///
+    /// # Errors
+    /// [`ClusterError::PermissionDenied`] for anyone else.
+    pub fn may_create(&self) -> Result<(), ClusterError> {
+        if self.superuser || self.createdb {
+            return Ok(());
+        }
+        Err(ClusterError::PermissionDenied(
+            "permission denied to create database".to_owned(),
+        ))
+    }
+
+    /// `DROP DATABASE`, and any `ALTER DATABASE` other than `RENAME TO` and `OWNER TO`: a
+    /// superuser, or the database's owner.
+    ///
+    /// # Errors
+    /// [`ClusterError::PermissionDenied`] for anyone else.
+    pub fn may_alter(&self, name: &str, owner: Option<&str>) -> Result<(), ClusterError> {
+        if self.superuser || self.owns(owner) {
+            return Ok(());
+        }
+        Err(ClusterError::PermissionDenied(format!(
+            "must be owner of database {name}"
+        )))
+    }
+
+    /// `ALTER DATABASE ... RENAME TO`: a superuser, or the database's owner holding `CREATEDB`.
+    ///
+    /// # Errors
+    /// [`ClusterError::PermissionDenied`] for anyone else.
+    pub fn may_rename(&self, name: &str, owner: Option<&str>) -> Result<(), ClusterError> {
+        self.may_alter(name, owner)?;
+        if self.superuser || self.createdb {
+            return Ok(());
+        }
+        Err(ClusterError::PermissionDenied(
+            "permission denied to rename database".to_owned(),
+        ))
+    }
+
+    /// `ALTER DATABASE ... OWNER TO new_owner`: a superuser gives a database to any role. Its owner
+    /// may name only itself, which changes nothing: a membership in the connected database is not a
+    /// membership in the role that would own the database.
+    ///
+    /// # Errors
+    /// [`ClusterError::PermissionDenied`] for anyone else.
+    pub fn may_give(
+        &self,
+        name: &str,
+        owner: Option<&str>,
+        new_owner: &str,
+    ) -> Result<(), ClusterError> {
+        if self.superuser {
+            return Ok(());
+        }
+        self.may_alter(name, owner)?;
+        if new_owner != self.role {
+            return Err(ClusterError::PermissionDenied(format!(
+                "must be a superuser to give database {name} to role \"{new_owner}\""
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -87,11 +200,15 @@ pub trait DatabaseCluster: Send + Sync {
     /// has already been identifier-folded by the SQL layer; the cluster matches it as stored.
     fn open(&self, name: &str) -> Result<Option<Arc<dyn StorageEngine>>, ClusterError>;
 
-    /// Create database `name`. Returns `Ok(true)` when a new database was created, `Ok(false)` when
-    /// it already existed and `if_not_exists` was set (otherwise [`ClusterError::AlreadyExists`]).
-    fn create(&self, name: &str, if_not_exists: bool) -> Result<bool, ClusterError>;
+    /// Create database `name`, owned by the role `owner`. Returns `Ok(true)` when a new database was
+    /// created, `Ok(false)` when it already existed and `if_not_exists` was set (otherwise
+    /// [`ClusterError::AlreadyExists`]). The caller has checked that the session may create one
+    /// ([`Requester::may_create`]).
+    fn create(&self, name: &str, if_not_exists: bool, owner: &str) -> Result<bool, ClusterError>;
 
-    /// Drop database `name`. `connected` is the database the calling connection is using — a
+    /// Drop database `name` for `requester`, who must be allowed to
+    /// ([`Requester::may_alter`], checked against the owner when the database is found, so a missing
+    /// one answers as missing). `connected` is the database the calling connection is using: a
     /// connection cannot drop the database it is in ([`ClusterError::InUse`]). Returns `Ok(true)`
     /// when a database was dropped, `Ok(false)` when it was absent and `if_exists` was set.
     fn drop_database(
@@ -99,10 +216,44 @@ pub trait DatabaseCluster: Send + Sync {
         name: &str,
         if_exists: bool,
         connected: &str,
+        requester: &Requester,
     ) -> Result<bool, ClusterError>;
+
+    /// The recorded owner of database `name`: `Ok(None)` when it has none (an earlier release
+    /// created it), [`ClusterError::NotFound`] when there is no such database. The default records
+    /// no owners.
+    fn owner(&self, name: &str) -> Result<Option<String>, ClusterError> {
+        if self.list().iter().any(|n| n == name) {
+            Ok(None)
+        } else {
+            Err(ClusterError::NotFound(name.to_owned()))
+        }
+    }
+
+    /// Record `new_owner` as the owner of database `name`, for `requester`, who must be allowed to
+    /// ([`Requester::may_give`], checked against the owner under the same lock as the change). The
+    /// default keeps no owners and refuses.
+    fn set_owner(
+        &self,
+        name: &str,
+        new_owner: &str,
+        requester: &Requester,
+    ) -> Result<(), ClusterError> {
+        let owner = self.owner(name)?;
+        requester.may_give(name, owner.as_deref(), new_owner)?;
+        Err(ClusterError::Unsupported(
+            "this server keeps no database owners".to_owned(),
+        ))
+    }
 
     /// All database names, sorted.
     fn list(&self) -> Vec<String>;
+
+    /// All databases with their recorded owners (`None` for one an earlier release created),
+    /// sorted by name.
+    fn list_owners(&self) -> Vec<(String, Option<String>)> {
+        self.list().into_iter().map(|name| (name, None)).collect()
+    }
 
     /// The default database a connection lands in when it requests none. Defaults to
     /// [`DEFAULT_DATABASE`].
@@ -141,7 +292,12 @@ impl DatabaseCluster for SingleDatabase {
         Ok(Some(Arc::clone(&self.engine)))
     }
 
-    fn create(&self, _name: &str, _if_not_exists: bool) -> Result<bool, ClusterError> {
+    fn create(
+        &self,
+        _name: &str,
+        _if_not_exists: bool,
+        _owner: &str,
+    ) -> Result<bool, ClusterError> {
         Err(ClusterError::Unsupported(
             "CREATE DATABASE requires the server's database manager (single-database mode)"
                 .to_owned(),
@@ -153,11 +309,17 @@ impl DatabaseCluster for SingleDatabase {
         _name: &str,
         _if_exists: bool,
         _connected: &str,
+        _requester: &Requester,
     ) -> Result<bool, ClusterError> {
         Err(ClusterError::Unsupported(
             "DROP DATABASE requires the server's database manager (single-database mode)"
                 .to_owned(),
         ))
+    }
+
+    fn owner(&self, _name: &str) -> Result<Option<String>, ClusterError> {
+        // Every name resolves to the one engine, which records no owner: a superuser's alone.
+        Ok(None)
     }
 
     fn list(&self) -> Vec<String> {

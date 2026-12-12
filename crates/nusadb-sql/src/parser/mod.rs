@@ -4163,14 +4163,15 @@ fn parse_drop_database(sql: &str, force_prefix: bool) -> Result<ast::Statement, 
     }))
 }
 
-/// Recognize `ALTER DATABASE name ...` — a single-database compatibility no-op. sqlparser 0.51's
-/// `ALTER DATABASE` grammar is narrow, so accept any tail ourselves and ignore it.
+/// Recognize `ALTER DATABASE name ...`. sqlparser 0.51's `ALTER DATABASE` grammar is narrow, so
+/// accept any tail ourselves.
 fn recognize_alter_database(sql: &str) -> Option<Result<ast::Statement, Error>> {
     starts_with_two(sql, "alter", "database").then(|| parse_alter_database(sql))
 }
 
-/// Drive `ALTER DATABASE name ...`: extract the name, ignore the rest (no database-level options
-/// exist to apply in a single-database engine).
+/// Drive `ALTER DATABASE name ...`: the name, and what the rest asks for. `RENAME TO name` and
+/// `OWNER TO role` are read as such when the statement ends there; any other tail is accepted as
+/// [`ast::AlterDatabaseAction::Other`] (no database-level options exist to apply).
 fn parse_alter_database(sql: &str) -> Result<ast::Statement, Error> {
     use sqlparser::keywords::Keyword;
     use sqlparser::parser::ParserError;
@@ -4184,7 +4185,47 @@ fn parse_alter_database(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::ALTER).map_err(syntax)?;
     parser.expect_keyword(Keyword::DATABASE).map_err(syntax)?;
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
-    Ok(ast::Statement::AlterDatabase(ast::AlterDatabase { name }))
+    let action = alter_database_action(&mut parser).unwrap_or(ast::AlterDatabaseAction::Other);
+    Ok(ast::Statement::AlterDatabase(ast::AlterDatabase {
+        name,
+        action,
+    }))
+}
+
+/// The `RENAME TO name` or `OWNER TO role` an `ALTER DATABASE` names, when that is the whole rest
+/// of the statement; `None` for anything else.
+fn alter_database_action(parser: &mut Parser<'_>) -> Option<ast::AlterDatabaseAction> {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Word;
+
+    let action = if parser.parse_keywords(&[Keyword::RENAME, Keyword::TO]) {
+        ast::AlterDatabaseAction::Rename(fold_ident(&parser.parse_identifier().ok()?))
+    } else if parser.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
+        let role = match parser.peek_token().token {
+            Token::Word(Word {
+                keyword: Keyword::CURRENT_USER | Keyword::CURRENT_ROLE,
+                quote_style: None,
+                ..
+            }) => {
+                parser.next_token();
+                ast::RoleSpec::CurrentUser
+            },
+            Token::Word(Word {
+                keyword: Keyword::SESSION_USER,
+                quote_style: None,
+                ..
+            }) => {
+                parser.next_token();
+                ast::RoleSpec::SessionUser
+            },
+            _ => ast::RoleSpec::Named(fold_ident(&parser.parse_identifier().ok()?)),
+        };
+        ast::AlterDatabaseAction::Owner(role)
+    } else {
+        return None;
+    };
+    expect_statement_end(parser).ok()?;
+    Some(action)
 }
 
 /// Drive `CREATE TYPE name AS ENUM ('a', 'b', ...)`. The labels are single-quoted string

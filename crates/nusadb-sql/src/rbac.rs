@@ -3237,6 +3237,28 @@ pub fn may_create_database(
         .any(|r| r.create_db && effective.contains(&r.name)))
 }
 
+/// The attributes `role` holds itself, as `(superuser, createdb)`.
+///
+/// These decide a statement on a whole database (`CREATE`, `DROP` and `ALTER DATABASE`). Unlike
+/// [`may_create_database`], no membership lends either one: such a statement acts beyond the
+/// database whose catalog records the membership. The bootstrap superuser holds both, and a name
+/// with no role row neither.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn database_attributes(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    role: &str,
+) -> Result<(bool, bool), Error> {
+    if role == crate::BOOTSTRAP_SUPERUSER {
+        return Ok((true, true));
+    }
+    Ok(lookup_role(engine, txn, role)?.map_or((false, false), |r| {
+        (r.superuser, r.superuser || r.create_db)
+    }))
+}
+
 /// Whether `user` may administer `role` — grant membership in it, or drop it.
 ///
 /// True for a superuser, for a role with the `CREATEROLE` attribute, and for a member holding the

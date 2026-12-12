@@ -25,7 +25,9 @@ pub mod tls;
 pub mod value;
 
 pub use auth::AuthStore;
-pub use cluster::{ClusterError, DatabaseCluster, SingleDatabase, is_valid_database_name};
+pub use cluster::{
+    ClusterError, DatabaseCluster, Requester, SingleDatabase, is_valid_database_name,
+};
 pub use error::WireError;
 pub use frame::Frame;
 pub use messages::{BackendMessage, ColumnMeta, DescribeTarget, FrontendMessage, TxnStatus};

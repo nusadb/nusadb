@@ -35,7 +35,7 @@ use std::time::Duration;
 use nusadb_btree::crypt::MasterKey;
 use nusadb_btree::{BtreeEngine, OpenOptions};
 use nusadb_core::StorageEngine;
-use nusadb_wire::{ClusterError, DatabaseCluster, is_valid_database_name};
+use nusadb_wire::{ClusterError, DatabaseCluster, Requester, is_valid_database_name};
 
 /// Which storage engine the cluster runs. The clustered B-link/B+tree engine (ADR 008) is the
 /// sole engine: the former `lsm` value is no longer accepted, so a
@@ -68,6 +68,9 @@ struct ManagerState {
     /// The same engines, concretely typed and weakly held, so the metrics endpoint can ask each
     /// whether it stopped after a storage error without keeping a dropped database alive.
     health: HashMap<String, Weak<BtreeEngine>>,
+    /// The recorded owner of each database that has one ([`OWNER_FILE`] in its directory). A
+    /// database an earlier release created has none, and only a superuser acts on it.
+    owners: HashMap<String, String>,
 }
 
 /// A cluster of physically-isolated databases, each a `BtreeEngine` under `base/<db>/`.
@@ -223,14 +226,25 @@ impl DatabaseManager {
         }
         if databases.is_empty() {
             // Fresh (or legacy) cluster: register the default database so a first connection has
-            // somewhere to go. A fresh cluster also creates its `base/<default>/` directory; a legacy
-            // one keeps the existing root WAL in place.
+            // somewhere to go. A fresh cluster also creates its `base/<default>/` directory, owned
+            // by the bootstrap superuser; a legacy one keeps the existing root WAL in place.
             if !legacy_root {
-                std::fs::create_dir_all(base_dir(&root, &default_name))?;
+                let dir = base_dir(&root, &default_name);
+                std::fs::create_dir_all(&dir)?;
+                if read_owner(&dir, &default_name).is_none() {
+                    write_owner(&dir, nusadb_sql::BOOTSTRAP_SUPERUSER)?;
+                }
             }
             databases.insert(default_name.clone());
             save_catalog(&root, &databases)?;
         }
+        let owners = databases
+            .iter()
+            .filter(|name| !(legacy_root && **name == default_name))
+            .filter_map(|name| {
+                read_owner(&base_dir(&root, name), name).map(|owner| (name.clone(), owner))
+            })
+            .collect();
 
         Ok(Self {
             root,
@@ -249,6 +263,7 @@ impl DatabaseManager {
                 databases,
                 engines: HashMap::new(),
                 health: HashMap::new(),
+                owners,
             }),
         })
     }
@@ -355,6 +370,19 @@ impl DatabaseManager {
     /// the default database under the legacy single-database layout.
     fn db_wal_path(&self, name: &str) -> PathBuf {
         database_wal(&self.root, self.legacy_root, &self.default_name, name)
+    }
+
+    /// Write database `name`'s recorded owner, if it has one, into `dir`: the directory a copy of
+    /// its files is made in (a backup), so the copy keeps its owner.
+    pub(crate) fn copy_owner(&self, name: &str, dir: &Path) -> io::Result<()> {
+        let owner = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("database manager lock poisoned"))?
+            .owners
+            .get(name)
+            .cloned();
+        owner.map_or(Ok(()), |owner| write_owner(dir, &owner))
     }
 
     /// Every database opened since the server started, sorted by name, with whether it stopped
@@ -1123,7 +1151,7 @@ impl DatabaseCluster for DatabaseManager {
         Ok(Some(engine))
     }
 
-    fn create(&self, name: &str, if_not_exists: bool) -> Result<bool, ClusterError> {
+    fn create(&self, name: &str, if_not_exists: bool, owner: &str) -> Result<bool, ClusterError> {
         if !is_valid_database_name(name) {
             return Err(ClusterError::InvalidName(name.to_owned()));
         }
@@ -1154,8 +1182,12 @@ impl DatabaseCluster for DatabaseManager {
         // and the new engine would refuse to open against it.
         self.set_archive_aside(name)?;
         std::fs::create_dir_all(&dir).map_err(|e| ClusterError::Io(e.to_string()))?;
+        // The owner goes in before the database is registered, so a registered database made here
+        // always has one; a crash in between leaves an orphan directory the next CREATE clears.
+        write_owner(&dir, owner).map_err(|e| ClusterError::Io(e.to_string()))?;
         state.databases.insert(name.to_owned());
         save_catalog(&self.root, &state.databases).map_err(|e| ClusterError::Io(e.to_string()))?;
+        state.owners.insert(name.to_owned(), owner.to_owned());
         Ok(true)
     }
 
@@ -1164,20 +1196,13 @@ impl DatabaseCluster for DatabaseManager {
         name: &str,
         if_exists: bool,
         connected: &str,
+        requester: &Requester,
     ) -> Result<bool, ClusterError> {
-        if name == connected {
-            return Err(ClusterError::InUse(name.to_owned()));
-        }
         if self.is_standby() {
             return Err(ClusterError::Protected(
                 "this server is a standby; databases are created and dropped on the primary"
                     .to_owned(),
             ));
-        }
-        if name == self.default_name {
-            return Err(ClusterError::Protected(format!(
-                "cannot drop the default database \"{name}\""
-            )));
         }
         let mut state = self.state.lock().map_err(poisoned)?;
         if !state.databases.contains(name) {
@@ -1186,6 +1211,17 @@ impl DatabaseCluster for DatabaseManager {
             } else {
                 Err(ClusterError::NotFound(name.to_owned()))
             };
+        }
+        // Who may drop it is decided under the lock, against the owner of the database the drop
+        // will remove, before anything about it is said or changed.
+        requester.may_alter(name, state.owners.get(name).map(String::as_str))?;
+        if name == connected {
+            return Err(ClusterError::InUse(name.to_owned()));
+        }
+        if name == self.default_name {
+            return Err(ClusterError::Protected(format!(
+                "cannot drop the default database \"{name}\""
+            )));
         }
         // Refuse if another connection still holds this database's engine (its directory is about
         // to be removed). The background workers (purge, analyze, checkpoint) briefly upgrade their
@@ -1231,6 +1267,7 @@ impl DatabaseCluster for DatabaseManager {
         };
         state.databases.remove(name);
         state.health.remove(name);
+        state.owners.remove(name);
         save_catalog(&self.root, &state.databases).map_err(|e| ClusterError::Io(e.to_string()))?;
         // Remove the database's storage last: the catalog no longer lists it, so a crash here leaves
         // an orphan directory (harmless — re-`CREATE` reuses it) rather than a dangling catalog entry.
@@ -1247,10 +1284,59 @@ impl DatabaseCluster for DatabaseManager {
         Ok(true)
     }
 
+    fn owner(&self, name: &str) -> Result<Option<String>, ClusterError> {
+        let state = self.state.lock().map_err(poisoned)?;
+        if !state.databases.contains(name) {
+            return Err(ClusterError::NotFound(name.to_owned()));
+        }
+        Ok(state.owners.get(name).cloned())
+    }
+
+    fn set_owner(
+        &self,
+        name: &str,
+        new_owner: &str,
+        requester: &Requester,
+    ) -> Result<(), ClusterError> {
+        if self.is_standby() {
+            return Err(ClusterError::Protected(
+                "this server is a standby; database owners are changed on the primary".to_owned(),
+            ));
+        }
+        let mut state = self.state.lock().map_err(poisoned)?;
+        if !state.databases.contains(name) {
+            return Err(ClusterError::NotFound(name.to_owned()));
+        }
+        requester.may_give(name, state.owners.get(name).map(String::as_str), new_owner)?;
+        if self.legacy_root && name == self.default_name {
+            return Err(ClusterError::Unsupported(format!(
+                "database \"{name}\" is kept in the single-database layout of an early release, \
+                 which records no owner"
+            )));
+        }
+        let dir = base_dir(&self.root, name);
+        std::fs::create_dir_all(&dir).map_err(|e| ClusterError::Io(e.to_string()))?;
+        write_owner(&dir, new_owner).map_err(|e| ClusterError::Io(e.to_string()))?;
+        state.owners.insert(name.to_owned(), new_owner.to_owned());
+        Ok(())
+    }
+
     fn list(&self) -> Vec<String> {
         self.state
             .lock()
             .map(|s| s.databases.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn list_owners(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .lock()
+            .map(|s| {
+                s.databases
+                    .iter()
+                    .map(|name| (name.clone(), s.owners.get(name).cloned()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1267,6 +1353,55 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> ClusterError {
 /// The on-disk directory for database `name`: `<root>/base/<name>`.
 fn base_dir(root: &Path, name: &str) -> PathBuf {
     root.join("base").join(name)
+}
+
+/// The file in a database's directory that names its owner: the role name and a line break. It
+/// lives with the database, so dropping the database removes it, and a database created again
+/// under the same name by a release that keeps no owners has none.
+const OWNER_FILE: &str = "owner";
+
+/// [`OWNER_FILE`] while it is being written.
+const OWNER_FILE_TMP: &str = "owner.tmp";
+
+/// The longest owner name read back: longer than any role name, so a file holding more was not
+/// written by this server.
+const MAX_OWNER_LEN: usize = 256;
+
+/// The owner recorded in database directory `dir` (of database `name`), or `None` when there is
+/// none. A file that cannot be read or does not hold a name is logged and read as no owner, which
+/// leaves the database to superusers.
+fn read_owner(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(OWNER_FILE);
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(database = name, error = %e, "the database's owner could not be read; only a superuser may drop or alter it");
+            return None;
+        },
+    };
+    let owner = String::from_utf8(text)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n').map(ToOwned::to_owned))
+        .filter(|o| !o.is_empty() && o.len() <= MAX_OWNER_LEN && !o.chars().any(char::is_control));
+    if owner.is_none() {
+        tracing::warn!(
+            database = name,
+            file = %path.display(),
+            "the database's owner file does not hold a role name; only a superuser may drop or \
+             alter it until ALTER DATABASE ... OWNER TO records one"
+        );
+    }
+    owner
+}
+
+/// Record `owner` as the owner of the database in directory `dir`, durably: written aside, synced
+/// and renamed over [`OWNER_FILE`], then the directory synced.
+fn write_owner(dir: &Path, owner: &str) -> io::Result<()> {
+    let scratch = dir.join(OWNER_FILE_TMP);
+    write_fresh(&scratch, format!("{owner}\n").as_bytes())?;
+    std::fs::rename(&scratch, dir.join(OWNER_FILE))?;
+    sync_dir(dir)
 }
 
 /// Take the lock of the database stored in `dir` (named `name`), refusing it as in use when
@@ -1430,11 +1565,12 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// with the log position its copy covers.
 ///
 /// A new copy needs a fresh target: its catalog names no database the source does not have, and
-/// each directory under `base/` is empty but for an empty lock file. The copy first writes its
-/// journal ([`copy_journal_path`]) naming the source and the key, records in it every database
-/// before creating it, marks every target database incomplete, and only then registers them, so
-/// at no moment is a database registered that holds neither its mark nor a finished copy; a
-/// server started on the target refuses while the journal or a mark is there.
+/// each directory under `base/` is empty but for an empty lock file and an owner record. The copy
+/// first writes its journal ([`copy_journal_path`]) naming the source and the key, records in it
+/// every database before creating it, marks every target database incomplete, and only then
+/// registers them, so at no moment is a database registered that holds neither its mark nor a
+/// finished copy; a server started on the target refuses while the journal or a mark is there.
+/// Each database keeps its owner, and one with none recorded has none in the copy.
 ///
 /// A run after an interruption must name the same source and key, and copies every database
 /// again from scratch: what an earlier run finished may no longer match the source, whose log
@@ -1520,6 +1656,11 @@ fn encrypt_cluster_stepped(
         },
     )?;
     let names = source_manager.database_names();
+    let owners: HashMap<String, String> = source_manager
+        .list_owners()
+        .into_iter()
+        .filter_map(|(name, owner)| owner.map(|owner| (name, owner)))
+        .collect();
     let mut sources = Vec::with_capacity(names.len());
     for name in &names {
         let from = source_manager
@@ -1543,6 +1684,16 @@ fn encrypt_cluster_stepped(
         let to = base_dir(target, &name).join("btree.wal");
         let covered = BtreeEngine::copy_encrypted(&from, source_key.map(AsRef::as_ref), &to, key)
             .map_err(|e| io::Error::other(format!("database {name}: {e}")))?;
+        // The database keeps its owner; one with none recorded has none in the copy either.
+        let dir = base_dir(target, &name);
+        match owners.get(&name) {
+            Some(owner) => write_owner(&dir, owner)?,
+            None => match std::fs::remove_file(dir.join(OWNER_FILE)) {
+                Ok(()) => sync_dir(&dir)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e),
+            },
+        }
         tracing::info!(database = %name, position = covered, "database copied, encrypted");
         step(CopyStep::Copied, &name)?;
         done.push((name, covered));
@@ -1615,7 +1766,8 @@ fn base_dir_names(root: &Path) -> io::Result<BTreeSet<String>> {
 
 /// Refuse a target a new copy may not write into: one whose catalog names a database the source
 /// does not have, or whose `base/` holds anything but directories that are empty but for an
-/// empty lock file (what a server started once on a new data directory leaves).
+/// empty lock file and an owner record (what a server started once on a new data directory
+/// leaves).
 fn check_fresh_target(target: &Path, wanted: &BTreeSet<String>) -> io::Result<()> {
     let refuse = |what: String| {
         io::Error::other(format!(
@@ -1650,7 +1802,10 @@ fn check_fresh_target(target: &Path, wanted: &BTreeSet<String>) -> io::Result<()
             let empty_lock = inner.file_name() == "btree.wal.lock"
                 && inner.file_type()?.is_file()
                 && inner.metadata()?.len() == 0;
-            if !empty_lock {
+            // A server started once on the target recorded the default database's owner, which
+            // the copy replaces with the source's.
+            let owner = inner.file_name() == OWNER_FILE && inner.file_type()?.is_file();
+            if !(empty_lock || owner) {
                 return Err(refuse(format!(
                     "databases or other files ({} among them)",
                     inner.path().display()
@@ -1663,8 +1818,10 @@ fn check_fresh_target(target: &Path, wanted: &BTreeSet<String>) -> io::Result<()
 
 /// The files a database of this engine keeps in its directory beside the page segments:
 /// its log, the files named after it, and the `engine` marker.
-const DATABASE_FILES: [&str; 11] = [
+const DATABASE_FILES: [&str; 13] = [
     "engine",
+    OWNER_FILE,
+    OWNER_FILE_TMP,
     "btree.wal",
     "btree.wal.lock",
     "btree.wal.ckpt",
@@ -2618,6 +2775,9 @@ fn repair_column_defaults(engine: &BtreeEngine, db: &str) {
 mod tests {
     use super::*;
 
+    /// The bootstrap superuser, who owns what these tests create.
+    const ROOT: &str = nusadb_sql::BOOTSTRAP_SUPERUSER;
+
     /// Auto-analyze disabled — most tests do not want a background sweeper thread.
     const NO_AUTOANALYZE: AutoAnalyzeConfig = AutoAnalyzeConfig {
         interval: None,
@@ -2637,7 +2797,7 @@ mod tests {
         let m = manager(dir);
         for db in ["nusadb", "db2", "db3"] {
             if db != "nusadb" {
-                m.create(db, false).unwrap();
+                m.create(db, false, ROOT).unwrap();
             }
             fill(&m, db, values.clone());
         }
@@ -2922,8 +3082,9 @@ mod tests {
         // stands where the finished copy's did, though its contents differ.
         let was = position_of(source.path(), "db2");
         let m = manager(source.path());
-        m.drop_database("db2", false, "nusadb").unwrap();
-        m.create("db2", false).unwrap();
+        m.drop_database("db2", false, "nusadb", &Requester::superuser(ROOT))
+            .unwrap();
+        m.create("db2", false, ROOT).unwrap();
         fill(&m, "db2", 500..600);
         drop(m);
         assert_eq!(position_of(source.path(), "db2"), was);
@@ -2964,7 +3125,7 @@ mod tests {
             let target = tempfile::tempdir().unwrap();
             copy_until(target.path(), source.path(), &key, "db2");
             manager(source.path())
-                .drop_database(dropped, false, "nusadb")
+                .drop_database(dropped, false, "nusadb", &Requester::superuser(ROOT))
                 .unwrap();
             let kept: Vec<&str> = ["db2", "db3", "nusadb"]
                 .into_iter()
@@ -3070,7 +3231,7 @@ mod tests {
 
         // A stopped cluster with an empty database of its own: refused, the database kept.
         let target = tempfile::tempdir().unwrap();
-        manager(target.path()).create("app", false).unwrap();
+        manager(target.path()).create("app", false, ROOT).unwrap();
         let err = run_copy(target.path(), source.path(), &key)
             .unwrap_err()
             .to_string();
@@ -3135,7 +3296,7 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         copy_until(target.path(), source.path(), &key, "db2");
         manager(source.path())
-            .drop_database("db2", false, "nusadb")
+            .drop_database("db2", false, "nusadb", &Requester::superuser(ROOT))
             .unwrap();
         let notes = base_dir(target.path(), "db2").join("notes.txt");
         std::fs::write(&notes, b"mine").unwrap();
@@ -3286,7 +3447,7 @@ mod tests {
         copy_until_step(target.path(), source.path(), &key, CopyStep::Registered, "");
         assert!(load_catalog(target.path()).unwrap().contains("db2"));
         manager(source.path())
-            .drop_database("db2", false, "nusadb")
+            .drop_database("db2", false, "nusadb", &Requester::superuser(ROOT))
             .unwrap();
         let victim = victim();
         let intact = files_of(victim.path());
@@ -3613,10 +3774,12 @@ mod tests {
     fn dropping_a_database_another_process_has_open_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let m = manager(dir.path());
-        assert!(m.create("shop", false).unwrap());
+        assert!(m.create("shop", false, ROOT).unwrap());
         let wal = base_dir(dir.path(), "shop").join("btree.wal");
         let outside = nusadb_btree::BtreeEngine::open(&wal).unwrap();
-        let err = m.drop_database("shop", false, "nusadb").unwrap_err();
+        let err = m
+            .drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+            .unwrap_err();
         assert!(
             matches!(err, ClusterError::InUse(ref n) if n == "shop"),
             "{err:?}"
@@ -3627,7 +3790,10 @@ mod tests {
             "a refused drop changes nothing"
         );
         drop(outside);
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         assert!(!base_dir(dir.path(), "shop").exists());
     }
 
@@ -3639,24 +3805,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let m = manager(dir.path());
-            assert!(m.create("shop", false).unwrap());
+            assert!(m.create("shop", false, ROOT).unwrap());
             let engine = m.open("shop").unwrap().expect("shop engine");
             let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
             engine.prepare_transaction(txn, "g", "u", "shop").unwrap();
             drop(engine);
-            let err = m.drop_database("shop", false, "nusadb").unwrap_err();
+            let err = m
+                .drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap_err();
             assert!(matches!(err, ClusterError::Protected(_)), "{err:?}");
             assert_eq!(err.sqlstate(), "55006");
         }
         // A new server over the same directory finds it prepared again and refuses again.
         let m = manager(dir.path());
-        let err = m.drop_database("shop", false, "nusadb").unwrap_err();
+        let err = m
+            .drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+            .unwrap_err();
         assert!(matches!(err, ClusterError::Protected(_)), "{err:?}");
         assert!(base_dir(dir.path(), "shop").exists());
         let engine = m.open("shop").unwrap().expect("shop engine");
         engine.rollback_prepared("g", None).unwrap();
         drop(engine);
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         assert!(!base_dir(dir.path(), "shop").exists());
     }
 
@@ -3903,20 +4076,20 @@ mod tests {
         {
             let m = manager(tmp.path());
             assert!(
-                m.create("shop", false).unwrap(),
+                m.create("shop", false, ROOT).unwrap(),
                 "a new database is created"
             );
             assert_eq!(m.list(), vec!["nusadb".to_owned(), "shop".to_owned()]);
             assert!(base_dir(tmp.path(), "shop").is_dir());
             // Duplicate without IF NOT EXISTS errors; with it, it is a no-op.
             assert_eq!(
-                m.create("shop", false),
+                m.create("shop", false, ROOT),
                 Err(ClusterError::AlreadyExists("shop".to_owned()))
             );
-            assert!(!m.create("shop", true).unwrap());
+            assert!(!m.create("shop", true, ROOT).unwrap());
             // Invalid names are rejected.
             assert_eq!(
-                m.create("../escape", false),
+                m.create("../escape", false, ROOT),
                 Err(ClusterError::InvalidName("../escape".to_owned()))
             );
         }
@@ -3925,33 +4098,193 @@ mod tests {
         assert_eq!(m2.list(), vec!["nusadb".to_owned(), "shop".to_owned()]);
     }
 
+    /// A session logged in as `login`, acting as itself, with the given attributes.
+    fn session(login: &str, superuser: bool, createdb: bool) -> Requester {
+        Requester {
+            login: login.to_owned(),
+            role: login.to_owned(),
+            superuser,
+            createdb,
+        }
+    }
+
+    #[test]
+    fn a_database_keeps_the_owner_that_created_it_and_only_it_or_a_superuser_drops_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager(tmp.path());
+        assert!(m.create("shop", false, "alice").unwrap());
+        assert_eq!(m.owner("shop").unwrap().as_deref(), Some("alice"));
+        // A fresh data directory's default database belongs to the bootstrap superuser.
+        assert_eq!(m.owner("nusadb").unwrap().as_deref(), Some(ROOT));
+        assert_eq!(
+            m.list_owners(),
+            vec![
+                ("nusadb".to_owned(), Some(ROOT.to_owned())),
+                ("shop".to_owned(), Some("alice".to_owned())),
+            ]
+        );
+        assert_eq!(
+            m.owner("ghost"),
+            Err(ClusterError::NotFound("ghost".to_owned()))
+        );
+        drop(m);
+        // The owner is kept across a restart.
+        let m = manager(tmp.path());
+        assert_eq!(m.owner("shop").unwrap().as_deref(), Some("alice"));
+
+        // Anyone else is refused before anything is said about the database beyond its existence,
+        // the connected one included; a missing database answers as missing.
+        let bob = session("bob", false, true);
+        for connected in ["nusadb", "shop"] {
+            assert!(matches!(
+                m.drop_database("shop", false, connected, &bob),
+                Err(ClusterError::PermissionDenied(_))
+            ));
+        }
+        assert!(matches!(
+            m.drop_database("nusadb", false, "shop", &bob),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        assert_eq!(
+            m.drop_database("ghost", false, "nusadb", &bob),
+            Err(ClusterError::NotFound("ghost".to_owned()))
+        );
+        assert_eq!(m.drop_database("ghost", true, "nusadb", &bob), Ok(false));
+        // A role of the owner's name reached through SET ROLE is not the owner.
+        let assumed = Requester {
+            login: "bob".to_owned(),
+            role: "alice".to_owned(),
+            superuser: false,
+            createdb: true,
+        };
+        assert!(matches!(
+            m.drop_database("shop", false, "nusadb", &assumed),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        assert!(base_dir(tmp.path(), "shop").is_dir());
+
+        // The owner cannot give it away, but a superuser can, and then the new owner drops it.
+        let alice = session("alice", false, true);
+        assert!(matches!(
+            m.set_owner("shop", "bob", &alice),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        m.set_owner("shop", "alice", &alice).unwrap();
+        m.set_owner("shop", "bob", &Requester::superuser(ROOT))
+            .unwrap();
+        assert_eq!(m.owner("shop").unwrap().as_deref(), Some("bob"));
+        assert!(matches!(
+            m.drop_database("shop", false, "nusadb", &alice),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        assert_eq!(m.drop_database("shop", false, "nusadb", &bob), Ok(true));
+        assert_eq!(
+            m.list_owners(),
+            vec![("nusadb".to_owned(), Some(ROOT.to_owned()))]
+        );
+    }
+
+    #[test]
+    fn a_database_with_no_recorded_owner_is_left_to_superusers_until_one_is_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager(tmp.path());
+        m.create("old", false, "alice").unwrap();
+        drop(m);
+        // As an earlier release leaves it: no owner file. Also one that holds no name.
+        std::fs::remove_file(base_dir(tmp.path(), "old").join(OWNER_FILE)).unwrap();
+        std::fs::write(base_dir(tmp.path(), "nusadb").join(OWNER_FILE), b"\n").unwrap();
+        let m = manager(tmp.path());
+        assert_eq!(m.owner("old").unwrap(), None);
+        assert_eq!(m.owner("nusadb").unwrap(), None);
+        let alice = session("alice", false, true);
+        assert!(matches!(
+            m.drop_database("old", false, "nusadb", &alice),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            m.set_owner("old", "alice", &alice),
+            Err(ClusterError::PermissionDenied(_))
+        ));
+        m.set_owner("old", "alice", &Requester::superuser(ROOT))
+            .unwrap();
+        drop(m);
+        let m = manager(tmp.path());
+        assert_eq!(m.owner("old").unwrap().as_deref(), Some("alice"));
+        assert_eq!(m.drop_database("old", false, "nusadb", &alice), Ok(true));
+
+        // Created again with no owner file (as a release that keeps none would), it has none: the
+        // dropped database's owner is not carried over to it.
+        m.create("again", false, "alice").unwrap();
+        drop(m);
+        std::fs::remove_dir_all(base_dir(tmp.path(), "again")).unwrap();
+        std::fs::create_dir_all(base_dir(tmp.path(), "again")).unwrap();
+        let m = manager(tmp.path());
+        assert_eq!(m.owner("again").unwrap(), None);
+    }
+
+    #[test]
+    fn a_backup_and_an_encrypted_copy_keep_each_database_owner() {
+        let source = tempfile::tempdir().unwrap();
+        let m = manager(source.path());
+        m.create("shop", false, "alice").unwrap();
+        m.create("old", false, "alice").unwrap();
+        drop(m);
+        std::fs::remove_file(base_dir(source.path(), "old").join(OWNER_FILE)).unwrap();
+        let key = Arc::new(MasterKey::from_text(&"5a".repeat(32)).unwrap());
+        let target = tempfile::tempdir().unwrap();
+        drop(manager(target.path()));
+        run_copy(target.path(), source.path(), &key).unwrap();
+        let copy = open_encrypted(target.path(), &key).unwrap();
+        assert_eq!(
+            copy.list_owners(),
+            vec![
+                ("nusadb".to_owned(), Some(ROOT.to_owned())),
+                ("old".to_owned(), None),
+                ("shop".to_owned(), Some("alice".to_owned())),
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        copy.copy_owner("shop", dir.path()).unwrap();
+        copy.copy_owner("old", dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(OWNER_FILE)).unwrap(),
+            b"alice\n"
+        );
+    }
+
     #[test]
     fn drop_removes_a_database_and_guards_current_and_default() {
         let tmp = tempfile::tempdir().unwrap();
         let m = manager(tmp.path());
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
 
         // Cannot drop the database the connection is in, nor the default.
         assert_eq!(
-            m.drop_database("shop", false, "shop"),
+            m.drop_database("shop", false, "shop", &Requester::superuser(ROOT)),
             Err(ClusterError::InUse("shop".to_owned()))
         );
         assert!(matches!(
-            m.drop_database("nusadb", false, "shop"),
+            m.drop_database("nusadb", false, "shop", &Requester::superuser(ROOT)),
             Err(ClusterError::Protected(_))
         ));
 
         // Dropping a non-current database removes its catalog entry and storage.
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         assert_eq!(m.list(), vec!["nusadb".to_owned()]);
         assert!(!base_dir(tmp.path(), "shop").exists());
 
         // Dropping again errors unless IF EXISTS.
         assert_eq!(
-            m.drop_database("shop", false, "nusadb"),
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT)),
             Err(ClusterError::NotFound("shop".to_owned()))
         );
-        assert!(!m.drop_database("shop", true, "nusadb").unwrap());
+        assert!(
+            !m.drop_database("shop", true, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3972,7 +4305,7 @@ mod tests {
             },
         )
         .expect("open primary");
-        primary.create("shop", false).unwrap();
+        primary.create("shop", false, ROOT).unwrap();
         let engine = primary.open("shop").unwrap().expect("shop engine");
         let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
         let table = engine
@@ -4010,11 +4343,11 @@ mod tests {
         .expect("open standby");
         assert!(standby.list().contains(&"shop".to_owned()));
         assert!(matches!(
-            standby.create("other", false),
+            standby.create("other", false, ROOT),
             Err(ClusterError::Protected(_))
         ));
         assert!(matches!(
-            standby.drop_database("shop", false, "nusadb"),
+            standby.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT)),
             Err(ClusterError::Protected(_))
         ));
         let rows = |e: &dyn StorageEngine| {
@@ -4075,13 +4408,16 @@ mod tests {
             },
         )
         .expect("open cluster");
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         let engine = m.open("shop").unwrap().expect("shop engine");
         engine.checkpoint().unwrap();
         drop(engine);
         assert!(archive_root.join("shop").is_dir());
 
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         assert!(!archive_root.join("shop").exists());
         let aside = std::fs::read_dir(&archive_root)
             .unwrap()
@@ -4096,7 +4432,7 @@ mod tests {
         );
 
         // The name is free again and the new database archives into a fresh directory.
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         let engine = m.open("shop").unwrap().expect("new shop engine");
         engine.checkpoint().unwrap();
         assert!(archive_root.join("shop").is_dir());
@@ -4104,7 +4440,10 @@ mod tests {
 
         // A drop that died after removing the storage but before moving the archive aside
         // leaves the archive under the name; `CREATE` moves it aside itself.
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         let aside: Vec<String> = std::fs::read_dir(&archive_root)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -4115,7 +4454,7 @@ mod tests {
             archive_root.join("shop"),
         )
         .unwrap();
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         let moved: Vec<String> = std::fs::read_dir(&archive_root)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -4254,7 +4593,7 @@ mod tests {
                 nullable: false,
             }],
         };
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         {
             let engine = m.open("shop").unwrap().unwrap();
             let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
@@ -4262,9 +4601,10 @@ mod tests {
             engine.insert(txn, id, &[1]).unwrap();
             engine.commit(txn).unwrap();
         }
-        m.drop_database("shop", false, "nusadb").unwrap();
+        m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+            .unwrap();
         // Recreating the same name yields an empty database — no resurrected table/rows.
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         let engine = m.open("shop").unwrap().unwrap();
         assert!(
             engine.lookup_table("t").unwrap().is_none(),
@@ -4279,7 +4619,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let m = manager(tmp.path());
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
 
         let def = || TableDef {
             schema: "public".to_owned(),
@@ -4339,7 +4679,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let m = manager(tmp.path());
-        m.create("shop", false).unwrap();
+        m.create("shop", false, ROOT).unwrap();
         assert!(m.database_health().is_empty(), "nothing is open yet");
 
         // Give `shop` a checkpointed table, written before the manager opens it, so every page
@@ -4404,7 +4744,10 @@ mod tests {
 
         // A dropped database leaves the list.
         drop(shop);
-        assert!(m.drop_database("shop", false, "nusadb").unwrap());
+        assert!(
+            m.drop_database("shop", false, "nusadb", &Requester::superuser(ROOT))
+                .unwrap()
+        );
         assert_eq!(m.database_health(), vec![("nusadb".to_owned(), false)]);
     }
 
@@ -4541,6 +4884,8 @@ mod checkpoint_tests {
 
     use super::*;
 
+    /// The bootstrap superuser, who owns what these tests create.
+    const ROOT: &str = nusadb_sql::BOOTSTRAP_SUPERUSER;
     const RC: IsolationLevel = IsolationLevel::ReadCommitted;
     const THRESHOLD: u64 = 64 * 1024;
 
@@ -4702,7 +5047,7 @@ mod checkpoint_tests {
             DurabilityOptions::default(),
         )
         .unwrap();
-        assert!(manager.create("shop", false).unwrap());
+        assert!(manager.create("shop", false, ROOT).unwrap());
         // A backup is the image plus the pages directory it reads from.
         let target = base_dir(restored_root.path(), "shop");
         std::fs::copy(

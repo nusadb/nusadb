@@ -7066,3 +7066,40 @@ fn alter_owner_is_read_only_when_owner_follows_the_name() {
         assert!(parse(sql).is_err(), "{sql} should not parse");
     }
 }
+
+#[test]
+fn alter_database_reads_rename_and_owner_and_accepts_any_other_tail() {
+    use ast::{AlterDatabaseAction as A, RoleSpec};
+    let action = |sql: &str| match ok(sql) {
+        ast::Statement::AlterDatabase(ad) => (ad.name, ad.action),
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(
+        action("ALTER DATABASE Shop RENAME TO \"Store\""),
+        ("shop".to_owned(), A::Rename("Store".to_owned()))
+    );
+    assert_eq!(
+        action("alter database shop owner to Alice;"),
+        (
+            "shop".to_owned(),
+            A::Owner(RoleSpec::Named("alice".to_owned()))
+        )
+    );
+    assert_eq!(
+        action("ALTER DATABASE shop OWNER TO CURRENT_ROLE").1,
+        A::Owner(RoleSpec::CurrentUser)
+    );
+    assert_eq!(
+        action("ALTER DATABASE shop OWNER TO SESSION_USER").1,
+        A::Owner(RoleSpec::SessionUser)
+    );
+    for sql in [
+        "ALTER DATABASE shop SET work_mem = '64kB'",
+        "ALTER DATABASE shop RESET ALL",
+        "ALTER DATABASE shop WITH CONNECTION LIMIT 5",
+        "ALTER DATABASE shop RENAME TO a b",
+        "ALTER DATABASE shop OWNER TO",
+    ] {
+        assert_eq!(action(sql), ("shop".to_owned(), A::Other), "{sql}");
+    }
+}
