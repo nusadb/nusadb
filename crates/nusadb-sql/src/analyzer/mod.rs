@@ -425,6 +425,11 @@ pub trait Catalog {
         Ok(Vec::new())
     }
 
+    /// The analysis met a call that acts on another session (`nusadb_cancel_session`), whose
+    /// result is only known when it runs. The plan cache keeps no plan that makes one; anything
+    /// else ignores it.
+    fn note_session_signal(&self) {}
+
     /// The catalog to analyze a stored definition under: the text of a view, a policy or another
     /// object the catalog holds, as opposed to the text of the statement being analyzed.
     ///
@@ -2339,7 +2344,8 @@ pub(crate) const fn scalar_func_volatility(func: ast::ScalarFunc, arity: usize) 
         | F::SequenceSet
         | F::TryAdvisoryLock
         | F::AdvisoryUnlock
-        | F::AdvisoryUnlockAll => Volatility::Volatile,
+        | F::AdvisoryUnlockAll
+        | F::CancelSession => Volatility::Volatile,
         F::Now
         | F::StatementTimestamp
         | F::LocalTimestamp

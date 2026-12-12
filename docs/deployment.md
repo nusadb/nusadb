@@ -725,8 +725,13 @@ minutes between attempts), and the log keeps growing until that transaction ends
 finds the sessions holding a transaction open the longest with
 `SELECT pid, user_name, database, client_addr, xact_start, state, query FROM nusadb_sessions
 WHERE xact_start IS NOT NULL ORDER BY xact_start`: `client_addr` and `query` point at the client
-to fix. Ending that client's connection rolls its transaction back, and `--idle-timeout` closes
-any connection that waits on its client longer than that, inside a transaction block too. The pause is
+to fix. A session listed `active` is running a statement, which `SELECT nusadb_cancel_session(pid)`
+stops while the session stays connected: a statement that ran on its own ends with its
+transaction, while one stopped inside a transaction block fails the block, and the transaction
+stays open until the client rolls it back. A session listed `idle in transaction` has no statement
+to stop: its transaction ends when its client commits, rolls back or closes the connection (which
+rolls it back), and `--idle-timeout` closes any connection that waits on its client longer than
+that, inside a transaction block too. The pause is
 capped at 60 seconds. A prepared transaction (two-phase commit, see
 [transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
 on its coordinator indefinitely, so the checkpoint carries it into the new image instead of

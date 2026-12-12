@@ -513,4 +513,384 @@ async fn sessions_of_another_server_in_the_process_are_not_listed() {
     assert_eq!(on_first.len(), 1, "{on_first:?}");
     assert!(on_first.iter().all(|(p, _, _)| *p != b_pid));
     assert_eq!(listed(&mut b).await.len(), 1);
+
+    // Nor can it cancel one: even a superuser finds no such session on its own server.
+    let reply = call(&mut a, &format!("SELECT nusadb_cancel_session({b_pid})")).await;
+    assert_eq!(reply.0, Ok(one("false")));
+    assert_eq!(
+        reply.1,
+        vec![(
+            "WARNING".to_owned(),
+            "01000".to_owned(),
+            format!("PID {b_pid} is not a NusaDB server process"),
+        )]
+    );
+    assert_eq!(ok(&mut b, "SELECT 1").await, one("1"));
+}
+
+/// A statement that runs until it is cancelled: a count over a cross join of 10^10 rows.
+const LONG: &str =
+    "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b";
+
+/// What a statement answered: its rows, or its error's SQLSTATE and message; and the notices
+/// (`severity`, `code`, `message`) it raised.
+type Reply = (
+    Result<Rows, (String, String)>,
+    Vec<(String, String, String)>,
+);
+
+/// Run `sql` on `client` and read everything up to the next `ReadyForQuery`.
+async fn call(client: &mut Client, sql: &str) -> Reply {
+    send(
+        client,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut rows = Vec::new();
+    let mut error = None;
+    let mut notices = Vec::new();
+    loop {
+        let frame = client.read_frame().await.unwrap().expect("server closed");
+        match BackendMessage::decode(&frame).unwrap() {
+            BackendMessage::DataRow { values } => rows.push(
+                values
+                    .into_iter()
+                    .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                    .collect(),
+            ),
+            BackendMessage::Error { code, message } => error = Some((code, message)),
+            BackendMessage::NoticeResponse {
+                severity,
+                code,
+                message,
+            } => notices.push((severity, code, message)),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    (error.map_or(Ok(rows), Err), notices)
+}
+
+fn one(value: &str) -> Rows {
+    vec![vec![Some(value.to_owned())]]
+}
+
+/// Start [`LONG`] on `target` without reading its result, and wait until `watch` (a superuser)
+/// lists session `pid` running it.
+async fn start_long(watch: &mut Client, target: &mut Client, pid: &str) {
+    send(
+        target,
+        FrontendMessage::Query {
+            sql: LONG.to_owned(),
+        },
+    )
+    .await;
+    // Nothing reads this connection until the statement ends, so send the query now.
+    target.flush_now().await.unwrap();
+    let running = vec![vec![Some("active".to_owned()), Some(LONG.to_owned())]];
+    let mut rows = Vec::new();
+    for _ in 0..1000 {
+        rows = ok(
+            watch,
+            &format!("SELECT state, query FROM nusadb_sessions WHERE pid = {pid}"),
+        )
+        .await;
+        if rows == running {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("session {pid} never ran the long statement: {rows:?}");
+}
+
+/// The long statement `target` runs ends cancelled (`57014`) within half a minute.
+async fn ends_cancelled(target: &mut Client) {
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(30), collect(target))
+        .await
+        .expect("the cancelled statement ends");
+    assert_eq!(ended, Err("57014".to_owned()));
+}
+
+/// The long statement session `pid` runs is still running a moment after a refused cancel;
+/// `watch` then cancels it.
+async fn still_running_then_stop(watch: &mut Client, target: &mut Client, pid: &str) {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        ok(
+            watch,
+            &format!("SELECT state FROM nusadb_sessions WHERE pid = {pid}")
+        )
+        .await,
+        one("active"),
+        "a refused cancel left the statement running"
+    );
+    assert_eq!(
+        ok(watch, &format!("SELECT nusadb_cancel_session({pid})")).await,
+        one("true")
+    );
+    ends_cancelled(target).await;
+}
+
+/// `caller` asks to cancel the long statement `target` (session `pid`) runs. A call answering
+/// `true` ends that statement with `57014`; any other answer leaves it running. The target works
+/// afterwards. The call's reply is returned.
+async fn cancel_long(
+    watch: &mut Client,
+    caller: &mut Client,
+    target: &mut Client,
+    pid: &str,
+) -> Reply {
+    start_long(watch, target, pid).await;
+    let reply = call(caller, &format!("SELECT nusadb_cancel_session({pid})")).await;
+    if reply.0 == Ok(one("true")) {
+        ends_cancelled(target).await;
+    } else {
+        still_running_then_stop(watch, target, pid).await;
+    }
+    assert_eq!(ok(target, "SELECT 7").await, one("7"));
+    reply
+}
+
+/// The error a reply carries, as `(code, message)`.
+fn refusal(reply: Reply) -> (String, String) {
+    reply.0.expect_err("the call is refused")
+}
+
+#[tokio::test]
+async fn a_role_cancels_the_statements_of_the_sessions_whose_role_it_holds() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    for sql in ["CREATE ROLE carol LOGIN", "GRANT \"nusadb-root\" TO carol"] {
+        ok(&mut root, sql).await;
+    }
+    let mut watch = connect(addr, "nusadb-root", "nusadb").await;
+    let mut alice = connect(addr, "alice", "nusadb").await;
+    let mut alice2 = connect(addr, "alice", "nusadb").await;
+    let mut bob = connect(addr, "bob", "nusadb").await;
+    let mut boss = connect(addr, "boss", "nusadb").await;
+    let mut ned = connect(addr, "ned", "nusadb").await;
+    let mut carol = connect(addr, "carol", "nusadb").await;
+    let mut elsewhere = connect(addr, "alice", "other").await;
+    let (alice_pid, alice2_pid) = (pid(&mut alice).await, pid(&mut alice2).await);
+    let (bob_pid, root_pid) = (pid(&mut bob).await, pid(&mut root).await);
+    let elsewhere_pid = pid(&mut elsewhere).await;
+
+    // A role cancels another session of its own role, and a member that inherits it does too.
+    let reply = cancel_long(&mut watch, &mut alice, &mut alice2, &alice2_pid).await;
+    assert_eq!(reply, (Ok(one("true")), Vec::new()));
+    let reply = cancel_long(&mut watch, &mut boss, &mut alice, &alice_pid).await;
+    assert_eq!(reply.0, Ok(one("true")));
+
+    // Not the session of a role it does not hold, nor a superuser's session even when it holds
+    // the superuser's role: 42501, and the statement runs on.
+    let (code, message) = refusal(cancel_long(&mut watch, &mut alice, &mut bob, &bob_pid).await);
+    assert_eq!(code, "42501");
+    assert!(
+        message.contains("privileges of the session's role"),
+        "{message}"
+    );
+    let (code, message) = refusal(cancel_long(&mut watch, &mut alice, &mut root, &root_pid).await);
+    assert_eq!(code, "42501");
+    assert!(message.contains("superuser"), "{message}");
+    let (code, message) = refusal(cancel_long(&mut watch, &mut carol, &mut root, &root_pid).await);
+    assert_eq!(code, "42501");
+    assert!(message.contains("superuser"), "{message}");
+
+    // A member that does not inherit alice only once it switches to her.
+    let (code, _) = refusal(cancel_long(&mut watch, &mut ned, &mut alice, &alice_pid).await);
+    assert_eq!(code, "42501");
+    ok(&mut ned, "SET ROLE alice").await;
+    let reply = cancel_long(&mut watch, &mut ned, &mut alice, &alice_pid).await;
+    assert_eq!(reply.0, Ok(one("true")));
+    ok(&mut ned, "RESET ROLE").await;
+
+    // A session of another database is not found for a role: false with a warning, even under
+    // its own role's name there.
+    let reply = cancel_long(&mut watch, &mut alice, &mut elsewhere, &elsewhere_pid).await;
+    assert_eq!(reply.0, Ok(one("false")));
+    assert_eq!(
+        reply.1,
+        vec![(
+            "WARNING".to_owned(),
+            "01000".to_owned(),
+            format!("PID {elsewhere_pid} is not a NusaDB server process"),
+        )]
+    );
+
+    // A superuser cancels any session of the server, in either database; switched to alice it
+    // acts as alice.
+    let reply = cancel_long(&mut watch, &mut root, &mut bob, &bob_pid).await;
+    assert_eq!(reply.0, Ok(one("true")));
+    let reply = cancel_long(&mut watch, &mut root, &mut elsewhere, &elsewhere_pid).await;
+    assert_eq!(reply.0, Ok(one("true")));
+    ok(&mut root, "SET ROLE alice").await;
+    let (code, _) = refusal(cancel_long(&mut watch, &mut root, &mut bob, &bob_pid).await);
+    assert_eq!(code, "42501");
+    let reply = cancel_long(&mut watch, &mut root, &mut alice2, &alice2_pid).await;
+    assert_eq!(reply.0, Ok(one("true")));
+    ok(&mut root, "RESET ROLE").await;
+}
+
+#[tokio::test]
+async fn a_pid_that_is_unknown_null_idle_or_the_callers_own() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    let mut watch = connect(addr, "nusadb-root", "nusadb").await;
+    let mut alice = connect(addr, "alice", "nusadb").await;
+    let mut bob = connect(addr, "bob", "nusadb").await;
+    let bob_pid = pid(&mut bob).await;
+
+    // No session has the pid: false with a warning, for a superuser as for anyone.
+    for (superuser, unknown) in [(true, "999999"), (false, "999999"), (false, "-1")] {
+        let client = if superuser { &mut root } else { &mut alice };
+        let reply = call(client, &format!("SELECT nusadb_cancel_session({unknown})")).await;
+        assert_eq!(
+            reply,
+            (
+                Ok(one("false")),
+                vec![(
+                    "WARNING".to_owned(),
+                    "01000".to_owned(),
+                    format!("PID {unknown} is not a NusaDB server process"),
+                )]
+            )
+        );
+    }
+    assert_eq!(
+        call(&mut alice, "SELECT nusadb_cancel_session(NULL)").await,
+        (Ok(vec![vec![None]]), Vec::new())
+    );
+
+    // Its own pid cancels the caller's own statement, unless it acts as a role that may not
+    // cancel its session.
+    for client in [&mut alice, &mut root] {
+        let (code, _) =
+            refusal(call(client, "SELECT nusadb_cancel_session(nusadb_backend_pid())").await);
+        assert_eq!(code, "57014");
+        assert_eq!(ok(client, "SELECT 1").await, one("1"));
+    }
+    ok(&mut root, "SET ROLE alice").await;
+    let (code, message) = refusal(
+        call(
+            &mut root,
+            "SELECT nusadb_cancel_session(nusadb_backend_pid())",
+        )
+        .await,
+    );
+    assert_eq!(code, "42501");
+    assert!(message.contains("superuser"), "{message}");
+    ok(&mut root, "RESET ROLE").await;
+
+    // A session that waits for its client has no statement to stop: its next one runs, and a
+    // block it holds open stays open.
+    let cancel_bob = format!("SELECT nusadb_cancel_session({bob_pid})");
+    assert_eq!(ok(&mut root, &cancel_bob).await, one("true"));
+    assert_eq!(ok(&mut bob, "SELECT 2").await, one("2"));
+    ok(&mut bob, "BEGIN").await;
+    ok(&mut bob, "SELECT 3").await;
+    assert_eq!(ok(&mut root, &cancel_bob).await, one("true"));
+    assert_eq!(ok(&mut bob, "SELECT 4").await, one("4"));
+    ok(&mut bob, "COMMIT").await;
+
+    // A statement cancelled inside a block fails the block, which then waits for its rollback.
+    ok(&mut bob, "BEGIN").await;
+    start_long(&mut watch, &mut bob, &bob_pid).await;
+    assert_eq!(ok(&mut root, &cancel_bob).await, one("true"));
+    ends_cancelled(&mut bob).await;
+    assert_eq!(run(&mut bob, "SELECT 5").await, Err("25P02".to_owned()));
+    ok(&mut bob, "ROLLBACK").await;
+    assert_eq!(ok(&mut bob, "SELECT 6").await, one("6"));
+}
+
+#[tokio::test]
+async fn each_call_cancels_the_session_it_names_when_it_runs() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    let mut watch = connect(addr, "nusadb-root", "nusadb").await;
+    let mut alice = connect(addr, "alice", "nusadb").await;
+    let mut bob = connect(addr, "bob", "nusadb").await;
+    let (alice_pid, bob_pid) = (pid(&mut alice).await, pid(&mut bob).await);
+
+    // One call per row, each for the pid of its row: both sessions are cancelled.
+    let per_row = format!(
+        "SELECT pid, nusadb_cancel_session(pid) FROM nusadb_sessions \
+         WHERE pid IN ({alice_pid}, {bob_pid}) ORDER BY pid"
+    );
+    start_long(&mut watch, &mut alice, &alice_pid).await;
+    start_long(&mut watch, &mut bob, &bob_pid).await;
+    let rows = ok(&mut root, &per_row).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| row[1].as_deref() == Some("true")),
+        "{rows:?}"
+    );
+    ends_cancelled(&mut alice).await;
+    ends_cancelled(&mut bob).await;
+
+    // The same statement over a table, whose plan the connection would otherwise keep, run
+    // twice: each run cancels both again.
+    ok(&mut root, "CREATE TABLE targets (pid BIGINT)").await;
+    ok(
+        &mut root,
+        &format!("INSERT INTO targets VALUES ({alice_pid}), ({bob_pid})"),
+    )
+    .await;
+    let over_table = "SELECT nusadb_cancel_session(pid) FROM targets";
+    for _ in 0..2 {
+        start_long(&mut watch, &mut alice, &alice_pid).await;
+        start_long(&mut watch, &mut bob, &bob_pid).await;
+        assert_eq!(
+            ok(&mut root, over_table).await,
+            vec![vec![Some("true".to_owned())]; 2]
+        );
+        ends_cancelled(&mut alice).await;
+        ends_cancelled(&mut bob).await;
+    }
+
+    // A prepared statement, run again, calls it again.
+    ok(
+        &mut root,
+        "PREPARE stop(BIGINT) AS SELECT nusadb_cancel_session($1)",
+    )
+    .await;
+    for _ in 0..2 {
+        start_long(&mut watch, &mut bob, &bob_pid).await;
+        assert_eq!(
+            ok(&mut root, &format!("EXECUTE stop({bob_pid})")).await,
+            one("true")
+        );
+        ends_cancelled(&mut bob).await;
+    }
+
+    // So does the extended protocol, with the pid bound as a parameter.
+    start_long(&mut watch, &mut alice, &alice_pid).await;
+    for message in [
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: "SELECT nusadb_cancel_session($1)".to_owned(),
+            param_types: Vec::new(),
+        },
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: vec![Some(alice_pid.clone().into_bytes())],
+            result_formats: Vec::new(),
+        },
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+        FrontendMessage::Sync,
+    ] {
+        send(&mut root, message).await;
+    }
+    assert_eq!(collect(&mut root).await, Ok(one("true")));
+    ends_cancelled(&mut alice).await;
+    assert_eq!(ok(&mut alice, "SELECT 8").await, one("8"));
+    assert_eq!(ok(&mut bob, "SELECT 9").await, one("9"));
 }

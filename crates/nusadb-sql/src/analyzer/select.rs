@@ -3736,6 +3736,9 @@ impl Catalog for CteCatalog<'_> {
     fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
         self.inner.sessions()
     }
+    fn note_session_signal(&self) {
+        self.inner.note_session_signal();
+    }
 
     // The security context is the inner catalog's, with one exception: the synthetic table is the
     // term's own working set, which the statement computed itself. Reading it takes no grant, and

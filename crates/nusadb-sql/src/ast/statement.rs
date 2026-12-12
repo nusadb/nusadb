@@ -236,7 +236,9 @@ fn pure_row_expr_step(expr: &Expr) -> bool {
         },
         // The built-in scalar set is row-local CPU (clock/random read thread-locals pinned on
         // the executing thread); sequence access has no scalar built-in, and user-defined
-        // functions parse as `FunctionCall`, which the default arm denies.
+        // functions parse as `FunctionCall`, which the default arm denies. A call that cancels
+        // another session's statement is not row-local: it takes the pool path.
+        Expr::ScalarFunction { func, .. } if func.is_session_signal() => false,
         Expr::Coalesce(args) | Expr::ArrayLiteral(args) | Expr::ScalarFunction { args, .. } => {
             args.iter().all(pure_row_expr)
         },

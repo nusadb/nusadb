@@ -3628,8 +3628,8 @@ Every built-in function belongs to one of three classes, which decide where it m
   `statement_timestamp()`), `age(value)`, `current_user`, `session_user`, `current_setting`,
   `current_database`, `current_schema`, `version()`, `nusadb_backend_pid()`.
 - **Volatile**: may change on every call: `clock_timestamp()`, `random()`, `setseed()`,
-  `gen_random_uuid()` and `uuid_generate_v4()`, `uuidv7()`, `nextval`, `currval`, `setval`, and the
-  advisory-lock functions.
+  `gen_random_uuid()` and `uuid_generate_v4()`, `uuidv7()`, `nextval`, `currval`, `setval`, the
+  advisory-lock functions and `nusadb_cancel_session()`.
 
 An index key expression, a partial-index `WHERE` predicate and a generated column may call only
 immutable built-ins; anything else is refused with `42P17`. A `CHECK` constraint, on a table or a
@@ -3737,12 +3737,34 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 
 `version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
 `current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`,
-`nusadb_backend_pid()`. `nusadb_backend_pid()` is the process id of the session's connection, a
-`BIGINT`: the `pid` it is listed under in `nusadb_sessions`. `current_user`,
+`nusadb_backend_pid()`, `nusadb_cancel_session(pid)`. `nusadb_backend_pid()` is the process id of
+the session's connection, a `BIGINT`: the `pid` it is listed under in `nusadb_sessions`.
+`current_user`,
 `current_role` and `user` name the role the statement acts as, which `SET ROLE` changes;
 `session_user` names the role the session logged in as, which it does not. Written without
 parentheses these are keywords only when bare: a column of the same name is read when it is
 qualified (`t.session_user`) or quoted (`"session_user"`).
+
+`nusadb_cancel_session(pid)` asks the session with process id `pid` to stop the statement it is
+running, which then fails with `57014`, and returns `true`. The session stays connected. A session
+that is waiting for its client has no statement to stop, and its next statement runs as usual; a
+statement stopped inside a transaction block fails the block, which then waits for `ROLLBACK`. A
+superuser may cancel the statement of any session of the server, in any database. Any other role
+may cancel the statements of the sessions of its own database whose role (their `user_name` in
+`nusadb_sessions`) is itself or a role whose privileges it inherits, unless that role is a
+superuser: for a superuser's session, or a session of
+a role it does not hold, the call is refused with `42501`. A `pid` that no session of its database
+has (for a superuser, no session of the server) gives `false` and a `WARNING`. The role that decides
+is the one the statement acts as, so after `SET ROLE` it is that role's. The caller's own `pid`
+stops the calling statement itself (`57014`), and `NULL` gives `NULL`. The call acts each time it
+runs: called for every row of a query, it acts for each row, and a plan that calls it is never
+kept for reuse.
+
+```sql
+SELECT pid, nusadb_cancel_session(pid) FROM nusadb_sessions
+WHERE state = 'active' AND query_start < now() - INTERVAL '5 minutes'
+  AND pid <> nusadb_backend_pid();
+```
 
 ### Sequences
 

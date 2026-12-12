@@ -2030,7 +2030,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 /// `ScalarUdf`, so a genuine volatile call is never missed; an incidental match (e.g. a quoted
 /// identifier) only skips caching, which is always safe. Keep in step with the analyzer's
 /// `is_volatile_scalar_func`.
-const VOLATILE_PLAN_MARKERS: [&str; 27] = [
+const VOLATILE_PLAN_MARKERS: [&str; 28] = [
     "ScalarUdf",
     // Sequence built-ins advance / read engine + session state per call, so a memoized result would
     // hand out a stale (or duplicate) value — never cache a plan that mentions one.
@@ -2042,6 +2042,8 @@ const VOLATILE_PLAN_MARKERS: [&str; 27] = [
     "TryAdvisoryLock",
     "AdvisoryUnlock",
     "AdvisoryUnlockAll",
+    // Cancelling another session's statement acts on that session at every call.
+    "CancelSession",
     "Now",
     "StatementTimestamp",
     "ClockTimestamp",
@@ -2079,13 +2081,14 @@ fn plan_is_volatile(rendered: &str) -> bool {
 /// The built-ins among [`VOLATILE_PLAN_MARKERS`] whose value can change from one call to the next
 /// within a statement. The others are fixed for the statement (`now()`, `current_user`, ...), and a
 /// user-defined function, like a table, is read as often as the plan reads it.
-const PER_CALL_PLAN_MARKERS: [&str; 11] = [
+const PER_CALL_PLAN_MARKERS: [&str; 12] = [
     "SequenceNext",
     "SequenceCurrent",
     "SequenceSet",
     "TryAdvisoryLock",
     "AdvisoryUnlock",
     "AdvisoryUnlockAll",
+    "CancelSession",
     "ClockTimestamp",
     "Random",
     "Setseed",

@@ -6732,6 +6732,9 @@ fn from_less_pure_select_gate_allow_and_deny() {
         "SELECT 1 UNION SELECT 2",
         "VALUES (1), (2)",
         "SELECT 1 GROUP BY ROLLUP (1)",
+        // Acts on another session: never on the I/O thread.
+        "SELECT nusadb_cancel_session(1)",
+        "SELECT COALESCE(nusadb_cancel_session(1), false)",
     ] {
         assert!(!gate(sql), "expected pool-only: `{sql}`");
     }
@@ -6774,6 +6777,7 @@ fn point_get_candidate_gate_allow_and_deny() {
         "SELECT v FROM t WHERE id = 1 GROUP BY v",
         "SELECT * FROM t WHERE id = 1 FOR UPDATE", // row lock
         "SELECT * FROM generate_series(1, 3) g(id) WHERE id = 1", // table function
+        "SELECT nusadb_cancel_session(v) FROM t WHERE id = 1", // acts on another session
     ] {
         assert!(!gate(sql), "expected pool-only: `{sql}`");
     }

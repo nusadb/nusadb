@@ -2072,6 +2072,12 @@ pub(super) fn analyze_scalar_function(
             ScalarSig::Fixed(&[], &[], Text)
         },
         F::BackendPid => ScalarSig::Fixed(&[], &[], ColumnType::BigInt),
+        F::CancelSession => {
+            // What it returns is decided at each call: a plan that calls it is never kept.
+            catalog.note_session_signal();
+            // A process id of any integer width.
+            ScalarSig::Fixed(&[Int], &[], ColumnType::Bool)
+        },
         // PI() → FLOAT (niladic constant); RANDOM() → FLOAT (niladic, volatile).
         F::Pi | F::Random => ScalarSig::Fixed(&[], &[], ColumnType::Float),
         // SETSEED(x: FLOAT) → BOOL.

@@ -376,6 +376,9 @@ impl Catalog for Bound<'_> {
     fn sessions(&self) -> Result<Vec<crate::sessions::SessionRow>, Error> {
         self.inner.sessions()
     }
+    fn note_session_signal(&self) {
+        self.inner.note_session_signal();
+    }
     fn lookup_policies(&self, schema: &str, name: &str) -> Result<Vec<PolicyDef>, Error> {
         self.inner.lookup_policies(schema, name)
     }

@@ -551,6 +551,12 @@ impl Catalog for RecordingCatalog<'_> {
         self.saw_unversioned_dep.set(true);
         self.inner.sessions()
     }
+
+    fn note_session_signal(&self) {
+        // The call acts on another session each time it runs: a plan that makes it is not kept.
+        self.saw_unversioned_dep.set(true);
+        self.inner.note_session_signal();
+    }
     fn lookup_policies(&self, schema: &str, name: &str) -> Result<Vec<PolicyDef>, Error> {
         self.inner.lookup_policies(schema, name)
     }

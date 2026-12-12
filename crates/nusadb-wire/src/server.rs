@@ -816,6 +816,7 @@ where
         user: user.clone(),
         database: database.clone(),
         client_addr: peer.map(|addr| addr.to_string()),
+        cancel: Arc::clone(&cancel_token),
     });
     conn.write_frame(
         &BackendMessage::BackendKeyData {

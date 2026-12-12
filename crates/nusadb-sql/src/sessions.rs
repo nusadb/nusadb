@@ -13,6 +13,10 @@
 //! | any other role | the sessions of its own database whose role it holds the privileges of: its own login and the roles it inherits |
 //!
 //! A session's role is the role it logged in as, which `SET ROLE` does not change.
+//!
+//! [`cancel_statement`] asks a session to stop the statement it runs (`nusadb_cancel_session`):
+//! a superuser may cancel any session of its server; any other role a session of its own
+//! database whose role it holds the privileges of, never a superuser's session.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -82,6 +86,8 @@ pub struct SessionStart {
     pub database: String,
     /// The client's address and port, when the connection came over the network.
     pub client_addr: Option<String>,
+    /// The flag that stops the statement the connection runs: the one its cancel key trips.
+    pub cancel: crate::cancel::CancelToken,
 }
 
 /// What a session last did, behind its own lock.
@@ -274,6 +280,78 @@ pub fn visible_rows(
     rows
 }
 
+/// What a request to cancel a session's statement found (see [`cancel_statement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// No session the caller may reach has the pid: none of its server has it, or (for a caller
+    /// that is not a superuser) the session is in another database.
+    NotFound,
+    /// The session was asked to stop its statement. A session that is waiting for its client has
+    /// none, and starts its next statement unaffected.
+    Signalled,
+    /// The pid is the caller's own session, whose running statement is the caller's.
+    Own,
+}
+
+/// Ask the session `pid` to stop the statement it runs, for the session `own_pid` acting as
+/// `caller`. `role_is_superuser` tells whether a role of the caller's database is a superuser.
+///
+/// A superuser may cancel any session of its server. Any other role only a session of its own
+/// database whose role is not a superuser and whose privileges it holds (itself or a role it
+/// inherits); a session of another database is not found for it.
+///
+/// # Errors
+/// `42501` when the caller may not cancel the session: its role is a superuser's, or the caller
+/// does not hold its privileges. A failure resolving the session's role.
+pub fn cancel_statement(
+    own_pid: Option<u32>,
+    pid: i64,
+    caller: &crate::rbac::ResolvedSession,
+    role_is_superuser: impl FnOnce(&str) -> Result<bool, Error>,
+) -> Result<CancelOutcome, Error> {
+    let (Some(own_pid), Ok(pid)) = (own_pid, u32::try_from(pid)) else {
+        return Ok(CancelOutcome::NotFound);
+    };
+    let (own, target) = with_registry(|map| (map.get(&own_pid).cloned(), map.get(&pid).cloned()));
+    let (Some(own), Some(target)) = (own, target) else {
+        return Ok(CancelOutcome::NotFound);
+    };
+    if target.start.server != own.start.server {
+        return Ok(CancelOutcome::NotFound);
+    }
+    if !caller.is_superuser() {
+        if target.start.database != own.start.database {
+            return Ok(CancelOutcome::NotFound);
+        }
+        if role_is_superuser(&target.start.user)? {
+            return Err(Error::Coded {
+                message: format!(
+                    "permission denied to cancel the statement of session {pid}: only a \
+                     superuser may cancel the statement of a superuser's session"
+                ),
+                sqlstate: "42501",
+            });
+        }
+        if !caller.owns(&target.start.user) {
+            return Err(Error::Coded {
+                message: format!(
+                    "permission denied to cancel the statement of session {pid}: only a role \
+                     with the privileges of the session's role may cancel it"
+                ),
+                sqlstate: "42501",
+            });
+        }
+    }
+    if pid == own_pid {
+        return Ok(CancelOutcome::Own);
+    }
+    target
+        .start
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(CancelOutcome::Signalled)
+}
+
 /// A string literal for `text`.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -356,6 +434,7 @@ mod tests {
             user: user.to_owned(),
             database: database.to_owned(),
             client_addr: Some("127.0.0.1:5000".to_owned()),
+            cancel: Arc::default(),
         }
     }
 

@@ -1176,6 +1176,8 @@ fn eval_scalar_function(
                 func.name()
             )));
         },
+        // Cancelling a session's statement acts at every call, for the row it is called for.
+        F::CancelSession => return eval_cancel_session(args, row),
         // CONCAT / CONCAT_WS skip NULL arguments instead of propagating NULL, so they cannot use
         // the NULL-strict collection below.
         F::Concat => return eval_concat(args, row),
@@ -3604,6 +3606,57 @@ fn eval_concat_ws(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
 
 /// `NULLIF(a, b)` — `NULL` when `a = b` is true, otherwise `a`. Equivalent to
 /// `CASE WHEN a = b THEN NULL ELSE a END`, so a `NULL` operand (where `a = b` is unknown) returns `a`.
+/// `nusadb_cancel_session(pid)`: ask the session `pid` to stop its statement, as the role the
+/// statement acts as (see [`crate::sessions::cancel_statement`]). `NULL` for a `NULL` pid; `false`
+/// with a `WARNING` when no session the caller may reach has the pid; the caller's own pid cancels
+/// the caller's own statement (`57014`).
+fn eval_cancel_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let [arg] = args else {
+        return Err(Error::ArityMismatch {
+            context: "function `nusadb_cancel_session`".to_owned(),
+            expected: 1,
+            found: args.len(),
+        });
+    };
+    let pid = match eval(arg, row)? {
+        ast::Value::Null => return Ok(ast::Value::Null),
+        ast::Value::Int(pid) => pid,
+        _ => {
+            return Err(Error::FunctionArgs(
+                "nusadb_cancel_session() takes a process id (BIGINT)".to_owned(),
+            ));
+        },
+    };
+    let caller = super::session_ctx::current_user();
+    let outcome = with_exec_context(|engine, txn| {
+        let session = crate::rbac::ResolvedSession::resolve(engine, txn, &caller)?;
+        crate::sessions::cancel_statement(
+            super::session_ctx::connection_pid(),
+            pid,
+            &session,
+            |role| {
+                crate::rbac::ResolvedSession::resolve(engine, txn, role)
+                    .map(|role| role.is_superuser())
+            },
+        )
+    })
+    .ok_or_else(|| {
+        Error::Unsupported("nusadb_cancel_session() cannot be called in this context".to_owned())
+    })??;
+    match outcome {
+        crate::sessions::CancelOutcome::NotFound => {
+            crate::notice::raise(
+                crate::notice::Severity::Warning,
+                "01000",
+                format!("PID {pid} is not a NusaDB server process"),
+            );
+            Ok(ast::Value::Bool(false))
+        },
+        crate::sessions::CancelOutcome::Own => Err(Error::Cancelled),
+        crate::sessions::CancelOutcome::Signalled => Ok(ast::Value::Bool(true)),
+    }
+}
+
 fn eval_nullif(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     let (Some(a_expr), Some(b_expr)) = (args.first(), args.get(1)) else {
         return Ok(ast::Value::Null);

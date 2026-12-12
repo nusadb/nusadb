@@ -541,6 +541,9 @@ fn expr_is_vectorizable_step(expr: &TypedExpr) -> bool {
         // resolved by the row path (`resolve_sequence_calls`, which enforces the single-evaluation
         // rule); it never vectorizes, so a projection carrying one falls back to the row path.
         K::ScalarFunction { func, .. } if func.is_sequence() || func.is_advisory() => false,
+        // A call that cancels another session's statement reads the statement's session context,
+        // which only the row path's thread holds, and acts once per row it is called for.
+        K::ScalarFunction { func, .. } if func.is_session_signal() => false,
         // A scalar UDF is vectorizable iff its arguments are: the vectorized evaluator reuses
         // the row evaluator, which invokes the registered function per row.
         K::Coalesce(args)

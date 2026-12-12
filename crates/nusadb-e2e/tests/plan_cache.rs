@@ -208,6 +208,36 @@ fn plans_over_an_indexed_table_are_not_cached() {
 }
 
 #[test]
+fn a_plan_that_cancels_a_session_is_never_cached() {
+    let engine = BtreeEngine::new();
+    run(&engine, "CREATE TABLE t (a INT NOT NULL, b INT)");
+    run(&engine, "INSERT INTO t VALUES (1, 10)");
+    let mut cache = PlanCache::new();
+
+    // The call acts on another session each time it runs: neither the plain query, nor the call
+    // made through a CTE or a derived table, is ever served from the cache. With no connection
+    // behind this session no pid is found, so each run answers false.
+    let mut misses = 0;
+    for sql in [
+        "SELECT nusadb_cancel_session(a) FROM t",
+        "WITH c AS (SELECT a FROM t) SELECT nusadb_cancel_session(a) FROM c",
+        "SELECT s.x FROM (SELECT nusadb_cancel_session(a) AS x FROM t) s",
+    ] {
+        for _ in 0..2 {
+            let rows = run_cached(&engine, &mut cache, sql);
+            assert_eq!(rows, vec![vec![Value::Bool(false)]], "{sql}");
+            misses += 1;
+        }
+        assert_eq!(
+            cache.hits(),
+            0,
+            "a plan of `{sql}` was served from the cache"
+        );
+        assert_eq!(cache.misses(), misses);
+    }
+}
+
+#[test]
 fn inheritance_elsewhere_keeps_plans_cacheable() {
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE parent (a INT)");
