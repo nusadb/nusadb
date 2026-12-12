@@ -67,7 +67,8 @@ async fn start<S: AsyncRead + AsyncWrite + Unpin>(conn: &mut Connection<S>) {
         FrontendMessage::Startup {
             major: 1,
             minor: 0,
-            user: "u".to_owned(),
+            // The bootstrap superuser, which may run the CHECKPOINT a test takes.
+            user: "nusadb-root".to_owned(),
             database: String::new(),
         },
     )

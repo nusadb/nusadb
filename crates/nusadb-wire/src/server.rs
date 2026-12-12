@@ -3561,7 +3561,11 @@ fn run_statement_streaming(
             false,
             &effective_user(user, settings),
         )),
-        Statement::Checkpoint => Some(checkpoint_txn(engine, state)),
+        Statement::Checkpoint => Some(checkpoint_txn(
+            engine,
+            state,
+            &effective_user(user, settings),
+        )),
         Statement::Reindex(
             target @ (nusadb_sql::ast::ReindexTarget::Database(_)
             | nusadb_sql::ast::ReindexTarget::Schema(_)),
@@ -6551,10 +6555,27 @@ fn reindex_each_table_txn(
 /// than executed against a statement transaction. If this connection holds an open transaction the
 /// engine refuses it (that transaction is active) with the active-count in the message, which is
 /// the correct answer; the connection's transaction state is left unchanged either way.
+///
+/// It holds up every other session of the database while it runs, so only a superuser (`user`'s
+/// own attribute, as for a statement on a whole database) may ask for one; anyone else is refused
+/// with `42501`. The server's own checkpoints run on their schedule whoever is connected.
 fn checkpoint_txn(
     engine: &dyn StorageEngine,
     state: TxnState,
+    user: &str,
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    match role_attributes(engine, state, user, None) {
+        Ok(((true, _), _)) => {},
+        Ok(_) => {
+            return (
+                Err(nusadb_sql::Error::PermissionDenied(
+                    "must be a superuser to run CHECKPOINT".to_owned(),
+                )),
+                state,
+            );
+        },
+        Err(e) => return (Err(e), state),
+    }
     let result = match engine.checkpoint() {
         Ok(()) => Ok(ExecutionResult::CheckpointDone),
         // The engine needs a quiesced state; a connection with its own open transaction is exactly
@@ -6700,7 +6721,7 @@ fn run_stmt_in_state(
     // before a statement transaction is opened — the same reason the streaming path routes it
     // through its control block. An open transaction on this connection makes the engine refuse.
     if matches!(stmt, nusadb_sql::ast::Statement::Checkpoint) {
-        return checkpoint_txn(engine, state);
+        return checkpoint_txn(engine, state, user);
     }
     if let nusadb_sql::ast::Statement::Reindex(
         target @ (nusadb_sql::ast::ReindexTarget::Database(_)

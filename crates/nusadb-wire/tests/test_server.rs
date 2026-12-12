@@ -1650,6 +1650,66 @@ async fn copy_from_stdin_duplicate_key_reports_integrity_class() {
     handle.await.unwrap().unwrap();
 }
 
+/// `CHECKPOINT` holds up every session of the database while it runs, so it is a superuser's:
+/// a role without the attribute, or a login with no role at all, is refused with `42501`, and a
+/// superuser role that is not the bootstrap one runs it.
+#[tokio::test]
+async fn checkpoint_is_refused_to_a_role_that_is_not_a_superuser() {
+    // A durable engine: only it checkpoints.
+    let dir = nusadb_test_utils::temp_dir();
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(dir.path().join("db")).unwrap());
+    let session = |user: &str| {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let handle = tokio::spawn(handle_client(server, Arc::clone(&engine)));
+        (Connection::new(client), handle, user.to_owned())
+    };
+    let mut outcomes = Vec::new();
+    for (user, setup) in [
+        ("nusadb-root", "CREATE ROLE plain LOGIN"),
+        ("nusadb-root", "CREATE ROLE boss SUPERUSER LOGIN"),
+        ("plain", ""),
+        ("nobody", ""),
+        ("boss", ""),
+    ] {
+        let (mut conn, handle, user) = session(user);
+        conn.write_frame(
+            &FrontendMessage::Startup {
+                major: 1,
+                minor: 0,
+                user,
+                database: "d".to_owned(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next(&mut conn).await, BackendMessage::AuthOk);
+        consume_until_ready(&mut conn).await;
+        let sql = if setup.is_empty() {
+            "CHECKPOINT"
+        } else {
+            setup
+        };
+        query(&mut conn, sql).await;
+        outcomes.push(match next(&mut conn).await {
+            BackendMessage::Error { code, .. } => code,
+            BackendMessage::CommandComplete { tag } => tag,
+            other => panic!("unexpected {other:?}"),
+        });
+        conn.write_frame(&FrontendMessage::Terminate.encode().unwrap())
+            .await
+            .unwrap();
+        drop(conn);
+        handle.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        outcomes,
+        ["CREATE ROLE", "CREATE ROLE", "42501", "42501", "CHECKPOINT"]
+    );
+}
+
 /// `CHECKPOINT` inside a transaction block cannot quiesce the engine (this connection's own
 /// transaction is active), so it reports the prerequisite-state class (`55000`), not the generic
 /// internal-error code the raw I/O error would map to.
@@ -1663,7 +1723,7 @@ async fn checkpoint_inside_a_transaction_reports_prerequisite_state() {
         &FrontendMessage::Startup {
             major: 1,
             minor: 0,
-            user: "u".to_owned(),
+            user: "nusadb-root".to_owned(),
             database: "d".to_owned(),
         }
         .encode()

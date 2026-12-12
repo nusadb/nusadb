@@ -1579,7 +1579,11 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         },
         ast::Statement::Reindex(target) => Ok(LogicalPlan::Reindex(target)),
         ast::Statement::Cluster => Ok(LogicalPlan::Cluster),
-        ast::Statement::Checkpoint => Ok(LogicalPlan::Checkpoint),
+        // It holds up every other session of the database while it runs: a superuser's to ask for.
+        ast::Statement::Checkpoint => {
+            dcl::require_superuser(catalog, "run CHECKPOINT")?;
+            Ok(LogicalPlan::Checkpoint)
+        },
         ast::Statement::Analyze(an) => analyze_analyze(an, catalog),
         ast::Statement::LockTable { tables, mode } => {
             // Resolve every named table (each must exist); a lock guards a write, so require
