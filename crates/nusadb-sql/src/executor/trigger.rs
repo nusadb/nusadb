@@ -497,6 +497,39 @@ pub(super) fn all_triggers(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(String, String, TriggerText)>, Error> {
+    Ok(listed_triggers(engine, txn)?
+        .into_iter()
+        .map(|t| {
+            (
+                t.schema,
+                t.table,
+                TriggerText {
+                    name: t.name,
+                    when: t.when,
+                    action: t.action,
+                },
+            )
+        })
+        .collect())
+}
+
+/// A trigger as `information_schema.triggers` lists it.
+pub(super) struct ListedTrigger {
+    pub(super) schema: String,
+    pub(super) table: String,
+    pub(super) name: String,
+    pub(super) timing: ast::TriggerTiming,
+    pub(super) events: Vec<ast::TriggerEvent>,
+    pub(super) for_each: ast::TriggerForEach,
+    pub(super) when: Option<String>,
+    pub(super) action: String,
+}
+
+/// Every trigger, with its timing, events, orientation, condition and action.
+pub(super) fn listed_triggers(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<ListedTrigger>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
         return Ok(Vec::new());
     };
@@ -510,15 +543,16 @@ pub(super) fn all_triggers(
             continue;
         };
         if let Some(trig) = decode_trigger(&row, schema, table)? {
-            out.push((
-                schema.clone(),
-                table.clone(),
-                TriggerText {
-                    name: trig.name,
-                    when: trig.when,
-                    action: trig.action,
-                },
-            ));
+            out.push(ListedTrigger {
+                schema: schema.clone(),
+                table: table.clone(),
+                name: trig.name,
+                timing: trig.timing,
+                events: trig.events,
+                for_each: trig.for_each,
+                when: trig.when,
+                action: trig.action,
+            });
         }
     }
     Ok(out)

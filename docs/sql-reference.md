@@ -1861,7 +1861,9 @@ Comments are read back from `information_schema.nusadb_comments`, one row per co
 another session's temporary object is never listed. A comment on a table, view, materialized view,
 function, procedure, sequence or schema, or on anything that belongs to a table, is listed to a
 superuser and to a role the `information_schema` view of that object lists it to (see
-[Introspection](#introspection)); a comment on a type or a domain to every role:
+[Introspection](#introspection)): a column's comment as `columns` lists the column, a constraint's
+or a trigger's as `table_constraints` and `triggers` list them, and an index's as `statistics`
+does. A comment on a type or a domain is listed to every role:
 
 | Column | Meaning |
 |---|---|
@@ -3211,6 +3213,10 @@ SELECT udt_name, attribute_name, ordinal_position, data_type
 FROM   information_schema.attributes;                 -- fields of composite types
 SELECT * FROM information_schema.user_defined_types;  -- composite types
 SELECT * FROM information_schema.nusadb_comments;     -- COMMENT ON comments
+SELECT trigger_name, event_manipulation, event_object_table, action_timing, action_statement
+FROM   information_schema.triggers;                   -- one row per trigger and event
+SELECT * FROM information_schema.nusadb_policies;     -- row-level security policies
+SELECT * FROM information_schema.nusadb_matviews;     -- materialized views and their queries
 
 SELECT * FROM nusadb_databases;       -- every database in this server, with its owner
 SELECT * FROM nusadb_prepared_xacts;  -- prepared transactions (transaction, gid, prepared, owner, database)
@@ -3252,8 +3258,30 @@ schema. Which privileges count depends on the view:
 | `table_constraints`, `referential_constraints` | the constraints of the tables it owns or holds `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` or `TRIGGER` on, or `INSERT`, `UPDATE` or `REFERENCES` on one of their columns (`SELECT` alone is not enough) |
 | `key_column_usage` | each key column that `columns` lists to it |
 | `check_constraints` | the CHECK constraints of the tables it owns |
+| `triggers` | the triggers of the tables and views whose constraints `table_constraints` lists to it; `action_condition` is `NULL` unless it owns the table, and so is `action_statement` for an action written in place rather than as `EXECUTE FUNCTION` |
+| `nusadb_policies` | the policies of the tables `tables` lists to it |
+| `nusadb_matviews` | the materialized views `tables` lists to it; `view_definition` is `NULL` unless it owns the materialized view |
 | `nusadb_comments` | the comments on what the views above list to it, and every comment on a type or a domain |
 | `user_defined_types`, `attributes` | every composite type: types carry no privileges |
+
+`information_schema.triggers (trigger_catalog, trigger_schema, trigger_name, event_manipulation,
+event_object_catalog, event_object_schema, event_object_table, action_order, action_condition,
+action_statement, action_orientation, action_timing, action_reference_old_table,
+action_reference_new_table, action_reference_old_row, action_reference_new_row, created)` has one
+row for each event a trigger fires on, so `BEFORE INSERT OR UPDATE` gives an `INSERT` row and an
+`UPDATE` row. `action_order` is the trigger's place, from 1, among the triggers of its table that
+fire on the same event with the same `action_timing` (`BEFORE`, `AFTER` or `INSTEAD OF`) and
+`action_orientation` (`ROW` or `STATEMENT`), in the order of their names. `action_condition` is the `WHEN` condition and `action_statement` the action, such as
+`EXECUTE FUNCTION note()`; the `action_reference_*` columns and `created` are `NULL`.
+
+`information_schema.nusadb_policies (table_catalog, table_schema, table_name, policy_name,
+permissive, roles, command, using_clause, check_clause)` has one row per row-level security
+policy: `permissive` is `PERMISSIVE` or `RESTRICTIVE`, `roles` the roles it applies to as a text
+array (`{public}` for every role), `command` `ALL`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and
+`using_clause` and `check_clause` its `USING` and `WITH CHECK` expressions, `NULL` when it has none.
+Only a superuser may create a policy; this view lets the roles that work with a table read the
+policies on it. `information_schema.nusadb_matviews (table_catalog, table_schema,
+table_name, view_definition)` has one row per materialized view, with its query.
 
 `schemata.schema_owner` names each schema's owner (`nusadb-root` for `public`, `information_schema`
 and a schema no role was made owner of). The privilege views, `view_table_usage`,

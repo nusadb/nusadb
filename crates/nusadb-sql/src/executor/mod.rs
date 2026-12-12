@@ -205,6 +205,7 @@ mod index_defs;
 mod info_access;
 mod info_columns;
 mod info_privileges;
+mod info_rules;
 mod stream;
 mod system_catalogs;
 use agg::*;

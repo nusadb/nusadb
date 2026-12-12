@@ -86,6 +86,12 @@ pub enum InfoSchemaView {
     /// `information_schema.nusadb_comments`: one row per `COMMENT ON` comment, with the kind,
     /// schema, owning table (for a table-scoped object) and name of the object it describes.
     NusadbComments,
+    /// `information_schema.triggers`: one row per (trigger, event it fires on).
+    Triggers,
+    /// `information_schema.nusadb_policies`: one row per row-level security policy.
+    NusadbPolicies,
+    /// `information_schema.nusadb_matviews`: one row per materialized view, with its query.
+    NusadbMatviews,
     /// A `nusadb_*` system catalog, read through its typed view (superusers only).
     System(SystemCatalog),
 }
@@ -361,6 +367,9 @@ impl InfoSchemaView {
             Self::UserDefinedTypes => "user_defined_types",
             Self::Attributes => "attributes",
             Self::NusadbComments => "nusadb_comments",
+            Self::Triggers => "triggers",
+            Self::NusadbPolicies => "nusadb_policies",
+            Self::NusadbMatviews => "nusadb_matviews",
             Self::System(catalog) => catalog.name(),
         }
     }
@@ -447,7 +456,8 @@ impl InfoSchemaView {
                 text("schema_name"),
                 text("schema_owner"),
             ],
-            Self::Views => vec![
+            // A materialized view is listed with the same columns as a plain view.
+            Self::Views | Self::NusadbMatviews => vec![
                 text("table_catalog"),
                 text("table_schema"),
                 text("table_name"),
@@ -643,6 +653,49 @@ impl InfoSchemaView {
                 text("object_name"),
                 text("description"),
             ],
+            Self::Triggers => vec![
+                text("trigger_catalog"),
+                text("trigger_schema"),
+                text("trigger_name"),
+                // `INSERT`, `UPDATE` or `DELETE`: a trigger has one row per event it fires on.
+                text("event_manipulation"),
+                text("event_object_catalog"),
+                text("event_object_schema"),
+                text("event_object_table"),
+                // The trigger's place, from 1, among the triggers of its table that fire on the
+                // same event with the same timing and orientation, in the order of their names.
+                int("action_order"),
+                // The `WHEN` condition, shown to the table's owner only.
+                text("action_condition"),
+                text("action_statement"),
+                // `ROW` or `STATEMENT`.
+                text("action_orientation"),
+                // `BEFORE`, `AFTER` or `INSTEAD OF`.
+                text("action_timing"),
+                text("action_reference_old_table"),
+                text("action_reference_new_table"),
+                text("action_reference_old_row"),
+                text("action_reference_new_row"),
+                text("created"),
+            ],
+            Self::NusadbPolicies => vec![
+                text("table_catalog"),
+                text("table_schema"),
+                text("table_name"),
+                text("policy_name"),
+                // `PERMISSIVE` or `RESTRICTIVE`.
+                text("permissive"),
+                // The roles the policy applies to (`public` for every role).
+                ColumnDef {
+                    name: "roles".into(),
+                    ty: ColumnType::Array(nusadb_core::engine::ArrayElem::Text),
+                    nullable: true,
+                },
+                // `ALL`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`.
+                text("command"),
+                text("using_clause"),
+                text("check_clause"),
+            ],
         };
         TableSchema {
             schema: "public".to_owned(),
@@ -680,6 +733,9 @@ impl InfoSchemaView {
             "information_schema.user_defined_types" => Some(Self::UserDefinedTypes),
             "information_schema.attributes" => Some(Self::Attributes),
             "information_schema.nusadb_comments" => Some(Self::NusadbComments),
+            "information_schema.triggers" => Some(Self::Triggers),
+            "information_schema.nusadb_policies" => Some(Self::NusadbPolicies),
+            "information_schema.nusadb_matviews" => Some(Self::NusadbMatviews),
             _ => SystemCatalog::from_name(name).map(Self::System),
         }
     }

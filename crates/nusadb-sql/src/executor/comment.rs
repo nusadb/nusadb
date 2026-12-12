@@ -1025,9 +1025,11 @@ fn comment_visible(book: &crate::rbac::AccessBook, row: &StoredComment) -> bool 
     use crate::ast::ObjectKind;
     let table = || super::info_access::table_object(&row.schema, &row.object);
     match row.kind.as_str() {
-        kind if table_scoped(kind) || kind == MATERIALIZED_VIEW || kind == VIEW => {
-            super::info_access::sees_table(book, &table())
-        },
+        // A column's comment goes with the column, a constraint's and a trigger's with the
+        // constraint and trigger views, which need more than `SELECT` on the table.
+        COLUMN => super::info_access::sees_column(book, &table(), &row.sub),
+        CONSTRAINT | TRIGGER => super::info_access::sees_table_rules(book, &table()),
+        TABLE | INDEX | MATERIALIZED_VIEW | VIEW => super::info_access::sees_table(book, &table()),
         FUNCTION => super::info_access::sees_routine(book, ObjectKind::Function, &row.object),
         PROCEDURE => super::info_access::sees_routine(book, ObjectKind::Procedure, &row.object),
         SEQUENCE => super::info_access::sees_sequence(
@@ -1049,10 +1051,11 @@ fn comment_visible(book: &crate::rbac::AccessBook, row: &StoredComment) -> bool 
 ///
 /// A comment on something in another session's temporary schema is never shown. A comment is
 /// shown to a session that may see what it describes, as the `information_schema` view listing
-/// that object shows it (see `info_access`): a table, view or materialized view (or anything that
-/// belongs to one) to its owner or a holder of a privilege on it or on one of its columns, a
-/// routine to its owner or a role that may call it, a sequence or a schema to its owner or a holder
-/// of a privilege on it. A comment on a type or a domain, which carry no privileges, is shown to
+/// that object shows it (see `info_access`): a table, view, materialized view or index to the owner
+/// of its table or a holder of a privilege on it or on one of its columns, a column to a role that
+/// `information_schema.columns` lists it to, a constraint or a trigger to a role that
+/// `information_schema.table_constraints` lists the table's constraints to, a routine to its owner
+/// or a role that may call it, a sequence or a schema to its owner or a holder of a privilege on it. A comment on a type or a domain, which carry no privileges, is shown to
 /// every role.
 ///
 /// # Errors

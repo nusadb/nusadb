@@ -4032,6 +4032,9 @@ pub(super) fn run_info_schema(
         V::UserDefinedTypes => info_schema_user_defined_types(engine, txn),
         V::Attributes => info_schema_attributes(engine, txn),
         V::NusadbComments => super::comment::info_schema_rows(engine, txn),
+        V::Triggers => super::info_rules::triggers(engine, txn),
+        V::NusadbPolicies => super::info_rules::policies(engine, txn),
+        V::NusadbMatviews => super::info_rules::matviews(engine, txn),
         V::System(catalog) => super::system_catalogs::rows(catalog, engine, txn),
     }?;
     hide_other_sessions_temp_schemas(view, engine, &mut rows);
