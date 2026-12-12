@@ -696,6 +696,11 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     if let Some(result) = recognize_rename_matview(sql) {
         return result;
     }
+    // `ALTER VIEW | SEQUENCE | INDEX ... RENAME TO`: the generic grammar reads `ALTER VIEW` as a
+    // redefinition and has no `ALTER SEQUENCE`; any other action of these statements falls through.
+    if let Some(result) = recognize_rename_relation(sql) {
+        return result;
+    }
     if let Some(result) = recognize_drop_matview(sql) {
         return result;
     }
@@ -3436,7 +3441,65 @@ fn recognize_rename_matview(sql: &str) -> Option<Result<ast::Statement, Error>> 
             if_exists,
             action: ast::AlterTableAction::RenameTable {
                 name: object_name(&new_name)?,
-                materialized: true,
+                written: ast::RenamedAs::MaterializedView,
+            },
+        }))
+    })();
+    Some(parsed)
+}
+
+/// Recognize `ALTER VIEW | SEQUENCE | INDEX [IF EXISTS] <name> RENAME TO <new>`, a rename of the
+/// relation of [`ast::AlterTableAction::RenameTable`] written as that statement. The statement is
+/// claimed only when `RENAME` follows the name, so the other actions of these statements reach
+/// their own parsers. The new name is one identifier: a relation keeps its schema. `ALTER VIEW ...
+/// RENAME [COLUMN] a TO b` is refused as unsupported.
+fn recognize_rename_relation(sql: &str) -> Option<Result<ast::Statement, Error>> {
+    let trimmed = sql.trim();
+    let mut words = trimmed.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("alter") {
+        return None;
+    }
+    let written = match words.next()?.to_ascii_lowercase().as_str() {
+        "view" => ast::RenamedAs::View,
+        "sequence" => ast::RenamedAs::Sequence,
+        "index" => ast::RenamedAs::Index,
+        _ => return None,
+    };
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(trimmed)
+        .ok()?;
+    parser.expect_keyword(Keyword::ALTER).ok()?;
+    parser
+        .expect_one_of_keywords(&[Keyword::VIEW, Keyword::SEQUENCE, Keyword::INDEX])
+        .ok()?;
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let object = parser.parse_object_name(false).ok()?;
+    if !parser.parse_keyword(Keyword::RENAME) {
+        return None;
+    }
+    let parsed = (|| {
+        if !parser.parse_keyword(Keyword::TO) {
+            // `RENAME [COLUMN] a TO b` renames a column of a view.
+            if written == ast::RenamedAs::View
+                && !matches!(parser.peek_token().token, Token::EOF | Token::SemiColon)
+            {
+                return unsupported("ALTER VIEW ... RENAME COLUMN");
+            }
+            parser.expect_keyword(Keyword::TO).map_err(syntax)?;
+        }
+        let new_name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+        expect_statement_end(&mut parser)?;
+        let (schema, name) = table_ref_name(&object)?;
+        Ok(ast::Statement::AlterTable(ast::AlterTable {
+            schema,
+            name,
+            if_exists,
+            action: ast::AlterTableAction::RenameTable {
+                name: new_name,
+                written,
             },
         }))
     })();

@@ -1556,7 +1556,7 @@ pub(super) fn convert_alter_op(
                 table_name;
             Ok(ast::AlterTableAction::RenameTable {
                 name: object_name(&new_name)?,
-                materialized: false,
+                written: ast::RenamedAs::Table,
             })
         },
         Op::AddConstraint {

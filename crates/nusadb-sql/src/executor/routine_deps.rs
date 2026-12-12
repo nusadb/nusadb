@@ -1043,6 +1043,21 @@ pub(super) fn rename_policy(
     })
 }
 
+/// The view filed under the catalog key `old` is renamed to `new`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn rename_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    move_rows(engine, txn, |d| {
+        (d.kind == Kind::View && d.name == old).then(|| Dependent::view(new))
+    })
+}
+
 /// The materialized view `old` is renamed to `new`.
 ///
 /// # Errors
@@ -1482,6 +1497,25 @@ fn alter_touches(
             },
             Touched::Matview(old.clone()),
             Touched::Matview(name.clone()),
+        ],
+        // A view, under its key before and after, and its `INSTEAD OF` triggers, filed under its
+        // schema and name.
+        A::RenameRelation(crate::planner::RenameRelationPlan {
+            schema,
+            name,
+            new_name,
+            ..
+        }) => vec![
+            Touched::View(crate::analyzer::qualified_display(schema, name)),
+            Touched::View(crate::analyzer::qualified_display(schema, new_name)),
+            Touched::Table {
+                schema: schema.clone(),
+                name: name.clone(),
+            },
+            Touched::Table {
+                schema: schema.clone(),
+                name: new_name.clone(),
+            },
         ],
         A::Noop { .. }
         | A::RenameMissingMaterializedView { .. }

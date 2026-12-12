@@ -1895,13 +1895,24 @@ fn index_key_label(expr: &ast::Expr) -> String {
 /// view or routine reads whatever its reader's names resolve to), so a view over `public.t` does not
 /// hold up the rename of a session's own temporary `t`, nor one that names `app.t` the rename of
 /// `public.t`.
-fn refuse_table_rename_with_dependents(
+///
+/// `view` is the catalog key of the relation when it is a plain view, renamed by `ALTER VIEW`: the
+/// same texts hold it up, its own definition aside, and so does a materialized view recorded as
+/// reading it; the checks that only a table can meet are left out.
+pub(super) fn refuse_relation_rename_with_dependents(
     schema: &str,
     old: &str,
+    view: Option<&str>,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
     let refuse = |what: &str, name: &str| {
+        if let Some(view) = view {
+            return Error::DependentObjects(format!(
+                "cannot rename view \"{view}\": {what} \"{name}\" refers to it by name and would \
+                 stop resolving; drop it, rename the view, then declare it again"
+            ));
+        }
         Error::DependentObjects(format!(
             "cannot rename table \"{old}\": {what} \"{name}\" refers to it by name and would stop \
              resolving — drop it, rename the table, then declare it again"
@@ -1920,7 +1931,7 @@ fn refuse_table_rename_with_dependents(
         qualified_here || (unqualified && (!temporary || home == Some(schema)))
     };
     let mentions = |sql: &str| names(sql, None);
-    if super::covered_by_unrecorded_namespace(engine, txn, old)? {
+    if view.is_none() && super::covered_by_unrecorded_namespace(engine, txn, old)? {
         return Err(Error::DependentObjects(format!(
             "cannot rename table \"{old}\": its row-security marker was recorded without a \
              namespace and covers every schema's table of this name — disable and re-enable row \
@@ -1933,6 +1944,7 @@ fn refuse_table_rename_with_dependents(
     ] {
         for row in scan_text_catalog(engine, txn, catalog, &[2])? {
             if let [name, def] = row.as_slice()
+                && !(catalog == VIEW_CATALOG && view == Some(name.as_str()))
                 && mentions(def)
             {
                 return Err(refuse(what, name));
@@ -1961,6 +1973,16 @@ fn refuse_table_rename_with_dependents(
                 return Err(refuse("trigger", name));
             }
         }
+    }
+    if let Some(view) = view {
+        let read = super::matview_tables::Read::View(view);
+        if let Some(reader) = super::matview_tables::dependents(engine, txn, read)?
+            .into_iter()
+            .next()
+        {
+            return Err(refuse("materialized view", &reader.name));
+        }
+        return Ok(());
     }
     for index in super::list_vector_indexes(engine, txn)? {
         if index.schema == schema && index.table == old {
@@ -3755,6 +3777,9 @@ pub(super) fn run_alter_table(
             crate::notice::raise(crate::notice::Severity::Notice, code, message);
             return Ok(ExecutionResult::Altered);
         },
+        AlterTablePlan::RenameRelation(rename) => {
+            return super::rename::run_rename_relation(&rename, engine, txn);
+        },
         AlterTablePlan::RenameMissingMaterializedView {
             schema,
             name,
@@ -4002,7 +4027,7 @@ pub(super) fn run_alter_table(
             }
             super::require_renamed_name_free(engine, txn, &schema, &name)?;
             super::hold_renamed_table(engine, txn, table, &schema, &old)?;
-            refuse_table_rename_with_dependents(&schema, &old, engine, txn)?;
+            refuse_relation_rename_with_dependents(&schema, &old, None, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             if matview {
                 super::rename_materialized_view(engine, txn, table, &old, &name)?;

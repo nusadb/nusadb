@@ -2151,6 +2151,10 @@ pub enum AlterTablePlan {
         /// `IF EXISTS`.
         if_exists: bool,
     },
+    /// `ALTER TABLE | VIEW | SEQUENCE | INDEX name RENAME TO new_name` where no table holds `name`:
+    /// a view, a sequence or an index may, which the executor finds, checks and renames (a view) or
+    /// refuses (a sequence or an index, whose names the engine keeps fixed).
+    RenameRelation(RenameRelationPlan),
     /// `ADD COLUMN` with constraints of its own: the column is added (`add`), then each constraint
     /// (`AddCheck` / `AddForeignKey` / `AddUniqueConstraint`, analyzed against the table with the
     /// new column), all in the same statement, so a constraint the existing rows break leaves no
@@ -2295,6 +2299,24 @@ pub enum AlterTablePlan {
         /// Written `ALTER MATERIALIZED VIEW`: the relation must be a materialized view.
         materialized: bool,
     },
+}
+
+/// A rename of a relation no table holds the name of ([`AlterTablePlan::RenameRelation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameRelationPlan {
+    /// The schema the name was resolved in.
+    pub schema: String,
+    /// Whether the statement named the schema: a bare name may also find an index of a table
+    /// of another schema on the search path.
+    pub qualified: bool,
+    /// The name, as the statement wrote it.
+    pub name: String,
+    /// The new name (checked against the system catalog names at analysis).
+    pub new_name: String,
+    /// The statement it was written as.
+    pub written: crate::ast::RenamedAs,
+    /// `IF EXISTS`.
+    pub if_exists: bool,
 }
 
 /// A resolved single `ALTER TABLE` action.

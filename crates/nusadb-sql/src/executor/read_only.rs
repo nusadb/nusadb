@@ -364,6 +364,15 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         P::CreateRole(_) => Some("CREATE ROLE"),
         P::DropRole(_) => Some("DROP ROLE"),
         P::AlterRole(_) | P::RenameRole(_) => Some("ALTER ROLE"),
+        P::AlterTable(crate::planner::AlterTablePlan::RenameRelation(rename)) => {
+            Some(match rename.written {
+            crate::ast::RenamedAs::Table => "ALTER TABLE",
+            crate::ast::RenamedAs::View => "ALTER VIEW",
+            crate::ast::RenamedAs::MaterializedView => "ALTER MATERIALIZED VIEW",
+            crate::ast::RenamedAs::Sequence => "ALTER SEQUENCE",
+            crate::ast::RenamedAs::Index => "ALTER INDEX",
+        })
+        },
         P::AlterTable(_) => Some("ALTER TABLE"),
         P::Comment(_) => Some("COMMENT"),
         P::CreateSchema(_) => Some("CREATE SCHEMA"),

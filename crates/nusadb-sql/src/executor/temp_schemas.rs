@@ -118,6 +118,7 @@ pub fn plan_access(plan: &PhysicalPlan) -> Access {
         | P::CreateView(_)
         | P::AlterTable(
             AlterTablePlan::RenameTable { .. }
+            | AlterTablePlan::RenameRelation(_)
             | AlterTablePlan::Apply {
                 op: AlterColumnOp::RenameColumn { .. },
                 ..

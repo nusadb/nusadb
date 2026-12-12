@@ -386,6 +386,7 @@ fn to_slt_output(result: ExecutionResult) -> DBOutput<DefaultColumnType> {
         | ExecutionResult::SequenceCreated
         | ExecutionResult::SequenceAltered
         | ExecutionResult::OwnerChanged(_)
+        | ExecutionResult::RelationRenamed(_)
         | ExecutionResult::SequenceDropped
         | ExecutionResult::IndexCreated
         | ExecutionResult::IndexDropped

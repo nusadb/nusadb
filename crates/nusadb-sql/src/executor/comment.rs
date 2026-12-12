@@ -966,6 +966,31 @@ pub(super) fn rename_matview(
     )
 }
 
+/// `ALTER VIEW old RENAME TO new` (catalog keys): the view's comment travels with it. Both
+/// comments are held, and the catalog is read as last committed, so a comment written on the view
+/// meanwhile is moved too or conflicts.
+pub(super) fn rename_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let (from, to) = (view_key(old), view_key(new));
+    from.lock(engine, txn)?;
+    to.lock(engine, txn)?;
+    let _fresh = FreshReads::begin(engine, txn)?;
+    refile(
+        engine,
+        txn,
+        (&from.schema, &from.object),
+        |row| row.kind == VIEW,
+        |key| {
+            key.schema.clone_from(&to.schema);
+            key.object.clone_from(&to.object);
+        },
+    )
+}
+
 /// `ALTER TABLE schema.old RENAME TO new`: the table's comment and those on its columns,
 /// constraints, indexes and triggers travel with it.
 pub(super) fn rename_table(

@@ -1049,10 +1049,31 @@ pub(super) fn analyze_alter_table(
     // used in error messages and as the auto-name base for generated constraints.
     let display = super::qualified_display_opt(at.schema.as_deref(), &at.name);
     let Some(table) = super::lookup_table_ref(at.schema.as_deref(), &at.name, catalog)? else {
+        // A rename may name a view, a sequence or an index, which the executor finds.
+        if let ast::AlterTableAction::RenameTable { name, written } = &at.action
+            && *written != ast::RenamedAs::MaterializedView
+        {
+            enforce_system_catalog(name, catalog)?;
+            return Ok(AlterTablePlan::RenameRelation(
+                crate::planner::RenameRelationPlan {
+                    schema: rename_target_schema(
+                        at.schema.as_deref(),
+                        &at.name,
+                        *written,
+                        catalog,
+                    )?,
+                    qualified: at.schema.is_some(),
+                    name: at.name,
+                    new_name: name.clone(),
+                    written: *written,
+                    if_exists: at.if_exists,
+                },
+            ));
+        }
         if matches!(
             at.action,
             ast::AlterTableAction::RenameTable {
-                materialized: true,
+                written: ast::RenamedAs::MaterializedView,
                 ..
             }
         ) {
@@ -1294,13 +1315,25 @@ pub(super) fn analyze_alter_table(
                 if_exists,
             });
         },
-        ast::AlterTableAction::RenameTable { name, materialized } => {
+        // `ALTER TABLE` and `ALTER INDEX` rename a relation of any kind; `ALTER VIEW` and `ALTER
+        // SEQUENCE` only their own, which a table is not: its owner is told so, anyone else 42501.
+        ast::AlterTableAction::RenameTable { name, written } => {
+            let wrong = match written {
+                ast::RenamedAs::View => Some("a view"),
+                ast::RenamedAs::Sequence => Some("a sequence"),
+                _ => None,
+            };
+            if let Some(what) = wrong {
+                return Err(Error::WrongObjectType(format!(
+                    "\"{display}\" is not {what}"
+                )));
+            }
             return analyze_rename_table(
                 table.id,
                 &table.schema,
                 &table.name,
                 name,
-                materialized,
+                written == ast::RenamedAs::MaterializedView,
                 catalog,
             );
         },
@@ -1413,6 +1446,37 @@ fn analyze_detach_partition(
         partition: child.name,
         partition_schema: child.schema,
     })
+}
+
+/// The schema of the relation a rename names when no table holds the name: the one a qualifier
+/// names; for a bare name, the schema of the view it finds (as a query finds it), else the current
+/// schema, where a bare sequence name is made and found.
+///
+/// # Errors
+/// Propagates catalog errors.
+fn rename_target_schema(
+    schema: Option<&str>,
+    name: &str,
+    written: ast::RenamedAs,
+    catalog: &dyn Catalog,
+) -> Result<String, Error> {
+    if let Some(schema) = schema {
+        return Ok(schema.to_owned());
+    }
+    if written != ast::RenamedAs::Sequence
+        && let Some(key) = super::select::view_lookup_key(None, name, catalog)?
+    {
+        // A key that is the name itself is a default-schema view's, whatever dot the name holds
+        // (`"x.v"`); any other key is `schema.name`.
+        if key == name {
+            return Ok(nusadb_core::PUBLIC_SCHEMA.to_owned());
+        }
+        return Ok(super::split_qualified(&key)
+            .0
+            .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+            .to_owned());
+    }
+    Ok(catalog.current_schema())
 }
 
 /// Resolve `ALTER TABLE ... RENAME TO name`: the new name must be free and not collide with a system

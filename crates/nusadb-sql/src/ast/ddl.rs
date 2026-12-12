@@ -1041,8 +1041,10 @@ pub enum AlterTableAction {
     RenameTable {
         /// The new table name.
         name: String,
-        /// Written `ALTER MATERIALIZED VIEW`: the relation must be a materialized view.
-        materialized: bool,
+        /// The statement it was written as: `ALTER TABLE` renames a relation of any kind, as
+        /// `ALTER INDEX` does; `ALTER VIEW`, `ALTER MATERIALIZED VIEW` and `ALTER SEQUENCE` rename
+        /// only a relation of their own kind.
+        written: RenamedAs,
     },
     /// `ADD [CONSTRAINT name] <table_constraint>`.
     AddConstraint(TableConstraint),
@@ -1102,6 +1104,35 @@ pub enum AlterTableAction {
         /// Its new timing.
         deferral: Deferral,
     },
+}
+
+/// The statement an `ALTER ... RENAME TO` of a relation was written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamedAs {
+    /// `ALTER TABLE`.
+    Table,
+    /// `ALTER VIEW`.
+    View,
+    /// `ALTER MATERIALIZED VIEW`.
+    MaterializedView,
+    /// `ALTER SEQUENCE`.
+    Sequence,
+    /// `ALTER INDEX`.
+    Index,
+}
+
+impl RenamedAs {
+    /// The statement's keywords after `ALTER`, which are also its command tag after `ALTER`.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::MaterializedView => "MATERIALIZED VIEW",
+            Self::Sequence => "SEQUENCE",
+            Self::Index => "INDEX",
+        }
+    }
 }
 
 /// A modification applied to an existing column by `ALTER [COLUMN]`.

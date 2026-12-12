@@ -187,6 +187,7 @@ mod partition_index;
 mod procedure;
 pub mod read_only;
 mod recursive;
+mod rename;
 pub mod scan;
 mod script;
 mod seqcatalog;
@@ -393,6 +394,8 @@ pub enum ExecutionResult {
     SequenceAltered,
     /// `ALTER <kind> ... OWNER TO` succeeded (or `IF EXISTS` made it a no-op).
     OwnerChanged(ast::OwnedKind),
+    /// `ALTER <kind> name RENAME TO new_name` renamed a view (or `IF EXISTS` made it a no-op).
+    RelationRenamed(ast::RenamedAs),
     /// `DROP SEQUENCE` succeeded (or `IF EXISTS` made it a no-op).
     SequenceDropped,
     /// `CREATE INDEX` succeeded (or `IF NOT EXISTS` made it a no-op).
@@ -5403,6 +5406,12 @@ thread_local! {
     /// the view just read.
     static LAST_VIEW_ROW: std::cell::RefCell<Option<(TxnId, String, nusadb_core::engine::Tid)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Forget where the view definition row read last is, once a rename has moved it: a view of the
+/// same name read again in the transaction is found at its new place.
+fn forget_last_view_row() {
+    LAST_VIEW_ROW.with(|last| *last.borrow_mut() = None);
 }
 
 /// The explicit output column names of the non-materialized view `name`, or empty if none.

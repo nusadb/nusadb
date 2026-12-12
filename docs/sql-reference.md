@@ -1201,7 +1201,7 @@ ALTER TABLE orders RENAME COLUMN note TO memo;
 ALTER TABLE orders DROP COLUMN memo;
 ALTER TABLE orders DROP COLUMN channel RESTRICT;   -- RESTRICT is the default
 ALTER TABLE orders DROP COLUMN region CASCADE;
-ALTER TABLE orders RENAME TO sales_orders;
+ALTER TABLE orders RENAME TO sales_orders;     -- also on a view or a materialized view
 ALTER TABLE sales_orders RENAME TO orders;
 
 ALTER TABLE orders DROP CONSTRAINT total_positive;
@@ -1301,6 +1301,28 @@ those find the table by name and would stop resolving. Drop that object, rename,
 A definition that names the table with its schema holds up only that table; one that names it
 without a schema holds up a permanent table of that name in any schema, but not a session's
 temporary table, which only a policy or trigger on that temporary schema's tables can name so.
+
+`ALTER VIEW [IF EXISTS] name RENAME TO new` (or `ALTER TABLE` or `ALTER INDEX` naming the view)
+renames a view within its schema. It goes on reading the relations it read before, and its owner,
+grants, comment, `INSTEAD OF` triggers and the record of the functions it calls go with it, so `DROP
+FUNCTION` of such a function is refused naming the view by its new name. The session must own the
+view, directly or as a member of the owning role, or be a superuser (`42501` otherwise). The new
+name is written without a schema; one that a table, view, sequence or index of the schema already
+holds is `42P07`. `ALTER VIEW` naming a table, a materialized view, a sequence or an index is
+`42809`; a name that holds nothing is `42P01`, or with `IF EXISTS` a notice. As for a table, the
+rename is refused (`2BP01`), naming the object, while a view, materialized view, function,
+procedure, policy predicate or trigger body spells the view's name; drop that object, rename, and
+recreate it. The rename is transactional: a `ROLLBACK` or `ROLLBACK TO SAVEPOINT` gives the view
+back its old name. A statement prepared before the rename still names the old one and fails with
+`42P01` until it is prepared again. Renaming a view's columns (`ALTER VIEW ... RENAME COLUMN`) is
+refused with `0A000`.
+
+A sequence or an index keeps the name it was created with: `ALTER SEQUENCE ... RENAME TO`,
+`ALTER INDEX ... RENAME TO`, and `ALTER TABLE ... RENAME TO` naming a sequence or an index are
+refused with `0A000` once the name is found and the session owns the object (the sequence, or the
+index's table), and with `42501` when it does not. A name that holds nothing is `42P01`, or with
+`IF EXISTS` a notice. `ALTER SEQUENCE` naming a table or a view is `42809`. `ALTER INDEX` naming a
+table renames the table, as `ALTER TABLE` does.
 
 `ADD COLUMN` of an enum or a domain type adds the column `CREATE TABLE` declares for it: an enum
 column, or a column of the domain's base type under the domain's `NOT NULL` and checks, its length,
@@ -1557,7 +1579,8 @@ ON CONFLICT (account) WHERE state = 'active' DO UPDATE SET state = 'replaced';
 ```sql
 CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 1000;
 CREATE OR REPLACE VIEW big_orders AS SELECT * FROM orders WHERE total > 500;
-DROP VIEW big_orders;
+ALTER VIEW big_orders RENAME TO large_orders;
+DROP VIEW large_orders;
 
 CREATE MATERIALIZED VIEW daily AS
   SELECT date_trunc('day', placed) AS d, count(*) AS n FROM orders GROUP BY 1;
@@ -4461,7 +4484,9 @@ message rather than half-implemented:
 - a `DEFAULT` or `COLLATE` on a domain;
 - `LANGUAGE` other than `SQL` for functions and procedures;
 - a materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW ... CONCURRENTLY`
-  or `... WITH NO DATA`.
+  or `... WITH NO DATA`;
+- renaming a sequence or an index (`ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`),
+  and renaming a view's columns (`ALTER VIEW ... RENAME COLUMN`).
 
 A statement runs on a stack of its own size (16 MiB unless the server is started with
 `--statement-stack-size`). Everything a statement nests or recurses through counts against it

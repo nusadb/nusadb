@@ -7807,6 +7807,7 @@ fn command_tag(result: &ExecutionResult) -> String {
             OwnedKind::Schema => "ALTER SCHEMA",
         }
         .to_owned(),
+        ExecutionResult::RelationRenamed(written) => format!("ALTER {}", written.keyword()),
         ExecutionResult::SequenceDropped => "DROP SEQUENCE".to_owned(),
         ExecutionResult::IndexCreated => "CREATE INDEX".to_owned(),
         ExecutionResult::IndexDropped => "DROP INDEX".to_owned(),

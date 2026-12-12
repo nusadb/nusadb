@@ -3939,6 +3939,105 @@ fn alter_policy_rename_parse() {
 }
 
 #[test]
+fn alter_view_sequence_index_rename_parse() {
+    // Each statement is the rename of `AlterTable`, marked with what it was written as.
+    for (sql, written, schema, name, new_name) in [
+        (
+            "ALTER VIEW Shown RENAME TO \"Kept\";",
+            ast::RenamedAs::View,
+            None,
+            "shown",
+            "Kept",
+        ),
+        (
+            "ALTER VIEW IF EXISTS app.v RENAME TO w",
+            ast::RenamedAs::View,
+            Some("app"),
+            "v",
+            "w",
+        ),
+        (
+            "ALTER SEQUENCE s RENAME TO s2",
+            ast::RenamedAs::Sequence,
+            None,
+            "s",
+            "s2",
+        ),
+        (
+            "ALTER INDEX IF EXISTS app.i RENAME TO j",
+            ast::RenamedAs::Index,
+            Some("app"),
+            "i",
+            "j",
+        ),
+        (
+            "ALTER TABLE t RENAME TO u",
+            ast::RenamedAs::Table,
+            None,
+            "t",
+            "u",
+        ),
+        (
+            "ALTER MATERIALIZED VIEW m RENAME TO n",
+            ast::RenamedAs::MaterializedView,
+            None,
+            "m",
+            "n",
+        ),
+    ] {
+        let ast::Statement::AlterTable(a) = parse(sql).expect(sql) else {
+            panic!("expected AlterTable for {sql}");
+        };
+        let ast::AlterTableAction::RenameTable {
+            name: got,
+            written: as_written,
+        } = a.action
+        else {
+            panic!("expected RenameTable for {sql}");
+        };
+        assert_eq!(as_written, written, "{sql}");
+        assert_eq!(a.schema.as_deref(), schema, "{sql}");
+        assert_eq!(a.name, name, "{sql}");
+        assert_eq!(got, new_name, "{sql}");
+        assert_eq!(a.if_exists, sql.contains("IF EXISTS"), "{sql}");
+    }
+    for sql in [
+        "ALTER VIEW v RENAME",
+        "ALTER VIEW v RENAME TO",
+        "ALTER VIEW v RENAME TO app.w",
+        "ALTER VIEW v RENAME TO w x",
+        "ALTER SEQUENCE s RENAME s2",
+        "ALTER SEQUENCE s RENAME TO s2 RESTART",
+        "ALTER INDEX i RENAME j",
+        "ALTER INDEX i RENAME TO a.j",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax(_))),
+            "{sql} should be a syntax error"
+        );
+    }
+    // A view column is not renamed.
+    for sql in [
+        "ALTER VIEW v RENAME COLUMN a TO b",
+        "ALTER VIEW v RENAME a TO b",
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Unsupported(_))),
+            "{sql} should be unsupported"
+        );
+    }
+    // The other actions of these statements are not taken for a rename.
+    assert!(matches!(
+        parse("ALTER SEQUENCE s RESTART WITH 5"),
+        Ok(ast::Statement::AlterSequence(_))
+    ));
+    assert!(matches!(
+        parse("ALTER VIEW v OWNER TO alice"),
+        Ok(ast::Statement::AlterOwner(_))
+    ));
+}
+
+#[test]
 fn clock_functions_parse_bare_and_call_form() {
     // The bare keyword form (no parentheses) and the parenthesised call form both map to the
     // niladic clock ScalarFunc with empty args.
