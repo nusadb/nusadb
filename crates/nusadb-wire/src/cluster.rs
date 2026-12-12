@@ -206,6 +206,21 @@ pub trait DatabaseCluster: Send + Sync {
     /// ([`Requester::may_create`]).
     fn create(&self, name: &str, if_not_exists: bool, owner: &str) -> Result<bool, ClusterError>;
 
+    /// [`create`](Self::create) for `CREATE DATABASE`, with `public_owner` as the role to record
+    /// as the owner of the new database's `public` schema (the role that created the database and
+    /// owns it, unless that is the bootstrap superuser). Nothing is recorded for a database that
+    /// already existed. The provided method records no owner of `public`.
+    fn create_owned(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        owner: &str,
+        public_owner: Option<&str>,
+    ) -> Result<bool, ClusterError> {
+        let _ = public_owner;
+        self.create(name, if_not_exists, owner)
+    }
+
     /// Drop database `name` for `requester`, who must be allowed to
     /// ([`Requester::may_alter`], checked against the owner when the database is found, so a missing
     /// one answers as missing). `connected` is the database the calling connection is using: a

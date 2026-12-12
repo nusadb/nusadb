@@ -2577,6 +2577,71 @@ pub fn is_builtin_public_grant(kind: ObjectKind, object: &str, privilege: Privil
             && privilege == Privilege::Execute)
 }
 
+/// Set up the `public` schema of a database that holds nothing yet, as a server does when it
+/// creates one; a database holding anything is left as it is and `Ok(false)` returned.
+///
+/// "Nothing" means no table (the access catalogs are tables too) and no schema but `public`: every
+/// database a server has opened before holds at least the catalogs that open records, so an
+/// existing database keeps its grants. With `revoke_public_create`, `PUBLIC` starts without
+/// `CREATE` on `public`, recorded exactly as `REVOKE CREATE ON SCHEMA public FROM PUBLIC` records
+/// it. `public_owner`, unless it is the bootstrap superuser, is recorded as the owner of `public`,
+/// which gives it `CREATE` there and the right to grant it. Both are written in one transaction,
+/// so a failure leaves the database empty and the next call does the same work again.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn settle_new_database(
+    engine: &dyn StorageEngine,
+    revoke_public_create: bool,
+    public_owner: Option<&str>,
+) -> Result<bool, Error> {
+    let public_owner = public_owner.filter(|owner| *owner != crate::BOOTSTRAP_SUPERUSER);
+    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    let settled = (|| {
+        let holds_schema = engine
+            .list_schemas()?
+            .iter()
+            .any(|(_, name)| name != nusadb_core::PUBLIC_SCHEMA);
+        if holds_schema || !engine.list_tables_qualified_as_of(txn)?.is_empty() {
+            return Ok(false);
+        }
+        if revoke_public_create {
+            set_builtin_grant_revoked(
+                engine,
+                txn,
+                ObjectKind::Schema,
+                nusadb_core::PUBLIC_SCHEMA,
+                Privilege::Create,
+                true,
+            )?;
+        }
+        if let Some(owner) = public_owner {
+            set_owner(
+                engine,
+                txn,
+                ObjectKind::Schema,
+                nusadb_core::PUBLIC_SCHEMA,
+                owner,
+            )?;
+        }
+        Ok::<_, Error>(true)
+    })();
+    match settled {
+        Ok(true) => {
+            crate::executor::deferred::commit(engine, txn)?;
+            Ok(true)
+        },
+        Ok(false) => {
+            crate::executor::deferred::rollback(engine, txn)?;
+            Ok(false)
+        },
+        Err(e) => {
+            let _ = crate::executor::deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
 /// Whether `privilege` on the `kind` object `object`, whose recorded owner `owner` reads, is a
 /// built-in `PUBLIC` grant of a sequence from before sequences recorded owners.
 ///

@@ -6157,7 +6157,14 @@ fn intercept_database_stmt(
     let outcome = match stmt {
         Statement::CreateDatabase(cd) => requester
             .may_create()
-            .and_then(|()| cluster.create(&cd.name, cd.if_not_exists, &requester.role))
+            .and_then(|()| {
+                cluster.create_owned(
+                    &cd.name,
+                    cd.if_not_exists,
+                    &requester.role,
+                    public_owner_of_new_database(&requester.role),
+                )
+            })
             .map(|_| ExecutionResult::DatabaseCreated),
         Statement::DropDatabase(dd) => cluster
             .drop_database(&dd.name, dd.if_exists, connected, &requester)
@@ -6416,6 +6423,16 @@ fn alter_database(
         },
     }
     Ok(ExecutionResult::DatabaseAltered)
+}
+
+/// The role recorded as the owner of the `public` schema of a database `owner` creates: `owner`
+/// itself, the role recorded as the new database's owner (a superuser or a role with its own
+/// `CREATEDB`, as [`Requester::may_create`](crate::cluster::Requester::may_create) requires), so it
+/// creates in its new database's `public` and grants that right. `None` for the bootstrap
+/// superuser, which bypasses every check anyway; its new database keeps the bootstrap superuser as
+/// the owner of `public`.
+fn public_owner_of_new_database(owner: &str) -> Option<&str> {
+    (owner != nusadb_sql::BOOTSTRAP_SUPERUSER).then_some(owner)
 }
 
 /// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE]`: open a transaction in `Auto`, at the

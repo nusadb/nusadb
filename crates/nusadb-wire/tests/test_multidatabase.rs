@@ -31,6 +31,9 @@ struct MockCluster {
     engines: Mutex<HashMap<String, Arc<dyn StorageEngine>>>,
     /// The recorded owner of each database created through the wire.
     owners: Mutex<HashMap<String, String>>,
+    /// Each database `CREATE DATABASE` made, with its owner and the owner of `public` it was
+    /// asked to record.
+    public_owners: Mutex<Vec<(String, String, Option<String>)>>,
 }
 
 impl MockCluster {
@@ -40,6 +43,7 @@ impl MockCluster {
         Self {
             engines: Mutex::new(engines),
             owners: Mutex::new(HashMap::new()),
+            public_owners: Mutex::new(Vec::new()),
         }
     }
 }
@@ -64,6 +68,24 @@ impl DatabaseCluster for MockCluster {
             .unwrap()
             .insert(name.to_owned(), owner.to_owned());
         Ok(true)
+    }
+
+    fn create_owned(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        owner: &str,
+        public_owner: Option<&str>,
+    ) -> Result<bool, ClusterError> {
+        let created = self.create(name, if_not_exists, owner)?;
+        if created {
+            self.public_owners.lock().unwrap().push((
+                name.to_owned(),
+                owner.to_owned(),
+                public_owner.map(str::to_owned),
+            ));
+        }
+        Ok(created)
     }
 
     fn drop_database(
@@ -447,6 +469,85 @@ async fn multiple_databases_create_isolate_and_drop_over_the_wire() {
     );
     assert!(!cluster.list().contains(&"shop".to_owned()));
 
+    server.abort();
+}
+
+/// `CREATE DATABASE` asks the cluster to record the role that runs it (the role a `SET ROLE`
+/// switched to, when one did) as the owner of the new database and of its `public` schema, and no
+/// owner of `public` for the bootstrap superuser. A role that may not create databases records
+/// nothing.
+#[tokio::test]
+async fn create_database_names_the_creator_that_may_create_databases() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = Arc::new(MockCluster::new());
+    let cluster: Arc<dyn DatabaseCluster> = mock.clone();
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        cluster,
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE dave LOGIN CREATEDB",
+        "CREATE ROLE sam LOGIN SUPERUSER",
+        "CREATE ROLE pat LOGIN",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    for (user, database, allowed) in [
+        ("dave", "by_dave", true),
+        ("sam", "by_sam", true),
+        ("pat", "by_pat", false),
+        ("nobody", "by_nobody", false),
+        ("nusadb-root", "by_root", true),
+    ] {
+        let mut conn = connect_as(addr, "nusadb", user).await.unwrap();
+        let expected = if allowed {
+            Outcome::Done("CREATE DATABASE".to_owned())
+        } else {
+            Outcome::Error("42501".to_owned())
+        };
+        assert_eq!(
+            run(&mut conn, &format!("CREATE DATABASE {database}")).await,
+            expected,
+            "{user}"
+        );
+    }
+    assert!(matches!(
+        run(&mut root, "SET ROLE dave").await,
+        Outcome::Done(_)
+    ));
+    assert!(matches!(
+        run(&mut root, "CREATE DATABASE as_dave").await,
+        Outcome::Done(_)
+    ));
+    // Nothing is recorded for a database that already exists.
+    let mut dave = connect_as(addr, "nusadb", "dave").await.unwrap();
+    assert!(matches!(
+        run(&mut dave, "CREATE DATABASE IF NOT EXISTS by_root").await,
+        Outcome::Done(_)
+    ));
+    let made = |database: &str, owner: &str, public_owner: Option<&str>| {
+        (
+            database.to_owned(),
+            owner.to_owned(),
+            public_owner.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        *mock.public_owners.lock().unwrap(),
+        vec![
+            made("by_dave", "dave", Some("dave")),
+            made("by_sam", "sam", Some("sam")),
+            made("by_root", "nusadb-root", None),
+            made("as_dave", "dave", Some("dave")),
+        ]
+    );
     server.abort();
 }
 

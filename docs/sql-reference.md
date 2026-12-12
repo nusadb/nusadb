@@ -3283,8 +3283,9 @@ Only a superuser may create a policy; this view lets the roles that work with a 
 policies on it. `information_schema.nusadb_matviews (table_catalog, table_schema,
 table_name, view_definition)` has one row per materialized view, with its query.
 
-`schemata.schema_owner` names each schema's owner (`nusadb-root` for `public`, `information_schema`
-and a schema no role was made owner of). The privilege views, `view_table_usage`,
+`schemata.schema_owner` names each schema's owner (`nusadb-root` for `information_schema`, for a
+schema no role was made owner of, and for `public` unless the database was created with another
+owner of it, see [Access control](#access-control)). The privilege views, `view_table_usage`,
 `view_column_usage`, `applicable_roles` and `enabled_roles` follow the rules given with each below.
 The `nusadb_*` catalogs are read by superusers only.
 
@@ -3294,8 +3295,9 @@ column (`GRANT SELECT (email) ON customers TO auditor`) and, for each column of 
 `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` granted on the whole table. A grant on a column is not
 listed in `information_schema.table_privileges`. `information_schema.schema_privileges (grantor,
 grantee, catalog_name, schema_name, privilege_type, is_grantable)` lists `USAGE` and `CREATE`
-granted on schemas, and the `CREATE` on `public` that `PUBLIC` holds until `REVOKE CREATE ON
-SCHEMA public FROM PUBLIC` (grantor `nusadb-root`). A grant to `PUBLIC` has grantee `public`, as in
+granted on schemas, and the `CREATE` on `public` that `PUBLIC` holds in a database that gives it to
+every role, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC` (grantor `nusadb-root`, or the role
+that ran `GRANT CREATE ON SCHEMA public TO PUBLIC`). A grant to `PUBLIC` has grantee `public`, as in
 `table_privileges`. Like `table_privileges`, both list to a
 superuser every grant, and to any other role the grants to `PUBLIC`, to a role it acts as (itself
 or a role it is a member of), and the ones such a role made; an owner's own rights on what it owns
@@ -3752,8 +3754,8 @@ read the left one as the JSON document (`'{"a":1}' ? 'a'` is true, `'{"a":{"b":1
 Who may connect, and with which password, is decided by the server's `--auth-user` list (see
 [deployment](deployment.md)); SQL roles decide what a connected user may do. Create a role with
 the same name as each `--auth-user` entry, then grant it privileges. A user that authenticates but
-has no role in the catalog can create its own tables and nothing else: reading or changing another
-role's table needs a grant either way. `PASSWORD` in `CREATE ROLE` is refused, because a password
+has no role in the catalog can create tables only where it may create (see `CREATE` on `public`
+below), and nothing else: reading or changing another role's table needs a grant either way. `PASSWORD` in `CREATE ROLE` is refused, because a password
 set there would never be checked at login.
 
 ```sql
@@ -3888,18 +3890,32 @@ dropped, by a superuser either (`42501`).
 Creating a table, view, materialized view, sequence, function, procedure, type or domain needs
 `CREATE` on the schema it lands in. A schema's owner (the role that created it) always has it, and
 other roles need a grant. Functions, procedures, types, domains and materialized views always live
-in `public`. Every role may create in `public` until that is revoked:
+in `public`.
+
+Who may create in `public` is set when the server creates the database. A server that authenticates
+its users (any `--auth-user`, or `NUSADB_USER`) creates every database with `CREATE` on `public`
+held only by the owner of `public`, so another role needs a grant there. The owner of `public` in
+the default database is the server's application user: `NUSADB_USER` when it is set and is not
+`nusadb-root`, otherwise the one `--auth-user` other than `nusadb-root` when there is exactly one.
+With several such users and no `NUSADB_USER`, or only `nusadb-root`, it is `nusadb-root`, and a
+superuser grants the right to the roles that need it. In a database made by `CREATE DATABASE`, the
+owner of `public` is the role that created the database, which also owns the database. A server that
+trusts every connection creates its databases with `CREATE` on `public` for every role, and its
+`CREATE DATABASE` makes the creator the owner of `public` in the same way. A database that already
+existed keeps what it had: an earlier release, or a trusting server, gave every role `CREATE` there,
+and `REVOKE CREATE ON SCHEMA public FROM PUBLIC` takes it away. The owner of `public` and superusers
+grant and revoke the right:
 
 ```sql
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;   -- lock the default schema down
-GRANT CREATE ON SCHEMA public TO app;         -- let one role back in
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;   -- lock the default schema of an older database down
+GRANT CREATE ON SCHEMA public TO app;         -- let one role in
 GRANT CREATE ON SCHEMA reporting TO analyst;
 CREATE TABLE evil (id BIGINT);                -- as a role without the grant:
 -- ERROR 42501: permission denied: CREATE on schema "public" is required to create objects in it
 ```
 
 The revoke is stored in the catalog and survives a restart; `GRANT CREATE ON SCHEMA public TO
-PUBLIC` restores the default. Temporary tables need no grant. `CREATE INDEX` needs ownership of the
+PUBLIC` gives every role the right again. Temporary tables need no grant. `CREATE INDEX` needs ownership of the
 table and `CREATE TRIGGER` the `TRIGGER` privilege on it. `CREATE SCHEMA` and `CREATE DATABASE` need
 the `CREATEDB` role attribute; for `CREATE DATABASE` the role must hold it itself, not through a
 membership (see [databases](#views-sequences-domains-schemas-databases)). `USAGE` on a schema can

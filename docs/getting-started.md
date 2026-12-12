@@ -418,9 +418,25 @@ GRANT SELECT ON customers, orders TO analyst;
 NUSADB_PASSWORD=analyst-secret nusadb-cli --user analyst -c "SELECT count(*) FROM orders"
 ```
 
-A user that authenticates but has no role can create its own tables and nothing else. `PASSWORD`
-inside `CREATE ROLE` is refused, because a password set there would never be checked at login.
-Once any `--auth-user` is set, `nusadb-root` must be listed too or it cannot connect.
+A user that authenticates but has no role reads nothing it was not granted. `PASSWORD` inside
+`CREATE ROLE` is refused, because a password set there would never be checked at login. Once any
+`--auth-user` is set, `nusadb-root` must be listed too or it cannot connect.
+
+Creating tables in the default schema `public` needs `CREATE` on it. On a server with
+authentication on, a new database gives that right only to the owner of `public`. In the database
+the server starts with, that is the application user named when the data directory was first
+used: `app` in both install examples above (`NUSADB_USER=app`, or `--auth-user app:change-me`). It
+grants the right on:
+
+```sql
+-- connected as app
+GRANT CREATE ON SCHEMA public TO analyst;
+```
+
+A trust-on-startup server lets every role create in `public`, and so does a database an earlier
+release created; `REVOKE CREATE ON SCHEMA public FROM PUBLIC` takes the right away there. See
+[deployment](deployment.md#authentication-and-users) for who owns `public` when several users are
+listed.
 
 ---
 

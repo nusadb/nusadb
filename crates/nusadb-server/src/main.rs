@@ -649,6 +649,40 @@ fn resolve_auth_pairs(
     Ok(pairs)
 }
 
+/// How the databases this server creates start out, from its credentials (see
+/// [`resolve_auth_pairs`]). A server that authenticates its users creates each database without
+/// `CREATE` on `public` for `PUBLIC`; one that trusts every connection leaves it. The default
+/// database's `public` is owned by the application user: `NUSADB_USER` unless it is the bootstrap
+/// superuser, else the one `--auth-user` that is not, when there is exactly one. With several such
+/// users and no `NUSADB_USER` none is chosen, and a superuser grants `CREATE` to the ones that
+/// need it.
+fn new_database_rule(
+    cli_pairs: &[String],
+    env_user: Option<String>,
+    env_password: Option<String>,
+) -> Result<database_manager::NewDatabaseRule, String> {
+    let pairs = resolve_auth_pairs(cli_pairs, env_user.clone(), env_password)?;
+    if pairs.is_empty() {
+        return Ok(database_manager::NewDatabaseRule::default());
+    }
+    let application = |user: &str| user != nusadb_sql::BOOTSTRAP_SUPERUSER;
+    let owner = env_user.filter(|user| application(user)).or_else(|| {
+        let users: std::collections::BTreeSet<&str> = cli_pairs
+            .iter()
+            .filter_map(|pair| pair.split_once(':').map(|(user, _)| user))
+            .filter(|user| application(user))
+            .collect();
+        match users.len() {
+            1 => users.first().map(|user| (*user).to_owned()),
+            _ => None,
+        }
+    });
+    Ok(database_manager::NewDatabaseRule {
+        revoke_public_create: true,
+        default_public_owner: owner,
+    })
+}
+
 /// Build the optional SCRAM credential store from the resolved credential pairs (see
 /// [`resolve_auth_pairs`]). Empty → `None` (trust-on-startup).
 fn build_auth(pairs: &[String]) -> Result<Option<Arc<AuthStore>>, Box<dyn std::error::Error>> {
@@ -991,13 +1025,24 @@ async fn wait_for_shutdown() {
 
 /// Open the cluster under the data directory, or end the process with the reason said plainly
 /// (a data directory another server is using, or one that cannot be read): the operator acts on
-/// this message.
+/// this message. The databases the cluster creates follow [`new_database_rule`].
 fn open_cluster(
     args: &Args,
     ceilings: &MemoryCeilings,
     autoanalyze: database_manager::AutoAnalyzeConfig,
     master_key: Option<Arc<nusadb_btree::crypt::MasterKey>>,
 ) -> database_manager::DatabaseManager {
+    // Credentials given by half are refused when the credential store is built, before the
+    // server takes a connection; until then a database created here gets the stricter rule.
+    let rule = new_database_rule(
+        &args.auth_users,
+        std::env::var("NUSADB_USER").ok(),
+        std::env::var("NUSADB_PASSWORD").ok(),
+    )
+    .unwrap_or(database_manager::NewDatabaseRule {
+        revoke_public_create: true,
+        default_public_owner: None,
+    });
     match database_manager::DatabaseManager::open(
         &args.data_dir,
         nusadb_wire::cluster::DEFAULT_DATABASE,
@@ -1009,7 +1054,7 @@ fn open_cluster(
             ..durability_options(args)
         },
     ) {
-        Ok(manager) => manager,
+        Ok(manager) => manager.with_new_database_rule(rule),
         Err(e) => {
             tracing::error!(error = %e, "cannot open the data directory");
             eprintln!("nusadb-server: {e}");
@@ -1429,6 +1474,40 @@ mod tests {
     #[test]
     fn no_credentials_means_trust_on_startup() {
         assert!(resolve_auth_pairs(&[], None, None).unwrap().is_empty());
+    }
+
+    /// Which databases start without `CREATE` on `public` for `PUBLIC`, and who owns `public` of
+    /// the default database, for each way of giving the server its users.
+    #[test]
+    fn the_new_database_rule_follows_the_credentials() {
+        let rule = |cli: &[&str], env: Option<&str>| {
+            let cli: Vec<String> = cli.iter().map(|p| (*p).to_owned()).collect();
+            let env_user = env.map(str::to_owned);
+            let env_password = env.map(|_| "pw".to_owned());
+            let rule = super::new_database_rule(&cli, env_user, env_password).unwrap();
+            (rule.revoke_public_create, rule.default_public_owner)
+        };
+        let owner = |name: &str| Some(name.to_owned());
+        // Trust on startup: nothing changes.
+        assert_eq!(rule(&[], None), (false, None));
+        // The container's application user, alone or beside other users.
+        assert_eq!(rule(&[], Some("app")), (true, owner("app")));
+        assert_eq!(
+            rule(&["nusadb-root:r", "other:o"], Some("app")),
+            (true, owner("app"))
+        );
+        // One application user on the command line, with or without the bootstrap superuser.
+        assert_eq!(rule(&["nusa_test:pw"], None), (true, owner("nusa_test")));
+        assert_eq!(
+            rule(&["nusadb-root:r", "app:a", "app:b"], None),
+            (true, owner("app"))
+        );
+        assert_eq!(rule(&["app:a"], Some("nusadb-root")), (true, owner("app")));
+        // Only the bootstrap superuser, or several application users: no owner is chosen.
+        assert_eq!(rule(&[], Some("nusadb-root")), (true, None));
+        assert_eq!(rule(&["a1:x", "a2:y"], None), (true, None));
+        // A half-set environment pair is refused as it is when the credentials are built.
+        assert!(super::new_database_rule(&[], Some("app".to_owned()), None).is_err());
     }
 
     #[test]

@@ -110,7 +110,24 @@ pub(crate) struct DatabaseManager {
     /// The master key every database is encrypted under (`--encryption-key-file`); `None` for
     /// an unencrypted cluster.
     master_key: Option<Arc<MasterKey>>,
+    /// How a database this server creates starts out (see [`NewDatabaseRule`]).
+    new_databases: NewDatabaseRule,
     state: Mutex<ManagerState>,
+}
+
+/// How the `public` schema of a database this server creates starts out. A database is created by
+/// the server when it is first opened holding nothing: the default database of a fresh data
+/// directory, or one made by `CREATE DATABASE`. A database an earlier start or release opened
+/// keeps its grants whatever this says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NewDatabaseRule {
+    /// `PUBLIC` starts without `CREATE` on `public`, so only its owner, a superuser and the roles
+    /// granted it create there. Set on a server that authenticates its users; a server that
+    /// trusts every connection leaves `CREATE` with `PUBLIC`.
+    pub(crate) revoke_public_create: bool,
+    /// The role recorded as the owner of `public` in the default database when that database is
+    /// created: the server's application user, when there is one.
+    pub(crate) default_public_owner: Option<String>,
 }
 
 impl std::fmt::Debug for DatabaseManager {
@@ -259,6 +276,7 @@ impl DatabaseManager {
             standby,
             max_prepared_transactions,
             master_key,
+            new_databases: NewDatabaseRule::default(),
             state: Mutex::new(ManagerState {
                 databases,
                 engines: HashMap::new(),
@@ -266,6 +284,13 @@ impl DatabaseManager {
                 owners,
             }),
         })
+    }
+
+    /// Use `rule` for every database this server creates from now on.
+    #[must_use]
+    pub(crate) fn with_new_database_rule(mut self, rule: NewDatabaseRule) -> Self {
+        self.new_databases = rule;
+        self
     }
 
     /// How database `name`'s engine opens: its archive, standby mode and the master key.
@@ -410,6 +435,22 @@ impl DatabaseManager {
         state: &mut ManagerState,
         name: &str,
     ) -> io::Result<Arc<dyn StorageEngine>> {
+        let owner = if name == self.default_name {
+            self.new_databases.default_public_owner.as_deref()
+        } else {
+            None
+        };
+        self.engine_owned_by(state, name, owner)
+    }
+
+    /// [`engine_for`](Self::engine_for), recording `public_owner` as the owner of the database's
+    /// `public` schema when this open creates the database.
+    fn engine_owned_by(
+        &self,
+        state: &mut ManagerState,
+        name: &str,
+        public_owner: Option<&str>,
+    ) -> io::Result<Arc<dyn StorageEngine>> {
         if let Some(engine) = state.engines.get(name) {
             return Ok(Arc::clone(engine));
         }
@@ -450,6 +491,14 @@ impl DatabaseManager {
                     io::Error::other(e.to_string())
                 })?,
         );
+        // Before any session reaches it, and before anything below records a catalog in it: a
+        // database that holds nothing is new, and starts with this server's rule for `public`. A
+        // failure fails the open, so no session reaches a new database without the rule; the
+        // database is still empty, and the next open tries again. A standby gets the primary's
+        // rows through the log.
+        if !self.is_standby() {
+            self.settle_new_database(&engine, name, public_owner)?;
+        }
         // Before any session reaches it: file column defaults an older build stored under a bare
         // table name. A standby gets the primary's repair through the log.
         if !self.is_standby() {
@@ -483,6 +532,42 @@ impl DatabaseManager {
         let engine: Arc<dyn StorageEngine> = engine;
         state.engines.insert(name.to_owned(), Arc::clone(&engine));
         Ok(engine)
+    }
+}
+
+impl DatabaseManager {
+    /// Apply [`NewDatabaseRule`] to `engine` when the database holds nothing (no table, schema or
+    /// sequence), with `public_owner` as the owner of its `public` schema.
+    fn settle_new_database(
+        &self,
+        engine: &BtreeEngine,
+        name: &str,
+        public_owner: Option<&str>,
+    ) -> io::Result<()> {
+        let refused = |e: &dyn std::fmt::Display| {
+            tracing::error!(database = name, error = %e, "could not set up a new database");
+            io::Error::other(format!("could not set up the new database {name}: {e}"))
+        };
+        if !engine.sequence_names().map_err(|e| refused(&e))?.is_empty() {
+            return Ok(());
+        }
+        let rule = &self.new_databases;
+        let settled =
+            nusadb_sql::rbac::settle_new_database(engine, rule.revoke_public_create, public_owner)
+                .map_err(|e| refused(&e))?;
+        if settled && (rule.revoke_public_create || public_owner.is_some()) {
+            tracing::info!(
+                database = name,
+                public_create = if rule.revoke_public_create {
+                    "owner and granted roles"
+                } else {
+                    "every role"
+                },
+                public_owner = public_owner.unwrap_or(nusadb_sql::BOOTSTRAP_SUPERUSER),
+                "created the database"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1152,6 +1237,16 @@ impl DatabaseCluster for DatabaseManager {
     }
 
     fn create(&self, name: &str, if_not_exists: bool, owner: &str) -> Result<bool, ClusterError> {
+        self.create_owned(name, if_not_exists, owner, None)
+    }
+
+    fn create_owned(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        owner: &str,
+        public_owner: Option<&str>,
+    ) -> Result<bool, ClusterError> {
         if !is_valid_database_name(name) {
             return Err(ClusterError::InvalidName(name.to_owned()));
         }
@@ -1188,6 +1283,12 @@ impl DatabaseCluster for DatabaseManager {
         state.databases.insert(name.to_owned());
         save_catalog(&self.root, &state.databases).map_err(|e| ClusterError::Io(e.to_string()))?;
         state.owners.insert(name.to_owned(), owner.to_owned());
+        // An owner for `public` is recorded now, while the database is known to be the one just
+        // made; otherwise the engine opens lazily, on first use.
+        if public_owner.is_some() {
+            self.engine_owned_by(&mut state, name, public_owner)
+                .map_err(|e| ClusterError::Io(e.to_string()))?;
+        }
         Ok(true)
     }
 
@@ -4275,6 +4376,95 @@ mod tests {
             std::fs::read(dir.path().join(OWNER_FILE)).unwrap(),
             b"alice\n"
         );
+    }
+
+    /// A manager that sets up the databases it creates as an authenticating server does, with
+    /// `app` owning `public` of the default database.
+    fn authenticating_manager(dir: &Path) -> DatabaseManager {
+        manager(dir).with_new_database_rule(NewDatabaseRule {
+            revoke_public_create: true,
+            default_public_owner: Some("app".to_owned()),
+        })
+    }
+
+    /// Whether `PUBLIC` holds `CREATE` on `public` of `db`, and who owns `public` there.
+    fn public_schema_of(m: &DatabaseManager, db: &str) -> (bool, String) {
+        use nusadb_sql::ast::{ObjectKind, Privilege};
+        let engine = m.open(db).unwrap().unwrap();
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        let revoked = nusadb_sql::rbac::builtin_grant_revoked(
+            &*engine,
+            txn,
+            ObjectKind::Schema,
+            "public",
+            Privilege::Create,
+        )
+        .unwrap();
+        let owner =
+            nusadb_sql::rbac::object_owner(&*engine, txn, ObjectKind::Schema, "public").unwrap();
+        engine.rollback(txn).unwrap();
+        (!revoked, owner)
+    }
+
+    /// An authenticating server creates every database without `CREATE` on `public` for
+    /// `PUBLIC`: the default one with its application user owning `public`, one made by `CREATE
+    /// DATABASE` with the creator given owning it. Nothing changes on a restart.
+    #[test]
+    fn an_authenticating_server_creates_databases_without_create_for_public() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let m = authenticating_manager(tmp.path());
+            assert_eq!(public_schema_of(&m, "nusadb"), (false, "app".to_owned()));
+            assert!(m.create("shop", false, ROOT).unwrap());
+            assert_eq!(
+                public_schema_of(&m, "shop"),
+                (false, nusadb_sql::BOOTSTRAP_SUPERUSER.to_owned())
+            );
+            assert!(m.create_owned("mine", false, "dave", Some("dave")).unwrap());
+            assert_eq!(public_schema_of(&m, "mine"), (false, "dave".to_owned()));
+            // An existing database is not given another owner.
+            assert!(!m.create_owned("mine", true, "erin", Some("erin")).unwrap());
+            assert_eq!(public_schema_of(&m, "mine"), (false, "dave".to_owned()));
+            assert_eq!(m.owner("mine").unwrap().as_deref(), Some("dave"));
+        }
+        let m = authenticating_manager(tmp.path());
+        assert_eq!(public_schema_of(&m, "nusadb"), (false, "app".to_owned()));
+        assert_eq!(public_schema_of(&m, "mine"), (false, "dave".to_owned()));
+        assert_eq!(m.owner("mine").unwrap().as_deref(), Some("dave"));
+    }
+
+    /// A server that trusts every connection leaves `CREATE` with `PUBLIC`, and still records the
+    /// creator it is given as the owner of `public`.
+    #[test]
+    fn a_trusting_server_creates_databases_with_create_for_public() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager(tmp.path());
+        let root = nusadb_sql::BOOTSTRAP_SUPERUSER.to_owned();
+        assert_eq!(public_schema_of(&m, "nusadb"), (true, root.clone()));
+        assert!(m.create("shop", false, ROOT).unwrap());
+        assert_eq!(public_schema_of(&m, "shop"), (true, root));
+        assert!(m.create_owned("mine", false, "dave", Some("dave")).unwrap());
+        assert_eq!(public_schema_of(&m, "mine"), (true, "dave".to_owned()));
+    }
+
+    /// A database an earlier start opened keeps `CREATE` for `PUBLIC` when the server now
+    /// authenticates its users: only a database created holding nothing gets the rule.
+    #[test]
+    fn a_database_opened_before_keeps_create_for_public() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let m = manager(tmp.path());
+            assert!(m.create("shop", false, ROOT).unwrap());
+            m.open("nusadb").unwrap().unwrap();
+            m.open("shop").unwrap().unwrap();
+            // Registered by the earlier start but never opened: it still holds nothing.
+            assert!(m.create("unused", false, ROOT).unwrap());
+        }
+        let m = authenticating_manager(tmp.path());
+        let root = nusadb_sql::BOOTSTRAP_SUPERUSER.to_owned();
+        assert_eq!(public_schema_of(&m, "nusadb"), (true, root.clone()));
+        assert_eq!(public_schema_of(&m, "shop"), (true, root.clone()));
+        assert_eq!(public_schema_of(&m, "unused"), (false, root));
     }
 
     #[test]

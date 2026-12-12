@@ -86,8 +86,8 @@ Authentication and authorization are two separate lists.
   `--auth-user` value.
 - **What a connected user may do** is decided by SQL roles and grants inside each database. Create a
   role with the same name as the `--auth-user` entry and grant it what it needs; `PASSWORD` in
-  `CREATE ROLE` is refused because it would never be checked. A user with no matching role can create
-  its own tables and read nothing else.
+  `CREATE ROLE` is refused because it would never be checked. A user with no matching role reads
+  nothing it was not granted, and creates in `public` only as its owner or with a grant (below).
 
 ```bash
 nusadb-server --data-dir /var/lib/nusadb \
@@ -113,8 +113,8 @@ on a laptop and wrong for anything reachable by others; the start-up log says so
 Databases are created by a superuser or by a role with `CREATEDB` in the database the session is
 connected to, and the role that creates one owns it. Only that owner or a superuser may drop it or
 run `ALTER DATABASE` on it (renaming also needs `CREATEDB`), and only a superuser gives it to
-another role with `ALTER DATABASE ... OWNER TO`. A login with no role of its own, which may connect
-and create its own tables, can do none of this. To let an application user create its databases:
+another role with `ALTER DATABASE ... OWNER TO`. A login with no role of its own can do none of
+this. To let an application user create its databases:
 
 ```sql
 -- as nusadb-root
@@ -123,6 +123,21 @@ CREATE ROLE app LOGIN CREATEDB;
 
 `CHECKPOINT` is a superuser's too. The full rules are in the
 [SQL reference](sql-reference.md#views-sequences-domains-schemas-databases).
+
+**Creating in `public`.** A server with authentication on creates each database with `CREATE` on the
+`public` schema held only by the owner of `public` (superusers bypass the check). In the default
+database, created when the server first starts on an empty data directory, that owner is the
+application user: `NUSADB_USER` when it is set and is not `nusadb-root`, otherwise the one
+`--auth-user` other than `nusadb-root` when there is exactly one (the database itself stays owned by
+`nusadb-root`). So the container started with `NUSADB_USER=app`, or a server started with
+`--auth-user nusadb-root:... --auth-user app:...`, lets `app` create its tables, and `app` grants
+the right on with `GRANT CREATE ON SCHEMA public TO analyst`. With several application users and no
+`NUSADB_USER`, none of them is chosen: list `nusadb-root` too and grant `CREATE` from there. A
+database made by `CREATE DATABASE` has the role that created it, which owns the database, as the
+owner of `public` too. A server started trust-on-startup creates its databases with `CREATE` on
+`public` for every role, as before. Whoever owns `public` is recorded once, when the database is
+created; changing `--auth-user` or `NUSADB_USER` later does not move it (`ALTER SCHEMA public OWNER
+TO` does).
 
 ---
 
@@ -1014,6 +1029,23 @@ moving that archive aside, or the two histories would meet in one archive.
 **Upgrading.** Stop the server, back up the data directory (see
 [Backup](#checkpoints-backup-and-restore)), replace the binary (or pull a newer image tag) and start
 the server again. Recovery replays the log, so a clean restart keeps every committed transaction.
+
+**`CREATE` on `public` in an existing database.** A database keeps the grants it was created with:
+one an earlier release created, or that a trust-on-startup server created, lets every role create in
+`public`, also after an upgrade and when the server now authenticates its users. Its `public` is
+owned by `nusadb-root`, so the application user creates there only through that grant to every
+role. To give such a database the rule a new one starts with, run as `nusadb-root` in each
+database:
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE ROLE app LOGIN;                 -- unless app has a role in this database already
+GRANT CREATE ON SCHEMA public TO app;  -- each role that creates tables there
+```
+
+`GRANT CREATE ON SCHEMA public TO PUBLIC` undoes the revoke. A database whose directory an earlier
+release registered but that no session ever opened holds nothing yet, and is set up as a new one
+when it is first opened.
 
 **Embedding the engine crates.** Code that links the Rust crates directly (rather than talking to
 the server) should note two changes in the release that adds two-phase commit. The

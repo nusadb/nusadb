@@ -129,13 +129,22 @@ pub(super) fn schema_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
         ));
     }
     let public = nusadb_core::PUBLIC_SCHEMA;
-    if !crate::rbac::builtin_grant_revoked(
-        engine,
-        txn,
-        ObjectKind::Schema,
-        public,
-        Privilege::Create,
-    )? {
+    // The built-in grant is listed while it holds, unless a `GRANT CREATE ON SCHEMA public TO
+    // PUBLIC` recorded it as a grant of its own, which is listed above.
+    let granted = out.iter().any(|(_, grantee, schema, privilege, _)| {
+        grantee == Grantee::Public.as_str()
+            && schema == public
+            && *privilege == Privilege::Create.as_str()
+    });
+    if !granted
+        && !crate::rbac::builtin_grant_revoked(
+            engine,
+            txn,
+            ObjectKind::Schema,
+            public,
+            Privilege::Create,
+        )?
+    {
         out.insert((
             crate::BOOTSTRAP_SUPERUSER.to_owned(),
             Grantee::Public.as_str().to_owned(),
