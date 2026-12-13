@@ -1131,6 +1131,87 @@ async fn role_checks_see_the_roles_as_last_committed_at_every_isolation_level() 
 }
 
 #[tokio::test]
+async fn role_statements_in_a_block_act_on_the_roles_as_last_committed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    let mut other = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE base",
+        "CREATE ROLE other",
+        "CREATE ROLE third",
+        "CREATE ROLE gone",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    // What another session commits while the block is open, what the block then runs, and how it
+    // is answered.
+    for (meanwhile, statement, answer) in [
+        ("CREATE ROLE q", "CREATE ROLE q", "42710"),
+        ("ALTER ROLE base LOGIN", "ALTER ROLE base CREATEDB", ""),
+        (
+            "GRANT other TO base",
+            "GRANT other TO base WITH ADMIN OPTION",
+            "",
+        ),
+        ("GRANT third TO q", "DROP ROLE third", ""),
+        ("DROP ROLE gone", "GRANT gone TO base", "42704"),
+    ] {
+        begin_reading(&mut root, "REPEATABLE READ").await;
+        assert!(
+            matches!(run(&mut other, meanwhile).await, Outcome::Done(_)),
+            "{meanwhile}"
+        );
+        let outcome = run(&mut root, statement).await;
+        let end = if answer.is_empty() {
+            assert!(
+                matches!(outcome, Outcome::Done(_)),
+                "{statement}: {outcome:?}"
+            );
+            "COMMIT"
+        } else {
+            assert_eq!(outcome, Outcome::Error(answer.to_owned()), "{statement}");
+            "ROLLBACK"
+        };
+        assert_eq!(run(&mut root, end).await, Outcome::Done(end.to_owned()));
+    }
+    // One row per role and per membership, none left for a dropped role, and both attributes kept.
+    for (sql, want) in [
+        ("SELECT count(*) FROM nusadb_roles WHERE name = 'q'", "1"),
+        (
+            "SELECT count(*) FROM nusadb_roles WHERE name = 'base' AND login AND createdb",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM nusadb_role_members WHERE role = 'other' AND member = 'base' AND \
+             admin",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM nusadb_role_members WHERE role IN ('other', 'third', 'gone')",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM nusadb_roles WHERE name = 'third'",
+            "0",
+        ),
+    ] {
+        assert_eq!(scalar(&mut root, sql).await, want, "{sql}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "one cluster walked through each refusal in order"
