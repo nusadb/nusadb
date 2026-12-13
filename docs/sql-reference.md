@@ -4527,10 +4527,11 @@ message rather than half-implemented:
 - `IGNORE NULLS` / `RESPECT NULLS` on window functions;
 - a `DEFAULT` or `COLLATE` on a domain;
 - `LANGUAGE` other than `SQL` for functions and procedures;
-- a materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW ... CONCURRENTLY`
-  or `... WITH NO DATA`;
-- renaming a sequence or an index (`ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`),
-  and renaming a view's columns (`ALTER VIEW ... RENAME COLUMN`).
+- a type, domain or materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW
+  ... CONCURRENTLY` or `... WITH NO DATA`;
+- renaming a schema, a sequence or an index (`ALTER SCHEMA ... RENAME TO`,
+  `ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`), and renaming a view's columns
+  (`ALTER VIEW ... RENAME COLUMN`).
 
 A statement runs on a stack of its own size (16 MiB unless the server is started with
 `--statement-stack-size`). Everything a statement nests or recurses through counts against it
