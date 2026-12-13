@@ -3747,6 +3747,17 @@ snapshot. A session that switched into a role with `SET ROLE` keeps acting as th
 membership is revoked, until `RESET ROLE` or the end of the session; a change to that role's own
 attributes applies at once. Row-level security policies are read with the statement's snapshot.
 
+A statement that adds or rewrites a role membership (`GRANT` of a role, `CREATE ROLE ... IN ROLE`,
+`REVOKE ADMIN OPTION FOR`) holds the names of the role and the member until its transaction ends,
+and `CREATE ROLE` and `DROP ROLE` hold the names they create or drop. While one transaction holds a
+name this way, another that creates or drops that role, or adds a membership naming it while it is
+being created or dropped, is refused with `40001`; retry it once the first one ends. Transactions
+that only add memberships naming the same roles do not refuse each other. A membership statement
+naming a role dropped after its transaction's snapshot is refused with `42704`. So no membership is
+left naming a dropped role, and a role created later under that name starts with no members and in
+no role but the ones its `IN ROLE` names: membership rows an earlier release could leave under the
+name are removed when the role is created.
+
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
 unless the statement ends in `CASCADE`, which also revokes, entirely, every grant of that privilege
