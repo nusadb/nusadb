@@ -865,6 +865,87 @@ async fn only_a_superuser_hands_out_a_superuser_role() {
     server.abort();
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cluster walked through each refusal in order"
+)]
+async fn a_role_that_owns_a_database_is_not_dropped_while_it_does() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE cr LOGIN CREATEROLE",
+        "CREATE ROLE zed LOGIN CREATEDB",
+        "CREATE ROLE ordinary",
+        "CREATE ROLE plain LOGIN",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(
+        run(&mut zed, "CREATE DATABASE zdb").await,
+        done("CREATE DATABASE")
+    );
+    let mut cr = connect_as(addr, "nusadb", "cr").await.unwrap();
+
+    // A role that owns a database is not dropped while it does, also by IF EXISTS, in a list,
+    // and inside a block (which the refusal fails); a role the session may not drop, or one
+    // missing here, is answered as before.
+    let mut plain = connect_as(addr, "nusadb", "plain").await.unwrap();
+    assert_eq!(run(&mut plain, "DROP ROLE zed").await, err("42501"));
+    assert_eq!(run(&mut cr, "DROP ROLE zed").await, err("2BP01"));
+    for sql in [
+        "DROP ROLE zed",
+        "DROP ROLE IF EXISTS zed",
+        "DROP ROLE ordinary, zed",
+    ] {
+        assert_eq!(run(&mut root, sql).await, err("2BP01"), "{sql}");
+    }
+    assert_eq!(run(&mut root, "DROP ROLE ghost").await, err("42704"));
+    assert_eq!(
+        run(&mut root, "DROP ROLE IF EXISTS ghost").await,
+        done("DROP ROLE")
+    );
+    assert_eq!(run(&mut root, "BEGIN").await, done("BEGIN"));
+    assert_eq!(run(&mut root, "DROP ROLE zed").await, err("2BP01"));
+    assert_eq!(run(&mut root, "SELECT 1").await, err("25P02"));
+    assert_eq!(run(&mut root, "ROLLBACK").await, done("ROLLBACK"));
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT count(*) FROM nusadb_roles WHERE name IN ('zed', 'ordinary')"
+        )
+        .await,
+        "2"
+    );
+    // Given to another role, the database no longer holds its former owner back.
+    assert_eq!(
+        run(&mut root, "ALTER DATABASE zdb OWNER TO cr").await,
+        done("ALTER DATABASE")
+    );
+    assert_eq!(run(&mut root, "DROP ROLE zed").await, done("DROP ROLE"));
+    assert_eq!(
+        run(&mut cr, "DROP DATABASE zdb").await,
+        done("DROP DATABASE")
+    );
+
+    server.abort();
+}
+
 // --- LISTEN / NOTIFY async pub/sub --------------------------
 
 /// Read the next backend frame, expecting an asynchronous `NotificationResponse`. Returns
