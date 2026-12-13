@@ -1652,32 +1652,41 @@ async fn copy_from_stdin_duplicate_key_reports_integrity_class() {
 
 /// `CHECKPOINT` holds up every session of the database while it runs, so it is a superuser's:
 /// a role without the attribute, or a login with no role at all, is refused with `42501`, and a
-/// superuser role that is not the bootstrap one runs it.
+/// superuser role that is not the bootstrap one runs it. The role decided on is the one the session
+/// acts as: a superuser login that switched to a plain role is refused, and a member of a
+/// superuser role runs it only once it has switched to that role.
 #[tokio::test]
 async fn checkpoint_is_refused_to_a_role_that_is_not_a_superuser() {
     // A durable engine: only it checkpoints.
     let dir = nusadb_test_utils::temp_dir();
     let engine: Arc<dyn StorageEngine> =
         Arc::new(BtreeEngine::open(dir.path().join("db")).unwrap());
-    let session = |user: &str| {
+    let mut outcomes = Vec::new();
+    for (user, statements) in [
+        (
+            "nusadb-root",
+            &[
+                "CREATE ROLE plain LOGIN",
+                "CREATE ROLE boss SUPERUSER LOGIN",
+                "GRANT boss TO plain",
+                "SET ROLE plain",
+                "CHECKPOINT",
+                "RESET ROLE",
+                "CHECKPOINT",
+            ][..],
+        ),
+        ("plain", &["CHECKPOINT", "SET ROLE boss", "CHECKPOINT"][..]),
+        ("nobody", &["CHECKPOINT"][..]),
+        ("boss", &["CHECKPOINT"][..]),
+    ] {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let handle = tokio::spawn(handle_client(server, Arc::clone(&engine)));
-        (Connection::new(client), handle, user.to_owned())
-    };
-    let mut outcomes = Vec::new();
-    for (user, setup) in [
-        ("nusadb-root", "CREATE ROLE plain LOGIN"),
-        ("nusadb-root", "CREATE ROLE boss SUPERUSER LOGIN"),
-        ("plain", ""),
-        ("nobody", ""),
-        ("boss", ""),
-    ] {
-        let (mut conn, handle, user) = session(user);
+        let mut conn = Connection::new(client);
         conn.write_frame(
             &FrontendMessage::Startup {
                 major: 1,
                 minor: 0,
-                user,
+                user: user.to_owned(),
                 database: "d".to_owned(),
             }
             .encode()
@@ -1687,17 +1696,20 @@ async fn checkpoint_is_refused_to_a_role_that_is_not_a_superuser() {
         .unwrap();
         assert_eq!(next(&mut conn).await, BackendMessage::AuthOk);
         consume_until_ready(&mut conn).await;
-        let sql = if setup.is_empty() {
-            "CHECKPOINT"
-        } else {
-            setup
-        };
-        query(&mut conn, sql).await;
-        outcomes.push(match next(&mut conn).await {
-            BackendMessage::Error { code, .. } => code,
-            BackendMessage::CommandComplete { tag } => tag,
-            other => panic!("unexpected {other:?}"),
-        });
+        for sql in statements {
+            query(&mut conn, sql).await;
+            let (refused, outcome) = match next(&mut conn).await {
+                BackendMessage::Error { code, .. } => (true, code),
+                BackendMessage::CommandComplete { tag } => (false, tag),
+                other => panic!("unexpected {other:?}"),
+            };
+            consume_until_ready(&mut conn).await;
+            if *sql == "CHECKPOINT" {
+                outcomes.push(format!("{user}: {outcome}"));
+            } else {
+                assert!(!refused, "{user}: {sql}: {outcome}");
+            }
+        }
         conn.write_frame(&FrontendMessage::Terminate.encode().unwrap())
             .await
             .unwrap();
@@ -1706,7 +1718,14 @@ async fn checkpoint_is_refused_to_a_role_that_is_not_a_superuser() {
     }
     assert_eq!(
         outcomes,
-        ["CREATE ROLE", "CREATE ROLE", "42501", "42501", "CHECKPOINT"]
+        [
+            "nusadb-root: 42501",
+            "nusadb-root: CHECKPOINT",
+            "plain: 42501",
+            "plain: CHECKPOINT",
+            "nobody: 42501",
+            "boss: CHECKPOINT",
+        ]
     );
 }
 

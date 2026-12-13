@@ -651,6 +651,21 @@ async fn database_statements_need_the_owner_or_the_attribute_they_name() {
         .await,
         "team"
     );
+    // A superuser login acting as a plain role through SET ROLE is that role for a database
+    // statement, and a superuser again after RESET ROLE.
+    assert_eq!(run(&mut root, "SET ROLE plain").await, done("SET"));
+    for sql in [
+        "CREATE DATABASE pdb",
+        "DROP DATABASE adb",
+        "ALTER DATABASE adb OWNER TO plain",
+        "ALTER DATABASE adb SET x = 1",
+    ] {
+        assert_eq!(run(&mut root, sql).await, err("42501"), "{sql}");
+    }
+    assert!(matches!(
+        run(&mut root, "RESET ROLE").await,
+        Outcome::Done(_)
+    ));
 
     // The owner alters and renames its own database (both accepted, neither changes anything
     // else), may not give it away, and drops it. A database of another role stays out of reach.
