@@ -11,7 +11,7 @@
 //! snapshot.
 
 use nusadb_core::TxnId;
-use nusadb_core::engine::StorageEngine;
+use nusadb_core::engine::{RowLockMode, StorageEngine};
 
 use crate::ast::{Grantee, ObjectKind, Privilege};
 use crate::error::Error;
@@ -470,15 +470,43 @@ fn revoke_one(
     Ok(())
 }
 
+/// Hold the names on both sides of the memberships a statement writes, shared (see
+/// [`rbac::claim_role_names`]), then check that every one of them still exists as last committed.
+/// A role dropped before is reported missing; one another transaction is creating or dropping is
+/// refused with `40001`.
+fn claim_membership_sides(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    roles: &[String],
+    members: &[String],
+) -> Result<(), Error> {
+    rbac::claim_role_names(
+        engine,
+        txn,
+        roles.iter().chain(members).map(String::as_str),
+        RowLockMode::Shared,
+    )?;
+    for name in roles.iter().chain(members) {
+        if !rbac::role_exists(engine, txn, name)? {
+            return Err(Error::ObjectNotFound(format!(
+                "role `{name}` does not exist"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `GRANT role TO member [WITH ADMIN OPTION]`.
 ///
 /// # Errors
-/// [`Error::Unsupported`] when the grant would close a membership cycle.
+/// [`Error::Unsupported`] when the grant would close a membership cycle; a missing role, or
+/// `40001`, as [`claim_membership_sides`] reports.
 pub(super) fn run_grant_role(
     plan: &GrantRolePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    claim_membership_sides(engine, txn, &plan.roles, &plan.members)?;
     for role in &plan.roles {
         for member in &plan.members {
             if rbac::would_create_cycle(engine, txn, role, member)? {
@@ -504,7 +532,14 @@ pub(super) fn run_revoke_role(
     for role in &plan.roles {
         for member in &plan.members {
             if plan.admin_option_for {
-                // Keep the membership, drop only the right to pass it on.
+                // Keep the membership, drop only the right to pass it on: a rewrite of the edge,
+                // so it holds its two sides as a grant does.
+                claim_membership_sides(
+                    engine,
+                    txn,
+                    std::slice::from_ref(role),
+                    std::slice::from_ref(member),
+                )?;
                 if rbac::all_memberships(engine, txn)?
                     .iter()
                     .any(|e| &e.role == role && &e.member == member)
@@ -521,13 +556,24 @@ pub(super) fn run_revoke_role(
 
 /// `CREATE ROLE | USER`.
 ///
+/// The name is held exclusive for the rest of the transaction (see [`rbac::claim_role_names`]),
+/// and any membership row still naming it, on either side, is removed before the role is made: a
+/// new role starts with no members and in no role but those `IN ROLE` names.
+///
 /// # Errors
-/// [`Error::Unsupported`] when the role already exists and `IF NOT EXISTS` was not given.
+/// [`Error::Unsupported`] when the role already exists and `IF NOT EXISTS` was not given; a missing
+/// `IN ROLE` role, or `40001`, as [`claim_membership_sides`] reports.
 pub(super) fn run_create_role(
     plan: &CreateRolePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    rbac::claim_role_names(
+        engine,
+        txn,
+        std::iter::once(plan.name.as_str()),
+        RowLockMode::Exclusive,
+    )?;
     if rbac::lookup_role(engine, txn, &plan.name)?.is_some() {
         if plan.if_not_exists {
             crate::notice::skipped_existing("42710", &format!("role \"{}\"", plan.name));
@@ -538,6 +584,7 @@ pub(super) fn run_create_role(
             plan.name
         )));
     }
+    rbac::delete_memberships_of(engine, txn, &plan.name)?;
     let options = &plan.options;
     rbac::insert_role(
         engine,
@@ -553,6 +600,7 @@ pub(super) fn run_create_role(
             inherit: options.inherit.unwrap_or(true),
         },
     )?;
+    claim_membership_sides(engine, txn, &plan.in_role, std::slice::from_ref(&plan.name))?;
     for role in &plan.in_role {
         rbac::insert_membership(engine, txn, role, &plan.name, false)?;
     }
@@ -565,14 +613,24 @@ pub(super) fn run_create_role(
 /// name nothing can resolve, and the safe reading of an unresolvable owner (superuser-only) would
 /// silently lock everyone else out of data they could reach a moment earlier.
 ///
+/// Each name is held exclusive for the rest of the transaction (see [`rbac::claim_role_names`]), so
+/// a membership another transaction is adding on either side of a dropped role is refused rather
+/// than left behind.
+///
 /// # Errors
 /// [`Error::Unsupported`] when a named role does not exist (without `IF EXISTS`) or still owns
-/// objects.
+/// objects; `40001` while another transaction holds one of the names.
 pub(super) fn run_drop_role(
     plan: &DropRolePlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    rbac::claim_role_names(
+        engine,
+        txn,
+        plan.names.iter().map(String::as_str),
+        RowLockMode::Exclusive,
+    )?;
     for name in &plan.names {
         if rbac::lookup_role(engine, txn, name)?.is_none() {
             if plan.if_exists {

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use nusadb_btree::BtreeEngine;
-use nusadb_core::StorageEngine;
+use nusadb_core::{IsolationLevel, StorageEngine};
 use nusadb_wire::{
     BackendMessage, ClusterError, Connection, DatabaseCluster, FrontendMessage, PROTOCOL_VERSION,
     Requester, ServerConfig, serve_cluster_with_shutdown,
@@ -1208,6 +1208,200 @@ async fn role_statements_in_a_block_act_on_the_roles_as_last_committed() {
     ] {
         assert_eq!(scalar(&mut root, sql).await, want, "{sql}");
     }
+    server.abort();
+}
+
+/// Memberships naming a role or a member that the role catalog does not hold.
+const DANGLING_MEMBERSHIPS: &str = "SELECT count(*) FROM nusadb_role_members WHERE role NOT IN \
+                                    (SELECT name FROM nusadb_roles) OR member NOT IN (SELECT name \
+                                    FROM nusadb_roles)";
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "every way to add a membership raced with a drop of either side, in both orders, at \
+              each isolation level"
+)]
+async fn a_membership_never_outlives_a_role_dropped_while_it_is_added() {
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    // The role statements create `dba` and `fl` fresh each round; the membership statement and
+    // the drop it races.
+    let races = [
+        ("GRANT dba TO cr", "DROP ROLE dba"),
+        ("GRANT dba TO cr WITH ADMIN OPTION", "DROP ROLE dba"),
+        ("CREATE ROLE h IN ROLE dba", "DROP ROLE dba"),
+        ("GRANT s4 TO fl", "DROP ROLE fl"),
+    ];
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+        let server = tokio::spawn(serve_cluster_with_shutdown(
+            listener,
+            Arc::clone(&cluster),
+            ServerConfig::default(),
+            std::future::pending::<()>(),
+        ));
+        let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        for sql in [
+            "CREATE ROLE cr LOGIN CREATEROLE",
+            "CREATE ROLE zed LOGIN CREATEDB",
+            "CREATE ROLE s4",
+        ] {
+            assert!(
+                matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                "{sql}"
+            );
+        }
+        let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+        assert_eq!(
+            run(&mut zed, "CREATE DATABASE zdb").await,
+            done("CREATE DATABASE")
+        );
+        let mut a = connect_as(addr, "nusadb", "cr").await.unwrap();
+        let mut b = connect_as(addr, "nusadb", "cr").await.unwrap();
+        for (add, drop) in races {
+            // Which statement runs first, and whether the block that goes on commits before or
+            // after the refused one ends.
+            for (drop_first, survivor_ends_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let context = format!("{level}: {add} / {drop}, drop first {drop_first}");
+                for sql in ["CREATE ROLE dba", "CREATE ROLE fl LOGIN"] {
+                    assert_eq!(run(&mut a, sql).await, done("CREATE ROLE"), "{context}");
+                }
+                begin_reading(&mut a, level).await;
+                begin_reading(&mut b, level).await;
+                let (first, second) = if drop_first { (drop, add) } else { (add, drop) };
+                let first_done = run(&mut a, first).await;
+                assert!(matches!(first_done, Outcome::Done(_)), "{context}");
+                assert_eq!(run(&mut b, second).await, err("40001"), "{context}");
+                if survivor_ends_first {
+                    assert_eq!(run(&mut a, "COMMIT").await, done("COMMIT"), "{context}");
+                    assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"), "{context}");
+                } else {
+                    assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"), "{context}");
+                    assert_eq!(run(&mut a, "COMMIT").await, done("COMMIT"), "{context}");
+                }
+                assert_eq!(
+                    scalar(&mut root, DANGLING_MEMBERSHIPS).await,
+                    "0",
+                    "{context}"
+                );
+                // A role made later under a dropped name is a new role with no members.
+                for sql in [
+                    "CREATE ROLE IF NOT EXISTS dba SUPERUSER",
+                    "CREATE ROLE IF NOT EXISTS fl LOGIN",
+                ] {
+                    assert!(
+                        matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                        "{context}: {sql}"
+                    );
+                }
+                if drop_first {
+                    assert_eq!(
+                        scalar(
+                            &mut root,
+                            "SELECT count(*) FROM nusadb_role_members WHERE role = 'dba' OR \
+                             member IN ('fl', 'h')"
+                        )
+                        .await,
+                        "0",
+                        "{context}"
+                    );
+                    for sql in ["SET ROLE dba", "DROP DATABASE zdb", "CHECKPOINT"] {
+                        assert_eq!(run(&mut a, sql).await, err("42501"), "{context}: {sql}");
+                    }
+                }
+                for sql in ["DROP ROLE IF EXISTS h", "DROP ROLE dba", "DROP ROLE fl"] {
+                    assert!(
+                        matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                        "{context}: {sql}"
+                    );
+                }
+            }
+        }
+        // A membership statement whose block began before the drop committed finds the role
+        // gone, and a role named in IN ROLE must exist.
+        assert_eq!(run(&mut a, "CREATE ROLE dba").await, done("CREATE ROLE"));
+        begin_reading(&mut b, level).await;
+        assert_eq!(run(&mut a, "DROP ROLE dba").await, done("DROP ROLE"));
+        assert_eq!(
+            run(&mut b, "GRANT dba TO cr").await,
+            err("42704"),
+            "{level}"
+        );
+        assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"));
+        assert_eq!(
+            run(&mut a, "CREATE ROLE h IN ROLE ghost").await,
+            err("42704"),
+            "{level}"
+        );
+        assert_eq!(
+            scalar(&mut root, DANGLING_MEMBERSHIPS).await,
+            "0",
+            "{level}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_new_role_takes_no_membership_left_under_its_name() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE cr LOGIN CREATEROLE",
+        "CREATE ROLE s4 SUPERUSER",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    // Rows naming roles that do not exist, as an earlier release could leave them.
+    let engine = cluster.open("nusadb").unwrap().unwrap();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for (role, member) in [("dba", "cr"), ("s4", "fl"), ("dba", "other")] {
+        nusadb_sql::rbac::insert_membership(&*engine, txn, role, member, false).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    assert_eq!(scalar(&mut root, DANGLING_MEMBERSHIPS).await, "3");
+
+    for sql in ["CREATE ROLE dba SUPERUSER", "CREATE ROLE fl LOGIN"] {
+        assert_eq!(
+            run(&mut root, sql).await,
+            Outcome::Done("CREATE ROLE".to_owned()),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT count(*) FROM nusadb_role_members WHERE role = 'dba' OR member = 'fl'"
+        )
+        .await,
+        "0"
+    );
+    let mut cr = connect_as(addr, "nusadb", "cr").await.unwrap();
+    assert_eq!(
+        run(&mut cr, "SET ROLE dba").await,
+        Outcome::Error("42501".to_owned())
+    );
+    let mut fl = connect_as(addr, "nusadb", "fl").await.unwrap();
+    assert_eq!(
+        run(&mut fl, "SET ROLE s4").await,
+        Outcome::Error("42501".to_owned())
+    );
     server.abort();
 }
 

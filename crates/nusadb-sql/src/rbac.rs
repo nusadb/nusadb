@@ -2786,6 +2786,45 @@ pub fn forget_grants_left_under(
     delete_grants_matching(engine, txn, kind, Some(object), |o| o == object)
 }
 
+/// The key-lock namespace in which the statements that create, drop or add a membership to one
+/// role name meet. No table is ever given this id, so these locks share nothing with a real table's.
+const ROLE_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 106);
+
+/// Hold each of the role names `names` for `txn` until it ends, shared or exclusive.
+///
+/// A statement that adds a membership holds the names of both its sides shared, so such statements
+/// run side by side, and one that creates or drops a role holds its name exclusive. Another
+/// transaction that drops one of the roles a membership names, or adds a membership naming a role
+/// being dropped, is then refused (`40001`, the engine does not wait), so no membership outlives a
+/// role dropped while it was being granted, and none is left for a later role of that name to take.
+///
+/// # Errors
+/// `40001` while another transaction holds one of the names in a conflicting mode; propagates
+/// storage errors.
+pub fn claim_role_names<'a>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: impl IntoIterator<Item = &'a str>,
+    mode: nusadb_core::engine::RowLockMode,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    for name in names {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        engine.lock_key(txn, ROLE_LOCK_SPACE, hasher.finish(), mode)?;
+    }
+    Ok(())
+}
+
+/// Whether a role named `name` exists as last committed (or written by `txn`): the bootstrap
+/// superuser always does, any other name when the role catalog holds it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn role_exists(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<bool, Error> {
+    Ok(name == crate::BOOTSTRAP_SUPERUSER || lookup_role(engine, txn, name)?.is_some())
+}
+
 /// The key-lock namespace in which the statements changing one object's grants meet. No table is
 /// ever given this id (ids are allocated upward from 1), so these locks share nothing with a real
 /// table's.
