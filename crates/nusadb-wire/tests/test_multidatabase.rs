@@ -1343,6 +1343,27 @@ async fn a_membership_never_outlives_a_role_dropped_while_it_is_added() {
             "0",
             "{level}"
         );
+        // Two blocks creating the same role: the second is refused, so it is created once.
+        begin_reading(&mut a, level).await;
+        begin_reading(&mut b, level).await;
+        assert_eq!(run(&mut a, "CREATE ROLE twin").await, done("CREATE ROLE"));
+        assert_eq!(
+            run(&mut b, "CREATE ROLE twin").await,
+            err("40001"),
+            "{level}"
+        );
+        assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"));
+        assert_eq!(run(&mut a, "COMMIT").await, done("COMMIT"));
+        assert_eq!(
+            scalar(
+                &mut root,
+                "SELECT count(*) FROM nusadb_roles WHERE name = 'twin'"
+            )
+            .await,
+            "1",
+            "{level}"
+        );
+        assert_eq!(run(&mut root, "DROP ROLE twin").await, done("DROP ROLE"));
         server.abort();
     }
 }
