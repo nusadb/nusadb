@@ -1145,13 +1145,35 @@ Scripts and tools that create or drop databases as a role that is not a superuse
 role to hold `CREATEDB` (`CREATE ROLE app LOGIN CREATEDB`, or `ALTER ROLE app CREATEDB`) and, to
 drop or alter a database, to own it; until then they are refused with `42501`. The same holds for
 first-start scripts in `/docker-entrypoint-initdb.d`, which run as `NUSADB_USER`: a container whose
-`NUSADB_USER` has no role stops at a script that creates a database, so provision it with
-`NUSADB_USER=nusadb-root` and create the application's role in the script. `CHECKPOINT` is
-refused to a role that is not a superuser. A backup taken by `--backup-dir` and a copy made by
+`NUSADB_USER` has no role stops at a script that creates a database or runs `CHECKPOINT`, so
+provision it with `NUSADB_USER=nusadb-root` and create the application's role in the script.
+`CHECKPOINT` is refused to a role that is not a superuser. A backup taken by `--backup-dir` and a copy made by
 `--encrypt-from` keep each database's owner. A data directory written by this release opens with
 the release before it, which ignores the `owner` files; a database dropped there loses its file
 with its directory, and one created there has none, so back on this release it has no owner until
 a superuser gives it one.
+
+**Superuser memberships.** Only a superuser may now grant, revoke, alter or drop a superuser role,
+the bootstrap superuser `nusadb-root` included, or a role that belongs to one. A membership in such
+a role that a non-superuser granted under an earlier release stays, with what it gives its member.
+Roles are kept per database, so connect to each database in turn as a superuser, list every
+membership through which a role reaches a superuser role, and revoke the ones that are not meant:
+
+```sql
+WITH RECURSIVE reach(name) AS (
+    SELECT name FROM nusadb_roles WHERE superuser
+    UNION
+    SELECT m.member FROM nusadb_role_members m JOIN reach r ON m.role = r.name
+)
+SELECT role, member, admin FROM nusadb_role_members
+WHERE role IN (SELECT name FROM reach)
+ORDER BY role, member;
+
+REVOKE "nusadb-root" FROM app;   -- for each row that should not be there
+```
+
+A role that owns a database can no longer be dropped (`2BP01`); give the database to another role
+with `ALTER DATABASE ... OWNER TO` first.
 
 **Object owners from earlier releases.** Releases before owner records for views, materialized
 views, sequences, functions, procedures, types and domains created those objects without an owner;

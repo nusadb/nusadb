@@ -1592,7 +1592,7 @@ connected to. There, the role the session acts as counts with its own `SUPERUSER
 attributes; a membership in a role that holds them does not lend them. A database is owned by the
 role it records, matched against the name the session logged in as: a member of that role does not
 own it, nor does a session that changed role with `SET ROLE`. An owner may connect to any database
-to drop its own.
+to drop its own. A role that owns a database cannot be dropped while it does (`2BP01`).
 
 `CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` run outside a transaction
 block only (`25001`). A database cannot be dropped while the session is connected to it or another
@@ -3728,6 +3728,15 @@ arbiter, and on those its `DO UPDATE` reads (`excluded.col` included), and `DO U
 every column of `t`, and needs `SELECT` on each of them wherever a statement reads it. The columns a
 row-level security policy reads need no `SELECT`. The bootstrap superuser `nusadb-root` bypasses
 every check.
+
+A superuser, a role with `CREATEROLE`, or a member holding the `ADMIN OPTION` on a role may grant
+it, revoke it, alter it or drop it. A superuser role, `nusadb-root` included, and every role that
+belongs to one, directly or through other roles, are left to superusers: anyone else is refused
+with `42501`, whether the statement is `GRANT`, `REVOKE`, `CREATE ROLE ... IN ROLE`, `ALTER ROLE` or
+`DROP ROLE`. Only a superuser creates a superuser role or changes the `SUPERUSER` attribute. A role
+that owns a database cannot be dropped (`2BP01`, naming the database) until a superuser gives the
+database to another role with `ALTER DATABASE ... OWNER TO`; `REASSIGN OWNED` and `DROP OWNED` are
+not supported.
 
 Privileges, column grants, owners and role memberships are read as last committed whatever the
 transaction's isolation level: a grant, a revoke or an owner change another session commits applies
