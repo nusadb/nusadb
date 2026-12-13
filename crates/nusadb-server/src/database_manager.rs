@@ -1363,13 +1363,10 @@ const OWNER_FILE: &str = "owner";
 /// [`OWNER_FILE`] while it is being written.
 const OWNER_FILE_TMP: &str = "owner.tmp";
 
-/// The longest owner name read back: longer than any role name, so a file holding more was not
-/// written by this server.
-const MAX_OWNER_LEN: usize = 256;
-
 /// The owner recorded in database directory `dir` (of database `name`), or `None` when there is
-/// none. A file that cannot be read or does not hold a name is logged and read as no owner, which
-/// leaves the database to superusers.
+/// none. The name is everything before the file's last line break, so a role name holding any
+/// character, a line break included, reads back as written. A file that cannot be read or does
+/// not hold a name is logged and read as no owner, which leaves the database to superusers.
 fn read_owner(dir: &Path, name: &str) -> Option<String> {
     let path = dir.join(OWNER_FILE);
     let text = match std::fs::read(&path) {
@@ -1383,7 +1380,7 @@ fn read_owner(dir: &Path, name: &str) -> Option<String> {
     let owner = String::from_utf8(text)
         .ok()
         .and_then(|t| t.strip_suffix('\n').map(ToOwned::to_owned))
-        .filter(|o| !o.is_empty() && o.len() <= MAX_OWNER_LEN && !o.chars().any(char::is_control));
+        .filter(|o| !o.is_empty());
     if owner.is_none() {
         tracing::warn!(
             database = name,
@@ -4182,6 +4179,34 @@ mod tests {
             m.list_owners(),
             vec![("nusadb".to_owned(), Some(ROOT.to_owned()))]
         );
+    }
+
+    #[test]
+    fn an_owner_name_with_any_character_is_kept_across_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager(tmp.path());
+        let long = "r".repeat(1000);
+        let names = [
+            "tab\tname",
+            "line\nbreak",
+            "ends with a break\n",
+            "bell\u{7}",
+            " ",
+            long.as_str(),
+        ];
+        for (i, owner) in names.iter().enumerate() {
+            m.create(&format!("d{i}"), false, owner).unwrap();
+        }
+        drop(m);
+        let m = manager(tmp.path());
+        for (i, owner) in names.iter().enumerate() {
+            let db = format!("d{i}");
+            assert_eq!(m.owner(&db).unwrap().as_deref(), Some(*owner));
+            assert_eq!(
+                m.drop_database(&db, false, "nusadb", &session(owner, false, false)),
+                Ok(true)
+            );
+        }
     }
 
     #[test]
