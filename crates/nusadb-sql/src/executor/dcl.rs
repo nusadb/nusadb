@@ -669,8 +669,8 @@ pub(super) fn run_alter_role(
 
 /// `SET ROLE` / `RESET ROLE`.
 ///
-/// The membership check is made here, against this transaction's snapshot, and not merely in the
-/// analyzer: a cached plan must not be able to carry an authorization decision made when the
+/// The membership check is made here, against the memberships as last committed, and not merely in
+/// the analyzer: a cached plan must not be able to carry an authorization decision made when the
 /// session's memberships were different.
 ///
 /// # Errors

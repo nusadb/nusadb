@@ -326,9 +326,13 @@ fn ensure_owner_catalog(
 
 /// Every role in the catalog.
 ///
+/// Read as last committed (plus `txn`'s own writes) whatever `txn`'s snapshot: a role's attributes
+/// decide what a session may do, so a transaction never decides with an older copy of them.
+///
 /// # Errors
 /// Propagates storage errors. A row that does not decode to the expected shape is skipped.
 pub fn all_roles(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<RoleRecord>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
     let Some(cat) = engine.lookup_table_as_of(txn, ROLE_CATALOG)? else {
         return Ok(Vec::new());
     };
@@ -398,11 +402,13 @@ pub fn update_role(engine: &dyn StorageEngine, txn: TxnId, role: &RoleRecord) ->
     insert_role(engine, txn, role)
 }
 
-/// Remove a role's catalog row, reporting whether one was present.
+/// Remove a role's catalog row, reporting whether one was present. The row is found as last
+/// committed, as [`all_roles`] reads it.
 ///
 /// # Errors
 /// Propagates storage errors.
 pub fn delete_role_row(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<bool, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
     let Some(cat) = engine.lookup_table_as_of(txn, ROLE_CATALOG)? else {
         return Ok(false);
     };
@@ -436,12 +442,16 @@ pub struct MembershipRecord {
 
 /// Every membership edge.
 ///
+/// Read as last committed (plus `txn`'s own writes) whatever `txn`'s snapshot, for the same reason
+/// as [`all_roles`].
+///
 /// # Errors
 /// Propagates storage errors.
 pub fn all_memberships(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<MembershipRecord>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
     let Some(cat) = engine.lookup_table_as_of(txn, ROLE_MEMBER_CATALOG)? else {
         return Ok(Vec::new());
     };
@@ -489,7 +499,8 @@ pub fn insert_membership(
     Ok(())
 }
 
-/// Remove a membership edge, reporting whether one was present.
+/// Remove a membership edge, reporting whether one was present. The edge is found as last
+/// committed, as [`all_memberships`] reads it.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -499,6 +510,7 @@ pub fn delete_membership(
     role: &str,
     member: &str,
 ) -> Result<bool, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
     let Some(cat) = engine.lookup_table_as_of(txn, ROLE_MEMBER_CATALOG)? else {
         return Ok(false);
     };
@@ -522,6 +534,8 @@ pub fn delete_membership(
 /// Remove every membership edge mentioning `name`, on either side — used when a role is dropped so
 /// no edge is left pointing at a role that no longer exists.
 ///
+/// The edges are found as last committed, as [`all_memberships`] reads them.
+///
 /// # Errors
 /// Propagates storage errors.
 pub fn delete_memberships_of(
@@ -529,6 +543,7 @@ pub fn delete_memberships_of(
     txn: TxnId,
     name: &str,
 ) -> Result<(), Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
     let Some(cat) = engine.lookup_table_as_of(txn, ROLE_MEMBER_CATALOG)? else {
         return Ok(());
     };

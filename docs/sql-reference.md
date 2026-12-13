@@ -3738,10 +3738,14 @@ that owns a database cannot be dropped (`2BP01`, naming the database) until a su
 database to another role with `ALTER DATABASE ... OWNER TO`; `REASSIGN OWNED` and `DROP OWNED` are
 not supported.
 
-Privileges, column grants, owners and role memberships are read as last committed whatever the
-transaction's isolation level: a grant, a revoke or an owner change another session commits applies
-to the next statement of a `REPEATABLE READ` or `SERIALIZABLE` transaction as well. Row-level
-security policies are read with the statement's snapshot.
+Privileges, column grants, owners, roles, role attributes and role memberships are read as last
+committed whatever the transaction's isolation level: a grant, a revoke, an owner change or an
+`ALTER ROLE` another session commits applies to the next statement of a `REPEATABLE READ` or
+`SERIALIZABLE` transaction as well, also inside a savepoint and for a statement prepared before.
+The `nusadb_roles` and `nusadb_role_members` catalogs read in a query keep the statement's
+snapshot. A session that switched into a role with `SET ROLE` keeps acting as that role after its
+membership is revoked, until `RESET ROLE` or the end of the session; a change to that role's own
+attributes applies at once. Row-level security policies are read with the statement's snapshot.
 
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`

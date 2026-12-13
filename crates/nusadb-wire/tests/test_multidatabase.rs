@@ -201,6 +201,40 @@ async fn run(client: &mut Connection<TcpStream>, sql: &str) -> Outcome {
         )
         .await
         .unwrap();
+    read_outcome(client).await
+}
+
+/// Run `sql` over the extended protocol (parse, bind, execute, sync) and distil its outcome as
+/// [`run`] does.
+async fn run_extended(client: &mut Connection<TcpStream>, sql: &str) -> Outcome {
+    for message in [
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: Vec::new(),
+        },
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: Vec::new(),
+            result_formats: Vec::new(),
+        },
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+        FrontendMessage::Sync,
+    ] {
+        client
+            .write_frame(&message.encode().unwrap())
+            .await
+            .unwrap();
+    }
+    read_outcome(client).await
+}
+
+/// Read the replies up to `ReadyForQuery`: the rows, command tag or error they carry.
+async fn read_outcome(client: &mut Connection<TcpStream>) -> Outcome {
     let mut rows = 0;
     let mut tag = None;
     let mut err = None;
@@ -878,6 +912,193 @@ async fn only_a_superuser_hands_out_a_superuser_role() {
     assert_eq!(run(&mut held, "DROP DATABASE zdb").await, err("42501"));
 
     server.abort();
+}
+
+/// Open a block at `level` and read, so that the block holds a snapshot from now on.
+async fn begin_reading(client: &mut Connection<TcpStream>, level: &str) {
+    assert_eq!(
+        run(client, &format!("BEGIN ISOLATION LEVEL {level}")).await,
+        Outcome::Done("BEGIN".to_owned())
+    );
+    assert!(matches!(
+        run(client, "SELECT count(*) FROM nusadb_databases").await,
+        Outcome::Rows(_)
+    ));
+}
+
+/// Each of `sqls` is refused with 42501 inside the open block, each under its own savepoint so the
+/// block goes on.
+async fn refused_in_block(client: &mut Connection<TcpStream>, sqls: &[&str], level: &str) {
+    for sql in sqls {
+        assert!(matches!(run(client, "SAVEPOINT s").await, Outcome::Done(_)));
+        assert_eq!(
+            run(client, sql).await,
+            Outcome::Error("42501".to_owned()),
+            "{level}: {sql}"
+        );
+        assert!(matches!(
+            run(client, "ROLLBACK TO SAVEPOINT s").await,
+            Outcome::Done(_)
+        ));
+    }
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "each promotion and demotion walked through at each isolation level in order"
+)]
+async fn role_checks_see_the_roles_as_last_committed_at_every_isolation_level() {
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+        let server = tokio::spawn(serve_cluster_with_shutdown(
+            listener,
+            Arc::clone(&cluster),
+            ServerConfig::default(),
+            std::future::pending::<()>(),
+        ));
+        let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        for sql in [
+            "CREATE ROLE cr LOGIN CREATEROLE",
+            "CREATE ROLE zed LOGIN CREATEDB",
+            "CREATE ROLE boss SUPERUSER",
+            "CREATE ROLE plain LOGIN",
+            "CREATE ROLE p1",
+            "CREATE ROLE p2",
+            "CREATE ROLE p3",
+            "CREATE ROLE p4",
+            "GRANT p4 TO plain",
+            "CREATE ROLE xs SUPERUSER",
+            "CREATE ROLE xc CREATEROLE",
+            "CREATE ROLE xd CREATEDB",
+            "CREATE ROLE dm LOGIN",
+            "GRANT xs TO dm",
+            "GRANT xc TO dm",
+            "GRANT xd TO dm",
+            "CREATE ROLE ys SUPERUSER",
+            "CREATE ROLE di LOGIN",
+            "GRANT ys TO di",
+        ] {
+            assert!(
+                matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                "{sql}"
+            );
+        }
+        let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+        assert_eq!(
+            run(&mut zed, "CREATE DATABASE zdb").await,
+            done("CREATE DATABASE")
+        );
+
+        // Roles a superuser turns into superuser roles while a CREATEROLE role's block is open are
+        // superuser roles to that block at once.
+        let mut cr = connect_as(addr, "nusadb", "cr").await.unwrap();
+        begin_reading(&mut cr, level).await;
+        for sql in [
+            "ALTER ROLE p1 SUPERUSER",
+            "GRANT boss TO p2",
+            "GRANT \"nusadb-root\" TO p3",
+            "GRANT boss TO p4",
+        ] {
+            assert!(
+                matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                "{sql}"
+            );
+        }
+        refused_in_block(
+            &mut cr,
+            &[
+                "GRANT p1 TO cr",
+                "GRANT p2 TO cr",
+                "GRANT p3 TO cr",
+                "CREATE ROLE h1 IN ROLE p1",
+                "REVOKE p4 FROM plain",
+                "ALTER ROLE p2 CREATEDB",
+                "DROP ROLE p3",
+            ],
+            level,
+        )
+        .await;
+        assert_eq!(
+            run_extended(&mut cr, "GRANT p1 TO cr").await,
+            err("42501"),
+            "{level}"
+        );
+        assert_eq!(run(&mut cr, "ROLLBACK").await, done("ROLLBACK"));
+        for sql in [
+            "SET ROLE p1",
+            "SET ROLE boss",
+            "SET ROLE \"nusadb-root\"",
+            "DROP DATABASE zdb",
+        ] {
+            assert_eq!(run(&mut cr, sql).await, err("42501"), "{level}: {sql}");
+        }
+
+        // A role a superuser demotes while a block acting as it is open loses the attribute in
+        // that block at once, and so does a member whose membership is revoked.
+        let mut dm = connect_as(addr, "nusadb", "dm").await.unwrap();
+        for (role, demote, sqls) in [
+            (
+                "xs",
+                "ALTER ROLE xs NOSUPERUSER",
+                &[
+                    "CREATE ROLE s1 SUPERUSER",
+                    "GRANT boss TO plain",
+                    "CHECKPOINT",
+                ][..],
+            ),
+            ("xc", "ALTER ROLE xc NOCREATEROLE", &["CREATE ROLE h2"][..]),
+            ("xd", "ALTER ROLE xd NOCREATEDB", &["CREATE SCHEMA sx"][..]),
+        ] {
+            assert_eq!(run(&mut dm, &format!("SET ROLE {role}")).await, done("SET"));
+            begin_reading(&mut dm, level).await;
+            assert!(matches!(run(&mut root, demote).await, Outcome::Done(_)));
+            refused_in_block(&mut dm, sqls, level).await;
+            assert_eq!(run(&mut dm, "ROLLBACK").await, done("ROLLBACK"));
+        }
+        assert_eq!(run(&mut dm, "SET ROLE xs").await, done("SET"));
+        for sql in ["DROP DATABASE zdb", "CHECKPOINT"] {
+            assert_eq!(run(&mut dm, sql).await, err("42501"), "{level}: {sql}");
+        }
+        assert_eq!(run(&mut dm, "SET ROLE xd").await, done("SET"));
+        assert_eq!(
+            run(&mut dm, "CREATE DATABASE zdb2").await,
+            err("42501"),
+            "{level}"
+        );
+        let mut di = connect_as(addr, "nusadb", "di").await.unwrap();
+        begin_reading(&mut di, level).await;
+        assert_eq!(run(&mut root, "REVOKE ys FROM di").await, done("REVOKE"));
+        refused_in_block(
+            &mut di,
+            &["CREATE ROLE s2 SUPERUSER", "GRANT boss TO plain"],
+            level,
+        )
+        .await;
+        assert_eq!(run(&mut di, "ROLLBACK").await, done("ROLLBACK"));
+
+        assert_eq!(
+            scalar(
+                &mut root,
+                "SELECT count(*) FROM nusadb_role_members WHERE member IN ('cr', 'plain', 'h1')"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            scalar(
+                &mut root,
+                "SELECT count(*) FROM nusadb_databases WHERE name = 'zdb'"
+            )
+            .await,
+            "1"
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]
