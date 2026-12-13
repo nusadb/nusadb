@@ -3251,18 +3251,27 @@ pub fn database_attributes(
     txn: TxnId,
     role: &str,
 ) -> Result<(bool, bool), Error> {
-    if role == crate::BOOTSTRAP_SUPERUSER {
-        return Ok((true, true));
-    }
-    Ok(lookup_role(engine, txn, role)?.map_or((false, false), |r| {
-        (r.superuser, r.superuser || r.create_db)
-    }))
+    let roles = all_roles(engine, txn)?;
+    let superuser = is_superuser_role(&roles, role);
+    Ok((
+        superuser,
+        superuser || roles.iter().any(|r| r.name == role && r.create_db),
+    ))
+}
+
+/// Whether `role` is a superuser role: the bootstrap superuser, which has no role row, or a role
+/// with the `SUPERUSER` attribute. Every question of whether a named role is a superuser asks this,
+/// so a check by name and a check of the role catalog cannot disagree.
+fn is_superuser_role(roles: &[RoleRecord], role: &str) -> bool {
+    role == crate::BOOTSTRAP_SUPERUSER || roles.iter().any(|r| r.name == role && r.superuser)
 }
 
 /// Whether `user` may administer `role` — grant membership in it, or drop it.
 ///
 /// True for a superuser, for a role with the `CREATEROLE` attribute, and for a member holding the
-/// admin option on that membership.
+/// admin option on that membership. Only a superuser may administer a role from which a member
+/// can reach a superuser role, that is the bootstrap superuser or a role with the `SUPERUSER`
+/// attribute: the role itself, or any role it may `SET ROLE` into.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -3277,11 +3286,16 @@ pub fn may_administer_role(
         return Ok(true);
     }
     let roles = all_roles(engine, txn)?;
+    let memberships = all_memberships(engine, txn)?;
     // Granting membership in a SUPERUSER role hands out superuser, exactly what minting one is
     // (`analyze_create_role` already blocks that for a non-superuser). Membership is the second
-    // door to the same place, so a non-superuser may never administer a superuser role — even
-    // holding CREATEROLE or ADMIN on it.
-    if roles.iter().any(|r| r.name == role && r.superuser) {
+    // door to the same place, so a non-superuser may never administer a superuser role, even
+    // holding CREATEROLE or ADMIN on it. A member of `role` may also switch into every role `role`
+    // belongs to, so a role that belongs to a superuser role is one too for this purpose.
+    if membership_closure_from(&memberships, role)
+        .iter()
+        .any(|reached| is_superuser_role(&roles, reached))
+    {
         return Ok(false);
     }
     if roles
@@ -3290,8 +3304,8 @@ pub fn may_administer_role(
     {
         return Ok(true);
     }
-    Ok(all_memberships(engine, txn)?
-        .into_iter()
+    Ok(memberships
+        .iter()
         .any(|e| e.role == role && e.admin && effective.contains(&e.member)))
 }
 

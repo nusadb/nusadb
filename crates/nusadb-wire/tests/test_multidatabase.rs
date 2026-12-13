@@ -742,6 +742,129 @@ async fn database_statements_need_the_owner_or_the_attribute_they_name() {
     server.abort();
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cluster walked through each way to reach a superuser role in order"
+)]
+async fn only_a_superuser_hands_out_a_superuser_role() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE cr LOGIN CREATEROLE",
+        "CREATE ROLE zed LOGIN CREATEDB",
+        "CREATE ROLE boss SUPERUSER",
+        "CREATE ROLE viaroot",
+        "GRANT \"nusadb-root\" TO viaroot",
+        "CREATE ROLE viaboss",
+        "GRANT boss TO viaboss",
+        "CREATE ROLE held LOGIN",
+        "GRANT \"nusadb-root\" TO held",
+        "CREATE ROLE ordinary",
+        "CREATE ROLE plain LOGIN",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(
+        run(&mut zed, "CREATE DATABASE zdb").await,
+        done("CREATE DATABASE")
+    );
+
+    // A CREATEROLE role administers ordinary roles, but neither grants, revokes nor otherwise
+    // administers the bootstrap superuser, a SUPERUSER role, or a role that belongs to either, and
+    // does not become a superuser by any other road.
+    let mut cr = connect_as(addr, "nusadb", "cr").await.unwrap();
+    for sql in [
+        "GRANT \"nusadb-root\" TO cr",
+        "GRANT \"nusadb-root\" TO cr WITH ADMIN OPTION",
+        "GRANT \"nusadb-root\" TO ordinary",
+        "CREATE ROLE h1 IN ROLE \"nusadb-root\"",
+        "CREATE ROLE h2 IN GROUP \"nusadb-root\"",
+        "GRANT boss TO cr",
+        "GRANT viaroot TO cr",
+        "GRANT viaboss TO cr",
+        "CREATE ROLE h3 IN ROLE viaroot",
+        "CREATE ROLE h4 IN ROLE viaboss",
+        "REVOKE \"nusadb-root\" FROM held",
+        "REVOKE viaroot FROM cr",
+        "ALTER ROLE viaroot NOLOGIN",
+        "ALTER ROLE viaboss NOLOGIN",
+        "ALTER ROLE boss NOLOGIN",
+        "DROP ROLE viaroot",
+        "ALTER ROLE cr SUPERUSER",
+        "CREATE ROLE s1 SUPERUSER",
+        "SET ROLE \"nusadb-root\"",
+        "SET ROLE boss",
+        "DROP DATABASE zdb",
+        "ALTER DATABASE zdb OWNER TO cr",
+    ] {
+        assert_eq!(run(&mut cr, sql).await, err("42501"), "{sql}");
+    }
+    for sql in [
+        "CREATE ROLE \"NUSADB-ROOT\"",
+        "ALTER ROLE \"nusadb-root\" NOSUPERUSER",
+        "DROP ROLE \"nusadb-root\"",
+        "SET SESSION AUTHORIZATION \"nusadb-root\"",
+    ] {
+        assert!(
+            matches!(run(&mut cr, sql).await, Outcome::Error(_)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "GRANT ordinary TO cr",
+        "REVOKE ordinary FROM cr",
+        "CREATE ROLE h5 IN ROLE ordinary",
+    ] {
+        assert!(matches!(run(&mut cr, sql).await, Outcome::Done(_)), "{sql}");
+    }
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT count(*) FROM nusadb_role_members WHERE role IN ('nusadb-root', 'boss', \
+             'viaroot', 'viaboss') AND member NOT IN ('viaroot', 'viaboss', 'held')"
+        )
+        .await,
+        "0"
+    );
+
+    // A membership in the bootstrap superuser lends nothing until the member switches to it, and
+    // the member may not pass it on; once a superuser revokes it, the switch is refused too.
+    let mut held = connect_as(addr, "nusadb", "held").await.unwrap();
+    assert_eq!(run(&mut held, "DROP DATABASE zdb").await, err("42501"));
+    assert_eq!(
+        run(&mut held, "GRANT \"nusadb-root\" TO plain").await,
+        err("42501")
+    );
+    assert_eq!(
+        run(&mut root, "REVOKE \"nusadb-root\" FROM held").await,
+        done("REVOKE")
+    );
+    let mut held = connect_as(addr, "nusadb", "held").await.unwrap();
+    assert_eq!(
+        run(&mut held, "SET ROLE \"nusadb-root\"").await,
+        err("42501")
+    );
+    assert_eq!(run(&mut held, "DROP DATABASE zdb").await, err("42501"));
+
+    server.abort();
+}
+
 // --- LISTEN / NOTIFY async pub/sub --------------------------
 
 /// Read the next backend frame, expecting an asynchronous `NotificationResponse`. Returns

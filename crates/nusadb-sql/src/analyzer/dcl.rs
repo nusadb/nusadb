@@ -651,6 +651,19 @@ fn require_known_grantees(catalog: &dyn Catalog, grantees: &[Grantee]) -> Result
     Ok(())
 }
 
+/// The refusal for a session that may not administer `role` although it holds `CREATEROLE`: then
+/// `role` is a superuser role or belongs to one, which only a superuser may administer (see
+/// [`rbac::may_administer_role`](crate::rbac::may_administer_role)). `Ok` when the session lacks
+/// `CREATEROLE`, so the caller's own refusal applies.
+fn superuser_role_refusal(catalog: &dyn Catalog, action: &str, role: &str) -> Result<(), Error> {
+    if catalog.may_create_role()? {
+        return Err(Error::PermissionDenied(format!(
+            "only a superuser may {action} role `{role}`: it is a superuser role or belongs to one"
+        )));
+    }
+    Ok(())
+}
+
 /// Analyze `GRANT role TO member`.
 ///
 /// # Errors
@@ -669,6 +682,7 @@ pub(super) fn analyze_grant_role(
     }
     for role in &g.roles {
         if !catalog.may_administer_role(role)? {
+            superuser_role_refusal(catalog, "grant", role)?;
             return Err(Error::PermissionDenied(format!(
                 "cannot grant membership in role `{role}` — the session is neither a superuser, a \
                  CREATEROLE role, nor a member of it WITH ADMIN OPTION"
@@ -701,6 +715,7 @@ pub(super) fn analyze_revoke_role(
     }
     for role in &r.roles {
         if !catalog.may_administer_role(role)? {
+            superuser_role_refusal(catalog, "revoke", role)?;
             return Err(Error::PermissionDenied(format!(
                 "cannot revoke membership in role `{role}` — the session is neither a superuser, a \
                  CREATEROLE role, nor a member of it WITH ADMIN OPTION"
@@ -739,6 +754,7 @@ pub(super) fn analyze_create_role(
     }
     for role in &c.in_role {
         if !catalog.may_administer_role(role)? {
+            superuser_role_refusal(catalog, "add a member to", role)?;
             return Err(Error::PermissionDenied(format!(
                 "cannot add the new role to `{role}` — the session may not administer that role"
             )));
@@ -763,6 +779,7 @@ pub(super) fn analyze_drop_role(
     for name in &d.names {
         crate::rbac::validate_role_name(name)?;
         if !catalog.may_administer_role(name)? {
+            superuser_role_refusal(catalog, "drop", name)?;
             return Err(Error::PermissionDenied(format!(
                 "cannot drop role `{name}` — requires a superuser or a role with CREATEROLE"
             )));
@@ -792,6 +809,7 @@ pub(super) fn analyze_alter_role(
 ) -> Result<AlterRolePlan, Error> {
     crate::rbac::validate_role_name(&a.name)?;
     if !catalog.may_administer_role(&a.name)? {
+        superuser_role_refusal(catalog, "alter", &a.name)?;
         return Err(Error::PermissionDenied(format!(
             "cannot alter role `{name}` — requires a superuser or a role with CREATEROLE",
             name = a.name
