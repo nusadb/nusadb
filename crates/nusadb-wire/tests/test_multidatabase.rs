@@ -822,6 +822,23 @@ async fn only_a_superuser_hands_out_a_superuser_role() {
         "GRANT \"nusadb-root\" TO held",
         "CREATE ROLE ordinary",
         "CREATE ROLE plain LOGIN",
+        // Chains of three hops into each kind of superuser role, and NOINHERIT links into one.
+        "CREATE ROLE c3",
+        "GRANT boss TO c3",
+        "CREATE ROLE c2",
+        "GRANT c3 TO c2",
+        "CREATE ROLE c1",
+        "GRANT c2 TO c1",
+        "CREATE ROLE r3",
+        "GRANT \"nusadb-root\" TO r3",
+        "CREATE ROLE r2",
+        "GRANT r3 TO r2",
+        "CREATE ROLE r1",
+        "GRANT r2 TO r1",
+        "CREATE ROLE n2 NOINHERIT",
+        "GRANT boss TO n2",
+        "CREATE ROLE n1 NOINHERIT",
+        "GRANT n2 TO n1",
     ] {
         assert!(
             matches!(run(&mut root, sql).await, Outcome::Done(_)),
@@ -861,6 +878,17 @@ async fn only_a_superuser_hands_out_a_superuser_role() {
         "SET ROLE boss",
         "DROP DATABASE zdb",
         "ALTER DATABASE zdb OWNER TO cr",
+        // However many hops lie between, and whether or not a link inherits.
+        "GRANT c1 TO cr",
+        "GRANT r1 TO cr",
+        "GRANT n1 TO cr",
+        "GRANT n2 TO cr",
+        "CREATE ROLE h6 IN ROLE c1",
+        "CREATE ROLE h7 IN ROLE n1",
+        "REVOKE c2 FROM c1",
+        "ALTER ROLE c1 NOLOGIN",
+        "ALTER ROLE r1 NOLOGIN",
+        "DROP ROLE n1",
     ] {
         assert_eq!(run(&mut cr, sql).await, err("42501"), "{sql}");
     }
@@ -886,7 +914,8 @@ async fn only_a_superuser_hands_out_a_superuser_role() {
         scalar(
             &mut root,
             "SELECT count(*) FROM nusadb_role_members WHERE role IN ('nusadb-root', 'boss', \
-             'viaroot', 'viaboss') AND member NOT IN ('viaroot', 'viaboss', 'held')"
+             'viaroot', 'viaboss', 'c1', 'r1', 'n1', 'n2') AND member NOT IN ('viaroot', 'viaboss', \
+             'held', 'c3', 'r3', 'n2', 'n1')"
         )
         .await,
         "0"
@@ -1144,6 +1173,15 @@ async fn a_role_that_owns_a_database_is_not_dropped_while_it_does() {
     let mut plain = connect_as(addr, "nusadb", "plain").await.unwrap();
     assert_eq!(run(&mut plain, "DROP ROLE zed").await, err("42501"));
     assert_eq!(run(&mut cr, "DROP ROLE zed").await, err("2BP01"));
+    // A superuser acting as another role is answered as that role.
+    for (role, code) in [("plain", "42501"), ("cr", "2BP01")] {
+        assert_eq!(
+            run(&mut root, &format!("SET ROLE {role}")).await,
+            done("SET")
+        );
+        assert_eq!(run(&mut root, "DROP ROLE zed").await, err(code), "{role}");
+        assert_eq!(run(&mut root, "RESET ROLE").await, done("SET"));
+    }
     for sql in [
         "DROP ROLE zed",
         "DROP ROLE IF EXISTS zed",
