@@ -89,7 +89,9 @@ Authentication and authorization are two separate lists.
   `CREATE ROLE` is refused because it would never be checked. A user with no matching role reads
   nothing it was not granted, and creates in `public` only as its owner or with a grant (below).
   Renaming a role with `ALTER ROLE ... RENAME TO` does not rename its login: give the new name an
-  `--auth-user` entry and restart, or the role cannot be logged in as.
+  `--auth-user` entry and restart, or the role cannot be logged in as. A role that owns a database
+  is not renamed, and no role is renamed to the name of one, until the database has another owner
+  (`ALTER DATABASE ... OWNER TO`).
 
 ```bash
 nusadb-server --data-dir /var/lib/nusadb \

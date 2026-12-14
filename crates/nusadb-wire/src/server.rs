@@ -2481,7 +2481,7 @@ async fn run_blocking(
         nusadb_sql::notice::clear();
         let (outcome, new_state) = run_query_txn(
             engine.as_ref(),
-            cluster.as_ref(),
+            &cluster,
             &database,
             &sql,
             &params,
@@ -3469,7 +3469,7 @@ fn stream_command_tag(outcome: &StreamOutcome) -> String {
 )]
 fn run_query_streaming(
     engine: &dyn StorageEngine,
-    cluster: &dyn DatabaseCluster,
+    cluster: &Arc<dyn DatabaseCluster>,
     database: &str,
     sql: &str,
     stmt: nusadb_sql::ast::Statement,
@@ -3529,7 +3529,7 @@ fn run_query_streaming(
 )]
 fn run_statement_streaming(
     engine: &dyn StorageEngine,
-    cluster: &dyn DatabaseCluster,
+    cluster: &Arc<dyn DatabaseCluster>,
     database: &str,
     sql: &str,
     stmt: nusadb_sql::ast::Statement,
@@ -3552,7 +3552,7 @@ fn run_statement_streaming(
     // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
     // They produce a command tag (no rows), like a transaction-control statement.
     if let Some((result, state)) = intercept_database_stmt(
-        cluster,
+        cluster.as_ref(),
         engine,
         database,
         state,
@@ -3570,9 +3570,10 @@ fn run_statement_streaming(
             plan_cache,
         ));
     }
+    let _owners = database_owners_for(&stmt, cluster);
     // `SELECT ... FROM nusadb_databases` lists the cluster (cross-engine wire-layer state); rewrite
     // it to an inline VALUES relation so the executor streams it with full SQL semantics.
-    rewrite_database_catalog(&mut stmt, cluster);
+    rewrite_database_catalog(&mut stmt, cluster.as_ref());
     // Transaction-control statements produce no rows; run them through the same state machine the
     // buffered (extended-query) path uses, then report the tag. The channel sender is dropped
     // unused, so the connection side immediately sees an empty row stream.
@@ -4219,7 +4220,7 @@ where
             let _cancel_guard = nusadb_sql::cancel::scope(Arc::clone(&cancel));
             run_query_streaming(
                 engine.as_ref(),
-                cluster.as_ref(),
+                cluster,
                 database,
                 &sql,
                 stmt,
@@ -4308,7 +4309,7 @@ where
         let _cancel_guard = nusadb_sql::cancel::scope(cancel);
         match run_query_streaming(
             engine.as_ref(),
-            cluster.as_ref(),
+            &cluster,
             &database,
             &sql,
             stmt,
@@ -5284,7 +5285,7 @@ impl PendingNotifications {
 )]
 fn run_query_txn(
     engine: &dyn StorageEngine,
-    cluster: &dyn DatabaseCluster,
+    cluster: &Arc<dyn DatabaseCluster>,
     database: &str,
     sql: &str,
     params: &BoundParams,
@@ -5300,7 +5301,7 @@ fn run_query_txn(
     };
     // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
     if let Some(outcome) = intercept_database_stmt(
-        cluster,
+        cluster.as_ref(),
         engine,
         database,
         state,
@@ -5311,9 +5312,10 @@ fn run_query_txn(
     ) {
         return outcome;
     }
+    let _owners = database_owners_for(&stmt, cluster);
     // `SELECT ... FROM nusadb_databases` lists the cluster (cross-engine wire-layer state); rewrite
     // it to an inline VALUES relation so the executor serves it with full SQL semantics.
-    rewrite_database_catalog(&mut stmt, cluster);
+    rewrite_database_catalog(&mut stmt, cluster.as_ref());
     match stmt {
         Statement::BeginTransaction(ts) => begin_txn(engine, state, settings, &ts),
         Statement::Commit => commit_txn(engine, state, settings),
@@ -6211,28 +6213,37 @@ fn intercept_database_stmt(
             state,
         ));
     }
-    let requester = match database_requester(engine, state, login, settings, None) {
-        Ok((requester, _)) => requester,
-        Err(e) => return Some((Err(e), state)),
-    };
     let outcome = match stmt {
-        Statement::CreateDatabase(cd) => requester
-            .may_create()
-            .and_then(|()| {
-                cluster.create_owned(
-                    &cd.name,
-                    cd.if_not_exists,
-                    &requester.role,
-                    public_owner_of_new_database(&requester.role),
-                )
+        // The creator, which the new database records as its owner, is held while it is checked
+        // and recorded, so the role cannot be dropped or renamed in the connected database meanwhile.
+        Statement::CreateDatabase(cd) => {
+            let role = effective_user(login, settings);
+            holding_role_name(engine, &role, |txn| {
+                let (requester, _) = database_requester_in(engine, txn, login, &role, None)?;
+                requester
+                    .may_create()
+                    .and_then(|()| {
+                        cluster.create_owned(
+                            &cd.name,
+                            cd.if_not_exists,
+                            &requester.role,
+                            public_owner_of_new_database(&requester.role),
+                        )
+                    })
+                    .map_err(|e| cluster_error(&e))
             })
-            .map(|_| ExecutionResult::DatabaseCreated),
-        Statement::DropDatabase(dd) => cluster
-            .drop_database(&dd.name, dd.if_exists, connected, &requester)
-            .map(|_| ExecutionResult::DatabaseDropped),
+            .map(|_| ExecutionResult::DatabaseCreated)
+        },
+        Statement::DropDatabase(dd) => database_requester(engine, state, login, settings, None)
+            .and_then(|(requester, _)| {
+                cluster
+                    .drop_database(&dd.name, dd.if_exists, connected, &requester)
+                    .map(|_| ExecutionResult::DatabaseDropped)
+                    .map_err(|e| cluster_error(&e))
+            }),
         _ => return None,
     };
-    Some((outcome.map_err(|e| cluster_error(&e)), state))
+    Some((outcome, state))
 }
 
 /// `DROP ROLE` of a role that owns a database is refused (`2BP01`), naming the database: the
@@ -6309,6 +6320,51 @@ fn refuse_dropping_database_owner(
     Some((Err(error), state))
 }
 
+/// For `ALTER ROLE ... RENAME TO`, make the cluster's recorded database owners readable to the
+/// statement while it runs ([`database_owners_scope`](nusadb_sql::rbac::database_owners_scope)):
+/// it reads them once it holds the two names, and refuses to rename a role a database is recorded
+/// under, or to give a role such a name. `None` for every other statement.
+fn database_owners_for(
+    stmt: &nusadb_sql::ast::Statement,
+    cluster: &Arc<dyn DatabaseCluster>,
+) -> Option<nusadb_sql::rbac::DatabaseOwnersGuard> {
+    if !matches!(stmt, nusadb_sql::ast::Statement::RenameRole(_)) {
+        return None;
+    }
+    let cluster = Arc::clone(cluster);
+    Some(nusadb_sql::rbac::database_owners_scope(Arc::new(
+        move || {
+            cluster
+                .list_owners()
+                .into_iter()
+                .filter_map(|(database, owner)| owner.map(|owner| (database, owner)))
+                .collect()
+        },
+    )))
+}
+
+/// Run `work` in a short transaction of `engine`'s own that writes nothing and holds the role name
+/// `role` shared until `work` returns (see [`claim_role_names`](nusadb_sql::rbac::claim_role_names)):
+/// a statement that records `role` as the owner of a database does it while no transaction in the
+/// connected database creates, drops or renames that name (`40001` for whichever comes second).
+fn holding_role_name<T>(
+    engine: &dyn StorageEngine,
+    role: &str,
+    work: impl FnOnce(TxnId) -> Result<T, nusadb_sql::Error>,
+) -> Result<T, nusadb_sql::Error> {
+    let txn = engine.begin(IsolationLevel::default())?;
+    let _unwind = RollbackOnUnwind::new(engine, txn);
+    let answer = nusadb_sql::rbac::claim_role_names(
+        engine,
+        txn,
+        [role],
+        nusadb_core::engine::RowLockMode::Shared,
+    )
+    .and_then(|()| work(txn));
+    let _ = deferred::rollback(engine, txn);
+    answer
+}
+
 /// A cluster refusal as the SQL error the client sees, with its SQLSTATE.
 fn cluster_error(e: &crate::cluster::ClusterError) -> nusadb_sql::Error {
     nusadb_sql::Error::Coded {
@@ -6352,25 +6408,50 @@ fn role_attributes(
     role: &str,
     role_named: Option<&str>,
 ) -> Result<((bool, bool), bool), nusadb_sql::Error> {
-    let read = |txn: TxnId| -> Result<((bool, bool), bool), nusadb_sql::Error> {
-        let attributes = nusadb_sql::rbac::database_attributes(engine, txn, role)?;
-        let exists = match role_named {
-            Some(name) => {
-                name == nusadb_sql::BOOTSTRAP_SUPERUSER
-                    || nusadb_sql::rbac::lookup_role(engine, txn, name)?.is_some()
-            },
-            None => false,
-        };
-        Ok((attributes, exists))
-    };
     if let Some(txn) = state.open_txn() {
-        return read(txn);
+        return role_attributes_in(engine, txn, role, role_named);
     }
     let txn = engine.begin(IsolationLevel::default())?;
     let _unwind = RollbackOnUnwind::new(engine, txn);
-    let answer = read(txn);
+    let answer = role_attributes_in(engine, txn, role, role_named);
     let _ = deferred::rollback(engine, txn);
     answer
+}
+
+/// [`role_attributes`] read in `txn`.
+fn role_attributes_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    role: &str,
+    role_named: Option<&str>,
+) -> Result<((bool, bool), bool), nusadb_sql::Error> {
+    let attributes = nusadb_sql::rbac::database_attributes(engine, txn, role)?;
+    let exists = match role_named {
+        Some(name) => nusadb_sql::rbac::role_exists(engine, txn, name)?,
+        None => false,
+    };
+    Ok((attributes, exists))
+}
+
+/// [`database_requester`] for a statement that runs outside any transaction block, read in `txn`:
+/// the requester's role is held by [`holding_role_name`] while it is read and acted on.
+fn database_requester_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    login: &str,
+    role: &str,
+    role_named: Option<&str>,
+) -> Result<(crate::cluster::Requester, bool), nusadb_sql::Error> {
+    let ((superuser, createdb), exists) = role_attributes_in(engine, txn, role, role_named)?;
+    Ok((
+        crate::cluster::Requester {
+            login: login.to_owned(),
+            role: role.to_owned(),
+            superuser,
+            createdb,
+        },
+        exists,
+    ))
 }
 
 /// `ALTER DATABASE` ([`alter_database`]) in the connection's transaction state: nothing runs in an
@@ -6453,20 +6534,24 @@ fn alter_database(
             let assumed = effective_user(login, settings);
             let named = match spec {
                 RoleSpec::Named(name) => name.clone(),
-                RoleSpec::CurrentUser => assumed,
+                RoleSpec::CurrentUser => assumed.clone(),
                 RoleSpec::SessionUser => login.to_owned(),
             };
-            let (requester, exists) =
-                database_requester(engine, state, login, settings, Some(&named))?;
-            if !exists {
-                return Err(nusadb_sql::Error::Coded {
-                    message: format!("role \"{named}\" does not exist"),
-                    sqlstate: "42704", // undefined_object
-                });
-            }
-            cluster
-                .set_owner(&ad.name, &named, &requester)
-                .map_err(|e| cluster_error(&e))?;
+            // The new owner's name is held while it is checked and recorded, so the role cannot be
+            // dropped or renamed in the connected database meanwhile.
+            holding_role_name(engine, &named, |txn| {
+                let (requester, exists) =
+                    database_requester_in(engine, txn, login, &assumed, Some(&named))?;
+                if !exists {
+                    return Err(nusadb_sql::Error::Coded {
+                        message: format!("role \"{named}\" does not exist"),
+                        sqlstate: "42704", // undefined_object
+                    });
+                }
+                cluster
+                    .set_owner(&ad.name, &named, &requester)
+                    .map_err(|e| cluster_error(&e))
+            })?;
         },
         AlterDatabaseAction::Rename(_) => {
             let (requester, _) = database_requester(engine, state, login, settings, None)?;

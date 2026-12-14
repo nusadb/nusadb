@@ -148,6 +148,123 @@ async fn everything_naming_a_role_names_its_new_name() {
     );
 }
 
+/// After a rename, no row of any catalog names the old name: a role made later under it holds no
+/// membership, grant of any kind (held or made), ownership or policy of the renamed role's.
+#[tokio::test]
+async fn a_role_made_later_under_the_old_name_holds_nothing() {
+    let mut db = Db::new().await;
+    alice_everywhere(&mut db).await;
+    for sql in [
+        "CREATE PROCEDURE note() LANGUAGE SQL AS $$ SELECT 1 $$",
+        "GRANT EXECUTE ON PROCEDURE note() TO alice",
+        "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE nusadb TO alice",
+        "GRANT USAGE ON SCHEMA s TO bob",
+        "REVOKE EXECUTE ON FUNCTION twice(INT) FROM PUBLIC",
+        "REVOKE EXECUTE ON PROCEDURE note() FROM PUBLIC",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    // Grants alice made: on its own table to a column of it, and on what it holds with the option.
+    ok(
+        &mut db.alice,
+        "GRANT UPDATE (id) ON at TO bob WITH GRANT OPTION",
+    )
+    .await;
+    let naming = |name: &str| {
+        format!(
+            "SELECT (SELECT count(*) FROM nusadb_role_members WHERE role = '{name}' OR member = \
+             '{name}') + (SELECT count(*) FROM nusadb_privileges WHERE grantee = '{name}' OR \
+             grantor = '{name}') + (SELECT count(*) FROM nusadb_column_privileges WHERE grantee \
+             = '{name}' OR grantor = '{name}') + (SELECT count(*) FROM nusadb_owners WHERE owner \
+             = '{name}') + (SELECT count(*) FROM nusadb_policies WHERE ',' || roles || ',' LIKE \
+             '%,{name},%')"
+        )
+    };
+    let before = one(&mut db.root, &naming("alice")).await;
+    assert_ne!(before, "0");
+    ok(&mut db.root, "ALTER ROLE alice RENAME TO alice2").await;
+    assert_eq!(one(&mut db.root, &naming("alice")).await, "0");
+    assert_eq!(one(&mut db.root, &naming("alice2")).await, before);
+
+    ok(&mut db.root, "CREATE ROLE alice LOGIN").await;
+    assert_eq!(one(&mut db.root, &naming("alice")).await, "0");
+    let mut fresh = session(&db, "alice").await;
+    for sql in [
+        "SELECT count(*) FROM t",
+        "SELECT count(*) FROM r",
+        "SELECT count(*) FROM at",
+        "UPDATE t SET v = v",
+        "SELECT nextval('sq')",
+        "SELECT twice(1)",
+        "CALL note()",
+        "CREATE TABLE s.mine (id INT)",
+        "SET ROLE team",
+        "DROP VIEW av",
+        "DROP TYPE mood",
+        "GRANT SELECT ON t TO bob",
+        "REVOKE UPDATE (id) ON at FROM bob",
+    ] {
+        refused(&mut fresh, sql, DENIED).await;
+    }
+    let mut carol = session(&db, "carol").await;
+    refused(&mut carol, "SET ROLE alice", DENIED).await;
+    // The renamed role still has them.
+    let mut alice2 = session(&db, "alice2").await;
+    assert_eq!(one(&mut alice2, "SELECT twice(1)").await, "2");
+    ok(&mut alice2, "CALL note()").await;
+    assert_eq!(
+        one(
+            &mut fresh,
+            "SELECT count(*) FROM information_schema.applicable_roles",
+        )
+        .await,
+        "0"
+    );
+}
+
+/// A role that belongs to a superuser role, directly or through another role, is renamed only by
+/// a superuser: `CREATEROLE` and the admin option on it are not enough.
+#[tokio::test]
+async fn a_role_that_belongs_to_a_superuser_role_is_renamed_only_by_a_superuser() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE boss SUPERUSER",
+        "CREATE ROLE mid",
+        "CREATE ROLE under LOGIN",
+        "CREATE ROLE admin CREATEROLE LOGIN",
+        // It holds the admin option without inheriting, so it is no superuser itself.
+        "CREATE ROLE keeper LOGIN NOINHERIT",
+        "GRANT boss TO mid",
+        "GRANT mid TO under",
+        "GRANT under TO keeper WITH ADMIN OPTION",
+        "GRANT mid TO keeper WITH ADMIN OPTION",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut admin = session(&db, "admin").await;
+    let mut keeper = session(&db, "keeper").await;
+    for role in ["boss", "mid", "under"] {
+        let sql = format!("ALTER ROLE {role} RENAME TO {role}2");
+        refused(&mut admin, &sql, DENIED).await;
+        refused(&mut keeper, &sql, DENIED).await;
+    }
+    // Once it no longer reaches one, CREATEROLE renames it.
+    ok(&mut db.root, "REVOKE mid FROM under").await;
+    ok(&mut admin, "ALTER ROLE under RENAME TO under2").await;
+    ok(&mut keeper, "ALTER ROLE under2 RENAME TO under3").await;
+    ok(&mut db.root, "ALTER ROLE mid RENAME TO mid2").await;
+    ok(&mut db.root, "ALTER ROLE boss RENAME TO boss2").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(role || '>' || member, ',' ORDER BY role, member) FROM \
+             nusadb_role_members",
+        )
+        .await,
+        "boss2>mid2,mid2>keeper,under3>keeper"
+    );
+}
+
 #[tokio::test]
 async fn a_session_acting_as_the_old_name_keeps_none_of_the_roles_rights() {
     let mut db = Db::new().await;

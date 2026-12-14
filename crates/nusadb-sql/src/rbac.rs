@@ -3192,6 +3192,61 @@ pub fn role_exists(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result
     Ok(name == crate::BOOTSTRAP_SUPERUSER || lookup_role(engine, txn, name)?.is_some())
 }
 
+/// Reads the recorded owner of every database on the server, as `(database, owner)` pairs.
+///
+/// A database with no recorded owner is left out. A server that runs several databases records
+/// their owners outside any one database's catalog, so it hands its statements this reader.
+pub type DatabaseOwners = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
+thread_local! {
+    /// The reader of database owners for the statement running on this thread, if its server has
+    /// any (see [`database_owners_scope`]).
+    static DATABASE_OWNERS: std::cell::RefCell<Option<DatabaseOwners>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Make `owners` the reader of database owners for the statements this thread runs until the
+/// returned guard is dropped, which restores the previous one.
+///
+/// A statement that renames a role reads the owners through it after it holds the names, so it
+/// can refuse to move or take a name a database is recorded under. A thread with no reader (an
+/// engine with no server around it) has no recorded database owners.
+#[must_use]
+pub fn database_owners_scope(owners: DatabaseOwners) -> DatabaseOwnersGuard {
+    let previous = DATABASE_OWNERS.with(|cell| cell.borrow_mut().replace(owners));
+    DatabaseOwnersGuard { previous }
+}
+
+/// Restores the previous reader of database owners when dropped (see [`database_owners_scope`]).
+pub struct DatabaseOwnersGuard {
+    previous: Option<DatabaseOwners>,
+}
+
+impl std::fmt::Debug for DatabaseOwnersGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseOwnersGuard")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DatabaseOwnersGuard {
+    fn drop(&mut self) {
+        DATABASE_OWNERS.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+/// The first database, by name, whose recorded owner is `role`, read now through the reader of
+/// [`database_owners_scope`]; `None` when there is none or no reader.
+#[must_use]
+pub fn database_owned_by(role: &str) -> Option<String> {
+    let owners = DATABASE_OWNERS.with(|cell| cell.borrow().clone())?;
+    owners()
+        .into_iter()
+        .filter(|(_, owner)| owner == role)
+        .map(|(database, _)| database)
+        .min()
+}
+
 /// The key-lock namespace in which the statements changing one object's grants meet. No table is
 /// ever given this id (ids are allocated upward from 1), so these locks share nothing with a real
 /// table's.

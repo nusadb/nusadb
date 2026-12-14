@@ -137,6 +137,31 @@ fn claim_grants(
     )
 }
 
+/// Hold the name of every role a grant goes to, shared (see [`rbac::claim_role_names`]), then
+/// check that each still exists as last committed. A role another transaction is creating,
+/// dropping or renaming is refused with `40001`, so no grant is left under a name no role has.
+fn claim_grantees(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    grantees: &[Grantee],
+) -> Result<(), Error> {
+    let roles = || {
+        grantees.iter().filter_map(|grantee| match grantee {
+            Grantee::Role(name) => Some(name.as_str()),
+            Grantee::Public => None,
+        })
+    };
+    rbac::claim_role_names(engine, txn, roles(), RowLockMode::Shared)?;
+    for name in roles() {
+        if !rbac::role_exists(engine, txn, name)? {
+            return Err(Error::ObjectNotFound(format!(
+                "role `{name}` does not exist"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `GRANT privileges ON objects TO grantees`.
 ///
 /// The grants on each object are claimed first, then read as last committed (plus this
@@ -162,6 +187,7 @@ pub(super) fn run_grant(
     let actor = actor();
     let targets = expand_targets(&plan.targets, engine, txn)?;
     claim_grants(engine, txn, &targets)?;
+    claim_grantees(engine, txn, &plan.grantees)?;
     let _latest = rbac::LatestReads::begin(engine, txn)?;
     let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
     if targets.len() > 1 {
@@ -268,6 +294,7 @@ pub(super) fn run_revoke(
     let actor = actor();
     let targets = expand_targets(&plan.targets, engine, txn)?;
     claim_grants(engine, txn, &targets)?;
+    claim_grantees(engine, txn, &plan.grantees)?;
     let _latest = rbac::LatestReads::begin(engine, txn)?;
     let session = rbac::ResolvedSession::resolve(engine, txn, &actor)?;
     // A role that is no superuser is checked against the owner of, and its options on, each
@@ -730,8 +757,19 @@ pub(super) fn run_alter_role(
 /// Roles are known by name, so every catalog row naming `old` names `new` afterwards: the role row,
 /// memberships on both sides, grants held and grants made (on tables, columns, schemas, sequences,
 /// routines, types and databases), ownership of every kind of object, and the role lists of
-/// row-level security policies. The rows are read as last committed, as privilege checks read them,
-/// so a grant committed after a `REPEATABLE READ` transaction's snapshot moves too.
+/// row-level security policies. Membership rows still naming `new` are removed first, as `CREATE
+/// ROLE` removes them, so the renamed role takes none it was not given under its old name.
+///
+/// Both names are held exclusive for the rest of the transaction (see [`rbac::claim_role_names`])
+/// before anything is read, so a statement in another open transaction that creates or drops a
+/// role of either name, adds a membership, grants a privilege or gives an object to either name is
+/// refused with `40001`, whichever comes second. Who may rename, and whether the names exist, are
+/// then read as last committed, and so is every row that is moved.
+///
+/// The owner of a database is recorded by name for the whole server, outside this database's
+/// catalog, and a rename here does not move it: a role recorded as the owner of a database cannot
+/// be renamed, and no role may be renamed to such a name (`2BP01`), until the database is given to
+/// another role.
 ///
 /// A session keeps the name it logged in or switched to: one acting as `old` acts as a role that
 /// no longer exists, with what `PUBLIC` holds, until it switches or reconnects. That is why the
@@ -740,8 +778,9 @@ pub(super) fn run_alter_role(
 ///
 /// # Errors
 /// `0A000` for the session user or the current user, `42501` when the session may not administer
-/// the role, `42704` when it does not exist, `42710` when the new name is taken (or is the old
-/// one), `55006` while it has prepared transactions; storage errors.
+/// the role, `40001` while another transaction holds either name, `42704` when it does not exist,
+/// `42710` when the new name is taken (or is the old one), `2BP01` when either name is recorded as
+/// the owner of a database, `55006` while it has prepared transactions; storage errors.
 pub(super) fn run_rename_role(
     plan: &RenameRolePlan,
     engine: &dyn StorageEngine,
@@ -759,21 +798,30 @@ pub(super) fn run_rename_role(
     if old == actor {
         return Err(in_use("current user"));
     }
-    // A superuser role needs a superuser; any other needs `CREATEROLE` or the admin option on it.
-    if !rbac::may_administer_role(engine, txn, &actor, old)? {
-        return Err(Error::PermissionDenied(format!(
-            "cannot rename role `{old}`: renaming a role needs a superuser or a role with \
-             CREATEROLE or the admin option on it, and renaming a superuser role needs a superuser"
-        )));
-    }
-    let _latest = rbac::LatestReads::begin(engine, txn)?;
-    if rbac::lookup_role(engine, txn, old)?.is_none() {
+    // Asked before the names are held, so a session that may not rename the role neither holds
+    // them nor learns that another transaction does, and again once they are held.
+    may_rename_role(engine, txn, &actor, old)?;
+    rbac::claim_role_names(engine, txn, [old, new], RowLockMode::Exclusive)?;
+    may_rename_role(engine, txn, &actor, old)?;
+    if !rbac::role_exists(engine, txn, old)? {
         return Err(Error::ObjectNotFound(format!(
             "role `{old}` does not exist"
         )));
     }
-    if old == new || rbac::lookup_role(engine, txn, new)?.is_some() {
+    if old == new || rbac::role_exists(engine, txn, new)? {
         return Err(Error::ObjectExists(format!("role `{new}` already exists")));
+    }
+    if let Some(database) = rbac::database_owned_by(old) {
+        return Err(Error::DependentObjects(format!(
+            "cannot rename role `{old}`: it owns database `{database}`; give the database to \
+             another role with ALTER DATABASE ... OWNER TO first"
+        )));
+    }
+    if let Some(database) = rbac::database_owned_by(new) {
+        return Err(Error::DependentObjects(format!(
+            "cannot rename role `{old}` to `{new}`: database `{database}` is owned by a role of \
+             that name; give the database to another role with ALTER DATABASE ... OWNER TO first"
+        )));
     }
     if engine.list_prepared()?.iter().any(|p| p.owner == old) {
         return Err(Error::Coded {
@@ -784,6 +832,9 @@ pub(super) fn run_rename_role(
             sqlstate: "55006",
         });
     }
+    // Every row is moved as last committed, the policies' role lists too.
+    let _latest = rbac::LatestReads::begin(engine, txn)?;
+    rbac::delete_memberships_of(engine, txn, new)?;
     rbac::rename_role(engine, txn, old, new)?;
     super::rename_role_in_policies(engine, txn, old, new)?;
     crate::notice::notice(format!(
@@ -792,6 +843,29 @@ pub(super) fn run_rename_role(
          that name"
     ));
     Ok(ExecutionResult::RoleAltered)
+}
+
+/// Refuse (`42501`) a rename of `role` by `actor` unless it may administer the role: a superuser
+/// may rename any role; another session needs `CREATEROLE` or the admin option on it, and never
+/// renames a superuser role or a role that belongs to one.
+fn may_rename_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    actor: &str,
+    role: &str,
+) -> Result<(), Error> {
+    if rbac::may_administer_role(engine, txn, actor, role)? {
+        return Ok(());
+    }
+    if rbac::may_create_role(engine, txn, actor)? {
+        return Err(Error::PermissionDenied(format!(
+            "only a superuser may rename role `{role}`: it is a superuser role or belongs to one"
+        )));
+    }
+    Err(Error::PermissionDenied(format!(
+        "cannot rename role `{role}`: renaming a role needs a superuser or a role with CREATEROLE \
+         or the admin option on it"
+    )))
 }
 
 /// `SET ROLE` / `RESET ROLE`.

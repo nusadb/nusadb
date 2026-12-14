@@ -32,7 +32,8 @@ struct Target {
 /// # Errors
 /// `42P01`/`42704`/`42883`/`3F000` when the object is missing, `42809` when it is of another kind,
 /// `42704` for a missing role, `0A000` for a column's sequence, `42501` when the session may not
-/// give it away; propagates storage errors.
+/// give it away, `40001` while another transaction creates, drops or renames the new owner;
+/// propagates storage errors.
 pub(super) fn run_alter_owner(
     plan: &AlterOwnerPlan,
     engine: &dyn StorageEngine,
@@ -60,9 +61,15 @@ pub(super) fn run_alter_owner(
         RoleSpec::CurrentUser => user.clone(),
         RoleSpec::SessionUser => session_ctx::session_user(),
     };
-    if new_owner != crate::BOOTSTRAP_SUPERUSER
-        && rbac::lookup_role(engine, txn, &new_owner)?.is_none()
-    {
+    // Held shared until the transaction ends, so the role cannot be dropped or renamed under the
+    // object meanwhile (`40001` for whichever comes second), and then read as last committed.
+    rbac::claim_role_names(
+        engine,
+        txn,
+        [new_owner.as_str()],
+        nusadb_core::engine::RowLockMode::Shared,
+    )?;
+    if !rbac::role_exists(engine, txn, &new_owner)? {
         return Err(Error::Coded {
             message: format!("role \"{new_owner}\" does not exist"),
             sqlstate: "42704",

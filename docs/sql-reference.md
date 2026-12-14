@@ -1621,7 +1621,8 @@ connected to. There, the role the session acts as counts with its own `SUPERUSER
 attributes; a membership in a role that holds them does not lend them. A database is owned by the
 role it records, matched against the name the session logged in as: a member of that role does not
 own it, nor does a session that changed role with `SET ROLE`. An owner may connect to any database
-to drop its own. A role that owns a database cannot be dropped while it does (`2BP01`).
+to drop its own. While a role owns a database it cannot be dropped or renamed, and no role can be
+renamed to its name (`2BP01`).
 
 `CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` run outside a transaction
 block only (`25001`). A database cannot be dropped while the session is connected to it or another
@@ -3865,15 +3866,24 @@ RESET ROLE;
 
 `ALTER ROLE r RENAME TO s` (or `ALTER USER`) renames a role in the database it runs in. Roles are
 known by name, so everything that names the role names `s` afterwards: the grants it holds and the
-grants it made, on tables, columns, schemas, sequences and routines, its memberships on both sides,
-the objects it owns (the `public` schema included) and the role lists of row-level security
-policies. There are no per-role defaults or other settings to carry. A superuser may rename any
-role; a role with `CREATEROLE`, or with the admin option on the role, may rename any role but a
-superuser role and the roles that belong to one, as for the other role statements. Anyone else is
-refused with `42501`. The session's own login and the role it is acting as cannot be renamed
-(`0A000`), nor can a role that prepared transactions not yet committed or rolled back (`55006`). A
-role that does not exist is `42704`, a name another role holds (or the role's own) `42710`, and
-`public` or `nusadb-root` on either side `42601`.
+grants it made, on tables, columns, schemas, sequences, routines and the database, its memberships
+on both sides, the objects it owns (the `public` schema included) and the role lists of row-level
+security policies. Membership rows an earlier release left under the name `s` are removed first, as
+`CREATE ROLE` removes them. There are no per-role defaults or other settings to carry. A superuser
+may rename any role; a role with `CREATEROLE`, or with the admin option on the role, may rename any
+role but a superuser role and the roles that belong to one, as for the other role statements.
+Anyone else is refused with `42501`. The session's own login and the role it is acting as cannot be
+renamed (`0A000`), nor can a role that prepared transactions not yet committed or rolled back
+(`55006`). A role that does not exist is `42704`, a name another role holds (or the role's own)
+`42710`, and `public` or `nusadb-root` on either side `42601`.
+
+The owner of a database is recorded by name for the whole server, so a rename, which acts in one
+database, leaves it alone: a role recorded as the owner of any database cannot be renamed, and no
+role can be renamed to such a name, until a superuser gives the database to another role with
+`ALTER DATABASE ... OWNER TO` (`2BP01`, naming the database). `nusadb-root`, which owns the default
+database, is never renamed. While the rename's transaction is open it holds both names, so another
+transaction that creates, drops or renames a role of either name, names either one in a membership,
+a grant or as an owner, or records either one as the owner of a database, is refused with `40001`.
 
 A rename changes nothing about logging in, which the server's `--auth-user` list decides by name:
 after `ALTER ROLE alice RENAME TO alice2`, a login as `alice` still succeeds and acts as a role that
@@ -3903,9 +3913,9 @@ it, revoke it, alter it or drop it. A superuser role, `nusadb-root` included, an
 belongs to one, directly or through other roles, are left to superusers: anyone else is refused
 with `42501`, whether the statement is `GRANT`, `REVOKE`, `CREATE ROLE ... IN ROLE`, `ALTER ROLE` or
 `DROP ROLE`. Only a superuser creates a superuser role or changes the `SUPERUSER` attribute. A role
-that owns a database cannot be dropped (`2BP01`, naming the database) until a superuser gives the
-database to another role with `ALTER DATABASE ... OWNER TO`; `REASSIGN OWNED` and `DROP OWNED` are
-not supported.
+that owns a database cannot be dropped or renamed, and no role can be renamed to its name (`2BP01`,
+naming the database), until a superuser gives the database to another role with `ALTER DATABASE ...
+OWNER TO`; `REASSIGN OWNED` and `DROP OWNED` are not supported.
 
 Privileges, column grants, owners, roles, role attributes and role memberships are read as last
 committed whatever the transaction's isolation level: a grant, a revoke, an owner change or an
@@ -3918,10 +3928,14 @@ attributes applies at once. Row-level security policies are read with the statem
 
 A statement that adds or rewrites a role membership (`GRANT` of a role, `CREATE ROLE ... IN ROLE`,
 `REVOKE ADMIN OPTION FOR`) holds the names of the role and the member until its transaction ends,
-and `CREATE ROLE` and `DROP ROLE` hold the names they create or drop. While one transaction holds a
-name this way, another that creates or drops that role, or adds a membership naming it while it is
-being created or dropped, is refused with `40001`; retry it once the first one ends. Transactions
-that only add memberships naming the same roles do not refuse each other. A membership statement
+a `GRANT` of privileges holds the names of the roles it grants to, and `ALTER ... OWNER TO` holds the
+name of the new owner. `CREATE ROLE` and `DROP ROLE` hold the names they create or drop, and `ALTER
+ROLE ... RENAME TO` holds both the old and the new name. `CREATE DATABASE` and `ALTER DATABASE ...
+OWNER TO` hold the name of the role they record as the owner while they run. While one transaction
+holds a name this way, another that creates, drops or renames that role, or that names it in a
+membership, a grant or as an owner while it is being created, dropped or renamed, is refused with
+`40001`; retry it once the first one ends. Transactions that only add memberships or grants naming
+the same roles do not refuse each other. A membership statement
 naming a role dropped after its transaction's snapshot is refused with `42704`. So no membership is
 left naming a dropped role, and a role created later under that name starts with no members and in
 no role but the ones its `IN ROLE` names: membership rows an earlier release could leave under the

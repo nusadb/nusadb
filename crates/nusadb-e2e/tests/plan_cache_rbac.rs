@@ -292,6 +292,7 @@ fn a_row_level_security_select_is_not_cached() {
     let engine = BtreeEngine::new();
     root(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     root(&engine, "INSERT INTO doc VALUES (1, 'app'), (2, 'other')");
+    root(&engine, "CREATE ROLE app LOGIN");
     root(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
     root(
         &engine,

@@ -1617,6 +1617,497 @@ async fn a_role_that_owns_a_database_is_not_dropped_while_it_does() {
     server.abort();
 }
 
+/// Start a server over a fresh [`MockCluster`]; the cluster stays reachable for planting rows.
+async fn start_cluster() -> (
+    std::net::SocketAddr,
+    Arc<dyn DatabaseCluster>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(MockCluster::new());
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        Arc::clone(&cluster),
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    (addr, cluster, server)
+}
+
+/// A role recorded as the owner of a database keeps its name, and no role is renamed to the name
+/// of one, until the database is given to another role: the record names the role for the whole
+/// server and a rename in one database moves nothing outside it.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cluster walked through each refusal in order"
+)]
+async fn a_database_owner_keeps_its_name_and_no_role_takes_it() {
+    let (addr, _cluster, server) = start_cluster().await;
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE cr LOGIN CREATEROLE",
+        "CREATE ROLE zed LOGIN CREATEDB",
+        "CREATE ROLE other",
+        "CREATE ROLE plain LOGIN",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(
+        run(&mut zed, "CREATE DATABASE zdb").await,
+        done("CREATE DATABASE")
+    );
+    let mut cr = connect_as(addr, "nusadb", "cr").await.unwrap();
+    let mut plain = connect_as(addr, "nusadb", "plain").await.unwrap();
+
+    // The owner keeps its name: for a role that may rename it, a superuser, a superuser acting as
+    // such a role, over the extended protocol and inside a block (which the refusal fails). A
+    // session that may not rename it is refused for that first.
+    assert_eq!(
+        run(&mut plain, "ALTER ROLE zed RENAME TO zed2").await,
+        err("42501")
+    );
+    assert_eq!(
+        run(&mut cr, "ALTER ROLE zed RENAME TO zed2").await,
+        err("2BP01")
+    );
+    assert_eq!(
+        run(&mut root, "ALTER USER zed RENAME TO zed2").await,
+        err("2BP01")
+    );
+    assert_eq!(run(&mut root, "SET ROLE cr").await, done("SET"));
+    assert_eq!(
+        run(&mut root, "ALTER ROLE zed RENAME TO zed2").await,
+        err("2BP01")
+    );
+    assert_eq!(run(&mut root, "RESET ROLE").await, done("SET"));
+    assert_eq!(
+        run_extended(&mut root, "ALTER ROLE zed RENAME TO zed2").await,
+        err("2BP01")
+    );
+    assert_eq!(run(&mut root, "BEGIN").await, done("BEGIN"));
+    assert_eq!(
+        run(&mut root, "ALTER ROLE zed RENAME TO zed2").await,
+        err("2BP01")
+    );
+    assert_eq!(run(&mut root, "SELECT 1").await, err("25P02"));
+    assert_eq!(run(&mut root, "ROLLBACK").await, done("ROLLBACK"));
+
+    // No role takes an owner's name, also in a database where no role of that name exists.
+    let mut root_z = connect_as(addr, "zdb", "nusadb-root").await.unwrap();
+    assert_eq!(
+        run(&mut root_z, "CREATE ROLE other").await,
+        done("CREATE ROLE")
+    );
+    assert_eq!(
+        run(&mut root_z, "ALTER ROLE other RENAME TO zed").await,
+        err("2BP01")
+    );
+    assert_eq!(
+        run_extended(&mut root_z, "ALTER ROLE other RENAME TO zed").await,
+        err("2BP01")
+    );
+    assert_eq!(
+        run(&mut root_z, "ALTER ROLE other RENAME TO other2").await,
+        done("ALTER ROLE")
+    );
+    // The bootstrap superuser, which owns the default database of a server, keeps its name and
+    // gives it to no role.
+    for sql in [
+        "ALTER ROLE \"nusadb-root\" RENAME TO root2",
+        "ALTER ROLE other RENAME TO \"nusadb-root\"",
+    ] {
+        assert_eq!(run(&mut root, sql).await, err("42601"), "{sql}");
+    }
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT owner FROM nusadb_databases WHERE name = 'zdb'"
+        )
+        .await,
+        "zed"
+    );
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT count(*) FROM nusadb_roles WHERE name IN ('zed', 'other')"
+        )
+        .await,
+        "2"
+    );
+
+    // Given to another role, the database no longer holds either name.
+    assert_eq!(
+        run(&mut root, "ALTER DATABASE zdb OWNER TO cr").await,
+        done("ALTER DATABASE")
+    );
+    assert_eq!(
+        run(&mut cr, "ALTER ROLE zed RENAME TO zed2").await,
+        done("ALTER ROLE")
+    );
+    assert_eq!(
+        run(&mut root_z, "ALTER ROLE other2 RENAME TO zed").await,
+        done("ALTER ROLE")
+    );
+    // A role made later under the old name owns no database.
+    assert_eq!(
+        run(&mut root, "CREATE ROLE zed LOGIN").await,
+        done("CREATE ROLE")
+    );
+    let mut new_zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(run(&mut new_zed, "DROP DATABASE zdb").await, err("42501"));
+    assert_eq!(
+        scalar(
+            &mut root,
+            "SELECT count(*) FROM nusadb_databases WHERE owner IN ('zed', 'zed2')"
+        )
+        .await,
+        "0"
+    );
+
+    server.abort();
+}
+
+/// A rename open in a block holds both names, so neither can be recorded as the owner of a
+/// database meanwhile; a database recorded under the name first keeps the role from being renamed.
+#[tokio::test]
+async fn a_rename_and_a_database_owner_record_do_not_cross() {
+    let (addr, _cluster, server) = start_cluster().await;
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE zed LOGIN CREATEDB",
+        "CREATE ROLE ren LOGIN CREATEDB",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(
+        run(&mut zed, "CREATE DATABASE zdb").await,
+        done("CREATE DATABASE")
+    );
+    let mut ren = connect_as(addr, "nusadb", "ren").await.unwrap();
+    let mut renamer = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        assert_eq!(
+            run(&mut root, "ALTER DATABASE zdb OWNER TO zed").await,
+            done("ALTER DATABASE"),
+            "{level}"
+        );
+        begin_reading(&mut renamer, level).await;
+        assert_eq!(
+            run(&mut renamer, "ALTER ROLE ren RENAME TO ren2").await,
+            done("ALTER ROLE"),
+            "{level}"
+        );
+        for sql in [
+            "ALTER DATABASE zdb OWNER TO ren",
+            "ALTER DATABASE zdb OWNER TO ren2",
+        ] {
+            assert_eq!(run(&mut root, sql).await, err("40001"), "{level}: {sql}");
+        }
+        assert_eq!(
+            run(&mut ren, "CREATE DATABASE rdb").await,
+            err("40001"),
+            "{level}"
+        );
+        assert_eq!(run(&mut renamer, "COMMIT").await, done("COMMIT"), "{level}");
+        // Afterwards the old name is no role, so it neither owns nor creates a database.
+        assert_eq!(
+            run(&mut root, "ALTER DATABASE zdb OWNER TO ren").await,
+            err("42704"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut ren, "CREATE DATABASE rdb").await,
+            err("42501"),
+            "{level}"
+        );
+        assert_eq!(
+            scalar(
+                &mut root,
+                "SELECT count(*) FROM nusadb_databases WHERE owner = 'ren' OR name = 'rdb'"
+            )
+            .await,
+            "0",
+            "{level}"
+        );
+        // Recorded under the new name first, the database keeps the role from moving on.
+        assert_eq!(
+            run(&mut root, "ALTER DATABASE zdb OWNER TO ren2").await,
+            done("ALTER DATABASE"),
+            "{level}"
+        );
+        begin_reading(&mut renamer, level).await;
+        assert_eq!(
+            run(&mut renamer, "ALTER ROLE ren2 RENAME TO ren").await,
+            err("2BP01"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut renamer, "ROLLBACK").await,
+            done("ROLLBACK"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut root, "ALTER DATABASE zdb OWNER TO zed").await,
+            done("ALTER DATABASE"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut root, "ALTER ROLE ren2 RENAME TO ren").await,
+            done("ALTER ROLE"),
+            "{level}"
+        );
+    }
+    server.abort();
+}
+
+/// Rows naming a role that the role catalog does not hold: memberships on either side, grants
+/// held or made on objects and columns, and owners.
+const DANGLING_NAMES: &str = "SELECT count(*) FROM (SELECT role AS n FROM nusadb_role_members \
+                              UNION ALL SELECT member FROM nusadb_role_members \
+                              UNION ALL SELECT grantee FROM nusadb_privileges \
+                              UNION ALL SELECT grantor FROM nusadb_privileges \
+                              UNION ALL SELECT grantee FROM nusadb_column_privileges \
+                              UNION ALL SELECT grantor FROM nusadb_column_privileges \
+                              UNION ALL SELECT owner FROM nusadb_owners) AS named \
+                              WHERE n NOT IN (SELECT name FROM nusadb_roles) \
+                              AND n NOT IN ('public', 'nusadb-root')";
+
+/// The rows that name `name` in the membership, privilege, column privilege and owner catalogs.
+fn rows_naming(name: &str) -> String {
+    format!(
+        "SELECT count(*) FROM (SELECT role AS n FROM nusadb_role_members \
+         UNION ALL SELECT member FROM nusadb_role_members \
+         UNION ALL SELECT grantee FROM nusadb_privileges \
+         UNION ALL SELECT grantor FROM nusadb_privileges \
+         UNION ALL SELECT grantee FROM nusadb_column_privileges \
+         UNION ALL SELECT grantor FROM nusadb_column_privileges \
+         UNION ALL SELECT owner FROM nusadb_owners) AS named WHERE n = '{name}'"
+    )
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "every statement on either name raced with a rename, in both orders, at each \
+              isolation level"
+)]
+async fn a_rename_never_leaves_a_row_under_a_name_no_role_has() {
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    // The statement each cell races with `ALTER ROLE x RENAME TO y` (fresh names per cell), and
+    // what it answers when it comes first while `x` exists: done, or refused before it holds
+    // anything.
+    let races: [(&str, Option<&str>); 9] = [
+        ("GRANT @x TO cr", None),
+        ("GRANT s4 TO @x", None),
+        ("GRANT SELECT ON t TO @x", None),
+        ("GRANT UPDATE (v) ON t TO @x", None),
+        ("ALTER TABLE t2 OWNER TO @x", None),
+        ("CREATE ROLE @y", None),
+        ("CREATE ROLE @x", Some("42710")),
+        ("DROP ROLE @x", None),
+        ("DROP ROLE IF EXISTS @y", None),
+    ];
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let (addr, _cluster, server) = start_cluster().await;
+        let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        for sql in [
+            "CREATE ROLE cr LOGIN CREATEROLE",
+            "CREATE ROLE s4",
+            "CREATE TABLE t (id INT, v INT)",
+            "CREATE TABLE t2 (id INT)",
+            "GRANT SELECT ON t TO s4 WITH GRANT OPTION",
+            "GRANT UPDATE (v) ON t TO s4",
+            "ALTER TABLE t2 OWNER TO cr",
+        ] {
+            assert!(
+                matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                "{sql}"
+            );
+        }
+        let mut a = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut b = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut cell = 0;
+        for (template, refused_first) in races {
+            for (rename_first, survivor_ends_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                cell += 1;
+                let (x, y) = (format!("x{cell}"), format!("y{cell}"));
+                let other = template.replace("@x", &x).replace("@y", &y);
+                let rename = format!("ALTER ROLE {x} RENAME TO {y}");
+                let context = format!("{level}: {other} / {rename}, rename first {rename_first}");
+                assert!(
+                    matches!(
+                        run(&mut root, &format!("CREATE ROLE {x}")).await,
+                        Outcome::Done(_)
+                    ),
+                    "{context}"
+                );
+                begin_reading(&mut a, level).await;
+                begin_reading(&mut b, level).await;
+                let (first, second) = if rename_first {
+                    (&rename, &other)
+                } else {
+                    (&other, &rename)
+                };
+                // The second statement goes over the extended protocol in every other cell.
+                let extended = cell % 2 == 0;
+                let first_out = run(&mut a, first).await;
+                let refused = !rename_first && refused_first.is_some();
+                let rename_won = if refused {
+                    assert_eq!(
+                        first_out,
+                        err(refused_first.unwrap_or_default()),
+                        "{context}"
+                    );
+                    // A refused statement leaves nothing held: the rename goes through.
+                    assert_eq!(
+                        run_either(&mut b, second, extended).await,
+                        Outcome::Done("ALTER ROLE".to_owned()),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        run(&mut a, "ROLLBACK").await,
+                        Outcome::Done("ROLLBACK".to_owned())
+                    );
+                    assert_eq!(
+                        run(&mut b, "COMMIT").await,
+                        Outcome::Done("COMMIT".to_owned())
+                    );
+                    true
+                } else {
+                    assert!(
+                        matches!(first_out, Outcome::Done(_)),
+                        "{context}: {first_out:?}"
+                    );
+                    assert_eq!(
+                        run_either(&mut b, second, extended).await,
+                        err("40001"),
+                        "{context}"
+                    );
+                    if survivor_ends_first {
+                        assert_eq!(
+                            run(&mut a, "COMMIT").await,
+                            Outcome::Done("COMMIT".to_owned()),
+                            "{context}"
+                        );
+                        assert_eq!(
+                            run(&mut b, "ROLLBACK").await,
+                            Outcome::Done("ROLLBACK".to_owned()),
+                            "{context}"
+                        );
+                    } else {
+                        assert_eq!(
+                            run(&mut b, "ROLLBACK").await,
+                            Outcome::Done("ROLLBACK".to_owned()),
+                            "{context}"
+                        );
+                        assert_eq!(
+                            run(&mut a, "COMMIT").await,
+                            Outcome::Done("COMMIT".to_owned()),
+                            "{context}"
+                        );
+                    }
+                    rename_first
+                };
+                assert_eq!(scalar(&mut root, DANGLING_NAMES).await, "0", "{context}");
+                let exists =
+                    |name: &str| format!("SELECT count(*) FROM nusadb_roles WHERE name = '{name}'");
+                if rename_won {
+                    assert_eq!(scalar(&mut root, &exists(&x)).await, "0", "{context}");
+                    assert_eq!(scalar(&mut root, &exists(&y)).await, "1", "{context}");
+                    // A role made later under the old name starts with nothing.
+                    assert!(
+                        matches!(
+                            run(&mut root, &format!("CREATE ROLE {x}")).await,
+                            Outcome::Done(_)
+                        ),
+                        "{context}"
+                    );
+                    assert_eq!(scalar(&mut root, &rows_naming(&x)).await, "0", "{context}");
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
+/// Run `sql` over the extended protocol when `extended`, else as a simple query.
+async fn run_either(client: &mut Connection<TcpStream>, sql: &str, extended: bool) -> Outcome {
+    if extended {
+        run_extended(client, sql).await
+    } else {
+        run(client, sql).await
+    }
+}
+
+/// Membership rows already naming the new name, as an earlier release could leave them, are gone
+/// before the role takes the name: the renamed role has only the memberships it had.
+#[tokio::test]
+async fn a_renamed_role_takes_no_membership_left_under_its_new_name() {
+    let (addr, cluster, server) = start_cluster().await;
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE ROLE s4 SUPERUSER",
+        "CREATE ROLE x LOGIN",
+        "CREATE ROLE m LOGIN",
+        "CREATE ROLE team",
+        "GRANT team TO x",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    let engine = cluster.open("nusadb").unwrap().unwrap();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for (role, member) in [("s4", "y"), ("y", "m")] {
+        nusadb_sql::rbac::insert_membership(&*engine, txn, role, member, true).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    assert_eq!(
+        run(&mut root, "ALTER ROLE x RENAME TO y").await,
+        Outcome::Done("ALTER ROLE".to_owned())
+    );
+    assert_eq!(
+        column_values(
+            &mut root,
+            "SELECT role || '>' || member FROM nusadb_role_members ORDER BY 1"
+        )
+        .await,
+        vec!["team>y".to_owned()]
+    );
+    let mut y = connect_as(addr, "nusadb", "y").await.unwrap();
+    assert_eq!(
+        run(&mut y, "SET ROLE s4").await,
+        Outcome::Error("42501".to_owned())
+    );
+    assert_eq!(
+        run(&mut y, "SET ROLE team").await,
+        Outcome::Done("SET".to_owned())
+    );
+    let mut m = connect_as(addr, "nusadb", "m").await.unwrap();
+    assert_eq!(
+        run(&mut m, "SET ROLE y").await,
+        Outcome::Error("42501".to_owned())
+    );
+    server.abort();
+}
+
 // --- LISTEN / NOTIFY async pub/sub --------------------------
 
 /// Read the next backend frame, expecting an asynchronous `NotificationResponse`. Returns
