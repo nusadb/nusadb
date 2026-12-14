@@ -3926,13 +3926,13 @@ security policy. The message names what depends on the role: the first 100 objec
 more there are. Revoke those privileges and take the role out of those policies first:
 
 ```sql
+REVOKE SELECT ON orders FROM bob;          -- a grant alice made
 REVOKE ALL ON orders FROM alice;
 REVOKE SELECT (total) ON orders FROM alice;
 REVOKE USAGE ON SCHEMA app FROM alice;
 REVOKE USAGE ON SEQUENCE orders_id_seq FROM alice;
 REVOKE EXECUTE ON FUNCTION order_total(INT) FROM alice;
 REVOKE CONNECT ON DATABASE shop FROM alice;
-REVOKE SELECT ON orders FROM bob;          -- a grant alice made
 ALTER POLICY own_rows ON orders TO bob;    -- the policy named alice and bob
 DROP ROLE alice;
 ```
