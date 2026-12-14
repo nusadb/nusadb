@@ -3883,7 +3883,9 @@ role can be renamed to such a name, until a superuser gives the database to anot
 `ALTER DATABASE ... OWNER TO` (`2BP01`, naming the database). `nusadb-root`, which owns the default
 database, is never renamed. While the rename's transaction is open it holds both names, so another
 transaction that creates, drops or renames a role of either name, names either one in a membership,
-a grant or as an owner, or records either one as the owner of a database, is refused with `40001`.
+a grant or as an owner, or records either one as the owner of a database, is refused with `40001`,
+except that a membership or a grant naming the new name reports it missing (`42704`) until the
+rename commits.
 
 A rename changes nothing about logging in, which the server's `--auth-user` list decides by name:
 after `ALTER ROLE alice RENAME TO alice2`, a login as `alice` still succeeds and acts as a role that
@@ -3934,9 +3936,11 @@ ROLE ... RENAME TO` holds both the old and the new name. `CREATE DATABASE` and `
 OWNER TO` hold the name of the role they record as the owner while they run. While one transaction
 holds a name this way, another that creates, drops or renames that role, or that names it in a
 membership, a grant or as an owner while it is being created, dropped or renamed, is refused with
-`40001`; retry it once the first one ends. Transactions that only add memberships or grants naming
-the same roles do not refuse each other. A membership statement
-naming a role dropped after its transaction's snapshot is refused with `42704`. So no membership is
+`40001`; retry it once the first one ends. A statement naming a role whose creation is not yet
+committed reports it missing (`42704`). Memberships, grants and owner changes hold names shared, so
+they do not refuse each other over a name, though two that change the grants on one object, or the
+memberships of one member, can still be refused with `40001`. A membership statement naming a role
+dropped after its transaction's snapshot is refused with `42704`. So no membership is
 left naming a dropped role, and a role created later under that name starts with no members and in
 no role but the ones its `IN ROLE` names: membership rows an earlier release could leave under the
 name are removed when the role is created.
