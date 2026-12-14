@@ -2367,6 +2367,147 @@ async fn a_drop_and_a_database_owner_record_do_not_cross() {
     server.abort();
 }
 
+/// `DROP ROLE a, b` holds every name it drops, not only the first: a membership, a grant or an owner
+/// another open transaction gives to any of them, before or after the drop, is refused with `40001`,
+/// and no row is left naming a dropped role.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "each name of the list raced in both orders at each isolation level"
+)]
+async fn a_drop_of_several_roles_holds_every_name_it_drops() {
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let (addr, server, mut root) = naming_fixture().await;
+        assert_eq!(
+            run(&mut root, "CREATE ROLE cr LOGIN CREATEROLE").await,
+            done("CREATE ROLE")
+        );
+        let mut a = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut b = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut cell = 0;
+        for other in [
+            "GRANT @n TO cr",
+            "GRANT SELECT ON t TO @n",
+            "GRANT UPDATE (v) ON t TO @n",
+            "ALTER TABLE t2 OWNER TO @n",
+        ] {
+            // The name raced is the first, a middle or the last of the three the drop lists.
+            for position in 0..3 {
+                for drop_first in [true, false] {
+                    cell += 1;
+                    let names: Vec<String> = (0..3).map(|i| format!("m{cell}x{i}")).collect();
+                    let raced = &names[position];
+                    let other = other.replace("@n", raced);
+                    let drop = format!("DROP ROLE {}", names.join(", "));
+                    let context = format!("{level}: {other} / {drop}, drop first {drop_first}");
+                    for name in &names {
+                        assert_eq!(
+                            run(&mut root, &format!("CREATE ROLE {name}")).await,
+                            done("CREATE ROLE"),
+                            "{context}"
+                        );
+                    }
+                    begin_reading(&mut a, level).await;
+                    begin_reading(&mut b, level).await;
+                    let (first, second) = if drop_first {
+                        (&drop, &other)
+                    } else {
+                        (&other, &drop)
+                    };
+                    let first_out = run(&mut a, first).await;
+                    assert!(
+                        matches!(first_out, Outcome::Done(_)),
+                        "{context}: {first_out:?}"
+                    );
+                    assert_eq!(
+                        run_either(&mut b, second, cell % 2 == 0).await,
+                        err("40001"),
+                        "{context}"
+                    );
+                    assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"));
+                    assert_eq!(run(&mut a, "COMMIT").await, done("COMMIT"), "{context}");
+                    assert_eq!(scalar(&mut root, DANGLING_ANYWHERE).await, "0", "{context}");
+                    let left = if drop_first { "0" } else { "3" };
+                    assert_eq!(
+                        scalar(
+                            &mut root,
+                            &format!(
+                                "SELECT count(*) FROM nusadb_roles WHERE name LIKE 'm{cell}x%'"
+                            )
+                        )
+                        .await,
+                        left,
+                        "{context}"
+                    );
+                    assert!(
+                        matches!(
+                            run(&mut root, "ALTER TABLE t2 OWNER TO \"nusadb-root\"").await,
+                            Outcome::Done(_)
+                        ),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
+/// Role statements on different names, in two transactions open at once, do not refuse each other:
+/// the names they hold are held one by one.
+#[tokio::test]
+async fn role_statements_on_different_names_do_not_refuse_each_other() {
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    // Pairs of statements that hold different names, the first exclusive in each but one.
+    let pairs = [
+        ("CREATE ROLE u1", "CREATE ROLE u2"),
+        ("DROP ROLE v1", "DROP ROLE v2"),
+        ("CREATE ROLE u1", "GRANT s4 TO m1"),
+        ("DROP ROLE v1", "GRANT SELECT ON t TO m1"),
+        ("ALTER ROLE w1 RENAME TO w2", "CREATE ROLE u2"),
+        ("DROP ROLE v1", "CREATE POLICY pv ON t TO m1 USING (true)"),
+        ("CREATE ROLE u1", "ALTER TABLE t2 OWNER TO m1"),
+    ];
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        for (first, second) in pairs {
+            let (addr, server, mut root) = naming_fixture().await;
+            for sql in [
+                "CREATE ROLE v1",
+                "CREATE ROLE v2",
+                "CREATE ROLE w1",
+                "CREATE ROLE s4",
+                "CREATE ROLE m1",
+            ] {
+                assert_eq!(run(&mut root, sql).await, done("CREATE ROLE"), "{sql}");
+            }
+            let mut a = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+            let mut b = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+            let context = format!("{level}: {first} / {second}");
+            begin_reading(&mut a, level).await;
+            begin_reading(&mut b, level).await;
+            assert!(
+                matches!(run(&mut a, first).await, Outcome::Done(_)),
+                "{context}"
+            );
+            let second_out = run(&mut b, second).await;
+            assert!(
+                matches!(second_out, Outcome::Done(_)),
+                "{context}: {second_out:?}"
+            );
+            assert_eq!(run(&mut a, "COMMIT").await, done("COMMIT"), "{context}");
+            // A serializable transaction of either may still fail at COMMIT when the other changed
+            // the role catalogs; the statements themselves were not refused.
+            let second_end = run(&mut b, "COMMIT").await;
+            if level != "SERIALIZABLE" {
+                assert_eq!(second_end, done("COMMIT"), "{context}");
+            }
+            server.abort();
+        }
+    }
+}
+
 /// Run `sql` over the extended protocol when `extended`, else as a simple query.
 async fn run_either(client: &mut Connection<TcpStream>, sql: &str, extended: bool) -> Outcome {
     if extended {
