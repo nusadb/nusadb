@@ -1715,6 +1715,9 @@ async fn a_system_catalog_has_no_owner_to_change() {
         )
         .await;
     }
+    // Alice owns nothing: once the grant she holds is revoked, she can be dropped.
+    refused(&mut db.root, "DROP ROLE alice", "2BP01").await;
+    ok(&mut db.owner, "REVOKE USAGE ON SEQUENCE s FROM alice").await;
     ok(&mut db.root, "DROP ROLE alice").await;
 }
 

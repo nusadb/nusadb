@@ -3208,9 +3208,9 @@ thread_local! {
 /// Make `owners` the reader of database owners for the statements this thread runs until the
 /// returned guard is dropped, which restores the previous one.
 ///
-/// A statement that renames a role reads the owners through it after it holds the names, so it
-/// can refuse to move or take a name a database is recorded under. A thread with no reader (an
-/// engine with no server around it) has no recorded database owners.
+/// A statement that drops or renames a role reads the owners through it after it holds the names,
+/// so it can refuse to drop, move or take a name a database is recorded under. A thread with no
+/// reader (an engine with no server around it) has no recorded database owners.
 #[must_use]
 pub fn database_owners_scope(owners: DatabaseOwners) -> DatabaseOwnersGuard {
     let previous = DATABASE_OWNERS.with(|cell| cell.borrow_mut().replace(owners));
@@ -3490,34 +3490,133 @@ pub fn adopt_legacy_sequence(
     forget_legacy_sequence(engine, txn, name)
 }
 
-/// Remove every grant held by `name`, and every grant it made — used when a role is dropped.
+/// The privileges that name the role `name`, as its grantee or its grantor, read as `txn` reads.
 ///
-/// Grants the dropped role *made* go too: leaving them would credit a privilege to a grantor that
-/// no longer exists, and `REVOKE ... CASCADE` would then have no way to reach them.
+/// One `(kind, object)` for each table-wide row (`None` for a kind this build does not know) and
+/// one `(table, column)` for each column row. `DROP ROLE` refuses while any of them is on an object
+/// that still exists.
 ///
 /// # Errors
 /// Propagates storage errors.
-pub fn delete_grants_of_role(
+#[allow(
+    clippy::type_complexity,
+    reason = "the table-wide and the column rows, each as the names a refusal lists"
+)]
+pub fn grants_naming_role(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
-) -> Result<(), Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? else {
-        return Ok(());
-    };
-    let mut victims = Vec::new();
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &PRIVILEGE_SCHEMA)?;
-        if matches!((row.first(), row.get(4)),
-            (Some(ast::Value::Text(g)), Some(ast::Value::Text(grantor)))
-                if g == name || grantor == name)
+) -> Result<(Vec<(Option<ObjectKind>, String)>, Vec<(String, String)>), Error> {
+    let mut objects = Vec::new();
+    for row in rows_naming_role(
+        engine,
+        txn,
+        PRIVILEGE_CATALOG,
+        &PRIVILEGE_SCHEMA,
+        name,
+        true,
+    )? {
+        if let (Some(ast::Value::Text(kind)), Some(ast::Value::Text(object))) =
+            (row.get(1), row.get(2))
         {
-            victims.push(tid);
+            objects.push((ObjectKind::from_catalog(kind), object.clone()));
         }
     }
-    for tid in victims {
-        engine.delete(txn, cat.id, tid)?;
+    let mut columns = Vec::new();
+    for row in rows_naming_role(
+        engine,
+        txn,
+        COLUMN_PRIVILEGE_CATALOG,
+        &COLUMN_PRIVILEGE_SCHEMA,
+        name,
+        true,
+    )? {
+        if let (Some(ast::Value::Text(object)), Some(ast::Value::Text(column))) =
+            (row.get(1), row.get(2))
+        {
+            columns.push((object.clone(), column.clone()));
+        }
+    }
+    Ok((objects, columns))
+}
+
+/// The decoded rows of the privilege catalog `catalog` (laid out as `schema`, grantee first and
+/// grantor fifth) whose grantee is `name`, or whose grantor is when `as_grantor`.
+fn rows_naming_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    schema: &[ColumnType],
+    name: &str,
+    as_grantor: bool,
+) -> Result<Vec<Vec<ast::Value>>, Error> {
+    Ok(
+        tids_naming_role(engine, txn, catalog, schema, name, as_grantor)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect(),
+    )
+}
+
+/// [`rows_naming_role`] with each row's id.
+fn tids_naming_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    schema: &[ColumnType],
+    name: &str,
+    as_grantor: bool,
+) -> Result<Vec<(nusadb_core::engine::Tid, Vec<ast::Value>)>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if !may_name(&bytes, name) {
+            continue;
+        }
+        let row = row::decode(&bytes, schema)?;
+        let named = |at: usize| matches!(row.get(at), Some(ast::Value::Text(n)) if n == name);
+        if named(0) || (as_grantor && named(4)) {
+            found.push((tid, row));
+        }
+    }
+    Ok(found)
+}
+
+/// Remove every grant, table-wide or on columns, that names `name` as its grantee, or as its
+/// grantee or its grantor when `as_grantor`.
+///
+/// `DROP ROLE` calls it with `as_grantor` once it has found that none of these grants is on an
+/// object that still exists, so what it removes is left over from objects already gone. `CREATE
+/// ROLE`, and a rename into a name, call it without: a grant held under a name no role has was left
+/// behind by a role of that name that is gone, and must not pass to the new one. A grant made
+/// under such a name stays, since a session that logged in without a role of its own makes grants
+/// under its login name.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn delete_grants_naming_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    as_grantor: bool,
+) -> Result<(), Error> {
+    for (catalog, schema) in [
+        (PRIVILEGE_CATALOG, &PRIVILEGE_SCHEMA[..]),
+        (COLUMN_PRIVILEGE_CATALOG, &COLUMN_PRIVILEGE_SCHEMA[..]),
+    ] {
+        let victims = tids_naming_role(engine, txn, catalog, schema, name, as_grantor)?;
+        if victims.is_empty() {
+            continue;
+        }
+        let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+            continue;
+        };
+        for (tid, _) in victims {
+            engine.delete(txn, cat.id, tid)?;
+        }
     }
     Ok(())
 }

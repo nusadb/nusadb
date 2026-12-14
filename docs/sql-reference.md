@@ -3919,6 +3919,28 @@ that owns a database cannot be dropped or renamed, and no role can be renamed to
 naming the database), until a superuser gives the database to another role with `ALTER DATABASE ...
 OWNER TO`; `REASSIGN OWNED` and `DROP OWNED` are not supported.
 
+`DROP ROLE` removes the role's memberships, on either side, with it. It is refused with `2BP01`
+while the role owns an object, holds a privilege or has granted one (on a table, a column, a schema,
+a sequence, a function, a procedure or the database), or is named in the `TO` list of a row-level
+security policy. The message names what depends on the role: the first 100 objects, and how many
+more there are. Revoke those privileges and take the role out of those policies first:
+
+```sql
+REVOKE ALL ON orders FROM alice;
+REVOKE SELECT (total) ON orders FROM alice;
+REVOKE USAGE ON SCHEMA app FROM alice;
+REVOKE USAGE ON SEQUENCE orders_id_seq FROM alice;
+REVOKE EXECUTE ON FUNCTION order_total(INT) FROM alice;
+REVOKE CONNECT ON DATABASE shop FROM alice;
+REVOKE SELECT ON orders FROM bob;          -- a grant alice made
+ALTER POLICY own_rows ON orders TO bob;    -- the policy named alice and bob
+DROP ROLE alice;
+```
+
+`REVOKE ... FROM alice CASCADE` also takes back what alice granted from a grant option on a table or
+another object; a column privilege she granted is revoked from the role she granted it to. A grant
+left on an object that no longer exists does not keep a role, and goes with it.
+
 Privileges, column grants, owners, roles, role attributes and role memberships are read as last
 committed whatever the transaction's isolation level: a grant, a revoke, an owner change or an
 `ALTER ROLE` another session commits applies to the next statement of a `REPEATABLE READ` or
@@ -3930,8 +3952,8 @@ attributes applies at once. Row-level security policies are read with the statem
 
 A statement that adds or rewrites a role membership (`GRANT` of a role, `CREATE ROLE ... IN ROLE`,
 `REVOKE ADMIN OPTION FOR`) holds the names of the role and the member until its transaction ends,
-a `GRANT` of privileges holds the names of the roles it grants to, and `ALTER ... OWNER TO` holds the
-name of the new owner. `CREATE ROLE` and `DROP ROLE` hold the names they create or drop, and `ALTER
+a `GRANT` of privileges holds the names of the roles it grants to, `ALTER ... OWNER TO` holds the
+name of the new owner, and `CREATE POLICY` and `ALTER POLICY` hold the names in their `TO` list. `CREATE ROLE` and `DROP ROLE` hold the names they create or drop, and `ALTER
 ROLE ... RENAME TO` holds both the old and the new name. `CREATE DATABASE` and `ALTER DATABASE ...
 OWNER TO` hold the name of the role they record as the owner while they run. While one transaction
 holds a name this way, another that creates, drops or renames that role, or that names it in a
@@ -3940,10 +3962,11 @@ membership, a grant or as an owner while it is being created, dropped or renamed
 committed reports it missing (`42704`). Memberships, grants and owner changes hold names shared, so
 they do not refuse each other over a name, though two that change the grants on one object, or the
 memberships of one member, can still be refused with `40001`. A membership statement naming a role
-dropped after its transaction's snapshot is refused with `42704`. So no membership is
-left naming a dropped role, and a role created later under that name starts with no members and in
-no role but the ones its `IN ROLE` names: membership rows an earlier release could leave under the
-name are removed when the role is created.
+dropped after its transaction's snapshot is refused with `42704`. So no membership, grant or
+policy is left naming a dropped role, and a role created later under that name starts with no
+members, in no role but the ones its `IN ROLE` names, and with no privilege: membership rows and
+grants held under the name that an earlier release could leave are removed when a role is created
+under the name or renamed to it.
 
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`

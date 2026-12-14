@@ -2046,6 +2046,327 @@ async fn a_rename_never_leaves_a_row_under_a_name_no_role_has() {
     }
 }
 
+/// Rows naming a role that the role catalog does not hold, in every catalog that names roles:
+/// memberships, grants held or made on objects and columns, owners and policy role lists.
+const DANGLING_ANYWHERE: &str = "SELECT count(*) FROM (SELECT role AS n FROM nusadb_role_members \
+                                 UNION ALL SELECT member FROM nusadb_role_members \
+                                 UNION ALL SELECT grantee FROM nusadb_privileges \
+                                 UNION ALL SELECT grantor FROM nusadb_privileges \
+                                 UNION ALL SELECT grantee FROM nusadb_column_privileges \
+                                 UNION ALL SELECT grantor FROM nusadb_column_privileges \
+                                 UNION ALL SELECT owner FROM nusadb_owners \
+                                 UNION ALL SELECT unnest(string_to_array(roles, ',')) \
+                                 FROM nusadb_policies) AS named \
+                                 WHERE n NOT IN (SELECT name FROM nusadb_roles) \
+                                 AND n NOT IN ('public', 'nusadb-root')";
+
+/// The statements that make a row naming the role `@x`, each raced with `DROP ROLE @x`.
+const NAMING_STATEMENTS: [&str; 8] = [
+    "GRANT SELECT ON t TO @x",
+    "GRANT UPDATE (v) ON t TO @x",
+    "GRANT USAGE ON SCHEMA s TO @x",
+    "GRANT USAGE ON SEQUENCE q TO @x",
+    "GRANT EXECUTE ON FUNCTION f() TO @x",
+    "GRANT CONNECT ON DATABASE nusadb TO @x",
+    "CREATE POLICY p@x ON t TO @x USING (true)",
+    "ALTER TABLE t2 OWNER TO @x",
+];
+
+/// A cluster whose default database holds the objects [`NAMING_STATEMENTS`] name.
+async fn naming_fixture() -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Connection<TcpStream>,
+) {
+    let (addr, _cluster, server) = start_cluster().await;
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT, v INT)",
+        "CREATE TABLE t2 (id INT)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE SCHEMA s",
+        "CREATE SEQUENCE q",
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    ] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    (addr, server, root)
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "every statement that names a role raced with a drop of it, in both orders, at each \
+              isolation level"
+)]
+async fn a_drop_never_leaves_a_privilege_or_policy_naming_the_dropped_role() {
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let (addr, server, mut root) = naming_fixture().await;
+        let mut a = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut b = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut cell = 0;
+        for template in NAMING_STATEMENTS {
+            for (drop_first, survivor_ends_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                cell += 1;
+                let x = format!("x{cell}");
+                let other = template.replace("@x", &x);
+                let drop = format!("DROP ROLE {x}");
+                let context = format!("{level}: {other} / {drop}, drop first {drop_first}");
+                assert_eq!(
+                    run(&mut root, &format!("CREATE ROLE {x}")).await,
+                    done("CREATE ROLE"),
+                    "{context}"
+                );
+                begin_reading(&mut a, level).await;
+                begin_reading(&mut b, level).await;
+                let (first, second) = if drop_first {
+                    (&drop, &other)
+                } else {
+                    (&other, &drop)
+                };
+                let first_out = run(&mut a, first).await;
+                assert!(
+                    matches!(first_out, Outcome::Done(_)),
+                    "{context}: {first_out:?}"
+                );
+                // The second statement goes over the extended protocol in every other cell.
+                assert_eq!(
+                    run_either(&mut b, second, cell % 2 == 0).await,
+                    err("40001"),
+                    "{context}"
+                );
+                let (ends_first, ends_last, last) = if survivor_ends_first {
+                    (&mut a, &mut b, "ROLLBACK")
+                } else {
+                    (&mut b, &mut a, "COMMIT")
+                };
+                let first_end = if survivor_ends_first {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                };
+                assert_eq!(
+                    run(ends_first, first_end).await,
+                    done(first_end),
+                    "{context}"
+                );
+                assert_eq!(run(ends_last, last).await, done(last), "{context}");
+                assert_eq!(scalar(&mut root, DANGLING_ANYWHERE).await, "0", "{context}");
+                if drop_first {
+                    // A role made later under the dropped name starts with nothing.
+                    assert_eq!(
+                        run(&mut root, &format!("CREATE ROLE {x}")).await,
+                        done("CREATE ROLE"),
+                        "{context}"
+                    );
+                    assert_eq!(scalar(&mut root, &rows_naming(&x)).await, "0", "{context}");
+                }
+                assert!(
+                    matches!(
+                        run(&mut root, "ALTER TABLE t2 OWNER TO \"nusadb-root\"").await,
+                        Outcome::Done(_)
+                    ),
+                    "{context}"
+                );
+            }
+        }
+        // Committed after the drop's transaction began, the row is still seen, and refuses it.
+        for template in NAMING_STATEMENTS {
+            cell += 1;
+            let x = format!("x{cell}");
+            let other = template.replace("@x", &x);
+            assert_eq!(
+                run(&mut root, &format!("CREATE ROLE {x}")).await,
+                done("CREATE ROLE")
+            );
+            begin_reading(&mut a, level).await;
+            assert!(
+                matches!(run(&mut root, &other).await, Outcome::Done(_)),
+                "{level}: {other}"
+            );
+            assert_eq!(
+                run(&mut a, &format!("DROP ROLE {x}")).await,
+                err("2BP01"),
+                "{level}: {other}"
+            );
+            assert_eq!(run(&mut a, "ROLLBACK").await, done("ROLLBACK"));
+            assert!(
+                matches!(
+                    run(&mut root, "ALTER TABLE t2 OWNER TO \"nusadb-root\"").await,
+                    Outcome::Done(_)
+                ),
+                "{level}"
+            );
+        }
+        // Dropped after the grant's transaction began, the role is not found by the grant.
+        for template in NAMING_STATEMENTS
+            .iter()
+            .filter(|t| !t.starts_with("CREATE POLICY"))
+        {
+            cell += 1;
+            let x = format!("x{cell}");
+            let other = template.replace("@x", &x);
+            assert_eq!(
+                run(&mut root, &format!("CREATE ROLE {x}")).await,
+                done("CREATE ROLE")
+            );
+            begin_reading(&mut b, level).await;
+            assert_eq!(
+                run(&mut root, &format!("DROP ROLE {x}")).await,
+                done("DROP ROLE")
+            );
+            assert_eq!(run(&mut b, &other).await, err("42704"), "{level}: {other}");
+            assert_eq!(run(&mut b, "ROLLBACK").await, done("ROLLBACK"));
+        }
+        assert_eq!(scalar(&mut root, DANGLING_ANYWHERE).await, "0", "{level}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "each order of a drop and a database owner record, at each isolation level"
+)]
+async fn a_drop_and_a_database_owner_record_do_not_cross() {
+    let (addr, _cluster, server) = start_cluster().await;
+    let err = |code: &str| Outcome::Error(code.to_owned());
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    let mut dropper = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    assert_eq!(
+        run(&mut root, "CREATE ROLE zed LOGIN CREATEDB").await,
+        done("CREATE ROLE")
+    );
+    let mut zed = connect_as(addr, "nusadb", "zed").await.unwrap();
+    assert_eq!(
+        run(&mut zed, "CREATE DATABASE zdb").await,
+        done("CREATE DATABASE")
+    );
+    let missing_owner = "SELECT count(*) FROM nusadb_databases WHERE owner NOT IN \
+                         (SELECT name FROM nusadb_roles) AND owner <> 'nusadb-root'";
+    for (round, level) in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"]
+        .into_iter()
+        .enumerate()
+    {
+        // The drop first: while it is open, neither statement records the name, and afterwards
+        // the name is no role.
+        let ren = format!("ren{round}");
+        assert_eq!(
+            run(&mut root, &format!("CREATE ROLE {ren} LOGIN CREATEDB")).await,
+            done("CREATE ROLE")
+        );
+        let mut login = connect_as(addr, "nusadb", &ren).await.unwrap();
+        begin_reading(&mut dropper, level).await;
+        assert_eq!(
+            run(&mut dropper, &format!("DROP ROLE {ren}")).await,
+            done("DROP ROLE"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut root, &format!("ALTER DATABASE zdb OWNER TO {ren}")).await,
+            err("40001"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut login, &format!("CREATE DATABASE {ren}db")).await,
+            err("40001"),
+            "{level}"
+        );
+        assert_eq!(run(&mut dropper, "COMMIT").await, done("COMMIT"));
+        assert_eq!(
+            run(&mut root, &format!("ALTER DATABASE zdb OWNER TO {ren}")).await,
+            err("42704"),
+            "{level}"
+        );
+        assert_eq!(
+            run(&mut login, &format!("CREATE DATABASE {ren}db")).await,
+            err("42501"),
+            "{level}"
+        );
+        // The record first, made after the drop's transaction began: the drop sees it.
+        let own = format!("own{round}");
+        assert_eq!(
+            run(&mut root, &format!("CREATE ROLE {own} LOGIN CREATEDB")).await,
+            done("CREATE ROLE")
+        );
+        let mut owner = connect_as(addr, "nusadb", &own).await.unwrap();
+        for record in [
+            format!("CREATE DATABASE {own}db"),
+            format!("ALTER DATABASE zdb OWNER TO {own}"),
+        ] {
+            begin_reading(&mut dropper, level).await;
+            let recorder = if record.starts_with("CREATE") {
+                &mut owner
+            } else {
+                &mut root
+            };
+            assert!(
+                matches!(run(recorder, &record).await, Outcome::Done(_)),
+                "{level}: {record}"
+            );
+            assert_eq!(
+                run(&mut dropper, &format!("DROP ROLE {own}")).await,
+                err("2BP01"),
+                "{level}: {record}"
+            );
+            assert_eq!(run(&mut dropper, "ROLLBACK").await, done("ROLLBACK"));
+            for sql in [
+                format!("ALTER DATABASE {own}db OWNER TO zed"),
+                "ALTER DATABASE zdb OWNER TO zed".to_owned(),
+            ] {
+                assert!(
+                    matches!(run(&mut root, &sql).await, Outcome::Done(_)),
+                    "{level}: {sql}"
+                );
+            }
+        }
+        assert_eq!(
+            run(&mut root, &format!("DROP ROLE {own}")).await,
+            done("DROP ROLE")
+        );
+        // Run at once, from two sessions, a drop and a record of one name never both succeed.
+        for i in 0..20 {
+            let name = format!("c{round}x{i}");
+            assert_eq!(
+                run(&mut root, &format!("CREATE ROLE {name} LOGIN CREATEDB")).await,
+                done("CREATE ROLE")
+            );
+            let mut creator = connect_as(addr, "nusadb", &name).await.unwrap();
+            let drop = format!("DROP ROLE {name}");
+            let create = format!("CREATE DATABASE {name}db");
+            let (dropped, created) =
+                tokio::join!(run(&mut dropper, &drop), run(&mut creator, &create));
+            assert!(
+                !(dropped == done("DROP ROLE") && created == done("CREATE DATABASE")),
+                "{level}: {name}"
+            );
+            if created == done("CREATE DATABASE") {
+                assert!(
+                    matches!(
+                        run(&mut root, &format!("ALTER DATABASE {name}db OWNER TO zed")).await,
+                        Outcome::Done(_)
+                    ),
+                    "{level}: {name}"
+                );
+            }
+            assert_eq!(
+                scalar(&mut root, missing_owner).await,
+                "0",
+                "{level}: {name}"
+            );
+        }
+    }
+    server.abort();
+}
+
 /// Run `sql` over the extended protocol when `extended`, else as a simple query.
 async fn run_either(client: &mut Connection<TcpStream>, sql: &str, extended: bool) -> Outcome {
     if extended {

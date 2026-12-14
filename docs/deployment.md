@@ -1223,6 +1223,39 @@ REVOKE "nusadb-root" FROM app;   -- for each row that should not be there
 A role that owns a database can no longer be dropped (`2BP01`); give the database to another role
 with `ALTER DATABASE ... OWNER TO` first.
 
+**Privileges and policies of dropped roles.** `DROP ROLE` is now refused (`2BP01`) while the role
+holds or has granted a privilege, on a table or a column or any other object, or a row-level security
+policy names it; the message lists them, and the
+[SQL reference](sql-reference.md#access-control) shows the `REVOKE` and `ALTER POLICY`
+statements that clear them. Earlier releases removed a dropped role's table-wide grants and kept
+its column grants and its place in policies, and could keep a grant or an owner given to a role
+while it was being dropped. Rows that name a role no longer there are listed, connected to each
+database in turn, by:
+
+```sql
+SELECT role, what, target FROM (
+    SELECT grantee AS role, 'holds' AS what, kind || ' ' || object AS target FROM nusadb_privileges
+    UNION ALL SELECT grantor, 'granted', kind || ' ' || object FROM nusadb_privileges
+    UNION ALL SELECT grantee, 'holds', 'COLUMN ' || object || '.' || "column"
+        FROM nusadb_column_privileges
+    UNION ALL SELECT grantor, 'granted', 'COLUMN ' || object || '.' || "column"
+        FROM nusadb_column_privileges
+    UNION ALL SELECT owner, 'owns', kind || ' ' || object FROM nusadb_owners
+    UNION ALL SELECT unnest(string_to_array(roles, ',')), 'policy',
+        name || ' ON ' || schema || '.' || "table" FROM nusadb_policies
+) AS named
+WHERE role NOT IN (SELECT name FROM nusadb_roles) AND role NOT IN ('public', 'nusadb-root')
+ORDER BY role, what, target;
+```
+
+Rows that `holds` are removed when a role of that name is created, or renamed to that name, so a
+new role starts without them. The others stay: a login with no role of its own owns what it
+creates and is the grantor of what it grants, under its login name, and a role created later under
+that name takes them over, as it takes over a policy that names it. For a name that is no such
+login, give the objects to another role with `ALTER ... OWNER TO`, revoke the grants it made from
+the roles that hold them, and take the name out of the policies with `ALTER POLICY ... TO` (or drop
+the policy) before a role of that name is created.
+
 **Object owners from earlier releases.** Releases before owner records for views, materialized
 views, sequences, functions, procedures, types and domains created those objects without an owner;
 tables and schemas always had one. Such an object reads as owned by the bootstrap superuser, so the

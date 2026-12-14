@@ -6196,9 +6196,6 @@ fn intercept_database_stmt(
                 cluster, engine, state, read_only, login, settings, ad,
             ));
         },
-        Statement::DropRole(dr) if !read_only => {
-            return refuse_dropping_database_owner(cluster, engine, state, login, settings, dr);
-        },
         _ => return None,
     };
     if read_only {
@@ -6246,89 +6243,19 @@ fn intercept_database_stmt(
     Some((outcome, state))
 }
 
-/// `DROP ROLE` of a role that owns a database is refused (`2BP01`), naming the database: the
-/// owner record keeps the name, so a role made later under it would own the database. `None` lets
-/// the statement run as usual, which is also how a role the session may not drop, or one missing
-/// from the connected database, is answered. Inside an open block a refusal fails the block.
-fn refuse_dropping_database_owner(
-    cluster: &dyn DatabaseCluster,
-    engine: &dyn StorageEngine,
-    state: TxnState,
-    login: &str,
-    settings: &std::sync::Mutex<HashMap<String, String>>,
-    dr: &nusadb_sql::ast::DropRole,
-) -> Option<(Result<ExecutionResult, nusadb_sql::Error>, TxnState)> {
-    use nusadb_sql::rbac::{lookup_role, may_administer_role};
-    if matches!(state, TxnState::Failed { .. }) {
-        return None;
-    }
-    let owners = cluster.list_owners();
-    let role = effective_user(login, settings);
-    // The refusal the statement would meet first, read as the statement reads: every name may be
-    // dropped by the session, then each in turn exists and owns nothing.
-    let read = |txn: TxnId| -> Result<Option<nusadb_sql::Error>, nusadb_sql::Error> {
-        for name in &dr.names {
-            if !may_administer_role(engine, txn, &role, name)? {
-                return Ok(None);
-            }
-        }
-        for name in &dr.names {
-            if lookup_role(engine, txn, name)?.is_none() {
-                if dr.if_exists {
-                    continue;
-                }
-                return Ok(None);
-            }
-            if let Some((database, _)) = owners.iter().find(|(_, o)| o.as_deref() == Some(name)) {
-                return Ok(Some(nusadb_sql::Error::DependentObjects(format!(
-                    "cannot drop role `{name}`: it owns database `{database}`; give the database \
-                     to another role with ALTER DATABASE ... OWNER TO first"
-                ))));
-            }
-        }
-        Ok(None)
-    };
-    let refusal = if let Some(txn) = state.open_txn() {
-        read(txn)
-    } else {
-        let txn = match engine.begin(IsolationLevel::default()) {
-            Ok(txn) => txn,
-            Err(e) => return Some((Err(e.into()), state)),
-        };
-        let _unwind = RollbackOnUnwind::new(engine, txn);
-        let answer = read(txn);
-        let _ = deferred::rollback(engine, txn);
-        answer
-    };
-    let error = match refusal {
-        Ok(None) => return None,
-        Ok(Some(e)) | Err(e) => e,
-    };
-    let state = match state {
-        TxnState::Active {
-            txn,
-            isolation,
-            started,
-            ..
-        } => TxnState::Failed {
-            txn,
-            isolation,
-            started,
-        },
-        other => other,
-    };
-    Some((Err(error), state))
-}
-
-/// For `ALTER ROLE ... RENAME TO`, make the cluster's recorded database owners readable to the
-/// statement while it runs ([`database_owners_scope`](nusadb_sql::rbac::database_owners_scope)):
-/// it reads them once it holds the two names, and refuses to rename a role a database is recorded
-/// under, or to give a role such a name. `None` for every other statement.
+/// For `DROP ROLE` and `ALTER ROLE ... RENAME TO`, make the cluster's recorded database owners
+/// readable to the statement while it runs
+/// ([`database_owners_scope`](nusadb_sql::rbac::database_owners_scope)): it reads them once it
+/// holds the names, and refuses to drop or rename a role a database is recorded under, or to give a
+/// role such a name. `None` for every other statement.
 fn database_owners_for(
     stmt: &nusadb_sql::ast::Statement,
     cluster: &Arc<dyn DatabaseCluster>,
 ) -> Option<nusadb_sql::rbac::DatabaseOwnersGuard> {
-    if !matches!(stmt, nusadb_sql::ast::Statement::RenameRole(_)) {
+    if !matches!(
+        stmt,
+        nusadb_sql::ast::Statement::RenameRole(_) | nusadb_sql::ast::Statement::DropRole(_)
+    ) {
         return None;
     }
     let cluster = Arc::clone(cluster);

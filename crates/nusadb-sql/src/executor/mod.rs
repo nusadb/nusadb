@@ -6479,6 +6479,37 @@ pub(super) fn rename_policies_for_table(
     Ok(())
 }
 
+/// The `(schema, table, policy)` of every row-level security policy whose role list names the role
+/// `name`, read as `txn` reads.
+pub(super) fn policies_naming_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Vec<(String, String, String)>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, POLICY_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, name) {
+            continue;
+        }
+        let row = decode_policy_row(&bytes)?;
+        if let (
+            Some(ast::Value::Text(table)),
+            Some(ast::Value::Text(policy)),
+            Some(ast::Value::Text(roles)),
+            Some(ast::Value::Text(schema)),
+        ) = (row.first(), row.get(1), row.get(3), row.get(7))
+            && roles.split(',').any(|role| role == name)
+        {
+            found.push((schema.clone(), table.clone(), policy.clone()));
+        }
+    }
+    Ok(found)
+}
+
 /// `ALTER ROLE ... RENAME TO`: every policy whose role list names the role `old` names `new` in its
 /// place. A row an earlier release wrote keeps its width.
 pub(super) fn rename_role_in_policies(
@@ -6527,11 +6558,21 @@ pub(super) fn rename_role_in_policies(
 /// `CREATE POLICY`: persist a validated policy. A duplicate name on the same table is a
 /// (standard SQL) error, so a policy is never silently overwritten. When `p.replace` is set (an
 /// `ALTER POLICY` lowered to a row rewrite), any existing policy of the same name is dropped first.
+///
+/// The roles the policy names are held shared for the rest of the transaction (see
+/// [`crate::rbac::claim_role_names`]), so a `DROP ROLE` of one of them in another open transaction
+/// and this statement do not both commit: whichever comes second is refused with `40001`.
 fn run_create_policy(
     p: &crate::planner::CreatePolicyPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    crate::rbac::claim_role_names(
+        engine,
+        txn,
+        p.roles.iter().map(String::as_str),
+        nusadb_core::engine::RowLockMode::Shared,
+    )?;
     let cat = ensure_policy_catalog(engine, txn)?;
     if p.replace {
         delete_policy_row(engine, txn, &p.schema, &p.table, &p.name)?;
