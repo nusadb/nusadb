@@ -667,6 +667,30 @@ fn a_corrupt_live_log_and_an_unreached_position_are_refused() {
     assert!(err.to_string().contains("ends at log position"), "{err}");
 }
 
+/// The spill file of a restore's scratch database is removed with the rest of it: one a crashed
+/// restore left goes at the next open of the database and at the next restore into the directory,
+/// and a finished restore leaves none.
+#[test]
+fn the_spill_file_of_a_restore_is_never_left_behind() {
+    let h = history();
+    let left = h.dir.path().join("btree.wal.restoring.spill");
+    std::fs::write(&left, b"spilled pages").unwrap();
+    drop(BtreeEngine::open(h.dir.path().join("btree.wal")).unwrap());
+    assert!(!left.exists(), "an open left the spill file");
+
+    let out = tempfile::tempdir().unwrap();
+    let left = out.path().join("btree.wal.restoring.spill");
+    std::fs::write(&left, b"spilled pages").unwrap();
+    BtreeEngine::restore_from_archive(
+        h.archive.path(),
+        RecoveryTarget::Latest,
+        &out.path().join("btree.wal"),
+        None,
+    )
+    .unwrap();
+    assert!(!left.exists(), "a restore left the spill file");
+}
+
 /// A restore that dies after forking the archive but before publishing its result, run again to
 /// the same moment, yields exactly the rows the first attempt would have.
 #[test]

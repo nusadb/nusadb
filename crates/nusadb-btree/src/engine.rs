@@ -2814,6 +2814,7 @@ impl BtreeEngine {
         let _ = std::fs::remove_file(ckpt_path(&scratch));
         let _ = std::fs::remove_file(ckpt_tmp_path(&scratch));
         let _ = std::fs::remove_dir_all(pages_dir(&scratch));
+        let _ = std::fs::remove_file(spill_path(&scratch));
         remove_format_files(&scratch);
         // The key, before anything of the archive or the destination changes.
         let archive_key = crate::crypt::archive_key(archive, master_key)?;
@@ -2841,6 +2842,7 @@ impl BtreeEngine {
             let _ = std::fs::remove_file(ckpt_path(&scratch));
             let _ = std::fs::remove_file(ckpt_tmp_path(&scratch));
             let _ = std::fs::remove_dir_all(pages_dir(&scratch));
+            let _ = std::fs::remove_file(spill_path(&scratch));
             let _ = std::fs::remove_file(lock_path(&scratch));
             remove_format_files(&scratch);
             let _ = settle_pending_fork(archive);
@@ -3013,6 +3015,7 @@ impl BtreeEngine {
         if let Some(dir) = out_wal.parent() {
             sync_dir(dir)?;
         }
+        let _ = std::fs::remove_file(spill_path(scratch));
         let _ = std::fs::remove_file(lock_path(scratch));
         PendingFork::clear(archive)
     }
@@ -4837,6 +4840,7 @@ fn remove_leftover_scratch(path: &Path) {
     let _ = std::fs::remove_file(ckpt_tmp_path(&scratch));
     let _ = std::fs::remove_file(ckpt_path(&scratch));
     let _ = std::fs::remove_dir_all(pages_dir(&scratch));
+    let _ = std::fs::remove_file(spill_path(&scratch));
     let _ = std::fs::remove_file(lock_path(&scratch));
     let _ = std::fs::remove_file(crate::crypt::envelope_path(&scratch));
     remove_format_files(&scratch);
@@ -5030,13 +5034,19 @@ fn lock_path(wal: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
-/// The scratch file changed pages may leave memory for, beside the log (`<wal>.spill`). It is
-/// never read by recovery; where the platform allows, it is unlinked at once and vanishes with
-/// the process.
-fn open_spill_file(wal: &Path) -> Result<File> {
+/// The spill file beside the log: `<wal>.spill`.
+fn spill_path(wal: &Path) -> std::path::PathBuf {
     let mut path = wal.as_os_str().to_owned();
     path.push(".spill");
-    let path = std::path::PathBuf::from(path);
+    std::path::PathBuf::from(path)
+}
+
+/// The scratch file changed pages may leave memory for, beside the log (`<wal>.spill`). It is
+/// never read by recovery; where the platform allows, it is unlinked at once and vanishes with
+/// the process. Elsewhere it stays when the engine closes, and the next open empties it; a
+/// restore removes the one of its scratch database, which nothing opens again.
+fn open_spill_file(wal: &Path) -> Result<File> {
+    let path = spill_path(wal);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
