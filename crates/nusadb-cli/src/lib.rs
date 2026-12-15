@@ -913,11 +913,10 @@ pub fn is_complete_statement(buf: &str) -> bool {
 mod tls_tests {
     use super::tls_client_config;
 
-    const CA_PEM: &[u8] = include_bytes!("../tests/data/localhost-cert.pem");
-
     #[test]
     fn builds_from_a_valid_ca_certificate() {
-        assert!(tls_client_config(CA_PEM).is_ok());
+        let own = nusadb_test_utils::certs::localhost();
+        assert!(tls_client_config(own.cert.as_bytes()).is_ok());
     }
 
     #[test]

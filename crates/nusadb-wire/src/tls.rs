@@ -145,36 +145,30 @@ pub fn server_config_mtls_from_files(
 
 #[cfg(test)]
 mod tests {
+    use nusadb_test_utils::certs;
+
     use super::{server_config, server_config_mtls};
     use crate::error::WireError;
 
-    // A self-signed P-256 certificate (CN=localhost, SAN DNS:localhost) and its
-    // PKCS#8 key, valid for ~100 years — shared with the integration TLS test.
-    const CERT_PEM: &[u8] = include_bytes!("../tests/data/localhost-cert.pem");
-    const KEY_PEM: &[u8] = include_bytes!("../tests/data/localhost-key.pem");
-
-    // A CA + CA-signed server cert/key for mutual TLS. The matching client
-    // cert/key live alongside them and drive the integration handshake test.
-    const CA_PEM: &[u8] = include_bytes!("../tests/data/ca-cert.pem");
-    const MTLS_SERVER_CERT: &[u8] = include_bytes!("../tests/data/mtls-server-cert.pem");
-    const MTLS_SERVER_KEY: &[u8] = include_bytes!("../tests/data/mtls-server-key.pem");
-
     #[test]
     fn builds_a_config_from_valid_pem() {
-        assert!(server_config(CERT_PEM, KEY_PEM).is_ok());
+        let tls = certs::localhost();
+        assert!(server_config(tls.cert.as_bytes(), tls.key.as_bytes()).is_ok());
     }
 
     #[test]
     fn empty_certificate_pem_is_rejected() {
-        let err = server_config(b"", KEY_PEM).unwrap_err();
+        let tls = certs::localhost();
+        let err = server_config(b"", tls.key.as_bytes()).unwrap_err();
         assert!(matches!(err, WireError::Tls(_)));
     }
 
     #[test]
     fn garbage_key_is_rejected() {
+        let tls = certs::localhost();
         assert!(
             server_config(
-                CERT_PEM,
+                tls.cert.as_bytes(),
                 b"-----BEGIN PRIVATE KEY-----\nbad\n-----END PRIVATE KEY-----\n"
             )
             .is_err()
@@ -183,12 +177,16 @@ mod tests {
 
     #[test]
     fn mtls_config_builds_with_a_client_ca() {
-        assert!(server_config_mtls(MTLS_SERVER_CERT, MTLS_SERVER_KEY, CA_PEM).is_ok());
+        let tls = certs::mutual_tls();
+        let (cert, key) = (tls.server.cert.as_bytes(), tls.server.key.as_bytes());
+        assert!(server_config_mtls(cert, key, tls.ca.as_bytes()).is_ok());
     }
 
     #[test]
     fn mtls_config_rejects_an_empty_client_ca() {
-        let err = server_config_mtls(MTLS_SERVER_CERT, MTLS_SERVER_KEY, b"").unwrap_err();
+        let tls = certs::mutual_tls();
+        let (cert, key) = (tls.server.cert.as_bytes(), tls.server.key.as_bytes());
+        let err = server_config_mtls(cert, key, b"").unwrap_err();
         assert!(matches!(err, WireError::Tls(_)));
     }
 }

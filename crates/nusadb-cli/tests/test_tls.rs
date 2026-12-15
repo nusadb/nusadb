@@ -13,13 +13,11 @@ use std::sync::Arc;
 use nusadb_btree::BtreeEngine;
 use nusadb_cli::{collect_result, handshake, tls_client_config};
 use nusadb_core::StorageEngine;
+use nusadb_test_utils::certs;
 use nusadb_wire::{Connection, ServerConfig, serve_with_shutdown, tls};
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
-
-const CERT_PEM: &[u8] = include_bytes!("data/localhost-cert.pem");
-const KEY_PEM: &[u8] = include_bytes!("data/localhost-key.pem");
 
 #[tokio::test]
 async fn cli_runs_sql_against_a_tls_server() {
@@ -27,8 +25,9 @@ async fn cli_runs_sql_against_a_tls_server() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let own = certs::localhost();
     let config = ServerConfig {
-        tls: Some(tls::server_config(CERT_PEM, KEY_PEM).unwrap()),
+        tls: Some(tls::server_config(own.cert.as_bytes(), own.key.as_bytes()).unwrap()),
         ..Default::default()
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -38,7 +37,7 @@ async fn cli_runs_sql_against_a_tls_server() {
 
     // Client: the same path `nusadb-cli --tls --tls-ca <cert> --tls-domain localhost` takes.
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = TlsConnector::from(Arc::new(tls_client_config(CERT_PEM).unwrap()));
+    let connector = TlsConnector::from(Arc::new(tls_client_config(own.cert.as_bytes()).unwrap()));
     let server_name = ServerName::try_from("localhost").unwrap();
     let stream = connector
         .connect(server_name, tcp)
@@ -74,8 +73,9 @@ async fn wrong_ca_fails_the_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let own = certs::localhost();
     let config = ServerConfig {
-        tls: Some(tls::server_config(CERT_PEM, KEY_PEM).unwrap()),
+        tls: Some(tls::server_config(own.cert.as_bytes(), own.key.as_bytes()).unwrap()),
         ..Default::default()
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -86,7 +86,7 @@ async fn wrong_ca_fails_the_handshake() {
     // The certificate is valid for `localhost` only; verifying it against a different server name
     // must fail the handshake, so a misconfigured client never talks to the wrong host.
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = TlsConnector::from(Arc::new(tls_client_config(CERT_PEM).unwrap()));
+    let connector = TlsConnector::from(Arc::new(tls_client_config(own.cert.as_bytes()).unwrap()));
     let wrong_name = ServerName::try_from("not-the-server").unwrap();
     let handshake = connector.connect(wrong_name, tcp).await;
     assert!(

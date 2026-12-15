@@ -110,6 +110,8 @@ sqllogictest   = "0.21"
 proptest       = "1"
 tokio-test     = "0.4"
 tempfile       = "3"
+# Makes the certificates of the TLS tests as they run, so no private key is kept in the repository.
+rcgen          = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn        = "deny"

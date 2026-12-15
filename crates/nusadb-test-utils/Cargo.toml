@@ -15,3 +15,4 @@ workspace = true
 [dependencies]
 nusadb-core = { workspace = true }
 tempfile    = { workspace = true }
+rcgen       = { workspace = true }

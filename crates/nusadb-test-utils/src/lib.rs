@@ -7,6 +7,8 @@
 // intended behavior, so the production-grade `expect`/panic-doc lints don't apply here.
 #![allow(missing_docs, clippy::expect_used, clippy::missing_panics_doc)]
 
+pub mod certs;
+
 /// Create a temporary directory for tests that need on-disk state.
 #[must_use]
 pub fn temp_dir() -> tempfile::TempDir {
