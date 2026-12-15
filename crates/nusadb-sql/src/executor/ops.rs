@@ -407,34 +407,72 @@ pub(super) const fn is_hash_safe_key_type(ty: nusadb_core::ColumnType) -> bool {
 ///
 /// Nesting is handled by [`execute_op`]'s own recursion: a sub-plan executed here re-enters
 /// `execute_op`, whose operator arms pre-resolve their own predicates in turn.
-#[allow(
-    clippy::too_many_lines,
-    reason = "flat one-arm-per-expression-kind descent; length tracks the expression grammar"
-)]
 pub(super) fn resolve_subqueries(
     expr: &mut TypedExpr,
     engine: &dyn StorageEngine,
     txn: TxnId,
+) -> Result<(), Error> {
+    resolve_subqueries_with(expr, &mut |plan, limit| {
+        run_subquery(plan, limit, engine, txn)
+    })
+}
+
+/// Gives [`resolve_subqueries_with`] the rows of a subquery's plan: the first `limit` of them, or
+/// all of them.
+pub(super) type RunSubquery<'r> =
+    dyn FnMut(crate::planner::SelectPlan, Option<usize>) -> Result<Vec<Row>, Error> + 'r;
+
+/// Run a subquery's plan, for no more than `limit` rows when there is one. A set that is kept whole
+/// must fit the work memory.
+pub(super) fn run_subquery(
+    plan: crate::planner::SelectPlan,
+    limit: Option<usize>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    let op = crate::planner::plan_select(plan);
+    let Some(limit) = limit else {
+        return collect_within_work_mem(&op, engine, txn);
+    };
+    let mut source = super::stream::stream_op(&op, engine, txn)?;
+    let mut rows = Vec::with_capacity(limit);
+    while rows.len() < limit
+        && let Some(row) = source.try_next()?
+    {
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// [`resolve_subqueries`], with the rows of each subquery taken from `run`. The subqueries of one
+/// expression are always asked for in the same order.
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat one-arm-per-expression-kind descent; length tracks the expression grammar"
+)]
+pub(super) fn resolve_subqueries_with(
+    expr: &mut TypedExpr,
+    run: &mut RunSubquery<'_>,
 ) -> Result<(), Error> {
     use crate::planner::TypedExprKind as K;
     crate::stack::check()?;
     // Descend into children first (an `InSubquery` probe is descended when the node is rewritten).
     match &mut expr.kind {
         K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
-            resolve_subqueries(left, engine, txn)?;
-            resolve_subqueries(right, engine, txn)?;
+            resolve_subqueries_with(left, run)?;
+            resolve_subqueries_with(right, run)?;
         },
         K::Unary { expr: inner, .. }
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => resolve_subqueries(inner, engine, txn)?,
+        | K::Cast(inner, _) => resolve_subqueries_with(inner, run)?,
         K::InList {
             expr: inner, list, ..
         } => {
-            resolve_subqueries(inner, engine, txn)?;
+            resolve_subqueries_with(inner, run)?;
             for item in list {
-                resolve_subqueries(item, engine, txn)?;
+                resolve_subqueries_with(item, run)?;
             }
         },
         K::Between {
@@ -443,15 +481,15 @@ pub(super) fn resolve_subqueries(
             high,
             ..
         } => {
-            resolve_subqueries(inner, engine, txn)?;
-            resolve_subqueries(low, engine, txn)?;
-            resolve_subqueries(high, engine, txn)?;
+            resolve_subqueries_with(inner, run)?;
+            resolve_subqueries_with(low, run)?;
+            resolve_subqueries_with(high, run)?;
         },
         K::Overlaps { s1, e1, s2, e2 } => {
-            resolve_subqueries(s1, engine, txn)?;
-            resolve_subqueries(e1, engine, txn)?;
-            resolve_subqueries(s2, engine, txn)?;
-            resolve_subqueries(e2, engine, txn)?;
+            resolve_subqueries_with(s1, run)?;
+            resolve_subqueries_with(e1, run)?;
+            resolve_subqueries_with(s2, run)?;
+            resolve_subqueries_with(e2, run)?;
         },
         K::Like {
             expr: inner,
@@ -468,8 +506,8 @@ pub(super) fn resolve_subqueries(
             pattern,
             ..
         } => {
-            resolve_subqueries(inner, engine, txn)?;
-            resolve_subqueries(pattern, engine, txn)?;
+            resolve_subqueries_with(inner, run)?;
+            resolve_subqueries_with(pattern, run)?;
         },
         K::Case {
             operand,
@@ -477,14 +515,14 @@ pub(super) fn resolve_subqueries(
             default,
         } => {
             if let Some(operand) = operand {
-                resolve_subqueries(operand, engine, txn)?;
+                resolve_subqueries_with(operand, run)?;
             }
             for branch in branches {
-                resolve_subqueries(&mut branch.when, engine, txn)?;
-                resolve_subqueries(&mut branch.then, engine, txn)?;
+                resolve_subqueries_with(&mut branch.when, run)?;
+                resolve_subqueries_with(&mut branch.then, run)?;
             }
             if let Some(default) = default {
-                resolve_subqueries(default, engine, txn)?;
+                resolve_subqueries_with(default, run)?;
             }
         },
         K::Coalesce(args)
@@ -494,30 +532,30 @@ pub(super) fn resolve_subqueries(
         | K::ArrayLiteral(args)
         | K::SetReturning { args, .. } => {
             for arg in args {
-                resolve_subqueries(arg, engine, txn)?;
+                resolve_subqueries_with(arg, run)?;
             }
         },
         K::Crypto { value, key, .. } => {
-            resolve_subqueries(value, engine, txn)?;
-            resolve_subqueries(key, engine, txn)?;
+            resolve_subqueries_with(value, run)?;
+            resolve_subqueries_with(key, run)?;
         },
         K::QuantifiedArray { expr, array, .. } => {
-            resolve_subqueries(expr, engine, txn)?;
-            resolve_subqueries(array, engine, txn)?;
+            resolve_subqueries_with(expr, run)?;
+            resolve_subqueries_with(array, run)?;
         },
         K::Subscript { base, index } => {
-            resolve_subqueries(base, engine, txn)?;
-            resolve_subqueries(index, engine, txn)?;
+            resolve_subqueries_with(base, run)?;
+            resolve_subqueries_with(index, run)?;
         },
         K::ArraySlice { base, lower, upper } => {
-            resolve_subqueries(base, engine, txn)?;
+            resolve_subqueries_with(base, run)?;
             for bound in [lower, upper].into_iter().flatten() {
-                resolve_subqueries(bound, engine, txn)?;
+                resolve_subqueries_with(bound, run)?;
             }
         },
         K::Composite(op) => {
             for child in op.children_mut() {
-                resolve_subqueries(child, engine, txn)?;
+                resolve_subqueries_with(child, run)?;
             }
         },
         K::ScalarSubquery(_)
@@ -545,23 +583,11 @@ pub(super) fn resolve_subqueries(
         expr.kind = match owned {
             K::ScalarSubquery(plan) => {
                 // One row is its value; a second is all it takes to know the subquery is wrong.
-                let op = crate::planner::plan_select(*plan);
-                let mut source = super::stream::stream_op(&op, engine, txn)?;
-                let mut rows = Vec::with_capacity(1);
-                while rows.len() < 2
-                    && let Some(row) = source.try_next()?
-                {
-                    rows.push(row);
-                }
-                drop(source);
-                K::Literal(scalar_subquery_value(rows)?)
+                K::Literal(scalar_subquery_value(run(*plan, Some(2))?)?)
             },
             K::Exists { plan, negated } => {
                 // Whether there is a row: the first one answers it.
-                let op = crate::planner::plan_select(*plan);
-                let present = super::stream::stream_op(&op, engine, txn)?
-                    .try_next()?
-                    .is_some();
+                let present = !run(*plan, Some(1))?.is_empty();
                 K::Literal(ast::Value::Bool(present ^ negated))
             },
             K::InSubquery {
@@ -569,10 +595,9 @@ pub(super) fn resolve_subqueries(
                 plan,
                 negated,
             } => {
-                resolve_subqueries(&mut probe, engine, txn)?;
+                resolve_subqueries_with(&mut probe, run)?;
                 let elem_ty = probe.ty;
-                let rows =
-                    collect_within_work_mem(&crate::planner::plan_select(*plan), engine, txn)?;
+                let rows = run(*plan, None)?;
                 let list = rows
                     .into_iter()
                     .map(|mut row| TypedExpr {
@@ -596,10 +621,9 @@ pub(super) fn resolve_subqueries(
                 all,
                 plan,
             } => {
-                resolve_subqueries(&mut probe, engine, txn)?;
+                resolve_subqueries_with(&mut probe, run)?;
                 let elem_ty = probe.ty;
-                let rows =
-                    collect_within_work_mem(&crate::planner::plan_select(*plan), engine, txn)?;
+                let rows = run(*plan, None)?;
                 // `x op ANY(rows)` is `(x op r0) OR (x op r1) ...`; `ALL` uses `AND`. Reusing the
                 // binary OR/AND eval gives correct three-valued logic for free, and an empty subquery
                 // collapses to the identity (ANY -> FALSE, ALL -> TRUE).

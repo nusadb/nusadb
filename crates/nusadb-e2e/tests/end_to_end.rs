@@ -6279,6 +6279,76 @@ fn a_correlated_subquery_in_a_write_over_a_partitioned_parent_is_refused() {
 }
 
 #[test]
+fn a_write_over_a_parent_reads_the_tables_as_they_were_before_it() {
+    // The parent and its descendants are written one after another; what the statement reads
+    // besides its target rows must not hold rows it changed on the way.
+    for setup in [
+        &[
+            "CREATE TABLE p (id INT, x INT) PARTITION BY RANGE (id)",
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO p VALUES (1, 1), (11, 5)",
+        ][..],
+        &[
+            "CREATE TABLE p (id INT, x INT)",
+            "CREATE TABLE c (more INT) INHERITS (p)",
+            "INSERT INTO p VALUES (1, 1)",
+            "INSERT INTO c VALUES (11, 5, 0)",
+        ][..],
+    ] {
+        for (sql, want) in [
+            (
+                "UPDATE p SET x = x + (SELECT sum(o.x) FROM p o)",
+                &[(1, 7), (11, 11)][..],
+            ),
+            (
+                "UPDATE p SET x = 9 WHERE x IN (SELECT o.x FROM p o WHERE o.x < 6)",
+                &[(1, 9), (11, 9)][..],
+            ),
+            (
+                "UPDATE p SET x = 0 WHERE 1 = ANY (SELECT o.x FROM p o)",
+                &[(1, 0), (11, 0)][..],
+            ),
+            (
+                "UPDATE p SET x = p.x + s.x FROM p s WHERE s.id = 1",
+                &[(1, 2), (11, 6)][..],
+            ),
+            (
+                "UPDATE p SET x = p.x + s.n FROM (SELECT sum(x) AS n FROM p) s",
+                &[(1, 7), (11, 11)][..],
+            ),
+            (
+                "DELETE FROM p WHERE EXISTS (SELECT 1 FROM p o WHERE o.id = 1)",
+                &[][..],
+            ),
+            (
+                "DELETE FROM p USING p s WHERE s.id = 1 AND s.x <= p.x",
+                &[][..],
+            ),
+            (
+                "DELETE FROM p WHERE x >= (SELECT min(o.x) FROM p o) AND 2 = (SELECT count(*) FROM p)",
+                &[][..],
+            ),
+        ] {
+            let engine = BtreeEngine::new();
+            for statement in setup {
+                run(&engine, statement);
+            }
+            run(&engine, sql);
+            let want: Vec<Vec<Value>> = want
+                .iter()
+                .map(|&(id, x)| vec![Value::Int(id), Value::Int(x)])
+                .collect();
+            assert_eq!(
+                rows(run(&engine, "SELECT id, x FROM p ORDER BY id")),
+                want,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
 fn drop_table_drops_its_hnsw_vector_index() {
     // A USING hnsw vector index lives in the SQL-layer catalog (not the engine index
     // namespace); DROP TABLE must remove it so a later same-named table + index does not collide with

@@ -90,6 +90,7 @@ impl KeyedRows {
 }
 
 /// A join's source rows: in memory, or on disk once they outgrew the budget.
+#[derive(Clone)]
 pub(super) enum JoinSource {
     Memory(Vec<Row>),
     Spilled(SharedSpill),
