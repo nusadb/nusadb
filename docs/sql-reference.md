@@ -1945,6 +1945,12 @@ UPDATE` and `MERGE ... THEN UPDATE`, and what sees the new row (a `BEFORE UPDATE
 a generated column, a row-level security `WITH CHECK`, the partition the row moves to) sees the
 values so computed.
 
+A subquery in the `WHERE` or `SET` of an `UPDATE`, or in the `WHERE` of a `DELETE`, may be
+correlated to the row being changed: `UPDATE t SET n = (SELECT max(s.n) FROM s WHERE s.id = t.id)`.
+It too reads the tables as they were before the statement, the target included. In a statement that
+also writes the partitions or children of its target it is refused (`0A000`); name one partition, or
+use `FROM` / `USING`. It is not accepted in `MERGE` yet either (`0A000`).
+
 `SET column = DEFAULT` in an `UPDATE` or a `MERGE ... THEN UPDATE` assigns the column's default:
 its expression, the next value of its sequence, NULL for a column without one, and for a generated
 column (the only value it may be set to) its computed value. Through an auto-updatable view it

@@ -6216,26 +6216,65 @@ fn update_set_and_where_accept_an_uncorrelated_subquery() {
 }
 
 #[test]
-fn a_correlated_subquery_in_update_set_is_rejected_not_silently_nulled() {
-    // A correlated subquery (referencing the target row) has no per-row resolution here, so it must
-    // be rejected at eval rather than resolved against an unbound row to a wrong NULL.
+fn a_correlated_subquery_in_update_set_reads_the_row_being_updated() {
+    // The subquery runs for each target row, never once against an unbound row (a wrong NULL).
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE t (id INT NOT NULL, x INT)");
     run(&engine, "CREATE TABLE src (sid INT, v INT)");
-    run(&engine, "INSERT INTO t VALUES (1, 0)");
+    run(&engine, "INSERT INTO t VALUES (1, 0), (2, 0)");
     run(&engine, "INSERT INTO src VALUES (1, 100)");
-    assert!(
-        run_try(
-            &engine,
-            "UPDATE t SET x = (SELECT v FROM src WHERE src.sid = t.id)"
-        )
-        .is_err(),
-        "a correlated subquery in SET must be rejected, not silently set to NULL",
+    run(
+        &engine,
+        "UPDATE t SET x = (SELECT v FROM src WHERE src.sid = t.id)",
     );
-    // The row is unchanged (the failed statement made no write).
     assert_eq!(
-        rows(run(&engine, "SELECT x FROM t")),
-        vec![vec![Value::Int(0)]],
+        rows(run(&engine, "SELECT id, x FROM t ORDER BY id")),
+        vec![
+            vec![Value::Int(1), Value::Int(100)],
+            vec![Value::Int(2), Value::Null],
+        ],
+    );
+}
+
+#[test]
+fn a_correlated_subquery_in_a_write_over_a_partitioned_parent_is_refused() {
+    // The partitions are written one after another and a statement sees its own writes, so a
+    // subquery run for a later partition could read rows this statement already changed. Refused,
+    // with nothing written, rather than answered from them.
+    let engine = BtreeEngine::new();
+    for sql in [
+        "CREATE TABLE p (id INT, x INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO p VALUES (1, 1), (11, 5)",
+    ] {
+        run(&engine, sql);
+    }
+    for sql in [
+        "UPDATE p SET x = (SELECT sum(o.x) FROM p o WHERE o.id <= p.id)",
+        "DELETE FROM p WHERE EXISTS (SELECT 1 FROM p o WHERE o.id <> p.id)",
+    ] {
+        assert!(run_try(&engine, sql).is_err(), "{sql}");
+    }
+    let all = "SELECT id, x FROM p ORDER BY id";
+    assert_eq!(
+        rows(run(&engine, all)),
+        vec![
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(11), Value::Int(5)],
+        ],
+    );
+    // One partition named on its own is one table, and its subquery may read the whole tree.
+    run(
+        &engine,
+        "UPDATE p2 SET x = (SELECT sum(o.x) FROM p o WHERE o.id <= p2.id)",
+    );
+    assert_eq!(
+        rows(run(&engine, all)),
+        vec![
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(11), Value::Int(6)],
+        ],
     );
 }
 

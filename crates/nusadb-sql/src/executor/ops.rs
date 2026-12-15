@@ -1265,8 +1265,8 @@ std::thread_local! {
 
 /// Set [`DEFER_CORRELATED`] to `value` for the lifetime of the returned guard, restoring the prior
 /// value on drop (so nested sub-plan resolution stays correct). A caller that pre-resolves subqueries
-/// without a per-row pass (e.g. the UPDATE/DELETE paths) sets `true` so a correlated subquery is left
-/// in place and rejected at eval, rather than resolved against an unbound row to a wrong NULL.
+/// sets `true` so a correlated subquery is left in place, for its per-row pass to run or, without
+/// one, to be rejected at eval, rather than resolved against an unbound row to a wrong NULL.
 #[must_use]
 pub(super) fn defer_correlated(value: bool) -> DeferCorrelatedGuard {
     let previous = DEFER_CORRELATED.with(|c| c.replace(value));

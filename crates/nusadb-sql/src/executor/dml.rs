@@ -6275,9 +6275,8 @@ fn run_update_single(
     // plan; a named source is scanned; a plain UPDATE has none.
     let from_rows = join_source(plan.from_plan.as_deref(), plan.from.as_ref(), engine, txn)?;
     // Resolve any *uncorrelated* subquery in the SET values / WHERE to a literal once, before the
-    // per-row loop (for UPDATE) — e.g. `SET x = (SELECT max(v) FROM other)`. There is no per-row
-    // pass here, so defer-correlated keeps a correlated subquery (one referencing the target row) in
-    // place to be rejected at eval, rather than resolving it against an unbound row to a wrong NULL.
+    // per-row loop (for UPDATE) — e.g. `SET x = (SELECT max(v) FROM other)`. A correlated subquery
+    // (one referencing the target row) is left in place for `per_row`, which runs it for each row.
     let mut assignments = plan.assignments.clone();
     let mut filter = plan.filter.clone();
     {
@@ -6289,6 +6288,11 @@ fn run_update_single(
             super::ops::resolve_subqueries(predicate, engine, txn)?;
         }
     }
+    let per_row = PerRow {
+        enabled: fire_statement_triggers,
+        engine,
+        txn,
+    };
     // Generated columns: SET-ting one is an error; any other SET recomputes them against the
     // new row (`finalize_updated_row` per updated row below). `fills` is a no-op when none are generated.
     let fills = super::coldefault::column_fills(&plan.table, engine, txn)?;
@@ -6325,10 +6329,10 @@ fn run_update_single(
                 while let Some(frow) = candidates.next_row()? {
                     let mut combined = row.clone();
                     combined.extend(frow.iter().cloned());
-                    if predicate_matches(filter.as_ref(), &combined)? {
+                    if per_row.matches(filter.as_ref(), &combined)? {
                         let old = track_old.then(|| row.clone());
                         let mut assigned = apply_assignments_ctx(
-                            &assignments,
+                            &per_row.assignments(&assignments, &combined)?,
                             &plan.table,
                             row.clone(),
                             &combined,
@@ -6357,12 +6361,13 @@ fn run_update_single(
             if super::move_skip::moved_here(plan.table.id, tid) {
                 continue;
             }
-            if predicate_matches(filter.as_ref(), &row)? {
+            if per_row.matches(filter.as_ref(), &row)? {
                 let old = track_old.then(|| row.clone());
                 if needs_unique {
                     old_for_unique.push(row.clone());
                 }
-                let mut assigned = apply_assignments(&assignments, &plan.table, row)?;
+                let values = per_row.assignments(&assignments, &row)?;
+                let mut assigned = apply_assignments(&values, &plan.table, row)?;
                 apply_default_assignments(&mut assigned, &assignments, defaults, engine)?;
                 let new_row = finalize_updated_row(assigned, &fills, &plan.table, &coercions)?;
                 if needs_unique {
@@ -6938,13 +6943,18 @@ fn run_delete_single(
     // deleted if it matches the WHERE over `target ++ using` for *any* USING row.
     let using_rows = join_source(plan.using_plan.as_deref(), plan.using.as_ref(), engine, txn)?;
     // Resolve any uncorrelated subquery in the WHERE to a literal once, before the per-row loop —
-    // e.g. `DELETE FROM t WHERE id IN (SELECT id FROM stale)`. Defer-correlated keeps a correlated
-    // subquery in place to be rejected at eval (no per-row pass here), not mis-resolved to NULL.
+    // e.g. `DELETE FROM t WHERE id IN (SELECT id FROM stale)`. A correlated subquery is left in
+    // place for `per_row`, which runs it for each row.
     let mut filter = plan.filter.clone();
     if let Some(predicate) = filter.as_mut() {
         let _defer = super::ops::defer_correlated(true);
         super::ops::resolve_subqueries(predicate, engine, txn)?;
     }
+    let per_row = PerRow {
+        enabled: fire_statement_triggers,
+        engine,
+        txn,
+    };
     // Collect the matching rows first, so foreign keys pointing at this table can be enforced
     // (RESTRICT) or propagated (CASCADE) before any parent row is removed.
     let mut to_delete: Vec<(Tid, Row)> = Vec::new();
@@ -6959,7 +6969,7 @@ fn run_delete_single(
                 while let Some(urow) = candidates.next_row()? {
                     let mut combined = row.clone();
                     combined.extend(urow.iter().cloned());
-                    if predicate_matches(filter.as_ref(), &combined)? {
+                    if per_row.matches(filter.as_ref(), &combined)? {
                         to_delete.push((tid, row));
                         return Ok(());
                     }
@@ -6969,7 +6979,7 @@ fn run_delete_single(
         )?;
     } else {
         while let Some((tid, row)) = rows.try_next()? {
-            if predicate_matches(filter.as_ref(), &row)? {
+            if per_row.matches(filter.as_ref(), &row)? {
                 to_delete.push((tid, row));
             }
         }
@@ -8030,6 +8040,59 @@ fn defaults_by_name(
                 .and_then(Option::take)
         })
         .collect())
+}
+
+/// Runs the correlated subqueries of an `UPDATE` or `DELETE` for one target row at a time (the
+/// combined `target ++ source` row with `FROM` / `USING`), as a `SELECT` does for its rows.
+///
+/// Sound only while every row is evaluated before the first one is written: a statement sees its
+/// own writes, so a subquery that ran after some of them could read rows the statement had already
+/// changed. One table is written in that order. A statement over an inheritance or partition parent
+/// is not (each descendant is evaluated after the one before it was written), so there `enabled` is
+/// false and a correlated subquery is refused when it is evaluated.
+struct PerRow<'a> {
+    enabled: bool,
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+}
+
+impl PerRow<'_> {
+    /// Whether `expr`, whose uncorrelated subqueries are already resolved, has one to run per row.
+    fn applies(&self, expr: &TypedExpr) -> bool {
+        self.enabled && super::ops::contains_subquery(expr)
+    }
+
+    /// [`predicate_matches`], with the correlated subqueries of `filter` run for `row`.
+    fn matches(&self, filter: Option<&TypedExpr>, row: &Row) -> Result<bool, Error> {
+        match filter {
+            Some(expr) if self.applies(expr) => Ok(matches!(
+                super::ops::eval_correlated(expr, row, self.engine, self.txn)?,
+                ast::Value::Bool(true)
+            )),
+            _ => predicate_matches(filter, row),
+        }
+    }
+
+    /// `assignments` with each value that holds a correlated subquery replaced by its value for
+    /// `row`; borrowed unchanged when there is none.
+    fn assignments<'s>(
+        &self,
+        assignments: &'s [Assignment],
+        row: &Row,
+    ) -> Result<std::borrow::Cow<'s, [Assignment]>, Error> {
+        if !assignments.iter().any(|a| self.applies(&a.value)) {
+            return Ok(std::borrow::Cow::Borrowed(assignments));
+        }
+        let mut resolved = assignments.to_vec();
+        for assignment in &mut resolved {
+            if self.applies(&assignment.value) {
+                let value =
+                    super::ops::eval_correlated(&assignment.value, row, self.engine, self.txn)?;
+                assignment.value.kind = crate::planner::TypedExprKind::Literal(value);
+            }
+        }
+        Ok(std::borrow::Cow::Owned(resolved))
+    }
 }
 
 pub(super) fn predicate_matches(

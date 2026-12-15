@@ -1,0 +1,462 @@
+# p7_subquery/update_delete_correlated — subqueries in UPDATE and DELETE that read the row being
+# changed. Each one sees the tables as they were before the statement, the target included.
+
+statement ok
+CREATE TABLE kind (id INT PRIMARY KEY, name TEXT, n INT)
+
+statement ok
+INSERT INTO kind VALUES (1, 'x', 10), (2, 'y', 20)
+
+statement ok
+CREATE TABLE item (id INT PRIMARY KEY, n INT, kind_id INT)
+
+# --- EXISTS ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- NOT EXISTS ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE NOT EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+2 1 2
+3 1 NULL
+
+# --- IN ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE kind_id IN (SELECT k.id FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- NOT IN, where a NULL kind_id meets an empty set ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE kind_id NOT IN (SELECT k.id FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+2 1 2
+3 1 NULL
+
+# --- a scalar subquery in WHERE ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE (SELECT k.name FROM kind k WHERE k.id = item.kind_id) = 'x'
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- ANY ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE 10 = ANY (SELECT k.n FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- ALL, true over an empty set ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE 10 < ALL (SELECT k.n FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+2 1 2
+3 1 NULL
+
+# --- beside an indexed key ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE id = 1 AND EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- a key no row has ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE id = 99 AND EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+2 0 2
+3 0 NULL
+
+# --- under OR ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE id = 3 OR EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 1 NULL
+
+# --- an aliased target ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item AS i SET n = 1 WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = i.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- a scalar subquery in SET; no row gives NULL ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = (SELECT k.n FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 10 1
+2 20 2
+3 NULL NULL
+
+# --- several assignments, each reading the row as it was ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = kind_id, kind_id = (SELECT k.n + item.n FROM kind k WHERE k.id = item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 10
+2 2 20
+3 NULL NULL
+
+# --- inside an expression in SET ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = n + COALESCE((SELECT k.n FROM kind k WHERE k.id = item.kind_id), -1)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 10 1
+2 20 2
+3 -1 NULL
+
+# --- the target table itself, read as it was before the statement ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 + (SELECT count(*) FROM item o WHERE o.n = 0 AND o.id <= item.id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 2 1
+2 3 2
+3 4 NULL
+
+# --- EXISTS over the target table ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE EXISTS (SELECT 1 FROM item o WHERE o.id = item.id + 1)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 1 2
+3 0 NULL
+
+# --- two levels deep ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND EXISTS (SELECT 1 FROM kind z WHERE z.id = k.id + 1 AND z.id > item.id))
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- an uncorrelated subquery holding a correlated one ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 WHERE id IN (SELECT i.id FROM item i WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = i.kind_id AND k.name = 'x'))
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- UPDATE FROM, correlated to the target ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = z.n FROM kind z WHERE z.id = item.kind_id AND EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 10 1
+2 0 2
+3 0 NULL
+
+# --- UPDATE FROM, correlated to the source ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = (SELECT max(k.n) FROM kind k WHERE k.id >= z.id) FROM kind z WHERE z.id = item.kind_id
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 20 1
+2 20 2
+3 0 NULL
+
+# --- UPDATE FROM, an equality with a subquery is not a join key ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+UPDATE item SET n = 1 FROM kind z WHERE item.kind_id + (SELECT count(*) FROM kind k WHERE k.id = item.kind_id) = z.id
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 1 1
+2 0 2
+3 0 NULL
+
+# --- DELETE EXISTS ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+DELETE FROM item WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+2 0 2
+3 0 NULL
+
+# --- DELETE NOT EXISTS ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+DELETE FROM item WHERE NOT EXISTS (SELECT 1 FROM kind k WHERE k.id = item.kind_id AND k.name = 'x')
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+
+# --- DELETE reading the target table, every row judged before any is gone ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+DELETE FROM item WHERE EXISTS (SELECT 1 FROM item o WHERE o.id = item.id - 1)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+
+# --- DELETE, an uncorrelated subquery holding a correlated one ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+DELETE FROM item WHERE id IN (SELECT i.id FROM item i WHERE EXISTS (SELECT 1 FROM kind k WHERE k.id = i.kind_id AND k.name = 'x'))
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+2 0 2
+3 0 NULL
+
+# --- DELETE USING ---
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2), (3, 0, NULL)
+
+statement ok
+DELETE FROM item USING kind z WHERE z.id = item.kind_id AND EXISTS (SELECT 1 FROM kind k WHERE k.id = z.id + 1)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+2 0 2
+3 0 NULL
+
+# A scalar subquery with more than one row is an error, and nothing is changed.
+statement ok
+DELETE FROM item
+
+statement ok
+INSERT INTO item VALUES (1, 0, 1), (2, 0, 2)
+
+statement error
+UPDATE item SET n = (SELECT k.n FROM kind k WHERE k.id >= item.kind_id)
+
+query III
+SELECT id, n, kind_id FROM item ORDER BY id
+----
+1 0 1
+2 0 2

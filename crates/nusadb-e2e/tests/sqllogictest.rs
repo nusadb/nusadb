@@ -1244,6 +1244,11 @@ fn slt_p7_order_by_subquery() {
 }
 
 #[test]
+fn slt_p7_update_delete_correlated() {
+    run_slt("tests/slt/p7_subquery/update_delete_correlated.slt");
+}
+
+#[test]
 fn slt_p7_nested_outer_ref() {
     run_slt("tests/slt/p7_subquery/nested_outer_ref.slt");
 }
