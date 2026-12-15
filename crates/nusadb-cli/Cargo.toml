@@ -28,3 +28,4 @@ tokio-rustls = { workspace = true }
 [dev-dependencies]
 nusadb-core = { workspace = true }
 nusadb-btree = { workspace = true }
+nusadb-test-utils = { workspace = true }

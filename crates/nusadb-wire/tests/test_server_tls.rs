@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
+use nusadb_test_utils::certs::{self, CertKey, MutualTls};
 use nusadb_wire::{
     BackendMessage, Connection, FrontendMessage, ServerConfig, TxnStatus, serve_with_shutdown, tls,
 };
@@ -20,20 +21,22 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
 
-const CERT_PEM: &[u8] = include_bytes!("data/localhost-cert.pem");
-const KEY_PEM: &[u8] = include_bytes!("data/localhost-key.pem");
+/// A server config that presents `own`.
+fn server_config(own: &CertKey) -> Arc<rustls::ServerConfig> {
+    tls::server_config(own.cert.as_bytes(), own.key.as_bytes()).expect("server tls config")
+}
 
-// Mutual-TLS material: a CA, a CA-signed server cert/key, and a CA-signed client cert/key.
-const CA_PEM: &[u8] = include_bytes!("data/ca-cert.pem");
-const MTLS_SERVER_CERT: &[u8] = include_bytes!("data/mtls-server-cert.pem");
-const MTLS_SERVER_KEY: &[u8] = include_bytes!("data/mtls-server-key.pem");
-const MTLS_CLIENT_CERT: &[u8] = include_bytes!("data/mtls-client-cert.pem");
-const MTLS_CLIENT_KEY: &[u8] = include_bytes!("data/mtls-client-key.pem");
+/// A server config that also demands a client certificate signed by the CA.
+fn mtls_server_config(certs: &MutualTls) -> Arc<rustls::ServerConfig> {
+    let own = &certs.server;
+    tls::server_config_mtls(own.cert.as_bytes(), own.key.as_bytes(), certs.ca.as_bytes())
+        .expect("mtls server config")
+}
 
 /// A client rustls config that trusts the test's self-signed certificate.
-fn client_config() -> rustls::ClientConfig {
+fn client_config(cert_pem: &str) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(CERT_PEM) {
+    for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
     rustls::ClientConfig::builder()
@@ -43,18 +46,19 @@ fn client_config() -> rustls::ClientConfig {
 
 /// A client config that trusts the mTLS CA. `with_cert` presents the CA-signed client certificate
 /// (the path the server accepts); otherwise it offers no client certificate (rejected by mTLS).
-fn mtls_client_config(with_cert: bool) -> rustls::ClientConfig {
+fn mtls_client_config(certs: &MutualTls, with_cert: bool) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
-    for ca in CertificateDer::pem_slice_iter(CA_PEM) {
+    for ca in CertificateDer::pem_slice_iter(certs.ca.as_bytes()) {
         roots.add(ca.unwrap()).unwrap();
     }
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
     if with_cert {
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(MTLS_CLIENT_CERT)
+        let own = &certs.client;
+        let chain = CertificateDer::pem_slice_iter(own.cert.as_bytes())
             .map(Result::unwrap)
             .collect();
-        let key = PrivateKeyDer::from_pem_slice(MTLS_CLIENT_KEY).unwrap();
-        builder.with_client_auth_cert(certs, key).unwrap()
+        let key = PrivateKeyDer::from_pem_slice(own.key.as_bytes()).unwrap();
+        builder.with_client_auth_cert(chain, key).unwrap()
     } else {
         builder.with_no_client_auth()
     }
@@ -89,7 +93,8 @@ where
 #[tokio::test]
 async fn full_session_over_tls() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-    let tls_config = tls::server_config(CERT_PEM, KEY_PEM).expect("server tls config");
+    let own = certs::localhost();
+    let tls_config = server_config(&own);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -105,7 +110,7 @@ async fn full_session_over_tls() {
 
     // --- Client: TCP connect, then TLS handshake to "localhost" ---
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config()));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config(&own.cert)));
     let server_name = ServerName::try_from("localhost").unwrap();
     let tls_stream = connector
         .connect(server_name, tcp)
@@ -215,7 +220,7 @@ async fn plaintext_client_is_rejected_on_a_tls_listener() {
     // A client that skips the TLS handshake and sends a raw Nusa frame must not get a usable
     // session — the server is doing a TLS handshake and will fail to parse the plaintext.
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-    let tls_config = tls::server_config(CERT_PEM, KEY_PEM).unwrap();
+    let tls_config = server_config(&certs::localhost());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ServerConfig {
@@ -263,8 +268,8 @@ async fn mutual_tls_session_with_a_client_certificate() {
     // mTLS: the server requires a CA-signed client certificate. A client that presents one
     // completes the handshake and runs a normal session over the mutually-authenticated stream.
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-    let tls_config = tls::server_config_mtls(MTLS_SERVER_CERT, MTLS_SERVER_KEY, CA_PEM)
-        .expect("mtls server config");
+    let certs = certs::mutual_tls();
+    let tls_config = mtls_server_config(&certs);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ServerConfig {
@@ -277,7 +282,7 @@ async fn mutual_tls_session_with_a_client_certificate() {
     }));
 
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_config(true)));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_config(&certs, true)));
     let server_name = ServerName::try_from("localhost").unwrap();
     let tls_stream = connector
         .connect(server_name, tcp)
@@ -341,7 +346,8 @@ async fn mtls_rejects_a_client_without_a_certificate() {
     // A client that trusts the CA but presents no certificate must not get a session on an mTLS
     // listener — the server demands a client certificate and aborts the handshake.
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
-    let tls_config = tls::server_config_mtls(MTLS_SERVER_CERT, MTLS_SERVER_KEY, CA_PEM).unwrap();
+    let certs = certs::mutual_tls();
+    let tls_config = mtls_server_config(&certs);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ServerConfig {
@@ -354,7 +360,7 @@ async fn mtls_rejects_a_client_without_a_certificate() {
     }));
 
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_config(false)));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_config(&certs, false)));
     let server_name = ServerName::try_from("localhost").unwrap();
     // The server rejects the certless client during the handshake; even if the local handshake
     // future resolves, no usable session (AuthOk) is ever established.
