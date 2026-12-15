@@ -35,13 +35,18 @@ pub use lower::{plan, plan_select};
 /// The hashable equalities between the first `left_width` columns and the rest that `predicate`
 /// requires (its top-level `AND` conjuncts of the form `left = right`), as hash-join keys. Rows
 /// that satisfy `predicate` agree on every key, so the keys narrow the candidates a predicate is
-/// evaluated on without changing which rows match.
+/// evaluated on without changing which rows match. An equality with a subquery on either side is no
+/// key: a key is computed from one side's row alone, where a correlated subquery cannot run.
 pub(crate) fn equi_keys(predicate: &TypedExpr, left_width: usize) -> Vec<HashKey> {
     let mut conjuncts = Vec::new();
     join::split_conjuncts(predicate.clone(), &mut conjuncts);
     conjuncts
         .into_iter()
         .filter_map(|c| join::classify_conjunct(c, left_width).ok())
+        .filter(|key| {
+            !crate::executor::ops::contains_subquery(&key.left)
+                && !crate::executor::ops::contains_subquery(&key.right)
+        })
         .collect()
 }
 

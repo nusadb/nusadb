@@ -271,11 +271,12 @@ async fn after_a_reopen_a_materialized_view_and_a_when_call_what_their_creation_
             ok(&mut root, sql).await;
         }
         drop(root);
-        for _ in 0..1000 {
+        // The session lets go of the engine on its own time, so wait on the clock, not on yields.
+        for _ in 0..500 {
             if Arc::strong_count(&engine) == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(Arc::strong_count(&engine), 1, "the session did not end");
     }

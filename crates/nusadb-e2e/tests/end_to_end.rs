@@ -6216,26 +6216,23 @@ fn update_set_and_where_accept_an_uncorrelated_subquery() {
 }
 
 #[test]
-fn a_correlated_subquery_in_update_set_is_rejected_not_silently_nulled() {
-    // A correlated subquery (referencing the target row) has no per-row resolution here, so it must
-    // be rejected at eval rather than resolved against an unbound row to a wrong NULL.
+fn a_correlated_subquery_in_update_set_reads_the_row_being_updated() {
+    // The subquery runs for each target row, never once against an unbound row (a wrong NULL).
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE t (id INT NOT NULL, x INT)");
     run(&engine, "CREATE TABLE src (sid INT, v INT)");
-    run(&engine, "INSERT INTO t VALUES (1, 0)");
+    run(&engine, "INSERT INTO t VALUES (1, 0), (2, 0)");
     run(&engine, "INSERT INTO src VALUES (1, 100)");
-    assert!(
-        run_try(
-            &engine,
-            "UPDATE t SET x = (SELECT v FROM src WHERE src.sid = t.id)"
-        )
-        .is_err(),
-        "a correlated subquery in SET must be rejected, not silently set to NULL",
+    run(
+        &engine,
+        "UPDATE t SET x = (SELECT v FROM src WHERE src.sid = t.id)",
     );
-    // The row is unchanged (the failed statement made no write).
     assert_eq!(
-        rows(run(&engine, "SELECT x FROM t")),
-        vec![vec![Value::Int(0)]],
+        rows(run(&engine, "SELECT id, x FROM t ORDER BY id")),
+        vec![
+            vec![Value::Int(1), Value::Int(100)],
+            vec![Value::Int(2), Value::Null],
+        ],
     );
 }
 

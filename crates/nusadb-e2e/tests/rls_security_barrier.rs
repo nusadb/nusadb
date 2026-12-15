@@ -363,6 +363,34 @@ async fn an_update_or_delete_evaluates_nothing_of_its_own_on_a_hidden_row() {
     assert_eq!(hidden_seen(alice).await, "0");
 }
 
+/// A subquery correlated to the target row runs for the rows the policies accept only.
+#[tokio::test]
+async fn a_correlated_subquery_of_an_update_or_delete_runs_on_no_hidden_row() {
+    let mut db = setup().await;
+    let alice = &mut db.alice;
+    for (sql, want) in [
+        (
+            "UPDATE sec SET n = n WHERE EXISTS (SELECT 1 WHERE leak(sec.secret)) RETURNING id",
+            "1|4",
+        ),
+        (
+            "UPDATE sec SET n = (SELECT leakn(sec.n) + 10) RETURNING id, n",
+            "1,11|4,14",
+        ),
+        (
+            "DELETE FROM sec WHERE n = 14 AND (SELECT leak(sec.secret)) RETURNING id",
+            "4",
+        ),
+    ] {
+        assert_eq!(joined(&ok(alice, sql).await), want, "{sql}");
+        assert_eq!(hidden_seen(alice).await, "0", "{sql}");
+    }
+    assert_eq!(
+        joined(&ok(&mut db.root, "SELECT id, n FROM sec ORDER BY id").await),
+        "1,11|2,0|3,0"
+    );
+}
+
 /// A sequence or advisory lock function in the `WHERE` of a statement over a table with row-level
 /// security is refused before any row is read: whether a row reaches it then depends on nothing,
 /// neither on the rows the policies hide nor on those they show.
