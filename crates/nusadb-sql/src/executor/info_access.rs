@@ -63,9 +63,70 @@ pub(super) fn book(engine: &dyn StorageEngine, txn: TxnId) -> Result<AccessBook,
     AccessBook::load(engine, txn, &super::session_ctx::current_user())
 }
 
-/// The key a table, view or materialized view `schema.name` is owned and granted under.
-pub(super) fn table_object(schema: &str, name: &str) -> String {
-    format!("{schema}.{name}")
+/// The keys tables and routines are owned and granted under, built for one row after another in one
+/// buffer, and not at all for a superuser, who sees and owns every object: a key is `None` then,
+/// and each check answers yes without one.
+pub(super) struct ObjectKeys {
+    /// Whether the session is a superuser.
+    superuser: bool,
+    /// The last key built.
+    key: String,
+}
+
+impl ObjectKeys {
+    /// The keys for the session `book` answers for.
+    pub(super) const fn new(book: &AccessBook) -> Self {
+        Self {
+            superuser: book.is_superuser(),
+            key: String::new(),
+        }
+    }
+
+    /// The key the table, view or materialized view `name` of `schema` is owned and granted under,
+    /// `schema.name`, or `None` for a superuser.
+    pub(super) fn table(&mut self, schema: &str, name: &str) -> Option<&str> {
+        if self.superuser {
+            return None;
+        }
+        self.key.clear();
+        self.key.push_str(schema);
+        self.key.push('.');
+        self.key.push_str(name);
+        Some(&self.key)
+    }
+
+    /// The key of the function or procedure `name` of `schema` (its
+    /// [`super::function::routine_key`]), or `None` for a superuser.
+    pub(super) fn routine(&mut self, schema: &str, name: &str) -> Option<&str> {
+        if self.superuser {
+            return None;
+        }
+        self.key.clear();
+        if schema != nusadb_core::PUBLIC_SCHEMA {
+            self.key.push_str(schema);
+            self.key.push('.');
+        }
+        self.key.push_str(name);
+        Some(&self.key)
+    }
+
+    /// [`sees_table`] for `schema.name`.
+    pub(super) fn sees_table(&mut self, book: &AccessBook, schema: &str, name: &str) -> bool {
+        self.table(schema, name)
+            .is_none_or(|object| sees_table(book, object))
+    }
+
+    /// [`sees_table_rules`] for `schema.name`.
+    pub(super) fn sees_table_rules(&mut self, book: &AccessBook, schema: &str, name: &str) -> bool {
+        self.table(schema, name)
+            .is_none_or(|object| sees_table_rules(book, object))
+    }
+
+    /// Whether the session owns the table, view or materialized view `schema.name`.
+    pub(super) fn owns_table(&mut self, book: &AccessBook, schema: &str, name: &str) -> bool {
+        self.table(schema, name)
+            .is_none_or(|object| book.owns(ObjectKind::Table, object))
+    }
 }
 
 /// Whether the session sees the table, view or materialized view `object`: it owns it, or holds a

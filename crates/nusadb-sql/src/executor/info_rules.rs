@@ -18,13 +18,9 @@ use crate::ast::ObjectKind;
 pub(super) fn triggers(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
     let catalog = ast::Value::Text(super::session_ctx::current_database());
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut listed = super::trigger::listed_triggers(engine, txn)?;
-    listed.retain(|t| {
-        super::info_access::sees_table_rules(
-            &book,
-            &super::info_access::table_object(&t.schema, &t.table),
-        )
-    });
+    listed.retain(|t| keys.sees_table_rules(&book, &t.schema, &t.table));
     // The place of each trigger among those of its table firing on the same event, timing and
     // orientation, in the order of their names.
     let mut order: HashMap<
@@ -51,10 +47,7 @@ pub(super) fn triggers(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
     let text = |s: &str| ast::Value::Text(s.to_owned());
     let mut rows = Vec::new();
     for t in &listed {
-        let owner = book.owns(
-            ObjectKind::Table,
-            &super::info_access::table_object(&t.schema, &t.table),
-        );
+        let owner = keys.owns_table(&book, &t.schema, &t.table);
         let condition = match &t.when {
             Some(when) if owner => text(when),
             _ => ast::Value::Null,
@@ -114,12 +107,10 @@ pub(super) fn triggers(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
 pub(super) fn policies(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
     let catalog = ast::Value::Text(super::session_ctx::current_database());
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::new();
     for (schema, table, policy) in super::all_policies(engine, txn)? {
-        if !super::info_access::sees_table(
-            &book,
-            &super::info_access::table_object(&schema, &table),
-        ) {
+        if !keys.sees_table(&book, &schema, &table) {
             continue;
         }
         let roles = if policy.roles.is_empty() {
@@ -154,6 +145,7 @@ pub(super) fn policies(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
 pub(super) fn matviews(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
     let catalog = ast::Value::Text(super::session_ctx::current_database());
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::new();
     for row in super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[3, 2])? {
         let mut cells = row.into_iter();
@@ -163,11 +155,11 @@ pub(super) fn matviews(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
         let schema = cells
             .next()
             .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
-        let object = super::info_access::table_object(&schema, &name);
-        if !super::info_access::sees_table(&book, &object) {
+        let object = keys.table(&schema, &name);
+        if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
             continue;
         }
-        let definition = if book.owns(ObjectKind::Table, &object) {
+        let definition = if object.is_none_or(|object| book.owns(ObjectKind::Table, object)) {
             ast::Value::Text(definition)
         } else {
             ast::Value::Null

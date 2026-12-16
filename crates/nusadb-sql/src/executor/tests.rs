@@ -5651,6 +5651,42 @@ fn a_stored_name_that_is_not_utf8_is_never_a_role() {
     assert!(latest_owners(&engine, txn, &objects).is_err());
 }
 
+/// The keys `information_schema` views build per row are those tables and routines are owned and
+/// granted under, and a superuser's views build none.
+#[test]
+fn the_keys_views_build_are_those_objects_are_granted_under() {
+    use super::info_access::ObjectKeys;
+    use crate::rbac::AccessBook;
+
+    let engine = MockEngine::new();
+    run("CREATE ROLE erin", &engine).unwrap();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let book = AccessBook::load(&engine, txn, "erin").unwrap();
+    let mut keys = ObjectKeys::new(&book);
+    for (schema, name) in [
+        ("public", "t"),
+        ("app", "t"),
+        ("a.b", "bj\u{f8}rn"),
+        ("app", ""),
+    ] {
+        assert_eq!(
+            keys.table(schema, name),
+            Some(format!("{schema}.{name}").as_str())
+        );
+        assert_eq!(
+            keys.routine(schema, name),
+            Some(super::function::routine_key(schema, name).as_str())
+        );
+    }
+    let root = AccessBook::load(&engine, txn, crate::BOOTSTRAP_SUPERUSER).unwrap();
+    let mut keys = ObjectKeys::new(&root);
+    assert_eq!(keys.table("app", "t"), None);
+    assert_eq!(keys.routine("app", "f"), None);
+    assert!(keys.sees_table(&root, "app", "t"));
+    assert!(keys.sees_table_rules(&root, "app", "t"));
+    assert!(keys.owns_table(&root, "app", "t"));
+}
+
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches
 /// the next statement of that transaction, for a statement that was allowed before.
 #[test]

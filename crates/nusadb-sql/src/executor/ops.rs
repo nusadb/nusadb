@@ -4145,12 +4145,10 @@ fn info_schema_referential_constraints(
     let mut rows = Vec::new();
     let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
-            || !super::info_access::sees_table_rules(
-                &book,
-                &super::info_access::table_object(namespace, name),
-            )
+            || !keys.sees_table_rules(&book, namespace, name)
         {
             continue;
         }
@@ -4205,14 +4203,11 @@ fn info_schema_check_constraints(
 ) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
         // A CHECK constraint's clause is shown to its table's owner only.
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
-            || !book.owns(
-                ast::ObjectKind::Table,
-                &super::info_access::table_object(namespace, name),
-            )
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !keys.owns_table(&book, namespace, name)
         {
             continue;
         }
@@ -4248,9 +4243,10 @@ fn info_schema_check_constraints(
 /// NULL).
 fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     // A routine's body is shown to its owner only.
-    let body = |kind: ast::ObjectKind, key: &str, body: String| {
-        if book.owns(kind, key) {
+    let body = |kind: ast::ObjectKind, key: Option<&str>, body: String| {
+        if key.is_none_or(|key| book.owns(kind, key)) {
             ast::Value::Text(body)
         } else {
             ast::Value::Null
@@ -4258,8 +4254,10 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
     };
     let mut rows = Vec::new();
     for f in super::function::all_functions(engine, txn)? {
-        let key = super::function::routine_key(&f.schema, &f.name);
-        if !super::info_access::sees_routine(&book, ast::ObjectKind::Function, &key) {
+        let key = keys.routine(&f.schema, &f.name);
+        if key.is_some_and(|key| {
+            !super::info_access::sees_routine(&book, ast::ObjectKind::Function, key)
+        }) {
             continue;
         }
         let language = match f.language {
@@ -4273,12 +4271,14 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("FUNCTION".to_owned()),
             ast::Value::Text(info_schema_data_type(f.return_type).to_owned()),
             ast::Value::Text(language.to_owned()),
-            body(ast::ObjectKind::Function, &key, f.body),
+            body(ast::ObjectKind::Function, key, f.body),
         ]);
     }
     for proc in super::procedure::all_procedures(engine, txn)? {
-        let key = super::function::routine_key(&proc.schema, &proc.name);
-        if !super::info_access::sees_routine(&book, ast::ObjectKind::Procedure, &key) {
+        let key = keys.routine(&proc.schema, &proc.name);
+        if key.is_some_and(|key| {
+            !super::info_access::sees_routine(&book, ast::ObjectKind::Procedure, key)
+        }) {
             continue;
         }
         let text = proc.body;
@@ -4297,7 +4297,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("PROCEDURE".to_owned()),
             ast::Value::Null,
             ast::Value::Text(language.to_owned()),
-            body(ast::ObjectKind::Procedure, &key, text),
+            body(ast::ObjectKind::Procedure, key, text),
         ]);
     }
     Ok(rows)
@@ -4427,12 +4427,10 @@ fn info_schema_table_constraints(
     let yes_no = |b: bool| ast::Value::Text(if b { "YES" } else { "NO" }.to_owned());
     let book = super::info_access::book(engine, txn)?;
     // Every table, in its own schema: a constraint is reported under its table's namespace.
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
-            || !super::info_access::sees_table_rules(
-                &book,
-                &super::info_access::table_object(namespace, name),
-            )
+            || !keys.sees_table_rules(&book, namespace, name)
         {
             continue;
         }
@@ -4479,12 +4477,14 @@ fn info_schema_table_constraints(
 fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
-        let object = super::info_access::table_object(namespace, name);
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
-            || !super::info_access::sees_table(&book, &object)
-        {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+            continue;
+        }
+        let object = keys.table(namespace, name);
+        if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, namespace, name)? else {
@@ -4493,7 +4493,8 @@ fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Resul
         for c in engine.list_constraints_as_of(txn, schema.id)? {
             for (pos, col) in c.columns.iter().enumerate() {
                 // A key column is listed to a session that may see that column.
-                if !super::info_access::sees_column(&book, &object, col) {
+                if object.is_some_and(|object| !super::info_access::sees_column(&book, object, col))
+                {
                     continue;
                 }
                 rows.push(vec![
@@ -4530,9 +4531,8 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
             ]
         };
     let book = super::info_access::book(engine, txn)?;
-    let sees = |schema: &str, table: &str| {
-        super::info_access::sees_table(&book, &super::info_access::table_object(schema, table))
-    };
+    let mut keys = super::info_access::ObjectKeys::new(&book);
+    let mut sees = |schema: &str, table: &str| keys.sees_table(&book, schema, table);
     for (schema_name, name) in &engine.list_tables_qualified_as_of(txn)? {
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !sees(schema_name, name) {
             continue;
@@ -4591,15 +4591,11 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
     for tuple in &catalog_rows {
         matviews.insert(super::ddl::catalog_key(tuple, super::MATVIEW_CATALOG)?);
     }
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::with_capacity(tables.len());
     for (schema, name) in tables {
         // Skip system tables (nusadb_* prefix) from the engine's list.
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
-            || !super::info_access::sees_table(
-                &book,
-                &super::info_access::table_object(&schema, &name),
-            )
-        {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !keys.sees_table(&book, &schema, &name) {
             continue;
         }
         let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(&name) {
@@ -4672,14 +4668,12 @@ fn info_schema_columns(
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut tables = engine.list_tables_qualified_as_of(txn)?;
     tables.retain(|(schema_name, name)| {
         !name.starts_with(crate::SYSTEM_TABLE_PREFIX)
             && scope.admits(schema_name, name)
-            && super::info_access::sees_table(
-                &book,
-                &super::info_access::table_object(schema_name, name),
-            )
+            && keys.sees_table(&book, schema_name, name)
     });
     let mut rows = Vec::new();
     for (schema_name, name) in &tables {
@@ -4695,9 +4689,11 @@ fn info_schema_columns(
             engine,
             txn,
         )?;
-        let object = super::info_access::table_object(schema_name, name);
+        let object = keys.table(schema_name, name);
         for (pos, col) in schema.columns.iter().enumerate() {
-            if !super::info_access::sees_column(&book, &object, &col.name) {
+            if object
+                .is_some_and(|object| !super::info_access::sees_column(&book, object, &col.name))
+            {
                 continue;
             }
             let stored = defaults
@@ -4909,6 +4905,7 @@ fn info_schema_schemata(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
 /// `information_schema.views`; they surface in `information_schema.tables`).
 fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::new();
     // Non-materialized views are stored in the `nusadb_views` catalog table; scan it directly.
     if let Some(cat) = engine.lookup_table(super::VIEW_CATALOG)? {
@@ -4920,15 +4917,16 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
             if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice() {
                 let (view_schema, name) =
                     split_object_key(&attributed, super::object_schema::VIEW, n);
-                let object = super::info_access::table_object(&view_schema, &name);
-                if !super::info_access::sees_table(&book, &object) {
+                let object = keys.table(&view_schema, &name);
+                if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
                     continue;
                 }
-                let definition = if book.owns(ast::ObjectKind::Table, &object) {
-                    ast::Value::Text(def.clone())
-                } else {
-                    ast::Value::Null
-                };
+                let definition =
+                    if object.is_none_or(|object| book.owns(ast::ObjectKind::Table, object)) {
+                        ast::Value::Text(def.clone())
+                    } else {
+                        ast::Value::Null
+                    };
                 rows.push(vec![
                     catalog_name(),
                     ast::Value::Text(view_schema),

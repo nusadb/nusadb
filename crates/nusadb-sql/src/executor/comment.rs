@@ -1046,21 +1046,25 @@ pub(super) fn rename_trigger(
 }
 
 /// Whether the session may see the object the comment `row` describes (see [`info_schema_rows`]).
-fn comment_visible(book: &crate::rbac::AccessBook, row: &StoredComment) -> bool {
+fn comment_visible(
+    book: &crate::rbac::AccessBook,
+    keys: &mut super::info_access::ObjectKeys,
+    row: &StoredComment,
+) -> bool {
     use crate::ast::ObjectKind;
-    let table = || super::info_access::table_object(&row.schema, &row.object);
     match row.kind.as_str() {
         // A column's comment goes with the column, a constraint's and a trigger's with the
         // constraint and trigger views, which need more than `SELECT` on the table.
-        COLUMN => super::info_access::sees_column(book, &table(), &row.sub),
-        CONSTRAINT | TRIGGER => super::info_access::sees_table_rules(book, &table()),
-        TABLE | INDEX | MATERIALIZED_VIEW | VIEW => super::info_access::sees_table(book, &table()),
+        COLUMN => keys
+            .table(&row.schema, &row.object)
+            .is_none_or(|table| super::info_access::sees_column(book, table, &row.sub)),
+        CONSTRAINT | TRIGGER => keys.sees_table_rules(book, &row.schema, &row.object),
+        TABLE | INDEX | MATERIALIZED_VIEW | VIEW => keys.sees_table(book, &row.schema, &row.object),
         FUNCTION => super::info_access::sees_routine(book, ObjectKind::Function, &row.object),
         PROCEDURE => super::info_access::sees_routine(book, ObjectKind::Procedure, &row.object),
-        SEQUENCE => super::info_access::sees_sequence(
-            book,
-            &super::function::routine_key(&row.schema, &row.object),
-        ),
+        SEQUENCE => keys
+            .routine(&row.schema, &row.object)
+            .is_none_or(|key| super::info_access::sees_sequence(book, key)),
         SCHEMA => super::info_access::sees_schema(book, &row.object),
         TYPE | DOMAIN => true,
         // A kind this build does not know is shown to superusers only.
@@ -1093,7 +1097,8 @@ pub(super) fn info_schema_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result
     rows.retain(|r| !foreign_temp_schema(engine, &r.schema));
     let book = super::info_access::book(engine, txn)?;
     if !book.is_superuser() {
-        rows.retain(|row| comment_visible(&book, row));
+        let mut keys = super::info_access::ObjectKeys::new(&book);
+        rows.retain(|row| comment_visible(&book, &mut keys, row));
     }
     rows.sort_by(|a, b| {
         (&a.kind, &a.schema, &a.object, &a.sub).cmp(&(&b.kind, &b.schema, &b.object, &b.sub))

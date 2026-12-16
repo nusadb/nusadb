@@ -131,23 +131,24 @@ pub(super) fn view_column_rows(
     txn: TxnId,
     book: &AccessBook,
 ) -> Result<Vec<Row>, Error> {
+    let mut keys = super::info_access::ObjectKeys::new(book);
     let mut views = super::ops::all_plain_views(engine, txn)?;
-    views.retain(|(schema, name)| {
-        scope.admits(schema, name)
-            && super::info_access::sees_table(book, &super::info_access::table_object(schema, name))
-    });
+    views
+        .retain(|(schema, name)| scope.admits(schema, name) && keys.sees_table(book, schema, name));
     let mut rows = Vec::new();
     if views.is_empty() {
         return Ok(rows);
     }
     let resolver = Resolver::new(engine, txn, Some(catalog_fingerprint(engine, txn)?));
     for (schema, name) in views {
-        let object = super::info_access::table_object(&schema, &name);
         let Some(columns) = resolver.listed(&schema, &name) else {
             continue;
         };
+        let object = keys.table(&schema, &name);
         for (pos, column) in columns.iter().enumerate() {
-            if !super::info_access::sees_column(book, &object, &column.name) {
+            if object
+                .is_some_and(|object| !super::info_access::sees_column(book, object, &column.name))
+            {
                 continue;
             }
             let enum_type = match (&column.origin, column.ty) {
@@ -739,6 +740,7 @@ pub(super) fn with_view_column_types(
 /// schema. A parameter of a routine an earlier release stored without types has no type (`NULL`).
 pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::new();
     let mut push =
         |schema: &str, name: &str, params: Vec<(String, Option<String>, Option<ColumnType>)>| {
@@ -777,8 +779,9 @@ pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
             }
         };
     for f in function::all_functions(engine, txn)? {
-        let key = function::routine_key(&f.schema, &f.name);
-        if !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Function, &key) {
+        if keys.routine(&f.schema, &f.name).is_some_and(|key| {
+            !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Function, key)
+        }) {
             continue;
         }
         let names = f.param_names();
@@ -794,8 +797,9 @@ pub(super) fn parameters(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
         push(&f.schema, &f.name, params);
     }
     for p in procedure::all_procedures(engine, txn)? {
-        let key = function::routine_key(&p.schema, &p.name);
-        if !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Procedure, &key) {
+        if keys.routine(&p.schema, &p.name).is_some_and(|key| {
+            !super::info_access::sees_routine(&book, crate::ast::ObjectKind::Procedure, key)
+        }) {
             continue;
         }
         let params = p
