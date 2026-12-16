@@ -1613,7 +1613,9 @@ new database; `nusadb_databases` lists each database with its `owner`. `DROP DAT
 `ALTER DATABASE` are for the database's owner or a superuser. `ALTER DATABASE ... RENAME TO` also
 needs `CREATEDB`, and `ALTER DATABASE ... OWNER TO role` gives the database to another role, which
 only a superuser may do; `role` must be a role of the database the session is connected to
-(`42704` otherwise). Anyone else is refused with `42501`. A database that does not exist is
+(`42704` otherwise). `OWNER TO` moves only the database: the owner of `public` in that database
+stays as it was, and `ALTER SCHEMA public OWNER TO role`, run while connected to that database
+(where `role` must be a role too), moves `public`. Anyone else is refused with `42501`. A database that does not exist is
 reported as such (`3D000`) to anyone, and `DROP DATABASE IF EXISTS` of one does nothing.
 
 Roles are kept per database, so these statements look only at the database the session is
@@ -3964,9 +3966,13 @@ they do not refuse each other over a name, though two that change the grants on 
 memberships of one member, can still be refused with `40001`. A membership statement naming a role
 dropped after its transaction's snapshot is refused with `42704`. So no membership, grant or
 policy is left naming a dropped role, and a role created later under that name starts with no
-members, in no role but the ones its `IN ROLE` names, and with no privilege: membership rows and
-grants held under the name that an earlier release could leave are removed when a role is created
-under the name or renamed to it.
+members, in no role but the ones its `IN ROLE` names, and with no privilege held under the name:
+when a role is created under a name, or renamed to it, the membership rows and the grants still held
+under that name (which an earlier release could leave) are removed. Grants made under the name (as
+grantor), objects owned under it and policies naming it are kept, and the role takes them over: a
+login without a role of its own owns what it creates and grants what it grants under its login name,
+so these rows can belong to a login that is still in use. The query under "Privileges and policies
+of dropped roles" in the [deployment guide](deployment.md#upgrades) lists them.
 
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
@@ -4041,7 +4047,10 @@ the default database is the server's application user: `NUSADB_USER` when it is 
 `nusadb-root`, otherwise the one `--auth-user` other than `nusadb-root` when there is exactly one.
 With several such users and no `NUSADB_USER`, or only `nusadb-root`, it is `nusadb-root`, and a
 superuser grants the right to the roles that need it. In a database made by `CREATE DATABASE`, the
-owner of `public` is the role that created the database, which also owns the database. A server that
+owner of `public` is the role that created the database, which also owns the database. The two
+are recorded apart: `ALTER DATABASE ... OWNER TO` gives the database to another role and leaves
+`public` with its owner, so run `ALTER SCHEMA public OWNER TO role` in that database as well when the
+new owner should own `public` too. A server that
 trusts every connection creates its databases with `CREATE` on `public` for every role, and its
 `CREATE DATABASE` makes the creator the owner of `public` in the same way. A database that already
 existed keeps what it had: an earlier release, or a trusting server, gave every role `CREATE` there,

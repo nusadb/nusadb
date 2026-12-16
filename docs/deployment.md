@@ -1248,10 +1248,12 @@ WHERE role NOT IN (SELECT name FROM nusadb_roles) AND role NOT IN ('public', 'nu
 ORDER BY role, what, target;
 ```
 
-Rows that `holds` are removed when a role of that name is created, or renamed to that name, so a
-new role starts without them. The others stay: a login with no role of its own owns what it
-creates and is the grantor of what it grants, under its login name, and a role created later under
-that name takes them over, as it takes over a policy that names it. For a name that is no such
+Rows that `holds` (grants still held under the name) are removed when a role of that name is
+created, or renamed to that name, so a new role starts without them. The others stay: grants made
+under the name (`granted`), objects owned under it (`owns`) and policies naming it (`policy`). A
+login with no role of its own owns what it creates and is the grantor of what it grants, under its
+login name, so those rows can belong to a login still in use, and a role created later under that
+name, or renamed to it, takes them over. For a name that is no such
 login, give the objects to another role with `ALTER ... OWNER TO`, revoke the grants it made from
 the roles that hold them, and take the name out of the policies with `ALTER POLICY ... TO` (or drop
 the policy) before a role of that name is created.
