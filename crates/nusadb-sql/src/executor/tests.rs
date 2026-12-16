@@ -5392,6 +5392,265 @@ fn the_access_book_answers_as_the_session_does() {
     );
 }
 
+/// The role the stored-name fixture's checks are made for.
+const STORED_NAME_USER: &str = "bj\u{f8}rn";
+
+/// What [`STORED_NAME_USER`] may do to each table of [`stored_names_fixture`]: (table, owns, holds
+/// `SELECT`, holds `INSERT`).
+const STORED_NAME_TABLES: [(&str, bool, bool, bool); 8] = [
+    ("public.t1", true, true, true),
+    ("public.t2", false, false, false),
+    ("public.t3", false, false, false),
+    ("public.t4", true, true, true),
+    ("public.t5", false, false, false),
+    ("public.t6", false, false, false),
+    ("public.t7", false, false, false),
+    ("public.t8", false, false, false),
+];
+
+/// What [`STORED_NAME_USER`] may do to the columns of `t8`: (column, privilege, held).
+const STORED_NAME_COLUMNS: [(&str, crate::ast::Privilege, bool); 3] = [
+    ("a", crate::ast::Privilege::Select, false),
+    ("b", crate::ast::Privilege::Update, true),
+    ("b", crate::ast::Privilege::Select, false),
+];
+
+/// Encode a row of text values.
+fn text_row(values: &[&str]) -> Vec<u8> {
+    let row: Vec<Value> = values
+        .iter()
+        .map(|v| Value::Text((*v).to_owned()))
+        .collect();
+    super::row::encode(&row, &vec![ColumnType::Text; row.len()]).unwrap()
+}
+
+/// Roles and grants whose names a byte comparison could confuse: a quoted name with a dot and a
+/// space, names with a multibyte character, a name that is a prefix of another and one another is
+/// a prefix of; `bjørn` is a member of `a.b c`. Two tables have two owner rows that disagree, the
+/// session's first or second, and one owner row of another kind shares a table's name.
+fn stored_names_fixture() -> MockEngine {
+    use crate::ast::ObjectKind;
+    use crate::rbac::{OWNER_CATALOG, set_owner};
+
+    let engine = MockEngine::new();
+    for sql in [
+        "CREATE ROLE \"bj\u{f8}rn\"",
+        "CREATE ROLE \"bj\u{f8}\"",
+        "CREATE ROLE \"bj\u{f8}rnx\"",
+        "CREATE ROLE \"a.b c\"",
+        "GRANT \"a.b c\" TO \"bj\u{f8}rn\"",
+        "CREATE TABLE t1 (a INT)",
+        "CREATE TABLE t2 (a INT)",
+        "CREATE TABLE t3 (a INT)",
+        "CREATE TABLE t4 (a INT)",
+        "CREATE TABLE t5 (a INT)",
+        "CREATE TABLE t6 (a INT)",
+        "CREATE TABLE t7 (a INT)",
+        "CREATE TABLE t8 (a INT, b INT)",
+        "GRANT SELECT ON t2 TO \"bj\u{f8}\"",
+        "GRANT SELECT ON t3 TO \"bj\u{f8}rnx\"",
+        "GRANT INSERT ON t4 TO \"a.b c\"",
+        "GRANT SELECT (a) ON t8 TO \"bj\u{f8}\"",
+        "GRANT UPDATE (b) ON t8 TO \"bj\u{f8}rn\"",
+    ] {
+        run(sql, &engine).unwrap();
+    }
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for (kind, object, owner) in [
+        (ObjectKind::Table, "public.t1", "bj\u{f8}rn"),
+        (ObjectKind::Table, "public.t2", "bj\u{f8}"),
+        (ObjectKind::Table, "public.t3", "bj\u{f8}rnx"),
+        (ObjectKind::Table, "public.t4", "a.b c"),
+        (ObjectKind::Table, "public.t5", "bj\u{f8}rn"),
+        (ObjectKind::Table, "public.t6", "bj\u{f8}rnx"),
+        (ObjectKind::Table, "public.t8", "dave"),
+        (ObjectKind::Schema, "public.t2", "bj\u{f8}rn"),
+    ] {
+        set_owner(&engine, txn, kind, object, owner).unwrap();
+    }
+    let owners = engine
+        .lookup_table_as_of(txn, OWNER_CATALOG)
+        .unwrap()
+        .unwrap();
+    for (object, owner) in [("public.t5", "bj\u{f8}"), ("public.t6", "bj\u{f8}rn")] {
+        let row = text_row(&[ObjectKind::Table.as_str(), object, owner]);
+        engine.insert(txn, owners.id, &row).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    engine
+}
+
+/// The access books of [`STORED_NAME_USER`], read under the hash the server uses and under one
+/// every owner row shares, answer as [`STORED_NAME_TABLES`] and [`STORED_NAME_COLUMNS`] say.
+fn assert_stored_name_books(engine: &MockEngine, txn: TxnId) {
+    use crate::ast::{ObjectKind, Privilege};
+    use crate::rbac::AccessBook;
+
+    for book in [
+        AccessBook::load(engine, txn, STORED_NAME_USER).unwrap(),
+        AccessBook::load_colliding(engine, txn, STORED_NAME_USER).unwrap(),
+    ] {
+        for (object, owns, select, insert) in STORED_NAME_TABLES {
+            assert_eq!(book.owns(ObjectKind::Table, object), owns, "{object}");
+            for (privilege, held) in [(Privilege::Select, select), (Privilege::Insert, insert)] {
+                assert_eq!(
+                    book.holds_any(ObjectKind::Table, object, &[privilege]),
+                    held,
+                    "{object} {privilege:?}"
+                );
+            }
+        }
+        assert!(book.owns(ObjectKind::Schema, "public.t2"));
+        for (column, privilege, held) in STORED_NAME_COLUMNS {
+            assert_eq!(
+                book.holds_on_column("public.t8", column, &[privilege]),
+                held,
+                "{column} {privilege:?}"
+            );
+        }
+        assert!(!book.holds_on_any_column("public.t7", &[Privilege::Select]));
+    }
+}
+
+/// The access book matches owners and grantees by the bytes their names are stored as and gives
+/// the session's answers for names a byte comparison could confuse. An owner row naming another
+/// role is kept only as a hash, so two rows that disagree are found whatever their order, also
+/// when every hash collides (each object the session owns is then read again, which changes no
+/// answer), and an owner row of another kind does not count.
+#[test]
+fn the_access_book_matches_names_as_stored_and_a_hash_collision_changes_no_answer() {
+    use crate::ast::{ObjectKind, Privilege};
+    use crate::rbac::ResolvedSession;
+
+    let engine = stored_names_fixture();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert_stored_name_books(&engine, txn);
+    let session = ResolvedSession::resolve(&engine, txn, STORED_NAME_USER).unwrap();
+    for (object, owns, select, insert) in STORED_NAME_TABLES {
+        assert_eq!(
+            session
+                .owns_object(&engine, txn, ObjectKind::Table, object)
+                .unwrap(),
+            owns,
+            "{object}"
+        );
+        for (privilege, held) in [(Privilege::Select, select), (Privilege::Insert, insert)] {
+            assert_eq!(
+                session
+                    .has_privilege(&engine, txn, ObjectKind::Table, object, privilege)
+                    .unwrap(),
+                held,
+                "{object} {privilege:?}"
+            );
+        }
+    }
+    assert!(
+        session
+            .owns_object(&engine, txn, ObjectKind::Schema, "public.t2")
+            .unwrap()
+    );
+    for (column, privilege, held) in STORED_NAME_COLUMNS {
+        assert_eq!(
+            session
+                .has_column_privilege(&engine, txn, "public.t8", column, privilege)
+                .unwrap(),
+            held,
+            "{column} {privilege:?}"
+        );
+    }
+}
+
+/// Owners read in one pass are matched by kind and by the whole stored name, and match those read
+/// one at a time, for names with a multibyte character and names that are prefixes of others.
+#[test]
+fn owners_read_in_one_pass_are_matched_by_kind_and_whole_name() {
+    use crate::ast::ObjectKind;
+    use crate::rbac::{latest_owners, object_owner};
+
+    let engine = stored_names_fixture();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let objects: Vec<(ObjectKind, String)> = [
+        (ObjectKind::Table, "public.t1"),
+        (ObjectKind::Table, "public.t2"),
+        (ObjectKind::Schema, "public.t2"),
+        (ObjectKind::Table, "public.t5"),
+        (ObjectKind::Table, "public.t6"),
+        (ObjectKind::Table, "public.t"),
+        (ObjectKind::Table, "public.t2"),
+    ]
+    .into_iter()
+    .map(|(kind, object)| (kind, object.to_owned()))
+    .collect();
+    let read = latest_owners(&engine, txn, &objects).unwrap();
+    let expected = [
+        "bj\u{f8}rn",
+        "bj\u{f8}",
+        "bj\u{f8}rn",
+        crate::BOOTSTRAP_SUPERUSER,
+        crate::BOOTSTRAP_SUPERUSER,
+        crate::BOOTSTRAP_SUPERUSER,
+        "bj\u{f8}",
+    ];
+    assert_eq!(read.len(), objects.len() - 1);
+    for ((kind, object), owner) in objects.iter().zip(expected) {
+        assert_eq!(read[&(*kind, object.clone())], owner, "{kind:?} {object}");
+        assert_eq!(
+            object_owner(&engine, txn, *kind, object).unwrap(),
+            owner,
+            "{kind:?} {object}"
+        );
+    }
+}
+
+/// A stored owner or grantee name that is not UTF-8 is never taken for a role by the access book,
+/// whatever the hash; a read of owners in one pass that reaches such a row fails, as decoding the
+/// row does.
+#[test]
+fn a_stored_name_that_is_not_utf8_is_never_a_role() {
+    use crate::ast::{ObjectKind, Privilege};
+    use crate::rbac::{COLUMN_PRIVILEGE_CATALOG, OWNER_CATALOG, PRIVILEGE_CATALOG, latest_owners};
+
+    let engine = stored_names_fixture();
+    // The first `ø` of a row cut to a byte that cannot start a character.
+    let spoil = |mut bytes: Vec<u8>| {
+        let at = bytes.windows(2).position(|w| w == [0xc3, 0xb8]).unwrap();
+        bytes[at + 1] = b'A';
+        bytes
+    };
+    let user = STORED_NAME_USER;
+    let rows = [
+        (
+            OWNER_CATALOG,
+            text_row(&[ObjectKind::Table.as_str(), "public.t7", user]),
+        ),
+        (
+            PRIVILEGE_CATALOG,
+            text_row(&[
+                user,
+                ObjectKind::Table.as_str(),
+                "public.t7",
+                "SELECT",
+                "x",
+                "f",
+            ]),
+        ),
+        (
+            COLUMN_PRIVILEGE_CATALOG,
+            text_row(&[user, "public.t7", "a", Privilege::Select.as_str(), "x", "f"]),
+        ),
+    ];
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    for (catalog, row) in rows {
+        let id = engine.lookup_table_as_of(txn, catalog).unwrap().unwrap().id;
+        engine.insert(txn, id, &spoil(row)).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    assert_stored_name_books(&engine, txn);
+    let objects = [(ObjectKind::Table, "public.t1".to_owned())];
+    assert!(latest_owners(&engine, txn, &objects).is_err());
+}
+
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches
 /// the next statement of that transaction, for a statement that was allowed before.
 #[test]

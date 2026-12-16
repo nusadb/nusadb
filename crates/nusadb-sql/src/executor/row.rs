@@ -303,6 +303,24 @@ pub(crate) fn leading_text(bytes: &[u8]) -> Option<&str> {
     }
 }
 
+/// The first `N` columns of a stored tuple when each is a present text value, as the bytes they are
+/// stored as: read in place without checking that they are UTF-8, decoding the rest of the row or
+/// copying anything; `None` when one of them is `NULL` or missing. A caller compares them with
+/// names it already holds before reading any of them as text with [`leading_texts`].
+pub(crate) fn leading_fields<const N: usize>(bytes: &[u8]) -> Option<[&[u8]; N]> {
+    let mut out: [&[u8]; N] = [&[]; N];
+    let mut pos = 0;
+    for slot in &mut out {
+        if bytes.get(pos) != Some(&TAG_PRESENT) {
+            return None;
+        }
+        let (field, next) = read_bytes_field(bytes, pos + 1).ok()?;
+        *slot = field;
+        pos = next;
+    }
+    Some(out)
+}
+
 /// The first `N` columns of a stored tuple when each is a present text value, read in place
 /// without decoding the rest of the row or copying the text; `None` when one of them is `NULL`,
 /// missing or not a well-formed text value.
@@ -1033,6 +1051,15 @@ pub(crate) fn read_f64_field(bytes: &[u8], pos: usize) -> Result<(f64, usize), E
 /// the vectorized text builder appends the bytes straight into its offsets+data buffers).
 #[inline]
 pub(crate) fn read_text_field(bytes: &[u8], pos: usize) -> Result<(&str, usize), Error> {
+    let (slice, end) = read_bytes_field(bytes, pos)?;
+    let text = std::str::from_utf8(slice).map_err(|_| Error::MalformedTuple { offset: pos + 4 })?;
+    Ok((text, end))
+}
+
+/// The bytes of a length-prefixed text field at `pos`, borrowed and not checked to be UTF-8, and
+/// the next position: the layout [`read_text_field`] reads.
+#[inline]
+fn read_bytes_field(bytes: &[u8], pos: usize) -> Result<(&[u8], usize), Error> {
     let arr = read_array::<4>(bytes, pos)?;
     let len = u32::from_le_bytes(arr) as usize;
     let start = pos + 4;
@@ -1042,8 +1069,7 @@ pub(crate) fn read_text_field(bytes: &[u8], pos: usize) -> Result<(&str, usize),
     let slice = bytes
         .get(start..end)
         .ok_or(Error::MalformedTuple { offset: start })?;
-    let text = std::str::from_utf8(slice).map_err(|_| Error::MalformedTuple { offset: start })?;
-    Ok((text, end))
+    Ok((slice, end))
 }
 
 /// Decode one PRESENT field's payload at `pos` (the byte after its tag) — the entry the
@@ -1361,8 +1387,8 @@ pub(crate) fn array_elem_checked(items: &[ast::Value]) -> Result<ArrayElem, Erro
 #[cfg(test)]
 mod tests {
     use super::{
-        ArrayTextError, TAG_ARRAY, TAG_PRESENT, array_elem_checked, decode, encode, leading_text,
-        leading_texts, parse_array_text_checked,
+        ArrayTextError, TAG_ARRAY, TAG_PRESENT, array_elem_checked, decode, encode, leading_fields,
+        leading_text, leading_texts, parse_array_text_checked,
     };
     use crate::ast::Value;
     use crate::error::Error;
@@ -1392,6 +1418,42 @@ mod tests {
         .unwrap();
         assert_eq!(leading_texts::<2>(&null), None);
         assert_eq!(leading_texts::<1>(row.get(..3).unwrap()), None);
+    }
+
+    /// The leading fields of a row are the stored bytes of its leading text columns, multibyte
+    /// names included, read without a UTF-8 check: a field that is not UTF-8 is still read (only
+    /// [`leading_texts`] refuses it), and `NULL`, a missing column or a row cut short are refused.
+    #[test]
+    fn the_leading_fields_of_a_row_are_its_stored_bytes() {
+        let row = encode(
+            &[
+                Value::Text("bj\u{f8}rn".to_owned()),
+                Value::Text("a.b c".to_owned()),
+                Value::Text(String::new()),
+            ],
+            &[ColumnType::Text; 3],
+        )
+        .unwrap();
+        assert_eq!(
+            leading_fields::<3>(&row),
+            Some(["bj\u{f8}rn".as_bytes(), b"a.b c".as_slice(), b"".as_slice()])
+        );
+        assert_eq!(leading_fields::<1>(&row), Some(["bj\u{f8}rn".as_bytes()]));
+        assert_eq!(leading_fields::<4>(&row), None);
+        assert_eq!(leading_fields::<1>(row.get(..4).unwrap()), None);
+        let null = encode(
+            &[Value::Text("a".to_owned()), Value::Null],
+            &[ColumnType::Text; 2],
+        )
+        .unwrap();
+        assert_eq!(leading_fields::<2>(&null), None);
+        // A first field holding half of a two-byte character.
+        let mut cut = vec![TAG_PRESENT];
+        cut.extend_from_slice(&3_u32.to_le_bytes());
+        cut.extend_from_slice(b"bj\xc3");
+        assert_eq!(leading_fields::<1>(&cut), Some([b"bj\xc3".as_slice()]));
+        assert_eq!(leading_texts::<1>(&cut), None);
+        assert!(decode(&cut, &[ColumnType::Text]).is_err());
     }
 
     #[test]

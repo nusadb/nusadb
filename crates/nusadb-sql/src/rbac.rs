@@ -1217,6 +1217,47 @@ impl ResolvedSession {
     }
 }
 
+/// The roles a session acts as, by the bytes their names are stored as: a catalog row is matched
+/// against them before any of its text is read. A role name is UTF-8, so a stored name that is not
+/// UTF-8 matches none of them, as it would match no name once read as text.
+struct ActingRoles<'a> {
+    /// The names, in byte order (the order of the session's set).
+    names: Vec<&'a [u8]>,
+}
+
+impl<'a> ActingRoles<'a> {
+    /// The roles `session` acts as.
+    fn of(session: &'a ResolvedSession) -> Self {
+        Self {
+            names: session.effective.iter().map(String::as_bytes).collect(),
+        }
+    }
+
+    /// Whether `name`, as stored, is one of the roles.
+    fn contains(&self, name: &[u8]) -> bool {
+        self.names.binary_search(&name).is_ok()
+    }
+
+    /// Whether a grant to `grantee`, as stored, is held by the session: a grant to `PUBLIC` or to
+    /// one of the roles.
+    fn hold_grants_to(&self, grantee: &[u8]) -> bool {
+        grantee == PUBLIC_GRANTEE.as_bytes() || self.contains(grantee)
+    }
+}
+
+/// The 64-bit FNV-1a hash of an owner row's kind and object as stored, a byte UTF-8 never holds
+/// between them so no two pairs of names run together.
+fn owner_row_hash(kind: &[u8], object: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    kind.iter()
+        .chain(&[0xff])
+        .chain(object)
+        .fold(OFFSET, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+        })
+}
+
 /// What one session may do to every object, read once from the access catalogs as last committed.
 ///
 /// A statement that decides for many objects at once (an `information_schema` view lists every
@@ -1248,6 +1289,28 @@ impl AccessBook {
     /// # Errors
     /// Propagates storage errors.
     pub fn load(engine: &dyn StorageEngine, txn: TxnId, user: &str) -> Result<Self, Error> {
+        Self::load_hashed(engine, txn, user, owner_row_hash)
+    }
+
+    /// [`Self::load`] under a hash every owner row shares, so each object the session owns is read
+    /// again exactly.
+    #[cfg(test)]
+    pub(crate) fn load_colliding(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        user: &str,
+    ) -> Result<Self, Error> {
+        Self::load_hashed(engine, txn, user, |_, _| 0)
+    }
+
+    /// [`Self::load`] with the hash that stands for an owner row the session does not act as (see
+    /// [`Self::read_owners`]); a test passes one under which every row collides.
+    fn load_hashed(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        user: &str,
+        hash: fn(&[u8], &[u8]) -> u64,
+    ) -> Result<Self, Error> {
         let session = ResolvedSession::resolve(engine, txn, user)?;
         let mut book = Self {
             session,
@@ -1261,14 +1324,17 @@ impl AccessBook {
             return Ok(book);
         }
         let _latest = LatestReads::begin(engine, txn)?;
-        book.read_owners(engine, txn)?;
-        // Only the grants held by a role the session acts as or by `PUBLIC` are kept, read in place
-        // so the rows of every other grantee are not copied.
+        let acting = ActingRoles::of(&book.session);
+        book.owners = Self::read_owners(engine, txn, &acting, hash)?;
+        // Only the grants held by a role the session acts as or by `PUBLIC` are kept. The grantee
+        // is compared as stored before anything else of the row is read, so the rows of every
+        // other grantee are neither checked as text nor copied.
         if let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? {
             let mut scan = engine.scan(txn, cat.id)?;
             while let Some((_, bytes)) = scan.try_next()? {
-                if let Some([grantee, kind, object, privilege]) = row::leading_texts(&bytes)
-                    && book.holder(&Grantee::from_catalog(grantee))
+                if let Some([grantee]) = row::leading_fields(&bytes)
+                    && acting.hold_grants_to(grantee)
+                    && let Some([_, kind, object, privilege]) = row::leading_texts(&bytes)
                     && let Some(kind) = ObjectKind::from_catalog(kind)
                     && let Some(privilege) = Privilege::from_catalog(privilege)
                 {
@@ -1282,8 +1348,9 @@ impl AccessBook {
         if let Some(cat) = engine.lookup_table_as_of(txn, COLUMN_PRIVILEGE_CATALOG)? {
             let mut scan = engine.scan(txn, cat.id)?;
             while let Some((_, bytes)) = scan.try_next()? {
-                if let Some([grantee, object, column, privilege]) = row::leading_texts(&bytes)
-                    && book.holder(&Grantee::from_catalog(grantee))
+                if let Some([grantee]) = row::leading_fields(&bytes)
+                    && acting.hold_grants_to(grantee)
+                    && let Some([_, object, column, privilege]) = row::leading_texts(&bytes)
                     && let Some(privilege) = Privilege::from_catalog(privilege)
                 {
                     book.column_held
@@ -1311,41 +1378,39 @@ impl AccessBook {
         Ok(book)
     }
 
-    /// Whether a grant to `grantee` is held by the session.
-    fn holder(&self, grantee: &Grantee) -> bool {
-        match grantee {
-            Grantee::Public => true,
-            Grantee::Role(name) => self.session.effective.contains(name),
-        }
-    }
-
     /// Read the owners that decide anything for the session: the owner rows naming a role it acts
     /// as. A row naming any other owner only matters when it disagrees with one of those (two rows
-    /// that disagree read as the bootstrap superuser's), so of those rows only a hash of the object
-    /// is kept, and an object both kinds of row name is read again exactly.
-    fn read_owners(&mut self, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    /// that disagree read as the bootstrap superuser's), so such a row is matched by its stored
+    /// bytes, never read as text, and only `hash` of its kind and object is kept. An object one of
+    /// those hashes may stand for is read again exactly, so a hash two objects share costs a read
+    /// and never changes an answer.
+    fn read_owners(
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        acting: &ActingRoles<'_>,
+        hash: fn(&[u8], &[u8]) -> u64,
+    ) -> Result<HashMap<String, Vec<(ObjectKind, String)>>, Error> {
+        let mut owners: HashMap<String, Vec<(ObjectKind, String)>> = HashMap::new();
         let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
-            return Ok(());
+            return Ok(owners);
         };
-        let hash = |kind: &str, object: &str| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&(kind, object), &mut hasher);
-            std::hash::Hasher::finish(&hasher)
-        };
-        let mut others: HashSet<u64> = HashSet::new();
+        let mut others: Vec<u64> = Vec::new();
         let mut scan = engine.scan(txn, cat.id)?;
         while let Some((_, bytes)) = scan.try_next()? {
+            let Some([k, object, owner]) = row::leading_fields(&bytes) else {
+                continue;
+            };
+            if !acting.contains(owner) {
+                others.push(hash(k, object));
+                continue;
+            }
             let Some([k, object, owner]) = row::leading_texts(&bytes) else {
                 continue;
             };
             let Some(kind) = ObjectKind::from_catalog(k) else {
                 continue;
             };
-            if !self.session.effective.contains(owner) {
-                others.insert(hash(kind.as_str(), object));
-                continue;
-            }
-            let kinds = self.owners.entry(object.to_owned()).or_default();
+            let kinds = owners.entry(object.to_owned()).or_default();
             match kinds.iter_mut().find(|(seen_kind, _)| *seen_kind == kind) {
                 Some((_, seen)) if seen != owner => {
                     crate::BOOTSTRAP_SUPERUSER.clone_into(seen);
@@ -1355,18 +1420,22 @@ impl AccessBook {
             }
         }
         drop(scan);
-        if others.is_empty() {
-            return Ok(());
+        if others.is_empty() || owners.is_empty() {
+            return Ok(owners);
         }
-        for (object, kinds) in &mut self.owners {
+        others.sort_unstable();
+        for (object, kinds) in &mut owners {
             for (kind, owner) in kinds.iter_mut() {
-                if others.contains(&hash(kind.as_str(), object)) {
+                if others
+                    .binary_search(&hash(kind.as_str().as_bytes(), object.as_bytes()))
+                    .is_ok()
+                {
                     *owner = recorded_owner(engine, txn, *kind, object)?
                         .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned());
                 }
             }
         }
-        Ok(())
+        Ok(owners)
     }
 
     /// Whether the session is a superuser.
@@ -1649,32 +1718,51 @@ fn recorded_owners(
     txn: TxnId,
     objects: &[(ObjectKind, String)],
 ) -> Result<HashMap<(ObjectKind, String), Option<String>>, Error> {
-    let mut owners: HashMap<(ObjectKind, String), Option<String>> = objects
+    // Each object's place in `objects`, by kind and borrowed name.
+    let places: HashMap<(ObjectKind, &str), usize> = objects
         .iter()
-        .map(|(kind, object)| ((*kind, object.clone()), None))
+        .enumerate()
+        .map(|(at, (kind, object))| ((*kind, object.as_str()), at))
         .collect();
-    let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
-        return Ok(owners);
-    };
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((_, bytes)) = scan.try_next()? {
-        if let [
-            ast::Value::Text(k),
-            ast::Value::Text(o),
-            ast::Value::Text(owner),
-        ] = row::decode(&bytes, &OWNER_SCHEMA)?.as_slice()
-            && let Some(kind) = ObjectKind::from_catalog(k)
-            && let Some(found) = owners.get_mut(&(kind, o.clone()))
-        {
-            // Two owner rows that disagree read as the bootstrap superuser's, as in
-            // [`recorded_owner`].
-            *found = match found.take() {
-                Some(seen) if &seen != owner => Some(crate::BOOTSTRAP_SUPERUSER.to_owned()),
-                _ => Some(owner.clone()),
+    let mut found: Vec<Option<String>> = vec![None; objects.len()];
+    if let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? {
+        // A row of a kind none of `objects` has is passed over before its text is read.
+        let mut kinds: Vec<&'static [u8]> = Vec::new();
+        for (kind, _) in objects {
+            if !kinds.contains(&kind.as_str().as_bytes()) {
+                kinds.push(kind.as_str().as_bytes());
+            }
+        }
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            // A row that is not three text values is decoded in full, which refuses a malformed
+            // one as a full read of the catalog does.
+            let Some([k, ..]) = row::leading_fields::<3>(&bytes) else {
+                row::decode(&bytes, &OWNER_SCHEMA)?;
+                continue;
             };
+            if !kinds.contains(&k) {
+                continue;
+            }
+            let Some([k, o, owner]) = row::leading_texts(&bytes) else {
+                row::decode(&bytes, &OWNER_SCHEMA)?;
+                continue;
+            };
+            if let Some(kind) = ObjectKind::from_catalog(k)
+                && let Some(&at) = places.get(&(kind, o))
+                && let Some(slot) = found.get_mut(at)
+            {
+                // Two owner rows that disagree read as the bootstrap superuser's, as in
+                // [`recorded_owner`].
+                *slot = match slot.take() {
+                    Some(seen) if seen != owner => Some(crate::BOOTSTRAP_SUPERUSER.to_owned()),
+                    _ => Some(owner.to_owned()),
+                };
+            }
         }
     }
-    Ok(owners)
+    // An object listed twice has one place, its last, and that entry is the one kept.
+    Ok(objects.iter().cloned().zip(found).collect())
 }
 
 /// [`object_owner`] of each of `objects` as last committed (or written by `txn`), whatever `txn`'s
