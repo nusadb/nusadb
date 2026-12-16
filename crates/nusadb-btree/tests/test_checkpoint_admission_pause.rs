@@ -10,9 +10,9 @@
     reason = "integration test harness asserts via unwrap/panic"
 )]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use nusadb_btree::{BtreeEngine, CheckpointOutcome};
 use nusadb_core::engine::{ColumnDef, TableDef};
@@ -161,28 +161,45 @@ fn a_begin_arriving_during_a_defeated_pause_is_released_when_the_pause_ends() {
     let held = engine.begin(RC).unwrap();
     engine.insert(held, table, b"held open").unwrap();
 
+    let pause = Duration::from_millis(300);
+    let limit = Duration::from_secs(30);
+    let arrived = Arc::new(AtomicBool::new(false));
+    let (released, release) = mpsc::channel();
     let waiter = {
-        let engine = Arc::clone(&engine);
+        let (engine, arrived) = (Arc::clone(&engine), Arc::clone(&arrived));
         std::thread::spawn(move || {
-            // Give the pause time to start before asking for a transaction.
-            std::thread::sleep(Duration::from_millis(50));
-            let started = std::time::Instant::now();
+            // Ask for a transaction only once the pause is seen to hold, however late this
+            // thread gets to run.
+            let polling = Instant::now();
+            while !engine.admission_paused() {
+                assert!(polling.elapsed() < limit, "no pause was seen");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            arrived.store(true, Ordering::Release);
             let txn = engine.begin(RC).unwrap();
+            released.send(Instant::now()).unwrap();
             engine.commit(txn).unwrap();
-            started.elapsed()
         })
     };
-    let outcome = engine
-        .checkpoint_with_admission_pause(Duration::from_millis(300))
-        .unwrap();
-    assert!(
-        matches!(outcome, CheckpointOutcome::StillBusy { .. }),
-        "{outcome:?}"
-    );
-    let waited = waiter.join().unwrap();
-    // Held for the remainder of the pause, released right after it, never failed.
-    assert!(waited >= Duration::from_millis(150), "{waited:?}");
-    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    // On a busy machine the waiter may sleep through a whole pause: pause again until it has
+    // arrived in one.
+    let started = Instant::now();
+    while !arrived.load(Ordering::Acquire) && started.elapsed() < limit {
+        let outcome = engine.checkpoint_with_admission_pause(pause).unwrap();
+        assert!(
+            matches!(outcome, CheckpointOutcome::StillBusy { .. }),
+            "{outcome:?}"
+        );
+    }
+    // Released although the transaction that defeated the pause is still open, and not before
+    // the pause was over. `started` is before the pause began, so a slow machine only adds to
+    // the time measured.
+    let waited = release
+        .recv_timeout(limit)
+        .expect("the waiting begin is released once the pause ends")
+        .duration_since(started);
+    assert!(waited >= pause, "{waited:?}");
+    waiter.join().unwrap();
     assert!(!engine.admission_paused());
     engine.commit(held).unwrap();
 }

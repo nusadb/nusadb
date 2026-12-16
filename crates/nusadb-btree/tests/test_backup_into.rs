@@ -16,8 +16,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use nusadb_btree::{BtreeEngine, RecoveryTarget, prune_archive};
 use nusadb_core::engine::{ColumnDef, TableDef};
@@ -131,9 +131,11 @@ fn backups_during_writes_and_checkpoints_are_each_a_committed_state() {
     engine.checkpoint().unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(AtomicU32::new(50));
     let writer = {
         let engine = Arc::clone(&engine);
         let stop = Arc::clone(&stop);
+        let progress = Arc::clone(&progress);
         std::thread::spawn(move || {
             let mut next = 50;
             while !stop.load(Ordering::Relaxed) {
@@ -142,14 +144,26 @@ fn backups_during_writes_and_checkpoints_are_each_a_committed_state() {
                 // A checkpoint can find a transaction of this thread still active only if one
                 // were left open; none is, so it always runs.
                 engine.checkpoint().unwrap();
+                progress.store(next, Ordering::Relaxed);
             }
             next
         })
     };
     let out = tempfile::tempdir().unwrap();
     let mut copies = Vec::new();
-    for n in 0..25 {
-        let copy = out.path().join(format!("b{n}")).join("btree.wal");
+    // How many backups fit beside one round of the writer depends on the disk, so they go on
+    // until the writer is far enough. A writer that failed or stalled ends the loop too, and the
+    // checks below report it.
+    let started = Instant::now();
+    while copies.len() < 25
+        || (progress.load(Ordering::Relaxed) <= 100
+            && !writer.is_finished()
+            && started.elapsed() < Duration::from_secs(60))
+    {
+        let copy = out
+            .path()
+            .join(format!("b{}", copies.len()))
+            .join("btree.wal");
         engine.backup_into(&copy).unwrap();
         copies.push(copy);
     }
