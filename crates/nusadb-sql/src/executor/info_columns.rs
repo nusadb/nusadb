@@ -133,18 +133,23 @@ pub(super) fn view_column_rows(
 ) -> Result<Vec<Row>, Error> {
     let mut keys = super::info_access::ObjectKeys::new(book);
     let mut views = super::ops::all_plain_views(engine, txn)?;
-    views
-        .retain(|(schema, name)| scope.admits(schema, name) && keys.sees_table(book, schema, name));
+    // Each view is checked under the key it is owned and granted under.
+    views.retain(|(schema, name, key)| {
+        scope.admits(schema, name)
+            && keys
+                .view(key)
+                .is_none_or(|object| super::info_access::sees_table(book, object))
+    });
     let mut rows = Vec::new();
     if views.is_empty() {
         return Ok(rows);
     }
     let resolver = Resolver::new(engine, txn, Some(catalog_fingerprint(engine, txn)?));
-    for (schema, name) in views {
+    for (schema, name, key) in views {
         let Some(columns) = resolver.listed(&schema, &name) else {
             continue;
         };
-        let object = keys.table(&schema, &name);
+        let object = keys.view(&key);
         for (pos, column) in columns.iter().enumerate() {
             if object
                 .is_some_and(|object| !super::info_access::sees_column(book, object, &column.name))

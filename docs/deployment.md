@@ -1156,6 +1156,39 @@ exist in more than one schema on the paths your sessions use (`information_schem
 `information_schema.routines`), and qualify the names in bodies that must keep meaning one schema
 (`INSERT INTO public.audit ...`).
 
+**Names that hold a dot.** Owner and grant records name an object `schema.name` (a view, function
+or procedure of `public` by its name alone), so this release refuses a dot in a new schema name and
+in the name of a new plain view, function or procedure of `public` (`42602`). A database an
+earlier release made may hold such names. Each open of the database reads them once, logs each at
+`WARN`, and treats as a superuser's alone every object under a record one of them can share: an
+object of a schema whose name holds a dot, a view, function or procedure of `public` whose name
+holds one, and any object whose record names the same key (the table `"app.w"` of `public` and
+`w` of a schema `"public.app"`; the view `"public.t"` and the table `t` of `public`; the function
+`"app.f"()` of `public` and `f()` of a schema `app`). Other roles hold no privilege on them and
+own none of them (`42501`: no read or write of such a table, no call of such a routine, no `ALTER`,
+`DROP`, `GRANT` or `COMMENT` on any of them), see none of them in `information_schema`, and cannot
+create an object under such a record. Nothing on disk changes, so the release before this one
+opens the directory unchanged. To list them, as `nusadb-root` in each database:
+
+```sql
+SELECT 'schema' AS kind, schema_name AS name FROM information_schema.schemata
+ WHERE schema_name LIKE '%.%'
+UNION ALL SELECT 'view', name FROM nusadb_views WHERE name LIKE '%.%'
+UNION ALL SELECT 'routine', routine_name FROM information_schema.routines
+ WHERE routine_schema = 'public' AND routine_name LIKE '%.%';
+```
+
+A view outside `public` is stored as `schema.view`, so `nusadb_views` lists it too; it is not
+affected unless the part after its schema's name holds a dot. The server log names each affected
+object exactly when it opens the database.
+
+To end it, a superuser moves the objects out (`CREATE TABLE app_w AS SELECT * FROM
+"public.app".w`, then `DROP SCHEMA "public.app" CASCADE`; `ALTER VIEW "app.v" RENAME TO app_v`;
+`DROP VIEW "public.t"`; a function made again under another name and the dotted one dropped),
+restarts the server, and gives each object back to its owner, whose records were not carried over
+(`ALTER TABLE "app.w" OWNER TO bob`, then the grants again). An object renamed out of such a record
+reads as `nusadb-root`'s until then.
+
 **Column defaults outside `public`.** Earlier releases stored the default of a column
 added with `ALTER TABLE schema.table ADD COLUMN ... DEFAULT ...` under the bare table name, so an
 insert into `schema.table` left the column `NULL`, and a table of the same name in `public` with a

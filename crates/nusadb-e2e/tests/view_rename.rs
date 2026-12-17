@@ -395,28 +395,32 @@ async fn a_view_rename_rolls_back_with_its_transaction_or_savepoint() {
     assert_eq!(views(&mut db.root).await, "public.x");
 }
 
+/// A view of the default schema may not take a name that holds a dot, by `CREATE` or by a rename; a
+/// view of another schema may, and is told from the views its name reads like.
 #[tokio::test]
 async fn a_default_schema_view_whose_name_holds_a_dot_is_told_from_another_schemas_view() {
     let mut db = Db::new().await;
     let root = &mut db.root;
     for sql in [
         "CREATE SCHEMA a",
-        "CREATE VIEW \"a.b\" AS SELECT 1 AS x",
         "CREATE VIEW a.c AS SELECT 2 AS x",
+        "CREATE VIEW v AS SELECT 1 AS x",
     ] {
         ok(root, sql).await;
     }
+    refused(root, "CREATE VIEW \"a.b\" AS SELECT 1 AS x", "42602").await;
+    refused(root, "ALTER VIEW v RENAME TO \"a.c\"", "42602").await;
+    refused(root, "ALTER VIEW v RENAME TO \"a.d\"", "42602").await;
     // `a.b` is the view `b` of schema `a`, which does not exist.
     refused(root, "ALTER VIEW a.b RENAME TO z", "42P01").await;
-    // The key `a.c` is schema a's view.
-    refused(root, "ALTER VIEW \"a.b\" RENAME TO \"a.c\"", "42P07").await;
-    ok(root, "ALTER VIEW \"a.b\" RENAME TO \"a.d\"").await;
-    assert_eq!(one(root, "SELECT x FROM \"a.d\"").await, "1");
-    assert_eq!(one(root, "SELECT x FROM a.c").await, "2");
-    refused(root, "SELECT x FROM a.d", "42P01").await;
-    ok(root, "ALTER VIEW a.c RENAME TO e").await;
+    ok(root, "ALTER VIEW a.c RENAME TO \"c.d\"").await;
+    assert_eq!(one(root, "SELECT x FROM a.\"c.d\"").await, "2");
+    refused(root, "SELECT x FROM a.c", "42P01").await;
+    refused(root, "SELECT x FROM \"c.d\"", "42P01").await;
+    ok(root, "ALTER VIEW a.\"c.d\" RENAME TO e").await;
     assert_eq!(one(root, "SELECT x FROM a.e").await, "2");
-    assert_eq!(views(root).await, "a.e,public.a.d");
+    assert_eq!(one(root, "SELECT x FROM v").await, "1");
+    assert_eq!(views(root).await, "a.e,public.v");
 }
 
 #[tokio::test]

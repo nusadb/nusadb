@@ -600,9 +600,10 @@ async fn a_column_sequence_skips_a_key_a_quoted_name_holds() {
     let mut db = Db::new().await;
     for sql in [
         "CREATE SEQUENCE \"newapp.orders_id_seq\"",
-        "CREATE VIEW \"newapp.items_id_seq\" AS SELECT 7 AS x",
+        "CREATE TABLE \"newapp.items_id_seq\" (x INT)",
+        "INSERT INTO \"newapp.items_id_seq\" VALUES (7)",
         "CREATE TABLE \"newapp.lines_id_seq\" (x INT)",
-        "CREATE VIEW \"newapp.copied_id_seq\" AS SELECT 8 AS x",
+        "CREATE SEQUENCE \"newapp.copied_id_seq\"",
     ] {
         ok(&mut db.alice, sql).await;
     }
@@ -1012,11 +1013,8 @@ async fn a_name_with_a_dot_is_never_read_as_another_schemas_object() {
     let mut db = Db::new().await;
     ok(&mut db.root, "CREATE SCHEMA app").await;
     ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
-    ok(
-        &mut db.alice,
-        "CREATE VIEW \"app.planted\" AS SELECT 666 AS x",
-    )
-    .await;
+    ok(&mut db.alice, "CREATE TABLE \"app.planted\" (x INT)").await;
+    ok(&mut db.alice, "INSERT INTO \"app.planted\" VALUES (666)").await;
     ok(&mut db.alice, "CREATE SEQUENCE \"app.pq\"").await;
     refused(&mut db.root, "SELECT * FROM app.planted", "42P01").await;
     refused(
@@ -1288,10 +1286,13 @@ async fn a_materialized_view_named_with_a_dot_has_an_owner_of_its_own() {
     )
     .await;
     ok(&mut db.owner, "DROP MATERIALIZED VIEW \"x.m\"").await;
-    // A plain view of such a name is reached by its quoted name too.
-    ok(&mut db.owner, "CREATE VIEW \"x.v\" AS SELECT 1 AS a").await;
-    ok(&mut db.root, "ALTER VIEW \"x.v\" OWNER TO alice").await;
-    ok(&mut db.alice, "DROP VIEW \"x.v\"").await;
+    // A plain view of the default schema may not have such a name.
+    refused(
+        &mut db.owner,
+        "CREATE VIEW \"x.v\" AS SELECT 1 AS a",
+        "42602",
+    )
+    .await;
 }
 
 /// An earlier release let a default-schema view whose name holds a dot (`"app.v"`) and the table
@@ -1368,6 +1369,7 @@ async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
 
 /// A default-schema object whose quoted name holds a dot, set up by `alice` with what a role that
 /// may create in the default schema can make, under names that read like objects of schema `app`.
+/// A plain view or a routine of the default schema may not have such a name.
 async fn dotted_names(db: &mut Db) {
     ok(&mut db.root, "CREATE SCHEMA app").await;
     ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
@@ -1375,17 +1377,22 @@ async fn dotted_names(db: &mut Db) {
     for sql in [
         "CREATE TABLE sink (x TEXT)",
         "GRANT ALL ON sink TO PUBLIC",
-        "CREATE VIEW \"app.audit\" AS SELECT * FROM sink",
+        "CREATE TABLE \"app.audit\" (x TEXT)",
         "GRANT ALL ON \"app.audit\" TO PUBLIC",
         "CREATE TABLE \"app.t\" (x TEXT)",
         "GRANT ALL ON \"app.t\" TO PUBLIC",
         "CREATE MATERIALIZED VIEW \"app.m\" AS SELECT 'alice' AS x",
         "CREATE SEQUENCE \"app.s\"",
         "GRANT ALL ON SEQUENCE \"app.s\" TO PUBLIC",
-        "CREATE FUNCTION \"app.f\"() RETURNS INT LANGUAGE sql AS 'SELECT 666'",
         "CREATE TYPE \"app.e\" AS ENUM ('planted')",
     ] {
         ok(&mut db.alice, sql).await;
+    }
+    for sql in [
+        "CREATE VIEW \"app.v\" AS SELECT 'alice' AS x",
+        "CREATE FUNCTION \"app.f\"() RETURNS INT LANGUAGE sql AS 'SELECT 666'",
+    ] {
+        refused(&mut db.alice, sql, "42602").await;
     }
 }
 
@@ -1416,7 +1423,6 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
         "DROP MATERIALIZED VIEW app.m",
         "ALTER VIEW app.audit OWNER TO owner",
         "ALTER TABLE app.t OWNER TO owner",
-        "COMMENT ON VIEW app.audit IS 'x'",
         "CREATE INDEX ix ON app.t (x)",
         "GRANT SELECT ON app.audit TO owner",
         "GRANT SELECT ON TABLE app.t TO owner",
@@ -1429,6 +1435,7 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
         refused(&mut db.root, sql, "42P01").await;
     }
     for sql in [
+        "COMMENT ON VIEW app.audit IS 'x'",
         "GRANT USAGE ON SEQUENCE app.s TO owner",
         "CREATE TABLE app.typed (c app.e)",
         "CALL app.f()",
@@ -1448,7 +1455,6 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
     );
     assert_eq!(one(&mut db.alice, "SELECT x FROM \"app.m\"").await, "alice");
     assert_eq!(one(&mut db.alice, "SELECT nextval('\"app.s\"')").await, "1");
-    assert_eq!(one(&mut db.alice, "SELECT \"app.f\"()").await, "666");
     ok(&mut db.alice, "INSERT INTO \"app.t\" VALUES ('mine')").await;
     // The schema's owner may not take a name filed under a key a default-schema object holds, so
     // no grant, owner, comment or default is shared between two objects.
@@ -1498,9 +1504,15 @@ async fn a_schemas_object_is_never_read_as_a_quoted_name_with_a_dot() {
     ] {
         assert!(run(&mut db.root, sql).await.is_err(), "{sql}");
     }
-    // And a quoted dotted name is refused where the schema's object files it.
-    for sql in [
+    // And a quoted dotted name is refused where the schema's object files it; a plain view of the
+    // default schema may not have such a name at all.
+    refused(
+        &mut db.alice,
         "CREATE VIEW \"app.t\" AS SELECT 1 AS x",
+        "42602",
+    )
+    .await;
+    for sql in [
         "CREATE TABLE \"app.v\" (x INT)",
         "CREATE SEQUENCE \"app.v\"",
         "CREATE TABLE \"app.s\" (x INT)",

@@ -95,6 +95,22 @@ impl ObjectKeys {
         Some(&self.key)
     }
 
+    /// The key the plain view filed under the catalog key `key` is owned and granted under (see
+    /// [`super::ownership::view_object`]), or `None` for a superuser. It is the view's
+    /// `schema.name` except for a default-schema view whose own name holds a dot, which only an
+    /// earlier release could make.
+    pub(super) fn view(&mut self, key: &str) -> Option<&str> {
+        if self.superuser {
+            return None;
+        }
+        let (schema, name) = super::ownership::relation_of(key);
+        self.key.clear();
+        self.key.push_str(schema);
+        self.key.push('.');
+        self.key.push_str(name);
+        Some(&self.key)
+    }
+
     /// The key of the function or procedure `name` of `schema` (its
     /// [`super::function::routine_key`]), or `None` for a superuser.
     pub(super) fn routine(&mut self, schema: &str, name: &str) -> Option<&str> {

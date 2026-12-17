@@ -888,6 +888,9 @@ impl ResolvedSession {
         if self.superuser {
             return Ok(true);
         }
+        if is_ambiguous(engine, kind, object) {
+            return Ok(false);
+        }
         let owner = self.owner_of(engine, txn, kind, object)?;
         let grants = self.grants(engine, txn, kind, object)?;
         if self.decide(&owner, &grants, kind, object, privilege, false) {
@@ -959,6 +962,9 @@ impl ResolvedSession {
     ) -> Result<bool, Error> {
         if self.superuser {
             return Ok(true);
+        }
+        if is_ambiguous(engine, ObjectKind::Table, object) {
+            return Ok(false);
         }
         let key = (txn, object.to_owned(), privilege);
         let known = self.reads().columns.get(&key).map(|a| a.covers(column));
@@ -1063,6 +1069,9 @@ impl ResolvedSession {
         if self.superuser {
             return Ok(true);
         }
+        if is_ambiguous(engine, ObjectKind::Table, object) {
+            return Ok(false);
+        }
         let owner = self.owner_of(engine, txn, ObjectKind::Table, object)?;
         let table_grants = self.grants(engine, txn, ObjectKind::Table, object)?;
         if self.decide(
@@ -1101,6 +1110,9 @@ impl ResolvedSession {
         if self.superuser {
             return Ok(true);
         }
+        if is_ambiguous(engine, kind, object) {
+            return Ok(false);
+        }
         let owner = self.owner_of(engine, txn, kind, object)?;
         let grants = self.grants(engine, txn, kind, object)?;
         Ok(self.decide(&owner, &grants, kind, object, privilege, true))
@@ -1130,6 +1142,7 @@ impl ResolvedSession {
                 while let Some((_, bytes)) = scan.try_next()? {
                     if let Some(grant) = decode_grant(&bytes)?
                         && let Some(held) = grants.get_mut(&(grant.kind, grant.object.clone()))
+                        && !is_ambiguous(engine, grant.kind, &grant.object)
                     {
                         held.push(grant);
                     }
@@ -1245,6 +1258,12 @@ impl<'a> ActingRoles<'a> {
     }
 }
 
+/// Whether the `kind` key `object` of `engine` is one an earlier release could give to two objects
+/// (see [`crate::executor::ambiguous_keys`]).
+fn is_ambiguous(engine: &dyn StorageEngine, kind: ObjectKind, object: &str) -> bool {
+    crate::executor::ambiguous_keys::is_ambiguous(engine, kind, object)
+}
+
 /// The 64-bit FNV-1a hash of an owner row's kind and object as stored, a byte UTF-8 never holds
 /// between them so no two pairs of names run together.
 fn owner_row_hash(kind: &[u8], object: &[u8]) -> u64 {
@@ -1280,6 +1299,9 @@ pub struct AccessBook {
     revoked: HashMap<String, Vec<(ObjectKind, Privilege)>>,
     /// The sequences recorded as predating owner records, if that record exists.
     legacy_sequences: Option<HashSet<String>>,
+    /// The keys an earlier release could give to two objects (see
+    /// [`crate::executor::ambiguous_keys`]): an object under one is a superuser's alone.
+    ambiguous: Option<Arc<crate::executor::AmbiguousKeys>>,
 }
 
 impl AccessBook {
@@ -1319,10 +1341,12 @@ impl AccessBook {
             column_held: HashMap::new(),
             revoked: HashMap::new(),
             legacy_sequences: None,
+            ambiguous: None,
         };
         if book.session.is_superuser() {
             return Ok(book);
         }
+        book.ambiguous = crate::executor::ambiguous_keys::of(engine);
         let _latest = LatestReads::begin(engine, txn)?;
         let acting = ActingRoles::of(&book.session);
         book.owners = Self::read_owners(engine, txn, &acting, hash)?;
@@ -1444,6 +1468,14 @@ impl AccessBook {
         self.session.is_superuser()
     }
 
+    /// Whether the `kind` key `object` is one an earlier release could give to two objects, so
+    /// none of its rows is used (a superuser's book never asks).
+    fn shut(&self, kind: ObjectKind, object: &str) -> bool {
+        self.ambiguous
+            .as_ref()
+            .is_some_and(|keys| keys.contains(kind, object))
+    }
+
     /// The owner recorded for `object`, if it has an owner row.
     fn recorded_owner(&self, kind: ObjectKind, object: &str) -> Option<&str> {
         self.owners
@@ -1457,6 +1489,9 @@ impl AccessBook {
     /// counts as a member of every role.
     #[must_use]
     pub fn owns(&self, kind: ObjectKind, object: &str) -> bool {
+        if self.shut(kind, object) {
+            return self.session.is_superuser();
+        }
         self.session.is_superuser()
             || self.session.owns(
                 self.recorded_owner(kind, object)
@@ -1471,6 +1506,9 @@ impl AccessBook {
     pub fn holds_any(&self, kind: ObjectKind, object: &str, privileges: &[Privilege]) -> bool {
         if self.owns(kind, object) {
             return true;
+        }
+        if self.shut(kind, object) {
+            return false;
         }
         if self.held.get(object).is_some_and(|held| {
             held.iter()
@@ -1500,20 +1538,22 @@ impl AccessBook {
     #[must_use]
     pub fn holds_on_column(&self, object: &str, column: &str, privileges: &[Privilege]) -> bool {
         self.holds_any(ObjectKind::Table, object, privileges)
-            || self.column_held.get(object).is_some_and(|held| {
-                held.iter()
-                    .any(|(c, p)| c == column && privileges.contains(p))
-            })
+            || !self.shut(ObjectKind::Table, object)
+                && self.column_held.get(object).is_some_and(|held| {
+                    held.iter()
+                        .any(|(c, p)| c == column && privileges.contains(p))
+                })
     }
 
     /// Whether the session holds any of `privileges` on table `object` or on some column of it.
     #[must_use]
     pub fn holds_on_any_column(&self, object: &str, privileges: &[Privilege]) -> bool {
         self.holds_any(ObjectKind::Table, object, privileges)
-            || self
-                .column_held
-                .get(object)
-                .is_some_and(|held| held.iter().any(|(_, p)| privileges.contains(p)))
+            || !self.shut(ObjectKind::Table, object)
+                && self
+                    .column_held
+                    .get(object)
+                    .is_some_and(|held| held.iter().any(|(_, p)| privileges.contains(p)))
     }
 }
 
@@ -1679,6 +1719,9 @@ pub fn recorded_owner(
     kind: ObjectKind,
     object: &str,
 ) -> Result<Option<String>, Error> {
+    if is_ambiguous(engine, kind, object) {
+        return Ok(Some(crate::BOOTSTRAP_SUPERUSER.to_owned()));
+    }
     let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
         return Ok(None);
     };
@@ -1761,6 +1804,14 @@ fn recorded_owners(
             }
         }
     }
+    // A key an earlier release could give to two objects reads as the bootstrap superuser's.
+    if let Some(ambiguous) = crate::executor::ambiguous_keys::of(engine) {
+        for ((kind, object), slot) in objects.iter().zip(found.iter_mut()) {
+            if ambiguous.contains(*kind, object) {
+                *slot = Some(crate::BOOTSTRAP_SUPERUSER.to_owned());
+            }
+        }
+    }
     // An object listed twice has one place, its last, and that entry is the one kept.
     Ok(objects.iter().cloned().zip(found).collect())
 }
@@ -1808,7 +1859,11 @@ fn latest_column_grants(
     txn: TxnId,
 ) -> Result<Vec<ColumnGrantRecord>, Error> {
     let _latest = LatestReads::begin(engine, txn)?;
-    all_column_grants(engine, txn)
+    let mut grants = all_column_grants(engine, txn)?;
+    if let Some(ambiguous) = crate::executor::ambiguous_keys::of(engine) {
+        grants.retain(|g| !ambiguous.contains(ObjectKind::Table, &g.object));
+    }
+    Ok(grants)
 }
 
 /// While it lives, `txn` reads the latest committed rows plus its own writes.
@@ -1920,6 +1975,13 @@ pub fn rename_owned_object(
     // gone are dropped before the renamed object brings its own.
     claim_grants(engine, txn, [(kind, from), (kind, to)])?;
     forget_grants_left_under(engine, txn, kind, to)?;
+    // The rows under a key an earlier release could give to two objects may be the other
+    // object's: none of them follows the rename, and the renamed object reads as the bootstrap
+    // superuser's until a superuser gives it an owner.
+    if is_ambiguous(engine, kind, from) {
+        clear_owner(engine, txn, kind, to)?;
+        return Ok(());
+    }
     let owner = object_owner(engine, txn, kind, from)?;
     if clear_owner(engine, txn, kind, from)? {
         set_owner(engine, txn, kind, to, &owner)?;
@@ -1976,6 +2038,9 @@ fn grants_on(
     kind: ObjectKind,
     object: &str,
 ) -> Result<Vec<GrantRecord>, Error> {
+    if is_ambiguous(engine, kind, object) {
+        return Ok(Vec::new());
+    }
     let Some(cat) = engine.lookup_table_as_of(txn, PRIVILEGE_CATALOG)? else {
         return Ok(Vec::new());
     };

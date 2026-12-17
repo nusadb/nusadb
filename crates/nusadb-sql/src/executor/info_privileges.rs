@@ -22,21 +22,36 @@ const COLUMN_PRIVILEGES: [Privilege; 4] = [
 struct Viewer {
     superuser: bool,
     effective: BTreeSet<String>,
+    /// The keys an earlier release could give to two objects, whose grants only a superuser sees.
+    ambiguous: Option<std::sync::Arc<crate::executor::AmbiguousKeys>>,
 }
 
 impl Viewer {
     fn current(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
         let user = super::session_ctx::current_user();
+        let superuser = crate::rbac::principal(engine, txn, &user)?.superuser;
         Ok(Self {
-            superuser: crate::rbac::principal(engine, txn, &user)?.superuser,
+            superuser,
             effective: crate::rbac::effective_roles(engine, txn, &user)?
                 .into_iter()
                 .collect(),
+            ambiguous: if superuser {
+                None
+            } else {
+                super::ambiguous_keys::of(engine)
+            },
         })
     }
 
-    /// Whether the session sees a grant from `grantor` to `grantee`.
-    fn sees(&self, grantor: &str, grantee: &Grantee) -> bool {
+    /// Whether the session sees a grant from `grantor` to `grantee` on the `kind` object `object`.
+    fn sees(&self, grantor: &str, grantee: &Grantee, kind: ObjectKind, object: &str) -> bool {
+        if self
+            .ambiguous
+            .as_ref()
+            .is_some_and(|keys| keys.contains(kind, object))
+        {
+            return false;
+        }
         self.superuser
             || matches!(grantee, Grantee::Public)
             || matches!(grantee, Grantee::Role(role) if self.effective.contains(role))
@@ -57,7 +72,12 @@ pub(super) fn column_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
     let mut out: BTreeSet<(String, String, String, String, String, &'static str, bool)> =
         BTreeSet::new();
     for grant in crate::rbac::all_column_grants(engine, txn)? {
-        if !viewer.sees(&grant.grantor, &grant.grantee) {
+        if !viewer.sees(
+            &grant.grantor,
+            &grant.grantee,
+            ObjectKind::Table,
+            &grant.object,
+        ) {
             continue;
         }
         let (schema, table) = split_object(&grant.object);
@@ -74,7 +94,7 @@ pub(super) fn column_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
     for grant in crate::rbac::all_grants(engine, txn)? {
         if grant.kind != ObjectKind::Table
             || !COLUMN_PRIVILEGES.contains(&grant.privilege)
-            || !viewer.sees(&grant.grantor, &grant.grantee)
+            || !viewer.sees(&grant.grantor, &grant.grantee, grant.kind, &grant.object)
         {
             continue;
         }
@@ -117,7 +137,9 @@ pub(super) fn schema_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
     let viewer = Viewer::current(engine, txn)?;
     let mut out: BTreeSet<(String, String, String, &'static str, bool)> = BTreeSet::new();
     for grant in crate::rbac::all_grants(engine, txn)? {
-        if grant.kind != ObjectKind::Schema || !viewer.sees(&grant.grantor, &grant.grantee) {
+        if grant.kind != ObjectKind::Schema
+            || !viewer.sees(&grant.grantor, &grant.grantee, grant.kind, &grant.object)
+        {
             continue;
         }
         out.insert((
@@ -191,17 +213,15 @@ fn relation_columns(
         .unwrap_or_default())
 }
 
-/// Whether the session may see that a view uses the table or view `schema.name`: a superuser, or
-/// a member of the used relation's owner, as the reference shows it.
+/// Whether the session may see that a view uses the table or view owned under `object`: a
+/// superuser, or a member of the used relation's owner, as the reference shows it.
 fn owns_used(
     session: &crate::rbac::ResolvedSession,
     engine: &dyn StorageEngine,
     txn: TxnId,
-    schema: &str,
-    name: &str,
+    object: &str,
 ) -> Result<bool, Error> {
-    Ok(session.is_superuser()
-        || session.owns_object(engine, txn, ObjectKind::Table, &format!("{schema}.{name}"))?)
+    Ok(session.is_superuser() || session.owns_object(engine, txn, ObjectKind::Table, object)?)
 }
 
 /// `information_schema.view_table_usage` (`view_column_usage` with `columns`): one row per table
@@ -216,7 +236,8 @@ pub(super) fn view_usage(
     let session = crate::rbac::ResolvedSession::resolve(engine, txn, &user)?;
     let catalog = ast::Value::Text(super::session_ctx::current_database());
     let attributed = super::object_schema::load(engine, txn)?;
-    let mut used: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
+    // (view schema, view name, used schema, used name, column, the used relation's owner key).
+    let mut used: BTreeSet<(String, String, String, String, String, String)> = BTreeSet::new();
     for (schema, name, reads) in super::column_deps::view_reads(engine, txn)? {
         let table = |id: nusadb_core::TableId| -> Result<Option<(String, String)>, Error> {
             // A system catalog is not a relation a view is listed as using.
@@ -224,33 +245,51 @@ pub(super) fn view_usage(
                 .filter(|t| !t.name.starts_with(crate::SYSTEM_TABLE_PREFIX))
                 .map(|t| (t.schema, t.name)))
         };
-        let mut add = |(t_schema, t_name): (String, String), column: String| {
-            used.insert((schema.clone(), name.clone(), t_schema, t_name, column));
+        let mut add = |(t_schema, t_name): (String, String), object: String, column: String| {
+            used.insert((
+                schema.clone(),
+                name.clone(),
+                t_schema,
+                t_name,
+                column,
+                object,
+            ));
         };
+        let table_key = |(t_schema, t_name): &(String, String)| format!("{t_schema}.{t_name}");
         if columns {
             for (id, column) in &reads.columns {
                 if let Some(relation) = table(*id)? {
-                    add(relation, column.clone());
+                    let object = table_key(&relation);
+                    add(relation, object, column.clone());
                 }
             }
             for (key, column) in &reads.view_columns {
-                add(super::ops::split_view_key(&attributed, key), column.clone());
+                add(
+                    super::ops::split_view_key(&attributed, key),
+                    super::ownership::view_object(key),
+                    column.clone(),
+                );
             }
         } else {
             for id in &reads.tables {
                 if let Some(relation) = table(*id)? {
-                    add(relation, String::new());
+                    let object = table_key(&relation);
+                    add(relation, object, String::new());
                 }
             }
             for key in &reads.views {
-                add(super::ops::split_view_key(&attributed, key), String::new());
+                add(
+                    super::ops::split_view_key(&attributed, key),
+                    super::ownership::view_object(key),
+                    String::new(),
+                );
             }
         }
     }
     let mut out = BTreeSet::new();
-    for row in used {
-        if owns_used(&session, engine, txn, &row.2, &row.3)? {
-            out.insert(row);
+    for (schema, name, t_schema, t_name, column, object) in used {
+        if owns_used(&session, engine, txn, &object)? {
+            out.insert((schema, name, t_schema, t_name, column));
         }
     }
     Ok(out

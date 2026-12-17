@@ -1375,6 +1375,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                     sqlstate: "42939",
                 });
             }
+            // A schema name holding a dot would make the `schema.name` keys of the owner and grant
+            // catalogs read two ways.
+            crate::executor::ambiguous_keys::refuse_dotted_name("schema", None, &cs.name)?;
             Ok(LogicalPlan::CreateSchema(CreateSchemaPlan {
                 name: cs.name,
                 if_not_exists: cs.if_not_exists,

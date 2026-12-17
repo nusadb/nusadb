@@ -153,6 +153,32 @@ pub(super) fn require_relation(
     )
 }
 
+/// Refuse to file a new or renamed object under `object`, a key an earlier release could give to
+/// two objects (see [`super::ambiguous_keys`]), unless the session is a superuser: its owner and
+/// grant rows would replace those of the object that holds the key.
+///
+/// # Errors
+/// [`Error::PermissionDenied`] for such a key; propagates storage errors.
+pub(super) fn require_key_free(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    object: &str,
+) -> Result<(), Error> {
+    if !super::ambiguous_keys::is_ambiguous(engine, kind, object) {
+        return Ok(());
+    }
+    let session = ResolvedSession::resolve(engine, txn, &session_ctx::current_user())?;
+    if session.is_superuser() {
+        return Ok(());
+    }
+    Err(Error::PermissionDenied(format!(
+        "must be a superuser to create {} `{object}`: an object an earlier release made is \
+         filed under the same name",
+        kind.noun()
+    )))
+}
+
 /// Record the session's user as the owner of a new object. A grant left under the name by an
 /// object that is gone does not pass to the new one (see [`crate::rbac::forget_grants_left_under`]).
 ///
@@ -165,6 +191,7 @@ pub(super) fn record(
     kind: ObjectKind,
     object: &str,
 ) -> Result<(), Error> {
+    require_key_free(engine, txn, kind, object)?;
     crate::rbac::forget_grants_left_under(engine, txn, kind, object)?;
     crate::rbac::set_owner(engine, txn, kind, object, &session_ctx::current_user())
 }

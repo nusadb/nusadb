@@ -196,7 +196,14 @@ fn rename_view(
         &old_key,
         nusadb_core::engine::RowLockMode::Exclusive,
     )?;
+    ambiguous_keys::refuse_dotted_name("view", Some(schema), new_name)?;
     require_renamed_name_free(engine, txn, schema, new_name)?;
+    ownership::require_key_free(
+        engine,
+        txn,
+        ast::ObjectKind::Table,
+        &ownership::view_object(&new_key),
+    )?;
     // The owner row and the grants, under the key the owner catalog files the view by.
     let from = ownership::relation_owner_key(engine, txn, &old_key, Relation::View)?.ok_or_else(
         || Error::Coded {

@@ -368,6 +368,7 @@ pub(super) fn run_create_table(
     // be unable to read its own table. A grant left under the name by a table that is gone does
     // not pass to this one.
     let object = format!("{}.{}", def.schema, def.name);
+    super::ownership::require_key_free(engine, txn, crate::ast::ObjectKind::Table, &object)?;
     crate::rbac::forget_grants_left_under(engine, txn, crate::ast::ObjectKind::Table, &object)?;
     crate::rbac::set_owner(
         engine,
@@ -2719,6 +2720,7 @@ pub(super) fn run_create_schema(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    super::ambiguous_keys::refuse_dotted_name("schema", None, &plan.name)?;
     // `IF NOT EXISTS` makes a pre-existing schema a no-op; otherwise a duplicate is refused. The
     // default schema always exists.
     if plan.name == nusadb_core::PUBLIC_SCHEMA || engine.lookup_schema(&plan.name)?.is_some() {
@@ -4028,6 +4030,7 @@ pub(super) fn run_alter_table(
                 )));
             }
             super::require_renamed_name_free(engine, txn, &schema, &name)?;
+            super::ownership::require_key_free(engine, txn, crate::ast::ObjectKind::Table, &to)?;
             super::hold_renamed_table(engine, txn, table, &schema, &old)?;
             refuse_relation_rename_with_dependents(&schema, &old, None, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;

@@ -512,6 +512,10 @@ impl DatabaseManager {
             settle_materialized_views(&engine, name);
             sync_routine_dependencies(&engine, name);
         }
+        // Before any session reaches it: the owner and grant keys an earlier release could give to
+        // two objects. A database whose keys cannot be read is not opened, so no session decides
+        // an access on keys it did not check.
+        note_ambiguous_keys(&engine, name)?;
         spawn_purge_scheduler(&engine, name);
         // Keep this database's planner statistics fresh in the background (no-op if disabled).
         // (A standby cannot write statistics; ANALYZE is a write, refused like any other.)
@@ -2745,6 +2749,35 @@ fn settle_materialized_views(engine: &BtreeEngine, db: &str) {
     }
 }
 
+/// Read the owner and grant keys of `engine` that an earlier release could give to two objects
+/// (see [`nusadb_sql::note_ambiguous_keys`]) and keep them with it; warn about each one.
+///
+/// # Errors
+/// The read failed: the database is not opened.
+fn note_ambiguous_keys(engine: &Arc<BtreeEngine>, db: &str) -> io::Result<()> {
+    let shared: Arc<dyn StorageEngine> = engine.clone();
+    let keys = nusadb_sql::note_ambiguous_keys(&shared).map_err(|e| {
+        tracing::error!(
+            db,
+            error = %e,
+            "could not read the owner keys an earlier release may have left ambiguous"
+        );
+        io::Error::other(format!(
+            "could not read the owner keys of the database {db}: {e}"
+        ))
+    })?;
+    for name in keys.describe() {
+        tracing::warn!(
+            db,
+            "the {name} has a name holding a dot, which an earlier release allowed: its owner and \
+             grant records, and those of any object filed under the same key, cannot be told \
+             apart, so only a superuser may use these objects. Rename or move them (or drop the \
+             schema), then restart the server"
+        );
+    }
+    Ok(())
+}
+
 /// Name the schemas an earlier release let a user create under the reserved prefix (see
 /// [`reserved_prefix_schemas`](nusadb_sql::reserved_prefix_schemas)). Nothing is changed: their
 /// tables keep their rows. A failure is logged and the database still opens.
@@ -4376,6 +4409,56 @@ mod tests {
             std::fs::read(dir.path().join(OWNER_FILE)).unwrap(),
             b"alice\n"
         );
+    }
+
+    #[test]
+    fn opening_a_database_reads_the_keys_a_dotted_schema_makes_ambiguous() {
+        use nusadb_sql::ast::{ObjectKind, Privilege};
+        let dir = tempfile::tempdir().unwrap();
+        let may_use = |m: &DatabaseManager| {
+            let engine = m.open("nusadb").unwrap().unwrap();
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            let schema = nusadb_sql::rbac::has_privilege(
+                &*engine,
+                txn,
+                "bob",
+                ObjectKind::Schema,
+                "public.app",
+                Privilege::Usage,
+            )
+            .unwrap();
+            let table = nusadb_sql::rbac::has_privilege(
+                &*engine,
+                txn,
+                "bob",
+                ObjectKind::Table,
+                "public.app.w",
+                Privilege::Select,
+            )
+            .unwrap();
+            engine.rollback(txn).unwrap();
+            (schema, table)
+        };
+        {
+            // What an earlier release let a role make: a schema whose name holds a dot, owned by
+            // `bob`, and an owner row for a table of it.
+            let m = manager(dir.path());
+            let engine = m.open("nusadb").unwrap().unwrap();
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            engine.create_schema(txn, "public.app").unwrap();
+            for (kind, object) in [
+                (ObjectKind::Schema, "public.app"),
+                (ObjectKind::Table, "public.app.w"),
+            ] {
+                nusadb_sql::rbac::set_owner(&*engine, txn, kind, object, "bob").unwrap();
+            }
+            engine.commit(txn).unwrap();
+            // Read before the schema was there, the open found nothing ambiguous.
+            assert_eq!(may_use(&m), (true, true));
+        }
+        // The next open finds the schema: its keys and the keys of its objects are a superuser's.
+        let m = manager(dir.path());
+        assert_eq!(may_use(&m), (false, false));
     }
 
     /// A manager that sets up the databases it creates as an authenticating server does, with

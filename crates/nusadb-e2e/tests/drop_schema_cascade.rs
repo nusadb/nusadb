@@ -766,17 +766,20 @@ async fn tables_created_during_the_drop_are_never_dropped_bare() {
     ok(&mut a, &["DELETE FROM par WHERE id = 1"]).await;
 }
 
-/// A default-schema view or sequence named with a dot is recorded as the default schema's, so the
-/// check at open never reports it as left behind by a dropped schema, while one of a real schema
-/// that is gone still would be.
+/// A default-schema sequence named with a dot is recorded as the default schema's, so the check at
+/// open never reports it as left behind by a dropped schema, while one of a real schema that is
+/// gone still would be. (A default-schema view may not have such a name.)
 #[tokio::test]
 async fn a_dotted_default_schema_name_is_not_reported_at_open() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut c, _) = open(&engine).await;
+    assert_eq!(
+        q(&mut c, "CREATE VIEW public.\"gone.v\" AS SELECT 1 AS x").await,
+        ["E:42602"]
+    );
     ok(
         &mut c,
         &[
-            "CREATE VIEW public.\"gone.v\" AS SELECT 1 AS x",
             "CREATE SEQUENCE public.\"gone.q\"",
             "CREATE SCHEMA z",
             "CREATE VIEW z.v AS SELECT 2 AS x",
@@ -789,7 +792,7 @@ async fn a_dotted_default_schema_name_is_not_reported_at_open() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(q(&mut c, "SELECT x FROM \"gone.v\"").await, ["D:1"]);
+    assert_eq!(q(&mut c, "SELECT nextval('\"gone.q\"')").await, ["D:1"]);
 }
 
 /// The schema of the table `table` as `conn` sees it.

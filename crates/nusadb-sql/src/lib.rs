@@ -65,7 +65,7 @@ pub use batch::{
 };
 pub use error::{Error, INTERNAL_ERROR};
 pub use executor::{
-    AmbiguousDefault, ColumnShape, CursorStore, DeadTemporarySchemas, DefaultRepair,
+    AmbiguousDefault, AmbiguousKeys, ColumnShape, CursorStore, DeadTemporarySchemas, DefaultRepair,
     ExecutionResult, OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session,
     SettledMatviews, SettledSequences, SettledViews, SpillConfig, StreamOutcome,
     SyncedDependencies, auto_analyze_stale_tables, canonicalize_bool_setting,
@@ -83,9 +83,9 @@ pub use executor::{
     lookup_composite_column, lookup_enum, lookup_enum_column, lookup_function_definition,
     lookup_function_definition_in, lookup_policies_for, lookup_policy_bindings,
     lookup_procedure_def, lookup_view_bindings, lookup_view_check_option, lookup_view_columns,
-    lookup_view_definition, maintenance_work_mem, note_legacy_char_indexes, note_legacy_sequences,
-    note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem, partition_key_columns,
-    partitions_to_prune, pin_statement_timezone, pin_transaction_start,
+    lookup_view_definition, maintenance_work_mem, note_ambiguous_keys, note_legacy_char_indexes,
+    note_legacy_sequences, note_legacy_sequences_among, orphaned_schema_objects, parse_work_mem,
+    partition_key_columns, partitions_to_prune, pin_statement_timezone, pin_transaction_start,
     purge_dead_temporary_schemas, purge_schema_catalogs, reindex_each_table, reindex_in_block,
     release_advisory_locks, repair_misfiled_column_defaults, reserved_prefix_schemas,
     resolve_copy_table, resolve_function_definition, rls_table_enabled, role_schema, routine_key,

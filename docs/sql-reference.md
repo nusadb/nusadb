@@ -1647,6 +1647,12 @@ SCHEMA` (with or without `IF NOT EXISTS`) of a schema another transaction is sti
 dropping fails with `40001` and can be retried: until that transaction ends, the schema may yet not
 exist.
 
+A schema name may not contain a dot, and neither may the name of a plain view, a function or a
+procedure of `public`: `CREATE SCHEMA "a.b"`, and `CREATE VIEW "a.v"`, `CREATE FUNCTION "a.f"()`,
+`CREATE PROCEDURE "a.p"()` and `ALTER VIEW ... RENAME TO "a.v"` in `public`, are refused with
+`42602`, for a superuser too and with `IF NOT EXISTS` as well (see [Names that hold a
+dot](#names-that-hold-a-dot)).
+
 `DROP SCHEMA` without `CASCADE` (or with `RESTRICT`) refuses a schema that still holds a table,
 view or sequence, with SQLSTATE `2BP01`. `DROP SCHEMA ... CASCADE` drops each object in the schema
 the way its own `DROP ... CASCADE` would:
@@ -4479,6 +4485,15 @@ its text instead.
 
 `Users` and `users` name the same table; `"Users"` (double-quoted) keeps its case and is a
 different name. Identifiers are ASCII letters, digits and `_`.
+
+### Names that hold a dot
+
+The owner and grant records name an object `schema.name`, and a view or routine of `public` by its
+name alone, so a schema name, and the name of a plain view, function or procedure of `public`, may
+not contain a dot (`42602`). Any other quoted name may: a table `"a.b"` in `public`, or a view,
+function or procedure `s."a.b"` of another schema. A data directory made by an earlier release may
+hold such names; their objects are a superuser's until moved (see Upgrades in the [deployment
+guide](deployment.md#upgrades)).
 
 ### Comments may go anywhere
 

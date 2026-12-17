@@ -374,12 +374,18 @@ pub(super) fn resolve_trigger_function(
     txn: TxnId,
     target: &str,
 ) -> Result<String, Error> {
-    let found = if let Some((schema, name)) = target.split_once('.') {
-        lookup_function_definition_in(engine, txn, schema, name)?
+    // A qualified target is split where the routine key is: at its first dot.
+    let (found, name) = if let Some((schema, name)) = target.split_once('.') {
+        (
+            lookup_function_definition_in(engine, txn, schema, name)?,
+            name,
+        )
     } else {
-        resolve_function_definition(engine, txn, &session_routine_path(), target)?
+        (
+            resolve_function_definition(engine, txn, &session_routine_path(), target)?,
+            target,
+        )
     };
-    let name = target.rsplit('.').next().unwrap_or(target);
     let Some(found) = found else {
         return Err(Error::UnknownFunction(target.to_owned()));
     };
@@ -446,6 +452,9 @@ pub(super) fn run_create_function(
             return Err(Error::FunctionExists { name: key });
         }
         super::ownership::require(engine, txn, ast::ObjectKind::Function, &key, "replace")?;
+    } else {
+        super::ambiguous_keys::refuse_dotted_name("function", Some(&plan.schema), &plan.name)?;
+        super::ownership::require_key_free(engine, txn, ast::ObjectKind::Function, &key)?;
     }
     let cat = ensure_function_catalog(engine, txn)?;
     delete_function_row(engine, txn, &plan.schema, &plan.name)?;

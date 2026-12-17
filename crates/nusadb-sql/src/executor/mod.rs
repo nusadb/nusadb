@@ -155,6 +155,7 @@ pub fn reindex_in_block() -> Error {
 }
 pub use coldefault::{AmbiguousDefault, DefaultRepair, repair_misfiled_column_defaults};
 mod alter_owner;
+pub(crate) mod ambiguous_keys;
 mod char_canon;
 mod column_deps;
 mod comment;
@@ -210,6 +211,7 @@ mod info_rules;
 mod stream;
 mod system_catalogs;
 use agg::*;
+pub use ambiguous_keys::{AmbiguousKeys, note_ambiguous_keys};
 use ddl::*;
 pub use ddl::{
     OrphanedSchemaObject, drop_schema_cascade, drop_temp_schema, orphaned_schema_objects,
@@ -8357,6 +8359,7 @@ fn run_create_materialized_view(
     // under the name by a relation that is gone.
     let object = format!("{}.{}", def.schema, def.name);
     if replaced_owner.is_none() {
+        ownership::require_key_free(engine, txn, ast::ObjectKind::Table, &object)?;
         crate::rbac::forget_grants_left_under(engine, txn, ast::ObjectKind::Table, &object)?;
     }
     crate::rbac::set_owner(
@@ -8632,6 +8635,7 @@ fn run_create_table_as(
     // falls back to the bootstrap-superuser default and its own creator cannot read it. Like it,
     // the table takes no grant left under its name.
     let object = format!("{}.{}", def.schema, def.name);
+    ownership::require_key_free(engine, txn, ast::ObjectKind::Table, &object)?;
     crate::rbac::forget_grants_left_under(engine, txn, ast::ObjectKind::Table, &object)?;
     crate::rbac::set_owner(
         engine,
@@ -8679,6 +8683,7 @@ fn run_create_view(
     if !p.or_replace
         || replace_target_owner(&p.name, schema, Relation::View, engine, txn)?.is_none()
     {
+        ambiguous_keys::refuse_dotted_name("view", Some(schema), bare)?;
         require_relation_name_free(engine, txn, schema, bare, Relation::View)?;
         ownership::record(
             engine,

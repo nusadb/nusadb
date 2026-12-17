@@ -112,6 +112,9 @@ pub(super) fn run_create_procedure(
             return Err(Error::ProcedureExists { name: key });
         }
         super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &key, "replace")?;
+    } else {
+        super::ambiguous_keys::refuse_dotted_name("procedure", Some(&plan.schema), &plan.name)?;
+        super::ownership::require_key_free(engine, txn, ast::ObjectKind::Procedure, &key)?;
     }
     let cat = ensure_procedure_catalog(engine, txn)?;
     delete_procedure_row(engine, txn, &plan.schema, &plan.name)?;

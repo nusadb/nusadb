@@ -148,12 +148,12 @@ DROP SCHEMA sv CASCADE
 statement ok
 DROP SCHEMA sq CASCADE
 
-# --- a default-schema view or sequence whose name holds a dot is not a member of the schema the
-# part before the dot names ---
+# --- a default-schema sequence whose name holds a dot is not a member of the schema the part
+# before the dot names (a default-schema view may not have such a name) ---
 statement ok
 CREATE SCHEMA z
 
-statement ok
+statement error a view of schema "public" may not have a name that contains a dot
 CREATE VIEW public."z.v" AS SELECT 1 AS x
 
 statement ok
@@ -181,11 +181,6 @@ statement ok
 DROP SCHEMA z CASCADE
 
 query I
-SELECT x FROM "z.v"
-----
-1
-
-query I
 SELECT COUNT(*) FROM information_schema.sequences WHERE sequence_name = 'z.q'
 ----
 1
@@ -201,9 +196,6 @@ CREATE SEQUENCE z.r
 
 statement ok
 DROP SCHEMA z CASCADE
-
-statement ok
-DROP VIEW "z.v"
 
 statement ok
 DROP SEQUENCE "z.q"

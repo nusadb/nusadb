@@ -4352,9 +4352,10 @@ fn info_schema_table_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
             continue;
         }
         let visible = superuser
-            || matches!(&grant.grantee, crate::ast::Grantee::Public)
-            || matches!(&grant.grantee, crate::ast::Grantee::Role(r) if effective.contains(r))
-            || effective.contains(&grant.grantor);
+            || !super::ambiguous_keys::is_ambiguous(engine, grant.kind, &grant.object)
+                && (matches!(&grant.grantee, crate::ast::Grantee::Public)
+                    || matches!(&grant.grantee, crate::ast::Grantee::Role(r) if effective.contains(r))
+                    || effective.contains(&grant.grantor));
         if !visible {
             continue;
         }
@@ -4764,11 +4765,11 @@ pub(super) fn column_row(
     ]
 }
 
-/// Every plain view, as its schema and its name within it.
+/// Every plain view, as its schema, its name within it and its catalog key.
 pub(super) fn all_plain_views(
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<(String, String, String)>, Error> {
     let mut out = Vec::new();
     if let Some(cat) = engine.lookup_table_as_of(txn, super::VIEW_CATALOG)? {
         let attributed = super::object_schema::load(engine, txn)?;
@@ -4777,11 +4778,8 @@ pub(super) fn all_plain_views(
         while let Some((_, bytes)) = scan.try_next()? {
             let row = super::row::decode(&bytes, &schema)?;
             if let Some(ast::Value::Text(key)) = row.first() {
-                out.push(split_object_key(
-                    &attributed,
-                    super::object_schema::VIEW,
-                    key,
-                ));
+                let (schema, name) = split_object_key(&attributed, super::object_schema::VIEW, key);
+                out.push((schema, name, key.clone()));
             }
         }
     }
@@ -4917,7 +4915,8 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
             if let [ast::Value::Text(n), ast::Value::Text(def)] = row.as_slice() {
                 let (view_schema, name) =
                     split_object_key(&attributed, super::object_schema::VIEW, n);
-                let object = keys.table(&view_schema, &name);
+                // Checked under the key the view is owned and granted under.
+                let object = keys.view(n);
                 if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
                     continue;
                 }
