@@ -919,7 +919,7 @@ fn object_exists(
                 )?
                 .is_some()
         },
-        ObjectKind::Schema => engine.lookup_schema(object)?.is_some(),
+        ObjectKind::Schema => schema_exists(object, engine)?,
         ObjectKind::Database => true,
         ObjectKind::Sequence => engine.lookup_sequence(object)?.is_some(),
         ObjectKind::Function => {

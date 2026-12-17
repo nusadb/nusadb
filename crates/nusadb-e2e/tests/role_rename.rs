@@ -66,6 +66,16 @@ fn plant_grant(db: &Db, object: &str, grantee: &str, grantor: &str) {
     engine.commit(txn).unwrap();
 }
 
+/// Record `owner` as the owner of `object`, as a login without a role of its own could leave it.
+fn plant_owner(db: &Db, kind: ObjectKind, object: &str, owner: &str) {
+    let engine = &*db.engine;
+    let txn = engine
+        .begin(nusadb_core::engine::IsolationLevel::default())
+        .unwrap();
+    rbac::set_owner(engine, txn, kind, object, owner).unwrap();
+    engine.commit(txn).unwrap();
+}
+
 /// Every role name the role, membership, privilege, column privilege, owner and policy catalogs
 /// hold, sorted and without repeats.
 async fn names(conn: &mut Conn) -> String {
@@ -541,9 +551,13 @@ async fn a_rename_takes_over_nothing_recorded_under_the_new_name() {
     plant_grant(&db, "public.t", "hx", "nusadb-root");
     // One left on a table that is gone keeps nothing and is removed by the rename into the name.
     plant_grant(&db, "public.gone", "bob", "lx");
+    // The default schema owned under `sx`, as a database a login with no role of its own made
+    // records it.
+    plant_owner(&db, ObjectKind::Schema, "public", "sx");
     let mut mallory = session(&db, "mallory").await;
     for (name, entry) in [
         ("app", "owner of table `public.orders`"),
+        ("sx", "owner of schema `public`"),
         ("gx", "privileges for table `public.t`"),
         ("px", "target of policy `pol` on table `public.r`"),
     ] {
@@ -593,6 +607,14 @@ async fn a_rename_takes_over_nothing_recorded_under_the_new_name() {
     ok(&mut mallory, "ALTER ROLE app RENAME TO gx").await;
     ok(&mut db.root, "ALTER POLICY pol ON r TO bob").await;
     ok(&mut mallory, "ALTER ROLE gx RENAME TO px").await;
+    ok(&mut db.root, "CREATE ROLE pubo").await;
+    ok(&mut db.root, "ALTER SCHEMA public OWNER TO pubo").await;
+    ok(&mut mallory, "ALTER ROLE px RENAME TO sx").await;
+    ok(&mut mallory, "ALTER ROLE sx RENAME TO px").await;
+    // A role that owns the default schema is not dropped while it does.
+    let (code, message) = refusal(&mut db.root, "DROP ROLE pubo").await;
+    assert_eq!(code, "2BP01", "{message}");
+    assert!(message.contains("public"), "{message}");
     let mut px = session(&db, "px").await;
     for sql in [
         "SELECT id FROM orders",
