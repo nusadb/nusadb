@@ -283,7 +283,7 @@ pub enum ExecutionResult {
     PolicyCreated,
     /// `DROP POLICY` succeeded (or `IF EXISTS` made it a no-op).
     PolicyDropped,
-    /// `ALTER POLICY ... RENAME TO` succeeded.
+    /// `ALTER POLICY` succeeded: a rename, or a change of its roles or expressions.
     PolicyAltered,
     /// `CREATE TYPE` succeeded — either the `AS ENUM` or the `AS (...)` composite form.
     TypeCreated,
@@ -6649,7 +6649,11 @@ fn run_create_policy(
     let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
     engine.insert(txn, cat, &bytes)?;
     store_policy_bindings(engine, txn, p)?;
-    Ok(ExecutionResult::PolicyCreated)
+    Ok(if p.replace {
+        ExecutionResult::PolicyAltered
+    } else {
+        ExecutionResult::PolicyCreated
+    })
 }
 
 /// `DROP POLICY [IF EXISTS] name ON table`.

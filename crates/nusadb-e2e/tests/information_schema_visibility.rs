@@ -12,7 +12,7 @@
 
 mod wire_session;
 
-use wire_session::{Conn, Db, ok, run_as, session};
+use wire_session::{Conn, Db, ok, refused, run_as, session};
 
 /// The rows of `sql`, each row's cells joined with `|` (`NULL` as `-`), in the order returned.
 async fn lines(conn: &mut Conn, sql: &str) -> Vec<String> {
@@ -306,4 +306,190 @@ async fn a_grant_rolled_back_or_revoked_lists_nothing_more() {
     .await;
     assert_eq!(lines(&mut bob, TABLES).await, ["hid"]);
     assert_eq!(lines(&mut bob, CONSTRAINTS).await, ["hid|hid_pkey"]);
+}
+
+/// A member of the bootstrap superuser is not a superuser: it reads the definitions of what the
+/// bootstrap superuser owns, as it may use those objects as their owner, and only the names of
+/// another role's objects it holds a privilege on.
+#[tokio::test]
+async fn a_member_of_the_bootstrap_superuser_reads_no_other_roles_definitions() {
+    let mut db = Db::new().await;
+    for sql in [
+        "GRANT \"nusadb-root\" TO alice",
+        "CREATE TABLE rt (a INT CONSTRAINT rt_a CHECK (a <> 1))",
+        "CREATE VIEW rv AS SELECT 'root view' AS s",
+        "CREATE FUNCTION rf() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''root body'''",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE ot (a INT CONSTRAINT ot_a CHECK (a <> 4242))",
+        "CREATE VIEW ov AS SELECT 'owner view' AS s",
+        "CREATE FUNCTION of() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''owner body'''",
+        "REVOKE EXECUTE ON FUNCTION of() FROM PUBLIC",
+        "CREATE FUNCTION op() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''public body'''",
+        "CREATE TABLE og (a INT CONSTRAINT og_a CHECK (a > 0))",
+        "GRANT INSERT ON og TO alice",
+        "CREATE VIEW ogv AS SELECT 'granted view' AS s",
+        "GRANT SELECT ON ogv TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    // The engine's own checks: the bootstrap superuser's objects are hers to use, the owner's are
+    // not.
+    ok(&mut db.alice, "SELECT * FROM rt").await;
+    refused(&mut db.alice, "SELECT * FROM ot", "42501").await;
+    refused(&mut db.alice, "SELECT of()", "42501").await;
+    refused(&mut db.alice, "DROP TABLE ot", "42501").await;
+    assert_eq!(
+        lines(&mut db.alice, TABLES).await,
+        ["og", "rt"],
+        "tables listed to a member of the bootstrap superuser"
+    );
+    assert_eq!(lines(&mut db.alice, VIEWS).await, ["ogv|false", "rv|true"]);
+    assert_eq!(
+        lines(&mut db.alice, ROUTINES).await,
+        ["op|false", "rf|true"]
+    );
+    assert_eq!(lines(&mut db.alice, CHECKS).await, ["rt_a"]);
+    // The owner and a superuser read them all.
+    assert_eq!(lines(&mut db.owner, VIEWS).await, ["ogv|true", "ov|true"]);
+    assert_eq!(
+        lines(&mut db.root, VIEWS).await,
+        ["ogv|true", "ov|true", "rv|true"]
+    );
+    assert_eq!(
+        lines(&mut db.root, CHECKS).await.len(),
+        3,
+        "a superuser reads every check clause"
+    );
+}
+
+/// `statistics` lists an index's key column to a role that may see that column, as
+/// `key_column_usage` does: a role holding a privilege on one column of a table reads no other
+/// column of the table's indexes.
+#[tokio::test]
+async fn index_columns_are_listed_to_roles_that_may_see_the_column() {
+    let mut db = Db::new().await;
+    let (mut bob, mut carol, mut dave, mut mem) = setup(&mut db).await;
+    ok(&mut db.owner, "CREATE INDEX t_ab_idx ON t (b, a)").await;
+    let sql = "SELECT index_name, column_name, seq_in_index FROM information_schema.statistics \
+               WHERE table_name = 't' ORDER BY 1, 3";
+    let all = [
+        "t_ab_idx|b|1",
+        "t_ab_idx|a|2",
+        "t_b_idx|b|1",
+        "t_fk|pid|1",
+        "t_pkey|a|1",
+    ];
+    assert_eq!(lines(&mut db.owner, sql).await, all);
+    assert_eq!(lines(&mut mem, sql).await, all);
+    assert_eq!(lines(&mut db.root, sql).await, all);
+    assert_eq!(lines(&mut db.alice, sql).await, all);
+    assert_eq!(lines(&mut carol, sql).await, all);
+    // `dave` holds SELECT on `t.a` alone.
+    assert_eq!(lines(&mut dave, sql).await, ["t_ab_idx|a|2", "t_pkey|a|1"]);
+    assert!(lines(&mut bob, sql).await.is_empty());
+    ok(&mut db.owner, "GRANT SELECT (b) ON t TO bob").await;
+    assert_eq!(lines(&mut bob, sql).await, ["t_ab_idx|b|1", "t_b_idx|b|1"]);
+}
+
+/// In a `REPEATABLE READ` or `SERIALIZABLE` transaction the definitions are read at the
+/// transaction's snapshot: one is shown only to a role that owned its object at that snapshot,
+/// not to a role that has since made an object of the same name.
+#[tokio::test]
+async fn a_definition_is_shown_to_the_role_that_owned_it_at_the_snapshot_it_is_read_at() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut db = Db::new().await;
+        for sql in [
+            "CREATE VIEW v AS SELECT 'owner view' AS s",
+            "CREATE FUNCTION f() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''owner body'''",
+            "CREATE TABLE c (a INT CONSTRAINT c_a CHECK (a <> 4242))",
+            "CREATE MATERIALIZED VIEW mv AS SELECT 'owner query' AS s",
+        ] {
+            ok(&mut db.owner, sql).await;
+        }
+        for sql in [
+            "CREATE VIEW av AS SELECT 'her view' AS s",
+            "CREATE FUNCTION af() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''her body'''",
+            "CREATE TABLE ac (a INT CONSTRAINT ac_a CHECK (a > 0))",
+        ] {
+            ok(&mut db.alice, sql).await;
+        }
+        ok(&mut db.alice, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        ok(
+            &mut db.alice,
+            "SELECT count(*) FROM information_schema.views",
+        )
+        .await;
+        for sql in [
+            "DROP VIEW v",
+            "DROP FUNCTION f()",
+            "DROP TABLE c",
+            "DROP MATERIALIZED VIEW mv",
+        ] {
+            ok(&mut db.owner, sql).await;
+        }
+        let mut again = session(&db, "alice").await;
+        for sql in [
+            "CREATE VIEW v AS SELECT 'her new view' AS s",
+            "CREATE FUNCTION f() RETURNS TEXT LANGUAGE SQL AS 'SELECT ''her new body'''",
+            "CREATE TABLE c (a INT CONSTRAINT c_b CHECK (a > 1))",
+            "CREATE MATERIALIZED VIEW mv AS SELECT 'her new query' AS s",
+        ] {
+            ok(&mut again, sql).await;
+        }
+        let views = "SELECT table_name, coalesce(view_definition, '-') \
+                     FROM information_schema.views ORDER BY 1";
+        let routines = "SELECT routine_name, coalesce(routine_definition, '-') \
+                        FROM information_schema.routines ORDER BY 1";
+        let checks = "SELECT constraint_name, check_clause \
+                      FROM information_schema.check_constraints ORDER BY 1";
+        let matviews = "SELECT table_name, coalesce(view_definition, '-') \
+                        FROM information_schema.nusadb_matviews ORDER BY 1";
+        let shown = [
+            lines(&mut db.alice, views).await,
+            lines(&mut db.alice, routines).await,
+            lines(&mut db.alice, checks).await,
+            lines(&mut db.alice, matviews).await,
+        ]
+        .concat();
+        assert!(
+            !shown.iter().any(|line| line.contains("owner")),
+            "{level}: another role's definition shown: {shown:?}"
+        );
+        // Her own objects, owned at the snapshot and since, keep their definitions.
+        assert_eq!(
+            lines(&mut db.alice, views).await,
+            ["av|SELECT 'her view' AS s", "v|-"],
+            "{level}"
+        );
+        assert_eq!(
+            lines(&mut db.alice, routines).await,
+            ["af|SELECT 'her body'", "f|-"],
+            "{level}"
+        );
+        assert_eq!(
+            lines(&mut db.alice, checks).await,
+            ["ac_a|a > 0"],
+            "{level}"
+        );
+        ok(&mut db.alice, "ROLLBACK").await;
+        // Read again after the transaction, her new objects show their definitions.
+        assert_eq!(
+            lines(&mut db.alice, views).await,
+            ["av|SELECT 'her view' AS s", "v|SELECT 'her new view' AS s"],
+            "{level}"
+        );
+        assert_eq!(
+            lines(&mut db.alice, checks).await,
+            ["ac_a|a > 0", "c_b|a > 1"],
+            "{level}"
+        );
+        assert_eq!(
+            lines(&mut db.alice, matviews).await,
+            ["mv|SELECT 'her new query' AS s"],
+            "{level}"
+        );
+    }
 }

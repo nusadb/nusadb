@@ -5392,6 +5392,97 @@ fn the_access_book_answers_as_the_session_does() {
     );
 }
 
+/// A member of the bootstrap superuser is not a superuser: it holds the bootstrap superuser's rights
+/// as an owner, over the objects owner rows give to it and the objects with no owner row (or two
+/// rows that disagree), and none over an object whose owner row names another role. The book
+/// answers as the session does object by object, whichever hash it reads owner rows with.
+#[test]
+fn a_member_of_the_bootstrap_superuser_owns_what_it_owns_and_no_other_roles_objects() {
+    use crate::ast::{ObjectKind, Privilege};
+    use crate::rbac::{AccessBook, OWNER_CATALOG, ResolvedSession, clear_owner, set_owner};
+
+    let engine = MockEngine::new();
+    for sql in [
+        "CREATE ROLE erin",
+        "CREATE ROLE mem",
+        "GRANT \"nusadb-root\" TO mem",
+        "CREATE TABLE theirs (a INT)",
+        "CREATE TABLE roots (a INT)",
+        "CREATE TABLE unowned (a INT)",
+        "CREATE TABLE torn (a INT)",
+    ] {
+        run(sql, &engine).unwrap();
+    }
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.theirs", "erin").unwrap();
+    set_owner(
+        &engine,
+        txn,
+        ObjectKind::Table,
+        "public.roots",
+        crate::BOOTSTRAP_SUPERUSER,
+    )
+    .unwrap();
+    clear_owner(&engine, txn, ObjectKind::Table, "public.unowned").unwrap();
+    set_owner(&engine, txn, ObjectKind::Table, "public.torn", "erin").unwrap();
+    let catalog = engine
+        .lookup_table_as_of(txn, OWNER_CATALOG)
+        .unwrap()
+        .unwrap();
+    engine
+        .insert(
+            txn,
+            catalog.id,
+            &text_row(&[ObjectKind::Table.as_str(), "public.torn", "mem"]),
+        )
+        .unwrap();
+    engine.commit(txn).unwrap();
+
+    let txn = engine.begin(IsolationLevel::default()).unwrap();
+    let session = ResolvedSession::resolve(&engine, txn, "mem").unwrap();
+    assert!(!session.is_superuser());
+    for book in [
+        AccessBook::load(&engine, txn, "mem").unwrap(),
+        AccessBook::load_colliding(&engine, txn, "mem").unwrap(),
+    ] {
+        assert!(!book.is_superuser());
+        for (object, owned) in [
+            ("public.theirs", false),
+            ("public.roots", true),
+            ("public.unowned", true),
+            ("public.torn", true),
+        ] {
+            assert_eq!(book.owns(ObjectKind::Table, object), owned, "{object}");
+            assert_eq!(
+                session
+                    .owns_object(&engine, txn, ObjectKind::Table, object)
+                    .unwrap(),
+                owned,
+                "{object}"
+            );
+            assert_eq!(
+                book.holds_any(ObjectKind::Table, object, &[Privilege::Select]),
+                owned,
+                "{object}"
+            );
+            assert_eq!(
+                session
+                    .has_privilege(&engine, txn, ObjectKind::Table, object, Privilege::Select)
+                    .unwrap(),
+                owned,
+                "{object}"
+            );
+            assert_eq!(
+                book.definitions(&engine, txn)
+                    .owns(ObjectKind::Table, object)
+                    .unwrap(),
+                owned,
+                "{object}"
+            );
+        }
+    }
+}
+
 /// The role the stored-name fixture's checks are made for.
 const STORED_NAME_USER: &str = "bj\u{f8}rn";
 
@@ -5684,7 +5775,10 @@ fn the_keys_views_build_are_those_objects_are_granted_under() {
     assert_eq!(keys.routine("app", "f"), None);
     assert!(keys.sees_table(&root, "app", "t"));
     assert!(keys.sees_table_rules(&root, "app", "t"));
-    assert!(keys.owns_table(&root, "app", "t"));
+    assert!(
+        keys.owns_definition(&mut root.definitions(&engine, txn), "app", "t")
+            .unwrap()
+    );
 }
 
 /// A connection builds a catalog per statement, so a grant taken back inside a transaction reaches

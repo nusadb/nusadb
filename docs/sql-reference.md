@@ -3295,7 +3295,7 @@ schema. Which privileges count depends on the view:
 
 | View | Rows a role that is not a superuser sees |
 | --- | --- |
-| `tables`, `statistics` | the tables and materialized views it owns or holds any privilege on, on the table or on one of its columns |
+| `tables` | the tables and materialized views it owns or holds any privilege on, on the table or on one of its columns |
 | `columns` | each column of a table or view it owns, or on which it holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES`, on the table or on that column |
 | `views` | the views it owns or holds a privilege on; `view_definition` is `NULL` unless it owns the view |
 | `routines`, `parameters` | the functions and procedures it owns or may call (`EXECUTE`, which `PUBLIC` holds until it is revoked); `routine_definition` is `NULL` unless it owns the routine |
@@ -3303,12 +3303,19 @@ schema. Which privileges count depends on the view:
 | `schemata` | `public`, `information_schema`, its own temporary schema, and the schemas it owns or holds `USAGE` or `CREATE` on |
 | `table_constraints`, `referential_constraints` | the constraints of the tables it owns or holds `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` or `TRIGGER` on, or `INSERT`, `UPDATE` or `REFERENCES` on one of their columns (`SELECT` alone is not enough) |
 | `key_column_usage` | each key column that `columns` lists to it |
+| `statistics` | each index key column that `columns` lists to it |
 | `check_constraints` | the CHECK constraints of the tables it owns |
 | `triggers` | the triggers of the tables and views whose constraints `table_constraints` lists to it; `action_condition` is `NULL` unless it owns the table, and so is `action_statement` for an action written in place rather than as `EXECUTE FUNCTION` |
 | `nusadb_policies` | the policies of the tables `tables` lists to it |
 | `nusadb_matviews` | the materialized views `tables` lists to it; `view_definition` is `NULL` unless it owns the materialized view |
 | `nusadb_comments` | the comments on what the views above list to it, and every comment on a type or a domain |
 | `user_defined_types`, `attributes` | every composite type: types carry no privileges |
+
+A definition (a view's or materialized view's query, a routine's body, a CHECK clause, a trigger's
+`WHEN` condition or action) is read at the transaction's snapshot, and shown to a role that owns its
+object both as last committed and at that snapshot. In a `REPEATABLE READ` or `SERIALIZABLE`
+transaction, an object dropped since the snapshot and made again by another role is listed under
+its new owner's rules with its definition `NULL`.
 
 `information_schema.triggers (trigger_catalog, trigger_schema, trigger_name, event_manipulation,
 event_object_catalog, event_object_schema, event_object_table, action_order, action_condition,
@@ -3928,7 +3935,10 @@ arbiter, and on those its `DO UPDATE` reads (`excluded.col` included), and `DO U
 `INSERT` without `RETURNING`) needs no `SELECT` at all. A whole row, as in `row_to_json(t)`, reads
 every column of `t`, and needs `SELECT` on each of them wherever a statement reads it. The columns a
 row-level security policy reads need no `SELECT`. The bootstrap superuser `nusadb-root` bypasses
-every check.
+every check, and so does a role that inherits from a role with the `SUPERUSER` attribute. A member
+of `nusadb-root` is not a superuser: like a member of any role, it holds the owner's rights over
+what `nusadb-root` owns, the objects it made and those an earlier release recorded no owner for,
+and no right over another role's objects.
 
 A superuser, a role with `CREATEROLE`, or a member holding the `ADMIN OPTION` on a role may grant
 it, revoke it, alter it or drop it. A superuser role, `nusadb-root` included, and every role that

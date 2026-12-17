@@ -4204,10 +4204,12 @@ fn info_schema_check_constraints(
     let mut rows = Vec::new();
     let book = super::info_access::book(engine, txn)?;
     let mut keys = super::info_access::ObjectKeys::new(&book);
+    let mut definitions = book.definitions(engine, txn);
     // Every table, in its own schema: a constraint is reported under its table's namespace.
     for (namespace, name) in &engine.list_tables_qualified_as_of(txn)? {
         // A CHECK constraint's clause is shown to its table's owner only.
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !keys.owns_table(&book, namespace, name)
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX)
+            || !keys.owns_definition(&mut definitions, namespace, name)?
         {
             continue;
         }
@@ -4244,13 +4246,18 @@ fn info_schema_check_constraints(
 fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
     let mut keys = super::info_access::ObjectKeys::new(&book);
+    let mut definitions = book.definitions(engine, txn);
     // A routine's body is shown to its owner only.
-    let body = |kind: ast::ObjectKind, key: Option<&str>, body: String| {
-        if key.is_none_or(|key| book.owns(kind, key)) {
+    let mut body = |kind: ast::ObjectKind, key: Option<&str>, body: String| {
+        let owned = match key {
+            Some(key) => definitions.owns(kind, key)?,
+            None => true,
+        };
+        Ok::<_, Error>(if owned {
             ast::Value::Text(body)
         } else {
             ast::Value::Null
-        }
+        })
     };
     let mut rows = Vec::new();
     for f in super::function::all_functions(engine, txn)? {
@@ -4271,7 +4278,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("FUNCTION".to_owned()),
             ast::Value::Text(info_schema_data_type(f.return_type).to_owned()),
             ast::Value::Text(language.to_owned()),
-            body(ast::ObjectKind::Function, key, f.body),
+            body(ast::ObjectKind::Function, key, f.body)?,
         ]);
     }
     for proc in super::procedure::all_procedures(engine, txn)? {
@@ -4297,7 +4304,7 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Text("PROCEDURE".to_owned()),
             ast::Value::Null,
             ast::Value::Text(language.to_owned()),
-            body(ast::ObjectKind::Procedure, key, text),
+            body(ast::ObjectKind::Procedure, key, text)?,
         ]);
     }
     Ok(rows)
@@ -4516,6 +4523,7 @@ fn info_schema_key_column_usage(engine: &dyn StorageEngine, txn: TxnId) -> Resul
 
 /// `information_schema.statistics`: one row per (index, key column) of each table the session may
 /// see, with the column's 1-based position: an index-metadata view. `non_unique` is 0 for a unique index, 1 otherwise.
+/// A key column is listed to a session that may see that column, as in `key_column_usage`.
 /// Backs JDBC `getIndexInfo`.
 fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
@@ -4533,9 +4541,15 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
         };
     let book = super::info_access::book(engine, txn)?;
     let mut keys = super::info_access::ObjectKeys::new(&book);
-    let mut sees = |schema: &str, table: &str| keys.sees_table(&book, schema, table);
+    let sees_column = |object: Option<&str>, column: &str| {
+        object.is_none_or(|object| super::info_access::sees_column(&book, object, column))
+    };
     for (schema_name, name) in &engine.list_tables_qualified_as_of(txn)? {
-        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !sees(schema_name, name) {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+            continue;
+        }
+        let object = keys.table(schema_name, name);
+        if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, schema_name, name)? else {
@@ -4544,6 +4558,9 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
         for idx in engine.list_indexes_as_of(txn, schema.id)? {
             let non_unique = i64::from(!idx.unique);
             for (pos, col) in idx.columns.iter().enumerate() {
+                if !sees_column(object, col) {
+                    continue;
+                }
                 rows.push(stat_row(
                     schema_name,
                     name,
@@ -4559,13 +4576,16 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     // enumerate them too; otherwise a vector index is invisible to catalog introspection, only
     // showing up in `EXPLAIN`. A vector index is never unique.
     for vidx in crate::executor::list_vector_indexes(engine, txn)? {
-        if !sees(&vidx.schema, &vidx.table) {
+        let object = keys.table(&vidx.schema, &vidx.table);
+        if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
             continue;
         }
         let Some(schema) = engine.lookup_table_as_of_in(txn, &vidx.schema, &vidx.table)? else {
             continue;
         };
-        if let Some(col) = schema.columns.get(vidx.column_ordinal) {
+        if let Some(col) = schema.columns.get(vidx.column_ordinal)
+            && sees_column(object, &col.name)
+        {
             rows.push(stat_row(
                 &vidx.schema,
                 &vidx.table,
@@ -4904,6 +4924,7 @@ fn info_schema_schemata(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
 fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let book = super::info_access::book(engine, txn)?;
     let mut keys = super::info_access::ObjectKeys::new(&book);
+    let mut definitions = book.definitions(engine, txn);
     let mut rows = Vec::new();
     // Non-materialized views are stored in the `nusadb_views` catalog table; scan it directly.
     if let Some(cat) = engine.lookup_table(super::VIEW_CATALOG)? {
@@ -4920,12 +4941,15 @@ fn info_schema_views(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>,
                 if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
                     continue;
                 }
-                let definition =
-                    if object.is_none_or(|object| book.owns(ast::ObjectKind::Table, object)) {
-                        ast::Value::Text(def.clone())
-                    } else {
-                        ast::Value::Null
-                    };
+                let owned = match object {
+                    Some(object) => definitions.owns(ast::ObjectKind::Table, object)?,
+                    None => true,
+                };
+                let definition = if owned {
+                    ast::Value::Text(def.clone())
+                } else {
+                    ast::Value::Null
+                };
                 rows.push(vec![
                     catalog_name(),
                     ast::Value::Text(view_schema),

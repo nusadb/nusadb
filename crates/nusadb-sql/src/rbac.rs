@@ -1356,6 +1356,9 @@ pub struct AccessBook {
     /// The keys an earlier release could give to two objects (see
     /// [`crate::executor::ambiguous_keys`]): an object under one is a superuser's alone.
     ambiguous: Option<Arc<crate::executor::AmbiguousKeys>>,
+    /// The hash that stands for an owner row naming a role the session does not act as (see
+    /// [`Self::read_owners`]).
+    hash: fn(&[u8], &[u8]) -> u64,
 }
 
 impl AccessBook {
@@ -1396,6 +1399,7 @@ impl AccessBook {
             revoked: HashMap::new(),
             legacy_sequences: None,
             ambiguous: None,
+            hash,
         };
         if book.session.is_superuser() {
             return Ok(book);
@@ -1462,6 +1466,14 @@ impl AccessBook {
     /// bytes, never read as text, and only `hash` of its kind and object is kept. An object one of
     /// those hashes may stand for is read again exactly, so a hash two objects share costs a read
     /// and never changes an answer.
+    ///
+    /// A session that acts as the bootstrap superuser (a member of it) owns every object with no
+    /// owner row, as [`ResolvedSession::has_privilege`] reads such an object as the bootstrap
+    /// superuser's. For it, an object with no row and an object whose row names another role must
+    /// not look alike, so every row is read.
+    ///
+    /// The rows are read in the mode `txn` reads in: as last committed when the caller reads so,
+    /// else at `txn`'s snapshot.
     fn read_owners(
         engine: &dyn StorageEngine,
         txn: TxnId,
@@ -1472,13 +1484,14 @@ impl AccessBook {
         let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
             return Ok(owners);
         };
+        let every_row = acting.contains(crate::BOOTSTRAP_SUPERUSER.as_bytes());
         let mut others: Vec<u64> = Vec::new();
         let mut scan = engine.scan(txn, cat.id)?;
         while let Some((_, bytes)) = scan.try_next()? {
             let Some([k, object, owner]) = row::leading_fields(&bytes) else {
                 continue;
             };
-            if !acting.contains(owner) {
+            if !every_row && !acting.contains(owner) {
                 others.push(hash(k, object));
                 continue;
             }
@@ -1532,15 +1545,12 @@ impl AccessBook {
 
     /// The owner recorded for `object`, if it has an owner row.
     fn recorded_owner(&self, kind: ObjectKind, object: &str) -> Option<&str> {
-        self.owners
-            .get(object)?
-            .iter()
-            .find(|(k, _)| *k == kind)
-            .map(|(_, owner)| owner.as_str())
+        owner_in(&self.owners, kind, object)
     }
 
     /// Whether the session owns `object` (a role it acts as is its owner) or is a superuser, which
-    /// counts as a member of every role.
+    /// counts as a member of every role. An object with no owner row is the bootstrap
+    /// superuser's.
     #[must_use]
     pub fn owns(&self, kind: ObjectKind, object: &str) -> bool {
         if self.shut(kind, object) {
@@ -1551,6 +1561,22 @@ impl AccessBook {
                 self.recorded_owner(kind, object)
                     .unwrap_or(crate::BOOTSTRAP_SUPERUSER),
             )
+    }
+
+    /// Who may read the definitions (a view's query, a routine's body, a check clause) that `txn`
+    /// reads at its snapshot.
+    #[must_use]
+    pub(crate) const fn definitions<'b>(
+        &'b self,
+        engine: &'b dyn StorageEngine,
+        txn: TxnId,
+    ) -> DefinitionOwners<'b> {
+        DefinitionOwners {
+            book: self,
+            engine,
+            txn,
+            at_snapshot: None,
+        }
     }
 
     /// Whether the session holds any of `privileges` on `object`: a superuser, its owner, a grant
@@ -1608,6 +1634,70 @@ impl AccessBook {
                     .column_held
                     .get(object)
                     .is_some_and(|held| held.iter().any(|(_, p)| privileges.contains(p)))
+    }
+}
+
+/// The owner `owners` records for the `kind` object `object`, if it has an owner row.
+fn owner_in<'o>(
+    owners: &'o HashMap<String, Vec<(ObjectKind, String)>>,
+    kind: ObjectKind,
+    object: &str,
+) -> Option<&'o str> {
+    owners
+        .get(object)?
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, owner)| owner.as_str())
+}
+
+/// Whether a session may read an object's definition.
+///
+/// An [`AccessBook`] reads owners as last committed, while a statement reads an object's
+/// definition at its transaction's snapshot, which in a `REPEATABLE READ` or `SERIALIZABLE`
+/// transaction may be older: the object of that name may since have been dropped and made again
+/// by another role. A definition is shown only to a session that owns the object both as last
+/// committed and at the snapshot the definition is read at. The owners at the snapshot are read
+/// once, when the first object the session owns as last committed is asked about.
+pub(crate) struct DefinitionOwners<'b> {
+    /// The session's book, its owners as last committed.
+    book: &'b AccessBook,
+    /// The engine the definitions are read from.
+    engine: &'b dyn StorageEngine,
+    /// The transaction whose snapshot the definitions are read at.
+    txn: TxnId,
+    /// The owner rows naming a role the session acts as, at `txn`'s snapshot, once read.
+    at_snapshot: Option<HashMap<String, Vec<(ObjectKind, String)>>>,
+}
+
+impl DefinitionOwners<'_> {
+    /// Whether the session may read the definition of the `kind` object `object`: it is a
+    /// superuser, or owns the object as last committed and at the transaction's snapshot.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub(crate) fn owns(&mut self, kind: ObjectKind, object: &str) -> Result<bool, Error> {
+        if !self.book.owns(kind, object) {
+            return Ok(false);
+        }
+        if self.book.is_superuser() {
+            return Ok(true);
+        }
+        if self.at_snapshot.is_none() {
+            self.at_snapshot = Some(AccessBook::read_owners(
+                self.engine,
+                self.txn,
+                &ActingRoles::of(&self.book.session),
+                self.book.hash,
+            )?);
+        }
+        let owner = self
+            .at_snapshot
+            .as_ref()
+            .and_then(|owners| owner_in(owners, kind, object));
+        Ok(self
+            .book
+            .session
+            .owns(owner.unwrap_or(crate::BOOTSTRAP_SUPERUSER)))
     }
 }
 

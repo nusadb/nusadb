@@ -3267,8 +3267,12 @@ async fn a_rename_reports_the_statement_it_was_written_as() {
         ("ALTER TABLE t3 ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
         ("CREATE POLICY p ON t3 USING (id > 0)", "CREATE POLICY"),
         ("ALTER POLICY p ON t3 RENAME TO p2", "ALTER POLICY"),
+        ("ALTER POLICY p2 ON t3 USING (id > 1)", "ALTER POLICY"),
+        ("ALTER POLICY p2 ON t3 WITH CHECK (id > 2)", "ALTER POLICY"),
         ("CREATE ROLE r1", "CREATE ROLE"),
         ("ALTER ROLE r1 RENAME TO r2", "ALTER ROLE"),
+        ("ALTER POLICY p2 ON t3 TO r2", "ALTER POLICY"),
+        ("ALTER POLICY p2 ON t3 TO r2 USING (id > 3)", "ALTER POLICY"),
     ];
     let mut wrong = Vec::new();
     for (sql, want) in cases {

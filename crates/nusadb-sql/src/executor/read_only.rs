@@ -325,6 +325,16 @@ fn refused_command(plan: &PhysicalPlan, engine: &dyn StorageEngine) -> Option<&'
     }
 }
 
+/// The statement a policy write was written as: `ALTER POLICY` for one that replaces a policy's
+/// roles or expressions, else `CREATE POLICY`.
+const fn create_policy_command(p: &crate::planner::CreatePolicyPlan) -> &'static str {
+    if p.replace {
+        "ALTER POLICY"
+    } else {
+        "CREATE POLICY"
+    }
+}
+
 /// The statement a read-only transaction refuses a plan that defines or changes an object, a
 /// privilege or a role as, or `None` for any other plan.
 fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
@@ -354,7 +364,7 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         P::DropProcedure(_) => Some("DROP PROCEDURE"),
         P::CreateFunction(_) => Some("CREATE FUNCTION"),
         P::DropFunction(_) => Some("DROP FUNCTION"),
-        P::CreatePolicy(_) => Some("CREATE POLICY"),
+        P::CreatePolicy(p) => Some(create_policy_command(p)),
         P::DropPolicy(_) => Some("DROP POLICY"),
         P::RenamePolicy(_) => Some("ALTER POLICY"),
         P::Grant(_) => Some("GRANT"),

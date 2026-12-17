@@ -5,14 +5,15 @@
 //! through a role it is a member of with inherited rights) and what it holds a privilege on, a
 //! grant to `PUBLIC` included. Which privileges count depends on the view (a table's constraints,
 //! for one, are not shown for `SELECT` alone). A definition (a view's query, a routine's body, a
-//! trigger's `WHEN` condition) is shown only to the object's owner.
+//! trigger's `WHEN` condition) is shown only to the object's owner, as of the snapshot the
+//! definition is read at too.
 //!
 //! The decisions of one statement come from one [`AccessBook`], which reads each access catalog
 //! once, however many objects the view lists.
 
 use super::*;
 use crate::ast::{ObjectKind, Privilege};
-use crate::rbac::AccessBook;
+use crate::rbac::{AccessBook, DefinitionOwners};
 
 /// Every privilege on a table, any of which shows it.
 pub(super) const TABLE_PRIVILEGES: [Privilege; 7] = [
@@ -138,10 +139,21 @@ impl ObjectKeys {
             .is_none_or(|object| sees_table_rules(book, object))
     }
 
-    /// Whether the session owns the table, view or materialized view `schema.name`.
-    pub(super) fn owns_table(&mut self, book: &AccessBook, schema: &str, name: &str) -> bool {
-        self.table(schema, name)
-            .is_none_or(|object| book.owns(ObjectKind::Table, object))
+    /// Whether the session may read the definitions of the table, view or materialized view
+    /// `schema.name` (its check clauses, its triggers' conditions) that the statement reads: it
+    /// owns it (see [`DefinitionOwners::owns`]).
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub(super) fn owns_definition(
+        &mut self,
+        definitions: &mut DefinitionOwners<'_>,
+        schema: &str,
+        name: &str,
+    ) -> Result<bool, Error> {
+        self.table(schema, name).map_or(Ok(true), |object| {
+            definitions.owns(ObjectKind::Table, object)
+        })
     }
 }
 
