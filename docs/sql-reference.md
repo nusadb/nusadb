@@ -3876,14 +3876,26 @@ RESET ROLE;
 known by name, so everything that names the role names `s` afterwards: the grants it holds and the
 grants it made, on tables, columns, schemas, sequences, routines and the database, its memberships
 on both sides, the objects it owns (the `public` schema included) and the role lists of row-level
-security policies. Membership rows an earlier release left under the name `s` are removed first, as
-`CREATE ROLE` removes them. There are no per-role defaults or other settings to carry. A superuser
-may rename any role; a role with `CREATEROLE`, or with the admin option on the role, may rename any
-role but a superuser role and the roles that belong to one, as for the other role statements.
-Anyone else is refused with `42501`. The session's own login and the role it is acting as cannot be
-renamed (`0A000`), nor can a role that prepared transactions not yet committed or rolled back
-(`55006`). A role that does not exist is `42704`, a name another role holds (or the role's own)
-`42710`, and `public` or `nusadb-root` on either side `42601`.
+security policies. Membership rows and grants an earlier release left held under the name `s` are
+removed first, as `CREATE ROLE` removes them. There are no per-role defaults or other settings to
+carry. A superuser may rename any role. Another role needs both `CREATEROLE` and the admin option
+on the role it renames, and never renames a superuser role or a role that belongs to one; either
+attribute alone is refused with `42501`, and so is anyone else, also for a role that does not
+exist. The session's own login and the role it is acting as cannot be renamed (`0A000`), nor can a
+role that prepared transactions not yet committed or rolled back, and no role is renamed to the
+name such transactions were prepared as (`55006`). A role that does not exist is `42704` for a
+superuser, a name another role holds (or the role's own) `42710`, `public` or `nusadb-root` on
+either side `42601`, and a new name that holds a comma `42602`.
+
+A rename never takes over what is recorded under the new name. A login without a role of its own
+owns what it creates and grants what it grants under its login name, so the name `s` may already
+own objects, be the grantor of privileges or be named in a policy's `TO` list. While any such row
+names `s` on an object that exists, the rename is refused with `2BP01`, for a superuser too, and
+the message names the objects (the first 100 of them, and how many more). Give the objects to
+another role with `ALTER ... OWNER TO`, revoke the privileges granted under the name from the roles
+that hold them, and take the name out of the policies with `ALTER POLICY ... TO`; the rename then
+goes through. The query under "Privileges and policies of dropped roles" in the
+[deployment guide](deployment.md#upgrades) lists every such row.
 
 The owner of a database is recorded by name for the whole server, so a rename, which acts in one
 database, leaves it alone: a role recorded as the owner of any database cannot be renamed, and no
@@ -3961,8 +3973,11 @@ attributes applies at once. Row-level security policies are read with the statem
 A statement that adds or rewrites a role membership (`GRANT` of a role, `CREATE ROLE ... IN ROLE`,
 `REVOKE ADMIN OPTION FOR`) holds the names of the role and the member until its transaction ends,
 a `GRANT` of privileges holds the names of the roles it grants to, `ALTER ... OWNER TO` holds the
-name of the new owner, and `CREATE POLICY` and `ALTER POLICY` hold the names in their `TO` list. `CREATE ROLE` and `DROP ROLE` hold the names they create or drop, and `ALTER
-ROLE ... RENAME TO` holds both the old and the new name. `CREATE DATABASE` and `ALTER DATABASE ...
+name of the new owner, and `CREATE POLICY` and `ALTER POLICY` hold the names in their `TO` list.
+Every statement that records a role as the owner of an object or as the grantor of a privilege
+holds that name too: the session's own role when it creates a table, a view, a sequence, a routine,
+a type or a schema, and the grantor of each grant it makes. `CREATE ROLE` and `DROP ROLE` hold the
+names they create or drop, and `ALTER ROLE ... RENAME TO` holds both the old and the new name. `CREATE DATABASE` and `ALTER DATABASE ...
 OWNER TO` hold the name of the role they record as the owner while they run. While one transaction
 holds a name this way, another that creates, drops or renames that role, or that names it in a
 membership, a grant or as an owner while it is being created, dropped or renamed, is refused with
@@ -3975,10 +3990,11 @@ policy is left naming a dropped role, and a role created later under that name s
 members, in no role but the ones its `IN ROLE` names, and with no privilege held under the name:
 when a role is created under a name, or renamed to it, the membership rows and the grants still held
 under that name (which an earlier release could leave) are removed. Grants made under the name (as
-grantor), objects owned under it and policies naming it are kept, and the role takes them over: a
-login without a role of its own owns what it creates and grants what it grants under its login name,
-so these rows can belong to a login that is still in use. The query under "Privileges and policies
-of dropped roles" in the [deployment guide](deployment.md#upgrades) lists them.
+grantor), objects owned under it and policies naming it are kept by `CREATE ROLE`, and the new role
+takes them over: a login without a role of its own owns what it creates and grants what it grants
+under its login name, so these rows can belong to a login that is still in use. A rename to such a
+name is refused instead (`2BP01`, above). The query under "Privileges and policies of dropped
+roles" in the [deployment guide](deployment.md#upgrades) lists them.
 
 A role holding a privilege `WITH GRANT OPTION` may grant it on. Revoking the privilege, or only its
 option with `REVOKE GRANT OPTION FOR`, from a role that has passed it on is refused with `2BP01`
@@ -4261,6 +4277,13 @@ recorded, and the name means that schema's relation in every statement the polic
 that session's `search_path`. A policy created by an earlier release reads the default schema's
 relations.
 Policies are `PERMISSIVE` by default (any one may allow a row) or `RESTRICTIVE` (all must allow).
+A policy keeps its `TO` list as one text with the names joined by commas, so a name in that list,
+like any new role name, may not hold a comma (`42602`). A role an earlier release created with a
+comma in its name is read on the safe side wherever a list can be read two ways, as `TO alice, zz`
+can beside a role `"alice,zz"`: a restrictive policy applies to every name the list can be read as,
+a permissive one to none of them, and `DROP ROLE` and a rename of any of those names are refused
+(`2BP01`) until the policy is given its roles again with `ALTER POLICY ... TO` without that role.
+Rename it to a name without a comma first, then put it back in the list.
 Ownership, grants, role membership and policies are enforced inside the engine; a superuser
 bypasses them.
 

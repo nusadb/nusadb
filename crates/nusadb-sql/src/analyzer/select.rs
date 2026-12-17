@@ -1443,7 +1443,7 @@ fn combine_rls_policies(
     for policy in catalog.lookup_policies(schema, table)? {
         let applies_to_command =
             policy.command == ast::PolicyCommand::All || policy.command == command;
-        let applies_to_role = policy.roles.is_empty() || policy.roles.iter().any(|r| r == &user);
+        let applies_to_role = policy_applies_to(&policy, &user);
         if !applies_to_command || !applies_to_role {
             continue;
         }
@@ -1477,6 +1477,23 @@ fn combine_rls_policies(
         None => granted,
         Some(restr) => and_exprs(granted, restr),
     })
+}
+
+/// Whether the row-level security policy `policy` applies to the session role `user`: its role
+/// list is `PUBLIC` (empty) or names `user`.
+///
+/// A list a role with a comma in its name (made by an earlier release) can be read in is read on
+/// the safe side. A restrictive policy, which only narrows what a role sees, applies to every name
+/// the list can be read as; a permissive one, which grants rows, applies to none of them.
+fn policy_applies_to(policy: &PolicyDef, user: &str) -> bool {
+    if policy.roles.is_empty() {
+        return true;
+    }
+    if policy.permissive {
+        !policy.roles_ambiguous && policy.roles.iter().any(|r| r == user)
+    } else {
+        crate::rbac::role_list_may_name(&policy.roles, user)
+    }
 }
 
 /// Fold `next` into the running boolean predicate `acc` with `op`, or return `next` when `acc` is

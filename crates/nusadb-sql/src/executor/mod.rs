@@ -6481,8 +6481,8 @@ pub(super) fn rename_policies_for_table(
     Ok(())
 }
 
-/// The `(schema, table, policy)` of every row-level security policy whose role list names the role
-/// `name`, read as `txn` reads.
+/// The `(schema, table, policy)` of every row-level security policy whose role list can be read as
+/// naming the role `name` (see [`crate::rbac::role_list_may_name`]), read as `txn` reads.
 pub(super) fn policies_naming_role(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -6504,7 +6504,8 @@ pub(super) fn policies_naming_role(
             Some(ast::Value::Text(roles)),
             Some(ast::Value::Text(schema)),
         ) = (row.first(), row.get(1), row.get(3), row.get(7))
-            && roles.split(',').any(|role| role == name)
+            && !roles.is_empty()
+            && crate::rbac::role_list_may_name(&split_role_list(roles), name)
         {
             found.push((schema.clone(), table.clone(), policy.clone()));
         }
@@ -6512,8 +6513,18 @@ pub(super) fn policies_naming_role(
     Ok(found)
 }
 
+/// The entries of a policy's stored role list: the names it was given, joined by commas.
+pub(super) fn split_role_list(roles: &str) -> Vec<String> {
+    roles.split(',').map(str::to_owned).collect()
+}
+
 /// `ALTER ROLE ... RENAME TO`: every policy whose role list names the role `old` names `new` in its
 /// place. A row an earlier release wrote keeps its width.
+///
+/// A list that a role created by an earlier release with a comma in its name can be read in (see
+/// [`crate::rbac::role_list_is_ambiguous`]) is not rewritten: putting `new` into it would change
+/// how its other entries read. The rename is refused (`2BP01`) until the policy is given its roles
+/// again with `ALTER POLICY ... TO`.
 pub(super) fn rename_role_in_policies(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -6523,6 +6534,8 @@ pub(super) fn rename_role_in_policies(
     let Some(cat) = engine.lookup_table_as_of(txn, POLICY_CATALOG)? else {
         return Ok(());
     };
+    let mut role_names: Option<Vec<String>> = None;
+    let mut unclear = Vec::new();
     let mut rewrites = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
@@ -6537,20 +6550,56 @@ pub(super) fn rename_role_in_policies(
                     &POLICY_CATALOG_SCHEMA_LEGACY,
                 ),
             };
+        let policy = match (row.first(), row.get(1), row.get(7)) {
+            (Some(ast::Value::Text(table)), Some(ast::Value::Text(name)), schema) => {
+                let schema = match schema {
+                    Some(ast::Value::Text(schema)) => schema.as_str(),
+                    _ => nusadb_core::PUBLIC_SCHEMA,
+                };
+                format!("policy `{name}` on table `{schema}.{table}`")
+            },
+            _ => String::new(),
+        };
         let Some(ast::Value::Text(roles)) = row.get_mut(3) else {
             continue;
         };
-        if roles.is_empty() || !roles.split(',').any(|role| role == old) {
+        let listed = split_role_list(roles);
+        if roles.is_empty() || !crate::rbac::role_list_may_name(&listed, old) {
             continue;
         }
-        *roles = roles
-            .split(',')
-            .map(|role| if role == old { new } else { role })
+        if roles.contains(',') {
+            if role_names.is_none() {
+                role_names = Some(
+                    crate::rbac::all_roles(engine, txn)?
+                        .into_iter()
+                        .map(|r| r.name)
+                        .collect(),
+                );
+            }
+            let names = role_names.as_deref().unwrap_or_default();
+            if old.contains(',')
+                || crate::rbac::role_list_is_ambiguous(&listed, names.iter().map(String::as_str))
+            {
+                unclear.push(policy);
+                continue;
+            }
+        }
+        *roles = listed
+            .iter()
+            .map(|role| if role == old { new } else { role.as_str() })
             .collect::<Vec<_>>()
             .join(",");
         rewrites.push((tid, row::encode(&row, width)?));
     }
     drop(scan);
+    if !unclear.is_empty() {
+        return Err(Error::DependentObjects(format!(
+            "cannot rename role `{old}`: the role list of {} can also be read with a comma \
+             inside a role name; give the policy its roles again with ALTER POLICY ... TO, \
+             leaving out the role whose name holds a comma, first",
+            unclear.join(", ")
+        )));
+    }
     for (tid, bytes) in rewrites {
         engine.update(txn, cat.id, tid, &bytes)?;
     }
@@ -6722,6 +6771,8 @@ fn policies_where(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
+    // The names of the roles, read once and only when a role list holds more than one entry.
+    let mut role_names: Option<Vec<String>> = None;
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         let row = decode_policy_row(&bytes)?;
@@ -6737,6 +6788,23 @@ fn policies_where(
         ] = row.as_slice()
             && wanted(row_schema, t)
         {
+            let roles = if roles.is_empty() {
+                Vec::new()
+            } else {
+                split_role_list(roles)
+            };
+            let roles_ambiguous = roles.len() > 1 && {
+                if role_names.is_none() {
+                    role_names = Some(
+                        crate::rbac::all_roles(engine, txn)?
+                            .into_iter()
+                            .map(|r| r.name)
+                            .collect(),
+                    );
+                }
+                let names = role_names.as_deref().unwrap_or_default();
+                crate::rbac::role_list_is_ambiguous(&roles, names.iter().map(String::as_str))
+            };
             out.push((
                 row_schema.clone(),
                 t.clone(),
@@ -6746,11 +6814,8 @@ fn policies_where(
                     // is never accidentally treated as restrictive.
                     permissive: permissive != "f",
                     command: parse_policy_command(command),
-                    roles: if roles.is_empty() {
-                        Vec::new()
-                    } else {
-                        roles.split(',').map(str::to_owned).collect()
-                    },
+                    roles,
+                    roles_ambiguous,
                     using: (!using.is_empty()).then(|| using.clone()),
                     check: (!check.is_empty()).then(|| check.clone()),
                 },

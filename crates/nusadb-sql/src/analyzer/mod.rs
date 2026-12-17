@@ -780,6 +780,11 @@ pub struct PolicyDef {
     pub command: crate::ast::PolicyCommand,
     /// Roles the policy applies to; empty means `PUBLIC` (every role).
     pub roles: Vec<String>,
+    /// Whether `roles` can also be read another way: a role an earlier release created with a
+    /// comma in its name can be read in the list (see [`crate::rbac::role_list_is_ambiguous`]).
+    /// Such a list is read on the safe side: a restrictive policy applies to every name it can be
+    /// read as, a permissive one to none.
+    pub roles_ambiguous: bool,
     /// `USING` row-visibility predicate as canonical SQL, or `None`.
     pub using: Option<String>,
     /// `WITH CHECK` write predicate as canonical SQL, or `None`.
@@ -3675,6 +3680,10 @@ fn analyze_create_policy(
     catalog: &dyn Catalog,
 ) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "create a row-level-security policy")?;
+    // The list is stored joined by commas: a name holding one would read as two.
+    for role in &cp.roles {
+        crate::rbac::refuse_comma_in_role_name(role)?;
+    }
     let table = lookup_table_ref(cp.schema.as_deref(), &cp.table, catalog)?.ok_or_else(|| {
         Error::TableNotFound {
             name: qualified_display_opt(cp.schema.as_deref(), &cp.table),
@@ -3716,6 +3725,9 @@ fn analyze_create_policy(
 /// over the table's columns. Lowered to a row replacement so it reuses the `CreatePolicy` path.
 fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
     require_rls_admin(catalog, "alter a row-level-security policy")?;
+    for role in ap.roles.iter().flatten() {
+        crate::rbac::refuse_comma_in_role_name(role)?;
+    }
     let table = lookup_table_ref(ap.schema.as_deref(), &ap.table, catalog)?.ok_or_else(|| {
         Error::TableNotFound {
             name: qualified_display_opt(ap.schema.as_deref(), &ap.table),

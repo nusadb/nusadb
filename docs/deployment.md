@@ -1286,10 +1286,14 @@ created, or renamed to that name, so a new role starts without them. The others 
 under the name (`granted`), objects owned under it (`owns`) and policies naming it (`policy`). A
 login with no role of its own owns what it creates and is the grantor of what it grants, under its
 login name, so those rows can belong to a login still in use, and a role created later under that
-name, or renamed to it, takes them over. For a name that is no such
-login, give the objects to another role with `ALTER ... OWNER TO`, revoke the grants it made from
-the roles that hold them, and take the name out of the policies with `ALTER POLICY ... TO` (or drop
-the policy) before a role of that name is created.
+name with `CREATE ROLE` takes them over; that is how an application login is given a role of its
+own. `ALTER ROLE ... RENAME TO` that name is refused (`2BP01`, for a superuser too) while such a
+row names it on an object that exists, so renaming an existing role never takes them over. For a
+name that is no such login, give the objects to another role with `ALTER ... OWNER TO`, revoke the
+grants it made from the roles that hold them, and take the name out of the policies with `ALTER
+POLICY ... TO` (or drop the policy) before a role of that name is created or another role is
+renamed to it. The `policy` part of the query splits each list at its commas; a role an earlier
+release created with a comma in its name is listed in parts.
 
 **Object owners from earlier releases.** Releases before owner records for views, materialized
 views, sequences, functions, procedures, types and domains created those objects without an owner;

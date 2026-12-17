@@ -234,6 +234,60 @@ pub fn validate_role_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether `name` may be given to a role being created or renamed, or written into the role list
+/// of a row-level security policy: [`validate_role_name`], and no comma.
+///
+/// A policy keeps its role list as one text with the names joined by commas, so a comma inside a
+/// name would make the list read as other names.
+///
+/// # Errors
+/// What [`validate_role_name`] refuses; `42602` for a name that holds a comma.
+pub fn validate_new_role_name(name: &str) -> Result<(), Error> {
+    validate_role_name(name)?;
+    refuse_comma_in_role_name(name)
+}
+
+/// Refuse (`42602`) a role name that holds a comma (see [`validate_new_role_name`]).
+///
+/// # Errors
+/// `42602` for a name that holds a comma.
+pub fn refuse_comma_in_role_name(name: &str) -> Result<(), Error> {
+    if name.contains(',') {
+        return Err(Error::Coded {
+            message: format!("invalid role name \"{name}\": a role name may not contain a comma"),
+            sqlstate: "42602",
+        });
+    }
+    Ok(())
+}
+
+/// Whether the role list `listed` of a row-level security policy can be read as naming `name`.
+///
+/// It can when `name`, split at its commas as the list was, is a run of its entries. So a role an
+/// earlier release created with a comma in its name is named by a list that holds it whole.
+#[must_use]
+pub fn role_list_may_name(listed: &[String], name: &str) -> bool {
+    let wanted: Vec<&str> = name.split(',').collect();
+    listed
+        .windows(wanted.len())
+        .any(|run| run.iter().zip(&wanted).all(|(entry, part)| entry == part))
+}
+
+/// Whether the role list `listed` of a row-level security policy can be read in more than one way.
+///
+/// It can when a role of `roles` whose name holds a comma (one an earlier release created) can be
+/// read in it: the entries around that comma could name that role or two others.
+#[must_use]
+pub fn role_list_is_ambiguous<'a>(
+    listed: &[String],
+    roles: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    listed.len() > 1
+        && roles
+            .into_iter()
+            .any(|role| role.contains(',') && role_list_may_name(listed, role))
+}
+
 // === Catalog creation =====================================================
 
 /// Look up a catalog table, creating it with `columns` if absent.
@@ -1605,8 +1659,13 @@ pub fn would_create_cycle(
 
 /// Record `owner` as the owner of an object, replacing any previous record.
 ///
+/// The owner's name is held shared until `txn` ends (see [`claim_role_names`]), as every statement
+/// that writes a role's name into a catalog holds it: a concurrent `DROP ROLE` or rename of that
+/// name, and this write, do not both commit.
+///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction creates, drops or renames a role of that name; propagates
+/// storage errors.
 pub fn set_owner(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -1614,6 +1673,12 @@ pub fn set_owner(
     object: &str,
     owner: &str,
 ) -> Result<(), Error> {
+    claim_role_names(
+        engine,
+        txn,
+        std::iter::once(owner),
+        nusadb_core::engine::RowLockMode::Shared,
+    )?;
     clear_owner(engine, txn, kind, object)?;
     let cat = ensure_owner_catalog(engine, txn)?;
     let row = [
@@ -2090,16 +2155,46 @@ fn decode_grant(bytes: &[u8]) -> Result<Option<GrantRecord>, Error> {
     }))
 }
 
+/// Hold, shared until `txn` ends, the role names grants about to be written name: each grantee
+/// that is a role and each grantor (see [`claim_role_names`]). A grant names its grantor as well
+/// as its grantee, and often the grantor is the session's own role, so a concurrent `DROP ROLE` or
+/// rename of either name and the grant do not both commit, and no grant is left made under a name
+/// no role has.
+///
+/// # Errors
+/// `40001` while another transaction creates, drops or renames a role of one of the names;
+/// propagates storage errors.
+fn hold_grant_names<'a>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    grants: impl IntoIterator<Item = (&'a Grantee, &'a str)>,
+) -> Result<(), Error> {
+    let mut names = BTreeSet::new();
+    for (grantee, grantor) in grants {
+        if let Grantee::Role(role) = grantee {
+            names.insert(role.as_str());
+        }
+        names.insert(grantor);
+    }
+    claim_role_names(engine, txn, names, nusadb_core::engine::RowLockMode::Shared)
+}
+
 /// Record a grant. Re-granting an existing privilege replaces the row, so `WITH GRANT OPTION` on
 /// a second grant upgrades the first rather than leaving two rows that disagree.
 ///
+/// The names of its grantee and its grantor are held shared until `txn` ends (see
+/// [`claim_role_names`]), so a concurrent `DROP ROLE` or rename of either name and the grant do
+/// not both commit.
+///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction creates, drops or renames a role of either name; propagates
+/// storage errors.
 pub fn insert_grant(
     engine: &dyn StorageEngine,
     txn: TxnId,
     grant: &GrantRecord,
 ) -> Result<(), Error> {
+    hold_grant_names(engine, txn, [(&grant.grantee, grant.grantor.as_str())])?;
     delete_grant(
         engine,
         txn,
@@ -2128,7 +2223,8 @@ pub fn insert_grant(
 /// granting on every table or sequence of a schema records its rows.
 ///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction creates, drops or renames a role a grant names; propagates
+/// storage errors.
 pub fn insert_grants(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -2137,6 +2233,11 @@ pub fn insert_grants(
     if grants.is_empty() {
         return Ok(());
     }
+    hold_grant_names(
+        engine,
+        txn,
+        grants.iter().map(|g| (&g.grantee, g.grantor.as_str())),
+    )?;
     let key = |g: &GrantRecord| {
         (
             g.grantee.as_str().to_owned(),
@@ -2302,13 +2403,19 @@ pub fn all_column_grants(
 /// Record a column-scoped grant, replacing any existing row for the same
 /// (grantee, object, column, privilege) so a re-grant upgrades rather than duplicates.
 ///
+/// The names of its grantee and its grantor are held shared until `txn` ends (see
+/// [`claim_role_names`]), so a concurrent `DROP ROLE` or rename of either name and the grant do
+/// not both commit.
+///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while another transaction creates, drops or renames a role of either name; propagates
+/// storage errors.
 pub fn insert_column_grant(
     engine: &dyn StorageEngine,
     txn: TxnId,
     grant: &ColumnGrantRecord,
 ) -> Result<(), Error> {
+    hold_grant_names(engine, txn, [(&grant.grantee, grant.grantor.as_str())])?;
     delete_column_grant(
         engine,
         txn,
@@ -4035,6 +4142,42 @@ pub fn may_administer_role(
     Ok(memberships
         .iter()
         .any(|e| e.role == role && e.admin && effective.contains(&e.member)))
+}
+
+/// Whether `user` may rename `role`.
+///
+/// True for a superuser. Another session needs both `CREATEROLE` and the admin option on `role`,
+/// and never renames a role from which a member can reach a superuser role (see
+/// [`may_administer_role`]). Either one alone is not enough: renaming a role changes which login
+/// acts as it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn may_rename_role(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    user: &str,
+    role: &str,
+) -> Result<bool, Error> {
+    let (effective, superuser) = resolve_session(engine, txn, user)?;
+    if superuser {
+        return Ok(true);
+    }
+    let roles = all_roles(engine, txn)?;
+    let memberships = all_memberships(engine, txn)?;
+    if membership_closure_from(&memberships, role)
+        .iter()
+        .any(|reached| is_superuser_role(&roles, reached))
+    {
+        return Ok(false);
+    }
+    let create_role = roles
+        .iter()
+        .any(|r| r.create_role && effective.contains(&r.name));
+    Ok(create_role
+        && memberships
+            .iter()
+            .any(|e| e.role == role && e.admin && effective.contains(&e.member)))
 }
 
 /// The error a denied check raises.

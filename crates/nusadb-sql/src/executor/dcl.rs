@@ -701,87 +701,188 @@ pub(super) fn run_drop_role(
 /// counted.
 const LISTED_DEPENDENTS: usize = 100;
 
+/// The rows on objects that exist which name a role, as the entries a refusal lists, and the
+/// policies naming it on tables that are gone.
+#[derive(Default)]
+struct NamedBy {
+    /// The objects it owns (filled only by a check that asks for them).
+    owned: std::collections::BTreeSet<String>,
+    /// The objects on which it holds or granted a privilege.
+    privileges: std::collections::BTreeSet<String>,
+    /// The columns on which it holds or granted a privilege.
+    column_privileges: std::collections::BTreeSet<String>,
+    /// The policies whose role list can be read as naming it.
+    policies: std::collections::BTreeSet<String>,
+    /// The policies naming it on tables that are gone.
+    gone: Vec<(String, String, String)>,
+}
+
+impl NamedBy {
+    /// Read every privilege row naming `name`, as its holder or as the role that granted it, and
+    /// every row-level security policy whose role list can be read as naming it.
+    fn read(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<Self, Error> {
+        let mut named = Self::default();
+        let (objects, columns) = rbac::grants_naming_role(engine, txn, name)?;
+        for (kind, object) in objects {
+            if let Some(kind) = kind
+                && object_exists(engine, txn, kind, &object)?
+            {
+                named
+                    .privileges
+                    .insert(format!("privileges for {} `{object}`", kind.noun()));
+            }
+        }
+        for (object, column) in columns {
+            let (schema, table) = super::ownership::relation_of(&object);
+            if engine
+                .lookup_table_as_of_in(txn, schema, table)?
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == column))
+            {
+                named.column_privileges.insert(format!(
+                    "privileges for column `{column}` of table `{object}`"
+                ));
+            }
+        }
+        for (schema, table, policy) in super::policies_naming_role(engine, txn, name)? {
+            if engine
+                .lookup_table_as_of_in(txn, &schema, &table)?
+                .is_some()
+            {
+                named.policies.insert(format!(
+                    "target of policy `{policy}` on table `{schema}.{table}`"
+                ));
+            } else {
+                named.gone.push((schema, table, policy));
+            }
+        }
+        Ok(named)
+    }
+
+    /// Also read the objects that exist and whose owner is recorded as `name`.
+    fn read_owned(
+        &mut self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        name: &str,
+    ) -> Result<(), Error> {
+        for (kind, object) in rbac::objects_owned_by(engine, txn, name)? {
+            if object_exists(engine, txn, kind, &object)? {
+                self.owned
+                    .insert(format!("owner of {} `{object}`", kind.noun()));
+            }
+        }
+        Ok(())
+    }
+
+    /// When nothing that exists names `name`, remove the rows of the kinds read that are left on
+    /// objects already gone: nothing could revoke them, and a role that takes the name must not
+    /// take them over. Reports whether nothing names it.
+    fn clear_if_unnamed(
+        self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        name: &str,
+    ) -> Result<Result<(), Self>, Error> {
+        if !(self.owned.is_empty()
+            && self.privileges.is_empty()
+            && self.column_privileges.is_empty()
+            && self.policies.is_empty())
+        {
+            return Ok(Err(self));
+        }
+        rbac::delete_grants_naming_role(engine, txn, name, true)?;
+        for (schema, table, policy) in self.gone {
+            super::delete_policy_row(engine, txn, &schema, &table, &policy)?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// The entries of a refusal, the first [`LISTED_DEPENDENTS`] of them, then how many more, and
+    /// the advice on clearing what they name.
+    fn listed(self) -> (String, &'static str) {
+        let privileges = !(self.privileges.is_empty() && self.column_privileges.is_empty());
+        let policies = !self.policies.is_empty();
+        let advice = match (!self.owned.is_empty(), privileges, policies) {
+            (false, true, false) => "revoke these privileges first",
+            (false, false, true) => {
+                "take the role out of these policies with ALTER POLICY ... TO first"
+            },
+            (false, true, true) => {
+                "revoke these privileges and take the role out of these policies with ALTER \
+                 POLICY ... TO first"
+            },
+            (true, false, false) => {
+                "give these objects to another role with ALTER ... OWNER TO first"
+            },
+            _ => {
+                "give these objects to another role with ALTER ... OWNER TO, revoke these \
+                 privileges and take the name out of these policies with ALTER POLICY ... TO first"
+            },
+        };
+        let dependents: Vec<String> = self
+            .owned
+            .into_iter()
+            .chain(self.privileges)
+            .chain(self.column_privileges)
+            .chain(self.policies)
+            .collect();
+        let mut list = dependents
+            .iter()
+            .take(LISTED_DEPENDENTS)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(more) = dependents.len().checked_sub(LISTED_DEPENDENTS)
+            && more > 0
+        {
+            let plural = if more == 1 { "" } else { "s" };
+            list = format!("{list}, and {more} other object{plural}");
+        }
+        (list, advice)
+    }
+}
+
 /// Refuse (`2BP01`) to drop the role `name` while a privilege on an object that exists names it,
 /// as its holder or as the role that granted it, or while a row-level security policy on a table
-/// that exists names it in its role list. The message names each such object, the first
-/// [`LISTED_DEPENDENTS`] of them, and counts the rest.
+/// that exists can be read as naming it in its role list. The message names each such object, the
+/// first [`LISTED_DEPENDENTS`] of them, and counts the rest.
 ///
 /// Rows of the same kinds left on objects that are gone are removed instead: nothing could revoke
 /// them, and a role created later under the name must not take them over.
 fn refuse_while_named(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
-    use std::collections::BTreeSet;
-    let (objects, columns) = rbac::grants_naming_role(engine, txn, name)?;
-    let mut privileges = BTreeSet::new();
-    for (kind, object) in objects {
-        if let Some(kind) = kind
-            && object_exists(engine, txn, kind, &object)?
-        {
-            privileges.insert(format!("privileges for {} `{object}`", kind.noun()));
-        }
-    }
-    let mut column_privileges = BTreeSet::new();
-    for (object, column) in columns {
-        let (schema, table) = super::ownership::relation_of(&object);
-        if engine
-            .lookup_table_as_of_in(txn, schema, table)?
-            .is_some_and(|t| t.columns.iter().any(|c| c.name == column))
-        {
-            column_privileges.insert(format!(
-                "privileges for column `{column}` of table `{object}`"
-            ));
-        }
-    }
-    let mut policies = BTreeSet::new();
-    let mut gone = Vec::new();
-    for (schema, table, policy) in super::policies_naming_role(engine, txn, name)? {
-        if engine
-            .lookup_table_as_of_in(txn, &schema, &table)?
-            .is_some()
-        {
-            policies.insert(format!(
-                "target of policy `{policy}` on table `{schema}.{table}`"
-            ));
-        } else {
-            gone.push((schema, table, policy));
-        }
-    }
-    let advice = match (
-        privileges.is_empty() && column_privileges.is_empty(),
-        policies.is_empty(),
-    ) {
-        (true, true) => {
-            rbac::delete_grants_naming_role(engine, txn, name, true)?;
-            for (schema, table, policy) in gone {
-                super::delete_policy_row(engine, txn, &schema, &table, &policy)?;
-            }
-            return Ok(());
-        },
-        (false, true) => "revoke these privileges first",
-        (true, false) => "take the role out of these policies with ALTER POLICY ... TO first",
-        (false, false) => {
-            "revoke these privileges and take the role out of these policies with ALTER POLICY \
-             ... TO first"
-        },
+    let Err(named) = NamedBy::read(engine, txn, name)?.clear_if_unnamed(engine, txn, name)? else {
+        return Ok(());
     };
-    let dependents: Vec<String> = privileges
-        .into_iter()
-        .chain(column_privileges)
-        .chain(policies)
-        .collect();
-    let mut list = dependents
-        .iter()
-        .take(LISTED_DEPENDENTS)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if let Some(more) = dependents.len().checked_sub(LISTED_DEPENDENTS)
-        && more > 0
-    {
-        let plural = if more == 1 { "" } else { "s" };
-        list = format!("{list}, and {more} other object{plural}");
-    }
+    let (list, advice) = named.listed();
     Err(Error::DependentObjects(format!(
         "cannot drop role `{name}` because objects depend on it: {list}; {advice}"
+    )))
+}
+
+/// Refuse (`2BP01`) to rename the role `old` to `new` while a row on an object that exists names
+/// `new` as a role: its owner, the grantor of a privilege, or an entry a policy's role list can be
+/// read as. A login with no role of its own owns what it creates and grants under its login name,
+/// and the role renamed to that name would take all of it over. The message names each such
+/// object, the first [`LISTED_DEPENDENTS`] of them, and counts the rest. Grants still held under
+/// `new` are removed by the caller before.
+///
+/// Rows of these kinds left on objects that are gone are removed instead, as `DROP ROLE` removes
+/// them.
+fn refuse_recorded_under(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let mut named = NamedBy::read(engine, txn, new)?;
+    named.read_owned(engine, txn, new)?;
+    let Err(named) = named.clear_if_unnamed(engine, txn, new)? else {
+        return Ok(());
+    };
+    let (list, advice) = named.listed();
+    Err(Error::DependentObjects(format!(
+        "cannot rename role `{old}` to `{new}` because objects are recorded under that name: \
+         {list}; {advice} (the deployment guide lists the rows that name a role)"
     )))
 }
 
@@ -863,7 +964,13 @@ pub(super) fn run_alter_role(
 /// routines, types and databases), ownership of every kind of object, and the role lists of
 /// row-level security policies. Membership rows still naming `new` are removed first, as `CREATE
 /// ROLE` removes them, and so are grants still held under `new`, so the renamed role takes none
-/// it was not given under its old name.
+/// it was not given under its old name. Any other row naming `new` as a role on an object that
+/// exists (its owner, the grantor of a privilege, a policy's role list) refuses the rename, also
+/// for a superuser (see [`refuse_recorded_under`]): a login with no role of its own owns and
+/// grants under its login name, and the renamed role would take that over.
+///
+/// Only a superuser, or a role with `CREATEROLE` that holds the admin option on the role, renames
+/// it, and only a superuser renames a superuser role or a role that belongs to one.
 ///
 /// Both names are held exclusive for the rest of the transaction (see [`rbac::claim_role_names`])
 /// before anything is read, so a statement in another open transaction that creates or drops a
@@ -885,7 +992,8 @@ pub(super) fn run_alter_role(
 /// `0A000` for the session user or the current user, `42501` when the session may not administer
 /// the role, `40001` while another transaction holds either name, `42704` when it does not exist,
 /// `42710` when the new name is taken (or is the old one), `2BP01` when either name is recorded as
-/// the owner of a database, `55006` while it has prepared transactions; storage errors.
+/// the owner of a database or a row on an object names the new name, `55006` while transactions
+/// prepared as either name wait; storage errors.
 pub(super) fn run_rename_role(
     plan: &RenameRolePlan,
     engine: &dyn StorageEngine,
@@ -928,7 +1036,8 @@ pub(super) fn run_rename_role(
              that name; give the database to another role with ALTER DATABASE ... OWNER TO first"
         )));
     }
-    if engine.list_prepared()?.iter().any(|p| p.owner == old) {
+    let prepared = engine.list_prepared()?;
+    if prepared.iter().any(|p| p.owner == old) {
         return Err(Error::Coded {
             message: format!(
                 "role `{old}` has prepared transactions waiting for COMMIT PREPARED or ROLLBACK \
@@ -937,10 +1046,20 @@ pub(super) fn run_rename_role(
             sqlstate: "55006",
         });
     }
-    // Every row is moved as last committed, the policies' role lists too.
+    if prepared.iter().any(|p| p.owner == new) {
+        return Err(Error::Coded {
+            message: format!(
+                "transactions prepared as `{new}` wait for COMMIT PREPARED or ROLLBACK PREPARED; \
+                 finish them before a role takes that name"
+            ),
+            sqlstate: "55006",
+        });
+    }
+    // Every row is read and moved as last committed, the policies' role lists too.
     let _latest = rbac::LatestReads::begin(engine, txn)?;
     rbac::delete_memberships_of(engine, txn, new)?;
     rbac::delete_grants_naming_role(engine, txn, new, false)?;
+    refuse_recorded_under(engine, txn, old, new)?;
     rbac::rename_role(engine, txn, old, new)?;
     super::rename_role_in_policies(engine, txn, old, new)?;
     crate::notice::notice(format!(
@@ -951,8 +1070,8 @@ pub(super) fn run_rename_role(
     Ok(ExecutionResult::RoleAltered)
 }
 
-/// Refuse (`42501`) a rename of `role` by `actor` unless it may administer the role: a superuser
-/// may rename any role; another session needs `CREATEROLE` or the admin option on it, and never
+/// Refuse (`42501`) a rename of `role` by `actor` unless [`rbac::may_rename_role`]: a superuser
+/// may rename any role; another session needs `CREATEROLE` and the admin option on it, and never
 /// renames a superuser role or a role that belongs to one.
 fn may_rename_role(
     engine: &dyn StorageEngine,
@@ -960,17 +1079,19 @@ fn may_rename_role(
     actor: &str,
     role: &str,
 ) -> Result<(), Error> {
-    if rbac::may_administer_role(engine, txn, actor, role)? {
+    if rbac::may_rename_role(engine, txn, actor, role)? {
         return Ok(());
     }
-    if rbac::may_create_role(engine, txn, actor)? {
+    if rbac::may_create_role(engine, txn, actor)?
+        && !rbac::may_administer_role(engine, txn, actor, role)?
+    {
         return Err(Error::PermissionDenied(format!(
             "only a superuser may rename role `{role}`: it is a superuser role or belongs to one"
         )));
     }
     Err(Error::PermissionDenied(format!(
-        "cannot rename role `{role}`: renaming a role needs a superuser or a role with CREATEROLE \
-         or the admin option on it"
+        "cannot rename role `{role}`: renaming a role needs a superuser, or a role with \
+         CREATEROLE that holds the admin option on it"
     )))
 }
 

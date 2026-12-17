@@ -1653,6 +1653,7 @@ async fn a_database_owner_keeps_its_name_and_no_role_takes_it() {
         "CREATE ROLE zed LOGIN CREATEDB",
         "CREATE ROLE other",
         "CREATE ROLE plain LOGIN",
+        "GRANT zed TO cr WITH ADMIN OPTION",
     ] {
         assert!(
             matches!(run(&mut root, sql).await, Outcome::Done(_)),
@@ -2505,6 +2506,131 @@ async fn role_statements_on_different_names_do_not_refuse_each_other() {
             }
             server.abort();
         }
+    }
+}
+
+/// What a role records under its own name, as the owner of what it creates or the grantor of what
+/// it grants: each raced with a rename of the role and, the creations, with a drop of it. `@x` is
+/// the role; it owns `own@x` before the cell starts.
+const OWN_NAME_STATEMENTS: [&str; 7] = [
+    "CREATE TABLE tb@x (i INT)",
+    "CREATE SEQUENCE sq@x",
+    "CREATE VIEW vw@x AS SELECT 1 AS one",
+    "CREATE FUNCTION fn@x() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$",
+    "CREATE TYPE ty@x AS ENUM ('a')",
+    "GRANT SELECT ON own@x TO carol",
+    "GRANT UPDATE (i) ON own@x TO carol",
+];
+
+/// A role's own statement that records its name (as an owner or a grantor) and a rename or a drop
+/// of that role, in two open transactions, never both commit: whichever comes second gets `40001`,
+/// in either order, at every isolation level, and no row is left naming a role that is gone.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "each statement raced with a rename and a drop, in both orders, at each isolation level"
+)]
+async fn a_role_s_own_statement_and_its_rename_or_drop_never_both_commit() {
+    let done = |tag: &str| Outcome::Done(tag.to_owned());
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let (addr, _cluster, server) = start_cluster().await;
+        let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        for sql in [
+            "CREATE ROLE carol",
+            "CREATE ROLE owners",
+            "GRANT CREATE ON SCHEMA public TO owners",
+        ] {
+            assert!(
+                matches!(run(&mut root, sql).await, Outcome::Done(_)),
+                "{sql}"
+            );
+        }
+        let mut admin = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+        let mut cell = 0;
+        for renaming in [true, false] {
+            for template in OWN_NAME_STATEMENTS {
+                // Dropping a role that owns or granted anything is refused whatever runs beside it.
+                if !renaming && template.starts_with("GRANT") {
+                    continue;
+                }
+                for (admin_first, survivor_ends_first) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    cell += 1;
+                    let x = format!("x{cell}");
+                    let own = template.replace("@x", &x);
+                    let change = if renaming {
+                        format!("ALTER ROLE {x} RENAME TO y{cell}")
+                    } else {
+                        format!("DROP ROLE {x}")
+                    };
+                    let context = format!("{level}: {own} / {change}, admin first {admin_first}");
+                    for sql in [
+                        format!("CREATE ROLE {x} LOGIN"),
+                        format!("GRANT owners TO {x}"),
+                    ] {
+                        assert!(
+                            matches!(run(&mut root, &sql).await, Outcome::Done(_)),
+                            "{context}: {sql}"
+                        );
+                    }
+                    if template.starts_with("GRANT") {
+                        for sql in [
+                            format!("CREATE TABLE own{x} (i INT)"),
+                            format!("ALTER TABLE own{x} OWNER TO {x}"),
+                        ] {
+                            assert!(
+                                matches!(run(&mut root, &sql).await, Outcome::Done(_)),
+                                "{context}: {sql}"
+                            );
+                        }
+                    }
+                    let mut role = connect_as(addr, "nusadb", &x).await.unwrap();
+                    begin_reading(&mut role, level).await;
+                    begin_reading(&mut admin, level).await;
+                    // The second statement goes over the extended protocol in every other cell.
+                    let extended = cell % 2 == 0;
+                    let (first, second): (&mut Connection<TcpStream>, _) = if admin_first {
+                        (&mut admin, &mut role)
+                    } else {
+                        (&mut role, &mut admin)
+                    };
+                    let (first_sql, second_sql) = if admin_first {
+                        (&change, &own)
+                    } else {
+                        (&own, &change)
+                    };
+                    let first_out = run(first, first_sql).await;
+                    assert!(
+                        matches!(first_out, Outcome::Done(_)),
+                        "{context}: {first_out:?}"
+                    );
+                    assert_eq!(
+                        run_either(second, second_sql, extended).await,
+                        Outcome::Error("40001".to_owned()),
+                        "{context}"
+                    );
+                    if survivor_ends_first {
+                        assert_eq!(run(first, "COMMIT").await, done("COMMIT"), "{context}");
+                        assert_eq!(run(second, "ROLLBACK").await, done("ROLLBACK"), "{context}");
+                    } else {
+                        assert_eq!(run(second, "ROLLBACK").await, done("ROLLBACK"), "{context}");
+                        assert_eq!(run(first, "COMMIT").await, done("COMMIT"), "{context}");
+                    }
+                    assert_eq!(scalar(&mut root, DANGLING_ANYWHERE).await, "0", "{context}");
+                    if admin_first {
+                        // A role made later under the old name owns and granted nothing.
+                        assert_eq!(
+                            run(&mut root, &format!("CREATE ROLE {x}")).await,
+                            done("CREATE ROLE"),
+                            "{context}"
+                        );
+                        assert_eq!(scalar(&mut root, &rows_naming(&x)).await, "0", "{context}");
+                    }
+                }
+            }
+        }
+        server.abort();
     }
 }
 

@@ -736,12 +736,12 @@ pub(super) fn analyze_revoke_role(
 ///
 /// # Errors
 /// [`Error::PermissionDenied`] when the session may not create roles; [`Error::Unsupported`] for a
-/// reserved name.
+/// reserved name; `42602` for a name that holds a comma.
 pub(super) fn analyze_create_role(
     c: ast::CreateRole,
     catalog: &dyn Catalog,
 ) -> Result<CreateRolePlan, Error> {
-    crate::rbac::validate_role_name(&c.name)?;
+    crate::rbac::validate_new_role_name(&c.name)?;
     if !catalog.may_create_role()? {
         return Err(Error::PermissionDenied(
             "CREATE ROLE requires a superuser or a role with CREATEROLE".to_owned(),
@@ -826,15 +826,16 @@ pub(super) fn analyze_alter_role(
     })
 }
 
-/// Analyze `ALTER ROLE ... RENAME TO`: neither name may be a reserved one. Who may rename the
-/// role, and whether the names are taken, is decided by the executor, which reads the session's
-/// own login and the role catalog as last committed.
+/// Analyze `ALTER ROLE ... RENAME TO`: neither name may be a reserved one, and the new name may
+/// not hold a comma. Who may rename the role, and whether the names are taken, is decided by the
+/// executor, which reads the session's own login and the role catalog as last committed.
 ///
 /// # Errors
-/// [`Error::InvalidStatement`] for a reserved or empty name.
+/// [`Error::InvalidStatement`] for a reserved or empty name; `42602` for a new name that holds a
+/// comma.
 pub(super) fn analyze_rename_role(r: ast::RenameRole) -> Result<RenameRolePlan, Error> {
     crate::rbac::validate_role_name(&r.name)?;
-    crate::rbac::validate_role_name(&r.new_name)?;
+    crate::rbac::validate_new_role_name(&r.new_name)?;
     Ok(RenameRolePlan {
         name: r.name,
         new_name: r.new_name,

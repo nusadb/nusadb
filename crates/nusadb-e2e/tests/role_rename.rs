@@ -18,7 +18,53 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use wire_session::{Conn, DENIED, Db, ok, one, refused, session};
+use nusadb_sql::ast::{Grantee, ObjectKind, Privilege};
+use nusadb_sql::rbac::{self, GrantRecord};
+use nusadb_wire::{BackendMessage, FrontendMessage};
+use wire_session::{Conn, DENIED, Db, ok, one, refused, send, session};
+
+/// The SQLSTATE and the message `sql` is refused with.
+async fn refusal(conn: &mut Conn, sql: &str) -> (String, String) {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match wire_session::next(conn).await {
+            BackendMessage::Error { code, message } => refused = Some((code, message)),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
+}
+
+/// Record, as an earlier release or a login without a role of its own could leave it, a grant of
+/// `SELECT` on `object` to `grantee` made by `grantor`.
+fn plant_grant(db: &Db, object: &str, grantee: &str, grantor: &str) {
+    let engine = &*db.engine;
+    let txn = engine
+        .begin(nusadb_core::engine::IsolationLevel::default())
+        .unwrap();
+    rbac::insert_grant(
+        engine,
+        txn,
+        &GrantRecord {
+            grantee: Grantee::Role(grantee.to_owned()),
+            kind: ObjectKind::Table,
+            object: object.to_owned(),
+            privilege: Privilege::Select,
+            grantor: grantor.to_owned(),
+            grantable: false,
+        },
+    )
+    .unwrap();
+    engine.commit(txn).unwrap();
+}
 
 /// Every role name the role, membership, privilege, column privilege, owner and policy catalogs
 /// hold, sorted and without repeats.
@@ -248,9 +294,14 @@ async fn a_role_that_belongs_to_a_superuser_role_is_renamed_only_by_a_superuser(
         refused(&mut admin, &sql, DENIED).await;
         refused(&mut keeper, &sql, DENIED).await;
     }
-    // Once it no longer reaches one, CREATEROLE renames it.
+    // Once it no longer reaches one, CREATEROLE with the admin option on it renames it; the admin
+    // option alone does not.
     ok(&mut db.root, "REVOKE mid FROM under").await;
+    refused(&mut admin, "ALTER ROLE under RENAME TO under2", DENIED).await;
+    ok(&mut db.root, "GRANT under TO admin WITH ADMIN OPTION").await;
     ok(&mut admin, "ALTER ROLE under RENAME TO under2").await;
+    refused(&mut keeper, "ALTER ROLE under2 RENAME TO under3", DENIED).await;
+    ok(&mut db.root, "ALTER ROLE keeper CREATEROLE").await;
     ok(&mut keeper, "ALTER ROLE under2 RENAME TO under3").await;
     ok(&mut db.root, "ALTER ROLE mid RENAME TO mid2").await;
     ok(&mut db.root, "ALTER ROLE boss RENAME TO boss2").await;
@@ -261,7 +312,7 @@ async fn a_role_that_belongs_to_a_superuser_role_is_renamed_only_by_a_superuser(
              nusadb_role_members",
         )
         .await,
-        "boss2>mid2,mid2>keeper,under3>keeper"
+        "boss2>mid2,mid2>keeper,under3>admin,under3>keeper"
     );
 }
 
@@ -316,13 +367,18 @@ async fn who_may_rename_which_role() {
     // A role without CREATEROLE or the admin option may not rename another.
     refused(&mut db.alice, "ALTER ROLE other RENAME TO o2", DENIED).await;
     refused(&mut db.alice, "ALTER ROLE nosuch RENAME TO o2", DENIED).await;
-    // The admin option on a role lets its holder rename that role, and no other.
+    // The admin option alone is not enough, and neither is CREATEROLE alone.
+    refused(&mut keeper, "ALTER ROLE kept RENAME TO kept2", DENIED).await;
+    refused(&mut admin, "ALTER USER other RENAME TO other2", DENIED).await;
+    // CREATEROLE with the admin option on a role renames that role, and no other.
+    ok(&mut db.root, "ALTER ROLE keeper CREATEROLE").await;
     ok(&mut keeper, "ALTER ROLE kept RENAME TO kept2").await;
     refused(&mut keeper, "ALTER ROLE other RENAME TO o2", DENIED).await;
-    // CREATEROLE renames any role but a superuser one.
+    ok(&mut db.root, "GRANT other TO admin WITH ADMIN OPTION").await;
     ok(&mut admin, "ALTER USER other RENAME TO other2").await;
+    // Never a superuser one.
     refused(&mut admin, "ALTER ROLE boss RENAME TO boss2", DENIED).await;
-    refused(&mut admin, "ALTER ROLE nosuch RENAME TO x", "42704").await;
+    refused(&mut admin, "ALTER ROLE nosuch RENAME TO x", DENIED).await;
     // A superuser renames any role, a superuser one included.
     ok(&mut db.root, "ALTER ROLE boss RENAME TO chief").await;
     refused(&mut db.root, "ALTER ROLE nosuch RENAME TO x", "42704").await;
@@ -453,4 +509,98 @@ async fn a_renamed_role_survives_a_reopen() {
     );
     refused(&mut alice, "SELECT id FROM t", DENIED).await;
     assert_eq!(names(&mut root).await, "alice2,nusadb-root");
+}
+
+/// A rename never takes over what is recorded under the new name: the objects a login without a
+/// role of its own owns, the grants made under the name and the policies naming it each refuse
+/// the rename (`2BP01`), for a superuser too, until they are given to another role, revoked or
+/// changed. Grants still held under the name go, as for `CREATE ROLE`.
+#[tokio::test]
+async fn a_rename_takes_over_nothing_recorded_under_the_new_name() {
+    let mut db = Db::new().await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO PUBLIC",
+        "CREATE ROLE bob LOGIN",
+        "CREATE ROLE reporting",
+        "CREATE ROLE mallory LOGIN CREATEROLE",
+        "GRANT reporting TO mallory WITH ADMIN OPTION",
+        "CREATE TABLE t (id INT)",
+        "CREATE TABLE r (id INT)",
+        "INSERT INTO r VALUES (1)",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pol ON r TO px USING (true)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    // `app` logs in with no role of its own: it owns what it creates under its login name.
+    let mut app = wire_session::open(&db.engine, "app").await;
+    ok(&mut app, "CREATE TABLE orders (id INT, secret TEXT)").await;
+    ok(&mut app, "INSERT INTO orders VALUES (1, 'kept')").await;
+    // A grant made under `gx`, and a grant held under `hx`, with no role of either name.
+    plant_grant(&db, "public.t", "bob", "gx");
+    plant_grant(&db, "public.t", "hx", "nusadb-root");
+    // One left on a table that is gone keeps nothing and is removed by the rename into the name.
+    plant_grant(&db, "public.gone", "bob", "lx");
+    let mut mallory = session(&db, "mallory").await;
+    for (name, entry) in [
+        ("app", "owner of table `public.orders`"),
+        ("gx", "privileges for table `public.t`"),
+        ("px", "target of policy `pol` on table `public.r`"),
+    ] {
+        let sql = format!("ALTER ROLE reporting RENAME TO {name}");
+        for conn in [&mut mallory, &mut db.root] {
+            let (code, message) = refusal(conn, &sql).await;
+            assert_eq!(code, "2BP01", "{sql}: {message}");
+            assert!(message.contains(entry), "{sql}: {message}");
+            assert!(message.contains("deployment guide"), "{sql}: {message}");
+        }
+    }
+    // Also in a transaction block, which the refusal fails.
+    ok(&mut db.root, "BEGIN").await;
+    refused(&mut db.root, "ALTER ROLE reporting RENAME TO app", "2BP01").await;
+    refused(&mut db.root, "SELECT 1", "25P02").await;
+    ok(&mut db.root, "ROLLBACK").await;
+    refused(&mut mallory, "SELECT id FROM orders", DENIED).await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_roles WHERE name = 'reporting'"
+        )
+        .await,
+        "1"
+    );
+
+    // A grant held under a name goes with the rename into it, and so does a row left on a table
+    // that is gone.
+    ok(&mut mallory, "ALTER ROLE reporting RENAME TO hx").await;
+    ok(&mut mallory, "ALTER ROLE hx RENAME TO lx").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM nusadb_privileges WHERE grantee IN ('hx', 'lx') OR grantor = \
+             'lx'"
+        )
+        .await,
+        "0"
+    );
+    let mut lx = session(&db, "lx").await;
+    refused(&mut lx, "SELECT id FROM t", DENIED).await;
+
+    // Once the rows are given to another role, revoked or changed, the name may be taken.
+    ok(&mut db.root, "ALTER TABLE orders OWNER TO bob").await;
+    ok(&mut mallory, "ALTER ROLE lx RENAME TO app").await;
+    ok(&mut db.root, "REVOKE SELECT ON t FROM bob").await;
+    ok(&mut mallory, "ALTER ROLE app RENAME TO gx").await;
+    ok(&mut db.root, "ALTER POLICY pol ON r TO bob").await;
+    ok(&mut mallory, "ALTER ROLE gx RENAME TO px").await;
+    let mut px = session(&db, "px").await;
+    for sql in [
+        "SELECT id FROM orders",
+        "SELECT id FROM t",
+        "SELECT id FROM r",
+    ] {
+        refused(&mut px, sql, DENIED).await;
+    }
+    let mut bob = session(&db, "bob").await;
+    assert_eq!(one(&mut bob, "SELECT secret FROM orders").await, "kept");
 }
