@@ -27,7 +27,7 @@ const T_PARSE: u8 = b'P';
 const T_BIND: u8 = b'B';
 const T_DESCRIBE: u8 = b'D';
 const T_EXECUTE: u8 = b'E';
-const T_SYNC: u8 = b'Y';
+pub(crate) const T_SYNC: u8 = b'Y';
 const T_CLOSE: u8 = b'C';
 // COPY sub-protocol, client → server.
 const T_COPY_DATA: u8 = b'd';

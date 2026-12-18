@@ -588,7 +588,7 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
    both like any row-returning statement, and the formats given for a statement that returns no
    rows (`DECLARE`, say) are ignored.
 5. `Sync` ends the pipeline; the server replies `ReadyForQuery`. `Sync` also clears the failed
-   state (§10.2).
+   state (§10.2) and ends the pipeline's implicit transaction (§10.2).
 6. `Close` frees a statement (`'S'`) or portal (`'P'`); the server replies `CloseComplete`.
 7. A portal lives until the transaction it was made in ends. Inside a transaction block that is
    the block's `COMMIT` or `ROLLBACK` (or a `PREPARE TRANSACTION`), wherever it runs, even from a
@@ -611,6 +611,31 @@ If any extended-query message errors, the server sends an `Error`, then ignores 
 extended-query messages until the next `Sync` (which replies `ReadyForQuery` and resets). This
 lets a client pipeline a batch and recover cleanly at the next `Sync` boundary. A simple `Query`
 also resets the failed state.
+
+Outside a transaction block, the statements a pipeline executes between one `Sync` and the next run
+in one implicit transaction, as the statements of a multi-statement query do (§9.3). `Sync` commits
+it. When a statement fails, the server skips to `Sync` as above and `Sync` rolls the implicit
+transaction back, so none of the statements the pipeline ran since the previous `Sync` takes
+effect: four `INSERT`s sent with one `Sync`, the third of them violating a unique key, leave no row.
+Other sessions see the pipeline's changes once its `Sync` has committed them. A client that wants
+each statement applied on its own, whatever happens to the next one, sends a `Sync` after each.
+
+- `BEGIN` in the pipeline turns the implicit transaction into an ordinary transaction block, which
+  keeps the statements already run and stays open after `Sync` (status `T`). `BEGIN` with options
+  (`ISOLATION LEVEL`, `READ ONLY`) after another statement of the pipeline is refused with `25001`;
+  send it first.
+- `COMMIT` or `ROLLBACK` in the pipeline ends the implicit transaction at that point; the statements
+  after it run in a new implicit transaction.
+- `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `PREPARE TRANSACTION` need a
+  transaction block, so after another statement of the pipeline they fail with `25P01`.
+- Statements that cannot run inside a transaction block (`CREATE DATABASE`, `DROP DATABASE`,
+  `COMMIT PREPARED`, `ROLLBACK PREPARED`, `CHECKPOINT`) run on their own when no statement of the
+  pipeline ran before them. After one did they fail, with `25001` (`55000` for `CHECKPOINT`, which
+  needs every transaction ended).
+- A simple `Query` sent before the pipeline's `Sync` first ends the implicit transaction: it commits
+  it, or rolls it back when a statement had failed.
+- Inside a transaction block the statements run in that block, and an error leaves it failed
+  (status `E`), as a single statement's error does.
 
 ### 10.3 Result-column format codes (`Bind`)
 The `result_formats` list (`0` = text, `1` = binary) selects per-column output encoding:

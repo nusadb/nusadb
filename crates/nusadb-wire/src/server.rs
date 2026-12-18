@@ -100,6 +100,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
+    /// Whether the next frame from the peer is a `Sync`, judged from the bytes received so far plus
+    /// any the socket holds ready, without waiting for more. `false` when it cannot tell yet.
+    fn sync_is_next(&mut self) -> bool {
+        if self.buf.is_empty() {
+            // One poll with a no-op waker reads what is already there and never waits: a pending
+            // read leaves the socket's readiness to the next real read.
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut read = std::pin::pin!(self.stream.read_buf(&mut self.buf));
+            let _ready = read.as_mut().poll(&mut cx);
+        }
+        self.buf.first() == Some(&crate::messages::T_SYNC)
+    }
+
     /// Queue one frame for output. It is transmitted at the next [`flush_now`](Self::flush_now)
     /// (or automatically when [`read_frame`](Self::read_frame) is about to wait), except that a
     /// queue past the 64 KiB flush threshold is flushed here so a large streamed result never
@@ -934,12 +947,47 @@ where
     // and delivered only when the transaction COMMITs; ROLLBACK (or ROLLBACK TO SAVEPOINT) discards
     // the queued notifications. Empty (and untouched) in autocommit, where NOTIFY delivers eagerly.
     let mut pending_notify = PendingNotifications::default();
+    // Whether the statements of the extended-query pipeline since the last `Sync` share the
+    // implicit transaction that `Sync` ends: opened by the first of them that runs outside a
+    // transaction block with more of the pipeline after it, committed at `Sync`, rolled back there
+    // after an error.
+    let mut pipeline_implicit = false;
 
     // `idle` is true whenever the connection sits at a `ReadyForQuery` boundary (after startup, a
     // simple query, or a `Sync`) — the only safe point to inject an unsolicited notification, never
     // mid-extended-query-pipeline. While idle the `select!` delivers a queued notification (then loops
     // back, still idle); otherwise it reads the next client frame.
     let mut idle = true;
+    // The statement context of the connection, as the implicit transactions of a multi-statement
+    // query and of a pipeline open and end in it.
+    macro_rules! session_batch {
+        () => {
+            SimpleBatch {
+                conn: &mut conn,
+                engine: &engine,
+                cluster: &cluster,
+                database: &database,
+                user: &user,
+                pid: key.pid,
+                cancel: &cancel_token,
+                statement_timeout,
+                typed: typed_row_description,
+                array_elements: array_element_types,
+                notices: notices_enabled,
+                settings: &settings,
+                cursors: &cursors,
+                prepared: &prepared,
+                in_flight: &stores.in_flight,
+                temp_schema: &temp_schema_name,
+                metrics: metrics.as_ref(),
+                txn_state: &mut *txn_state,
+                plan_cache: &mut plan_cache,
+                on_commit: &mut on_commit,
+                pending_notify: &mut pending_notify,
+                portals: &mut portals,
+            }
+        };
+    }
     // Whether the session registry already shows the connection waiting at this boundary.
     let mut listed_waiting = true;
     loop {
@@ -976,6 +1024,13 @@ where
             FrontendMessage::Query { sql } => {
                 session.statement_started(&sql, block_start(*txn_state));
                 listed_waiting = false;
+                // A simple query ends the pipeline before it as `Sync` would.
+                if pipeline_implicit {
+                    pipeline_implicit = false;
+                    let commit = !failed && matches!(*txn_state, TxnState::Active { .. });
+                    let mut batch = session_batch!();
+                    end_implicit(&mut batch, commit).await?;
+                }
                 failed = false; // a simple query abandons any half-built extended pipeline
                 // A simple query runs in the unnamed portal, so the client's unnamed portal is gone.
                 portals.portals.remove("");
@@ -983,30 +1038,7 @@ where
                 fault::in_task(&sql);
                 let pieces = nusadb_sql::split_statements(&sql);
                 if pieces.len() > 1 {
-                    let mut batch = SimpleBatch {
-                        conn: &mut conn,
-                        engine: &engine,
-                        cluster: &cluster,
-                        database: &database,
-                        user: &user,
-                        pid: key.pid,
-                        cancel: &cancel_token,
-                        statement_timeout,
-                        typed: typed_row_description,
-                        array_elements: array_element_types,
-                        notices: notices_enabled,
-                        settings: &settings,
-                        cursors: &cursors,
-                        prepared: &prepared,
-                        in_flight: &stores.in_flight,
-                        temp_schema: &temp_schema_name,
-                        metrics: metrics.as_ref(),
-                        txn_state: &mut *txn_state,
-                        plan_cache: &mut plan_cache,
-                        on_commit: &mut on_commit,
-                        pending_notify: &mut pending_notify,
-                        portals: &mut portals,
-                    };
+                    let mut batch = session_batch!();
                     run_simple_batch(&mut batch, &pieces).await?;
                     end_implicit_portals(&mut portals, *txn_state);
                     conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
@@ -1450,6 +1482,78 @@ where
                     session.statement_started(&p.sql, block_start(*txn_state));
                     listed_waiting = false;
                 }
+                let fresh = portals
+                    .portals
+                    .get(&portal)
+                    .filter(|p| p.result.is_none())
+                    .map(|p| p.sql.clone());
+                if let Some(sql) = fresh {
+                    let control = txn_control_kind(&sql);
+                    if pipeline_implicit {
+                        match control {
+                            // `BEGIN` makes the implicit transaction a transaction block that
+                            // keeps the statements already run in it.
+                            Some(TxnControl::Begin) => {
+                                let plain = matches!(
+                                    parse(&sql),
+                                    Ok(nusadb_sql::ast::Statement::BeginTransaction(b))
+                                        if b.is_default()
+                                );
+                                if plain {
+                                    pipeline_implicit = false;
+                                    conn.write_frame(&command_complete("BEGIN").encode()?)
+                                        .await?;
+                                    if let Some(p) = portals.portals.get_mut(&portal) {
+                                        p.result = Some(PortalResult {
+                                            columns: Vec::new(),
+                                            rows: VecDeque::new(),
+                                            tag: String::new(),
+                                            completed: true,
+                                            notices: Vec::new(),
+                                        });
+                                    }
+                                } else {
+                                    let msg = "transaction characteristics must be set before \
+                                               any statement; put BEGIN with options first in \
+                                               the pipeline";
+                                    fail_coded(&mut conn, &mut failed, msg, "25001").await?;
+                                    *txn_state = txn_state.aborted();
+                                }
+                                continue;
+                            },
+                            Some(
+                                TxnControl::Savepoint(_)
+                                | TxnControl::Release(_)
+                                | TxnControl::RollbackTo(_)
+                                | TxnControl::Prepare,
+                            ) => {
+                                let e = needs_block(control.as_ref());
+                                fail_coded(&mut conn, &mut failed, &e.to_string(), &e.code())
+                                    .await?;
+                                *txn_state = txn_state.aborted();
+                                continue;
+                            },
+                            // `COMMIT` and `ROLLBACK` end it, and run as they do in a block.
+                            Some(TxnControl::Commit | TxnControl::Rollback) => {
+                                pipeline_implicit = false;
+                            },
+                            None => {},
+                        }
+                    } else if control.is_none()
+                        && matches!(*txn_state, TxnState::Auto)
+                        && joins_pipeline_transaction(&sql)
+                        // A statement whose `Sync` follows it is the whole pipeline: it runs as a
+                        // statement on its own, which is the same all or nothing.
+                        && !conn.sync_is_next()
+                    {
+                        let mut batch = session_batch!();
+                        if !begin_implicit(&mut batch).await? {
+                            failed = true;
+                            continue;
+                        }
+                        pipeline_implicit = true;
+                    }
+                }
                 // A fresh fetch-all `Execute` (`max_rows == 0`) over a text-format portal
                 // streams its rows straight to the socket instead of
                 // materializing the whole result set in memory first — this closes the driver
@@ -1631,6 +1735,14 @@ where
                 settle_portals_after_stmt(&mut portals, control.as_ref(), ok, old_state, new_state);
             },
             FrontendMessage::Sync => {
+                // The pipeline's implicit transaction commits, or rolls back after an error, so
+                // the statements since the last `Sync` take effect together or not at all.
+                if pipeline_implicit {
+                    pipeline_implicit = false;
+                    let commit = !failed && matches!(*txn_state, TxnState::Active { .. });
+                    let mut batch = session_batch!();
+                    end_implicit(&mut batch, commit).await?;
+                }
                 failed = false;
                 end_implicit_portals(&mut portals, *txn_state);
                 conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
@@ -7594,6 +7706,66 @@ where
         end_implicit(batch, true).await?;
     }
     Ok(())
+}
+
+/// Whether an `Execute` of `sql` outside a transaction block opens the implicit transaction of the
+/// pipeline. Every statement does but transaction control, which the pipeline handles itself, and
+/// the statements that act outside any transaction or need a transaction block of their own: those
+/// run as a statement on their own while no implicit transaction is open, and as in a block once
+/// one is.
+fn joins_pipeline_transaction(sql: &str) -> bool {
+    use nusadb_sql::ast::{ReindexTarget, Statement};
+    let head = nusadb_sql::skip_leading_comments(sql);
+    let word: String = head
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !matches!(
+        word.as_str(),
+        "begin"
+            | "start"
+            | "commit"
+            | "end"
+            | "rollback"
+            | "abort"
+            | "savepoint"
+            | "release"
+            | "prepare"
+            | "create"
+            | "drop"
+            | "alter"
+            | "checkpoint"
+            | "reindex"
+            | "declare"
+            | "set"
+            | "vacuum"
+    ) {
+        return true;
+    }
+    let Ok(stmt) = parse(sql) else {
+        return true;
+    };
+    !matches!(
+        stmt,
+        Statement::BeginTransaction(_)
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::PrepareTransaction(_)
+            | Statement::CommitPrepared(_)
+            | Statement::RollbackPrepared(_)
+            | Statement::CreateDatabase(_)
+            | Statement::DropDatabase(_)
+            | Statement::AlterDatabase(_)
+            | Statement::Checkpoint
+            | Statement::Vacuum { .. }
+            | Statement::SetTransaction(_)
+            | Statement::SetConstraints(_)
+            | Statement::Reindex(ReindexTarget::Schema(_) | ReindexTarget::Database(_))
+    ) && !matches!(stmt, Statement::DeclareCursor(ref d) if !d.hold)
 }
 
 /// The `25P01` refusal of a savepoint statement or `PREPARE TRANSACTION` in the implicit
