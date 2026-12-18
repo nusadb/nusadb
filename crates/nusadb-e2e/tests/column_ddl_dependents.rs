@@ -553,7 +553,8 @@ fn column_changes_survive_restart_and_checkpoint() {
         );
         c.run(&format!("INSERT INTO tg VALUES ({})", 40_000 + round));
         c.run("INSERT INTO seqd (v) VALUES (2)");
-        assert_eq!(c.int("SELECT max(id) FROM seqd"), 2 + round);
+        // Each restart resumes the sequence after the block of 32 values its log reserved.
+        assert_eq!(c.int("SELECT max(id) FROM seqd"), 33 + 32 * round);
     };
     {
         let engine = BtreeEngine::open(&path).unwrap();
@@ -684,8 +685,9 @@ fn a_pending_sequence_drop_holds_the_name() {
         a.run("ROLLBACK");
         assert_eq!(b.int("SELECT nextval('rs')"), 2);
     } // crash: no shutdown.
+    // Recovery resumes the sequence after the block of 32 values its log reserved.
     let engine = BtreeEngine::open(&path).unwrap();
-    assert_eq!(Conn::new(&engine).int("SELECT nextval('rs')"), 3);
+    assert_eq!(Conn::new(&engine).int("SELECT nextval('rs')"), 33);
 }
 
 /// A vector index is recorded with its table's schema, so a column change on one of two

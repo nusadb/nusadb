@@ -215,9 +215,10 @@ fn a_crash_leaves_nothing_of_a_sessions_temporary_objects() {
             .unwrap()
             .is_none()
     );
-    // What is not temporary is untouched, and a second open has nothing to clear.
+    // What is not temporary is untouched (its sequence resumes after the block of 32 values its
+    // log reserved), and a second open has nothing to clear.
     assert_eq!(c.int("SELECT count(*) FROM keep"), 1);
-    assert_eq!(c.int("SELECT nextval('keep_id_seq')"), 2);
+    assert_eq!(c.int("SELECT nextval('keep_id_seq')"), 33);
     assert_eq!(
         nusadb_sql::purge_dead_temporary_schemas(&engine, &engine.sequence_names().unwrap())
             .unwrap(),
@@ -297,19 +298,20 @@ fn make_lookalikes(c: &mut Conn<'_>) {
     c.run("INSERT INTO app.\"nusadb_temp_3.x\" DEFAULT VALUES");
 }
 
-/// Every user object [`make_lookalikes`] made is there and works as before.
+/// Every user object [`make_lookalikes`] made is there and works as before. A sequence resumes
+/// after the block of 32 values its log reserved.
 fn check_lookalikes(c: &mut Conn<'_>) {
-    assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 3);
-    assert_eq!(c.int("SELECT nextval('app.nusadb_temp_6.s')"), 2);
+    assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 33);
+    assert_eq!(c.int("SELECT nextval('app.nusadb_temp_6.s')"), 33);
     c.run("INSERT INTO \"nusadb_temp_2.t\" DEFAULT VALUES");
     assert_eq!(
         c.int("SELECT sum(id * 10 + d) FROM \"nusadb_temp_2.t\""),
-        17 + 27
+        17 + 337
     );
     c.run("INSERT INTO app.\"nusadb_temp_3.x\" DEFAULT VALUES");
     assert_eq!(
         c.int("SELECT sum(id * 10 + v) FROM app.\"nusadb_temp_3.x\""),
-        14 + 24
+        14 + 334
     );
     assert_eq!(
         c.int(
@@ -351,7 +353,7 @@ fn objects_named_like_a_temporary_schema_survive_a_restart() {
         let engine = BtreeEngine::open(&path).unwrap();
         purge(&engine);
         let mut c = Conn::new(&engine);
-        assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 4);
+        assert_eq!(c.int("SELECT nextval('\"nusadb_temp_5.s\"')"), 65);
     }
 }
 
@@ -393,7 +395,8 @@ fn a_dead_sessions_entries_beside_a_default_schema_namesake_are_kept() {
         "{found:?}"
     );
     let mut c = Conn::new(&engine);
-    assert_eq!(c.int(&format!("SELECT nextval('\"{schema}.s\"')")), 2);
+    // The sequence resumes after the block of 32 values its log reserved.
+    assert_eq!(c.int(&format!("SELECT nextval('\"{schema}.s\"')")), 33);
     assert!(!left_in_catalogs(&mut c, &schema).is_empty());
     assert_ne!(
         nusadb_sql::session_temp_schema_name(&engine, temp_number(&schema)),
@@ -586,7 +589,8 @@ fn a_schema_named_under_a_dead_temporary_schema_keeps_its_entries() {
     c.run(&format!("INSERT INTO {q}.t (v) VALUES ('b')"));
     assert_eq!(
         c.int(&format!("SELECT sum(id * 10 + d) FROM {q}.t")),
-        17 + 27
+        // The new row's id comes after the block of 32 values the log reserved.
+        17 + 337
     );
     assert_eq!(c.int(&format!("SELECT count(*) FROM {q}.kid")), 1);
     // The partitioned table still has its partition: a key outside every bound has none.

@@ -263,8 +263,9 @@ async fn a_partition_keeps_its_defaults_and_types_across_a_restart() {
     }
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&path).expect("reopen"));
     let mut c = open(&engine).await;
-    // The partitions still fill the parent's defaults from the one sequence, resolve labels,
-    // compute the generated column, and enforce the domain and the length.
+    // The partitions still fill the parent's defaults from the one sequence (which resumes after
+    // the block of 32 values its log reserved), resolve labels, compute the generated column, and
+    // enforce the domain and the length.
     ok(&mut c, "INSERT INTO pc1 (id, d, m) VALUES (3, 1, 'happy')").await;
     ok(&mut c, "INSERT INTO pc (id, d) VALUES (4, 2)").await;
     fails(
@@ -278,8 +279,8 @@ async fn a_partition_keeps_its_defaults_and_types_across_a_restart() {
         [
             "1,1,7,1,ok,10",
             "2,2,7,2,sad,20",
-            "3,1,7,3,happy,30",
-            "4,2,7,4,ok,40"
+            "3,1,7,33,happy,30",
+            "4,2,7,34,ok,40"
         ]
     );
     ok(&mut c, "INSERT INTO pp_lo (d, p) VALUES (2, 1)").await;
@@ -287,6 +288,6 @@ async fn a_partition_keeps_its_defaults_and_types_across_a_restart() {
     fails(&mut c, "INSERT INTO pp (d, v) VALUES (3, 'abc')", "22001").await;
     assert_eq!(
         rows(&mut c, "SELECT id, d, p FROM pp ORDER BY id").await,
-        ["1,1,1", "2,2,1"]
+        ["1,1,1", "33,2,1"]
     );
 }

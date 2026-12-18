@@ -68,11 +68,11 @@ fn assert_altered_definition_survives_restart(checkpoint_before_close: bool) {
         id
     };
 
-    // After recovery the altered increment (10) and the counter (last handed out: 110) both persist,
-    // so the next advance is 120 — proving the `SeqAlter` definition change replayed, not just the
-    // `SeqSet` counter.
+    // After recovery the altered increment (10) persists and the counter resumes after the block
+    // of values `nextval` reserved from 100 on (32 steps of 10, up to 410), so the next advance is
+    // 420: the `SeqAlter` definition change replayed, not just the `SeqSet` counter.
     let engine = BtreeEngine::open(&wal).unwrap();
-    assert_eq!(engine.sequence_next(id).unwrap(), 120);
+    assert_eq!(engine.sequence_next(id).unwrap(), 420);
 }
 
 #[test]

@@ -1742,7 +1742,8 @@ mod tests {
 
     /// Dropping a sequence is transactional: a rollback (whole or to a savepoint) puts it back
     /// with its counter, a commit removes it, and recovery agrees with the live engine in every
-    /// case, including a crash before the dropping transaction ended.
+    /// case, including a crash before the dropping transaction ended. Recovery resumes each
+    /// sequence after the block of values its log reserved (1 to 32 here).
     #[test]
     fn sequence_drop_rolls_back_and_recovers() {
         let dir = tempfile::tempdir().unwrap();
@@ -1795,12 +1796,12 @@ mod tests {
         }
         let engine = BtreeEngine::open(&path).unwrap();
         let kept = engine.lookup_sequence("kept").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(kept).unwrap(), 4);
+        assert_eq!(engine.sequence_next(kept).unwrap(), 33);
         let partly = engine.lookup_sequence("partly").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(partly).unwrap(), 3);
+        assert_eq!(engine.sequence_next(partly).unwrap(), 33);
         assert_eq!(engine.lookup_sequence("gone").unwrap(), None);
         let crashed = engine.lookup_sequence("crashed").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(crashed).unwrap(), 3);
+        assert_eq!(engine.sequence_next(crashed).unwrap(), 33);
     }
 
     /// While one transaction's drop of a sequence may still roll back, another transaction
@@ -1866,13 +1867,14 @@ mod tests {
             let b = engine.begin(RC).unwrap();
             assert!(engine.create_sequence(b, &seq_def("rs")).is_err());
         }
+        // Recovery resumes each sequence after the block of values its log reserved (1 to 32).
         let engine = BtreeEngine::open(&path).unwrap();
         let rs = engine.lookup_sequence("rs").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(rs).unwrap(), 5);
+        assert_eq!(engine.sequence_next(rs).unwrap(), 33);
         let cs = engine.lookup_sequence("cs").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(cs).unwrap(), 2);
+        assert_eq!(engine.sequence_next(cs).unwrap(), 33);
         let xs = engine.lookup_sequence("xs").unwrap().unwrap();
-        assert_eq!(engine.sequence_next(xs).unwrap(), 2);
+        assert_eq!(engine.sequence_next(xs).unwrap(), 33);
     }
 
     /// Two transactions requesting the same uniqueness-key
@@ -4311,6 +4313,85 @@ mod tests {
         drop(engine);
         let engine = BtreeEngine::open(&path).unwrap();
         assert_eq!(engine.lookup_sequence("s").unwrap(), None);
+    }
+
+    /// `nextval` logs one record per block of values and hands the rest of the block out from
+    /// memory: after a crash the sequence resumes after the block, so it skips the block's unused
+    /// values and never repeats one, whether recovery reads the log alone or a checkpoint image
+    /// taken inside the block.
+    #[test]
+    fn sequence_values_are_reserved_in_logged_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.wal");
+        let reopen = |engine: BtreeEngine| {
+            drop(engine);
+            let engine = BtreeEngine::open(&path).unwrap();
+            let id = engine.lookup_sequence("s").unwrap().unwrap();
+            (engine, id)
+        };
+        let engine = BtreeEngine::open(&path).unwrap();
+        let txn = engine.begin(RC).unwrap();
+        let id = engine.create_sequence(txn, &seq_def("s")).unwrap();
+        engine.commit(txn).unwrap();
+        for want in 1..=5 {
+            assert_eq!(engine.sequence_next(id).unwrap(), want);
+        }
+        // The first block ran to 32: recovery resumes after it.
+        let (engine, id) = reopen(engine);
+        assert_eq!(engine.sequence_next(id).unwrap(), 33);
+        for want in 34..=40 {
+            assert_eq!(engine.sequence_next(id).unwrap(), want);
+        }
+        // A checkpoint inside a block keeps the block's end, not the last value handed out.
+        engine.checkpoint().unwrap();
+        assert_eq!(engine.sequence_next(id).unwrap(), 41);
+        let (engine, id) = reopen(engine);
+        assert_eq!(engine.sequence_next(id).unwrap(), 65);
+        // setval logs the value itself, and the next block starts after it.
+        engine.sequence_set(id, 100).unwrap();
+        let (engine, id) = reopen(engine);
+        assert_eq!(engine.sequence_next(id).unwrap(), 101);
+        // A new bound set by ALTER logs the counter with it, so the reserved block does not
+        // outlast the new definition.
+        let txn = engine.begin(RC).unwrap();
+        engine
+            .alter_sequence(
+                txn,
+                id,
+                &nusadb_core::engine::SequenceChange {
+                    max_value: Some(110),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine.commit(txn).unwrap();
+        let (engine, id) = reopen(engine);
+        assert_eq!(engine.sequence_next(id).unwrap(), 102);
+        for want in 103..=110 {
+            assert_eq!(engine.sequence_next(id).unwrap(), want);
+        }
+        assert!(engine.sequence_next(id).is_err(), "past MAXVALUE");
+    }
+
+    /// A cycling sequence logs every value: a block end logged before the wrap could not tell
+    /// recovery which round the values after it belong to.
+    #[test]
+    fn a_cycling_sequence_never_repeats_after_a_crash_past_the_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.wal");
+        let engine = BtreeEngine::open(&path).unwrap();
+        let txn = engine.begin(RC).unwrap();
+        let mut def = seq_def("c");
+        def.max_value = 10;
+        def.cycle = true;
+        let id = engine.create_sequence(txn, &def).unwrap();
+        engine.commit(txn).unwrap();
+        let handed: Vec<i64> = (0..12).map(|_| engine.sequence_next(id).unwrap()).collect();
+        assert_eq!(handed, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2]);
+        drop(engine);
+        let engine = BtreeEngine::open(&path).unwrap();
+        let id = engine.lookup_sequence("c").unwrap().unwrap();
+        assert_eq!(engine.sequence_next(id).unwrap(), 3);
     }
 
     /// The sequence OBJECT rolls back with its transaction (a rolled-back `CREATE TABLE ...

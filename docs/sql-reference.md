@@ -3827,6 +3827,17 @@ session's temporary sequence of that name, else the sequence of the first schema
 `search_path` that has one, in a statement and in a routine's body alike; `'app.seq'` names the
 sequence of schema `app`. See [Access control](#access-control) for the privileges each needs.
 
+A sequence does not roll back: a value `nextval` hands out stays used whether or not its
+transaction commits. It is also never handed out twice, across a crash too. To keep that cheap,
+`nextval` records a block of 32 values on disk at a time and hands out the rest of the block from
+memory, so an identity or serial column filled by a large `INSERT` or `COPY` writes one record per
+32 rows rather than one per row. When the server starts again, after a clean stop or a crash, the
+sequence goes on after the block it had recorded: up to 31 numbers are skipped, as a rolled-back
+transaction skips the ones it took. For the same reason a sequence close to its `MAXVALUE` (or
+`MINVALUE`) when the server restarts can run out up to 31 values early.
+A sequence declared `CYCLE` records every value instead, since a block cannot tell which round of
+the cycle it was recorded in. `setval` and `ALTER SEQUENCE` record their value at once.
+
 ### Aggregates
 
 `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `group_concat`, `array_agg`, `json_agg`,

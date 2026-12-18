@@ -805,6 +805,29 @@ struct RetiredPages {
 struct SequenceState {
     def: SequenceDef,
     current: Option<i64>,
+    /// The value the latest logged counter record of the sequence holds, when it is ahead of
+    /// `current`: `nextval` hands out the values up to it from memory, and recovery resumes after
+    /// it. `None` when the logged record holds `current` itself.
+    reserved: Option<i64>,
+}
+
+/// How many values one logged counter record covers: `nextval` logs (and syncs) once for this
+/// many values, and a crash skips at most this many minus one.
+const SEQUENCE_RESERVE: i64 = 32;
+
+/// The last value of the block `nextval` reserves from `next` on: `SEQUENCE_RESERVE` steps of the
+/// increment, not past the bound the sequence runs to. A cycling sequence reserves nothing: once
+/// it wraps around, a logged block end could not tell recovery which round it belongs to.
+fn reserve_end(def: &SequenceDef, next: i64) -> i64 {
+    if def.cycle {
+        return next;
+    }
+    let span = def.increment.saturating_mul(SEQUENCE_RESERVE - 1);
+    if def.increment >= 0 {
+        next.saturating_add(span).min(def.max_value).max(next)
+    } else {
+        next.saturating_add(span).max(def.min_value).min(next)
+    }
 }
 
 /// Advance `seq` one step — `start` first, then `current + increment`, wrapping to the opposite
@@ -3559,6 +3582,7 @@ impl BtreeEngine {
                     SequenceState {
                         def: def.clone(),
                         current: None,
+                        reserved: None,
                     },
                 );
                 seqs.next_sequence_id = seqs.next_sequence_id.max(*id + 1);
@@ -4045,7 +4069,7 @@ impl BtreeEngine {
                         id: *id,
                         def: state.def.clone(),
                     }];
-                    if let Some(value) = state.current {
+                    if let Some(value) = state.reserved.or(state.current) {
                         ops.push(LoggedOp::SeqSet { id: *id, value });
                     }
                     ops
@@ -5806,7 +5830,8 @@ impl BtreeEngine {
                 id: *id,
                 def: seq.def.clone(),
             })?;
-            if let Some(value) = seq.current {
+            // The image resumes the sequence after what its log reserved, as recovery would.
+            if let Some(value) = seq.reserved.or(seq.current) {
                 emit(LoggedOp::SeqSet { id: *id, value })?;
             }
         }
@@ -9755,6 +9780,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 SequenceState {
                     def: def.clone(),
                     current: None,
+                    reserved: None,
                 },
             );
             // Logged at once (non-transactional create), under the sequence latch so the log
@@ -9849,14 +9875,27 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             .ok_or_else(|| sequence_not_found(id))?;
         let prior = seq.current;
         let next = advance_sequence(seq)?;
-        // Fsync the advance under the sequence latch (concurrent nextvals serialize, the logged
-        // value is monotonic — and the group coordinator still shares the fsync with concurrent
-        // commits) BEFORE returning the value — a crash after the return can then never hand
-        // the same number out twice. Memory rolls back if the append fails.
+        let up = seq.def.increment >= 0;
+        // A value inside the block the log already holds is handed out from memory. A step that
+        // wraps around (a cycling sequence) starts a new block.
+        let wrapped = prior.is_some_and(|p| if up { next <= p } else { next >= p });
+        let covered = !wrapped
+            && seq
+                .reserved
+                .is_some_and(|end| if up { next <= end } else { next >= end });
+        if covered {
+            return Ok(next);
+        }
+        let end = reserve_end(&seq.def, next);
+        // Fsync the block's end under the sequence latch (concurrent nextvals serialize, the
+        // logged value is monotonic, and the group coordinator still shares the fsync with
+        // concurrent commits) BEFORE returning the value: recovery resumes after the block, so a
+        // crash after the return can never hand the same number out twice, and skips at most the
+        // block's unused values. Memory rolls back if the append fails.
         if let Err(e) = self.log_durable(
             &LoggedOp::SeqSet {
                 id: id.0,
-                value: next,
+                value: end,
             }
             .to_record(),
         ) {
@@ -9864,6 +9903,9 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 seq.current = prior;
             }
             return Err(e);
+        }
+        if let Some(seq) = seqs.sequences.get_mut(&id.0) {
+            seq.reserved = (end != next).then_some(end);
         }
         Ok(next)
     }
@@ -9885,11 +9927,13 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             .sequences
             .get_mut(&id.0)
             .ok_or_else(|| sequence_not_found(id))?;
-        let prior = seq.current;
+        let (prior, prior_reserved) = (seq.current, seq.reserved);
         seq.current = Some(value);
+        seq.reserved = None;
         if let Err(e) = self.log_durable(&LoggedOp::SeqSet { id: id.0, value }.to_record()) {
             if let Some(seq) = seqs.sequences.get_mut(&id.0) {
                 seq.current = prior;
+                seq.reserved = prior_reserved;
             }
             return Err(e);
         }
@@ -9909,6 +9953,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             .ok_or_else(|| sequence_not_found(id))?;
         let prior_def = seq.def.clone();
         let prior_current = seq.current;
+        let prior_reserved = seq.reserved;
 
         // Build the new definition from the requested changes, then validate the result as a whole.
         let mut def = prior_def.clone();
@@ -9966,12 +10011,23 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         if let Some(cur) = new_current {
             seq.current = Some(cur);
         }
+        // A logged record replaces the reserved block: it holds the counter itself. A new
+        // definition logs the counter with it, so a lower bound or another increment does not
+        // resume from a block reserved under the old one.
+        let logged_current = if def_changed {
+            new_current.or(prior_current)
+        } else {
+            new_current
+        };
+        if def_changed || new_current.is_some() {
+            seq.reserved = None;
+        }
         let record = if def_changed {
             Some(
                 LoggedOp::SeqAlter {
                     id: id.0,
                     def,
-                    current: new_current,
+                    current: logged_current,
                 }
                 .to_record(),
             )
@@ -9990,6 +10046,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             if let Some(seq) = seqs.sequences.get_mut(&id.0) {
                 seq.def = prior_def;
                 seq.current = prior_current;
+                seq.reserved = prior_reserved;
             }
             return Err(e);
         }
