@@ -2883,6 +2883,17 @@ EXECUTE by_country('SG');
 DEALLOCATE by_country;       -- or DEALLOCATE ALL
 ```
 
+A `$n` may stand wherever a value may: in `VALUES`, in the `SELECT` of an `INSERT ... SELECT`,
+in the `SET` and `WHERE` of an `ON CONFLICT ... DO UPDATE`, and in `RETURNING`, as well as in the
+clauses of `SELECT`, `UPDATE` and `DELETE`:
+
+```sql
+PREPARE upsert (INT, TEXT) AS
+  INSERT INTO accounts (id, name) VALUES ($1, $2)
+  ON CONFLICT (id) DO UPDATE SET name = $2;
+EXECUTE upsert(1, 'renamed');
+```
+
 A prepared statement lives for the connection and survives transaction ends. Only a runnable
 query may be prepared (`SELECT`, set operation, `INSERT`, `UPDATE`, `DELETE`). A quoted literal an
 `INSERT` or `UPDATE` assigns to a column is read as the column's type when `PREPARE` prepares

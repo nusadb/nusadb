@@ -801,6 +801,11 @@ fn slt_p2_upsert() {
 }
 
 #[test]
+fn slt_p2_upsert_parameters() {
+    run_slt("tests/slt/p2_dml/upsert_parameters.slt");
+}
+
+#[test]
 fn slt_p2_implicit_coercion() {
     run_slt("tests/slt/p2_dml/implicit_coercion.slt");
 }

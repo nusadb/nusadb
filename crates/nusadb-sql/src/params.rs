@@ -263,13 +263,33 @@ fn count_stmt_step(stmt: &ast::Statement, max: &mut usize) {
         ast::Statement::Select(select) => count_select(select, max),
         ast::Statement::SetOperation(set) => count_set_body(&set.body, max),
         ast::Statement::Insert(insert) => {
-            if let ast::InsertSource::Values(rows) = &insert.source {
-                for row in rows {
-                    // A `None` cell is an explicit `DEFAULT` — it carries no placeholder.
-                    for expr in row.iter().flatten() {
-                        count_expr(expr, max);
+            match &insert.source {
+                ast::InsertSource::Values(rows) => {
+                    for row in rows {
+                        // A `None` cell is an explicit `DEFAULT`: it carries no placeholder.
+                        for expr in row.iter().flatten() {
+                            count_expr(expr, max);
+                        }
+                    }
+                },
+                ast::InsertSource::Select(select) => count_select(select, max),
+                ast::InsertSource::DefaultValues => {},
+            }
+            if let Some(ast::OnConflict {
+                action:
+                    ast::ConflictAction::DoUpdate {
+                        assignments,
+                        filter,
+                    },
+                ..
+            }) = &insert.on_conflict
+            {
+                for assignment in assignments {
+                    if let Some(value) = &assignment.value {
+                        count_expr(value, max);
                     }
                 }
+                count_opt(filter.as_ref(), max);
             }
             count_returning(&insert.returning, max);
         },
@@ -770,7 +790,24 @@ fn substitute_stmt_step(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Resu
                         }
                     }
                 },
-                ast::InsertSource::Select(_) | ast::InsertSource::DefaultValues => {},
+                ast::InsertSource::Select(select) => substitute_select(select, params)?,
+                ast::InsertSource::DefaultValues => {},
+            }
+            if let Some(ast::OnConflict {
+                action:
+                    ast::ConflictAction::DoUpdate {
+                        assignments,
+                        filter,
+                    },
+                ..
+            }) = &mut insert.on_conflict
+            {
+                for assignment in assignments {
+                    if let Some(value) = &mut assignment.value {
+                        substitute_expr(value, params)?;
+                    }
+                }
+                substitute_opt(filter.as_mut(), params)?;
             }
             substitute_returning(&mut insert.returning, params)
         },
@@ -1149,6 +1186,39 @@ mod tests {
         assert_eq!(count("INSERT INTO t VALUES ($1, $3)"), 3);
         // Placeholders nested in expressions are counted too.
         assert_eq!(count("UPDATE t SET v = $1 WHERE id = COALESCE($2, $3)"), 3);
+        // An upsert's DO UPDATE assignments and WHERE, and an INSERT's SELECT, count.
+        assert_eq!(
+            count("INSERT INTO t VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = $3"),
+            3
+        );
+        assert_eq!(
+            count("INSERT INTO t VALUES ($1) ON CONFLICT (id) DO UPDATE SET v = 1 WHERE t.v < $4"),
+            4
+        );
+        assert_eq!(
+            count("INSERT INTO t SELECT id + $1 FROM t WHERE id = $2"),
+            2
+        );
+    }
+
+    #[test]
+    fn binds_upsert_assignments_and_insert_select() {
+        let out = bound(
+            "INSERT INTO t VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = $2 WHERE t.v <> $3",
+            &[
+                Some(b"7".to_vec()),
+                Some(b"x".to_vec()),
+                Some(b"y".to_vec()),
+            ],
+        );
+        assert!(!out.contains("Parameter"), "{out}");
+        assert!(out.contains("Text(\"y\")"), "{out}");
+        let out = bound(
+            "INSERT INTO t SELECT id + $1 FROM t WHERE id = $2",
+            &[Some(b"20".to_vec()), Some(b"1".to_vec())],
+        );
+        assert!(!out.contains("Parameter"), "{out}");
+        assert!(out.contains("Int(20)"), "{out}");
     }
 
     /// Bind params into `sql`, then re-render via the analyzer-agnostic `Debug` to confirm the
