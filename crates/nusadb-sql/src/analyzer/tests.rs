@@ -2226,15 +2226,23 @@ fn simple_case_untyped_null_operand_type_checks_from_when_values() {
     }
     // The operand takes the first typed WHEN's type; a later WHEN of an incomparable type is still a
     // real TypeMismatch (the fix only supplies a type for the NULL, it does not relax comparability).
+    // A quoted WHEN value reads as the operand's type, as it does beside `=`.
     assert!(
         matches!(
             plan(
-                "SELECT CASE NULL WHEN 5 THEN 1 WHEN 'a' THEN 2 ELSE 3 END",
+                "SELECT CASE NULL WHEN 5 THEN 1 WHEN true THEN 2 ELSE 3 END",
                 &cat
             ),
             Err(Error::TypeMismatch { .. })
         ),
         "mixed-type WHEN values must still be rejected"
+    );
+    assert!(
+        plan(
+            "SELECT CASE NULL WHEN 5 THEN 1 WHEN '6' THEN 2 ELSE 3 END",
+            &cat
+        )
+        .is_ok()
     );
 }
 

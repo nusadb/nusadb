@@ -4545,6 +4545,14 @@ assigned to a column of another type is refused with `42804`, except that a vect
 as the vector it spells. A parameter bound as text is a
 literal here, as it is in `INSERT` and in a comparison.
 
+A quoted literal among the arguments of `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`, or among the
+results of a `CASE`, takes the type the other arguments decide: `COALESCE(age, '42')` is a `BIGINT`
+when `age` is one, and `CASE WHEN d IS NULL THEN '2026-01-01' ELSE d END` is a `DATE`. The values a
+simple `CASE x WHEN '1' THEN ...` compares with take the type of `x`. When every argument is a
+literal the result is `TEXT`. A literal that does not read as the type is refused as the value it
+is, as in a comparison. A `DEFAULT` set by `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` reads a
+quoted literal as the column's type, as one in `CREATE TABLE` or `ADD COLUMN` does.
+
 A value of another type written to a column (by `INSERT ... VALUES`, `INSERT ... SELECT`, `UPDATE`,
 `ON CONFLICT DO UPDATE` or `MERGE`) is converted when the pair has an assignment cast, and refused
 with `42804` otherwise:

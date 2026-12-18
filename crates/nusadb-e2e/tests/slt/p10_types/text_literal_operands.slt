@@ -1,0 +1,129 @@
+# A quoted literal takes the type of what it meets: a BYTEA or INTERVAL it is compared with, the
+# other arguments of COALESCE, CASE, NULLIF, GREATEST and LEAST, and the column a SET DEFAULT is for.
+
+statement ok
+CREATE TABLE c (b BYTEA, i INTERVAL)
+
+statement ok
+INSERT INTO c VALUES ('\x0102', '1 day'), ('\x03', '30 minutes')
+
+query I
+SELECT count(*) FROM c WHERE b = '\x0102'
+----
+1
+
+query I
+SELECT count(*) FROM c WHERE b IN ('\x03', '\x04')
+----
+1
+
+query I
+SELECT count(*) FROM c WHERE i > '1 hour'
+----
+1
+
+query I
+SELECT count(*) FROM c WHERE i BETWEEN '10 minutes' AND '2 days'
+----
+2
+
+statement error invalid Interval value
+SELECT count(*) FROM c WHERE i > 'soon'
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, age BIGINT)
+
+statement ok
+INSERT INTO u VALUES (1, NULL), (2, 5000000000), (42, 7)
+
+query I rowsort
+SELECT COALESCE(age, '42') FROM u
+----
+42
+5000000000
+7
+
+query I rowsort
+SELECT CASE WHEN age IS NULL THEN '42' ELSE age END FROM u
+----
+42
+5000000000
+7
+
+query I rowsort
+SELECT CASE id WHEN '1' THEN 'x' WHEN '2' THEN 'y' ELSE 'z' END FROM u
+----
+x
+y
+z
+
+query I rowsort
+SELECT nullif(id, '42') FROM u
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT greatest(id, '10') FROM u
+----
+10
+10
+42
+
+query I rowsort
+SELECT least(age, '6000000000') FROM u
+----
+5000000000
+6000000000
+7
+
+query T
+SELECT COALESCE(DATE '2026-03-04', '2026-01-01')
+----
+2026-03-04
+
+query I
+SELECT count(*) FROM c WHERE COALESCE(NULL, '2026-01-01', CURRENT_DATE) > DATE '2025-01-01'
+----
+2
+
+# The result keeps the other arguments' type: arithmetic on it is BIGINT arithmetic.
+query I rowsort
+SELECT COALESCE(age, '1') * 2 FROM u
+----
+10000000000
+14
+2
+
+# Only text literals stay text when nothing else decides.
+query T
+SELECT COALESCE(NULL, 'a', 'b')
+----
+a
+
+statement error
+SELECT COALESCE(age, 'old') FROM u
+
+statement error
+SELECT CASE WHEN id = 1 THEN 'x' ELSE id END FROM u
+
+statement ok
+CREATE TABLE d (n INT DEFAULT '7')
+
+statement ok
+ALTER TABLE d ADD COLUMN m INT DEFAULT '3'
+
+statement ok
+ALTER TABLE d ALTER COLUMN n SET DEFAULT '4'
+
+statement ok
+INSERT INTO d DEFAULT VALUES
+
+query II
+SELECT n, m FROM d
+----
+4 3
+
+statement error
+ALTER TABLE d ALTER COLUMN n SET DEFAULT 'four'

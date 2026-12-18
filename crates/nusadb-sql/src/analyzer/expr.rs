@@ -665,9 +665,12 @@ pub(super) fn analyze_coalesce(
     // Resolve the non-NULL arguments to a common result type first. A bare `NULL` literal carries no
     // type of its own, so it is deferred and typed from that result — this lets a leading `NULL`
     // infer from a later argument (e.g. `COALESCE(NULL, 7)`), which left-to-right typing cannot.
+    // A string literal is set aside the same way and read as the type the others decide, so
+    // `COALESCE(bigint_col, '42')` is BIGINT.
     let mut slots: Vec<Option<TypedExpr>> = Vec::with_capacity(args.len());
     let mut result_ty: Option<ColumnType> = None;
     let mut deferred: Vec<usize> = Vec::new();
+    let mut literals: Vec<usize> = Vec::new();
     for (i, arg) in args.iter().enumerate() {
         if matches!(arg, ast::Expr::Literal(ast::Value::Null)) {
             deferred.push(i);
@@ -675,12 +678,24 @@ pub(super) fn analyze_coalesce(
             continue;
         }
         let typed = analyze_expr_agg(arg, scope, catalog, result_ty, aggregates.as_deref_mut())?;
+        if is_text_literal(arg) {
+            literals.push(i);
+            slots.push(Some(typed));
+            continue;
+        }
         result_ty = Some(unify_result_ty(result_ty, typed.ty, "COALESCE")?);
         slots.push(Some(typed));
     }
     // Every argument NULL → an untyped NULL, which materializes as TEXT (the reference engine's unknown -> text), like
     // an all-NULL CASE — `COALESCE(NULL, NULL)` is NULL, not an "ambiguous type" error.
     let resolved = result_ty.unwrap_or(ColumnType::Text);
+    for i in literals {
+        if let Some(slot) = slots.get_mut(i)
+            && let Some(literal) = slot.take()
+        {
+            *slot = Some(resolve_text_literal(literal, resolved, "COALESCE")?);
+        }
+    }
     for i in deferred {
         if let Some(slot) = slots.get_mut(i) {
             *slot = Some(analyze_null(Some(resolved))?);
@@ -3137,6 +3152,7 @@ fn analyze_conditional_function(
     let mut slots: Vec<Option<TypedExpr>> = Vec::with_capacity(args.len());
     let mut result_ty: Option<ColumnType> = None;
     let mut deferred: Vec<usize> = Vec::new();
+    let mut literals: Vec<usize> = Vec::new();
     for (i, arg) in args.iter().enumerate() {
         if matches!(arg, ast::Expr::Literal(ast::Value::Null)) {
             deferred.push(i);
@@ -3144,10 +3160,23 @@ fn analyze_conditional_function(
             continue;
         }
         let typed = analyze_expr_agg(arg, scope, catalog, result_ty, aggregates.as_deref_mut())?;
+        // A string literal takes the type the other arguments decide, as in COALESCE.
+        if is_text_literal(arg) {
+            literals.push(i);
+            slots.push(Some(typed));
+            continue;
+        }
         result_ty = Some(unify_result_ty(result_ty, typed.ty, name)?);
         slots.push(Some(typed));
     }
     let resolved = result_ty.unwrap_or(ColumnType::Text);
+    for i in literals {
+        if let Some(slot) = slots.get_mut(i)
+            && let Some(literal) = slot.take()
+        {
+            *slot = Some(resolve_text_literal(literal, resolved, name)?);
+        }
+    }
     for i in deferred {
         if let Some(slot) = slots.get_mut(i) {
             *slot = Some(analyze_null(Some(resolved))?);
@@ -4909,6 +4938,8 @@ pub(super) fn analyze_case(
     // as TEXT — the reference engine's unknown -> text fallback.
     let mut typed_branches: Vec<TypedCaseBranch> = Vec::with_capacity(branches.len());
     let mut null_then_slots: Vec<usize> = Vec::new();
+    // A string-literal THEN or ELSE takes the type the other results decide.
+    let mut literal_then_slots: Vec<usize> = Vec::new();
     let mut result_ty: Option<ColumnType> = None;
 
     for branch in branches {
@@ -4920,6 +4951,8 @@ pub(super) fn analyze_case(
                 Some(op.ty),
                 aggregates.as_deref_mut(),
             )?;
+            // A string literal compared with the operand is read as its type, as in `=`.
+            let w = coerce_unknown_literal(w, op.ty);
             if !comparable(op.ty, w.ty) {
                 return Err(Error::TypeMismatch {
                     context: "CASE WHEN value".to_owned(),
@@ -4965,7 +4998,11 @@ pub(super) fn analyze_case(
                 result_ty,
                 aggregates.as_deref_mut(),
             )?;
-            result_ty = Some(unify_result_ty(result_ty, then_typed.ty, "CASE THEN")?);
+            if is_text_literal(&branch.then) {
+                literal_then_slots.push(typed_branches.len());
+            } else {
+                result_ty = Some(unify_result_ty(result_ty, then_typed.ty, "CASE THEN")?);
+            }
             typed_branches.push(TypedCaseBranch {
                 when: when_typed,
                 then: then_typed,
@@ -4982,7 +5019,9 @@ pub(super) fn analyze_case(
         },
         Some(expr) => {
             let d = analyze_expr_agg(expr, scope, catalog, result_ty, aggregates)?;
-            result_ty = Some(unify_result_ty(result_ty, d.ty, "CASE ELSE")?);
+            if !is_text_literal(expr) {
+                result_ty = Some(unify_result_ty(result_ty, d.ty, "CASE ELSE")?);
+            }
             Some(Box::new(d))
         },
         None => None,
@@ -4991,6 +5030,26 @@ pub(super) fn analyze_case(
     // Unify across every typed branch; with no typed branch at all (every result is NULL) the reference engine yields an
     // untyped NULL, materialized here as TEXT.
     let resolved_ty = result_ty.unwrap_or(ColumnType::Text);
+    for slot in literal_then_slots {
+        if let Some(branch) = typed_branches.get_mut(slot) {
+            let literal = std::mem::replace(
+                &mut branch.then,
+                TypedExpr {
+                    kind: TypedExprKind::Literal(ast::Value::Null),
+                    ty: resolved_ty,
+                },
+            );
+            branch.then = resolve_text_literal(literal, resolved_ty, "CASE THEN")?;
+        }
+    }
+    let default_typed = match (default_typed, default) {
+        (Some(d), Some(expr)) if is_text_literal(expr) => Some(Box::new(resolve_text_literal(
+            *d,
+            resolved_ty,
+            "CASE ELSE",
+        )?)),
+        (d, _) => d,
+    };
     let make_null = || TypedExpr {
         kind: TypedExprKind::Literal(ast::Value::Null),
         ty: resolved_ty,
@@ -5035,6 +5094,28 @@ pub(super) fn analyze_case(
         },
         ty: resolved_ty,
     })
+}
+
+/// Whether `expr` is a bare string literal, whose type the other arguments of a `CASE`,
+/// `COALESCE`, `NULLIF`, `GREATEST` or `LEAST` decide.
+const fn is_text_literal(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Literal(ast::Value::Text(_)))
+}
+
+/// Type a string literal that was set aside while the other arguments decided `resolved`: it is
+/// read as `resolved` where an unknown literal compared with that type is, and is otherwise a
+/// mismatch, as any other argument of another type is.
+fn resolve_text_literal(
+    literal: TypedExpr,
+    resolved: ColumnType,
+    context: &str,
+) -> Result<TypedExpr, Error> {
+    if resolved == ColumnType::Text {
+        return Ok(literal);
+    }
+    let coerced = coerce_unknown_literal(literal, resolved);
+    unify_result_ty(Some(resolved), coerced.ty, context)?;
+    Ok(coerced)
 }
 
 /// Pick the result type that unifies `seen` (already-decided) with `next`
@@ -5494,7 +5575,10 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
     // all accept an unknown literal, matching how the reference engine resolves it. A JSON / JSONB
     // anchor takes the literal as the document it spells, so `j = '{"a": 1}'` compares documents.
     let target = if is_temporal_or_uuid(anchor)
-        || matches!(anchor, ColumnType::Vector(_) | ColumnType::Array(_))
+        || matches!(
+            anchor,
+            ColumnType::Vector(_) | ColumnType::Array(_) | ColumnType::Bytes | ColumnType::Interval
+        )
         || anchor.physical() == ColumnType::Json
     {
         Some(anchor)

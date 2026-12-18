@@ -811,6 +811,11 @@ fn slt_p10_bigint_text_literals() {
 }
 
 #[test]
+fn slt_p10_text_literal_operands() {
+    run_slt("tests/slt/p10_types/text_literal_operands.slt");
+}
+
+#[test]
 fn slt_p2_upsert_parameters() {
     run_slt("tests/slt/p2_dml/upsert_parameters.slt");
 }

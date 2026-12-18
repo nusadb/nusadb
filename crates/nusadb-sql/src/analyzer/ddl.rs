@@ -1290,6 +1290,8 @@ pub(super) fn analyze_alter_table(
                 ast::ColumnChange::SetDefault { expr, sql } => {
                     let col = find_column(&table.columns, &column, &display)?.1;
                     let typed = analyze_expr(&expr, &[], catalog, Some(col.ty.physical()))?;
+                    // A string literal reads as the column's type, as in CREATE TABLE.
+                    let typed = super::expr::coerce_default_literal(typed, col.ty);
                     if crate::executor::ops::contains_subquery(&typed) {
                         return Err(Error::Unsupported(
                             "a column DEFAULT may not contain a subquery".to_owned(),
