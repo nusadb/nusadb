@@ -1702,13 +1702,19 @@ pub(super) fn declared_array_elements(
     table: &nusadb_core::TableSchema,
 ) -> Result<std::collections::HashMap<String, ColumnType>, Error> {
     let mut declared = std::collections::HashMap::new();
-    // A view (id 0) reports the types its query gives.
-    if table.id == nusadb_core::TableId(0)
-        || !table
-            .columns
-            .iter()
-            .any(|c| matches!(c.ty, ColumnType::Array(_)))
+    if !table
+        .columns
+        .iter()
+        .any(|c| matches!(c.ty, ColumnType::Array(_)))
     {
+        return Ok(declared);
+    }
+    // A view reports the types its query gives. Its schema carries no table id of its own, and an
+    // id is no test of that: the first table of a data directory an early release made has id 0.
+    let is_table = engine
+        .lookup_table_as_of_in(txn, &table.schema, &table.name)?
+        .is_some_and(|found| found.id == table.id);
+    if !is_table {
         return Ok(declared);
     }
     for constraint in engine.list_constraints_as_of(txn, table.id)? {

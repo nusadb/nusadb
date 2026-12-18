@@ -214,3 +214,47 @@ fn copy_loads_bigint_array_elements_past_32_bits() {
         other => panic!("expected rows, got {other:?}"),
     }
 }
+
+/// An integer array column of the first table of a data directory, as an early release left it
+/// with no element check, reports the 64-bit elements it holds: the table holds the first table id,
+/// and the id is no test of whether a relation is a table.
+#[test]
+fn the_first_table_reports_its_bigint_array_column() {
+    use nusadb_core::engine::{ArrayElem, ColumnDef, ColumnType, IsolationLevel, TableDef};
+    let engine = BtreeEngine::new();
+    let txn = engine.begin(IsolationLevel::default()).expect("begin");
+    let id = engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+                name: "first".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "ba".to_owned(),
+                    ty: ColumnType::Array(ArrayElem::Int),
+                    nullable: true,
+                }],
+            },
+        )
+        .expect("create");
+    engine.commit(txn).expect("commit");
+    assert_eq!(id.0, 0, "the first table of a fresh engine");
+    let mut session = Session::new(&engine);
+    for sql in [
+        "SELECT udt_name FROM information_schema.columns WHERE table_name = 'first'",
+        "SHOW COLUMNS FROM first",
+    ] {
+        let stmt = parse(sql).expect("parse");
+        let logical = analyze(stmt, &EngineCatalog(&engine)).expect("analyze");
+        match session.execute(plan(logical)).expect("execute") {
+            ExecutionResult::Rows { rows, .. } => {
+                let text = format!("{rows:?}");
+                assert!(
+                    text.contains("_int8") || text.contains("BIGINT[]"),
+                    "{sql}: {text}"
+                );
+            },
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+}

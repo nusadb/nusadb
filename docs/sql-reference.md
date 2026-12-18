@@ -331,7 +331,7 @@ is `{1.23}`. The length of a `VARCHAR(n)[]` element is not checked.
 
 `SHOW COLUMNS` and `information_schema.columns` report the element type an array column was
 declared with: `SMALLINT[]`, `INT[]` and `BIGINT[]` (`udt_name` `_int2`, `_int4`, `_int8`), and
-`NUMERIC(p,s)[]`. A `SMALLINT[]` or `INT[]` column created by a release before 0.1.0-beta.20 was
+`NUMERIC(p,s)[]`. A `SMALLINT[]` or `INT[]` column created by a release before 0.1.0-beta.17 was
 never held to its element width; it keeps 64-bit elements and reports itself as `BIGINT[]`.
 
 A string literal compared with an array takes the array's type, so `tags = '{a,b}'` compares two
