@@ -840,6 +840,10 @@ pub enum ScalarFunc {
     /// scalar `type` (`smallint`, `integer`, `numeric(p, s)`), else an out-of-range error (`22003`).
     /// The check behind an array column declared with a narrower element than the array keeps.
     ArrayFits,
+    /// `NUSADB_ARRAY_NARROW(arr, 'type')`: `arr` with every element brought to the scalar `type`
+    /// (`smallint`, `integer`, `numeric(p, s)`), or an out-of-range error (`22003`) for one that
+    /// does not fit. A cast to an array of such an element type reads as this.
+    ArrayNarrow,
     /// `L2_DISTANCE(a, b)` — Euclidean distance between two `VECTOR(n)`s, as `FLOAT`.
     L2Distance,
     /// `COSINE_DISTANCE(a, b)` — cosine distance `1 − cosθ` between two `VECTOR(n)`s, as `FLOAT`;
@@ -1287,6 +1291,7 @@ impl ScalarFunc {
             Self::ArrayPositions => "array_positions",
             Self::ArrayNdims => "array_ndims",
             Self::ArrayFits => "nusadb_array_fits",
+            Self::ArrayNarrow => "nusadb_array_narrow",
             Self::L2Distance => "l2_distance",
             Self::CosineDistance => "cosine_distance",
             Self::InnerProduct => "inner_product",

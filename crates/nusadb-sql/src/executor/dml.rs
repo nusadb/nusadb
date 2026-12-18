@@ -1690,6 +1690,48 @@ fn narrowed_array_column(
     narrowed_array_check(sql)
 }
 
+/// The element types the array columns of `table` were declared with, where the stored type does
+/// not say it, by column name: the narrower element a column's synthetic `nusadb_array_fits` check
+/// names, or `BIGINT` for an integer array without one, whose elements are 64-bit.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn declared_array_elements(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &nusadb_core::TableSchema,
+) -> Result<std::collections::HashMap<String, ColumnType>, Error> {
+    let mut declared = std::collections::HashMap::new();
+    // A view (id 0) reports the types its query gives.
+    if table.id == nusadb_core::TableId(0)
+        || !table
+            .columns
+            .iter()
+            .any(|c| matches!(c.ty, ColumnType::Array(_)))
+    {
+        return Ok(declared);
+    }
+    for constraint in engine.list_constraints_as_of(txn, table.id)? {
+        if let Ok(Some((column, ty))) = narrowed_array_column(&constraint) {
+            declared.insert(column, ty);
+        }
+    }
+    for col in &table.columns {
+        if col.ty == ColumnType::Array(nusadb_core::engine::ArrayElem::Int) {
+            declared
+                .entry(col.name.clone())
+                .or_insert(ColumnType::BigInt);
+        }
+    }
+    declared.retain(|name, _| {
+        table
+            .columns
+            .iter()
+            .any(|c| c.name == *name && matches!(c.ty, ColumnType::Array(_)))
+    });
+    Ok(declared)
+}
+
 /// The array column and declared element type the predicate of a synthetic
 /// `nusadb_array_fits("col", 'type')` check names, or `None` for any other predicate.
 pub(super) fn narrowed_array_check(sql: &str) -> Result<Option<(String, ColumnType)>, Error> {

@@ -710,6 +710,22 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
             // A cast target that is not a built-in type but a bare user-defined type name
             // (e.g. a composite type `x::addr`) defers to the analyzer via `CastNamed`; a genuinely
             // unknown type still surfaces the original "unsupported type" error.
+            // An array keeps 64-bit integers and unconstrained decimals, so a cast to an array of a
+            // narrower element (`SMALLINT[]`, `INTEGER[]`, `NUMERIC(p, s)[]`) brings each element to
+            // that type after the cast, refusing one out of its range.
+            if let Some(declared) = super::ddl::narrowed_array_element(&data_type)? {
+                return Ok(ast::Expr::ScalarFunction {
+                    func: ast::ScalarFunc::ArrayNarrow,
+                    args: vec![
+                        ast::Expr::Cast {
+                            expr: Box::new(convert_expr(*expr)?),
+                            target: convert_data_type(&data_type)?,
+                            try_cast,
+                        },
+                        ast::Expr::Literal(ast::Value::Text(declared)),
+                    ],
+                });
+            }
             match convert_data_type(&data_type) {
                 Ok(target) => Ok(ast::Expr::Cast {
                     expr: Box::new(convert_expr(*expr)?),
@@ -1587,6 +1603,7 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         "array_positions" => F::ArrayPositions,
         "array_ndims" => F::ArrayNdims,
         "nusadb_array_fits" => F::ArrayFits,
+        "nusadb_array_narrow" => F::ArrayNarrow,
         // Vector distance functions.
         "l2_distance" => F::L2Distance,
         "cosine_distance" => F::CosineDistance,

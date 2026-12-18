@@ -1,0 +1,133 @@
+# A quoted literal compared with or assigned to a BIGINT is read as 64 bits, and a BIGINT[] reads
+# the elements of its text form as 64 bits. Narrower integers still refuse what does not fit.
+
+statement ok
+CREATE TABLE b (id BIGINT PRIMARY KEY, w INT)
+
+statement ok
+INSERT INTO b VALUES (2147483648, 1)
+
+statement ok
+INSERT INTO b VALUES ('2147483649', 2)
+
+query I
+SELECT w FROM b WHERE id = '2147483648'
+----
+1
+
+query I
+SELECT count(*) FROM b WHERE id IN ('2147483648', '2147483649')
+----
+2
+
+query I
+SELECT count(*) FROM b WHERE id BETWEEN '2147483648' AND '9000000000'
+----
+2
+
+statement ok
+UPDATE b SET id = '3000000000' WHERE id = '2147483649'
+
+query II
+SELECT id, w FROM b ORDER BY id
+----
+2147483648 1
+3000000000 2
+
+statement ok
+DELETE FROM b WHERE id = '3000000000'
+
+statement error out of range for type bigint
+INSERT INTO b VALUES ('9223372036854775808', 3)
+
+statement ok
+CREATE TABLE s (n SMALLINT, i INT)
+
+statement error smallint out of range
+INSERT INTO s VALUES ('40000', 1)
+
+statement error integer out of range
+INSERT INTO s VALUES (1, '3000000000')
+
+statement error smallint out of range
+SELECT '40000'::SMALLINT
+
+statement ok
+CREATE TABLE a (v BIGINT[])
+
+statement ok
+INSERT INTO a VALUES ('{2147483648}')
+
+statement ok
+INSERT INTO a VALUES (ARRAY['9223372036854775807']::BIGINT[])
+
+query T
+SELECT CAST(v AS TEXT) FROM a ORDER BY v
+----
+{2147483648}
+{9223372036854775807}
+
+query T
+SELECT CAST('{2147483648,-2147483649}'::BIGINT[] AS TEXT)
+----
+{2147483648,-2147483649}
+
+# A cast to a narrower array still refuses an element out of its range.
+statement error integer out of range
+SELECT '{3000000000}'::INT[]
+
+statement error integer out of range
+SELECT ARRAY[3000000000]::INT[]
+
+statement error smallint out of range
+SELECT '{40000}'::SMALLINT[]
+
+query T
+SELECT CAST('{1.234,5}'::NUMERIC(5,2)[] AS TEXT)
+----
+{1.23,5.00}
+
+query B
+SELECT CAST(NULL AS INT[]) IS NULL
+----
+1
+
+# Each array column reports the element type it was declared with.
+statement ok
+CREATE TABLE a1 (a BIGINT[], i INT[], s SMALLINT[], n NUMERIC(5,2)[], t TEXT[])
+
+query TTB
+SHOW COLUMNS FROM a1
+----
+a BIGINT[] 1
+i INT[] 1
+s SMALLINT[] 1
+n NUMERIC(5,2)[] 1
+t TEXT[] 1
+
+query TT
+SELECT column_name, udt_name FROM information_schema.columns WHERE table_name = 'a1' ORDER BY column_name
+----
+a _int8
+i _int4
+n _numeric
+s _int2
+t _text
+
+statement error integer out of range
+INSERT INTO a1 (i) VALUES ('{3000000000}')
+
+statement error smallint out of range
+INSERT INTO a1 (s) VALUES ('{40000}')
+
+statement ok
+DROP TABLE a1
+
+statement ok
+DROP TABLE a
+
+statement ok
+DROP TABLE s
+
+statement ok
+DROP TABLE b

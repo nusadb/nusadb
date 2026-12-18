@@ -44,19 +44,28 @@ pub(super) fn run_show_tables(
 }
 
 /// `SHOW COLUMNS FROM t` — one row per column: `(column, type, nullable)`.
-pub(super) fn run_show_columns(schema: &TableSchema) -> ExecutionResult {
+pub(super) fn run_show_columns(
+    schema: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    let declared = super::dml::declared_array_elements(engine, txn, schema)?;
     let rows = schema
         .columns
         .iter()
         .map(|col| {
+            let ty = declared.get(&col.name).map_or_else(
+                || type_name(col.ty),
+                |elem| format!("{}[]", type_name(*elem)),
+            );
             vec![
                 ast::Value::Text(col.name.clone()),
-                ast::Value::Text(type_name(col.ty)),
+                ast::Value::Text(ty),
                 ast::Value::Bool(col.nullable),
             ]
         })
         .collect();
-    ExecutionResult::Rows {
+    Ok(ExecutionResult::Rows {
         columns: vec![
             "column".to_owned(),
             "type".to_owned(),
@@ -64,7 +73,7 @@ pub(super) fn run_show_columns(schema: &TableSchema) -> ExecutionResult {
         ],
         rows,
         command: RowsCommand::Select,
-    }
+    })
 }
 
 /// Render a [`ColumnType`] as its SQL type name (for `SHOW COLUMNS` and `information_schema`).

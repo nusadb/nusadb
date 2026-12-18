@@ -1564,26 +1564,32 @@ pub(super) fn analyze_scalar_function(
     }
     // NUSADB_ARRAY_FITS(arr, 'type'): an array of any element type and a literal naming a scalar
     // element type an array element can be narrowed to.
-    if func == F::ArrayFits {
+    if matches!(func, F::ArrayFits | F::ArrayNarrow) {
+        let name = func.name();
         let [arr_expr, ty_expr] = args else {
             return Err(Error::FunctionArgs(format!(
-                "nusadb_array_fits() expects 2 arguments, got {}",
+                "{name}() expects 2 arguments, got {}",
                 args.len()
             )));
         };
         let arr = analyze_expr_agg(arr_expr, scope, catalog, None, aggregates.as_deref_mut())?;
         if !matches!(arr.ty, ColumnType::Array(_)) && !is_null_literal(&arr) {
             return Err(Error::FunctionArgs(format!(
-                "nusadb_array_fits() expects an array argument, got {:?}",
+                "{name}() expects an array argument, got {:?}",
                 arr.ty
             )));
         }
         let ast::Expr::Literal(ast::Value::Text(ty_text)) = ty_expr else {
-            return Err(Error::FunctionArgs(
-                "nusadb_array_fits() expects a type name literal".to_owned(),
-            ));
+            return Err(Error::FunctionArgs(format!(
+                "{name}() expects a type name literal"
+            )));
         };
         crate::executor::row::narrowed_element_type(ty_text)?;
+        let ty = if func == F::ArrayNarrow {
+            arr.ty
+        } else {
+            ColumnType::Bool
+        };
         return Ok(TypedExpr {
             kind: TypedExprKind::ScalarFunction {
                 func,
@@ -1595,7 +1601,7 @@ pub(super) fn analyze_scalar_function(
                     },
                 ],
             },
-            ty: ColumnType::Bool,
+            ty,
         });
     }
     // ISFINITE(value) accepts a NUMERIC or temporal value of any of several types, so it is not
@@ -2196,6 +2202,7 @@ pub(super) fn analyze_scalar_function(
         | F::XmlConcat
         | F::ArrayNdims
         | F::ArrayFits
+        | F::ArrayNarrow
         | F::L2Distance
         | F::CosineDistance
         | F::InnerProduct
@@ -5495,7 +5502,8 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
         anchor.physical(),
         ColumnType::Int | ColumnType::Float | ColumnType::Bool | ColumnType::Numeric { .. }
     ) {
-        Some(anchor.physical())
+        // An integer keeps its declared width, so a `BIGINT` reads the literal as 64 bits.
+        Some(super::expr_type(anchor))
     } else {
         None
     };
@@ -5535,13 +5543,14 @@ pub(super) fn coerce_assigned_literal(
     let TypedExprKind::Literal(ast::Value::Text(text)) = &typed.kind else {
         return Ok(typed);
     };
-    let ty = column.physical();
     if !matches!(
-        ty,
+        column.physical(),
         ColumnType::Int | ColumnType::Float | ColumnType::Bool | ColumnType::Numeric { .. }
     ) {
         return Ok(typed);
     }
+    // An integer column reads the literal at its declared width: a `BIGINT` takes 64 bits.
+    let ty = super::expr_type(column);
     crate::executor::eval::cast_value(ast::Value::Text(text.clone()), ty)?;
     Ok(TypedExpr {
         kind: TypedExprKind::Cast(Box::new(typed), false),

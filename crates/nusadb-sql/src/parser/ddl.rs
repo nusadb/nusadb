@@ -578,6 +578,27 @@ pub(super) fn array_element_check(
     name: &str,
     data_type: &sql::DataType,
 ) -> Result<Option<ast::TableConstraint>, Error> {
+    let Some(declared) = narrowed_array_element(data_type)? else {
+        return Ok(None);
+    };
+    let predicate_sql = format!(
+        "nusadb_array_fits(\"{}\", '{declared}')",
+        name.replace('"', "\"\"")
+    );
+    let expr = super::parse_expression(&predicate_sql)?;
+    Ok(Some(ast::TableConstraint::Check {
+        // A reserved synthetic name so introspection can hide this type-bound check (it is still
+        // enforced); the column name keeps it unique within the table.
+        name: Some(format!("{}{name}", crate::SYNTHETIC_TYPE_CHECK_PREFIX)),
+        predicate_sql,
+        expr,
+    }))
+}
+
+/// The element type, as the text `nusadb_array_fits` takes, of an array type whose declared
+/// element is narrower than the element an array keeps (`smallint`, `integer`,
+/// `numeric(p, s)`), or `None` for any other type.
+pub(super) fn narrowed_array_element(data_type: &sql::DataType) -> Result<Option<String>, Error> {
     use sql::DataType as D;
     let D::Array(elem) = data_type else {
         return Ok(None);
@@ -607,18 +628,7 @@ pub(super) fn array_element_check(
         },
         _ => return Ok(None),
     };
-    let predicate_sql = format!(
-        "nusadb_array_fits(\"{}\", '{declared}')",
-        name.replace('"', "\"\"")
-    );
-    let expr = super::parse_expression(&predicate_sql)?;
-    Ok(Some(ast::TableConstraint::Check {
-        // A reserved synthetic name so introspection can hide this type-bound check (it is still
-        // enforced); the column name keeps it unique within the table.
-        name: Some(format!("{}{name}", crate::SYNTHETIC_TYPE_CHECK_PREFIX)),
-        predicate_sql,
-        expr,
-    }))
+    Ok(Some(declared))
 }
 
 /// Whether a column's declared type is `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` (and the `serialN` spelling

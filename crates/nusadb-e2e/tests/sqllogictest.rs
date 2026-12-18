@@ -801,6 +801,11 @@ fn slt_p2_upsert() {
 }
 
 #[test]
+fn slt_p10_bigint_text_literals() {
+    run_slt("tests/slt/p10_types/bigint_text_literals.slt");
+}
+
+#[test]
 fn slt_p2_upsert_parameters() {
     run_slt("tests/slt/p2_dml/upsert_parameters.slt");
 }

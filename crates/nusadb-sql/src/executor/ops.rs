@@ -4711,6 +4711,7 @@ fn info_schema_columns(
             txn,
         )?;
         let object = keys.table(schema_name, name);
+        let declared = super::dml::declared_array_elements(engine, txn, &schema)?;
         for (pos, col) in schema.columns.iter().enumerate() {
             if object
                 .is_some_and(|object| !super::info_access::sees_column(&book, object, &col.name))
@@ -4735,10 +4736,14 @@ fn info_schema_columns(
             } else {
                 None
             };
-            row.extend(super::info_columns::udt_columns(
-                col.ty,
-                enum_type.as_deref(),
-            ));
+            let mut udt = super::info_columns::udt_columns(col.ty, enum_type.as_deref());
+            if let Some(name) = declared
+                .get(&col.name)
+                .and_then(|elem| super::info_columns::array_udt_name(*elem))
+            {
+                udt[2] = ast::Value::Text(name.to_owned());
+            }
+            row.extend(udt);
             row.extend(super::info_columns::identity_columns(stored, engine, txn)?);
             rows.push(row);
         }

@@ -1997,6 +1997,12 @@ fn eval_scalar_function(
             super::row::fit_array_elements(&mut value, super::row::narrowed_element_type(ty)?)?;
             ast::Value::Bool(true)
         },
+        // NUSADB_ARRAY_NARROW(arr, 'type'): the array with its elements brought to the type.
+        (F::ArrayNarrow, [array @ ast::Value::Array(_), Text(ty)]) => {
+            let mut value = array.clone();
+            super::row::fit_array_elements(&mut value, super::row::narrowed_element_type(ty)?)?;
+            value
+        },
         // ARRAY_NDIMS(arr): the number of dimensions — 2 for `[[1,2],[3,4]]`, 1 for a flat array,
         // NULL for an empty array (which has no dimensions); a NULL array already returned NULL above.
         (F::ArrayNdims, [ast::Value::Array(items)]) => {
@@ -5433,7 +5439,7 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
             check_rectangular_array(&items)?;
             return Ok(ast::Value::Array(cast_array_tokens(
                 items,
-                elem.column_type(),
+                element_cast_type(elem),
             )?));
         },
         (other, _) => other,
@@ -5766,9 +5772,10 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
             Ok(ast::Value::Text(crate::display::array_text(items)))
         },
         // text `{...}` -> array: parse, then cast each element to the array's element type.
-        (ast::Value::Text(s), ColumnType::Array(elem)) => {
-            Ok(ast::Value::Array(parse_text_array(s, elem.column_type())?))
-        },
+        (ast::Value::Text(s), ColumnType::Array(elem)) => Ok(ast::Value::Array(parse_text_array(
+            s,
+            element_cast_type(elem),
+        )?)),
         // VECTOR: `'[..]'::VECTOR(n)` text→vector with a dimension check; identity;
         // vector→text renders the `[..]` form.
         (ast::Value::Vector(v), ColumnType::Vector(dim)) => {
@@ -5841,9 +5848,25 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
     if let ast::Value::Int(i) = result
         && int_value_bounds(declared).is_some_and(|(lo, hi)| i < lo || i > hi)
     {
+        if declared == ColumnType::SmallInt {
+            return Err(Error::Coded {
+                message: "smallint out of range".to_owned(),
+                sqlstate: "22003",
+            });
+        }
         return Err(Error::IntegerOutOfRange);
     }
     Ok(result)
+}
+
+/// The type an element of an array of `elem` is read as. An integer array keeps 64-bit elements,
+/// so its elements read as `BIGINT`; an array declared with a narrower element brings them to it
+/// separately ([`super::row::fit_array_elements`]).
+pub(super) const fn element_cast_type(elem: nusadb_core::engine::ArrayElem) -> ColumnType {
+    match elem {
+        nusadb_core::engine::ArrayElem::Int => ColumnType::BigInt,
+        other => other.column_type(),
+    }
 }
 
 /// Parse a `{...}` array text literal and cast each element to `elem_ty`. Shared

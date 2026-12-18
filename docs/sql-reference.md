@@ -322,8 +322,17 @@ Stored into a column, each element takes the column's declared element type, on 
 (`INSERT`, `COPY`, `UPDATE`, `MERGE`, upserts): in a `SMALLINT[]` or `INTEGER[]` column an element
 out of range is refused with `22003`, and in a `NUMERIC(p, s)[]` column each element is rounded to
 `s` places, `22003` when it then needs more than `p` digits. `ALTER COLUMN ... TYPE` to such a type
-checks the existing elements the same way. An array column created by an earlier release, and the
-length of a `VARCHAR(n)[]` element, are not checked.
+checks the existing elements the same way. The text form of an integer array reads each element
+as 64 bits, so `'{2147483648}'` goes into a `BIGINT[]` column (and what `COPY ... TO` writes for one
+loads back with `COPY ... FROM`), while the narrower columns refuse it as above. A cast does the
+same: `'{2147483648}'::BIGINT[]` and `ARRAY['2147483648']::BIGINT[]` are arrays of that value,
+`'{3000000000}'::INT[]` and `'{40000}'::SMALLINT[]` are `22003`, and `'{1.234}'::NUMERIC(5,2)[]`
+is `{1.23}`. The length of a `VARCHAR(n)[]` element is not checked.
+
+`SHOW COLUMNS` and `information_schema.columns` report the element type an array column was
+declared with: `SMALLINT[]`, `INT[]` and `BIGINT[]` (`udt_name` `_int2`, `_int4`, `_int8`), and
+`NUMERIC(p,s)[]`. A `SMALLINT[]` or `INT[]` column created by a release before 0.1.0-beta.20 was
+never held to its element width; it keeps 64-bit elements and reports itself as `BIGINT[]`.
 
 A string literal compared with an array takes the array's type, so `tags = '{a,b}'` compares two
 arrays. An array, like any value of a type written as a string (a range, `INET`, `XML`, a geometric
@@ -4495,7 +4504,10 @@ A quoted literal assigned to a column takes the column's type wherever a stateme
 trigger. So `UPDATE t SET id = '6'` stores the integer `6` in an integer column, as
 `INSERT INTO t (id) VALUES ('6')` does. A literal that does not read as the column's type is refused
 as the value it is: `22P02` for `'xyz'` or `'1.5'` into an integer column and `'maybe'` into a
-boolean one, `22003` for a number past what `BIGINT` or the column's `NUMERIC` precision holds. The
+boolean one, `22003` for a number past what the column's integer width or `NUMERIC` precision
+holds. An integer column reads the literal at its declared width, and so does a comparison with
+one: `'2147483648'` is a `BIGINT` value in `INSERT`, `UPDATE`, `WHERE id = '2147483648'`, `IN` and
+`BETWEEN`, while it is `22003` for an `INTEGER` column, as `'40000'` is for a `SMALLINT` one. The
 literal is read as the statement is analyzed, so a statement that would write no row is refused
 too, and so is one `PREPARE` prepares ([Prepared statements](#prepared-statements)).
 Only a literal is converted: an

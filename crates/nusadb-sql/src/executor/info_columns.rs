@@ -67,6 +67,17 @@ pub(super) const fn udt_name(ty: ColumnType) -> Option<&'static str> {
     })
 }
 
+/// The `udt_name` of an array whose elements were declared as `elem`, where it differs from the
+/// one its stored type gives: `_int2` and `_int8` for `SMALLINT[]` and `BIGINT[]`.
+pub(super) const fn array_udt_name(elem: ColumnType) -> Option<&'static str> {
+    match elem {
+        ColumnType::SmallInt => Some("_int2"),
+        ColumnType::Int => Some("_int4"),
+        ColumnType::BigInt => Some("_int8"),
+        _ => None,
+    }
+}
+
 /// `udt_catalog`, `udt_schema` and `udt_name` of a value of type `ty`, whose enum type (for an
 /// enum) is `enum_type`, a name that may carry its schema (`schema.name`). A built-in type lives
 /// in no schema of this engine, so its `udt_schema` is `NULL`.

@@ -176,3 +176,41 @@ fn copy_fits_array_elements_to_the_declared_type() {
         other => panic!("expected rows, got {other:?}"),
     }
 }
+
+/// What `COPY ... TO` writes for a `BIGINT[]` column loads back with `COPY ... FROM`: an element
+/// past 32 bits is kept, while a `SMALLINT[]` element past 16 bits still refuses the load.
+#[test]
+fn copy_loads_bigint_array_elements_past_32_bits() {
+    let engine = BtreeEngine::new();
+    let mut session = Session::new(&engine);
+    exec(
+        &mut session,
+        &engine,
+        "CREATE TABLE b (id INT, ba BIGINT[], sa SMALLINT[])",
+    );
+    let Statement::Copy(copy) = parse("COPY b FROM STDIN").expect("parse copy") else {
+        panic!("expected COPY");
+    };
+    let n = copy_from(
+        &engine,
+        &copy,
+        "1\t{2147483648,-9223372036854775808}\t{1}\n",
+    )
+    .expect("copy");
+    assert_eq!(n, 1);
+    let err = copy_from(&engine, &copy, "2\t{1}\t{40000}\n").expect_err("out of range");
+    assert_eq!(err.sqlstate(), "22003", "{err}");
+    let stmt = parse("SELECT CAST(ba AS TEXT) FROM b").expect("parse");
+    let logical = analyze(stmt, &EngineCatalog(&engine)).expect("analyze");
+    match session.execute(plan(logical)).expect("execute") {
+        ExecutionResult::Rows { rows, .. } => {
+            assert_eq!(
+                rows,
+                vec![vec![Value::Text(
+                    "{2147483648,-9223372036854775808}".to_owned()
+                )]]
+            );
+        },
+        other => panic!("expected rows, got {other:?}"),
+    }
+}

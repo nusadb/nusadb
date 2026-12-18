@@ -3688,9 +3688,11 @@ fn dispatch_plan(
             .map_err(Into::into),
         PhysicalPlan::LockTable { tables, mode } => run_lock_table(&tables, mode, engine, txn),
         PhysicalPlan::ShowTables => run_show_tables(engine, txn),
-        PhysicalPlan::ShowColumns(schema) => Ok(run_show_columns(
+        PhysicalPlan::ShowColumns(schema) => run_show_columns(
             &info_columns::with_view_column_types(schema, engine, txn),
-        )),
+            engine,
+            txn,
+        ),
         PhysicalPlan::Analyze(p) => run_analyze(p, engine, txn),
         PhysicalPlan::AnalyzeAll => analyze_every_user_table(engine, txn)
             .map(|tables| ExecutionResult::AnalyzedAll { tables }),

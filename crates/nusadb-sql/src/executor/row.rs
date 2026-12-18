@@ -676,9 +676,8 @@ fn encode_value(value: &ast::Value, ty: ColumnType, out: &mut Vec<u8>) -> Result
         },
         (ast::Value::Text(s), ColumnType::Array(elem)) => {
             // Parse `{a,b,c}` + coerce each token to the element type via the shared helper.
-            let elem_ty = elem.column_type();
-            let items = super::eval::parse_text_array(s, elem_ty)?;
-            encode_array(&items, elem_ty, out, 1)?;
+            let items = super::eval::parse_text_array(s, super::eval::element_cast_type(elem))?;
+            encode_array(&items, elem.column_type(), out, 1)?;
         },
         // VECTOR: `[count u32]` then each component as a little-endian f32. A `[..]` text
         // literal is parsed first. Both forms are checked against the column's declared dimension.

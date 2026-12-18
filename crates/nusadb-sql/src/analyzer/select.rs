@@ -5186,6 +5186,13 @@ fn projection_name_step(expr: &ast::Expr) -> String {
         ast::Expr::Column(name) | ast::Expr::FunctionCall { name, .. } => name.clone(),
         ast::Expr::QualifiedColumn { column, .. } => column.clone(),
         ast::Expr::Aggregate { func, .. } => func.name().to_owned(),
+        // A cast to a narrower array keeps the name of what it converts, as any cast does.
+        ast::Expr::ScalarFunction {
+            func: ast::ScalarFunc::ArrayNarrow,
+            args,
+        } => args
+            .first()
+            .map_or_else(|| "?column?".to_owned(), projection_name),
         ast::Expr::ScalarFunction { func, .. } => func.name().to_owned(),
         ast::Expr::Cast { expr, .. } => projection_name(expr),
         ast::Expr::Case { .. } => "case".to_owned(),
