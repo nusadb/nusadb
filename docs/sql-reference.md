@@ -4708,6 +4708,10 @@ message rather than half-implemented:
   ... CONCURRENTLY` or `... WITH NO DATA`;
 - a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
   parameter (`LIMIT 1 + 1`, `LIMIT (SELECT 2)`);
+- a column named with its schema outside `public` (`app.t.x`; write `t.x`, or the table's alias);
+- a foreign key that references columns covered only by a unique index (`CREATE UNIQUE INDEX`)
+  rather than by a `PRIMARY KEY` or `UNIQUE` constraint (`42601`; declare the columns `UNIQUE`, or
+  add the constraint with `ALTER TABLE ... ADD UNIQUE (columns)`);
 - renaming a schema, a sequence or an index (`ALTER SCHEMA ... RENAME TO`,
   `ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`), and renaming a view's columns
   (`ALTER VIEW ... RENAME COLUMN`).
