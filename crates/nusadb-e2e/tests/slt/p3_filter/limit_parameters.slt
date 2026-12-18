@@ -1,0 +1,86 @@
+# LIMIT, FETCH FIRST and OFFSET take their count from a parameter, bound like any other.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO t SELECT g FROM generate_series(1, 10) g
+
+statement ok
+PREPARE page (BIGINT, BIGINT) AS SELECT id FROM t ORDER BY id LIMIT $1 OFFSET $2
+
+query I
+EXECUTE page (3, 4)
+----
+5
+6
+7
+
+query I
+EXECUTE page (2, 0)
+----
+1
+2
+
+# NULL sets no limit, and skips no rows.
+query I
+EXECUTE page (NULL, 8)
+----
+9
+10
+
+query I
+EXECUTE page (1, NULL)
+----
+1
+
+statement error LIMIT must not be negative
+EXECUTE page (-1, 0)
+
+statement error OFFSET must not be negative
+EXECUTE page (1, -1)
+
+statement ok
+PREPARE fetch_first (INT) AS SELECT id FROM t ORDER BY id DESC FETCH FIRST $1 ROWS ONLY
+
+query I
+EXECUTE fetch_first (2)
+----
+10
+9
+
+statement ok
+PREPARE cast_limit (TEXT) AS SELECT id FROM t ORDER BY id LIMIT $1::INT
+
+query I
+EXECUTE cast_limit ('1')
+----
+1
+
+statement error invalid input syntax for type bigint
+EXECUTE cast_limit ('one')
+
+statement ok
+PREPARE set_limit (INT) AS SELECT id FROM t WHERE id < 3 UNION ALL SELECT id FROM t WHERE id > 8 ORDER BY id LIMIT $1
+
+query I
+EXECUTE set_limit (3)
+----
+1
+2
+9
+
+statement ok
+PREPARE sub_limit (INT) AS SELECT count(*) FROM (SELECT id FROM t ORDER BY id LIMIT $1) s
+
+query I
+EXECUTE sub_limit (4)
+----
+4
+
+# A parameter with no value is refused, and an expression is not taken yet.
+statement error was not bound
+SELECT id FROM t LIMIT $1
+
+statement error non-constant LIMIT
+SELECT id FROM t LIMIT 1 + 1

@@ -567,6 +567,8 @@ fn wrap_select(expr: ast::Expr) -> ast::Statement {
         order_by: Vec::new(),
         limit: None,
         limit_with_ties: false,
+        limit_param: None,
+        offset_param: None,
         offset: None,
         lock: None,
     })

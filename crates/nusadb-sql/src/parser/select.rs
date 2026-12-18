@@ -51,6 +51,8 @@ pub(super) fn convert_bare_select(mut select: sql::Select) -> Result<ast::Select
         limit: None,
         limit_with_ties: false, // populated by convert_select for FETCH ... WITH TIES
         offset: None,           // populated by convert_select for OFFSET n ROWS
+        limit_param: None,
+        offset_param: None,
         lock: None,
     })
 }
@@ -676,6 +678,8 @@ fn srf_derived_table(
         limit: None,
         limit_with_ties: false,
         offset: None,
+        limit_param: None,
+        offset_param: None,
         lock: None,
     };
     ast::TableRef {
@@ -805,18 +809,40 @@ pub(super) fn convert_order_by(
         .collect()
 }
 
-pub(super) fn convert_limit(limit: Option<sql::Expr>) -> Result<Option<u64>, Error> {
-    let Some(expr) = limit else {
-        return Ok(None);
+pub(super) fn convert_limit(limit: Option<sql::Expr>) -> Result<RowCount, Error> {
+    convert_row_count(limit, "LIMIT")
+}
+
+/// A `LIMIT` or `OFFSET` count: a number written in the statement, or the parameter whose bound
+/// value it is.
+pub(super) type RowCount = (Option<u64>, Option<usize>);
+
+/// Convert the count of a `LIMIT`, `FETCH FIRST` or `OFFSET` (`clause` names it in errors): a
+/// non-negative integer, or a parameter `$n` (also cast, as in `$1::int`), whose value is put in
+/// when it is bound.
+pub(super) fn convert_row_count(count: Option<sql::Expr>, clause: &str) -> Result<RowCount, Error> {
+    let Some(expr) = count else {
+        return Ok((None, None));
+    };
+    let expr = match expr {
+        sql::Expr::Cast { expr, .. } | sql::Expr::Nested(expr) => *expr,
+        other => other,
     };
     match expr {
         sql::Expr::Value(sql::ValueWithSpan {
             value: sql::Value::Number(n, _),
             ..
         }) => n.parse::<u64>().map_or_else(
-            |_| unsupported(&format!("LIMIT value `{n}`")),
-            |value| Ok(Some(value)),
+            |_| unsupported(&format!("{clause} value `{n}`")),
+            |value| Ok((Some(value), None)),
         ),
-        _ => unsupported("non-constant LIMIT"),
+        sql::Expr::Value(sql::ValueWithSpan {
+            value: sql::Value::Placeholder(p),
+            ..
+        }) => match super::expr::convert_placeholder(&p)? {
+            ast::Expr::Parameter(n) => Ok((None, Some(n))),
+            _ => unsupported(&format!("non-constant {clause}")),
+        },
+        _ => unsupported(&format!("non-constant {clause}")),
     }
 }

@@ -2088,6 +2088,11 @@ LIMIT  n OFFSET m           -- or: OFFSET m ROWS FETCH FIRST n ROWS ONLY
 FOR    UPDATE | SHARE [OF table] [NOWAIT | SKIP LOCKED]
 ```
 
+The counts of `LIMIT`, `FETCH FIRST` and `OFFSET` are integers written in the statement or
+parameters, as in `PREPARE page (BIGINT, BIGINT) AS SELECT ... LIMIT $1 OFFSET $2` or a driver's
+`LIMIT $1`. A parameter bound to `NULL` sets no limit (skips no rows), and a negative count is
+refused with `2201W` for `LIMIT` and `2201X` for `OFFSET`.
+
 ### Joins, subqueries, set operations
 
 ```sql
@@ -4694,6 +4699,8 @@ message rather than half-implemented:
 - `LANGUAGE` other than `SQL` for functions and procedures;
 - a type, domain or materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW
   ... CONCURRENTLY` or `... WITH NO DATA`;
+- a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
+  parameter (`LIMIT 1 + 1`, `LIMIT (SELECT 2)`);
 - renaming a schema, a sequence or an index (`ALTER SCHEMA ... RENAME TO`,
   `ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`), and renaming a view's columns
   (`ALTER VIEW ... RENAME COLUMN`).

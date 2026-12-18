@@ -821,6 +821,11 @@ fn slt_p2_upsert_parameters() {
 }
 
 #[test]
+fn slt_p3_limit_parameters() {
+    run_slt("tests/slt/p3_filter/limit_parameters.slt");
+}
+
+#[test]
 fn slt_p2_implicit_coercion() {
     run_slt("tests/slt/p2_dml/implicit_coercion.slt");
 }

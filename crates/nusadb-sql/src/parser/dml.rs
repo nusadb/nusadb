@@ -121,6 +121,8 @@ fn select_all_from(set_op: ast::SetOperation) -> ast::Select {
         limit: None,
         limit_with_ties: false,
         offset: None,
+        limit_param: None,
+        offset_param: None,
         lock: None,
     }
 }

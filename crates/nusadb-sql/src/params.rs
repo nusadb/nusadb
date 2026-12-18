@@ -261,7 +261,10 @@ fn count_stmt(stmt: &ast::Statement, max: &mut usize) {
 fn count_stmt_step(stmt: &ast::Statement, max: &mut usize) {
     match stmt {
         ast::Statement::Select(select) => count_select(select, max),
-        ast::Statement::SetOperation(set) => count_set_body(&set.body, max),
+        ast::Statement::SetOperation(set) => {
+            count_set_body(&set.body, max);
+            count_row_count(set.limit_param, max);
+        },
         ast::Statement::Insert(insert) => {
             match &insert.source {
                 ast::InsertSource::Values(rows) => {
@@ -385,6 +388,62 @@ fn count_select(select: &ast::Select, max: &mut usize) {
     for order in &select.order_by {
         count_expr(&order.expr, max);
     }
+    count_row_count(select.limit_param, max);
+    count_row_count(select.offset_param, max);
+}
+
+/// Count the parameter a `LIMIT $n` or `OFFSET $n` takes its count from.
+fn count_row_count(param: Option<usize>, max: &mut usize) {
+    if let Some(n) = param {
+        *max = (*max).max(n + 1);
+    }
+}
+
+/// Put the value bound to the parameter of a `LIMIT $n` or `OFFSET $n` (`clause`) in `count`: a
+/// non-negative integer, or `NULL`, which sets no limit (no rows skipped). A negative count is
+/// refused as it is written in the statement would be, and a value that is not an integer with
+/// `22P02`.
+fn bind_row_count(
+    count: &mut Option<u64>,
+    param: &mut Option<usize>,
+    params: &[ast::Expr],
+    clause: &str,
+) -> Result<(), Error> {
+    let Some(n) = *param else {
+        return Ok(());
+    };
+    let value = params
+        .get(n)
+        .ok_or_else(|| Error::UndefinedParameter(format!("parameter ${} was not bound", n + 1)))?;
+    let text = match value {
+        ast::Expr::Literal(ast::Value::Null) => None,
+        ast::Expr::Literal(ast::Value::Int(i)) => Some(i.to_string()),
+        ast::Expr::Literal(ast::Value::Text(s)) => Some(s.trim().to_owned()),
+        ast::Expr::Cast { expr, .. } => match &**expr {
+            ast::Expr::Literal(ast::Value::Text(s)) => Some(s.trim().to_owned()),
+            ast::Expr::Literal(ast::Value::Int(i)) => Some(i.to_string()),
+            _ => Some(String::new()),
+        },
+        _ => Some(String::new()),
+    };
+    *count = match text {
+        None => None,
+        Some(text) => {
+            let value = text.parse::<i64>().map_err(|_| Error::Coded {
+                message: format!(
+                    "invalid input syntax for type bigint: \"{text}\" (the {clause} count)"
+                ),
+                sqlstate: "22P02",
+            })?;
+            let value = u64::try_from(value).map_err(|_| Error::Coded {
+                message: format!("{clause} must not be negative"),
+                sqlstate: if clause == "OFFSET" { "2201X" } else { "2201W" },
+            })?;
+            Some(value)
+        },
+    };
+    *param = None;
+    Ok(())
 }
 
 fn count_table_ref(table: &ast::TableRef, max: &mut usize) {
@@ -779,7 +838,10 @@ fn substitute_stmt(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Result<()
 fn substitute_stmt_step(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Result<(), Error> {
     match stmt {
         ast::Statement::Select(select) => substitute_select(select, params),
-        ast::Statement::SetOperation(set) => substitute_set_body(&mut set.body, params),
+        ast::Statement::SetOperation(set) => {
+            substitute_set_body(&mut set.body, params)?;
+            bind_row_count(&mut set.limit, &mut set.limit_param, params, "LIMIT")
+        },
         ast::Statement::Insert(insert) => {
             match &mut insert.source {
                 ast::InsertSource::Values(rows) => {
@@ -907,7 +969,13 @@ fn substitute_select(select: &mut ast::Select, params: &[ast::Expr]) -> Result<(
     for order in &mut select.order_by {
         substitute_expr(&mut order.expr, params)?;
     }
-    Ok(())
+    bind_row_count(&mut select.limit, &mut select.limit_param, params, "LIMIT")?;
+    bind_row_count(
+        &mut select.offset,
+        &mut select.offset_param,
+        params,
+        "OFFSET",
+    )
 }
 
 fn substitute_table_ref(table: &mut ast::TableRef, params: &[ast::Expr]) -> Result<(), Error> {

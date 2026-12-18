@@ -41,7 +41,7 @@ pub(super) fn convert_query(query: sql::Query) -> Result<ast::Statement, Error> 
     let order_by = convert_order_by(query.order_by)?;
     // The envelope guard already rejected an OFFSET / `LIMIT ... BY` here, so only LIMIT remains.
     let (raw_limit, _, _) = split_limit_clause(query.limit_clause)?;
-    let limit = convert_limit(raw_limit)?;
+    let (limit, limit_param) = convert_limit(raw_limit)?;
     // A `WITH` in front of a set operation scopes over every branch; carry it on the envelope so the
     // analyzer resolves it once and makes the CTEs visible to each branch.
     Ok(ast::Statement::SetOperation(ast::SetOperation {
@@ -49,6 +49,7 @@ pub(super) fn convert_query(query: sql::Query) -> Result<ast::Statement, Error> 
         body,
         order_by,
         limit,
+        limit_param,
     }))
 }
 
@@ -60,7 +61,7 @@ fn convert_top_level_values(query: sql::Query) -> Result<ast::Statement, Error> 
     reject_query_envelope(&query, false)?;
     let order_by = convert_order_by(query.order_by)?;
     let (raw_limit, _, _) = split_limit_clause(query.limit_clause)?;
-    let limit = convert_limit(raw_limit)?;
+    let (limit, limit_param) = convert_limit(raw_limit)?;
     let sql::SetExpr::Values(values) = *query.body else {
         return unsupported("internal: expected a VALUES body");
     };
@@ -106,6 +107,8 @@ fn convert_top_level_values(query: sql::Query) -> Result<ast::Statement, Error> 
         limit,
         limit_with_ties: false,
         offset: None,
+        limit_param,
+        offset_param: None,
         lock: None,
     }))
 }
@@ -197,10 +200,11 @@ pub(super) fn convert_cte_body(
             let mut select = convert_bare_select(*s)?;
             select.with = convert_with(raw_with)?;
             select.order_by = convert_order_by(raw_order)?;
-            let (limit, with_ties) = convert_limit_and_fetch(raw_limit, raw_fetch)?;
+            let ((limit, limit_param), with_ties) = convert_limit_and_fetch(raw_limit, raw_fetch)?;
             select.limit = limit;
+            select.limit_param = limit_param;
             select.limit_with_ties = with_ties;
-            select.offset = convert_offset(raw_offset)?;
+            (select.offset, select.offset_param) = convert_offset(raw_offset)?;
             Ok(ast::CteBody::Query(Box::new(ast::SelectBody::Select(
                 Box::new(select),
             ))))
@@ -417,10 +421,12 @@ pub(super) fn convert_set_expr(body: sql::SetExpr) -> Result<ast::SelectBody, Er
                 (sql::SetExpr::Select(s), _) => {
                     let mut select = convert_bare_select(*s)?;
                     select.order_by = convert_order_by(raw_order)?;
-                    let (limit, with_ties) = convert_limit_and_fetch(raw_limit, raw_fetch)?;
+                    let ((limit, limit_param), with_ties) =
+                        convert_limit_and_fetch(raw_limit, raw_fetch)?;
                     select.limit = limit;
+                    select.limit_param = limit_param;
                     select.limit_with_ties = with_ties;
-                    select.offset = convert_offset(raw_offset)?;
+                    (select.offset, select.offset_param) = convert_offset(raw_offset)?;
                     Ok(ast::SelectBody::Select(Box::new(select)))
                 },
                 (body, false) => convert_set_expr(body),
@@ -455,10 +461,11 @@ pub(super) fn convert_select(mut query: sql::Query) -> Result<ast::Select, Error
     };
     let mut converted = convert_bare_select(select)?;
     converted.order_by = convert_order_by(query.order_by)?;
-    let (limit, with_ties) = convert_limit_and_fetch(raw_limit, raw_fetch)?;
+    let ((limit, limit_param), with_ties) = convert_limit_and_fetch(raw_limit, raw_fetch)?;
     converted.limit = limit;
+    converted.limit_param = limit_param;
     converted.limit_with_ties = with_ties;
-    converted.offset = convert_offset(raw_offset)?;
+    (converted.offset, converted.offset_param) = convert_offset(raw_offset)?;
     converted.lock = convert_locks(query.locks)?;
     Ok(converted)
 }
@@ -470,7 +477,7 @@ pub(super) fn convert_select(mut query: sql::Query) -> Result<ast::Select, Error
 fn convert_limit_and_fetch(
     limit: Option<sql::Expr>,
     fetch: Option<sql::Fetch>,
-) -> Result<(Option<u64>, bool), Error> {
+) -> Result<(RowCount, bool), Error> {
     if limit.is_some() && fetch.is_some() {
         return unsupported("cannot combine LIMIT and FETCH FIRST in one query");
     }
@@ -485,20 +492,8 @@ fn convert_limit_and_fetch(
 }
 
 /// Convert `OFFSET n [ROW[S]]` into a row offset. Only constant integer offsets are accepted.
-fn convert_offset(offset: Option<sql::Offset>) -> Result<Option<u64>, Error> {
-    let Some(offset) = offset else {
-        return Ok(None);
-    };
-    match offset.value {
-        sql::Expr::Value(sql::ValueWithSpan {
-            value: sql::Value::Number(n, _),
-            ..
-        }) => n.parse::<u64>().map_or_else(
-            |_| unsupported(&format!("OFFSET value `{n}`")),
-            |value| Ok(Some(value)),
-        ),
-        _ => unsupported("non-constant OFFSET"),
-    }
+fn convert_offset(offset: Option<sql::Offset>) -> Result<RowCount, Error> {
+    convert_row_count(offset.map(|o| o.value), "OFFSET")
 }
 
 /// Convert the `Query`-level `FOR UPDATE`/`FOR SHARE` lock clauses. At most one clause is

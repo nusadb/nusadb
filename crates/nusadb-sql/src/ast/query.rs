@@ -106,6 +106,11 @@ pub struct Select {
     /// `OFFSET n [ROW[S]]` — skip the first `n` rows before returning results.
     /// `None` when absent.
     pub offset: Option<u64>,
+    /// The parameter (`$n`, counted from 0) a `LIMIT $n` takes its row cap from, until the value
+    /// bound to it is put in `limit`.
+    pub limit_param: Option<usize>,
+    /// The parameter an `OFFSET $n` takes its row count from, until its value is put in `offset`.
+    pub offset_param: Option<usize>,
     /// `FOR UPDATE`/`FOR SHARE` row-lock clause; `None` when absent.
     pub lock: Option<RowLock>,
 }
@@ -155,6 +160,9 @@ pub struct SetOperation {
     pub order_by: Vec<OrderByItem>,
     /// `LIMIT` row cap on the combined result.
     pub limit: Option<u64>,
+    /// The parameter a `LIMIT $n` on the combined result takes its row cap from, until the value
+    /// bound to it is put in `limit`.
+    pub limit_param: Option<usize>,
 }
 
 /// A node in a set-operation tree: either a leaf `SELECT` or a binary set operator.

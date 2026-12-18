@@ -276,6 +276,7 @@ fn expand_inheritance(
                 body,
                 order_by: Vec::new(),
                 limit: None,
+                limit_param: None,
             },
             &via_parent,
         )
@@ -512,6 +513,8 @@ fn inheritance_branch(cols: &[String], table: &str) -> ast::Select {
         limit: None,
         limit_with_ties: false,
         offset: None,
+        limit_param: None,
+        offset_param: None,
         lock: None,
     }
 }
@@ -825,6 +828,8 @@ fn resolve_join_input(
             limit: None,
             limit_with_ties: false,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             lock: None,
         };
         let plan = analyze_select(select, catalog)?;
@@ -936,6 +941,8 @@ pub(super) fn resolve_aux_relation(
             limit: None,
             limit_with_ties: false,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             lock: None,
         };
         let plan = analyze_select(select, catalog)?;
@@ -1735,6 +1742,7 @@ pub(super) fn analyze_set_operation(
     so: ast::SetOperation,
     catalog: &dyn Catalog,
 ) -> Result<SetOpPlan, Error> {
+    unbound_row_count(so.limit_param)?;
     // A `WITH` on a set operation scopes over every branch. Resolve it (against any enclosing visible
     // CTEs) and make it the visible frame while the body is analyzed, so each branch's `FROM` resolves
     // the CTE. A recursive / data-modifying CTE has no place to carry its def on the set-operation
@@ -2106,6 +2114,8 @@ pub(super) fn view_result_schema(
         limit: None,
         limit_with_ties: false,
         offset: None,
+        limit_param: None,
+        offset_param: None,
         lock: None,
     };
     let plan = analyze_select(select, catalog).map_err(|e| match e {
@@ -2669,6 +2679,8 @@ fn analyze_select_scoped(
     // the tie trim runs on the sorted, pre-projection rows. It therefore requires an ORDER BY and is
     // not yet supported alongside DISTINCT / DISTINCT ON or a set-returning projection, which change
     // row identity above the sort. (`WITH TIES` without a row count is the same as fetching all rows.)
+    unbound_row_count(sel.limit_param)?;
+    unbound_row_count(sel.offset_param)?;
     let limit_with_ties = sel.limit_with_ties && sel.limit.is_some();
     if limit_with_ties {
         if order_by.is_empty() {
@@ -3059,6 +3071,7 @@ fn analyze_ctes(
                     body: set_op.clone(),
                     order_by: Vec::new(),
                     limit: None,
+                    limit_param: None,
                 };
                 analyze_set_op_table(so, catalog)
             },
@@ -5203,4 +5216,20 @@ fn projection_name_step(expr: &ast::Expr) -> String {
         ast::Expr::FieldAccess { field, .. } => field.clone(),
         _ => "?column?".to_owned(),
     }
+}
+
+/// A `LIMIT $n` or `OFFSET $n` whose parameter has no value yet: in a statement being described
+/// the parameter is a `BIGINT` and the clause caps nothing, and anywhere else it was never bound.
+fn unbound_row_count(param: Option<usize>) -> Result<(), Error> {
+    let Some(n) = param else {
+        return Ok(());
+    };
+    super::describe_mode::parameter_type(n, Some(ColumnType::BigInt))
+        .map(|_| ())
+        .ok_or_else(|| {
+            Error::UndefinedParameter(format!(
+                "parameter ${} was not bound (use a prepared statement with Bind)",
+                n + 1
+            ))
+        })
 }
