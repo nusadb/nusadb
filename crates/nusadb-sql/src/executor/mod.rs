@@ -54,7 +54,9 @@ pub use describe::{ColumnOrigin, plan_column_origins};
 pub use function::{ListedSignature, signature_display};
 pub use function::{role_schema, routine_key, routine_search_path};
 pub use procedure::lookup_procedure_def;
-pub use session_ctx::{canonicalize_bool_setting, check_settable_parameter};
+pub use session_ctx::{
+    canonicalize_bool_setting, check_settable_parameter, check_showable_parameter,
+};
 pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement_tz_offset_secs};
 
 /// Release every advisory lock held by a session, by its `session_token`.
@@ -2298,7 +2300,11 @@ impl<'engine> Session<'engine> {
             PhysicalPlan::SetVariable { name, value, local } => {
                 self.set_variable(name, value, local)
             },
-            PhysicalPlan::ShowVariable(name) => Ok(self.show_variable(&name)),
+            PhysicalPlan::ShowVariable(name) => {
+                let set = self.variables.contains_key(&name) && !crate::is_reserved_setting(&name);
+                session_ctx::check_showable_parameter(&name, set)?;
+                Ok(self.show_variable(&name))
+            },
             // A whole schema or database is rebuilt table by table, each in its own transaction.
             PhysicalPlan::Reindex(
                 target @ (ast::ReindexTarget::Database(_) | ast::ReindexTarget::Schema(_)),

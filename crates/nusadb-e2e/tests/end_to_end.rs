@@ -5153,15 +5153,24 @@ fn show_reports_builtin_defaults_for_well_known_gucs() {
         vec![vec![Value::Text("LATIN1".to_owned())]],
     );
 
-    // An unknown variable still reads back as the empty string.
-    assert_eq!(
-        rows(
-            session
-                .execute(build_plan(&engine, "SHOW nonexistent_setting"))
-                .unwrap()
-        ),
-        vec![vec![Value::Text(String::new())]],
-    );
+    // An unknown parameter is refused, as SET and RESET refuse it; so is an application's own
+    // parameter the session has not set.
+    for sql in [
+        "SHOW nonexistent_setting",
+        "SHOW serch_path",
+        "SHOW myapp.unset",
+    ] {
+        let err = session.execute(build_plan(&engine, sql)).unwrap_err();
+        assert_eq!(err.code(), "42704", "{sql}: {err}");
+    }
+    // A known one never set reads its default, a read-only one included.
+    for sql in [
+        "SHOW search_path",
+        "SHOW server_encoding",
+        "SHOW hnsw_ef_search",
+    ] {
+        assert!(session.execute(build_plan(&engine, sql)).is_ok(), "{sql}");
+    }
 }
 
 #[test]

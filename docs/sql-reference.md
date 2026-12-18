@@ -4414,8 +4414,9 @@ The server keeps some per-connection state in settings whose names start with a 
 They are not parameters: `SET` refuses such a name (`55P02`), `SHOW` reports it as unknown
 (`42704`), and `current_setting` returns `NULL` for it.
 
-An unrecognised parameter name is an error (`42704`) rather than a silent no-op, and a bad value
-for a known parameter is `22023`. `SET NAMES` is not accepted.
+An unrecognised parameter name is an error (`42704`) rather than a silent no-op, in `SET`, `RESET`
+and `SHOW` alike, and a bad value for a known parameter is `22023`. `SHOW` of an application's own
+dotted parameter that the session has not set is `42704` too. `SET NAMES` is not accepted.
 
 `SET LOCAL name = value` scopes the assignment to the current transaction: the value holds until
 `COMMIT` or `ROLLBACK`, then reverts (outside a transaction block it has no effect). A plain

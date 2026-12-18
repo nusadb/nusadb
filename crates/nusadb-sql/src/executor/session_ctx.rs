@@ -408,6 +408,30 @@ pub fn canonicalize_bool_setting(name: &str, value: &str) -> Result<&'static str
     })
 }
 
+/// Check that `SHOW name` names a configuration parameter.
+///
+/// That is one the session has set (an application's own `myapp.x` included), or one this engine
+/// knows, which may also be one a session cannot change (`server_version`).
+///
+/// # Errors
+/// [`Error::Coded`] `42704` for any other name, as `SET` and `RESET` give.
+pub fn check_showable_parameter(name: &str, set_in_session: bool) -> Result<(), Error> {
+    // An application's own parameter is known once the session has set it; a built-in one always.
+    let built_in = !name.contains('.')
+        && match check_settable_parameter(name) {
+            Ok(()) => true,
+            Err(Error::Coded { sqlstate, .. }) => sqlstate == "55P02",
+            Err(_) => false,
+        };
+    if set_in_session || built_in {
+        return Ok(());
+    }
+    Err(Error::Coded {
+        message: format!("unrecognized configuration parameter \"{name}\""),
+        sqlstate: "42704", // undefined_object
+    })
+}
+
 /// Check that `name` is a configuration parameter a session may `SET`.
 ///
 /// A parameter this engine does not read cannot be honoured, so accepting one would store a value
