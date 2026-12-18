@@ -799,25 +799,28 @@ impl NamedBy {
 
     /// The entries of a refusal, the first [`LISTED_DEPENDENTS`] of them, then how many more, and
     /// the advice on clearing what they name.
-    fn listed(self) -> (String, &'static str) {
+    fn listed(self) -> (String, String) {
         let privileges = !(self.privileges.is_empty() && self.column_privileges.is_empty());
         let policies = !self.policies.is_empty();
-        let advice = match (!self.owned.is_empty(), privileges, policies) {
-            (false, true, false) => "revoke these privileges first",
-            (false, false, true) => {
-                "take the role out of these policies with ALTER POLICY ... TO first"
-            },
-            (false, true, true) => {
-                "revoke these privileges and take the role out of these policies with ALTER \
-                 POLICY ... TO first"
-            },
-            (true, false, false) => {
-                "give these objects to another role with ALTER ... OWNER TO first"
-            },
-            _ => {
-                "give these objects to another role with ALTER ... OWNER TO, revoke these \
-                 privileges and take the name out of these policies with ALTER POLICY ... TO first"
-            },
+        // The advice names only the kinds of rows there are.
+        let steps: Vec<&str> = [
+            (
+                !self.owned.is_empty(),
+                "give these objects to another role with ALTER ... OWNER TO",
+            ),
+            (privileges, "revoke these privileges"),
+            (
+                policies,
+                "take the role out of these policies with ALTER POLICY ... TO",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(present, step)| present.then_some(step))
+        .collect();
+        let advice = match steps.as_slice() {
+            [] => String::new(),
+            [only] => format!("{only} first"),
+            [first @ .., last] => format!("{} and {last} first", first.join(", ")),
         };
         let dependents: Vec<String> = self
             .owned
@@ -1119,4 +1122,45 @@ pub(super) fn run_set_role(
         )));
     }
     Ok(ExecutionResult::RoleSet(Some(role.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NamedBy;
+
+    fn named(owned: &[&str], privileges: &[&str], policies: &[&str]) -> NamedBy {
+        let set = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect();
+        NamedBy {
+            owned: set(owned),
+            privileges: set(privileges),
+            column_privileges: set(&[]),
+            policies: set(policies),
+            gone: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_advice_names_only_the_kinds_of_rows_listed() {
+        let advice = |n: NamedBy| n.listed().1;
+        assert_eq!(
+            advice(named(&["t"], &["u"], &[])),
+            "give these objects to another role with ALTER ... OWNER TO and revoke these \
+             privileges first"
+        );
+        assert_eq!(
+            advice(named(&["t"], &[], &["p"])),
+            "give these objects to another role with ALTER ... OWNER TO and take the role out of \
+             these policies with ALTER POLICY ... TO first"
+        );
+        assert_eq!(
+            advice(named(&[], &["u"], &[])),
+            "revoke these privileges first"
+        );
+        assert_eq!(
+            advice(named(&["t"], &["u"], &["p"])),
+            "give these objects to another role with ALTER ... OWNER TO, revoke these privileges \
+             and take the role out of these policies with ALTER POLICY ... TO first"
+        );
+        assert!(!advice(named(&["t"], &["u"], &[])).contains("polic"));
+    }
 }
