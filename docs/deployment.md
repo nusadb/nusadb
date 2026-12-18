@@ -1085,7 +1085,7 @@ directory records which one:
 | File | Holds |
 | --- | --- |
 | `global/format` | the cluster format: the `global/` and `base/<db>/` layout and the database catalog |
-| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database) |
+| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database; 4, or 5 when encrypted, once index names repeat across schemas) |
 | `<archive>/<db>/format` | the data format of a `--wal-archive-dir` archive |
 
 Each file also names the release that last wrote it, for example:
@@ -1123,6 +1123,10 @@ Format 3 is format 2 with every file of the database encrypted (see
 a database is encrypted only when it is created, so an unencrypted database stays in format 2 and a
 release that reads format 2 keeps opening it. A release that reads only format 2 refuses an
 encrypted database by its format number, with nothing changed.
+
+Formats 4 and 5 are formats 2 and 3 in a database where two schemas have held indexes of one name
+(see **Index names per schema** below). Nothing in the files changes; the number keeps a
+release that reads one list of index names per database from opening it.
 
 **When the format changes.** A release that changes how anything on disk is written, in a way an
 older release cannot read, raises the format number, and its release notes say so. Patch releases
@@ -1429,12 +1433,16 @@ remove a key two rows hold; a directory repaired that way still opens with 0.1.0
 
 **Index names per schema.** An index now takes its name in the schema of its table, so two schemas
 may each hold an index of one name; earlier releases kept one list of index names for the whole
-database and refused the second. Nothing on disk changes: a data directory of an earlier release
-opens unchanged, and one this release wrote opens with the release before it. Opened with an earlier
-release, though, a directory holding indexes of one name in two schemas is read with one list of
-names again, and statements there that look an index up by that name may reach the index of the
-other schema. Before going back to an earlier release, list such names and drop one index of each,
-as `nusadb-root` in each database:
+database and refused the second. A data directory of an earlier release opens unchanged, and one
+this release wrote opens with the release before it as long as no index name repeats across
+schemas. The first time an index takes a name another schema's index holds (`CREATE INDEX ix ON
+app.t` beside `public.ix`, or two tables of one name in two schemas each given an index of the
+default name), the database's data format goes from 2 to 4 (from 3 to 5 when it is encrypted),
+before the index is made. An earlier release reads one list of index names and would reach a table
+through the other schema's index, so it refuses a database in format 4 or 5 by its number, with
+nothing changed. The format stays raised after the indexes are dropped. To keep the option of going
+back, back up the data directory first, or keep index names apart across schemas; this query, run
+as `nusadb-root` in each database, lists names that repeat:
 
 ```sql
 SELECT name, count(*) FROM nusadb_indexes GROUP BY name HAVING count(*) > 1;

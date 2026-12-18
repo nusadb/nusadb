@@ -27,7 +27,7 @@ use nusadb_core::{Error, Result};
 use crate::crypt::{io_at, io_from_to};
 
 /// The newest data format this release reads and writes.
-pub const FORMAT_VERSION: u32 = ENCRYPTED_FORMAT_VERSION;
+pub const FORMAT_VERSION: u32 = ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION;
 
 /// The data format of an unencrypted directory.
 ///
@@ -44,6 +44,47 @@ pub const PLAIN_FORMAT_VERSION: u32 = 2;
 /// encrypted directory is out of its reach, and it refuses it by number instead of misreading it.
 /// A directory is encrypted only when it is created, so no directory is ever upgraded from 2 to 3.
 pub const ENCRYPTED_FORMAT_VERSION: u32 = 3;
+
+/// The data format of an unencrypted directory in which two schemas have held indexes of one name.
+///
+/// Format 4 is format 2 whose index names may repeat across schemas: an index takes its name in
+/// the schema of its table. Nothing in the files changes, but a release that reads format 2 keeps
+/// one index of each name and would read and write a table through another schema's index of the
+/// same name. A directory is raised to format 4, before the index is made, when an index takes a
+/// name another schema's index holds, and stays there; a directory that never held such a pair
+/// stays in format 2, which older releases keep opening.
+pub const PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION: u32 = 4;
+
+/// Format 5 is to the encrypted format 3 what format 4 is to format 2.
+pub const ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION: u32 = 5;
+
+/// Whether data format `version` is one of an encrypted directory.
+#[must_use]
+pub const fn is_encrypted_format(version: u32) -> bool {
+    matches!(
+        version,
+        ENCRYPTED_FORMAT_VERSION | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    )
+}
+
+/// Whether data format `version` allows index names that repeat across schemas.
+#[must_use]
+pub const fn has_schema_index_names(version: u32) -> bool {
+    matches!(
+        version,
+        PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    )
+}
+
+/// Data format `version` with index names that repeat across schemas allowed.
+#[must_use]
+pub const fn with_schema_index_names(version: u32) -> u32 {
+    match version {
+        PLAIN_FORMAT_VERSION => PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION,
+        ENCRYPTED_FORMAT_VERSION => ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION,
+        other => other,
+    }
+}
 
 /// One step bringing a directory from format `from` to `from + 1`, given its log path.
 pub(crate) struct Upgrade {
@@ -150,13 +191,18 @@ pub(crate) fn check_format(wal: &Path, encrypted: bool) -> Result<()> {
     if encrypted {
         return check_encrypted(wal);
     }
-    if read_format(wal)? == Some(ENCRYPTED_FORMAT_VERSION) {
+    let found = read_format(wal)?;
+    if let Some(version) = found.filter(|v| is_encrypted_format(*v)) {
         return Err(invalid(format!(
-            "nusadb-btree: the database at {} is in data format {ENCRYPTED_FORMAT_VERSION} \
-             (encrypted) but its key envelope {} is missing; restore the envelope from a backup",
+            "nusadb-btree: the database at {} is in data format {version} (encrypted) but its key \
+             envelope {} is missing; restore the envelope from a backup",
             wal.display(),
             crate::crypt::envelope_path(wal).display()
         )));
+    }
+    // Index names that repeat across schemas keep the directory in format 4.
+    if found == Some(PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION) {
+        return record(wal, PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION);
     }
     check_with(wal, PLAIN_FORMAT_VERSION, UPGRADES)
 }
@@ -170,6 +216,9 @@ fn check_encrypted(wal: &Path) -> Result<()> {
         // Let the general check word the refusal.
         return check_with(wal, FORMAT_VERSION, UPGRADES);
     }
+    if found == Some(ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION) {
+        return record(wal, ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION);
+    }
     // Only a directory that holds nothing yet becomes format 3: data written in an older format
     // is unencrypted, and recording it as encrypted would make it unreadable.
     if found != Some(ENCRYPTED_FORMAT_VERSION) && crate::crypt::holds_data(wal) {
@@ -180,9 +229,14 @@ fn check_encrypted(wal: &Path) -> Result<()> {
             found.unwrap_or(1)
         )));
     }
-    let text = format_text(ENCRYPTED_FORMAT_VERSION);
+    record(wal, ENCRYPTED_FORMAT_VERSION)
+}
+
+/// Record format `version` with this release as its writer, unless the file already says so.
+fn record(wal: &Path, version: u32) -> Result<()> {
+    let text = format_text(version);
     if std::fs::read_to_string(format_path(wal)).ok().as_deref() != Some(text.as_str()) {
-        write_format(wal, ENCRYPTED_FORMAT_VERSION)?;
+        write_format(wal, version)?;
     }
     Ok(())
 }
@@ -363,6 +417,31 @@ mod tests {
         let empty = dir.path().join("empty.wal");
         check_format(&empty, true).unwrap();
         assert_eq!(read_format(&empty).unwrap(), Some(ENCRYPTED_FORMAT_VERSION));
+    }
+
+    #[test]
+    fn repeated_index_names_keep_their_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("btree.wal");
+        std::fs::write(&wal, b"records").unwrap();
+        write_format(&wal, PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION).unwrap();
+        check_format(&wal, false).unwrap();
+        assert_eq!(
+            read_format(&wal).unwrap(),
+            Some(PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION)
+        );
+        // Format 5 is encrypted: without its key envelope it is refused, not read as plain.
+        write_format(&wal, ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION).unwrap();
+        let err = check_format(&wal, false).unwrap_err().to_string();
+        assert!(err.contains("key envelope"), "{err}");
+        assert_eq!(
+            with_schema_index_names(PLAIN_FORMAT_VERSION),
+            PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+        );
+        assert_eq!(
+            with_schema_index_names(ENCRYPTED_FORMAT_VERSION),
+            ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+        );
     }
 
     #[test]

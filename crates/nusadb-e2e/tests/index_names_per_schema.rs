@@ -310,3 +310,61 @@ async fn partition_indexes_of_one_name_keep_their_own_links() {
         .is_empty()
     );
 }
+
+/// The data format a directory records: a release that keeps one index per name reads format 3
+/// and older, so a directory whose index names repeat across schemas must record a newer one.
+fn format_of(wal: &Path) -> u32 {
+    nusadb_btree::format::read_format(wal)
+        .unwrap()
+        .expect("a format")
+}
+
+#[tokio::test]
+async fn a_name_repeated_across_schemas_raises_the_data_format_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (a INT)",
+        "CREATE TABLE t (a INT)",
+        "CREATE INDEX ia ON app.t (a)",
+        "CREATE INDEX ib ON t (a)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    // Names that do not repeat leave the format older releases read.
+    assert_eq!(format_of(&wal), nusadb_btree::format::PLAIN_FORMAT_VERSION);
+    // The format is raised before the index is made, and stays when its transaction rolls back.
+    for sql in ["BEGIN", "CREATE INDEX ia ON t (a)"] {
+        ok(&mut c, sql).await;
+    }
+    assert_eq!(
+        format_of(&wal),
+        nusadb_btree::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    );
+    ok(&mut c, "ROLLBACK").await;
+    ok(&mut c, "CREATE INDEX ia ON t (a)").await;
+    drop(c);
+    close(engine).await;
+    // A reopen keeps it, and a release reading format 3 and older refuses the directory.
+    let engine = engine_at(&wal);
+    let found = format_of(&wal);
+    assert_eq!(
+        found,
+        nusadb_btree::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    );
+    assert!(found > nusadb_btree::format::ENCRYPTED_FORMAT_VERSION);
+    let mut c = open(&engine, ROOT).await;
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT schema FROM nusadb_indexes WHERE name = 'ia' ORDER BY 1"
+        )
+        .await,
+        ["app", "public"]
+    );
+    drop(c);
+    close(engine).await;
+}

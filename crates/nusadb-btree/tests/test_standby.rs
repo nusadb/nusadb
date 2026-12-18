@@ -14,7 +14,7 @@ use std::time::Duration;
 use nusadb_btree::{
     BtreeEngine, ShipOutcome, newest_archived_image, seed_standby, shipped_segments_after,
 };
-use nusadb_core::engine::{ColumnDef, TableDef};
+use nusadb_core::engine::{ColumnDef, IndexDef, IndexKind, TableDef};
 use nusadb_core::{ColumnType, Error, IsolationLevel, StorageEngine, TableId};
 
 const RC: IsolationLevel = IsolationLevel::ReadCommitted;
@@ -684,4 +684,59 @@ fn a_prepared_delete_applied_on_a_standby_is_purged_once_committed() {
     assert_eq!(standby.purge().unwrap().rows_removed, 1);
     assert_eq!(standby.purge().unwrap().tables_swept, 0);
     assert_eq!(payloads(&standby, p.table), payloads(&p.engine, p.table));
+}
+
+/// An index named `name` on column `v` of `table`.
+fn index_on(table: TableId, name: &str) -> IndexDef {
+    IndexDef {
+        name: name.to_owned(),
+        table,
+        columns: vec!["v".to_owned()],
+        key_exprs: Vec::new(),
+        predicate: None,
+        include: Vec::new(),
+        kind: IndexKind::BTree,
+        unique: false,
+    }
+}
+
+#[test]
+fn a_standby_raises_its_format_when_the_primary_repeats_an_index_name() {
+    let p = primary();
+    let (dir, standby) = standby_of(&p);
+    let wal = dir.path().join("btree.wal");
+    let plain = nusadb_btree::format::PLAIN_FORMAT_VERSION;
+    let repeated = nusadb_btree::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION;
+    assert_eq!(
+        nusadb_btree::format::read_format(&wal).unwrap(),
+        Some(plain)
+    );
+    let txn = p.engine.begin(RC).unwrap();
+    p.engine.create_schema(txn, "app").unwrap();
+    let other = p
+        .engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: "app".to_owned(),
+                ..table_def()
+            },
+        )
+        .unwrap();
+    p.engine
+        .create_index(txn, &index_on(p.table, "ix"))
+        .unwrap();
+    p.engine.create_index(txn, &index_on(other, "ix")).unwrap();
+    p.engine.commit(txn).unwrap();
+    p.engine.checkpoint().unwrap();
+    let primary_wal = p.dir.path().join("btree.wal");
+    assert_eq!(
+        nusadb_btree::format::read_format(&primary_wal).unwrap(),
+        Some(repeated)
+    );
+    catch_up(&standby, &p);
+    assert_eq!(
+        nusadb_btree::format::read_format(&wal).unwrap(),
+        Some(repeated)
+    );
 }

@@ -771,7 +771,7 @@ pub fn check_database(wal: &Path, master: Option<&MasterKey>) -> Result<KeyCheck
     // would be read as sealed and refused, or worse, the directory recorded as encrypted.
     if envelope.is_some()
         && holds_data(wal)
-        && crate::format::read_format(wal)? != Some(crate::format::ENCRYPTED_FORMAT_VERSION)
+        && !crate::format::read_format(wal)?.is_some_and(crate::format::is_encrypted_format)
     {
         return Err(invalid(format!(
             "the database at {} holds unencrypted data (its data format is not {}) but a key \

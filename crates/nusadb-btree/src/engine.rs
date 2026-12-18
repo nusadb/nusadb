@@ -277,6 +277,10 @@ pub struct BtreeEngine {
     /// are sealed under it (see [`crate::crypt`]). `None` for an unencrypted database and the
     /// in-memory engine.
     data_key: Option<Arc<DataKey>>,
+    /// Whether the database's data format allows index names that repeat across schemas (format 4
+    /// or 5, see [`crate::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION`]). Raised, and recorded
+    /// on disk, before the first index takes a name another schema's index holds.
+    schema_index_names: AtomicBool,
 }
 
 /// How [`BtreeEngine::open_with`] opens a database.
@@ -1988,6 +1992,12 @@ impl BtreeEngine {
         let replayed = self.replay(&replay);
         self.guarded(replayed)?;
         self.data_version.fetch_add(1, Ordering::SeqCst);
+        // Indexes the primary gave one name in two schemas raise this directory's format too,
+        // before their records are in its log.
+        if let Err(e) = self.raise_if_index_names_repeat() {
+            self.apply_failed.store(true, Ordering::Release);
+            return Err(e);
+        }
         // Durable under the primary's positions: a restart replays them from this log like any
         // committed history, and the next segment must follow on the last of them. A failure
         // here leaves memory ahead of the log; further applies and checkpoints are refused
@@ -2094,13 +2104,80 @@ impl BtreeEngine {
         self.data_key.is_some()
     }
 
-    /// The data format of the database's files: format 3 when it is encrypted, 2 otherwise.
-    const fn data_format(&self) -> u32 {
-        if self.data_key.is_some() {
+    /// The data format of the database's files: format 3 when it is encrypted, 2 otherwise, or 5
+    /// and 4 once two schemas have held indexes of one name.
+    fn data_format(&self) -> u32 {
+        let base = if self.data_key.is_some() {
             crate::format::ENCRYPTED_FORMAT_VERSION
         } else {
             crate::format::PLAIN_FORMAT_VERSION
+        };
+        if self.schema_index_names.load(Ordering::Acquire) {
+            crate::format::with_schema_index_names(base)
+        } else {
+            base
         }
+    }
+
+    /// Before an index takes the name `key` holds in its schema: when another schema's index holds
+    /// the same name, raise the database's data format so that a release keeping one index per
+    /// name refuses the directory instead of reading a table through the other schema's index.
+    /// The format file (and the archive's) is written and synced first, so no such pair is ever
+    /// on disk under the old number.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn allow_repeated_index_name(&self, cat: &Catalog, key: &(String, String)) -> Result<()> {
+        if self.schema_index_names.load(Ordering::Acquire)
+            || !cat
+                .idx_by_name
+                .keys()
+                .any(|(schema, name)| *name == key.1 && *schema != key.0)
+        {
+            return Ok(());
+        }
+        self.raise_schema_index_names()
+    }
+
+    /// Raise the data format when the catalog holds an index name in two schemas.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn raise_if_index_names_repeat(&self) -> Result<()> {
+        if self.schema_index_names.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let repeated = {
+            let cat = self.catalog.read().map_err(|_| poisoned())?;
+            let mut seen: HashMap<&str, &str> = HashMap::new();
+            cat.idx_by_name
+                .keys()
+                .any(|(schema, name)| seen.insert(name, schema).is_some_and(|s| s != schema))
+        };
+        if repeated {
+            self.raise_schema_index_names()?;
+        }
+        Ok(())
+    }
+
+    /// Record the data format that allows index names repeated across schemas.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn raise_schema_index_names(&self) -> Result<()> {
+        let base = self.data_format();
+        let raised = crate::format::with_schema_index_names(base);
+        if let Some(wal) = &self.wal {
+            let path = wal.lock().map_err(|_| poisoned())?.path.clone();
+            crate::format::write_format(&path, raised)?;
+        }
+        if let Some(dir) = &self.wal_archive
+            && dir.is_dir()
+        {
+            crate::format::stamp_archive(dir, raised)?;
+        }
+        self.schema_index_names.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// How the live log's records are sealed, when the database is encrypted.
@@ -2192,6 +2269,9 @@ impl BtreeEngine {
         engine.store.hold_lock(dir_lock)?;
         engine.standby = AtomicBool::new(standby);
         engine.data_key = data_key;
+        engine.schema_index_names = AtomicBool::new(
+            crate::format::read_format(path)?.is_some_and(crate::format::has_schema_index_names),
+        );
         if engine.data_key.is_some() {
             // Changed pages that leave memory are sealed under a key that never leaves the
             // process: the spill is scratch space, never read after the process ends.
@@ -2354,6 +2434,9 @@ impl BtreeEngine {
         if !matches!(target, RecoveryTarget::Latest) {
             engine.checkpoint_stamped(engine.seal_stamp())?;
         }
+        // A directory whose indexes repeat a name across schemas is in a format that says so
+        // (the format is raised before such an index is made; this keeps it so whatever wrote it).
+        engine.raise_if_index_names_repeat()?;
         Ok(engine)
     }
 
@@ -2919,7 +3002,15 @@ impl BtreeEngine {
                 &crate::crypt::archive_envelope_path(archive),
                 &crate::crypt::envelope_path(scratch),
             )?;
-            crate::format::write_format(scratch, crate::format::ENCRYPTED_FORMAT_VERSION)?;
+            // Index names repeated across schemas in what the archive holds keep the format
+            // that says so.
+            let format =
+                if crate::format::has_schema_index_names(crate::format::archive_format(archive)?) {
+                    crate::format::ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+                } else {
+                    crate::format::ENCRYPTED_FORMAT_VERSION
+                };
+            crate::format::write_format(scratch, format)?;
         }
         let base_image = archive.join(format!("{base:020}.ckpt"));
         link_segments(
@@ -6465,7 +6556,7 @@ impl BtreeEngine {
     }
 
     /// Whether the database at `wal` is a finished encrypted copy under `key`: no
-    /// [`incomplete`](crate::crypt::incomplete_path) marker, data format 3, a key envelope that
+    /// [`incomplete`](crate::crypt::incomplete_path) marker, data format 3 or 5, a key envelope that
     /// opens with `key`, and a sealed checkpoint image that opens with its data key. Nothing is
     /// written.
     ///
@@ -6475,7 +6566,7 @@ impl BtreeEngine {
     pub fn is_finished_encrypted_copy(wal: &Path, key: &MasterKey) -> Result<bool> {
         if crate::crypt::incomplete_path(wal).exists()
             || !ckpt_path(wal).exists()
-            || crate::format::read_format(wal)? != Some(crate::format::ENCRYPTED_FORMAT_VERSION)
+            || !crate::format::read_format(wal)?.is_some_and(crate::format::is_encrypted_format)
         {
             return Ok(false);
         }
@@ -6565,7 +6656,13 @@ impl BtreeEngine {
         writer.flush()?;
         writer.get_mut().sync_all()?;
         drop(writer);
-        crate::format::write_format(out_wal, crate::format::ENCRYPTED_FORMAT_VERSION)?;
+        // The copy holds the same indexes, so it keeps a format that says their names repeat.
+        let format = if engine.schema_index_names.load(Ordering::Acquire) {
+            crate::format::ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+        } else {
+            crate::format::ENCRYPTED_FORMAT_VERSION
+        };
+        crate::format::write_format(out_wal, format)?;
         // The image last: with it, the directory holds the database.
         std::fs::rename(&tmp, ckpt_path(out_wal))?;
         if let Some(parent) = out_wal.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -10071,6 +10168,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // An index built while another transaction has unfinished writes on the table would miss
         // them: the build only sees committed rows, and those writes were not indexed into it.
         self.lock_for_ddl(&cat, txn, def.table.0)?;
+        self.allow_repeated_index_name(&cat, &key)?;
         let id = cat.next_index_id;
         cat.next_index_id += 1;
         cat.idx_by_name.insert(key, id);
