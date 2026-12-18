@@ -656,6 +656,11 @@ fn slt_p1_schema_qualified() {
 }
 
 #[test]
+fn slt_p1_setval_is_called() {
+    run_slt("tests/slt/p1_ddl/setval_is_called.slt");
+}
+
+#[test]
 fn slt_p1_index_names_per_schema() {
     run_slt("tests/slt/p1_ddl/index_names_per_schema.slt");
 }

@@ -1245,34 +1245,35 @@ fn eval_sequence_call(
                     ));
                 },
             };
-            // The optional third argument `is_called`: only the default `true` is expressible via
-            // the treaty (`sequence_set` makes the next `nextval` return `value + increment`). The
-            // `false` form (next `nextval` returns `value` itself) needs the sequence increment,
-            // which the treaty does not expose, so it is rejected rather than silently misapplied.
-            if let Some(arg) = args.get(2) {
-                match eval::eval(arg, &empty)? {
-                    ast::Value::Bool(true) => {},
-                    ast::Value::Bool(false) => {
-                        return Err(Error::Unsupported(
-                            "setval(sequence, value, false) — the is_called = false form — is not \
-                             supported"
-                                .to_owned(),
-                        ));
-                    },
-                    ast::Value::Null => {
-                        return Err(Error::InvalidParameterValue(
-                            "setval() is_called must not be NULL".to_owned(),
-                        ));
-                    },
-                    _ => {
-                        return Err(Error::InvalidStatement(
-                            "setval() is_called must be a boolean".to_owned(),
-                        ));
-                    },
-                }
-            }
+            // The optional third argument `is_called`: `true` (the default) makes the next
+            // `nextval` return `value + increment`; `false` makes it return `value` itself, by
+            // leaving the counter one increment before it.
+            let is_called = match args.get(2).map(|a| eval::eval(a, &empty)).transpose()? {
+                None | Some(ast::Value::Bool(true)) => true,
+                Some(ast::Value::Bool(false)) => false,
+                Some(ast::Value::Null) => {
+                    return Err(Error::InvalidParameterValue(
+                        "setval() is_called must not be NULL".to_owned(),
+                    ));
+                },
+                Some(_) => {
+                    return Err(Error::InvalidStatement(
+                        "setval() is_called must be a boolean".to_owned(),
+                    ));
+                },
+            };
             super::seqcatalog::check_set_value(engine, &name, value)?;
-            engine.sequence_set(id, value)?;
+            let counter = if is_called {
+                value
+            } else {
+                super::seqcatalog::counter_before(engine, &name, value)?.ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "setval(sequence, value, false) for sequence \"{name}\", which has no \
+                         recorded definition; use ALTER SEQUENCE ... RESTART WITH"
+                    ))
+                })?
+            };
+            engine.sequence_set(id, counter)?;
             Ok(value)
         },
         _ => unreachable!("eval_sequence_call is only called for sequence built-ins"),

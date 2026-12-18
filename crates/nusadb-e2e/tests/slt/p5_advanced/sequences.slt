@@ -97,9 +97,11 @@ SELECT currval('fresh_seq')
 statement error
 SELECT nextval('no_such_sequence')
 
-# --- Error: setval with the is_called = false form is not supported ---
-statement error
+# --- setval with is_called = false: the next nextval returns the value itself ---
+query I
 SELECT setval('seq', 5, false)
+----
+5
 
 # --- Any sequence function in a per-row scan context is loud-rejected (uniform rule), including the
 #     read-only currval — sequence functions are supported only where evaluated exactly once. ---

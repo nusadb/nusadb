@@ -3841,6 +3841,9 @@ WHERE state = 'active' AND query_start < now() - INTERVAL '5 minutes'
 session's temporary sequence of that name, else the sequence of the first schema of the
 `search_path` that has one, in a statement and in a routine's body alike; `'app.seq'` names the
 sequence of schema `app`. See [Access control](#access-control) for the privileges each needs.
+`setval(name, value)` returns `value` and makes the next `nextval` return the value one increment
+after it; with `is_called` `false`, as in `setval('invoice_no', 1, false)`, the next `nextval`
+returns `value` itself.
 
 A sequence does not roll back: a value `nextval` hands out stays used whether or not its
 transaction commits. It is also never handed out twice, across a crash too. To keep that cheap,

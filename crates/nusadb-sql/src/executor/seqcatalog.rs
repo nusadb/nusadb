@@ -126,6 +126,25 @@ fn recorded(
     Ok(list(engine, txn)?.into_iter().find(|d| d.name == name))
 }
 
+/// The counter `setval(name, value, false)` leaves sequence `name` at, so that the next `nextval`
+/// returns `value` itself: one increment before it. `None` when the sequence has no recorded
+/// definition to take the increment from.
+pub(super) fn counter_before(
+    engine: &dyn StorageEngine,
+    name: &str,
+    value: i64,
+) -> Result<Option<i64>, Error> {
+    let Some(def) = recorded(engine, name)? else {
+        return Ok(None);
+    };
+    value.checked_sub(def.increment).map(Some).ok_or_else(|| {
+        Error::NumericOutOfRange(format!(
+            "setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})",
+            def.min_value, def.max_value
+        ))
+    })
+}
+
 /// Whether `err` is the engine's report that a non-cycling sequence has handed out its last value.
 /// The decision is the engine's: the catalog row is read only to word the message.
 fn is_limit_error(err: &nusadb_core::Error) -> bool {
