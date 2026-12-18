@@ -1410,9 +1410,9 @@ pub(super) fn build_rls_check_predicate(
 /// SQL-standard row-level-security model: permissive policies *grant* access (default-deny `FALSE` when
 /// none apply, so a restrictive-only or policy-less table exposes no rows) and restrictive policies
 /// *narrow* it (no further restriction when none apply). A policy applies when its command is `ALL`
-/// or matches `command` and its role list is `PUBLIC` (empty) or names the session user; its picked
-/// predicate is re-parsed and type-checked against `scope` so it filters exactly like a `WHERE`
-/// clause. A policy whose `pick` yields no SQL is skipped.
+/// or matches `command` and its role list is `PUBLIC` (empty) or names a role the session holds
+/// the privileges of; its picked predicate is re-parsed and type-checked against `scope` so it
+/// filters exactly like a `WHERE` clause. A policy whose `pick` yields no SQL is skipped.
 fn combine_rls_policies(
     schema: &str,
     table: &str,
@@ -1427,7 +1427,7 @@ fn combine_rls_policies(
     // Its names are its own, not those of a definition reading the table.
     let _not_the_readers = super::pause_bindings();
     let catalog = catalog.catalog_for_stored_sql();
-    let user = catalog.current_user();
+    let roles = catalog.policy_roles()?;
     // A policy reads the row on the table's terms, not the session's: the session needs no SELECT
     // on the columns a policy predicate reads (it may hold a column grant that leaves them out).
     let scope: Vec<ScopedColumn> = scope
@@ -1443,7 +1443,7 @@ fn combine_rls_policies(
     for policy in catalog.lookup_policies(schema, table)? {
         let applies_to_command =
             policy.command == ast::PolicyCommand::All || policy.command == command;
-        let applies_to_role = policy_applies_to(&policy, &user);
+        let applies_to_role = policy_applies_to(&policy, &roles);
         if !applies_to_command || !applies_to_role {
             continue;
         }
@@ -1479,20 +1479,23 @@ fn combine_rls_policies(
     })
 }
 
-/// Whether the row-level security policy `policy` applies to the session role `user`: its role
-/// list is `PUBLIC` (empty) or names `user`.
+/// Whether the row-level security policy `policy` applies to a session holding the privileges of
+/// `roles` (the session user and the roles it inherits): its role list is `PUBLIC` (empty) or names
+/// one of them.
 ///
 /// A list a role with a comma in its name (made by an earlier release) can be read in is read on
 /// the safe side. A restrictive policy, which only narrows what a role sees, applies to every name
 /// the list can be read as; a permissive one, which grants rows, applies to none of them.
-fn policy_applies_to(policy: &PolicyDef, user: &str) -> bool {
+fn policy_applies_to(policy: &PolicyDef, roles: &[String]) -> bool {
     if policy.roles.is_empty() {
         return true;
     }
     if policy.permissive {
-        !policy.roles_ambiguous && policy.roles.iter().any(|r| r == user)
+        !policy.roles_ambiguous && policy.roles.iter().any(|r| roles.contains(r))
     } else {
-        crate::rbac::role_list_may_name(&policy.roles, user)
+        roles
+            .iter()
+            .any(|role| crate::rbac::role_list_may_name(&policy.roles, role))
     }
 }
 
@@ -3766,6 +3769,9 @@ impl Catalog for CteCatalog<'_> {
 
     fn current_user(&self) -> String {
         self.inner.current_user()
+    }
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        self.inner.policy_roles()
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {

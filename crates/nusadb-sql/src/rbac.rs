@@ -888,6 +888,14 @@ impl ResolvedSession {
         self.superuser
     }
 
+    /// The roles whose privileges the session holds, itself first: the session user and every role
+    /// it inherits, transitively, nearest first. A row-level security policy's role list is matched
+    /// against these.
+    #[must_use]
+    pub fn privileged_roles(&self) -> &[String] {
+        &self.nearest_first
+    }
+
     /// Whether the session effectively holds the role named `owner` — pure ownership, given an
     /// already-resolved owner name. Deliberately does **not** fold in the superuser flag: ownership
     /// and superuser are distinct, and every caller that treats a superuser as able-to-do-anything

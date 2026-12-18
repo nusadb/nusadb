@@ -7416,6 +7416,10 @@ impl Catalog for EngineCatalog<'_> {
         self.user.to_owned()
     }
 
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        Ok(self.resolved()?.privileged_roles().to_vec())
+    }
+
     fn prepared_transactions(
         &self,
     ) -> Result<Vec<nusadb_core::PreparedTransaction>, nusadb_sql::Error> {

@@ -1004,6 +1004,9 @@ impl crate::Catalog for StoredExprCatalog<'_> {
     fn current_user(&self) -> String {
         String::new()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        crate::analyzer::EmptyCatalog.policy_roles()
+    }
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
         crate::analyzer::EmptyCatalog.rls_enabled(schema, name)
     }

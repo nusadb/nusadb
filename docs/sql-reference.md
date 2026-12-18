@@ -4253,6 +4253,13 @@ table that does not exist with `42P01`.
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
 
+A policy `TO r` applies to `r` and to every role that holds `r`'s privileges through membership:
+a member of `r`, a member of a member, and so on, as long as each member in the chain inherits.
+A restrictive policy for a group therefore narrows what each of its members reads and writes, and
+a permissive one grants them its rows. A member created `NOINHERIT` reads with its own privileges
+and its own policies until it runs `SET ROLE r`. A membership granted, revoked or changed by
+`ALTER ROLE ... [NO]INHERIT` takes effect at the next statement, a prepared one included.
+
 The policies decide on every row before anything the statement itself evaluates on it. A function
 the statement calls in its `WHERE` (or in a subquery there), whatever its arguments, a cast,
 arithmetic, and its select list, sort and grouping keys run only on rows the policies accept: a

@@ -43,6 +43,9 @@ impl Catalog for MockCatalog {
     fn current_user(&self) -> String {
         "nusadb-root".to_owned()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, crate::Error> {
+        Ok(vec!["nusadb-root".to_owned()])
+    }
     fn rls_enabled(&self, _schema: &str, _name: &str) -> Result<bool, crate::Error> {
         Ok(false)
     }

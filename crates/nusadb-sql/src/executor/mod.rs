@@ -7303,6 +7303,14 @@ impl crate::Catalog for ExecCatalog<'_> {
         self.user.clone()
     }
 
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        Ok(
+            statement_session(&self.session, self.engine, self.txn, &self.user)?
+                .privileged_roles()
+                .to_vec(),
+        )
+    }
+
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.engine.list_prepared().map_err(Into::into)
     }
@@ -7677,6 +7685,14 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn current_user(&self) -> String {
         self.user.to_owned()
+    }
+
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        Ok(
+            statement_session(&self.session, self.engine, self.txn, self.user)?
+                .privileged_roles()
+                .to_vec(),
+        )
     }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {

@@ -70,6 +70,11 @@ impl Catalog for RbacCatalog<'_> {
         self.user.to_owned()
     }
 
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        self.with_txn(|txn| nusadb_sql::rbac::effective_roles(self.engine, txn, self.user))
+            .map(|roles| roles.into_iter().collect())
+    }
+
     fn has_privilege(
         &self,
         kind: ObjectKind,

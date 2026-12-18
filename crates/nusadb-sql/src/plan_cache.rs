@@ -539,6 +539,9 @@ impl Catalog for RecordingCatalog<'_> {
     fn current_user(&self) -> String {
         self.inner.current_user()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        self.inner.policy_roles()
+    }
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         // The view is read into the plan as it stands now, which no schema version tracks: a plan
         // that read it is never cached.

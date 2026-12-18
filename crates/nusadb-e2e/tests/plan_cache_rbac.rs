@@ -50,6 +50,11 @@ impl Catalog for RbacCatalog<'_> {
     fn current_user(&self) -> String {
         self.user.to_owned()
     }
+
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        self.with_txn(|txn| nusadb_sql::rbac::effective_roles(self.engine, txn, self.user))
+            .map(|roles| roles.into_iter().collect())
+    }
     fn has_privilege(
         &self,
         kind: ObjectKind,
@@ -147,6 +152,9 @@ fn root(engine: &BtreeEngine, sql: &str) {
         }
         fn current_user(&self) -> String {
             "nusadb-root".to_owned()
+        }
+        fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+            Ok(vec!["nusadb-root".to_owned()])
         }
         fn catalog_for_stored_sql(&self) -> &dyn nusadb_sql::Catalog {
             self

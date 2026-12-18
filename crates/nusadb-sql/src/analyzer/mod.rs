@@ -450,9 +450,14 @@ pub trait Catalog {
     /// and row-level security.
     fn is_superuser(&self) -> bool;
 
-    /// The session user, used to match a policy's `TO role` list. Consulted only when building a
-    /// non-superuser's policy predicate.
+    /// The session user: the role the statement runs as.
     fn current_user(&self) -> String;
+
+    /// The roles a row-level security policy's `TO` list is matched against: the session user and
+    /// every role whose privileges it holds through membership, following only members that
+    /// inherit. A policy written for a group then applies to the group's members. Consulted only
+    /// when building a non-superuser's policy predicate.
+    fn policy_roles(&self) -> Result<Vec<String>, Error>;
 
     /// Whether row-level security is enabled on base table `schema.name`. Consulted only for a
     /// non-superuser (the caller short-circuits on [`Catalog::is_superuser`] first), so a superuser
@@ -545,6 +550,9 @@ impl Catalog for EmptyCatalog {
     }
     fn current_user(&self) -> String {
         String::new()
+    }
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
     }
     fn rls_enabled(&self, _schema: &str, _name: &str) -> Result<bool, Error> {
         Ok(true)

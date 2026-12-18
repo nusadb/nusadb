@@ -49,6 +49,9 @@ impl Catalog for EngineCatalog<'_> {
     fn current_user(&self) -> String {
         self.user.clone()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        Ok(vec![self.user.clone()])
+    }
     fn prepared_transactions(&self) -> Result<Vec<PreparedTransaction>, nusadb_sql::Error> {
         self.engine.list_prepared().map_err(Into::into)
     }

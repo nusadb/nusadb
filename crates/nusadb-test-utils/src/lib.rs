@@ -34,6 +34,11 @@ macro_rules! catalog_answers_as_superuser {
         fn current_user(&self) -> ::std::string::String {
             "nusadb-root".to_owned()
         }
+        fn policy_roles(
+            &self,
+        ) -> ::core::result::Result<::std::vec::Vec<::std::string::String>, $sql::Error> {
+            ::core::result::Result::Ok(::std::vec!["nusadb-root".to_owned()])
+        }
         fn rls_enabled(
             &self,
             _schema: &str,

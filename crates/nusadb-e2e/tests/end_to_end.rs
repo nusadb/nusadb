@@ -163,6 +163,10 @@ impl Catalog for RlsCatalog<'_> {
         self.user.to_owned()
     }
 
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        Ok(vec![self.current_user()])
+    }
+
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, nusadb_sql::Error> {
         let txn = self.engine.begin(nusadb_core::IsolationLevel::default())?;
         let enabled = nusadb_sql::rls_table_enabled(self.engine, txn, schema, name);

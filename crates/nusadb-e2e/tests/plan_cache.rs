@@ -432,6 +432,9 @@ impl Catalog for ToggleCatalog<'_> {
     fn current_user(&self) -> String {
         "u".to_owned()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
+        Ok(vec!["u".to_owned()])
+    }
     fn has_privilege(
         &self,
         _kind: nusadb_sql::ast::ObjectKind,

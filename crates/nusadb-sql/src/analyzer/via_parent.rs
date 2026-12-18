@@ -231,6 +231,9 @@ impl Catalog for ViaParent<'_> {
     fn current_user(&self) -> String {
         self.inner.current_user()
     }
+    fn policy_roles(&self) -> Result<Vec<String>, Error> {
+        self.inner.policy_roles()
+    }
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.inner.prepared_transactions()
     }
