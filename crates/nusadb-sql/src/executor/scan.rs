@@ -226,7 +226,7 @@ pub(super) fn index_scan_source(
     txn: TxnId,
 ) -> Result<IndexScanSource, Error> {
     let id = engine
-        .lookup_index(index)?
+        .lookup_table_index(table.id, index)?
         .ok_or_else(|| Error::IndexNotFound {
             name: index.to_owned(),
         })?;
@@ -317,7 +317,7 @@ pub(super) fn index_scan_rows(
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
     let id = engine
-        .lookup_index(index)?
+        .lookup_table_index(table.id, index)?
         .ok_or_else(|| Error::IndexNotFound {
             name: index.to_owned(),
         })?;
@@ -385,7 +385,7 @@ pub(super) fn index_scan_table(
     txn: TxnId,
 ) -> Result<Vec<(Tid, Row)>, Error> {
     let id = engine
-        .lookup_index(index)?
+        .lookup_table_index(table.id, index)?
         .ok_or_else(|| Error::IndexNotFound {
             name: index.to_owned(),
         })?;

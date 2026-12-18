@@ -89,15 +89,23 @@ async fn a_definition_makes_its_index_again() {
     let before = lines(&mut db.root, ROWS).await;
     let made = ok(
         &mut db.root,
-        "SELECT name, definition FROM nusadb_indexes WHERE \"constraint\" IS NULL \
+        "SELECT \"schema\", name, definition FROM nusadb_indexes WHERE \"constraint\" IS NULL \
          AND \"table\" NOT IN ('pt1', 'pt2')",
     )
     .await;
     for row in made {
-        let (name, definition) = (row[0].clone().unwrap(), row[1].clone().unwrap());
+        let (schema, name, definition) = (
+            row[0].clone().unwrap(),
+            row[1].clone().unwrap(),
+            row[2].clone().unwrap(),
+        );
         ok(
             &mut db.root,
-            &format!("DROP INDEX \"{}\"", name.replace('"', "\"\"")),
+            &format!(
+                "DROP INDEX \"{}\".\"{}\"",
+                schema.replace('"', "\"\""),
+                name.replace('"', "\"\"")
+            ),
         )
         .await;
         ok(&mut db.root, &definition).await;

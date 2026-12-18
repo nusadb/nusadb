@@ -1,0 +1,312 @@
+//! Index names per schema, over the wire.
+//!
+//! An index takes its name in the schema of its table: two schemas may each hold an index of one
+//! name, a second index of a name in the same schema is refused with `42P07`, and `DROP INDEX`
+//! finds a qualified name in that schema only and a bare one through the session's `search_path`.
+//! Each index keeps its own rows, key order, comment and partition links, before and after a
+//! restart.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::StorageEngine;
+use wire_session::{Conn, ROOT, ok, open, refused, run};
+
+fn engine_at(wal: &Path) -> Arc<dyn StorageEngine> {
+    Arc::new(BtreeEngine::open(wal).expect("open the engine"))
+}
+
+/// Close `engine` once the sessions that served the dropped connections have let it go.
+async fn close(engine: Arc<dyn StorageEngine>) {
+    while Arc::strong_count(&engine) > 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    drop(engine);
+}
+
+/// The rows of `sql`, each as its values joined by commas.
+async fn rows(conn: &mut Conn, sql: &str) -> Vec<String> {
+    ok(conn, sql)
+        .await
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(Option::unwrap_or_default)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect()
+}
+
+/// The indexes of the tables named `table` in every schema, as `schema.name: definition`.
+async fn indexes(conn: &mut Conn, table: &str) -> Vec<String> {
+    rows(
+        conn,
+        &format!(
+            "SELECT \"schema\" || '.' || name || ': ' || definition FROM nusadb_indexes \
+             WHERE \"table\" = '{table}' ORDER BY 1"
+        ),
+    )
+    .await
+}
+
+/// Two tables `t (a, b)`, in `app` and in `public`, each with rows of its own, and an index `ix`
+/// over `a` on each.
+async fn two_schemas(c: &mut Conn) {
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (a INT, b TEXT)",
+        "CREATE TABLE public.t (a INT, b TEXT)",
+        "INSERT INTO app.t SELECT g, 'app' || g FROM generate_series(1, 200) g",
+        "INSERT INTO public.t SELECT g, 'pub' || g FROM generate_series(1, 300) g",
+        "CREATE INDEX ix ON app.t (a DESC)",
+        "CREATE INDEX ix ON public.t (a)",
+    ] {
+        ok(c, sql).await;
+    }
+}
+
+/// Each table reads its own rows through its own index.
+async fn reads_its_own_rows(c: &mut Conn) {
+    assert_eq!(rows(c, "SELECT b FROM app.t WHERE a = 7").await, ["app7"]);
+    assert_eq!(
+        rows(c, "SELECT b FROM public.t WHERE a = 7").await,
+        ["pub7"]
+    );
+    assert_eq!(rows(c, "SELECT b FROM t WHERE a = 250").await, ["pub250"]);
+    assert!(
+        rows(c, "SELECT b FROM app.t WHERE a = 250")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        rows(c, "SELECT a FROM app.t ORDER BY a DESC LIMIT 2").await,
+        ["200", "199"]
+    );
+    assert_eq!(
+        rows(c, "SELECT a FROM public.t ORDER BY a DESC LIMIT 2").await,
+        ["300", "299"]
+    );
+}
+
+#[tokio::test]
+async fn an_index_name_is_taken_in_its_tables_schema() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    two_schemas(&mut c).await;
+    assert_eq!(
+        indexes(&mut c, "t").await,
+        [
+            "app.ix: CREATE INDEX ix ON app.t USING btree (a DESC)",
+            "public.ix: CREATE INDEX ix ON public.t USING btree (a)",
+        ]
+    );
+    reads_its_own_rows(&mut c).await;
+    // The same name again in one schema is refused, whichever table it is for.
+    refused(&mut c, "CREATE INDEX ix ON public.t (b)", "42P07").await;
+    ok(&mut c, "CREATE TABLE app.u (a INT)").await;
+    refused(&mut c, "CREATE INDEX ix ON app.u (a)", "42P07").await;
+    // A qualified name is found in that schema only.
+    ok(&mut c, "CREATE INDEX iy ON app.t (b)").await;
+    refused(&mut c, "DROP INDEX public.iy", "42704").await;
+    ok(&mut c, "DROP INDEX IF EXISTS public.iy").await;
+    // IF NOT EXISTS looks in the schema of the table it names.
+    ok(&mut c, "CREATE INDEX iz ON app.t (b)").await;
+    ok(&mut c, "CREATE INDEX IF NOT EXISTS iz ON t (b)").await;
+    ok(&mut c, "CREATE INDEX IF NOT EXISTS iz ON t (a)").await;
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT \"schema\", definition FROM nusadb_indexes WHERE name = 'iz' ORDER BY 1"
+        )
+        .await,
+        [
+            "app,CREATE INDEX iz ON app.t USING btree (b)",
+            "public,CREATE INDEX iz ON public.t USING btree (b)",
+        ]
+    );
+    // A bare name goes through the search path; a qualified one names its schema.
+    ok(&mut c, "SET search_path = app").await;
+    ok(&mut c, "DROP INDEX iz").await;
+    ok(&mut c, "SET search_path = public").await;
+    ok(&mut c, "DROP INDEX iz").await;
+    refused(&mut c, "DROP INDEX iz", "42704").await;
+    ok(&mut c, "DROP INDEX app.ix").await;
+    assert_eq!(
+        indexes(&mut c, "t").await,
+        [
+            "app.iy: CREATE INDEX iy ON app.t USING btree (b)",
+            "public.ix: CREATE INDEX ix ON public.t USING btree (a)",
+        ]
+    );
+    // The bare name does not reach an index of a schema off the search path.
+    refused(&mut c, "DROP INDEX iy", "42704").await;
+    ok(&mut c, "DROP INDEX ix").await;
+    assert_eq!(
+        indexes(&mut c, "t").await,
+        ["app.iy: CREATE INDEX iy ON app.t USING btree (b)"]
+    );
+}
+
+#[tokio::test]
+async fn indexes_of_one_name_stay_apart_through_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    two_schemas(&mut c).await;
+    ok(&mut c, "COMMENT ON INDEX app.ix IS 'of app'").await;
+    ok(&mut c, "COMMENT ON INDEX public.ix IS 'of public'").await;
+    drop(c);
+    close(engine).await;
+    // Once from the log alone, then from a checkpoint image.
+    for checkpoint in [false, true] {
+        let engine = engine_at(&wal);
+        let mut c = open(&engine, ROOT).await;
+        reads_its_own_rows(&mut c).await;
+        assert_eq!(
+            indexes(&mut c, "t").await,
+            [
+                "app.ix: CREATE INDEX ix ON app.t USING btree (a DESC)",
+                "public.ix: CREATE INDEX ix ON public.t USING btree (a)",
+            ]
+        );
+        refused(&mut c, "CREATE INDEX ix ON app.t (b)", "42P07").await;
+        if checkpoint {
+            ok(&mut c, "CHECKPOINT").await;
+        }
+        drop(c);
+        close(engine).await;
+    }
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    reads_its_own_rows(&mut c).await;
+    ok(&mut c, "DROP INDEX app.ix").await;
+    assert_eq!(
+        indexes(&mut c, "t").await,
+        ["public.ix: CREATE INDEX ix ON public.t USING btree (a)"]
+    );
+    ok(&mut c, "INSERT INTO public.t VALUES (1000, 'late')").await;
+    assert_eq!(
+        rows(&mut c, "SELECT b FROM t WHERE a = 1000").await,
+        ["late"]
+    );
+}
+
+#[tokio::test]
+async fn a_rolled_back_index_leaves_the_other_schemas_index() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    two_schemas(&mut c).await;
+    ok(&mut c, "CREATE INDEX iw ON public.t (b)").await;
+    for sql in ["BEGIN", "CREATE INDEX iw ON app.t (b)", "ROLLBACK"] {
+        ok(&mut c, sql).await;
+    }
+    for sql in ["BEGIN", "DROP INDEX public.iw", "ROLLBACK"] {
+        ok(&mut c, sql).await;
+    }
+    ok(&mut c, "CREATE INDEX iw ON app.t (b)").await;
+    for sql in ["BEGIN", "DROP INDEX app.iw", "ROLLBACK"] {
+        ok(&mut c, sql).await;
+    }
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT \"schema\" FROM nusadb_indexes WHERE name = 'iw' ORDER BY 1"
+        )
+        .await,
+        ["app", "public"]
+    );
+    ok(&mut c, "DROP SCHEMA app CASCADE").await;
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT \"schema\" || '.' || name FROM nusadb_indexes ORDER BY 1"
+        )
+        .await,
+        ["public.iw", "public.ix"]
+    );
+    assert_eq!(rows(&mut c, "SELECT b FROM t WHERE a = 7").await, ["pub7"]);
+}
+
+#[tokio::test]
+async fn partition_indexes_of_one_name_keep_their_own_links() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE SCHEMA ps",
+        "CREATE TABLE ps.p (k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE ps.p1 PARTITION OF ps.p FOR VALUES IN (1)",
+        "CREATE TABLE p (k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE INDEX pix ON ps.p (v DESC)",
+        "CREATE INDEX pix ON p (v)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    for sql in ["DROP INDEX p1_v_idx", "DROP INDEX ps.p1_v_idx"] {
+        refused(&mut c, sql, "2BP01").await;
+    }
+    // Detaching one schema's partition unlinks its index only.
+    ok(&mut c, "ALTER TABLE ps.p DETACH PARTITION ps.p1").await;
+    ok(&mut c, "DROP INDEX ps.p1_v_idx").await;
+    refused(&mut c, "DROP INDEX p1_v_idx", "2BP01").await;
+    // So does dropping one schema's partitioned index.
+    ok(
+        &mut c,
+        "CREATE TABLE ps.q (k INT, v INT) PARTITION BY LIST (k)",
+    )
+    .await;
+    ok(
+        &mut c,
+        "CREATE TABLE ps.p1q PARTITION OF ps.q FOR VALUES IN (1)",
+    )
+    .await;
+    ok(
+        &mut c,
+        "CREATE TABLE q (k INT, v INT) PARTITION BY LIST (k)",
+    )
+    .await;
+    ok(&mut c, "CREATE TABLE p1q PARTITION OF q FOR VALUES IN (1)").await;
+    ok(&mut c, "CREATE INDEX qix ON ps.q (v)").await;
+    ok(&mut c, "CREATE INDEX qix ON q (v)").await;
+    ok(&mut c, "DROP INDEX ps.qix").await;
+    refused(&mut c, "DROP INDEX p1q_v_idx", "2BP01").await;
+    assert!(indexes(&mut c, "p1q").await.len() == 1);
+    // A partition created now in either schema gets its index, linked in its own tree.
+    ok(
+        &mut c,
+        "CREATE TABLE ps.p2 PARTITION OF ps.p FOR VALUES IN (2)",
+    )
+    .await;
+    ok(&mut c, "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)").await;
+    for sql in ["DROP INDEX p2_v_idx", "DROP INDEX ps.p2_v_idx"] {
+        refused(&mut c, sql, "2BP01").await;
+    }
+    ok(&mut c, "DROP INDEX pix").await;
+    assert!(indexes(&mut c, "p1").await.is_empty());
+    assert!(indexes(&mut c, "p2").await.len() == 1);
+    refused(&mut c, "DROP INDEX ps.p2_v_idx", "2BP01").await;
+    ok(&mut c, "DROP INDEX ps.pix").await;
+    assert!(indexes(&mut c, "p2").await.is_empty());
+    assert!(
+        run(
+            &mut c,
+            "SELECT 1 FROM nusadb_indexes WHERE name LIKE '%pix%'"
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+}

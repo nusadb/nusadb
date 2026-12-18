@@ -760,13 +760,13 @@ pub(super) fn drop_column_dependents(
     let constraints = engine.list_constraints_as_of(txn, table.id)?;
     let backing = backing_indexes(&constraints);
     for def in engine.list_indexes(table.id)? {
-        if let Some(id) = engine.lookup_index(&def.name)?
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)?
             && !backing.contains(&id)
             && index_names_column(&def, &column)
         {
             engine.drop_index(txn, id)?;
             super::partition_index::forget(engine, txn, &def.name)?;
-            super::index_defs::forget(engine, txn, &def.name)?;
+            super::index_defs::forget(engine, txn, id)?;
         }
     }
     for c in &constraints {
@@ -858,7 +858,7 @@ pub(super) fn detach_for_rename(
     }
     let backing = backing_indexes(&constraints);
     for def in engine.list_indexes(table.id)? {
-        if let Some(id) = engine.lookup_index(&def.name)?
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)?
             && !backing.contains(&id)
             && index_names_column(&def, column)
         {
@@ -884,7 +884,7 @@ fn backfill_named_index(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    let Some(id) = engine.lookup_index(name)? else {
+    let Some(id) = engine.lookup_table_index(table.id, name)? else {
         return Ok(());
     };
     let Some(def) = engine

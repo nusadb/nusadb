@@ -1427,6 +1427,19 @@ index](sql-reference.md#constraints-without-their-index) gives the query that li
 `REINDEX` that builds their indexes again and reports the ones the query cannot list, and how to
 remove a key two rows hold; a directory repaired that way still opens with 0.1.0-beta.20.
 
+**Index names per schema.** An index now takes its name in the schema of its table, so two schemas
+may each hold an index of one name; earlier releases kept one list of index names for the whole
+database and refused the second. Nothing on disk changes: a data directory of an earlier release
+opens unchanged, and one this release wrote opens with the release before it. Opened with an earlier
+release, though, a directory holding indexes of one name in two schemas is read with one list of
+names again, and statements there that look an index up by that name may reach the index of the
+other schema. Before going back to an earlier release, list such names and drop one index of each,
+as `nusadb-root` in each database:
+
+```sql
+SELECT name, count(*) FROM nusadb_indexes GROUP BY name HAVING count(*) > 1;
+```
+
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the
 bare name of its table, so an index on `app.docs` was taken for one on `public.docs`. This release
 records the schema too. An index recorded by an earlier release is read as an index on the table of

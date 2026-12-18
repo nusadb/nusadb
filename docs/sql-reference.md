@@ -1405,8 +1405,26 @@ function (`lower` for `(lower(email))`), the column's name for a cast of a colum
 and `expr` for any other expression. A part that repeats in one index is numbered (`expr`, `expr1`).
 The table name and the parts are shortened to keep the name within 63 bytes. When an index, a table,
 a view or a sequence holds that name already, a number is appended to the suffix: `_idx1`, `_idx2`,
-and so on. Index names are shared by every schema, so an index of `s.orders` does not take the name
-an index of `public.orders` holds. `CREATE INDEX IF NOT EXISTS` needs a name (`42601` without one).
+and so on. `CREATE INDEX IF NOT EXISTS` needs a name (`42601` without one).
+
+An index takes its name in the schema of its table, as a table does. Indexes of one name may stand
+in two schemas, while a second relation of that name in the same schema is refused with `42P07`
+(`relation "ix" already exists`). `CREATE INDEX IF NOT EXISTS` looks only in the schema of the
+table it names. `DROP INDEX app.ix` finds the index in `app` only, and a bare `DROP INDEX ix` takes
+the first schema of the `search_path` (then the default schema) that holds an index of that name;
+an index of any other schema is not found (`42704`, `index "ix" does not exist`). `COMMENT ON
+INDEX` and `ALTER INDEX` look an index up the same way. A `USING hnsw` vector index keeps a name no
+other index of the database holds.
+
+```sql
+CREATE SCHEMA app;
+CREATE TABLE app.t (a INT);
+CREATE TABLE t (a INT);
+CREATE INDEX ix ON app.t (a);
+CREATE INDEX ix ON t (a);            -- a second ix, in the default schema
+CREATE INDEX ix ON t (a);            -- 42P07: relation "ix" already exists
+DROP INDEX app.ix;                   -- drops the index of app.t only
+```
 
 `DROP INDEX` drops an index made with `CREATE INDEX`. The index a constraint holds goes only with
 the constraint: the index of a `PRIMARY KEY` or `UNIQUE` constraint, the one an `EXCLUDE`
@@ -4148,8 +4166,8 @@ name never reaches an object of schema `app` either. Views, sequences and the ca
 owners, comments and column defaults file a relation by one key, `schema.name` (the bare name in the
 default schema), so a key holds one relation: creating a relation whose key another schema's
 relation already holds (`app.t` while the default schema has `"app.t"`, or the other way round) is
-refused with `42P07`. An index takes its name in the schema of its table. Index names are also kept
-in one list for the whole database, so two indexes of one name in two schemas are still refused.
+refused with `42P07`. An index takes its name in the schema of its table, so two schemas may each
+hold an index of one name (see [Indexes](#indexes)).
 Enum types, composite types and domains share one type namespace as well (`42710` for a name
 taken by any of them); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another kind of type
 is `42809`. Types live in the default schema, where a table, view or materialized view has a row

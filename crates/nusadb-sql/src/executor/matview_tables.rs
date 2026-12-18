@@ -125,7 +125,7 @@ fn index_over(
                 && i.predicate.is_none()
                 && i.kind == nusadb_core::engine::IndexKind::BTree
         }) {
-        Some(def) => Ok(engine.lookup_index(&def.name)?),
+        Some(def) => Ok(engine.lookup_table_index(def.table, &def.name)?),
         None => Ok(None),
     }
 }

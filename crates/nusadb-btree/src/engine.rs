@@ -310,7 +310,9 @@ struct Catalog {
     next_table_id: u64,
     /// Secondary indexes by id: sorted entries `key bytes → row-ids`, payload = row-id.
     indexes: HashMap<u64, IndexState>,
-    idx_by_name: HashMap<String, u64>,
+    /// Index ids by the schema of their table and their name: an index takes its name in its
+    /// table's schema, so two schemas may each hold an index of one name.
+    idx_by_name: HashMap<(String, String), u64>,
     next_index_id: u64,
     /// `PRIMARY KEY` / `UNIQUE` constraints per table (the catalog family): each is backed
     /// by a unique index whose byte-level check is exempted (the SQL layer's scan-based
@@ -351,6 +353,21 @@ struct Catalog {
 }
 
 impl Catalog {
+    /// The key the name of index `def` is held under: its table's schema and its name. A table that
+    /// is not there (which no caller passes) counts as the default schema's.
+    fn index_name_key(&self, def: &IndexDef) -> (String, String) {
+        let schema = self.tables.get(&def.table.0).map_or_else(
+            || nusadb_core::PUBLIC_SCHEMA.to_owned(),
+            |t| t.schema.schema.clone(),
+        );
+        (schema, def.name.clone())
+    }
+
+    /// Release the name index `id` holds, wherever it is held.
+    fn forget_index_name(&mut self, id: u64) {
+        self.idx_by_name.retain(|_, held| *held != id);
+    }
+
     /// Whether `table`'s operations should be persisted (WAL + checkpoint). An unknown/absent id is
     /// treated as durable — the safe default (a persistent table is never silently dropped).
     fn table_is_durable(&self, table: u64) -> bool {
@@ -3353,7 +3370,8 @@ impl BtreeEngine {
                     },
                     None => IndexData::create(store)?,
                 };
-                cat.idx_by_name.insert(def.name.clone(), *index);
+                let key = cat.index_name_key(def);
+                cat.idx_by_name.insert(key, *index);
                 if let Some(old) = cat.indexes.insert(
                     *index,
                     IndexState {
@@ -3369,7 +3387,7 @@ impl BtreeEngine {
             },
             LoggedOp::DropIndex { txn: _, index } => {
                 if let Some(state) = cat.indexes.remove(index) {
-                    cat.idx_by_name.remove(&state.def.name);
+                    cat.forget_index_name(*index);
                     // Recovery has no readers: the dropped index's pages are free at once.
                     free_index_pages(store, &state)?;
                 }
@@ -9984,21 +10002,21 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         if !self.txn_exists(txn.0)? {
             return Err(unknown_txn(txn));
         }
-        if cat.idx_by_name.contains_key(&def.name) {
-            return Err(Error::ConstraintViolation(format!(
-                "index {} already exists",
-                def.name
-            )));
-        }
         if !cat.tables.contains_key(&def.table.0) {
             return Err(table_not_found(def.table));
+        }
+        let key = cat.index_name_key(def);
+        if cat.idx_by_name.contains_key(&key) {
+            return Err(Error::IndexExists {
+                name: def.name.clone(),
+            });
         }
         // An index built while another transaction has unfinished writes on the table would miss
         // them: the build only sees committed rows, and those writes were not indexed into it.
         self.lock_for_ddl(&cat, txn, def.table.0)?;
         let id = cat.next_index_id;
         cat.next_index_id += 1;
-        cat.idx_by_name.insert(def.name.clone(), id);
+        cat.idx_by_name.insert(key, id);
         Self::note_index_created(&cat, txn, id)?;
         self.note_layout_change(&cat, txn, def.table.0)?;
         cat.indexes.insert(
@@ -10050,7 +10068,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // redundant with `log_op` — it is the only place the parent link is still resolvable, so a
         // temp-table index correctly skips the WAL here.
         let parent_durable = cat.table_is_durable(state.def.table.0);
-        cat.idx_by_name.remove(&state.def.name);
+        cat.forget_index_name(id.0);
         // Queue the trees for page reclamation; purge frees them once this txn settles, and the
         // rollback path removes the entry again.
         self.queue_index_pages(txn.0, &state)?;
@@ -10069,7 +10087,39 @@ impl nusadb_core::StorageEngine for BtreeEngine {
 
     fn lookup_index(&self, name: &str) -> Result<Option<IndexId>> {
         let cat = self.catalog.read().map_err(|_| poisoned())?;
-        Ok(cat.idx_by_name.get(name).copied().map(IndexId))
+        let public = (nusadb_core::PUBLIC_SCHEMA.to_owned(), name.to_owned());
+        if let Some(id) = cat.idx_by_name.get(&public) {
+            return Ok(Some(IndexId(*id)));
+        }
+        Ok(cat
+            .idx_by_name
+            .iter()
+            .filter(|((_, n), _)| n == name)
+            .map(|(_, id)| *id)
+            .min()
+            .map(IndexId))
+    }
+
+    fn lookup_index_in(&self, schema: &str, name: &str) -> Result<Option<IndexId>> {
+        let cat = self.catalog.read().map_err(|_| poisoned())?;
+        Ok(cat
+            .idx_by_name
+            .get(&(schema.to_owned(), name.to_owned()))
+            .copied()
+            .map(IndexId))
+    }
+
+    fn lookup_table_index(&self, table: TableId, name: &str) -> Result<Option<IndexId>> {
+        let cat = self.catalog.read().map_err(|_| poisoned())?;
+        let Some(state) = cat.tables.get(&table.0) else {
+            return Ok(None);
+        };
+        Ok(cat
+            .idx_by_name
+            .get(&(state.schema.schema.clone(), name.to_owned()))
+            .copied()
+            .filter(|id| cat.indexes.get(id).is_some_and(|i| i.def.table == table))
+            .map(IndexId))
     }
 
     fn list_indexes(&self, table: TableId) -> Result<Vec<IndexDef>> {
@@ -11579,7 +11629,7 @@ impl BtreeEngine {
                     let cat = cat.get_mut()?;
                     if let Some(state) = cat.indexes.remove(&index) {
                         Self::forget_layout_change(cat, txn, state.def.table.0)?;
-                        cat.idx_by_name.remove(&state.def.name);
+                        cat.forget_index_name(index);
                         // Its trees go the way an aborted CREATE TABLE's does: queued, freed by
                         // purge once the transaction settles.
                         self.queue_index_pages(txn, &state)?;
@@ -11593,7 +11643,8 @@ impl BtreeEngine {
                         .map_err(|_| poisoned())?
                         .retain(|d| d.root != root);
                     let cat = cat.get_mut()?;
-                    cat.idx_by_name.insert(state.def.name.clone(), index);
+                    let key = cat.index_name_key(&state.def);
+                    cat.idx_by_name.insert(key, index);
                     cat.indexes.insert(index, state);
                 },
                 UndoOp::IndexInserted {
@@ -12578,7 +12629,7 @@ mod tests {
     fn drop_index_alone(engine: &BtreeEngine, txn: TxnId, id: IndexId) {
         let mut cat = engine.catalog.write().unwrap();
         let state = cat.indexes.remove(&id.0).unwrap();
-        cat.idx_by_name.remove(&state.def.name);
+        cat.forget_index_name(id.0);
         engine
             .log_op(
                 &cat,

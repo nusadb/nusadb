@@ -1099,6 +1099,9 @@ pub struct VectorIndexSpec {
 /// `DROP INDEX [IF EXISTS] name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropIndexPlan {
+    /// The schema the statement wrote, or `None` for a bare name, which the session's temporary
+    /// schema and `search_path` resolve.
+    pub schema: Option<String>,
     /// Index name.
     pub name: String,
     /// Whether `IF EXISTS` was given.

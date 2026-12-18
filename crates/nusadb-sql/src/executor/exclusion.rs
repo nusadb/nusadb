@@ -999,7 +999,7 @@ fn usable_index(
         if distinct.len() != order.len() {
             continue;
         }
-        if let Some(id) = engine.lookup_index(&def.name)? {
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)? {
             return Ok(Some((id, order)));
         }
     }
@@ -1023,7 +1023,7 @@ pub(super) fn register(
         // checked by scanning the table, as it is for one that owns none.
         Some(columns)
             if compiled.auto_index
-                && engine.lookup_index(name)?.is_none()
+                && engine.lookup_index_in(&table.schema, name)?.is_none()
                 && super::index_key::require_key_types(table, columns, &[]).is_ok() =>
         {
             let def = nusadb_core::IndexDef {
@@ -1067,9 +1067,9 @@ pub(super) fn drop_owned_index(
         .list_indexes_as_of(txn, table.id)?
         .iter()
         .any(|def| def.name == index);
-    if on_this_table && let Some(id) = engine.lookup_index(&index)? {
+    if on_this_table && let Some(id) = engine.lookup_table_index(table.id, &index)? {
         engine.drop_index(txn, id)?;
-        super::index_defs::forget(engine, txn, &index)?;
+        super::index_defs::forget(engine, txn, id)?;
     }
     Ok(())
 }

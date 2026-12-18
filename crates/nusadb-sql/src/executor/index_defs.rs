@@ -8,7 +8,8 @@
 //! `nusadb_index_options`, one row per index that has any (`(name, def)`). The row names the index
 //! by its name and by the engine's id of it, and is read only for the index of that name and that
 //! id: an index made again under the name, by this release or by an earlier one that keeps no such
-//! rows, is another index, and the row says nothing about it. An index keeps its name and its row
+//! rows, is another index, and the row says nothing about it. Indexes of one name in two schemas
+//! each keep their own row under that name, told apart by the id. An index keeps its name and its row
 //! through every operation that rebuilds it (`TRUNCATE`, `REINDEX`, a column rename or type
 //! change), which carries the row over to the rebuilt index's id. Every statement that drops an
 //! index removes the row with it (`DROP INDEX`, also of the partitions' indexes it takes along,
@@ -113,18 +114,87 @@ pub(super) fn record(
     let method = method
         .filter(|m| matches!(*m, "gin" | "gist" | "spgist"))
         .map(str::to_owned);
-    let Some(index) = engine.lookup_index(&def.name)? else {
-        return forget(engine, txn, &def.name);
+    let Some(index) = engine.lookup_table_index(def.table, &def.name)? else {
+        return Ok(());
     };
+    forget_rows(engine, txn, |name, held| {
+        name == def.name && held.is_none_or(|held| held == index)
+    })?;
     if method.is_none() && orders.iter().all(String::is_empty) {
-        return forget(engine, txn, &def.name);
+        return Ok(());
     }
     let options = IndexOptions {
         index,
         method,
         orders: orders.to_vec(),
     };
-    store_view_def(engine, txn, OPTIONS_CATALOG, &def.name, &options.encode())
+    insert_row(engine, txn, &def.name, &options)
+}
+
+/// Add the row `(name, options)` to the catalog, which may hold rows of other indexes of the name.
+fn insert_row(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    options: &IndexOptions,
+) -> Result<(), Error> {
+    let cat = ensure_view_catalog(engine, txn, OPTIONS_CATALOG)?;
+    let row = [
+        ast::Value::Text(name.to_owned()),
+        ast::Value::Text(options.encode()),
+    ];
+    engine.insert(txn, cat, &row::encode(&row, &OPTIONS_SCHEMA)?)?;
+    Ok(())
+}
+
+/// The row recorded for the index `name` whose id is `id`, if there is one.
+fn load_row(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    id: IndexId,
+) -> Result<Option<IndexOptions>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, OPTIONS_CATALOG)? else {
+        return Ok(None);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(n), ast::Value::Text(def)] =
+            row::decode(&bytes, &OPTIONS_SCHEMA)?.as_slice()
+            && n == name
+            && let Some(options) = IndexOptions::decode(def)
+            && options.index == id
+        {
+            return Ok(Some(options));
+        }
+    }
+    Ok(None)
+}
+
+/// Delete every row for which `gone(name, id)` holds; `id` is `None` for a row that does not read.
+fn forget_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    gone: impl Fn(&str, Option<IndexId>) -> bool,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, OPTIONS_CATALOG)? else {
+        return Ok(());
+    };
+    let mut doomed = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(name), ast::Value::Text(def)] =
+            row::decode(&bytes, &OPTIONS_SCHEMA)?.as_slice()
+            && gone(name, IndexOptions::decode(def).map(|o| o.index))
+        {
+            doomed.push(tid);
+        }
+    }
+    drop(scan);
+    for tid in doomed {
+        engine.delete(txn, cat.id, tid)?;
+    }
+    Ok(())
 }
 
 /// Carry what was recorded for the index `name` over to the id `to` a rebuild gave it in place of
@@ -139,56 +209,38 @@ pub(super) fn carry(
     from: IndexId,
     to: IndexId,
 ) -> Result<(), Error> {
-    let Some(mut options) = load_view_def(engine, txn, OPTIONS_CATALOG, name)?
-        .as_deref()
-        .and_then(IndexOptions::decode)
-        .filter(|o| o.index == from)
-    else {
+    let Some(mut options) = load_row(engine, txn, name, from)? else {
         return Ok(());
     };
+    forget_all(engine, txn, &[from])?;
     options.index = to;
-    store_view_def(engine, txn, OPTIONS_CATALOG, name, &options.encode())
+    insert_row(engine, txn, name, &options)
 }
 
-/// Forget what was recorded for the index `name` (it was dropped).
+/// Forget what was recorded for the index `id` (it was dropped).
 ///
 /// # Errors
 /// Storage errors.
-pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Result<(), Error> {
-    forget_all(engine, txn, &[name])
+pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId, id: IndexId) -> Result<(), Error> {
+    forget_all(engine, txn, &[id])
 }
 
-/// Forget what was recorded for each of the indexes `names` (they were dropped), in one pass over
+/// Forget what was recorded for each of the indexes `ids` (they were dropped), in one pass over
 /// the catalog.
 ///
 /// # Errors
 /// Storage errors.
-pub(super) fn forget_all<S: AsRef<str>>(
+pub(super) fn forget_all(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    names: &[S],
+    ids: &[IndexId],
 ) -> Result<(), Error> {
-    if names.is_empty() {
+    if ids.is_empty() {
         return Ok(());
     }
-    let Some(cat) = engine.lookup_table_as_of(txn, OPTIONS_CATALOG)? else {
-        return Ok(());
-    };
-    let names: std::collections::HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
-    let mut gone = Vec::new();
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        if let Some(ast::Value::Text(name)) = row::decode(&bytes, &OPTIONS_SCHEMA)?.first()
-            && names.contains(name.as_str())
-        {
-            gone.push(tid);
-        }
-    }
-    drop(scan);
-    for tid in gone {
-        engine.delete(txn, cat.id, tid)?;
-    }
-    Ok(())
+    forget_rows(engine, txn, |_, held| {
+        held.is_some_and(|held| ids.contains(&held))
+    })
 }
 
 /// Forget what was recorded for every index of `table` (it is being dropped).
@@ -200,12 +252,13 @@ pub(super) fn forget_table(
     txn: TxnId,
     table: nusadb_core::TableId,
 ) -> Result<(), Error> {
-    let names: Vec<String> = engine
-        .list_indexes_as_of(txn, table)?
-        .into_iter()
-        .map(|def| def.name)
-        .collect();
-    forget_all(engine, txn, &names)
+    let mut ids = Vec::new();
+    for def in engine.list_indexes_as_of(txn, table)? {
+        if let Some(id) = engine.lookup_table_index(table, &def.name)? {
+            ids.push(id);
+        }
+    }
+    forget_all(engine, txn, &ids)
 }
 
 /// Give the partition index `child`, just built from the index `parent` of its partitioned table,
@@ -219,13 +272,11 @@ pub(super) fn copy_to_partition(
     parent: &IndexDef,
     child: &IndexDef,
 ) -> Result<(), Error> {
-    let Some(parent_id) = engine.lookup_index(&parent.name)? else {
-        return forget(engine, txn, &child.name);
+    let Some(parent_id) = engine.lookup_table_index(parent.table, &parent.name)? else {
+        return record(engine, txn, child, None, &[]);
     };
-    let options = load_view_def(engine, txn, OPTIONS_CATALOG, &parent.name)?
-        .as_deref()
-        .and_then(IndexOptions::decode)
-        .filter(|o| o.fit(parent, parent_id));
+    let options =
+        load_row(engine, txn, &parent.name, parent_id)?.filter(|o| o.fit(parent, parent_id));
     record(
         engine,
         txn,
@@ -235,22 +286,22 @@ pub(super) fn copy_to_partition(
     )
 }
 
-/// Every recorded row, by index name.
+/// Every recorded row, by the id of its index.
 fn all_options(
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<HashMap<String, IndexOptions>, Error> {
+) -> Result<HashMap<IndexId, IndexOptions>, Error> {
     let mut out = HashMap::new();
     let Some(cat) = engine.lookup_table_as_of(txn, OPTIONS_CATALOG)? else {
         return Ok(out);
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
-        if let [ast::Value::Text(name), ast::Value::Text(def)] =
+        if let [ast::Value::Text(_), ast::Value::Text(def)] =
             row::decode(&bytes, &OPTIONS_SCHEMA)?.as_slice()
             && let Some(options) = IndexOptions::decode(def)
         {
-            out.insert(name.clone(), options);
+            out.insert(options.index, options);
         }
     }
     Ok(out)
@@ -550,12 +601,12 @@ pub(super) fn rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, E
             .chain(foreign_keys.iter().cloned())
             .collect();
         for def in indexes {
-            let id = engine.lookup_index(&def.name)?;
+            let id = engine.lookup_table_index(def.table, &def.name)?;
             // A constraint's index is built ascending with the default method.
             let backs_constraint =
                 foreign_keys.contains(&def.name) || id.is_some_and(|id| backing.contains(&id));
-            let own = options
-                .get(&def.name)
+            let own = id
+                .and_then(|id| options.get(&id))
                 .filter(|o| !backs_constraint && id.is_some_and(|id| o.fit(&def, id)));
             let method = own
                 .and_then(|o| o.method.clone())

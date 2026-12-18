@@ -1040,6 +1040,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // (analyze) on top of the catalog hook; reject clearly
         // until then so the surface stays honest.
         ast::Statement::DropIndex(di) => Ok(LogicalPlan::DropIndex(DropIndexPlan {
+            schema: di.schema,
             name: di.name,
             if_exists: di.if_exists,
         })),
@@ -2969,7 +2970,9 @@ fn drops_the_same_object(a: &LogicalPlan, b: &LogicalPlan) -> bool {
         (LogicalPlan::DropView(a), LogicalPlan::DropView(b)) => {
             a.schema == b.schema && a.name == b.name
         },
-        (LogicalPlan::DropIndex(a), LogicalPlan::DropIndex(b)) => a.name == b.name,
+        (LogicalPlan::DropIndex(a), LogicalPlan::DropIndex(b)) => {
+            a.schema == b.schema && a.name == b.name
+        },
         (LogicalPlan::DropSequence(a), LogicalPlan::DropSequence(b)) => a.name == b.name,
         (LogicalPlan::DropSchema(a), LogicalPlan::DropSchema(b)) => a.name == b.name,
         _ => false,

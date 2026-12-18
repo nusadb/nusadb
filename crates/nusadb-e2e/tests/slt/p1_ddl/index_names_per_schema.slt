@@ -1,0 +1,88 @@
+# An index takes its name in the schema of its table.
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE app.t (a INT, b INT)
+
+statement ok
+CREATE TABLE t (a INT, b INT)
+
+statement ok
+INSERT INTO app.t VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO t VALUES (1, 100), (3, 300)
+
+statement ok
+CREATE INDEX ix ON app.t (a)
+
+statement ok
+CREATE INDEX ix ON public.t (a)
+
+statement error relation "ix" already exists
+CREATE INDEX ix ON t (b)
+
+statement ok
+CREATE INDEX iy ON app.t (b)
+
+statement error index "iy" does not exist
+DROP INDEX public.iy
+
+statement ok
+CREATE INDEX iz ON app.t (b)
+
+statement ok
+CREATE INDEX IF NOT EXISTS iz ON t (b)
+
+query TT
+SELECT "schema", name FROM nusadb_indexes WHERE name IN ('ix', 'iy', 'iz') ORDER BY 1, 2
+----
+app ix
+app iy
+app iz
+public ix
+public iz
+
+query I
+SELECT b FROM app.t WHERE a = 1
+----
+10
+
+query I
+SELECT b FROM t WHERE a = 1
+----
+100
+
+statement ok
+DROP INDEX app.ix
+
+statement ok
+SET search_path = app
+
+statement ok
+DROP INDEX iz
+
+statement ok
+RESET search_path
+
+statement ok
+DROP INDEX iz
+
+statement ok
+DROP INDEX ix
+
+statement error index "iy" does not exist
+DROP INDEX iy
+
+query TT
+SELECT "schema", name FROM nusadb_indexes WHERE name IN ('ix', 'iy', 'iz') ORDER BY 1, 2
+----
+app iy
+
+statement ok
+DROP SCHEMA app CASCADE
+
+statement ok
+DROP TABLE t

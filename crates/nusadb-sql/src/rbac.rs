@@ -3138,7 +3138,7 @@ impl LegacyList {
                     && i.predicate.is_none()
                     && i.kind == nusadb_core::engine::IndexKind::BTree
             }) {
-            Some(def) => engine.lookup_index(&def.name)?,
+            Some(def) => engine.lookup_table_index(def.table, &def.name)?,
             None => None,
         };
         Ok(Some(Self {

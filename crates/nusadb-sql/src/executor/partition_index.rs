@@ -13,10 +13,12 @@
 //!
 //! Which partition index belongs to which index of the partitioned table is recorded in an
 //! engine-scoped SQL-layer catalog, `nusadb_partition_indexes`, one row per partition index:
-//! `(index name, parent index name)`. Index names are unique in the engine's catalog and are kept
-//! by every operation that rebuilds an index under the same name (`TRUNCATE`, `REINDEX`). A row
-//! counts only while it describes the tree as it is: the child index lies on a direct partition of
-//! the table the parent index lies on. A dropped index leaves no row behind ([`forget`]).
+//! `(index name, parent index name)`. Index names are kept by every operation that rebuilds an
+//! index under the same name (`TRUNCATE`, `REINDEX`). A row counts only while it describes the
+//! tree as it is: the child index lies on a direct partition of the table the parent index lies
+//! on. An index takes its name in its table's schema, so two trees in two schemas may hold rows of
+//! the same two names: the catalog keeps one row of a pair per tree that stands with it, and a
+//! row beyond that is removed when an index of the pair is dropped ([`forget`]) or detached.
 //!
 //! The link decides what follows the partitioned table's index: `DROP INDEX` on it drops the
 //! partitions' indexes too, and dropping one of those directly is refused (`2BP01`), as is
@@ -37,7 +39,7 @@
 //! and `DROP INDEX` followed by `CREATE INDEX` builds it on the existing partitions.
 #![allow(clippy::wildcard_imports)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nusadb_core::{IndexDef, Tid};
 
@@ -136,21 +138,49 @@ impl Links {
             .map(|(_, _, p)| p.as_str())
     }
 
-    /// Record `child` as the partition index of `parent`, replacing any earlier link of `child`.
+    /// Record `child`, an index of `partition`, as the partition index of `parent`. The catalog
+    /// keeps one row of a pair of names per tree that stands with it, so a row is added only while
+    /// it has fewer, and the rows of `child` that describe no tree any more are removed. Rows of
+    /// `child` are looked at only when there are any: a new name costs one insert.
     fn link(
         &mut self,
         engine: &dyn StorageEngine,
         txn: TxnId,
+        partition: &TableSchema,
         child: &str,
         parent: &str,
     ) -> Result<(), Error> {
         let catalog = ensure_catalog(engine, txn)?;
-        for (tid, name, _) in &self.rows {
-            if name == child {
-                engine.delete(txn, catalog, *tid)?;
+        if self.rows.iter().any(|(_, name, _)| name == child) {
+            let edges = edge_index_names(engine, txn)?;
+            let mut kept: HashMap<String, usize> = HashMap::new();
+            let mut rows = Vec::with_capacity(self.rows.len());
+            for (tid, name, linked) in std::mem::take(&mut self.rows) {
+                let held = if name == child {
+                    let trees = if linked == parent {
+                        trees_besides(&edges, partition, child, parent) + 1
+                    } else {
+                        trees_of(&edges, &name, &linked)
+                    };
+                    let count = kept.entry(linked.clone()).or_default();
+                    *count += 1;
+                    *count <= trees
+                } else {
+                    true
+                };
+                if held {
+                    rows.push((tid, name, linked));
+                } else {
+                    engine.delete(txn, catalog, tid)?;
+                }
+            }
+            self.rows = rows;
+            if kept.get(parent).copied().unwrap_or(0)
+                > trees_besides(&edges, partition, child, parent)
+            {
+                return Ok(());
             }
         }
-        self.rows.retain(|(_, name, _)| name != child);
         let row = [
             ast::Value::Text(child.to_owned()),
             ast::Value::Text(parent.to_owned()),
@@ -161,7 +191,8 @@ impl Links {
     }
 }
 
-/// Drop the links that name the index `name`, on either side: called when the index is dropped.
+/// Drop the links that name the index `name`, on either side, beyond the trees that still stand
+/// with them: called once the index is dropped.
 ///
 /// # Errors
 /// Storage errors.
@@ -169,18 +200,78 @@ pub(super) fn forget(engine: &dyn StorageEngine, txn: TxnId, name: &str) -> Resu
     forget_all(engine, txn, &HashSet::from([name]))
 }
 
-/// Drop the links that name any of the indexes `names`, on either side, in one pass over the
-/// catalog.
+/// Drop the links that name any of the indexes `names`, on either side, beyond the trees that
+/// still stand with them, in one pass over the catalog.
 fn forget_all(engine: &dyn StorageEngine, txn: TxnId, names: &HashSet<&str>) -> Result<(), Error> {
     let Some(catalog) = catalog(engine, txn)? else {
         return Ok(());
     };
-    for (tid, child, parent) in links(engine, txn)? {
-        if names.contains(child.as_str()) || names.contains(parent.as_str()) {
+    let named: Vec<_> = links(engine, txn)?
+        .into_iter()
+        .filter(|(_, child, parent)| {
+            names.contains(child.as_str()) || names.contains(parent.as_str())
+        })
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let edges = edge_index_names(engine, txn)?;
+    let mut kept: HashMap<(String, String), usize> = HashMap::new();
+    for (tid, child, parent) in named {
+        let trees = trees_of(&edges, &child, &parent);
+        let count = kept.entry((child, parent)).or_default();
+        *count += 1;
+        if *count > trees {
             engine.delete(txn, catalog, tid)?;
         }
     }
     Ok(())
+}
+
+/// One partition edge: the partition's id, its index names and its parent's index names.
+type Edge = (nusadb_core::TableId, HashSet<String>, HashSet<String>);
+
+/// The index names on each side of every partition edge.
+fn edge_index_names(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Edge>, Error> {
+    let mut out = Vec::new();
+    if !super::partition::has_any(engine, txn)? {
+        return Ok(out);
+    }
+    let names = |table: &TableSchema| -> Result<HashSet<String>, Error> {
+        Ok(engine
+            .list_indexes_as_of(txn, table.id)?
+            .into_iter()
+            .map(|d| d.name)
+            .collect())
+    };
+    for (child, parent) in super::partition::partition_edges(engine, txn)? {
+        if let (Some(child), Some(parent)) = (
+            table_of(&child, engine, txn)?,
+            table_of(&parent, engine, txn)?,
+        ) {
+            out.push((child.id, names(&child)?, names(&parent)?));
+        }
+    }
+    Ok(out)
+}
+
+/// How many trees stand with the link `(child, parent)`: partitions holding an index `child`
+/// whose parent holds an index `parent`.
+fn trees_of(edges: &[Edge], child: &str, parent: &str) -> usize {
+    edges
+        .iter()
+        .filter(|(_, below, above)| below.contains(child) && above.contains(parent))
+        .count()
+}
+
+/// [`trees_of`] but for the tree of `partition`'s edge.
+fn trees_besides(edges: &[Edge], partition: &TableSchema, child: &str, parent: &str) -> usize {
+    edges
+        .iter()
+        .filter(|(id, below, above)| {
+            *id != partition.id && below.contains(child) && above.contains(parent)
+        })
+        .count()
 }
 
 /// The schema-qualified key of `table`, as the partition catalog names it.
@@ -237,7 +328,7 @@ fn own_indexes(
     let backing = super::unique_index::backing_index_ids(table, engine)?;
     let mut out = Vec::new();
     for def in engine.list_indexes_as_of(txn, table.id)? {
-        if let Some(id) = engine.lookup_index(&def.name)?
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)?
             && !backing.contains(&id)
         {
             out.push(def);
@@ -302,11 +393,13 @@ fn ensure_on_partition(
             && links.standing_parent_of(&def.name, &standing) == Some(parent.name.as_str())
     });
     let child = if let Some(def) = linked_to_parent {
+        // The row may be another tree's of the same names: this tree keeps its own.
+        links.link(engine, txn, partition, &def.name, &parent.name)?;
         def.clone()
     } else if let Some(def) = existing.iter().find(|def| {
         equivalent(def, parent) && links.standing_parent_of(&def.name, &standing).is_none()
     }) {
-        links.link(engine, txn, &def.name, &parent.name)?;
+        links.link(engine, txn, partition, &def.name, &parent.name)?;
         def.clone()
     } else {
         let def = IndexDef {
@@ -316,7 +409,7 @@ fn ensure_on_partition(
         };
         super::ddl::build_index(&def, engine, txn)?;
         super::index_defs::copy_to_partition(engine, txn, parent, &def)?;
-        links.link(engine, txn, &def.name, &parent.name)?;
+        links.link(engine, txn, partition, &def.name, &parent.name)?;
         def
     };
     if is_partitioned(partition, engine, txn)? {
@@ -400,8 +493,13 @@ pub(super) fn detached(
         .into_iter()
         .map(|d| d.name)
         .collect();
+    // One row per index of the partition: a tree of the same names in another schema keeps its.
+    let mut seen: HashSet<String> = HashSet::new();
     for (tid, child, linked_parent) in links(engine, txn)? {
-        if own.contains(&child) && parent_indexes.contains(&linked_parent) {
+        if own.contains(&child)
+            && parent_indexes.contains(&linked_parent)
+            && seen.insert(child.clone())
+        {
             engine.delete(txn, catalog, tid)?;
         }
     }
@@ -425,18 +523,15 @@ fn live_parent(
     let Some(parent_table) = table_of(&parent_key, engine, txn)? else {
         return Ok(None);
     };
-    let Some(parent_index) = links(engine, txn)?
-        .into_iter()
-        .find(|(_, child, _)| child == name)
-        .map(|(_, _, parent)| parent)
-    else {
-        return Ok(None);
-    };
-    let stands = engine
+    let standing: HashSet<String> = engine
         .list_indexes_as_of(txn, parent_table.id)?
-        .iter()
-        .any(|d| d.name == parent_index);
-    Ok(stands.then_some((parent_index, parent_table)))
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    Ok(links(engine, txn)?
+        .into_iter()
+        .find(|(_, child, parent)| child == name && standing.contains(parent))
+        .map(|(_, _, parent)| (parent, parent_table)))
 }
 
 /// The partition indexes linked to the index `name` of `table`, at every level below it, deepest
@@ -450,6 +545,19 @@ pub(super) fn children_of(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(TableSchema, String)>, Error> {
+    Ok(linked_children(table, name, engine, txn)?
+        .into_iter()
+        .map(|(partition, child, _)| (partition, child))
+        .collect())
+}
+
+/// [`children_of`], each with the name of the index above it that it is linked to.
+fn linked_children(
+    table: &TableSchema,
+    name: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(TableSchema, String, String)>, Error> {
     let mut out = Vec::new();
     if !is_partitioned(table, engine, txn)? {
         return Ok(out);
@@ -473,7 +581,7 @@ pub(super) fn children_of(
                             .iter()
                             .any(|(_, child, p)| *child == def.name && p == index)
                     {
-                        next.push((partition.clone(), def.name));
+                        next.push((partition.clone(), def.name, index.clone()));
                     }
                 }
             }
@@ -482,7 +590,10 @@ pub(super) fn children_of(
             break;
         }
         out.extend(next.iter().cloned());
-        level = next;
+        level = next
+            .into_iter()
+            .map(|(partition, child, _)| (partition, child))
+            .collect();
     }
     out.reverse();
     Ok(out)
@@ -525,22 +636,26 @@ pub(super) fn dropping(
             message: format!(
                 "cannot drop index \"{name}\" because index \"{parent_index}\" on partitioned \
                  table \"{}\" requires it; drop \"{parent_index}\" instead",
-                parent_table.name
+                crate::analyzer::qualified_display(&parent_table.schema, &parent_table.name)
             ),
             sqlstate: "2BP01", // dependent_objects_still_exist
         });
     }
-    let children = children_of(table, name, engine, txn)?;
-    for (partition, child) in &children {
-        if let Some(id) = engine.lookup_index(child)? {
+    let children = linked_children(table, name, engine, txn)?;
+    let mut dropped = Vec::new();
+    for (partition, child, _) in &children {
+        if let Some(id) = engine.lookup_table_index(partition.id, child)? {
             engine.drop_index(txn, id)?;
+            dropped.push(id);
         }
         // A comment on the dropped index goes with it.
         super::comment::prune_table(engine, txn, &partition.schema, &partition.name)?;
     }
-    let mut names: HashSet<&str> = children.iter().map(|(_, child)| child.as_str()).collect();
-    names.insert(name);
-    let dropped: Vec<&str> = names.iter().copied().collect();
     super::index_defs::forget_all(engine, txn, &dropped)?;
+    let mut names: HashSet<&str> = children
+        .iter()
+        .map(|(_, child, _)| child.as_str())
+        .collect();
+    names.insert(name);
     forget_all(engine, txn, &names)
 }

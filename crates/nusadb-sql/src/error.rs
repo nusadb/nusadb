@@ -231,7 +231,7 @@ pub enum Error {
     },
 
     /// `DROP INDEX` named an index that does not exist (and no `IF EXISTS` clause was given).
-    #[error("index not found: {name}")]
+    #[error("index \"{name}\" does not exist")]
     IndexNotFound {
         /// The unresolved index name.
         name: String,

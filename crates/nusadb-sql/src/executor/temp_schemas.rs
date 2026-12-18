@@ -878,6 +878,7 @@ mod tests {
         };
         let definition = [
             PhysicalPlan::DropIndex(DropIndexPlan {
+                schema: None,
                 name: "i".to_owned(),
                 if_exists: false,
             }),

@@ -286,6 +286,9 @@ pub struct DropTable {
 /// [`Error::Unsupported`](crate::error::Error::Unsupported).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropIndex {
+    /// The schema written before the name, or `None` for a bare name (resolved through the
+    /// session's `search_path`).
+    pub schema: Option<String>,
     /// Index name.
     pub name: String,
     /// Whether `IF EXISTS` was specified.

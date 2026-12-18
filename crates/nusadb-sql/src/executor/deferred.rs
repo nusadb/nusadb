@@ -1544,7 +1544,7 @@ fn index_over(
         if distinct.len() != order.len() {
             continue;
         }
-        if let Some(id) = engine.lookup_index(&def.name)? {
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)? {
             return Ok(Some((id, order)));
         }
     }

@@ -3608,9 +3608,27 @@ fn dispatch_plan(
         // transaction (so `DROP TABLE a, b` is atomic); the first error aborts the rest and
         // the last child's result is the statement's.
         PhysicalPlan::Batch(children) => {
+            // An index the list names twice (`DROP INDEX i, public.i`) is dropped once: each name
+            // is resolved before any is dropped, and a later name of an index already named is
+            // passed over.
+            let mut named: Vec<(String, String)> = Vec::new();
+            let mut skip = Vec::with_capacity(children.len());
+            for child in &children {
+                let key = match child {
+                    PhysicalPlan::DropIndex(p) => {
+                        comment::resolve_index(engine, txn, p.schema.as_deref(), &p.name)?
+                            .map(|(schema, _)| (schema, p.name.clone()))
+                    },
+                    _ => None,
+                };
+                skip.push(key.as_ref().is_some_and(|k| named.contains(k)));
+                named.extend(key);
+            }
             let mut last = None;
-            for child in children {
-                last = Some(dispatch(child, engine, txn)?);
+            for (child, skipped) in children.into_iter().zip(skip) {
+                if !skipped {
+                    last = Some(dispatch(child, engine, txn)?);
+                }
             }
             last.ok_or_else(|| Error::Internal("empty statement batch".to_owned()))
         },
@@ -5033,7 +5051,7 @@ pub(super) fn scannable_indexes_of(
         .iter()
         .any(|c| matches!(c.ty, ColumnType::Char(_)));
     for mut def in defs {
-        let Some(id) = engine.lookup_index(&def.name)? else {
+        let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
             continue;
         };
         if !engine.index_is_complete(id)? {
@@ -7843,7 +7861,7 @@ fn drop_backing_table(
 ) -> Result<(), Error> {
     index_defs::forget_table(engine, txn, table.id)?;
     for def in engine.list_indexes_as_of(txn, table.id)? {
-        if let Some(id) = engine.lookup_index(&def.name)? {
+        if let Some(id) = engine.lookup_table_index(def.table, &def.name)? {
             engine.drop_index(txn, id)?;
         }
     }
@@ -7939,16 +7957,19 @@ pub(super) fn filed_key_is(
     Ok(object_schema::filed_in(engine, txn, kind, key)?.is_none_or(|filed| filed == schema))
 }
 
-/// Whether an index named `name` is on a table of `schema`. Index names are kept in one list for
-/// every schema, so the index found by the name is checked for its table's schema. An index with no
-/// user table behind it is a system catalog's, of the default schema.
+/// Whether an index named `name` is on a table of `schema`: a B-tree index the engine holds under
+/// that schema, or a vector index of a table there. An index with no user table behind it is a
+/// system catalog's, of the default schema.
 fn index_in_schema(
     engine: &dyn StorageEngine,
     txn: TxnId,
     schema: &str,
     name: &str,
 ) -> Result<bool, Error> {
-    if engine.lookup_index(name)?.is_none() && !vector_index_exists(engine, txn, name)? {
+    if engine.lookup_index_in(schema, name)?.is_some() {
+        return Ok(true);
+    }
+    if !vector_index_exists(engine, txn, name)? {
         return Ok(false);
     }
     let owners = comment::index_owners(engine, txn, None, name)?;

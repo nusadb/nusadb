@@ -1882,10 +1882,14 @@ pub(super) fn convert_drop(
                     cascade,
                 }))
             },
-            sql::ObjectType::Index => Ok(ast::Statement::DropIndex(ast::DropIndex {
-                name: object_name(name)?,
-                if_exists,
-            })),
+            sql::ObjectType::Index => {
+                let (schema, name) = table_ref_name(name)?;
+                Ok(ast::Statement::DropIndex(ast::DropIndex {
+                    schema,
+                    name,
+                    if_exists,
+                }))
+            },
             sql::ObjectType::View => {
                 let (schema, name) = table_ref_name(name)?;
                 Ok(ast::Statement::DropView(ast::DropView {

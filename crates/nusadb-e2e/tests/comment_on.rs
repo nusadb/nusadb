@@ -92,7 +92,7 @@ fn comments_survive_a_reopen() {
             &engine,
             "COMMENT ON CONSTRAINT v_pos ON app.t IS 'positive'",
         );
-        run(&engine, "COMMENT ON INDEX t_v_idx IS 'by value'");
+        run(&engine, "COMMENT ON INDEX app.t_v_idx IS 'by value'");
         run(&engine, "COMMENT ON FUNCTION twice(int) IS 'doubles'");
         run(&engine, "COMMENT ON SCHEMA app IS 'the app'");
         run(&engine, "COMMENT ON SEQUENCE app.s IS 'ids'");
@@ -193,7 +193,7 @@ fn cascaded_drops_take_the_comments_along() {
         "COMMENT ON CONSTRAINT child_fk ON app.child IS 'parent link'",
     );
     run(&engine, "COMMENT ON COLUMN app.t.v IS 'value'");
-    run(&engine, "COMMENT ON INDEX t_v_idx IS 'by value'");
+    run(&engine, "COMMENT ON INDEX app.t_v_idx IS 'by value'");
     run(
         &engine,
         "COMMENT ON CONSTRAINT v_pos ON app.t IS 'positive'",

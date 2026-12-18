@@ -623,7 +623,7 @@ pub enum ScanDirection {
 /// metadata for the SQL layer, not something the engine interprets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDef {
-    /// Index name (unique within the catalog).
+    /// Index name, unique among the indexes of its table's schema.
     pub name: String,
     /// The table this index covers.
     pub table: TableId,
@@ -1297,10 +1297,29 @@ pub trait StorageEngine: Send + Sync {
         Err(unsupported("drop_index"))
     }
 
-    /// Resolve an index name to its id, or `Ok(None)` if it does not exist. Default `Ok(None)`.
+    /// Resolve an index name to its id, or `Ok(None)` if no index holds it. An index takes its
+    /// name in its table's schema, so a name may be held in several schemas: this answers the
+    /// default schema's index of that name if there is one, and otherwise one of the others.
+    /// Resolve a name a statement gives with [`lookup_index_in`](Self::lookup_index_in) and the
+    /// index of a known table with [`lookup_table_index`](Self::lookup_table_index). Default
+    /// `Ok(None)`.
     fn lookup_index(&self, name: &str) -> Result<Option<IndexId>> {
         let _ = name;
         Ok(None)
+    }
+
+    /// The index named `name` on a table of `schema`, or `Ok(None)`. The default, for an engine
+    /// that keeps one list of index names, ignores `schema`.
+    fn lookup_index_in(&self, schema: &str, name: &str) -> Result<Option<IndexId>> {
+        let _ = schema;
+        self.lookup_index(name)
+    }
+
+    /// The index named `name` on `table`, or `Ok(None)`. The default, for an engine that keeps
+    /// one list of index names, ignores `table`.
+    fn lookup_table_index(&self, table: TableId, name: &str) -> Result<Option<IndexId>> {
+        let _ = table;
+        self.lookup_index(name)
     }
 
     /// List the indexes defined on `table` (for the planner). Default empty.

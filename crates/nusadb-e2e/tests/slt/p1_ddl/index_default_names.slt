@@ -116,5 +116,5 @@ DROP INDEX pt1_lower_k_idx
 statement ok
 DROP INDEX pt_lower_k_idx
 
-statement error index not found
+statement error index "pt2_lower_k_idx" does not exist
 DROP INDEX pt2_lower_k_idx

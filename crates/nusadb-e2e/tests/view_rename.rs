@@ -443,7 +443,6 @@ async fn sequences_and_indexes_keep_their_names() {
         "ALTER SEQUENCE app.s RENAME TO s2",
         "ALTER TABLE s RENAME TO s2",
         "ALTER INDEX i RENAME TO j",
-        "ALTER INDEX ai RENAME TO j",
         "ALTER INDEX app.ai RENAME TO j",
         "ALTER TABLE i RENAME TO j",
     ] {
@@ -460,6 +459,8 @@ async fn sequences_and_indexes_keep_their_names() {
     // Missing, and of another kind.
     refused(&mut db.root, "ALTER SEQUENCE nosuch RENAME TO s2", "42P01").await;
     refused(&mut db.root, "ALTER INDEX nosuch RENAME TO j", "42P01").await;
+    // An index of a schema the search path does not name is not found by its bare name.
+    refused(&mut db.root, "ALTER INDEX ai RENAME TO j", "42P01").await;
     ok(&mut db.root, "ALTER SEQUENCE IF EXISTS nosuch RENAME TO s2").await;
     ok(&mut db.root, "ALTER INDEX IF EXISTS nosuch RENAME TO j").await;
     refused(&mut db.root, "ALTER SEQUENCE t RENAME TO s2", WRONG_KIND).await;

@@ -174,7 +174,7 @@ fn user_unique_indexes(
     let backing = backing_index_ids(table, engine)?;
     let mut out = Vec::new();
     for def in defs {
-        let Some(id) = engine.lookup_index(&def.name)? else {
+        let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
             continue;
         };
         if backing.contains(&id) {

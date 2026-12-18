@@ -159,7 +159,7 @@ fn index_ids(engine: &dyn StorageEngine, txn: TxnId) -> Result<HashSet<IndexId>,
     for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
         if let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? {
             for def in engine.list_indexes_as_of(txn, table.id)? {
-                if let Some(id) = engine.lookup_index(&def.name)? {
+                if let Some(id) = engine.lookup_table_index(def.table, &def.name)? {
                     out.insert(id);
                 }
             }
@@ -210,7 +210,7 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
         }
         for def in engine.list_indexes_as_of(txn, table.id)? {
             if reads_char(&def, &table)
-                && let Some(id) = engine.lookup_index(&def.name)?
+                && let Some(id) = engine.lookup_table_index(def.table, &def.name)?
             {
                 legacy.push(id);
             }
@@ -404,7 +404,7 @@ pub(super) fn run_reindex(
             if !wanted(&def.name) {
                 continue;
             }
-            let Some(id) = engine.lookup_index(&def.name)? else {
+            let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
                 continue;
             };
             if !reads_char(&def, &table) || !state.is_legacy(id) {
@@ -821,7 +821,7 @@ fn rebuild_key_constraint(
             .into_iter()
             .find(|k| k.name == fk.name)
             .and_then(|k| k.index);
-        let named = engine.lookup_index(&fk.name)?;
+        let named = engine.lookup_table_index(fk.child_table, &fk.name)?;
         if named.is_some() && named != own {
             let child = engine
                 .lookup_table_by_id_as_of(txn, fk.child_table)?
@@ -875,9 +875,11 @@ pub(super) fn verify_key(
     columns: &[String],
     nulls_not_distinct: bool,
 ) -> Result<(), Error> {
-    engine.lookup_index(name)?.map_or(Ok(()), |id| {
-        verify_unique(engine, txn, table, id, columns, nulls_not_distinct, name)
-    })
+    engine
+        .lookup_table_index(table.id, name)?
+        .map_or(Ok(()), |id| {
+            verify_unique(engine, txn, table, id, columns, nulls_not_distinct, name)
+        })
 }
 
 /// Refuse with `42P07` when a primary key, unique or foreign key constraint of `table` that
@@ -900,7 +902,7 @@ pub(super) fn require_free_names(
                 | nusadb_core::ConstraintKind::Unique
                 | nusadb_core::ConstraintKind::ForeignKey
         ) && c.index.is_none();
-        if lost && wanted(&c) && engine.lookup_index(&c.name)?.is_some() {
+        if lost && wanted(&c) && engine.lookup_index_in(&table.schema, &c.name)?.is_some() {
             return Err(name_taken(&c.name, table));
         }
     }

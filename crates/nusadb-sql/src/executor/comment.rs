@@ -502,16 +502,9 @@ fn resolve(
                 || name.clone(),
                 |s| crate::analyzer::qualified_display(s, name),
             );
-            let mut owners = match schema {
-                Some(schema) => index_owners(engine, txn, Some(schema), name)?,
-                None => index_owners_by_bare_name(engine, txn, name)?.unwrap_or_default(),
-            };
-            if owners.len() > 1 {
-                return Err(Error::InvalidStatement(format!(
-                    "index name \"{name}\" is ambiguous; qualify it with its schema"
-                )));
-            }
-            let Some((owner_schema, owner_table)) = owners.pop() else {
+            let Some((owner_schema, owner_table)) =
+                resolve_index(engine, txn, schema.as_deref(), name)?
+            else {
                 return Err(Error::IndexNotFound { name: display });
             };
             let key = CommentKey::new(INDEX, &owner_schema, &owner_table, name);
@@ -772,29 +765,51 @@ pub(super) fn index_owners(
     Ok(owners)
 }
 
-/// [`index_owners`] of the index a statement names by the bare `name`, or `None` when the name
-/// reaches no index there. Index names are kept in one list for every schema, but a bare name finds
-/// one of another session's temporary tables only as through the `search_path` (see
-/// [`reached_by_bare_name`](super::temp_schemas::reached_by_bare_name)).
+/// The `(schema, table)` of the index a statement names: `schema.name` in that schema only, and a
+/// bare `name` in the first schema that holds an index of that name among the session's temporary
+/// schema, its `search_path` and the default schema, in that order, and then, for a name holding a
+/// dot, in the schema it starts with (the name a constraint's index of that schema has). An index
+/// of another schema is never found by a bare name. `None` when no index is found.
 ///
 /// # Errors
 /// As [`index_owners`], and as [`check_pinned`](super::temp_schemas::check_pinned).
-pub(super) fn index_owners_by_bare_name(
+pub(super) fn resolve_index(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    schema: Option<&str>,
     name: &str,
-) -> Result<Option<Vec<(String, String)>>, Error> {
-    let found = index_owners(engine, txn, None, name)?;
-    let mut owners = Vec::with_capacity(found.len());
-    let mut passed_over = false;
-    for (schema, table) in found {
-        if super::temp_schemas::reached_by_bare_name(engine, txn, &schema)? {
-            owners.push((schema, table));
-        } else {
-            passed_over = true;
+) -> Result<Option<(String, String)>, Error> {
+    if let Some(schema) = schema {
+        return Ok(index_owners(engine, txn, Some(schema), name)?
+            .into_iter()
+            .next());
+    }
+    let mut path = Vec::new();
+    path.extend(super::session_ctx::current_temp_schema());
+    path.extend(super::function::pinned_search_path(engine));
+    path.push(nusadb_core::PUBLIC_SCHEMA.to_owned());
+    let mut seen = HashSet::new();
+    for schema in path {
+        if !seen.insert(schema.clone())
+            || !super::temp_schemas::reached_by_bare_name(engine, txn, &schema)?
+        {
+            continue;
+        }
+        if let Some(found) = index_owners(engine, txn, Some(&schema), name)?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(found));
         }
     }
-    Ok((!owners.is_empty() || !passed_over).then_some(owners))
+    // The index of a constraint of another schema's table is named `schema.name`, which reaches it
+    // in that schema.
+    if let Some((schema, _)) = name.split_once('.') {
+        return Ok(index_owners(engine, txn, Some(schema), name)?
+            .into_iter()
+            .next());
+    }
+    Ok(None)
 }
 
 /// The drop of an object: remove its comment, under the same key lock a comment on it takes, so

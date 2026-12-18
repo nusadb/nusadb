@@ -3388,7 +3388,7 @@ pub(super) fn constraint_index(
     c: &nusadb_core::Constraint,
 ) -> Result<Option<nusadb_core::IndexId>, Error> {
     Ok(engine
-        .lookup_index(&c.name)?
+        .lookup_table_index(c.table, &c.name)?
         .filter(|id| c.index == Some(*id)))
 }
 
@@ -5244,7 +5244,7 @@ pub(super) fn secondary_index_targets(
         HashSet::new()
     };
     for def in defs {
-        let Some(id) = engine.lookup_index(&def.name)? else {
+        let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
             continue;
         };
         // An index that cannot be resolved against the current schema (its key columns dropped,
@@ -7331,7 +7331,7 @@ fn truncate_rebuild(
             engine.drop_constraint(txn, table.id, &c.name)?;
         }
         for def in &s.indexes {
-            if let Some(id) = engine.lookup_index(&def.name)? {
+            if let Some(id) = engine.lookup_table_index(def.table, &def.name)? {
                 engine.drop_index(txn, id)?;
                 old_index_ids.insert(def.name.clone(), id);
             }

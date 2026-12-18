@@ -233,7 +233,7 @@ TRIGGER purchases orders_log
 
 # Dropping an object drops its comment.
 statement ok
-DROP INDEX orders_qty_idx
+DROP INDEX app.orders_qty_idx
 
 statement ok
 ALTER TABLE app.purchases DROP CONSTRAINT qty_pos

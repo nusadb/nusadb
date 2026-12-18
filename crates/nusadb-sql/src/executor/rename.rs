@@ -170,10 +170,7 @@ fn find(
     if qualified || !matches!(written, RenamedAs::Table | RenamedAs::Index) {
         return Ok(None);
     }
-    let owners = comment::index_owners_by_bare_name(engine, txn, name)?.unwrap_or_default();
-    Ok(owners
-        .into_iter()
-        .next()
+    Ok(comment::resolve_index(engine, txn, None, name)?
         .map(|(owner_schema, _)| (owner_schema, Relation::Index)))
 }
 

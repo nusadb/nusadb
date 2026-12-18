@@ -1641,7 +1641,7 @@ fn copy_like_metadata(
             // above.
             if exclusion_indexes.contains(&index.name)
                 || engine
-                    .lookup_index(&index.name)?
+                    .lookup_table_index(index.table, &index.name)?
                     .is_some_and(|iid| backing.contains(&iid))
             {
                 continue;
@@ -2581,7 +2581,7 @@ fn drop_table_with(
             let backing: std::collections::HashSet<_> =
                 constraints.iter().filter_map(|c| c.index).collect();
             for def in engine.list_indexes(schema.id)? {
-                if let Some(id) = engine.lookup_index(&def.name)?
+                if let Some(id) = engine.lookup_table_index(def.table, &def.name)?
                     && !backing.contains(&id)
                 {
                     engine.drop_index(txn, id)?;
@@ -3546,10 +3546,6 @@ pub(super) fn run_create_index(
         }
         return Ok(ExecutionResult::IndexCreated);
     }
-    if plan.if_not_exists && engine.lookup_index(&plan.def.name)?.is_some() {
-        crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
-        return Ok(ExecutionResult::IndexCreated);
-    }
     // An index takes its name in its table's schema, where a table, view or sequence may hold it.
     // The table was found when the statement was planned; another transaction may have dropped it
     // since, with its schema or on its own.
@@ -3572,6 +3568,17 @@ pub(super) fn run_create_index(
         &plan.def.name,
         super::Relation::Index,
     )?;
+    // A `USING hnsw` index takes a name no other index of the database holds.
+    if super::vector_index_exists(engine, txn, &plan.def.name)? {
+        if plan.if_not_exists {
+            crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
+            return Ok(ExecutionResult::IndexCreated);
+        }
+        return Err(nusadb_core::Error::IndexExists {
+            name: plan.def.name.clone(),
+        }
+        .into());
+    }
     build_index(&plan.def, engine, txn).map_err(|e| match e {
         Error::Core(nusadb_core::Error::TableNotFound { .. }) => gone(),
         other => other,
@@ -3623,7 +3630,7 @@ pub(super) fn index_name_taken(
     schema: &str,
     name: &str,
 ) -> Result<bool, Error> {
-    Ok(engine.lookup_index(name)?.is_some()
+    Ok(engine.lookup_index_in(schema, name)?.is_some()
         || super::vector_index_exists(engine, txn, name)?
         || super::relation_named(engine, txn, schema, name)?.is_some())
 }
@@ -3648,7 +3655,7 @@ pub(super) fn build_index(
     // Backfill existing rows so an index created on a populated table is not missing them (which
     // would make a later index scan return wrong results).
     if let (Some(id), Some(table)) = (
-        engine.lookup_index(&def.name)?,
+        engine.lookup_table_index(def.table, &def.name)?,
         dml::schema_by_id(engine, txn, def.table)?,
     ) && let Some(target) = dml::build_index_target(id, &table, def)
     {
@@ -3674,56 +3681,64 @@ pub(super) fn run_drop_index(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
-    // The table the index is on, whose comments are re-checked once the index is gone.
-    let owners = super::comment::index_owners_by_bare_name(engine, txn, &plan.name)?;
-    let Some(owners) = owners else {
+    let display = plan.schema.as_deref().map_or_else(
+        || plan.name.clone(),
+        |s| crate::analyzer::qualified_display(s, &plan.name),
+    );
+    let missing = || -> Result<ExecutionResult, Error> {
         if plan.if_exists {
-            crate::notice::skipped_missing(&format!("index \"{}\"", plan.name));
+            crate::notice::skipped_missing(&format!("index \"{display}\""));
             return Ok(ExecutionResult::IndexDropped);
         }
-        return Err(Error::IndexNotFound {
-            name: plan.name.clone(),
-        });
+        Err(Error::IndexNotFound {
+            name: display.clone(),
+        })
     };
-    for (schema, name) in &owners {
-        super::temp_schemas::check_pinned(engine, txn, schema)?;
-        super::ownership::require_relation(engine, txn, schema, name, "drop an index on")?;
-    }
-    if let Some(id) = engine.lookup_index(&plan.name)? {
+    // The table the index is on, whose comments are re-checked once the index is gone.
+    let Some((schema, table)) =
+        super::comment::resolve_index(engine, txn, plan.schema.as_deref(), &plan.name)?
+    else {
         // An index with no user table behind it is a system catalog's, which nobody drops.
-        if owners.is_empty() {
+        let default_schema = plan
+            .schema
+            .as_deref()
+            .is_none_or(|s| s == nusadb_core::PUBLIC_SCHEMA);
+        if default_schema
+            && engine
+                .lookup_index_in(nusadb_core::PUBLIC_SCHEMA, &plan.name)?
+                .is_some()
+        {
             return Err(Error::PermissionDenied(format!(
                 "index \"{}\" belongs to a system catalog and cannot be dropped",
                 plan.name
             )));
         }
+        return missing();
+    };
+    super::temp_schemas::check_pinned(engine, txn, &schema)?;
+    super::ownership::require_relation(engine, txn, &schema, &table, "drop an index on")?;
+    let owners = [(schema.clone(), table.clone())];
+    let found = engine.lookup_table_as_of_in(txn, &schema, &table)?;
+    let id = match &found {
+        Some(found) => engine.lookup_table_index(found.id, &plan.name)?,
+        None => None,
+    };
+    if let (Some(id), Some(found)) = (id, &found) {
         // An index a constraint holds goes only with the constraint.
         refuse_constraint_index(engine, txn, &owners, &plan.name, id)?;
         // An index on a partitioned table takes its partitions' indexes with it, and a partition's
         // index stays while the partitioned table's index needs it.
-        for (schema, name) in &owners {
-            if let Some(table) = engine.lookup_table_as_of_in(txn, schema, name)? {
-                super::partition_index::dropping(&table, &plan.name, engine, txn)?;
-            }
-        }
+        super::partition_index::dropping(found, &plan.name, engine, txn)?;
         engine.drop_index(txn, id)?;
-        super::index_defs::forget(engine, txn, &plan.name)?;
+        super::index_defs::forget(engine, txn, id)?;
     } else {
-        // Not an engine B-tree index — it may be a `USING hnsw` vector index, recorded in
-        // the SQL-layer catalog. Drop that if present; otherwise it truly does not exist.
-        let dropped = super::delete_vector_index(engine, txn, &plan.name)?;
-        if !dropped && !plan.if_exists {
-            return Err(Error::IndexNotFound {
-                name: plan.name.clone(),
-            });
-        }
-        if !dropped {
-            crate::notice::skipped_missing(&format!("index \"{}\"", plan.name));
+        // Not an engine B-tree index: it is a `USING hnsw` vector index, recorded in the
+        // SQL-layer catalog.
+        if !super::delete_vector_index(engine, txn, &plan.name)? {
+            return missing();
         }
     }
-    for (schema, table) in owners {
-        super::comment::prune_table(engine, txn, &schema, &table)?;
-    }
+    super::comment::prune_table(engine, txn, &schema, &table)?;
     Ok(ExecutionResult::IndexDropped)
 }
 
