@@ -14,6 +14,17 @@ pub(super) fn convert_insert(insert: sql::Insert) -> Result<ast::Insert, Error> 
         return unsupported("INSERT into a table function / query target");
     };
     let (schema, table) = table_ref_name(target)?;
+    // `INSERT INTO t AS x`: the alias needs its `AS`, as a bare name there is no alias.
+    let alias = match &insert.table_alias {
+        None => None,
+        Some(alias) if alias.explicit => Some(fold_ident(&alias.alias)),
+        Some(alias) => {
+            return Err(Error::Syntax(format!(
+                "syntax error at or near \"{}\"",
+                alias.alias.value
+            )));
+        },
+    };
     let columns = insert
         .columns
         .iter()
@@ -24,6 +35,7 @@ pub(super) fn convert_insert(insert: sql::Insert) -> Result<ast::Insert, Error> 
         return Ok(ast::Insert {
             schema,
             table,
+            alias,
             columns,
             // Set by `parse` when a stripped `OVERRIDING {SYSTEM|USER} VALUE` was present (sqlparser
             // has no grammar for it).
@@ -43,6 +55,7 @@ pub(super) fn convert_insert(insert: sql::Insert) -> Result<ast::Insert, Error> 
         return Ok(ast::Insert {
             schema,
             table,
+            alias,
             columns,
             // Set by `parse` when a stripped `OVERRIDING {SYSTEM|USER} VALUE` was present.
             overriding: None,
@@ -82,6 +95,7 @@ pub(super) fn convert_insert(insert: sql::Insert) -> Result<ast::Insert, Error> 
     Ok(ast::Insert {
         schema,
         table,
+        alias,
         columns,
         // Set by `parse` when a stripped `OVERRIDING {SYSTEM|USER} VALUE` was present.
         overriding: None,

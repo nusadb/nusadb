@@ -826,6 +826,11 @@ fn slt_p5_cursor_set_operations() {
 }
 
 #[test]
+fn slt_p2_insert_alias() {
+    run_slt("tests/slt/p2_dml/insert_alias.slt");
+}
+
+#[test]
 fn slt_p3_limit_parameters() {
     run_slt("tests/slt/p3_filter/limit_parameters.slt");
 }

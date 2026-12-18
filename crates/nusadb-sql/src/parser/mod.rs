@@ -133,6 +133,10 @@ impl Dialect for NusaParserDialect {
         true
     }
 
+    fn supports_insert_table_alias(&self) -> bool {
+        true
+    }
+
     fn supports_select_wildcard_except(&self) -> bool {
         // Must be true (same as GenericDialect) so that `SELECT * EXCEPT (col)`
         // is tokenised as a wildcard decoration that our converter can reject with

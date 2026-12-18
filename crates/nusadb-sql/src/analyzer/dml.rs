@@ -64,7 +64,9 @@ fn analyze_insert_named(
             .is_some_and(|c| matches!(c.action, ast::ConflictAction::DoUpdate { .. }));
     let target_cols = target_columns(&table, None, reads_target, catalog)?;
     // RETURNING projects the inserted rows: resolve it against the table's columns.
-    let target_name = name.unwrap_or(&table.name);
+    // An alias stands for the target in every clause that names it.
+    let alias = ins.alias.clone();
+    let target_name = alias.as_deref().or(name).unwrap_or(&table.name);
     let returning = analyze_returning(&ins.returning, &table, target_name, &target_cols, catalog)?;
     // `ON CONFLICT`: `DO NOTHING` skips conflicting rows; `DO UPDATE` upserts the existing
     // row. Resolved against the target table (DO UPDATE also resolves the arbiter + EXCLUDED scope).
@@ -73,6 +75,7 @@ fn analyze_insert_named(
         Some(conflict) => Some(analyze_on_conflict(
             conflict,
             &table,
+            alias.as_deref(),
             &target_cols,
             catalog,
         )?),
@@ -201,6 +204,7 @@ fn analyze_insert_named(
 fn analyze_on_conflict(
     conflict: ast::OnConflict,
     table: &TableSchema,
+    alias: Option<&str>,
     target_cols: &[TargetColumn],
     catalog: &dyn Catalog,
 ) -> Result<OnConflictPlan, Error> {
@@ -230,7 +234,7 @@ fn analyze_on_conflict(
     // `EXCLUDED` (ordinals `[n, 2n)`). `EXCLUDED` is reachable only via its qualifier, so a bare
     // column in the SET/WHERE refers to the existing (target) row. Both copies of a column are
     // readable only with SELECT on it.
-    let mut scope = upsert_scope(table);
+    let mut scope = upsert_scope(table, alias);
     let both: Vec<TargetColumn> = target_cols.iter().chain(target_cols).copied().collect();
     gate_target_scope(&mut scope, &both);
     let mut typed = Vec::with_capacity(assignments.len());
@@ -387,9 +391,13 @@ fn resolve_conflict_target(
 
 /// The combined `[target ++ EXCLUDED]` scope for an `ON CONFLICT DO UPDATE`: the target
 /// table's columns at ordinals `[0, n)` and a second copy qualified `excluded` (reachable only as
-/// `excluded.col`) at `[n, 2n)`, matching the row the executor evaluates assignments against.
-fn upsert_scope(table: &TableSchema) -> Vec<ScopedColumn> {
-    let mut scope = single_table_scope(table);
+/// `excluded.col`) at `[n, 2n)`, matching the row the executor evaluates assignments against. The
+/// target's columns are qualified by `alias` when the statement gives one, else by the table name.
+fn upsert_scope(table: &TableSchema, alias: Option<&str>) -> Vec<ScopedColumn> {
+    let mut scope = alias.map_or_else(
+        || single_table_scope(table),
+        |alias| scope_of_aliased(table, alias),
+    );
     scope.extend(table.columns.iter().map(|def| ScopedColumn {
         table: None,
         qualifier: "excluded".to_owned(),

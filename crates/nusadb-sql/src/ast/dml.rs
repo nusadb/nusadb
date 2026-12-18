@@ -14,6 +14,9 @@ pub struct Insert {
     pub schema: Option<String>,
     /// Target table name.
     pub table: String,
+    /// `INSERT INTO t AS alias`: the name the statement's `ON CONFLICT` and `RETURNING` clauses
+    /// qualify the target's columns with, in place of the table's own.
+    pub alias: Option<String>,
     /// Explicit column list; empty means "all columns, in declaration order".
     pub columns: Vec<String>,
     /// `OVERRIDING {SYSTEM | USER} VALUE`, or `None` when absent.

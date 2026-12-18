@@ -1,0 +1,36 @@
+# INSERT INTO t AS x: the alias stands for the target in ON CONFLICT and RETURNING.
+
+statement ok
+CREATE TABLE ia (id INT PRIMARY KEY, n TEXT, hits INT DEFAULT 0)
+
+statement ok
+INSERT INTO ia AS x (id, n) VALUES (1, 'a')
+
+query ITI
+INSERT INTO ia AS x (id, n) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET n = excluded.n, hits = x.hits + 1 RETURNING x.id, x.n, x.hits
+----
+1 b 1
+
+statement ok
+INSERT INTO ia AS x (id, n) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE x.n = 'zzz'
+
+query IT
+SELECT id, n FROM ia
+----
+1 b
+
+# With an alias the table's own name no longer reaches the target.
+statement error
+INSERT INTO ia AS x (id, n) VALUES (1, 'd') ON CONFLICT (id) DO UPDATE SET n = ia.n
+
+statement error
+INSERT INTO ia AS x (id, n) VALUES (2, 'd') RETURNING ia.id
+
+# The alias needs its AS.
+statement error
+INSERT INTO ia x (id, n) VALUES (3, 'e')
+
+query I
+SELECT count(*) FROM ia
+----
+1
