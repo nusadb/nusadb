@@ -1,0 +1,71 @@
+# A cursor reads a set operation or a query that starts with WITH like any other query.
+
+statement ok
+CREATE TABLE cs (n INT)
+
+statement ok
+INSERT INTO cs VALUES (1), (2), (3)
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE u CURSOR FOR SELECT n FROM cs UNION ALL SELECT n * 10 FROM cs ORDER BY 1 DESC LIMIT 4
+
+query I
+FETCH 2 FROM u
+----
+30
+20
+
+query I
+FETCH ALL FROM u
+----
+10
+3
+
+statement ok
+DECLARE w CURSOR FOR WITH z AS (SELECT n FROM cs WHERE n > 1) SELECT n FROM z ORDER BY n
+
+query I
+FETCH ALL FROM w
+----
+2
+3
+
+statement ok
+DECLARE wu CURSOR FOR WITH z AS (SELECT 7 AS q) SELECT q FROM z UNION SELECT n FROM cs ORDER BY 1
+
+query I
+FETCH ALL FROM wu
+----
+1
+2
+3
+7
+
+statement ok
+DECLARE ex SCROLL CURSOR FOR SELECT n FROM cs EXCEPT SELECT 2 ORDER BY 1
+
+query I
+FETCH LAST FROM ex
+----
+3
+
+query I
+FETCH PRIOR FROM ex
+----
+1
+
+statement ok
+COMMIT
+
+# A row lock cannot be taken through a set operation.
+statement ok
+BEGIN
+
+statement error
+DECLARE l CURSOR FOR SELECT n FROM cs UNION SELECT 1 FOR UPDATE
+
+statement ok
+ROLLBACK

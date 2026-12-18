@@ -92,7 +92,7 @@ pub(super) fn convert_insert(insert: sql::Insert) -> Result<ast::Insert, Error> 
 }
 
 /// `SELECT * FROM (<set_op>) AS set_op_source`.
-fn select_all_from(set_op: ast::SetOperation) -> ast::Select {
+pub(super) fn select_all_from(set_op: ast::SetOperation) -> ast::Select {
     let name = "set_op_source".to_owned();
     ast::Select {
         with: Vec::new(),

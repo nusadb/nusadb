@@ -2941,7 +2941,8 @@ unknown or deallocated name is `26000`; the wrong number of arguments is `42883`
 
 A cursor reads a result in pieces. Its rows are captured when the cursor is declared, so it pages
 through a stable snapshot. A `SELECT` result larger than `work_mem` is kept on disk rather than in
-memory (a `UNION`, `INTERSECT` or `EXCEPT` result is still held in memory).
+memory (a `UNION`, `INTERSECT` or `EXCEPT` result is still held in memory). The query may start
+with `WITH`, and may be a `UNION`, `INTERSECT` or `EXCEPT` with its own `ORDER BY` and `LIMIT`.
 
 ```sql
 BEGIN;

@@ -821,6 +821,11 @@ fn slt_p2_upsert_parameters() {
 }
 
 #[test]
+fn slt_p5_cursor_set_operations() {
+    run_slt("tests/slt/p5_advanced/cursor_set_operations.slt");
+}
+
+#[test]
 fn slt_p3_limit_parameters() {
     run_slt("tests/slt/p3_filter/limit_parameters.slt");
 }

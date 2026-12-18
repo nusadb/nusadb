@@ -6278,11 +6278,18 @@ fn convert_declare_cursor(stmts: Vec<sql::Declare>) -> Result<ast::Statement, Er
     let Some(query) = declare.for_query else {
         return unsupported("DECLARE CURSOR requires a FOR <query> clause");
     };
+    // A `WITH` query keeps its common table expressions on the `SELECT`; a set operation is read
+    // through a derived table, which keeps its `ORDER BY` and `LIMIT`.
+    let query = match query::convert_query(*query)? {
+        ast::Statement::Select(select) => select,
+        ast::Statement::SetOperation(set_op) => dml::select_all_from(set_op),
+        _ => return unsupported("a cursor over a query that is not a SELECT"),
+    };
     Ok(ast::Statement::DeclareCursor(ast::DeclareCursor {
         name: fold_ident(cursor_name),
         scroll: declare.scroll == Some(true),
         hold: declare.hold == Some(true),
-        query: Box::new(query::convert_select(*query)?),
+        query: Box::new(query),
     }))
 }
 
