@@ -2146,6 +2146,12 @@ pub fn rename_owned_object(
         return Ok(());
     }
     let owner = object_owner(engine, txn, kind, from)?;
+    // A row an object that is gone left under the new name is not the renamed object's: it goes
+    // even when the object brings no owner row of its own, which then reads as the bootstrap
+    // superuser's as it did under its old name. A key another object shares keeps its rows.
+    if !is_ambiguous(engine, kind, to) {
+        clear_owner(engine, txn, kind, to)?;
+    }
     if clear_owner(engine, txn, kind, from)? {
         set_owner(engine, txn, kind, to, &owner)?;
     }
