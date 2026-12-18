@@ -3955,7 +3955,10 @@ removed first, as `CREATE ROLE` removes them. There are no per-role defaults or 
 carry. A superuser may rename any role. Another role needs both `CREATEROLE` and the admin option
 on the role it renames, and never renames a superuser role or a role that belongs to one; either
 attribute alone is refused with `42501`, and so is anyone else, also for a role that does not
-exist. The session's own login and the role it is acting as cannot be renamed (`0A000`), nor can a
+exist. Creating a role does not give its creator the admin option on it, so a creator that is not
+a superuser renames the role it made only after `GRANT r TO creator WITH ADMIN OPTION`, which its
+`CREATEROLE` lets it run. That grant also makes the creator a member of the role, holding its
+privileges. The session's own login and the role it is acting as cannot be renamed (`0A000`), nor can a
 role that prepared transactions not yet committed or rolled back, and no role is renamed to the
 name such transactions were prepared as (`55006`). A role that does not exist is `42704` for a
 superuser, a name another role holds (or the role's own) `42710`, `public` or `nusadb-root` on
@@ -4005,7 +4008,8 @@ row-level security policy reads need no `SELECT`. The bootstrap superuser `nusad
 every check, and so does a role that inherits from a role with the `SUPERUSER` attribute. A member
 of `nusadb-root` is not a superuser: like a member of any role, it holds the owner's rights over
 what `nusadb-root` owns, the objects it made and those an earlier release recorded no owner for,
-and no right over another role's objects.
+and no right over another role's objects. After `SET ROLE "nusadb-root"` it acts as `nusadb-root`
+and is a superuser until `RESET ROLE`.
 
 A superuser, a role with `CREATEROLE`, or a member holding the `ADMIN OPTION` on a role may grant
 it, revoke it, alter it or drop it. A superuser role, `nusadb-root` included, and every role that
