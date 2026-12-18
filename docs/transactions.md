@@ -198,7 +198,9 @@ COMMIT;
 ## Row and table locks
 
 Locks never wait, so `SELECT ... FOR UPDATE` on a row another transaction has locked fails at once
-with `40001`; `NOWAIT` is accepted and changes nothing. `SKIP LOCKED` steps over such rows instead,
+with `40001`. With `NOWAIT` it fails as fast but with `55P03` (lock not available), which is not a
+serialization failure: a retry loop that retries on `40001` does not retry it, so handle it where
+the application wants to give up on a busy row. `SKIP LOCKED` steps over such rows instead,
 which is the usual shape for a job queue: each worker claims a different row and none of them
 conflict.
 
