@@ -1439,11 +1439,14 @@ schemas. The first time an index takes a name another schema's index holds (`CRE
 app.t` beside `public.ix`, or two tables of one name in two schemas each given an index of the
 default name), the database's data format goes from 2 to 4 (from 3 to 5 when it is encrypted),
 before the index is made. An index on a temporary table does not count, in either order: the
-definitions of temporary tables and their indexes are never logged or restored, so no other
-release ever reads them. Their pages, rows and index entries alike, can still be copied into
-checkpoint segments, the WAL archive, backups and restored directories, where nothing refers to
-them. An
-earlier release reads one list of index names and would reach a table
+column list and the indexes of a temporary table are never logged, so no other release ever reads
+them. Its other catalog rows are logged and checkpointed like those of any table: its owner and
+grants, its comment, its column defaults (which carry the column's name), its policies and
+triggers, and the sequence of a `SERIAL` column. They are removed when the session ends, or, after
+a crash, when the database next opens. Its rows and index entries can be copied into checkpoint
+segments, the WAL archive, backups and restored directories, and those copies stay there after the
+table is gone, where nothing reads them. Do not rely on temporary tables to keep data or names out
+of backups. An earlier release reads one list of index names and would reach a table
 through the other schema's index, so it refuses a database in format 4 or 5 by its number, with
 nothing changed. The format stays raised after the indexes are dropped. To keep the option of going
 back, back up the data directory first, or keep index names apart across schemas; this query, run
