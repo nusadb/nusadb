@@ -4583,6 +4583,11 @@ assigned to a column of another type is refused with `42804`, except that a vect
 as the vector it spells. A parameter bound as text is a
 literal here, as it is in `INSERT` and in a comparison.
 
+A quoted literal compared with a `NUMERIC(p,s)` column (`=`, `<`, `IN`, `BETWEEN`, a simple `CASE`)
+is read as a plain `NUMERIC`, as it is written: it is not rounded to the column's scale first. With
+`n NUMERIC(10,2)` holding `1.51`, `WHERE n = '1.505'` matches no row, as `WHERE n = 1.505` does, and
+an `UPDATE` or `DELETE` with that `WHERE` changes nothing. Only an assignment to the column rounds.
+
 A quoted literal among the arguments of `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`, or among the
 results of a `CASE`, takes the type the other arguments decide: `COALESCE(age, '42')` is a `BIGINT`
 when `age` is one, and `CASE WHEN d IS NULL THEN '2026-01-01' ELSE d END` is a `DATE`. The values a

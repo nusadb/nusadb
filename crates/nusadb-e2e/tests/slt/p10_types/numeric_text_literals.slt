@@ -1,0 +1,71 @@
+# A quoted literal compared with a NUMERIC(p,s) column is read as plain NUMERIC: it is compared as
+# written, not rounded to the column's scale first, in a WHERE, IN, BETWEEN and a simple CASE, and
+# the rows an UPDATE or DELETE matches follow the same rule.
+
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, n NUMERIC(10,2))
+
+statement ok
+INSERT INTO m VALUES (1, 1.51), (2, 1.50)
+
+query I
+SELECT count(*) FROM m WHERE n = '1.505'
+----
+0
+
+query I
+SELECT count(*) FROM m WHERE n = '1.5'
+----
+1
+
+query I
+SELECT count(*) FROM m WHERE n < '1.511'
+----
+2
+
+query I
+SELECT count(*) FROM m WHERE n BETWEEN '1.505' AND '1.509'
+----
+0
+
+query I
+SELECT id FROM m WHERE n IN ('1.505', '1.5')
+----
+2
+
+query T
+SELECT CASE n WHEN '1.505' THEN 'x' ELSE 'y' END FROM m WHERE id = 1
+----
+y
+
+query I
+UPDATE m SET id = id WHERE n = '1.505' RETURNING id
+----
+
+query I
+DELETE FROM m WHERE n = '1.505' RETURNING id
+----
+
+query I
+SELECT count(*) FROM m
+----
+2
+
+# The same through an index on the column.
+statement ok
+CREATE INDEX m_n ON m (n)
+
+query I
+SELECT count(*) FROM m WHERE n = '1.505'
+----
+0
+
+query I
+SELECT id FROM m WHERE n = '1.50'
+----
+2
+
+query I
+SELECT id FROM m WHERE n >= '1.505' ORDER BY id
+----
+1

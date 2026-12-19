@@ -5606,8 +5606,10 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
         anchor.physical(),
         ColumnType::Int | ColumnType::Float | ColumnType::Bool | ColumnType::Numeric { .. }
     ) {
-        // An integer keeps its declared width, so a `BIGINT` reads the literal as 64 bits.
-        Some(super::expr_type(anchor))
+        // An integer keeps its declared width, so a `BIGINT` reads the literal as 64 bits. A
+        // `NUMERIC(p,s)` anchor reads it as plain `NUMERIC`: the literal is compared as written,
+        // not first rounded to the anchor's scale (`n = '1.505'` does not match `1.51`).
+        Some(without_modifier(super::expr_type(anchor)))
     } else {
         None
     };
