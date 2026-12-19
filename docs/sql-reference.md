@@ -4324,6 +4324,21 @@ table that does not exist with `42P01`.
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
 
+An `UPDATE` or `DELETE` that reads its table, in a `WHERE`, a `RETURNING`, or (for `UPDATE`) a `SET`
+value that is not a constant, reads rows, so the `SELECT` policies apply to it as well as its own
+command's: it matches, changes, deletes and returns only rows the role may also read, and its row
+count says nothing about the others. Such an `UPDATE` must also leave each row it writes readable
+by the role, or it fails with `42501`. An `UPDATE t SET c = 1` or `DELETE FROM t` without a `WHERE`
+or `RETURNING` reads nothing and needs only its own command's policies.
+
+```sql
+CREATE POLICY see_own ON docs FOR SELECT TO alice USING (owner = 'alice');
+CREATE POLICY edit_all ON docs FOR UPDATE TO alice USING (true);
+-- as alice:
+UPDATE docs SET body = body || '.' WHERE id < 100;   -- changes only alice's rows
+UPDATE docs SET owner = 'bob' WHERE id = 1;          -- 42501: the row would leave alice's sight
+```
+
 A policy `TO r` applies to `r` and to every role that holds `r`'s privileges through membership:
 a member of `r`, a member of a member, and so on, as long as each member in the chain inherits.
 A restrictive policy for a group therefore narrows what each of its members reads and writes, and

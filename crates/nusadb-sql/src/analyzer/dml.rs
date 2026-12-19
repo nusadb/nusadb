@@ -1232,25 +1232,39 @@ pub(super) fn analyze_update(
     // Row-level security: a non-superuser may update only the rows the UPDATE/ALL policies'
     // USING grant (a security barrier over the filter, like DELETE), and only to values their WITH CHECK
     // admit (`rls_check`, evaluated against each post-update row by the executor). Default-deny
-    // FALSE on both sides when no policy applies.
+    // FALSE on both sides when no policy applies. A statement that reads the target (its WHERE,
+    // RETURNING or a SET value) reads rows, so the SELECT/ALL policies' USING applies too: to the
+    // rows it may match and, as a check, to the rows it writes back, which it would return.
     let rls_check =
         if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
             let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
-            let using = build_rls_predicate(
+            let mut using = build_rls_predicate(
                 &access.schema,
                 &access.name,
                 ast::PolicyCommand::Update,
                 &policy_scope,
                 catalog,
             )?;
-            filter = Some(security_barrier(using, filter)?);
-            Some(build_rls_check_predicate(
+            let mut check = build_rls_check_predicate(
                 &access.schema,
                 &access.name,
                 ast::PolicyCommand::Update,
                 &policy_scope,
                 catalog,
-            )?)
+            )?;
+            if reads_target {
+                let select = build_rls_predicate(
+                    &access.schema,
+                    &access.name,
+                    ast::PolicyCommand::Select,
+                    &policy_scope,
+                    catalog,
+                )?;
+                using = and_exprs(select.clone(), using);
+                check = and_exprs(check, select);
+            }
+            filter = Some(security_barrier(using, filter)?);
+            Some(check)
         } else {
             None
         };
@@ -1391,16 +1405,27 @@ pub(super) fn analyze_delete(
     }
     // Row-level security: a non-superuser may only delete rows the DELETE/ALL policies grant.
     // DELETE has no WITH CHECK, so injecting the USING predicate is complete (default-deny FALSE
-    // when no policy applies, like SELECT).
+    // when no policy applies, like SELECT). A statement that reads the target (its WHERE or
+    // RETURNING) may also match only the rows the SELECT/ALL policies let it read.
     if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
         let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
-        let policy = build_rls_predicate(
+        let mut policy = build_rls_predicate(
             &access.schema,
             &access.name,
             ast::PolicyCommand::Delete,
             &policy_scope,
             catalog,
         )?;
+        if reads_target {
+            let select = build_rls_predicate(
+                &access.schema,
+                &access.name,
+                ast::PolicyCommand::Select,
+                &policy_scope,
+                catalog,
+            )?;
+            policy = and_exprs(select, policy);
+        }
         filter = Some(security_barrier(policy, filter)?);
     }
     Ok(DeletePlan {
