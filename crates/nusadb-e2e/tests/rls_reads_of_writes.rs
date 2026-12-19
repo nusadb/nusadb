@@ -228,3 +228,34 @@ async fn select_policies_govern_the_rows_a_members_insert_reads() {
     let mut mallory = session(&db, "mallory").await;
     reads_of_inserts(&mut mallory, &mut db.root).await;
 }
+
+#[tokio::test]
+async fn inherited_rows_lock_only_under_the_update_policies() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE par (id INT PRIMARY KEY, owner TEXT)",
+        "CREATE TABLE kid (extra INT) INHERITS (par)",
+        "INSERT INTO par VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO kid VALUES (3, 'a', 0), (4, 'b', 0)",
+        "GRANT SELECT, UPDATE ON par TO alice",
+        "ALTER TABLE par ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON par FOR SELECT USING (owner = 'a')",
+        "CREATE POLICY u ON par FOR UPDATE USING (id <> 3)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let alice = &mut db.alice;
+    // The parent's policies cover the child's rows: the SELECT policy shows rows 1 and 3, and a
+    // lock takes only those the UPDATE policy lets the role change as well.
+    assert_eq!(col(alice, "SELECT id FROM par ORDER BY id").await, "1,3");
+    ok(alice, "BEGIN").await;
+    assert_eq!(
+        col(alice, "SELECT id FROM par ORDER BY id FOR UPDATE").await,
+        "1"
+    );
+    assert_eq!(
+        col(alice, "SELECT id FROM par ORDER BY id FOR SHARE").await,
+        "1"
+    );
+    ok(alice, "ROLLBACK").await;
+}

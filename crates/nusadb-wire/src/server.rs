@@ -8812,6 +8812,18 @@ fn error_response_coded(message: &str, code: &str) -> BackendMessage {
 mod timeout_tests {
     use super::*;
 
+    /// A statement clears a cancel request that came while nothing ran, except while a pipeline
+    /// group runs again: a request that came between the statements of that run is meant for the
+    /// group, and must still stop the statement that runs next.
+    #[test]
+    fn a_cancel_is_kept_while_a_group_runs_again() {
+        let token: nusadb_sql::cancel::CancelToken = Arc::new(AtomicBool::new(true));
+        clear_cancel(&token, 1);
+        assert!(token.load(Ordering::Relaxed));
+        clear_cancel(&token, 0);
+        assert!(!token.load(Ordering::Relaxed));
+    }
+
     /// Replies sent to the client cannot be taken back: once the queue was transmitted, the
     /// replies queued before it are no longer in hand, however much is queued after.
     #[tokio::test]

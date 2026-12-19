@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use nusadb_wire::{BackendMessage, Connection, FrontendMessage, TxnStatus, handle_client};
+use nusadb_wire::{
+    BackendMessage, Connection, DescribeTarget, FrontendMessage, TxnStatus, handle_client,
+};
 use tokio::io::DuplexStream;
 
 type Conn = Connection<DuplexStream>;
@@ -891,6 +893,109 @@ async fn a_refused_simple_query_rolls_the_pipeline_back() {
     out.extend(sync(&mut c).await);
     out.retain(|m| m != "ParseComplete" && m != "BindComplete");
     assert_eq!(out, ["C:INSERT 1", "C:INSERT 1", "E:42601", "Z:I", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_set_a_sequence_or_cancelled_a_session_is_not_run_again() {
+    let (engine, mut c) = setup_hot().await;
+    assert_eq!(
+        q(&mut c, "CREATE SEQUENCE seq").await,
+        ["C:CREATE SEQUENCE", "Z:I"]
+    );
+    // A rollback leaves a sequence where setval put it, and a cancel request stays sent, so a
+    // group that did either is not run again: the conflict reaches the client.
+    for first in [
+        "SELECT setval('seq', 100)",
+        "SELECT nusadb_cancel_session(999999)",
+    ] {
+        let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+        let out = pipeline(&mut c, &[first, "UPDATE hot SET n = n + 1 WHERE k = 1"]).await;
+        holder.await.unwrap();
+        assert_eq!(
+            out.get(out.len() - 2).map(String::as_str),
+            Some("E:40001"),
+            "{first}: {out:?}"
+        );
+    }
+    assert_eq!(
+        q(&mut c, "SELECT nextval('seq')").await,
+        ["T", "D:101", "C:SELECT 1", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT n FROM hot WHERE k = 1").await,
+        ["T", "D:20", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn a_portal_refused_before_it_runs_fails_the_open_block() {
+    let (_engine, mut c) = setup().await;
+    // A statement prepared under a name is parsed when its portal runs. Run with a row limit (the
+    // buffered path), its syntax error fails the block like any other error.
+    for (max_rows, describe) in [(1, false), (0, true), (1, true)] {
+        assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+        assert_eq!(
+            q(&mut c, "INSERT INTO t VALUES (1)").await,
+            ["C:INSERT 1", "Z:T"]
+        );
+        send(
+            &mut c,
+            FrontendMessage::Parse {
+                name: "bad".to_owned(),
+                sql: "SELEC 1".to_owned(),
+                param_types: vec![],
+            },
+        )
+        .await;
+        send(
+            &mut c,
+            FrontendMessage::Bind {
+                portal: String::new(),
+                statement: "bad".to_owned(),
+                params: vec![],
+                result_formats: vec![],
+            },
+        )
+        .await;
+        if describe {
+            send(
+                &mut c,
+                FrontendMessage::Describe {
+                    target: DescribeTarget::Portal,
+                    name: String::new(),
+                },
+            )
+            .await;
+        }
+        send(
+            &mut c,
+            FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows,
+            },
+        )
+        .await;
+        send(&mut c, FrontendMessage::Sync).await;
+        let out = until_ready(&mut c).await;
+        assert!(out.contains(&"E:42601".to_owned()), "{out:?}");
+        assert_eq!(out.last().map(String::as_str), Some("Z:E"), "{out:?}");
+        assert_eq!(q(&mut c, "SELECT 1").await, ["E:25P02", "Z:E"]);
+        assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+        send(
+            &mut c,
+            FrontendMessage::Close {
+                target: DescribeTarget::Statement,
+                name: "bad".to_owned(),
+            },
+        )
+        .await;
+        send(&mut c, FrontendMessage::Sync).await;
+        until_ready(&mut c).await;
+    }
     assert_eq!(
         q(&mut c, "SELECT count(*) FROM t").await,
         ["T", "D:0", "C:SELECT 1", "Z:I"]
