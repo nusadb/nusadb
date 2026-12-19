@@ -4454,7 +4454,7 @@ RESET ALL;
 | `client_min_messages` | client message threshold (`debug5`..`error`); the engine sends no sub-error messages, so any level is honoured |
 | `client_encoding`, `datestyle`, `standard_conforming_strings` | accepted and echoed back; the engine is UTF-8, ISO dates |
 | `application_name` | the name a client gives itself; stored and shown, the engine does not read it (empty until set) |
-| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`) |
+| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`), and it is the same for every 0.1.0 pre-release, so `version()` is the way to tell them apart |
 | `<class>.<name>` | application-defined; any dotted name |
 
 `search_path` is `"$user", public` until a session sets it. `"$user"` names the schema named after

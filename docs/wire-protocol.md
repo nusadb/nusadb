@@ -412,7 +412,9 @@ The type metadata for an extended-query statement is reported by `Describe(Porta
 A `Query` may hold several statements separated by `;`. A `;` inside a string, a quoted
 identifier, a dollar-quoted body or a comment does not separate statements, and an empty statement
 (`;;`, or a trailing `;`) is ignored. A query holding no statement at all (empty, only `;`, or only
-comments) is an error, `42601`. Otherwise the server:
+comments) is an error, `42601`, except inside an extended-query pipeline (§10.2): there it
+ends the pipeline's implicit transaction as a query that succeeds would, committing the statements
+before it, and gets only its `ReadyForQuery`. Otherwise the server:
 
 1. parses every statement first. If any fails to parse, it sends that `Error` and `ReadyForQuery`
    and runs nothing.
