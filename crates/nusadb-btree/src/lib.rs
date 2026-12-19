@@ -4373,6 +4373,35 @@ mod tests {
         assert!(engine.sequence_next(id).is_err(), "past MAXVALUE");
     }
 
+    /// `setval` back into the values of a block already reserved drops that block: the values
+    /// after it come from a new block logged before they are handed out, so a crash never hands
+    /// one of them out twice.
+    #[test]
+    fn setval_back_into_a_reserved_block_never_repeats_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.wal");
+        let engine = BtreeEngine::open(&path).unwrap();
+        let txn = engine.begin(RC).unwrap();
+        let id = engine.create_sequence(txn, &seq_def("s")).unwrap();
+        engine.commit(txn).unwrap();
+        // The first block runs to 32; 1 to 20 are handed out.
+        for want in 1..=20 {
+            assert_eq!(engine.sequence_next(id).unwrap(), want);
+        }
+        // Back to 5: 6 to 10 lie inside the block reserved before.
+        engine.sequence_set(id, 5).unwrap();
+        let handed: Vec<i64> = (0..5).map(|_| engine.sequence_next(id).unwrap()).collect();
+        assert_eq!(handed, [6, 7, 8, 9, 10]);
+        drop(engine); // crash
+        let engine = BtreeEngine::open(&path).unwrap();
+        let id = engine.lookup_sequence("s").unwrap().unwrap();
+        let next = engine.sequence_next(id).unwrap();
+        assert!(
+            next > 10,
+            "nextval after the crash repeats a value handed out after setval: {next}"
+        );
+    }
+
     /// A cycling sequence logs every value: a block end logged before the wrap could not tell
     /// recovery which round the values after it belong to.
     #[test]
