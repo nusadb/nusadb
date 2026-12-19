@@ -4640,13 +4640,31 @@ A single statement outside a transaction is retried by the server, because it co
 and showed the application no intermediate result. Inside `BEGIN ... COMMIT` it is not, because a
 statement there may follow others whose results the application already acted on.
 
+The statements an extended-query pipeline sends between two `Sync` messages, outside a transaction
+block, run as one implicit transaction (see the wire protocol, section 10.2). When one of them
+meets a conflict, the server rolls the group back and runs the whole group again, from the first
+of its statements, with the same budget and back-off, provided that:
+
+- the client has received none of the group's replies yet. The server holds replies until it has
+  to wait for more of the client's messages, or until they pass 64 KiB, so a group sent in one
+  write whose replies stay small qualifies;
+- every statement of the group is a `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `VALUES`, `TABLE` or
+  `WITH` query, and none calls an advisory-lock function, whose hold would outlive the rollback;
+- the group's messages total at most 8 MiB.
+
+A simple query sent before the group's `Sync` is part of the group and runs again with it. When
+the group cannot be run again, or the budget runs out, the client gets the `40001` and nothing of
+the group was applied, so the client retries the whole group. A query of several statements sent
+as one simple query is not retried by the server.
+
 ```sql
 SET max_autocommit_retries = 50;   -- 0 turns the retry off
 ```
 
 The budget is a bound, not a promise: a conflict that outlives it is reported unchanged, so an
-application's own retry loop still sees its `40001`. A retry re-runs the statement, so `now()` and
-`random()` produce fresh values and a sequence consumed by a failed attempt leaves a gap. Pair the
+application's own retry loop still sees its `40001`. A retry re-runs the statement (or the
+group), so `now()` and `random()` produce fresh values and a sequence consumed by a failed attempt
+leaves a gap. Pair the
 budget with `statement_timeout` if you want an upper bound on how long one statement may hold a
 connection.
 

@@ -336,7 +336,12 @@ rewritten (`ADD COLUMN ... DEFAULT`, a type change), and when an index is built.
 DDL statement run outside a transaction block is retried like any other autocommit conflict
 (`max_autocommit_retries` attempts, 50 by default, with a growing back-off capped at 5 ms, so
 about a quarter of a second in all) and goes through if the writer ends meanwhile; past that, or
-inside a transaction block, the `40001` is reported for you to retry. A prepared
+inside a transaction block, the `40001` is reported for you to retry. The statements of an
+extended-query pipeline between two `Sync` messages run as one implicit transaction, and the server
+retries that whole group on a conflict only while the client has received none of its replies and
+every statement in it is a query or a row change; the exact rule is in the SQL reference, under
+"Serialization conflicts and the auto-commit retry". Otherwise the client gets the `40001`, nothing
+of the group was applied, and the client retries the group. A prepared
 transaction is not a long transaction to leave lying around: it keeps its locks and holds back the
 reclamation of old row versions until it is finished, so a coordinator should finish what it
 prepared, and an operator can list the leftovers in `nusadb_prepared_xacts` and roll them back.

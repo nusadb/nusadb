@@ -297,3 +297,244 @@ async fn a_lone_statement_that_runs_outside_transactions_still_runs() {
         ["T", "D:0", "C:SELECT 1", "Z:I"]
     );
 }
+
+/// Send each statement as Parse / Bind / Execute in the unnamed portal, with no `Sync`.
+async fn execute_unsynced(conn: &mut Conn, sql: &str) {
+    for msg in [
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: vec![],
+        },
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: vec![],
+            result_formats: vec![],
+        },
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+    ] {
+        send(conn, msg).await;
+    }
+}
+
+/// Everything up to the `ReadyForQuery` of the next `Sync`, without the parse and bind
+/// acknowledgements.
+async fn sync(conn: &mut Conn) -> Vec<String> {
+    send(conn, FrontendMessage::Sync).await;
+    until_ready(conn)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_simple_query_before_sync_runs_in_the_pipeline_transaction() {
+    let (_engine, mut c) = setup().await;
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (2)").await,
+        ["C:INSERT 1", "Z:I"]
+    );
+    // The query fails: the statement before it in the pipeline is rolled back with it.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (1)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "INSERT INTO t VALUES (2)".to_owned(),
+        },
+    )
+    .await;
+    let mut out = until_ready(&mut c).await;
+    out.extend(sync(&mut c).await);
+    out.retain(|m| m != "ParseComplete" && m != "BindComplete");
+    assert_eq!(out, ["C:INSERT 1", "E:23505", "Z:I", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT id FROM t ORDER BY id").await,
+        ["T", "D:2", "C:SELECT 1", "Z:I"]
+    );
+    // The query succeeds: both are committed when it ends.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (3)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)".to_owned(),
+        },
+    )
+    .await;
+    let mut out = until_ready(&mut c).await;
+    out.extend(sync(&mut c).await);
+    out.retain(|m| m != "ParseComplete" && m != "BindComplete");
+    assert_eq!(
+        out,
+        ["C:INSERT 1", "C:INSERT 1", "C:INSERT 1", "Z:I", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:4", "C:SELECT 1", "Z:I"]
+    );
+    // `BEGIN` in the query turns the implicit transaction into a block that keeps the statement.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (6)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "BEGIN".to_owned(),
+        },
+    )
+    .await;
+    let mut out = until_ready(&mut c).await;
+    out.retain(|m| m != "ParseComplete" && m != "BindComplete");
+    assert_eq!(out, ["C:INSERT 1", "C:BEGIN", "Z:T"]);
+    assert_eq!(sync(&mut c).await, ["Z:T"]);
+    assert_eq!(q(&mut c, "ROLLBACK").await, ["C:ROLLBACK", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:4", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn a_simple_query_after_a_failed_statement_waits_for_sync() {
+    let (_engine, mut c) = setup().await;
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (1)").await,
+        ["C:INSERT 1", "Z:I"]
+    );
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (1)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "INSERT INTO t VALUES (9)".to_owned(),
+        },
+    )
+    .await;
+    // The query is skipped like the rest of the pipeline: one reply set, ended by the `Sync`.
+    assert_eq!(sync(&mut c).await, ["E:23505", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT id FROM t ORDER BY id").await,
+        ["T", "D:1", "C:SELECT 1", "Z:I"]
+    );
+}
+
+/// A second session holds row `k = 1` of `hot` until it commits, `hold` later.
+async fn hold_hot_row(
+    engine: &Arc<dyn StorageEngine>,
+    hold: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (mut other, _h) = open(engine, "nusadb-root").await;
+    assert_eq!(q(&mut other, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+    assert_eq!(
+        q(&mut other, "UPDATE hot SET n = n + 10 WHERE k = 1").await,
+        ["C:UPDATE 1", "Z:T"]
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(hold).await;
+        assert_eq!(q(&mut other, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    })
+}
+
+async fn setup_hot() -> (Arc<dyn StorageEngine>, Conn) {
+    let (engine, mut c) = setup().await;
+    assert_eq!(
+        q(&mut c, "CREATE TABLE hot (k INT PRIMARY KEY, n INT)").await,
+        ["C:CREATE TABLE", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "INSERT INTO hot VALUES (1, 0), (2, 0)").await,
+        ["C:INSERT 2", "Z:I"]
+    );
+    (engine, c)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_conflict_runs_the_pipeline_group_again() {
+    let (engine, mut c) = setup_hot().await;
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (5)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+            "UPDATE hot SET n = n + 1 WHERE k = 2",
+        ],
+    )
+    .await;
+    holder.await.unwrap();
+    // The client sees one clean run: the replies of the attempts that failed were never sent.
+    assert_eq!(out, ["C:INSERT 1", "C:UPDATE 1", "C:UPDATE 1", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT k, n FROM hot ORDER BY k").await,
+        ["T", "D:1,11", "D:2,1", "C:SELECT 2", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT id FROM t").await,
+        ["T", "D:5", "C:SELECT 1", "Z:I"]
+    );
+    // A simple query that ends the group is part of it, and runs again with it.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (6)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "UPDATE hot SET n = n + 1 WHERE k = 1".to_owned(),
+        },
+    )
+    .await;
+    let mut out = until_ready(&mut c).await;
+    out.extend(sync(&mut c).await);
+    out.retain(|m| m != "ParseComplete" && m != "BindComplete");
+    holder.await.unwrap();
+    assert_eq!(out, ["C:INSERT 1", "C:UPDATE 1", "Z:I", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT k, n FROM hot ORDER BY k").await,
+        ["T", "D:1,22", "D:2,1", "C:SELECT 2", "Z:I"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipeline_group_is_not_run_again_when_it_cannot_be() {
+    let (engine, mut c) = setup_hot().await;
+    // With the retry switched off the conflict reaches the client and nothing is applied.
+    assert_eq!(
+        q(&mut c, "SET max_autocommit_retries = 0").await,
+        ["C:SET", "Z:I"]
+    );
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (5)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    holder.await.unwrap();
+    assert_eq!(out, ["C:INSERT 1", "E:40001", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "RESET max_autocommit_retries").await,
+        ["C:SET", "Z:I"]
+    );
+    // A statement whose effect the rollback does not undo keeps the group from running again.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (5)",
+            "SELECT nusadb_try_advisory_lock(7)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    holder.await.unwrap();
+    assert_eq!(
+        out,
+        ["C:INSERT 1", "D:true", "C:SELECT 1", "E:40001", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}

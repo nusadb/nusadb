@@ -610,7 +610,7 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
 If any extended-query message errors, the server sends an `Error`, then ignores all subsequent
 extended-query messages until the next `Sync` (which replies `ReadyForQuery` and resets). This
 lets a client pipeline a batch and recover cleanly at the next `Sync` boundary. A simple `Query`
-also resets the failed state.
+sent after the error and before the `Sync` is skipped too, without a reply.
 
 Outside a transaction block, the statements a pipeline executes between one `Sync` and the next run
 in one implicit transaction, as the statements of a multi-statement query do (§9.3). `Sync` commits
@@ -632,10 +632,24 @@ each statement applied on its own, whatever happens to the next one, sends a `Sy
   `COMMIT PREPARED`, `ROLLBACK PREPARED`, `CHECKPOINT`) run on their own when no statement of the
   pipeline ran before them. After one did they fail, with `25001` (`55000` for `CHECKPOINT`, which
   needs every transaction ended).
-- A simple `Query` sent before the pipeline's `Sync` first ends the implicit transaction: it commits
-  it, or rolls it back when a statement had failed.
+- A simple `Query` sent before the pipeline's `Sync` runs in the implicit transaction and ends it,
+  as `Sync` would: when every statement of the query succeeds the pipeline's statements and the
+  query's are committed together, and when one fails all of them are rolled back. The query gets its
+  own `ReadyForQuery`; the `Sync` after it starts and ends an empty group. `BEGIN` in the query turns
+  the implicit transaction into a transaction block, as above.
 - Inside a transaction block the statements run in that block, and an error leaves it failed
   (status `E`), as a single statement's error does.
+
+A statement of the group that meets a write conflict (`40001`, or `40P01`) fails the group like any
+other error, but the server first tries to run the whole group again, from the statement that
+opened its implicit transaction, with the auto-commit retry's budget (`max_autocommit_retries`) and
+back-off. It does so only while the client has received none of the group's replies, which the
+server holds until it has to wait for more messages or the replies pass 64 KiB, and only when every
+statement of the group is a `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `VALUES`, `TABLE` or `WITH`
+query that calls no advisory-lock function, and the group's messages total at most 8 MiB. The
+client then sees the replies of the attempt that succeeded only. Otherwise the client gets the
+error, nothing of the group was applied, and the client retries the group. A lone statement
+followed by its `Sync` is retried as an auto-commit statement.
 
 ### 10.3 Result-column format codes (`Bind`)
 The `result_formats` list (`0` = text, `1` = binary) selects per-column output encoding:

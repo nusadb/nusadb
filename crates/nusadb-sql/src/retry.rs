@@ -23,6 +23,9 @@
 //!   produced can still be recalled. Once a batch has been sent it cannot be unsaid, and sending it
 //!   twice would corrupt the result, so a large `SELECT` that conflicts part-way through reports the
 //!   conflict instead.
+//! - The wire server's extended-query pipeline, whose statements between two `Sync` messages run in
+//!   one implicit transaction. The whole group is run again, from its saved messages, while none of
+//!   its replies has been sent and every statement in it is a query or a row change.
 //! - A reactor-inline statement does *not* retry in place: the back-off sleeps, and sleeping on the
 //!   reactor would stall every connection sharing that thread. It hands the statement back to the
 //!   pool, which retries it there.
@@ -108,7 +111,14 @@ pub fn is_retryable_conflict(err: &Error) -> bool {
 /// otherwise be a gap in deterministic simulation. It is not: a deterministic run is single-threaded
 /// and so produces no concurrent conflict, and a statement that never conflicts never gets here.
 pub fn back_off(attempt: u32) {
-    std::thread::sleep(std::time::Duration::from_micros(back_off_micros(attempt)));
+    std::thread::sleep(back_off_delay(attempt));
+}
+
+/// How long [`back_off`] waits before attempt number `attempt`, for a caller that waits without
+/// blocking its thread.
+#[must_use]
+pub fn back_off_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_micros(back_off_micros(attempt))
 }
 
 /// How long [`back_off`] sleeps for `attempt`, split out so the schedule can be asserted without a

@@ -62,6 +62,9 @@ pub struct Connection<S> {
     stream: S,
     buf: BytesMut,
     out: BytesMut,
+    /// How many times queued output has been transmitted: output queued after a reading of this
+    /// count is still in hand while the count is unchanged.
+    sent: u64,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
@@ -71,6 +74,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             stream,
             buf: BytesMut::with_capacity(8 * 1024),
             out: BytesMut::with_capacity(8 * 1024),
+            sent: 0,
         }
     }
 
@@ -85,6 +89,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         loop {
             if let Some(frame) = Frame::decode(&mut self.buf).map_err(io::Error::other)? {
                 return Ok(Some(frame));
+            }
+            // Bytes the peer has already sent are read without transmitting the queue first: the
+            // peer is not waiting on it yet, and holding it keeps a pipeline's replies in hand.
+            match self.read_ready() {
+                Some(Ok(0)) | None => {},
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(e),
             }
             self.flush_now().await?;
             if self.stream.read_buf(&mut self.buf).await? == 0 {
@@ -104,13 +115,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// any the socket holds ready, without waiting for more. `false` when it cannot tell yet.
     fn sync_is_next(&mut self) -> bool {
         if self.buf.is_empty() {
-            // One poll with a no-op waker reads what is already there and never waits: a pending
-            // read leaves the socket's readiness to the next real read.
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            let mut read = std::pin::pin!(self.stream.read_buf(&mut self.buf));
-            let _ready = read.as_mut().poll(&mut cx);
+            let _ready = self.read_ready();
         }
         self.buf.first() == Some(&crate::messages::T_SYNC)
+    }
+
+    /// Read what the socket already holds, without waiting: `None` when nothing is there yet.
+    fn read_ready(&mut self) -> Option<io::Result<usize>> {
+        // One poll with a no-op waker reads what is already there and never waits: a pending read
+        // leaves the socket's readiness to the next real read.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut read = std::pin::pin!(self.stream.read_buf(&mut self.buf));
+        match read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Where the queued output stands: replies queued from here on can be taken back with
+    /// [`recall_output`](Self::recall_output) until the queue is next transmitted.
+    fn output_mark(&self) -> OutputMark {
+        OutputMark {
+            len: self.out.len(),
+            sent: self.sent,
+        }
+    }
+
+    /// Whether the replies queued since `mark` are all still in hand.
+    fn output_in_hand(&self, mark: OutputMark) -> bool {
+        self.sent == mark.sent && self.out.len() >= mark.len
+    }
+
+    /// The SQLSTATE of the first error reply queued since `mark`, while those replies are in hand.
+    fn first_error_since(&self, mark: OutputMark) -> Option<String> {
+        if !self.output_in_hand(mark) {
+            return None;
+        }
+        let mut rest = BytesMut::from(self.out.get(mark.len..)?);
+        while let Ok(Some(frame)) = Frame::decode(&mut rest) {
+            if let Ok(BackendMessage::Error { code, .. }) = BackendMessage::decode(&frame) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// Drop the replies queued since `mark` and put `frames` back in front of the unread input,
+    /// so they are read again in order. Returns `false`, changing nothing, once any reply queued
+    /// since `mark` has been transmitted.
+    fn replay(&mut self, mark: OutputMark, frames: &[Frame]) -> bool {
+        if !self.output_in_hand(mark) {
+            return false;
+        }
+        self.out.truncate(mark.len);
+        let mut input = BytesMut::new();
+        for frame in frames {
+            frame.encode(&mut input);
+        }
+        input.extend_from_slice(&self.buf);
+        self.buf = input;
+        true
     }
 
     /// Queue one frame for output. It is transmitted at the next [`flush_now`](Self::flush_now)
@@ -138,9 +202,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         if self.out.is_empty() {
             return Ok(());
         }
+        self.sent += 1;
         self.stream.write_all_buf(&mut self.out).await?;
         self.stream.flush().await
     }
+}
+
+/// A point in a connection's queued output (see [`Connection::output_mark`]).
+#[derive(Debug, Clone, Copy)]
+struct OutputMark {
+    len: usize,
+    sent: u64,
 }
 
 /// Tunables for [`serve_with_shutdown`].
@@ -864,7 +936,7 @@ where
     // `Sync` ends the pipeline with `ReadyForQuery`. After an error the server skips messages until
     // the next `Sync` (skip-until-Sync error semantics), tracked by `failed`.
     // Each prepared statement's SQL and the parameter type tags its `Parse` declared.
-    let mut statements: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    let mut statements: HashMap<String, PreparedEntry> = HashMap::new();
     let mut portals = PortalStore::default();
     let mut failed = false;
     // Per-connection `ON COMMIT` registry for temporary tables (`DELETE ROWS` / `DROP`). Populated
@@ -952,6 +1024,11 @@ where
     // transaction block with more of the pipeline after it, committed at `Sync`, rolled back there
     // after an error.
     let mut pipeline_implicit = false;
+    // The messages of that implicit transaction so far, kept while none of its replies has been
+    // sent, so that a write conflict can run it again (see `PipelineGroup`), and how many times
+    // the current one has been run again.
+    let mut group: Option<PipelineGroup> = None;
+    let mut group_attempt = 0_u32;
 
     // `idle` is true whenever the connection sits at a `ReadyForQuery` boundary (after startup, a
     // simple query, or a `Sync`) — the only safe point to inject an unsolicited notification, never
@@ -988,6 +1065,54 @@ where
             }
         };
     }
+    // At the end of a pipeline group (its `Sync`, or the simple query that ends it): run the group
+    // again when it failed on a write conflict and none of its replies has been sent, with the
+    // budget and back-off of the auto-commit retry. Its replies are dropped, the prepared
+    // statements and portals are put back as they were when it began, and its messages are read
+    // again. Evaluates to whether it did.
+    macro_rules! replay_group {
+        () => {{
+            let mut replayed = false;
+            if let Some(g) = group.take() {
+                let conflict = conn
+                    .first_error_since(g.mark)
+                    .is_some_and(|code| code == "40001" || code == "40P01");
+                let budget = nusadb_sql::retry::budget(
+                    settings
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.get(nusadb_sql::retry::MAX_AUTOCOMMIT_RETRIES).cloned())
+                        .as_deref(),
+                );
+                if conflict
+                    && group_attempt < budget
+                    && matches!(*txn_state, TxnState::Auto)
+                    && !cancel_token.load(Ordering::Relaxed)
+                    && conn.replay(g.mark, &g.frames)
+                {
+                    for (name, previous) in g.statements.into_iter().rev() {
+                        match previous {
+                            Some(entry) => {
+                                statements.insert(name, entry);
+                            },
+                            None => {
+                                statements.remove(&name);
+                            },
+                        }
+                    }
+                    portals = g.portals;
+                    failed = false;
+                    group_attempt += 1;
+                    tokio::time::sleep(nusadb_sql::retry::back_off_delay(group_attempt)).await;
+                    replayed = true;
+                }
+            }
+            if !replayed {
+                group_attempt = 0;
+            }
+            replayed
+        }};
+    }
     // Whether the session registry already shows the connection waiting at this boundary.
     let mut listed_waiting = true;
     loop {
@@ -1020,26 +1145,52 @@ where
         };
         let Some(frame) = frame else { break };
         idle = false;
+        if let Some(g) = group.as_mut()
+            && !g.record(&conn, &frame)
+        {
+            group = None;
+        }
         match FrontendMessage::decode(&frame).map_err(io::Error::other)? {
             FrontendMessage::Query { sql } => {
+                // After an error the server skips every message up to `Sync`, a simple query too.
+                if failed {
+                    continue;
+                }
                 session.statement_started(&sql, block_start(*txn_state));
                 listed_waiting = false;
-                // A simple query ends the pipeline before it as `Sync` would.
-                if pipeline_implicit {
-                    pipeline_implicit = false;
-                    let commit = !failed && matches!(*txn_state, TxnState::Active { .. });
-                    let mut batch = session_batch!();
-                    end_implicit(&mut batch, commit).await?;
-                }
-                failed = false; // a simple query abandons any half-built extended pipeline
                 // A simple query runs in the unnamed portal, so the client's unnamed portal is gone.
                 portals.portals.remove("");
                 #[cfg(test)]
                 fault::in_task(&sql);
                 let pieces = nusadb_sql::split_statements(&sql);
+                // A simple query sent before the pipeline's `Sync` runs in the pipeline's implicit
+                // transaction and ends it, as `Sync` would: committed when every statement
+                // succeeded, rolled back with everything since the last `Sync` otherwise. A lone
+                // `COPY` or `LISTEN`/`NOTIFY` runs below, in the same transaction.
+                let own_path = pieces.len() == 1
+                    && (copy_statement(&sql).is_some() || pubsub_statement(&sql).is_some());
+                if pipeline_implicit && !own_path {
+                    pipeline_implicit = false;
+                    if !pieces.iter().all(|piece| replays_safely(piece)) {
+                        group = None;
+                    }
+                    let mut batch = session_batch!();
+                    run_simple_batch(&mut batch, &pieces, true).await?;
+                    end_implicit_portals(&mut portals, *txn_state);
+                    if replay_group!() {
+                        continue;
+                    }
+                    conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
+                        .await?;
+                    idle = true;
+                    continue;
+                }
+                if own_path {
+                    group = None;
+                }
                 if pieces.len() > 1 {
                     let mut batch = session_batch!();
-                    run_simple_batch(&mut batch, &pieces).await?;
+                    run_simple_batch(&mut batch, &pieces, false).await?;
                     end_implicit_portals(&mut portals, *txn_state);
                     conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                         .await?;
@@ -1282,6 +1433,13 @@ where
                         m.query(ok);
                     }
                 }
+                // A lone `COPY` or `LISTEN`/`NOTIFY` ran in the pipeline's implicit transaction.
+                if pipeline_implicit {
+                    pipeline_implicit = false;
+                    let commit = matches!(*txn_state, TxnState::Active { .. });
+                    let mut batch = session_batch!();
+                    end_implicit(&mut batch, commit).await?;
+                }
                 end_implicit_portals(&mut portals, *txn_state);
                 conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                     .await?;
@@ -1294,6 +1452,9 @@ where
             } => {
                 if failed {
                     continue;
+                }
+                if let Some(g) = group.as_mut() {
+                    g.statements.push((name.clone(), statements.get(&name).cloned()));
                 }
                 statements.insert(name, (sql, param_types));
                 conn.write_frame(&BackendMessage::ParseComplete.encode()?)
@@ -1489,6 +1650,9 @@ where
                     .map(|p| p.sql.clone());
                 if let Some(sql) = fresh {
                     let control = txn_control_kind(&sql);
+                    if !replays_safely(&sql) {
+                        group = None;
+                    }
                     if pipeline_implicit {
                         match control {
                             // `BEGIN` makes the implicit transaction a transaction block that
@@ -1546,12 +1710,20 @@ where
                         // statement on its own, which is the same all or nothing.
                         && !conn.sync_is_next()
                     {
+                        let mark = conn.output_mark();
                         let mut batch = session_batch!();
                         if !begin_implicit(&mut batch).await? {
                             failed = true;
                             continue;
                         }
                         pipeline_implicit = true;
+                        group = replays_safely(&sql).then(|| PipelineGroup {
+                            frames: vec![frame.clone()],
+                            bytes: frame.payload.len(),
+                            mark,
+                            portals: portals.clone(),
+                            statements: Vec::new(),
+                        });
                     }
                 }
                 // A fresh fetch-all `Execute` (`max_rows == 0`) over a text-format portal
@@ -1743,8 +1915,11 @@ where
                     let mut batch = session_batch!();
                     end_implicit(&mut batch, commit).await?;
                 }
-                failed = false;
                 end_implicit_portals(&mut portals, *txn_state);
+                if replay_group!() {
+                    continue;
+                }
+                failed = false;
                 conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
                     .await?;
                 idle = true;
@@ -1755,6 +1930,9 @@ where
                 }
                 match target {
                     DescribeTarget::Statement => {
+                        if let Some(g) = group.as_mut() {
+                            g.statements.push((name.clone(), statements.get(&name).cloned()));
+                        }
                         statements.remove(&name);
                     },
                     DescribeTarget::Portal => {
@@ -2384,6 +2562,7 @@ impl BoundParams {
 }
 
 /// A bound portal: the resolved SQL, its bound parameters, and its lazily-executed result.
+#[derive(Clone)]
 struct Portal {
     /// SQL resolved from the prepared statement at `Bind` time.
     sql: String,
@@ -2412,7 +2591,7 @@ struct Portal {
 /// savepoints a portal counts as made when it first runs: one bound before a savepoint but first
 /// executed after it is dropped by a `ROLLBACK TO` that savepoint, because the locks its rows were
 /// read under are gone.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PortalStore {
     portals: HashMap<String, Portal>,
     /// The serial the next stamp gets.
@@ -2506,6 +2685,7 @@ fn end_implicit_portals(portals: &mut PortalStore, state: TxnState) {
 }
 
 /// A portal's executed result, ready to stream.
+#[derive(Clone)]
 struct PortalResult {
     /// Output column names (empty for a non-row command).
     columns: Vec<String>,
@@ -7607,30 +7787,39 @@ struct SimpleBatch<'a, S> {
 /// statements after it start a new one. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` need a transaction
 /// block and fail in an implicit transaction. Inside an explicit transaction block the statements
 /// simply run in it, and an error leaves the block failed, as a single statement's would.
-async fn run_simple_batch<S>(batch: &mut SimpleBatch<'_, S>, pieces: &[&str]) -> io::Result<()>
+///
+/// `in_pipeline` says the query arrived while the implicit transaction of an extended-query
+/// pipeline was open: the statements then run in that transaction, which ends with them as above.
+async fn run_simple_batch<S>(
+    batch: &mut SimpleBatch<'_, S>,
+    pieces: &[&str],
+    in_pipeline: bool,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // Refuse COPY and any syntax error before running anything.
     for piece in pieces {
-        if copy_statement(piece).is_some() {
-            let msg = "COPY cannot be combined with other statements in one simple query; send it \
-                       as a query of its own";
-            batch
-                .conn
-                .write_frame(&error_response_coded(msg, "0A000").encode()?)
-                .await?;
-            return Ok(());
-        }
-        if let Err(e) = parse(piece) {
-            batch
-                .conn
-                .write_frame(&error_response_coded(&e.to_string(), &e.code()).encode()?)
-                .await?;
+        let refusal = if copy_statement(piece).is_some() && pieces.len() > 1 {
+            Some(error_response_coded(
+                "COPY cannot be combined with other statements in one simple query; send it as a \
+                 query of its own",
+                "0A000",
+            ))
+        } else {
+            parse(piece)
+                .err()
+                .map(|e| error_response_coded(&e.to_string(), &e.code()))
+        };
+        if let Some(refusal) = refusal {
+            batch.conn.write_frame(&refusal.encode()?).await?;
+            if in_pipeline {
+                end_implicit(batch, false).await?;
+            }
             return Ok(());
         }
     }
-    let mut implicit = false;
+    let mut implicit = in_pipeline;
     for piece in pieces {
         let control = txn_control_kind(piece);
         let ok = match (&control, implicit) {
@@ -7708,6 +7897,65 @@ where
         end_implicit(batch, true).await?;
     }
     Ok(())
+}
+
+/// The messages of a pipeline's implicit transaction, from the `Execute` that opened it, kept so the
+/// server can run the transaction again after a write conflict (`40001`, `40P01`).
+///
+/// It is all or nothing and nothing of it was committed, so running it again is what a client's
+/// own retry would do, as long as the client has seen none of its replies: the group is dropped
+/// (and not retried) once any reply queued since it began has been sent, once its messages pass
+/// [`PipelineGroup::MAX_BYTES`], and when it runs a statement [`replays_safely`] refuses.
+#[derive(Clone)]
+struct PipelineGroup {
+    /// The messages read since the group began, the one that began it first.
+    frames: Vec<Frame>,
+    /// Their payload bytes.
+    bytes: usize,
+    /// The queued output when the group began.
+    mark: OutputMark,
+    /// The portals as they were when the group began.
+    portals: PortalStore,
+    /// Each prepared statement the group created, replaced or closed, with what it was before,
+    /// in order.
+    statements: Vec<(String, Option<PreparedEntry>)>,
+}
+
+/// A prepared statement of the extended-query protocol: its SQL and the parameter types `Parse`
+/// declared.
+type PreparedEntry = (String, Vec<u8>);
+
+impl PipelineGroup {
+    /// The most message bytes a group may hold and still be run again.
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Keep `frame`, just read; `false` when the group can no longer be run again.
+    fn record<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        conn: &Connection<S>,
+        frame: &Frame,
+    ) -> bool {
+        self.bytes += frame.payload.len();
+        self.frames.push(frame.clone());
+        self.bytes <= Self::MAX_BYTES && conn.output_in_hand(self.mark)
+    }
+}
+
+/// Whether a statement of a pipeline group may run again when the server retries the group: a
+/// query or a row change, whose effects the group's rollback undoes. Anything else (transaction
+/// control, DDL, `SET`, `PREPARE`, cursors) and any call of an advisory-lock function, whose hold
+/// outlives the transaction, keeps the group from being retried.
+fn replays_safely(sql: &str) -> bool {
+    let head = nusadb_sql::skip_leading_comments(sql).trim_start_matches('(');
+    let word: String = head
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        word.as_str(),
+        "select" | "insert" | "update" | "delete" | "with" | "values" | "table"
+    ) && !sql.to_ascii_lowercase().contains("advisory")
 }
 
 /// Whether an `Execute` of `sql` outside a transaction block opens the implicit transaction of the
