@@ -1414,7 +1414,8 @@ table it names. `DROP INDEX app.ix` finds the index in `app` only, and a bare `D
 the first schema of the `search_path` (then the default schema) that holds an index of that name;
 an index of any other schema is not found (`42704`, `index "ix" does not exist`). `COMMENT ON
 INDEX` and `REINDEX INDEX` look an index up the same way. A `USING hnsw` vector index keeps a name no
-other index of the database holds.
+other index of the database holds, in any schema: either index of such a pair is refused with
+`42P07` (`relation "hv" already exists`), and `IF NOT EXISTS` passes over it with a notice.
 
 ```sql
 CREATE SCHEMA app;

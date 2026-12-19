@@ -653,6 +653,10 @@ impl Error {
             Self::Core(nusadb_core::Error::OutOfMemory(_)) => "53200",
             // disk_full: a spill file the disk had no room for.
             Self::Core(nusadb_core::Error::Io(e)) if is_disk_full(e) => "53100",
+            // duplicate_table: an index name already held is a relation name already taken too.
+            Self::TableExists { .. } | Self::Core(nusadb_core::Error::IndexExists { .. }) => {
+                "42P07"
+            },
             Self::Core(e) => e.sqlstate(),
             Self::Coded { sqlstate, .. } => sqlstate,
             Self::NotNullViolation { .. } => "23502",
@@ -671,7 +675,6 @@ impl Error {
             | Self::SetOpArityMismatch { .. }
             | Self::InvalidStatement(_) => "42601",
             Self::TableNotFound { .. } => "42P01", // undefined_table
-            Self::TableExists { .. } => "42P07",   // duplicate_table
             Self::SchemaNotFound { .. } => "3F000", // invalid_schema_name
             // undefined_column — a name the query used that resolves to no column.
             Self::ColumnNotFound { .. } | Self::UndefinedColumn(_) => "42703",

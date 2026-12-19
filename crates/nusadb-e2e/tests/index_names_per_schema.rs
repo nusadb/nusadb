@@ -458,3 +458,40 @@ async fn reindex_index_finds_the_index_of_the_named_or_searched_schema() {
     ok(&mut alice, "REINDEX INDEX public.q").await;
     refused(&mut alice, "REINDEX INDEX aaa.q", "42501").await;
 }
+
+/// A `USING hnsw` index whose name another index already holds is refused as a relation name
+/// already taken (`42P07`), in either order, and `IF NOT EXISTS` passes over it.
+#[tokio::test]
+async fn a_vector_index_name_already_held_is_a_duplicate_relation() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.v (id INT PRIMARY KEY, e VECTOR(3))",
+        "CREATE TABLE v (id INT PRIMARY KEY, e VECTOR(3))",
+        "CREATE TABLE t (a INT)",
+        "CREATE INDEX hv ON app.v USING hnsw (e vector_l2_ops)",
+        "CREATE INDEX bx ON t (a)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    refused(
+        &mut c,
+        "CREATE INDEX hv ON v USING hnsw (e vector_l2_ops)",
+        "42P07",
+    )
+    .await;
+    refused(&mut c, "CREATE INDEX hv ON t (a)", "42P07").await;
+    refused(
+        &mut c,
+        "CREATE INDEX bx ON v USING hnsw (e vector_l2_ops)",
+        "42P07",
+    )
+    .await;
+    ok(
+        &mut c,
+        "CREATE INDEX IF NOT EXISTS hv ON v USING hnsw (e vector_l2_ops)",
+    )
+    .await;
+    ok(&mut c, "CREATE INDEX IF NOT EXISTS hv ON t (a)").await;
+}

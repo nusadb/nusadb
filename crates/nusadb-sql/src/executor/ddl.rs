@@ -3523,10 +3523,10 @@ pub(super) fn run_create_index(
                 crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", spec.name));
                 return Ok(ExecutionResult::IndexCreated);
             }
-            return Err(nusadb_core::Error::IndexExists {
-                name: spec.name.clone(),
-            }
-            .into());
+            return Err(Error::Coded {
+                message: format!("relation \"{}\" already exists", spec.name),
+                sqlstate: "42P07",
+            });
         }
         super::store_vector_index(engine, txn, spec)?;
         // Eager build: build the HNSW graph now, so the cost lands at `CREATE INDEX`
@@ -3574,10 +3574,10 @@ pub(super) fn run_create_index(
             crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", plan.def.name));
             return Ok(ExecutionResult::IndexCreated);
         }
-        return Err(nusadb_core::Error::IndexExists {
-            name: plan.def.name.clone(),
-        }
-        .into());
+        return Err(Error::Coded {
+            message: format!("relation \"{}\" already exists", plan.def.name),
+            sqlstate: "42P07",
+        });
     }
     build_index(&plan.def, engine, txn).map_err(|e| match e {
         Error::Core(nusadb_core::Error::TableNotFound { .. }) => gone(),
