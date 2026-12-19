@@ -4537,9 +4537,11 @@ where
     let stmt = match parse(&sql).and_then(|s| params.bind(s)) {
         Ok(stmt) => stmt,
         Err(e) => {
+            // A statement refused before it runs fails an open block like any other error.
+            *txn_state = state.aborted();
             conn.write_frame(&error_response_coded(&e.to_string(), &e.code()).encode()?)
                 .await?;
-            return Ok((false, state, plan_cache));
+            return Ok((false, *txn_state, plan_cache));
         },
     };
 
@@ -5661,7 +5663,8 @@ fn run_query_txn(
     use nusadb_sql::ast::Statement;
     let mut stmt = match parse(sql).and_then(|s| params.bind(s)) {
         Ok(stmt) => stmt,
-        Err(e) => return (Err(e), state),
+        // A statement refused before it runs fails an open block like any other error.
+        Err(e) => return (Err(e), state.aborted()),
     };
     // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
     if let Some(outcome) = intercept_database_stmt(
@@ -7892,9 +7895,13 @@ where
                 .map(|e| error_response_coded(&e.to_string(), &e.code()))
         };
         if let Some(refusal) = refusal {
+            // Nothing runs, but the error ends the pipeline's transaction, or fails an open
+            // block, as any error does.
             batch.conn.write_frame(&refusal.encode()?).await?;
             if in_pipeline {
                 end_implicit(batch, false).await?;
+            } else {
+                *batch.txn_state = batch.txn_state.aborted();
             }
             return Ok(());
         }

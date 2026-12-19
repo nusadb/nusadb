@@ -477,3 +477,92 @@ async fn copy_into_a_composite_column_checks_each_value() {
     drop(c);
     handle.await.unwrap().unwrap();
 }
+
+/// Run `sql` through Parse / Bind / Execute / Sync, without a Describe.
+async fn ext_bare(conn: &mut Conn, sql: &str) -> Vec<String> {
+    for msg in [
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: vec![],
+        },
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: vec![],
+            result_formats: vec![],
+        },
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+        FrontendMessage::Sync,
+    ] {
+        send(conn, msg).await;
+    }
+    until_ready(conn)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_statement_refused_before_it_runs_fails_the_open_block() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    q(&mut c, "CREATE TABLE ta (k INT PRIMARY KEY)").await;
+    let hold = "DECLARE c CURSOR WITH HOLD FOR \
+                WITH q AS (INSERT INTO ta VALUES (10) RETURNING k) SELECT k FROM q";
+    // A syntax error, one in a query of several statements, a statement the parser refuses, and
+    // the same three through the extended protocol: each fails the block, so what follows is
+    // refused with 25P02 and COMMIT rolls the block back.
+    for (refused, extended) in [
+        ("SELEC 1", false),
+        ("SELECT 1; SELEC 2", false),
+        (hold, false),
+        ("SELEC 1", true),
+        (hold, true),
+    ] {
+        assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+        assert_eq!(
+            q(&mut c, "INSERT INTO t VALUES (1)").await,
+            ["C:INSERT 1", "Z:T"]
+        );
+        let out = if extended {
+            ext_bare(&mut c, refused).await
+        } else {
+            q(&mut c, refused).await
+        };
+        assert_eq!(out.last().map(String::as_str), Some("Z:E"), "{refused}");
+        assert_eq!(out.len(), 2, "{refused}: {out:?}");
+        if refused == hold {
+            assert_eq!(q(&mut c, "FETCH c").await, ["E:25P02", "Z:E"]);
+            assert_eq!(q(&mut c, "CLOSE c").await, ["E:25P02", "Z:E"]);
+        }
+        assert_eq!(q(&mut c, "SELECT 1").await, ["E:25P02", "Z:E"], "{refused}");
+        assert_eq!(
+            q(&mut c, "COMMIT").await,
+            ["C:ROLLBACK", "Z:I"],
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM ta").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+    // Outside a block the refusal changes nothing else.
+    assert_eq!(
+        q(&mut c, "SELEC 1").await.last().map(String::as_str),
+        Some("Z:I")
+    );
+    assert_eq!(
+        q(&mut c, "SELECT 1").await,
+        ["T", "D:1", "C:SELECT 1", "Z:I"]
+    );
+}
