@@ -144,6 +144,44 @@ async fn pipeline(conn: &mut Conn, statements: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Run one statement on its own through Parse / Bind / Execute / `Sync`, asking for its rows in
+/// binary, and return the response without the parse and bind acknowledgements.
+async fn binary_alone(conn: &mut Conn, sql: &str) -> Vec<String> {
+    send(
+        conn,
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: vec![],
+        },
+    )
+    .await;
+    send(
+        conn,
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: vec![],
+            result_formats: vec![1],
+        },
+    )
+    .await;
+    send(
+        conn,
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+    )
+    .await;
+    send(conn, FrontendMessage::Sync).await;
+    until_ready(conn)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect()
+}
+
 async fn setup() -> (Arc<dyn StorageEngine>, Conn) {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut c, _h) = open(&engine, "nusadb-root").await;
@@ -697,6 +735,16 @@ async fn a_group_that_did_what_a_rollback_keeps_is_not_run_again() {
     // A statement alone is not run again either once it took a lock.
     let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
     let out = q(
+        &mut c,
+        "UPDATE hot SET n = n + 1 WHERE k = 1 AND take_lock_script() = 1",
+    )
+    .await;
+    holder.await.unwrap();
+    assert_eq!(out, ["E:40001", "Z:I"]);
+    assert_eq!(advisory_holds(&mut c, 42).await, 1);
+    // Nor is one whose rows are asked for in binary, which runs it buffered rather than streamed.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = binary_alone(
         &mut c,
         "UPDATE hot SET n = n + 1 WHERE k = 1 AND take_lock_script() = 1",
     )
