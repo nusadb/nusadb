@@ -8,7 +8,7 @@ labels: bug
 ## Summary
 
 <!-- What went wrong, in one or two sentences. Data-loss / corruption / wrong-result bugs
-     are top priority — say so explicitly. -->
+     are top priority; say so explicitly. -->
 
 ## Reproduction
 
@@ -27,8 +27,9 @@ labels: bug
 
 ## Evidence
 
-<!-- Logs, panic backtrace (RUST_BACKTRACE=1), DST seed, page/WAL dump, EXPLAIN output. -->
+<!-- Logs, panic backtrace (RUST_BACKTRACE=1), the seed of a failing test, EXPLAIN output. -->
 
 ## Affected layer (if known)
 
-<!-- e.g. nusadb-storage (L7), nusadb-lsm (L5), nusadb-txn (L4) ... -->
+<!-- e.g. nusadb-sql (parser, planner, executor), nusadb-btree (storage, transactions,
+     recovery), nusadb-wal, nusadb-wire (protocol), nusadb-server ... -->

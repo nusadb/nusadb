@@ -74,22 +74,29 @@ cargo test -p nusadb-btree --test test_fail_stop a_failed_row_change_stops_the_e
 
 ## Branching & pull requests
 
+The whole path from an issue to a commit, with examples, is in
+[From issue to commit](docs/contributing/workflow.md).
+
 `master` is the stable, always-releasable trunk. Releases are tagged from it (`vX.Y.Z`, or
 `vX.Y.Z-beta.N` for a pre-release), which triggers the release workflow: the container image, the
 binaries and a draft GitHub Release. Don't commit directly to `master`.
 
 For an external contribution:
 
-1. Fork the repo and branch off `master` with a short topic name: `feat/<topic>`, `fix/<topic>`,
-   `docs/<topic>`, or `chore/<topic>`.
+1. Fork the repo and branch off `master`, naming the branch after its kind and issue number:
+   `<kind>/#<issue>-<topic>`, e.g. `fix/#123-numeric-literal-rounding` (kinds: `feat`, `fix`, `docs`,
+   `test`, `perf`, `refactor`, `chore`). Quote it in the shell because of the `#`.
 2. Make focused commits (one concern per PR). Keep the branch rebased on the latest `master`.
 3. Open a pull request against `master`. CI runs `fmt`, `clippy -D warnings`, the docs build, a test
    of the release scripts, the test suite on Linux, macOS and Windows, and a build and smoke test of
    the container image; all must be green.
 4. A maintainer reviews and merges. Larger or architectural changes: open a discussion / issue first.
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org): `feat:`, `fix:`,
-`docs:`, `chore:`, `test:`, `perf:`, `refactor:` — a concise imperative summary, details in the body.
+A commit subject is one short imperative sentence about the behaviour, at most 72 characters. A
+Conventional Commits prefix (`feat:`, `fix:`, `docs:`, `chore:`, `test:`, `perf:`, `refactor:`) is
+accepted but not required, and one pull request does not mix both styles.
+Every commit has a full body (problem, cause, change, compatibility, tests, issue); see
+[the message](docs/contributing/workflow.md#the-message).
 Don't put internal tracker IDs or issue codenames in messages or code; describe the change itself.
 
 Green `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and

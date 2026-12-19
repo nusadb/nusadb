@@ -18,4 +18,4 @@ Must follow:
 - Error messages start lower case, have no trailing full stop, name the object and, for a limit, the flag that raises it. The SQLSTATE class must tell the client what to do.
 - A new SQLSTATE class or command tag needs a line in `docs/wire-protocol.md`; `cargo test -p nusadb-wire --test test_docs_match_code` enforces it.
 - Dependencies are declared once in `[workspace.dependencies]` (the guide lists the few exceptions); a new one needs a reason and an allowed licence. `openssl` and `native-tls` are banned.
-- Commit subjects are short imperative sentences about the behaviour. No tracker ids, no names of other database products.
+- Commit subjects are short imperative sentences about the behaviour, at most 72 characters. Every commit has the full body in [`workflow.md`](../../../docs/contributing/workflow.md#the-message): Problem, Cause, Change, Compatibility, Tests, then `Fixes #N` or `Refs #N`. No tracker ids, no names of other database products.

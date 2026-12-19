@@ -142,7 +142,9 @@ locally.
 Keep one concern per pull request, and keep each commit buildable. `CONTRIBUTING.md` describes the
 Conventional Commits prefixes (`feat:`, `fix:`, `docs:` and so on); much of the history uses a
 plain sentence instead. Either way, the subject is a short imperative sentence about the behaviour
-("Refuse role renames that would take over rows under the new name"), and the body, when there is
-one, says why. Do not put tracker ids or codenames in commit messages, code or docs.
+("Refuse role renames that would take over rows under the new name"), and every commit has a full
+body: problem, cause, change, compatibility, tests and the issue, as laid out in
+[From issue to commit](workflow.md#the-message). Do not put tracker ids or codenames in commit
+messages, code or docs.
 
 Fill in the pull request template: which layer and crates the change touches, and the checklist.

@@ -28,8 +28,9 @@ Write the test before the change. For a feature, the failing test is the specifi
 file that shows the statement and the result you expect, including the errors. For a bug, start
 with a test that fails on the current code for the reason the bug report gives; then make it pass
 with the smallest change that fixes the cause, then tidy up. The test goes in the same commit as
-the fix, so every commit still passes the suite. A bug fix without a test that failed before it is
-not finished, because nothing stops the bug coming back.
+the fix, so every commit still passes the suite (see
+[what one commit holds](workflow.md#what-one-commit-holds)). A bug fix without a test that failed
+before it is not finished, because nothing stops the bug coming back.
 
 Name a test for the behaviour it pins (`an_update_that_loses_a_race_reports_40001`), not for the
 function it calls. When a test exists because of a specific failure, say in a comment what went

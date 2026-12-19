@@ -23,6 +23,7 @@ request as the change that made it wrong.
 | [Wire protocol](wire-protocol.md) | you are changing what goes over the connection, or the server side of it |
 | [SQL features](sql-features.md) | you are adding or changing SQL: parser, analyzer, planner, executor, routines, catalogs |
 | [Code review](code-review.md) | you are reviewing a pull request, or want to review your own before asking someone else |
+| [From issue to commit](workflow.md) | you are reporting a problem, picking up an issue, making a branch or writing a commit |
 | [Adding a feature end to end](adding-a-feature.md) | you are about to build something that crosses several layers and want the order of work |
 
 A first contribution usually needs three of them: architecture, testing and code standards. The
