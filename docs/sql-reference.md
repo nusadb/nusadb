@@ -3066,7 +3066,9 @@ After an error inside a transaction block, every further statement is refused wi
 `ROLLBACK` (or `ROLLBACK TO SAVEPOINT`); `COMMIT` then rolls the block back. Any error counts,
 including one from `SET`, `RESET` or `SHOW` (an unknown parameter, a read-only one, a bad value)
 and a statement the server refuses before it runs, and the refused statements include the ones the
-server answers itself, such as `SET`, `SHOW`, `LISTEN` and `BEGIN`. `ROLLBACK TO SAVEPOINT` or
+server answers itself, such as `SET`, `SHOW`, `LISTEN` and `BEGIN`. The one exception is a query
+that holds no statement (empty, only `;` or only comments): it gets `42601`, since the protocol has
+no message for an empty query, but leaves the block as it was. `ROLLBACK TO SAVEPOINT` or
 `RELEASE SAVEPOINT` of a name the transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
 `nusadb_prepared_xacts` view are described in [transactions](transactions.md#two-phase-commit).
 

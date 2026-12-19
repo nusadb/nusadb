@@ -412,9 +412,13 @@ The type metadata for an extended-query statement is reported by `Describe(Porta
 A `Query` may hold several statements separated by `;`. A `;` inside a string, a quoted
 identifier, a dollar-quoted body or a comment does not separate statements, and an empty statement
 (`;;`, or a trailing `;`) is ignored. A query holding no statement at all (empty, only `;`, or only
-comments) is an error, `42601`, except inside an extended-query pipeline (§10.2): there it
-ends the pipeline's implicit transaction as a query that succeeds would, committing the statements
-before it, and gets only its `ReadyForQuery`. Otherwise the server:
+comments) is an error, `42601`, except inside an extended-query pipeline outside a transaction
+block (§10.2): there it ends the pipeline's implicit transaction as a query that succeeds would,
+committing the statements before it, and gets only its `ReadyForQuery`. The protocol has no
+message for an empty query, which is why it gets an error, but unlike every other error this one
+leaves an open transaction block as it was: inside a healthy block the status stays `T` and a later
+`COMMIT` commits, inside a failed block it stays `E`. An unterminated comment (`/* c`) is a syntax
+error, not an empty query. Otherwise the server:
 
 1. parses every statement first. If any fails to parse, it sends that `Error` and `ReadyForQuery`
    and runs nothing.
@@ -456,7 +460,12 @@ Transactions:
 own: such a query is refused with `0A000` and runs nothing.
 
 The extended protocol (§10) takes exactly one statement: a `Parse` of SQL holding more than one
-fails with `42601` when the statement is described or executed.
+fails with `42601` when the statement is described or executed. So does a `Parse` of SQL holding
+none (only `;` or comments, or nothing): the `Describe` of its portal or its `Execute` gets
+`42601`, and the server skips to `Sync` as after any error (§10.2), but an open transaction block
+is left as it was, as for an empty simple query. Outside a block that error rolls back the
+pipeline's implicit transaction like any other. A `Describe` of the statement itself answers
+`NoData`.
 
 ### 9.4 Notices (protocol 1.3)
 A statement may send its client notices besides its result: `DROP TABLE IF EXISTS` of a table that
@@ -576,7 +585,8 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
      must already be declared; `DECLARE`, `MOVE` and `CLOSE` describe as `NoData`. A portal over a
      SQL-level `EXECUTE name(...)` is described with the columns of the statement `PREPARE` stored.
    - An error while describing behaves like any other extended-query error (§10.2), and inside a
-     transaction block it also fails the block (`ReadyForQuery` status `E`).
+     transaction block it also fails the block (`ReadyForQuery` status `E`), except the `42601` of
+     a portal whose SQL holds no statement (§9.3).
    - Inside a transaction block the portal is described in that block's transaction, so it sees
      what the block has done and not yet committed (a table it created, the owner and grants that
      come with it), exactly as `Execute` will. In a failed block, `Describe` fails with `25P02`,
@@ -648,9 +658,10 @@ each statement applied on its own, whatever happens to the next one, sends a `Sy
 
 Inside a transaction block every error leaves the block failed (status `E` at the next
 `ReadyForQuery`), whichever message drew it: a `Bind` of an unknown statement, a `Describe` of an
-unknown portal, or the `Execute` of any statement, `SET`, `RESET` and `SHOW` included. In a failed
-block every statement but `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and `PREPARE TRANSACTION`
-is refused with `25P02`, through either protocol.
+unknown portal, or the `Execute` of any statement, `SET`, `RESET` and `SHOW` included. The one
+exception is the `42601` of SQL that holds no statement (§9.3), which leaves the block as it was.
+In a failed block every statement but `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and
+`PREPARE TRANSACTION` is refused with `25P02`, through either protocol.
 
 A statement of the group that meets a write conflict (`40001`, or `40P01`) fails the group like any
 other error, but the server first tries to run the whole group again, from the statement that

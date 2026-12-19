@@ -891,3 +891,162 @@ async fn and_chain_outside_a_transaction_block_is_refused() {
         ["T", "D:1", "C:SELECT 1", "Z:I"]
     );
 }
+
+/// Parse, Bind and Execute of `sql` in the unnamed statement and portal, with a row limit.
+fn run_unnamed(sql: &str, max_rows: u32) -> [FrontendMessage; 3] {
+    [
+        FrontendMessage::Parse {
+            name: String::new(),
+            sql: sql.to_owned(),
+            param_types: vec![],
+        },
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: String::new(),
+            params: vec![],
+            result_formats: vec![],
+        },
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows,
+        },
+    ]
+}
+
+/// Send `msgs` and return the replies up to the next `ReadyForQuery`, without the Parse and
+/// Bind acknowledgements.
+async fn pipeline(conn: &mut Conn, msgs: Vec<FrontendMessage>) -> Vec<String> {
+    for msg in msgs {
+        send(conn, msg).await;
+    }
+    until_ready(conn)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_query_holding_no_statement_leaves_the_open_block_as_it_was() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    let rows = |list: &str| {
+        [
+            "T".to_owned(),
+            format!("D:{list}"),
+            "C:SELECT 1".to_owned(),
+            "Z:I".to_owned(),
+        ]
+    };
+    let sync = || vec![FrontendMessage::Sync];
+    let empty = [
+        "",
+        ";",
+        "   ",
+        "-- c",
+        "/* c */",
+        ";;;",
+        " ; -- a\n ; /* b /* nested */ */ ;",
+    ];
+    // The reply is still the error (the protocol has no message for an empty query), but inside
+    // a healthy block the status stays T and COMMIT commits what the block did, over the simple
+    // and the extended protocol, with or without a Describe and with a row limit.
+    for sql in empty {
+        for how in 0..4 {
+            assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+            q(&mut c, "DELETE FROM t").await;
+            q(&mut c, "INSERT INTO t VALUES (1)").await;
+            let out = match how {
+                0 => q(&mut c, sql).await,
+                1 => ext(&mut c, sql, &[]).await,
+                2 => ext_bare(&mut c, sql).await,
+                _ => pipeline(&mut c, [run_unnamed(sql, 1).to_vec(), sync()].concat()).await,
+            };
+            assert_eq!(out, ["E:42601", "Z:T"], "{sql:?} way {how}");
+            assert_eq!(
+                q(&mut c, "SELECT 1").await,
+                ["T", "D:1", "C:SELECT 1", "Z:T"],
+                "{sql:?} way {how}"
+            );
+            assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"], "{sql:?}");
+            assert_eq!(
+                q(&mut c, "SELECT string_agg(k::TEXT, ',') FROM t").await,
+                rows("1")
+            );
+        }
+        // Outside a block nothing changes, and inside a failed block it stays failed.
+        assert_eq!(q(&mut c, sql).await, ["E:42601", "Z:I"], "{sql:?}");
+        q(&mut c, "BEGIN").await;
+        q(&mut c, "SELECT 1/0").await;
+        assert_eq!(q(&mut c, sql).await, ["E:42601", "Z:E"], "{sql:?}");
+        assert_eq!(ext(&mut c, sql, &[]).await, ["E:42601", "Z:E"], "{sql:?}");
+        assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+    }
+    // In a pipeline inside a block, the messages after the empty statement are skipped up to
+    // Sync, as after any error, and the block keeps what ran before it.
+    q(&mut c, "DELETE FROM t").await;
+    q(&mut c, "BEGIN").await;
+    let out = pipeline(
+        &mut c,
+        [
+            run_unnamed("INSERT INTO t VALUES (2)", 0).to_vec(),
+            run_unnamed("-- c", 0).to_vec(),
+            run_unnamed("INSERT INTO t VALUES (3)", 0).to_vec(),
+            sync(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(out, ["C:INSERT 1", "E:42601", "Z:T"]);
+    // A simple empty query sent inside a pipeline that runs in a block.
+    for msg in run_unnamed("INSERT INTO t VALUES (4)", 0) {
+        send(&mut c, msg).await;
+    }
+    assert_eq!(
+        pipeline(
+            &mut c,
+            vec![FrontendMessage::Query {
+                sql: ";".to_owned()
+            }]
+        )
+        .await,
+        ["C:INSERT 1", "E:42601", "Z:T"]
+    );
+    assert_eq!(pipeline(&mut c, sync()).await, ["Z:T"]);
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        rows("2,4")
+    );
+    // Outside a block a pipeline keeps its documented behaviour: an empty simple query ends its
+    // implicit transaction with a commit and gets only its ReadyForQuery, while the error of an
+    // empty statement over the extended protocol rolls the group back like any error.
+    for msg in run_unnamed("INSERT INTO t VALUES (5)", 0) {
+        send(&mut c, msg).await;
+    }
+    assert_eq!(
+        pipeline(&mut c, vec![FrontendMessage::Query { sql: String::new() }]).await,
+        ["C:INSERT 1", "Z:I"]
+    );
+    assert_eq!(pipeline(&mut c, sync()).await, ["Z:I"]);
+    let out = pipeline(
+        &mut c,
+        [
+            run_unnamed("INSERT INTO t VALUES (6)", 0).to_vec(),
+            run_unnamed("", 0).to_vec(),
+            sync(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(out, ["C:INSERT 1", "E:42601", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        rows("2,4,5")
+    );
+    // An unterminated comment is a syntax error, not an empty query: it fails the block.
+    q(&mut c, "BEGIN").await;
+    assert_eq!(q(&mut c, "/* c").await, ["E:42601", "Z:E"]);
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+}

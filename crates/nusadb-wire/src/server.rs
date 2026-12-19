@@ -66,7 +66,8 @@ pub struct Connection<S> {
     /// count is still in hand while the count is unchanged.
     sent: u64,
     /// How many error replies have been queued, less those taken back by
-    /// [`replay`](Self::replay).
+    /// [`replay`](Self::replay). The reply to a request that holds no statement is not
+    /// counted (see [`write_empty_query_error`](Self::write_empty_query_error)).
     errors: u64,
 }
 
@@ -142,6 +143,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         OutputMark {
             len: self.out.len(),
             sent: self.sent,
+            errors: self.errors,
         }
     }
 
@@ -198,12 +200,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         if !self.output_in_hand(mark) {
             return false;
         }
-        let mut dropped = BytesMut::from(self.out.get(mark.len..).unwrap_or_default());
-        while let Ok(Some(frame)) = Frame::decode(&mut dropped) {
-            if frame.message_type == crate::messages::T_ERROR {
-                self.errors = self.errors.saturating_sub(1);
-            }
-        }
+        // Nothing queued since `mark` has been transmitted, so the errors counted since then are
+        // exactly those among the dropped replies.
+        self.errors = mark.errors;
         self.out.truncate(mark.len);
         let mut input = BytesMut::new();
         for frame in frames {
@@ -237,6 +236,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.errors
     }
 
+    /// Queue the error reply to a request that holds no statement, without counting it among
+    /// [`error_replies`](Self::error_replies). The protocol has no message for an empty query,
+    /// so it is answered with an error, but one that leaves an open transaction block as it was.
+    ///
+    /// # Errors
+    /// Propagates write/flush errors from a threshold flush.
+    async fn write_empty_query_error(&mut self, frame: &Frame) -> io::Result<()> {
+        frame.encode(&mut self.out);
+        if self.out.len() >= OUT_FLUSH_THRESHOLD {
+            self.flush_now().await?;
+        }
+        Ok(())
+    }
+
     /// Transmit everything queued by [`write_frame`](Self::write_frame) as one write, then flush.
     /// No-op when nothing is queued. Cancellation-safe: a partial write consumes exactly the
     /// written bytes from the queue, so a resumed call picks up where it left off.
@@ -258,6 +271,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 struct OutputMark {
     len: usize,
     sent: u64,
+    errors: u64,
 }
 
 /// Tunables for [`serve_with_shutdown`].
@@ -1186,7 +1200,8 @@ where
     // End a request with `ReadyForQuery`. An error reply sent since the last one fails an open
     // transaction block, whichever path answered with it (a statement, `SET`, `SHOW`, a Bind or a
     // Describe, a refusal the server makes itself): later statements then get `25P02` until the
-    // block ends, `COMMIT` rolls it back, and `ROLLBACK TO SAVEPOINT` recovers it.
+    // block ends, `COMMIT` rolls it back, and `ROLLBACK TO SAVEPOINT` recovers it. The reply to a
+    // request that holds no statement is not counted, so it leaves the block as it was.
     macro_rules! ready_for_query {
         () => {{
             // Each statement path opens the transaction a `COMMIT AND CHAIN` asked for once it
@@ -1250,6 +1265,22 @@ where
                 #[cfg(test)]
                 fault::in_task(&sql);
                 let pieces = nusadb_sql::split_statements(&sql);
+                // A query that holds no statement gets its error and leaves an open block as it
+                // was. Inside a pipeline it ends the pipeline's implicit transaction below
+                // instead, as a query that succeeds would.
+                if pieces.is_empty()
+                    && !pipeline_implicit
+                    && let Some(reply) = empty_query_reply(&sql)
+                {
+                    if let Some(m) = &metrics {
+                        m.query(false);
+                    }
+                    conn.write_empty_query_error(&reply.encode()?).await?;
+                    end_implicit_portals(&mut portals, *txn_state);
+                    ready_for_query!();
+                    idle = true;
+                    continue;
+                }
                 // A simple query sent before the pipeline's `Sync` runs in the pipeline's implicit
                 // transaction and ends it, as `Sync` would: committed when every statement
                 // succeeded, rolled back with everything since the last `Sync` otherwise. A lone
@@ -1588,6 +1619,22 @@ where
                     session.statement_started(sql, block_start(*txn_state));
                     listed_waiting = false;
                 }
+                // A portal that holds no statement is answered with the error its `Execute`
+                // would give, which leaves an open block as it was.
+                if matches!(target, DescribeTarget::Portal)
+                    && let Some(reply) = portals
+                        .portals
+                        .get(&name)
+                        .filter(|p| p.result.is_none())
+                        .and_then(|p| empty_query_reply(&p.sql))
+                {
+                    if let Some(m) = &metrics {
+                        m.query(false);
+                    }
+                    failed = true;
+                    conn.write_empty_query_error(&reply.encode()?).await?;
+                    continue;
+                }
                 match target {
                     DescribeTarget::Statement => {
                         if let Some((sql, declared)) = statements.get(&name) {
@@ -1742,6 +1789,21 @@ where
                 if let Some(p) = portals.portals.get(&portal) {
                     session.statement_started(&p.sql, block_start(*txn_state));
                     listed_waiting = false;
+                }
+                // A portal that holds no statement gets its error, and the messages up to `Sync`
+                // are skipped as after any error, but an open block is left as it was.
+                if let Some(reply) = portals
+                    .portals
+                    .get(&portal)
+                    .filter(|p| p.result.is_none())
+                    .and_then(|p| empty_query_reply(&p.sql))
+                {
+                    if let Some(m) = &metrics {
+                        m.query(false);
+                    }
+                    failed = true;
+                    conn.write_empty_query_error(&reply.encode()?).await?;
+                    continue;
                 }
                 let fresh = portals
                     .portals
@@ -3486,6 +3548,18 @@ const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 /// Every extended-query failure names its own class here. There is deliberately no variant that
 /// defaults to the internal-error class: the helper that once did had only misclassified callers,
 /// and every one of them was a client mistake reported to drivers as a server fault.
+/// The reply to SQL that holds no statement (nothing but whitespace, `;` and comments), or `None`
+/// when it holds one. The protocol has no message for an empty query, so the reply is the parser's
+/// error, `42601`; it is sent with [`Connection::write_empty_query_error`], so that unlike any other
+/// error it leaves an open transaction block as it was.
+fn empty_query_reply(sql: &str) -> Option<BackendMessage> {
+    if !nusadb_sql::split_statements(sql).is_empty() {
+        return None;
+    }
+    let e = parse(sql).err()?;
+    Some(error_response_coded(&e.to_string(), &e.code()))
+}
+
 async fn fail_coded<S>(
     conn: &mut Connection<S>,
     failed: &mut bool,
