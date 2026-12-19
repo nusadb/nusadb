@@ -538,3 +538,96 @@ async fn a_pipeline_group_is_not_run_again_when_it_cannot_be() {
         ["T", "D:0", "C:SELECT 1", "Z:I"]
     );
 }
+
+/// Send a `Bind` of a prepared statement that does not exist: an error that leaves the
+/// transaction as it was.
+async fn bind_unknown(conn: &mut Conn) {
+    send(
+        conn,
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: "nosuch".to_owned(),
+            params: vec![],
+            result_formats: vec![],
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_error_outside_any_statement_still_rolls_back_the_pipeline() {
+    let (_engine, mut c) = setup().await;
+    // A `Bind` error after a statement: `Sync` rolls the statement back.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (1)").await;
+    bind_unknown(&mut c).await;
+    send(
+        &mut c,
+        FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+    )
+    .await;
+    assert_eq!(sync(&mut c).await, ["C:INSERT 1", "E:26000", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+    // A simple query after such an error is skipped, and commits nothing.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (2)").await;
+    bind_unknown(&mut c).await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "INSERT INTO t VALUES (3)".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(sync(&mut c).await, ["C:INSERT 1", "E:26000", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn a_statement_that_runs_outside_transactions_may_open_a_pipeline() {
+    // `CHECKPOINT` needs an engine with a log.
+    let dir = std::env::temp_dir().join(format!("nusadb-pipeline-first-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(dir.join("btree.wal")).unwrap());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    assert_eq!(
+        q(&mut c, "CREATE TABLE t (id INT PRIMARY KEY)").await,
+        ["C:CREATE TABLE", "Z:I"]
+    );
+    // First in the pipeline it runs on its own; the statements after it share the implicit
+    // transaction, which an error then rolls back without undoing the first.
+    for first in ["CHECKPOINT", "VACUUM t"] {
+        let tag = if first == "CHECKPOINT" {
+            "C:CHECKPOINT"
+        } else {
+            "C:VACUUM"
+        };
+        let out = pipeline(&mut c, &[first, "INSERT INTO t VALUES (1)"]).await;
+        assert_eq!(out, [tag, "C:INSERT 1", "Z:I"], "{first}");
+        let out = pipeline(
+            &mut c,
+            &[
+                first,
+                "INSERT INTO t VALUES (2)",
+                "INSERT INTO t VALUES (1)",
+            ],
+        )
+        .await;
+        assert_eq!(out, [tag, "C:INSERT 1", "E:23505", "Z:I"], "{first}");
+        assert_eq!(
+            q(&mut c, "SELECT id FROM t ORDER BY id").await,
+            ["T", "D:1", "C:SELECT 1", "Z:I"]
+        );
+        assert_eq!(q(&mut c, "DELETE FROM t").await, ["C:DELETE 1", "Z:I"]);
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
