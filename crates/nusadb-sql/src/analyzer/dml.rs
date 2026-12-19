@@ -63,6 +63,11 @@ fn analyze_insert_named(
             .as_ref()
             .is_some_and(|c| matches!(c.action, ast::ConflictAction::DoUpdate { .. }));
     let target_cols = target_columns(&table, None, reads_target, catalog)?;
+    // Under row-level security a statement that reads rows back sees them through the SELECT
+    // policies: RETURNING reads each written row, and a conflict target reads the existing rows it
+    // compares, so the rows it writes must be ones the role may read (refused, not skipped).
+    let reads_rows =
+        !ins.returning.is_empty() || ins.on_conflict.as_ref().is_some_and(|c| c.target.is_some());
     // RETURNING projects the inserted rows: resolve it against the table's columns.
     // An alias stands for the target in every clause that names it.
     let alias = ins.alias.clone();
@@ -171,15 +176,30 @@ fn analyze_insert_named(
 
     // Row-level security: a non-superuser's inserted rows must satisfy the INSERT/ALL policies'
     // WITH CHECK (falling back to USING). Default-deny FALSE when no policy grants the insert, so an
-    // RLS-enabled table with no INSERT policy rejects every non-superuser row.
+    // RLS-enabled table with no INSERT policy rejects every non-superuser row. A statement that
+    // reads rows back (`reads_rows`) also needs each proposed row to pass the SELECT/ALL policies'
+    // USING.
     let rls_check = if !catalog.is_superuser() && catalog.rls_enabled(&table.schema, &table.name)? {
-        Some(build_rls_check_predicate(
+        let scope = single_table_scope(&table);
+        let check = build_rls_check_predicate(
             &table.schema,
             &table.name,
             ast::PolicyCommand::Insert,
-            &single_table_scope(&table),
+            &scope,
             catalog,
-        )?)
+        )?;
+        Some(if reads_rows {
+            let select = build_rls_predicate(
+                &table.schema,
+                &table.name,
+                ast::PolicyCommand::Select,
+                &scope,
+                catalog,
+            )?;
+            and_exprs(check, select)
+        } else {
+            check
+        })
     } else {
         None
     };
@@ -274,27 +294,55 @@ fn analyze_on_conflict(
             Some(typed)
         },
     };
-    // Row-level security: the existing row an upsert would update must be one the UPDATE policies'
-    // USING grant, as for a plain UPDATE; the executor checks it before evaluating anything of the
-    // statement's on it.
-    let rls_using = if !catalog.is_superuser() && catalog.rls_enabled(&table.schema, &table.name)? {
-        let policy_scope = super::target_named(&scope, table.columns.len(), &table.name);
-        Some(Box::new(build_rls_predicate(
-            &table.schema,
-            &table.name,
-            ast::PolicyCommand::Update,
-            &policy_scope,
-            catalog,
-        )?))
-    } else {
-        None
-    };
+    let (rls_using, rls_update_check) = upsert_rls(table, &scope, catalog)?;
     Ok(OnConflictPlan::DoUpdate {
         target,
         assignments: typed,
         filter,
         rls_using,
+        rls_update_check,
     })
+}
+
+/// The row-level security checks of an upsert on `table` for a non-superuser: the predicate the
+/// conflicting row must pass over the combined `scope` (existing row then `EXCLUDED`), and the one
+/// the row it writes must pass. `(None, None)` for a superuser or a table without row-level
+/// security.
+#[allow(
+    clippy::type_complexity,
+    reason = "the two checks of one upsert, built together from the same policies"
+)]
+fn upsert_rls(
+    table: &TableSchema,
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+) -> Result<(Option<Box<TypedExpr>>, Option<Box<TypedExpr>>), Error> {
+    if catalog.is_superuser() || !catalog.rls_enabled(&table.schema, &table.name)? {
+        return Ok((None, None));
+    }
+    // The existing row an upsert would update must be one the UPDATE policies' USING grant and, as
+    // the conflict target reads it, one the SELECT policies' USING grant; the executor refuses any
+    // other before evaluating anything of the statement's on it. The row it writes must pass the
+    // UPDATE policies' WITH CHECK and stay readable through the SELECT policies. (A `DO UPDATE`
+    // always names its target, so it always reads.)
+    let policy = |command, check: bool, scope: &[ScopedColumn]| {
+        if check {
+            build_rls_check_predicate(&table.schema, &table.name, command, scope, catalog)
+        } else {
+            build_rls_predicate(&table.schema, &table.name, command, scope, catalog)
+        }
+    };
+    let conflict_scope = super::target_named(scope, table.columns.len(), &table.name);
+    let row_scope = single_table_scope(table);
+    let using = and_exprs(
+        policy(ast::PolicyCommand::Update, false, &conflict_scope)?,
+        policy(ast::PolicyCommand::Select, false, &conflict_scope)?,
+    );
+    let check = and_exprs(
+        policy(ast::PolicyCommand::Update, true, &row_scope)?,
+        policy(ast::PolicyCommand::Select, false, &row_scope)?,
+    );
+    Ok((Some(Box::new(using)), Some(Box::new(check))))
 }
 
 /// Resolve an `ON CONFLICT` conflict target to a [`ConflictArbiter`]. `ON CONFLICT (cols)` maps each

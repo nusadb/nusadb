@@ -65,16 +65,20 @@ pub(super) fn run_insert(
                 assignments,
                 filter,
                 rls_using,
+                rls_update_check,
             }) => upsert_rows(
                 &plan.table,
                 &plan.columns,
                 value_rows,
-                plan.rls_check.as_ref(),
+                UpsertRls {
+                    insert_check: plan.rls_check.as_ref(),
+                    conflict_using: rls_using.as_deref(),
+                    update_check: rls_update_check.as_deref(),
+                },
                 RowSource::Statement(plan.overriding),
                 target,
                 assignments,
                 filter.as_ref(),
-                rls_using.as_deref(),
                 engine,
                 txn,
                 true,
@@ -241,17 +245,21 @@ fn insert_into_partition_tree(
                 assignments,
                 filter,
                 rls_using,
+                rls_update_check,
                 ..
             }) => upsert_rows(
                 &leaf,
                 &all_columns,
                 rows,
-                plan.rls_check.as_ref(),
+                UpsertRls {
+                    insert_check: plan.rls_check.as_ref(),
+                    conflict_using: rls_using.as_deref(),
+                    update_check: rls_update_check.as_deref(),
+                },
                 RowSource::Complete,
                 &arbiters.on(&leaf)?,
                 assignments,
                 filter.as_ref(),
-                rls_using.as_deref(),
                 engine,
                 txn,
                 own_triggers,
@@ -2222,6 +2230,20 @@ fn fire_upsert_before_rows(
     Ok(affected)
 }
 
+/// The row-level security checks of an upsert, each `None` for a superuser or a table without
+/// row-level security.
+#[derive(Clone, Copy)]
+struct UpsertRls<'a> {
+    /// What every proposed row must pass, inserted or not: the INSERT policies' check (and the
+    /// SELECT policies' USING, as an upsert reads).
+    insert_check: Option<&'a crate::planner::TypedExpr>,
+    /// What the existing row of a conflict must pass, over `existing ++ EXCLUDED`: the UPDATE and
+    /// SELECT policies' USING.
+    conflict_using: Option<&'a crate::planner::TypedExpr>,
+    /// What an updated row must pass: the UPDATE policies' check and the SELECT policies' USING.
+    update_check: Option<&'a crate::planner::TypedExpr>,
+}
+
 /// Execute `INSERT ... ON CONFLICT (target) DO UPDATE SET ... [WHERE ...]` — the upsert.
 ///
 /// Each proposed row that collides (on the arbiter's `PRIMARY KEY`/`UNIQUE` key) with an existing
@@ -2243,12 +2265,11 @@ fn upsert_rows(
     table: &TableSchema,
     columns: &[usize],
     value_rows: Vec<Vec<Option<ast::Value>>>,
-    rls_check: Option<&crate::planner::TypedExpr>,
+    rls: UpsertRls<'_>,
     source: RowSource,
     target: &ConflictArbiter,
     assignments: &[(usize, crate::planner::TypedExpr)],
     filter: Option<&crate::planner::TypedExpr>,
-    rls_using: Option<&crate::planner::TypedExpr>,
     engine: &dyn StorageEngine,
     txn: TxnId,
     fire_statement_triggers: bool,
@@ -2317,8 +2338,16 @@ fn upsert_rows(
         }
         if let Some((tid, erow)) = hit {
             // The proposed row is checked against NOT NULL and CHECK even though it is not
-            // inserted, as it would be before an insert, whatever the WHERE decides.
+            // inserted, as it would be before an insert, whatever the WHERE decides. So is the
+            // row-level security check of an insert.
             enforce_not_null(table, std::iter::once(&prow))?;
+            if let Some(check) = rls.insert_check
+                && !predicate_matches(Some(check), &prow)?
+            {
+                return Err(Error::RlsCheckViolation {
+                    table: table.name.clone(),
+                });
+            }
             if hit_checks.is_none() {
                 hit_checks = Some(compile_checks(table, engine, txn)?);
             }
@@ -2328,9 +2357,9 @@ fn upsert_rows(
             // Evaluate SET / WHERE against `existing ++ EXCLUDED(proposed)`.
             let mut combined = erow.clone();
             combined.extend(prow.iter().cloned());
-            // Under row-level security the existing row must be one the UPDATE policies grant,
-            // decided before anything the statement wrote is evaluated on it.
-            if let Some(using) = rls_using
+            // Under row-level security the existing row must be one the UPDATE and SELECT
+            // policies grant, decided before anything the statement wrote is evaluated on it.
+            if let Some(using) = rls.conflict_using
                 && !matches!(eval::eval(using, &combined)?, ast::Value::Bool(true))
             {
                 return Err(Error::Coded {
@@ -2402,15 +2431,18 @@ fn upsert_rows(
     // NOT NULL over every affected row, inserted or updated, as the BEFORE triggers left it.
     enforce_not_null(table, &affected)?;
 
-    // Row-level security WITH CHECK: every affected (inserted or updated) row must satisfy the
-    // applicable policies. Checked before any write, so a violation aborts the whole statement.
-    if let Some(check) = rls_check {
-        for row in &affected {
-            if !predicate_matches(Some(check), row)? {
-                return Err(Error::RlsCheckViolation {
-                    table: table.name.clone(),
-                });
-            }
+    // Row-level security WITH CHECK: an inserted row must satisfy the INSERT policies, an updated
+    // row the UPDATE policies (each with the SELECT policies when the statement reads). Checked
+    // before any write, so a violation aborts the whole statement.
+    let inserted = inserts.iter().map(|row| (rls.insert_check, row));
+    let updated = updates.iter().map(|(_, _, row)| (rls.update_check, row));
+    for (check, row) in inserted.chain(updated) {
+        if let Some(check) = check
+            && !predicate_matches(Some(check), row)?
+        {
+            return Err(Error::RlsCheckViolation {
+                table: table.name.clone(),
+            });
         }
     }
     // UNIQUE: when any row is updated, a `DO UPDATE` may move a (secondary or arbiter) unique key

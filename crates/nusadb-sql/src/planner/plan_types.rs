@@ -2444,9 +2444,14 @@ pub enum OnConflictPlan {
         /// it evaluates to `TRUE`.
         filter: Option<TypedExpr>,
         /// For a session under row-level security, the `USING` predicate of the table's UPDATE
-        /// policies over the existing row (ordinals `[0, n)`): a conflicting row it does not accept
-        /// is refused with `42501` before the `WHERE` or a `SET` value is evaluated on it.
+        /// and SELECT policies over the existing row (ordinals `[0, n)`): a conflicting row it
+        /// does not accept is refused with `42501` before the `WHERE` or a `SET` value is
+        /// evaluated on it.
         rls_using: Option<Box<TypedExpr>>,
+        /// For a session under row-level security, the UPDATE policies' `WITH CHECK` and the
+        /// SELECT policies' `USING` over the updated row (ordinals `[0, n)`): an updated row
+        /// that fails it is refused with `42501`.
+        rls_update_check: Option<Box<TypedExpr>>,
     },
 }
 

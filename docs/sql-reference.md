@@ -4373,9 +4373,35 @@ left to right and only as far as needed. So a function in such a condition is ca
 row it is reached on, and a part over constants that fails (`1/0`) raises its error only when it is
 evaluated on a row the policies accept, not before any row is read.
 
-An upsert (`INSERT ... ON CONFLICT DO UPDATE`) whose conflicting row the `UPDATE` policies do not
-grant is refused with `42501` before its `WHERE` or `SET` is evaluated on that row, even when its
-`WHERE` would have left the row as it is.
+An `INSERT` reads the rows it writes when it has a `RETURNING` or names a conflict target
+(`ON CONFLICT (id)` or `ON CONFLICT ON CONSTRAINT`). Each row it proposes must then pass the `SELECT`
+policies as well as the `INSERT` policies' `WITH CHECK`, or the statement fails with `42501`; the
+check runs before the conflict is looked for, so a row that would have been skipped or turned into
+an update is refused too. A plain `INSERT`, and `ON CONFLICT DO NOTHING` without a target or a
+`RETURNING`, need only the `INSERT` policies.
+
+An upsert (`INSERT ... ON CONFLICT DO UPDATE`) reads the conflicting row. The `UPDATE` policies'
+`USING` and the `SELECT` policies must both grant that row, or the statement fails with `42501`
+before its `WHERE` or `SET` is evaluated on the row, even when its `WHERE` would have left the row
+as it is: an upsert never changes, takes over or returns a row the role cannot read. The row it
+writes must pass the `UPDATE` policies' `WITH CHECK` (their `USING` when they have none) and stay
+readable through the `SELECT` policies, or it fails with `42501` too.
+
+```sql
+CREATE POLICY see_own ON docs FOR SELECT TO alice USING (owner = 'alice');
+CREATE POLICY edit_all ON docs FOR UPDATE TO alice USING (true);
+CREATE POLICY add_any ON docs FOR INSERT TO alice WITH CHECK (true);
+-- as alice, with row 2 owned by bob:
+INSERT INTO docs VALUES (2, 'alice', 'x') ON CONFLICT (id) DO UPDATE SET owner = 'alice';
+                                                     -- 42501: alice cannot read row 2
+INSERT INTO docs VALUES (3, 'bob', 'x') RETURNING id;   -- 42501: alice could not read it back
+INSERT INTO docs VALUES (3, 'bob', 'x');                -- inserted
+```
+
+`SELECT ... FOR UPDATE` and `FOR SHARE` lock rows in order to change them, so they lock and return
+only the rows the `UPDATE` policies' `USING` grants as well as the `SELECT` policies; the others are
+left out silently, as a `WHERE` would leave them. This holds for a cursor declared `FOR UPDATE` and
+for the descendants of an inheritance parent or a partitioned table.
 
 A policy's predicates name relations the way a view's body does: the schema each unqualified name
 resolved to when the policy was created (or altered, for a clause `ALTER POLICY` replaces) is

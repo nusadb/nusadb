@@ -243,6 +243,7 @@ fn expand_inheritance(
     parent: &TableSchema,
     descendants: &[String],
     branch_filter: Option<&ast::Expr>,
+    locks: bool,
     catalog: &dyn Catalog,
 ) -> Result<SelectPlan, Error> {
     // A branch names a catalog table, and the term of a recursive CTE of the same name must not take
@@ -282,12 +283,13 @@ fn expand_inheritance(
         )
     })?;
     // The parent's row-level security covers every branch's rows. Its policies are analyzed under
-    // the plain catalog, so a table a policy reads is checked and filtered as itself.
+    // the plain catalog, so a table a policy reads is checked and filtered as itself. A query that
+    // locks the rows (`locks`) takes only those the UPDATE policies grant as well.
     if !catalog.is_superuser() && catalog.rls_enabled(&parent.schema, &parent.name)? {
         let set_op = plan.set_op_source.as_deref_mut().ok_or_else(|| {
             Error::Internal("an inheritance expansion analyzed without its union".to_owned())
         })?;
-        add_parent_rls(&mut set_op.tree, parent, catalog)?;
+        add_parent_rls(&mut set_op.tree, parent, locks, catalog)?;
     }
     Ok(plan)
 }
@@ -322,15 +324,17 @@ fn union_all_balanced(mut branches: Vec<ast::SelectBody>) -> Option<ast::SelectB
 fn add_parent_rls(
     tree: &mut SetOpTree<SelectPlan>,
     parent: &TableSchema,
+    locks: bool,
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
-    crate::stack::grow_if_short(move || add_parent_rls_step(tree, parent, catalog))
+    crate::stack::grow_if_short(move || add_parent_rls_step(tree, parent, locks, catalog))
 }
 
 /// [`add_parent_rls`], with the stack to go on with.
 fn add_parent_rls_step(
     tree: &mut SetOpTree<SelectPlan>,
     parent: &TableSchema,
+    locks: bool,
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     match tree {
@@ -339,19 +343,13 @@ fn add_parent_rls_step(
                 Error::Internal("an inheritance branch analyzed without its table".to_owned())
             })?;
             let scope = super::base_scope(table, &parent.name, catalog, false)?;
-            let policy = build_rls_predicate(
-                &parent.schema,
-                &parent.name,
-                ast::PolicyCommand::Select,
-                &scope,
-                catalog,
-            )?;
+            let policy = build_rls_read_predicate(parent, &scope, locks, catalog)?;
             branch.filter = Some(super::security_barrier(policy, branch.filter.take())?);
             Ok(())
         },
         SetOpTree::Node { left, right, .. } => {
-            add_parent_rls(left, parent, catalog)?;
-            add_parent_rls(right, parent, catalog)
+            add_parent_rls(left, parent, locks, catalog)?;
+            add_parent_rls(right, parent, locks, catalog)
         },
     }
 }
@@ -847,7 +845,7 @@ fn resolve_join_input(
         let descendants = catalog
             .inheritance_descendants(&super::qualified_display(&schema.schema, &schema.name))?;
         if !descendants.is_empty() {
-            let plan = expand_inheritance(&schema, &descendants, None, catalog)?;
+            let plan = expand_inheritance(&schema, &descendants, None, false, catalog)?;
             return Ok((schema, Some(Box::new(plan))));
         }
     }
@@ -970,7 +968,7 @@ pub(super) fn resolve_aux_relation(
             if !descendants.is_empty() {
                 // The source's columns are checked against the parent where the statement reads
                 // them, through `readable`.
-                let plan = expand_inheritance(&schema, &descendants, None, catalog)?;
+                let plan = expand_inheritance(&schema, &descendants, None, false, catalog)?;
                 return Ok((schema, Some(plan), readable));
             }
         }
@@ -981,7 +979,8 @@ pub(super) fn resolve_aux_relation(
 /// Resolve a `FROM` clause into its base source, join chain, and column scope
 /// (against which the rest of the `SELECT` resolves). The base name resolves to a
 /// `WITH` CTE first (shadowing a same-named table); otherwise to a catalog table.
-/// Each join's `ON` predicate is type-checked against the scope built so far.
+/// Each join's `ON` predicate is type-checked against the scope built so far. `locks` says the
+/// query locks the rows it reads, which narrows an expanded parent's row-level security.
 #[allow(
     clippy::too_many_lines,
     reason = "flat FROM-base dispatch: derived table / CTE / information_schema / catalog table, \
@@ -990,6 +989,7 @@ pub(super) fn resolve_aux_relation(
 pub(super) fn resolve_from(
     from: Option<&ast::FromClause>,
     filter: Option<&ast::Expr>,
+    locks: bool,
     catalog: &dyn Catalog,
     ctes: &[ResolvedCte],
 ) -> Result<ResolvedFrom, Error> {
@@ -1124,6 +1124,7 @@ pub(super) fn resolve_from(
                         &schema,
                         &kept,
                         pushed.as_ref(),
+                        locks,
                         catalog,
                     )?)
                 }
@@ -1348,6 +1349,7 @@ fn apply_rls(
     filter: Option<TypedExpr>,
     base_table: Option<&TableSchema>,
     has_joins: bool,
+    locks: bool,
     scope: &[ScopedColumn],
     catalog: &dyn Catalog,
 ) -> Result<Option<TypedExpr>, Error> {
@@ -1364,14 +1366,37 @@ fn apply_rls(
         )));
     }
     let policy_scope = super::target_named(scope, base.columns.len(), &base.name);
-    let policy = build_rls_predicate(
-        &base.schema,
-        &base.name,
+    let policy = build_rls_read_predicate(base, &policy_scope, locks, catalog)?;
+    Ok(Some(super::security_barrier(policy, filter)?))
+}
+
+/// The rows of `table` a non-superuser's query may read: those its SELECT policies grant, and
+/// when the query locks them (`FOR UPDATE` / `FOR SHARE`, a claim to change them) only those its
+/// UPDATE policies grant as well.
+fn build_rls_read_predicate(
+    table: &TableSchema,
+    scope: &[ScopedColumn],
+    locks: bool,
+    catalog: &dyn Catalog,
+) -> Result<TypedExpr, Error> {
+    let select = build_rls_predicate(
+        &table.schema,
+        &table.name,
         ast::PolicyCommand::Select,
-        &policy_scope,
+        scope,
         catalog,
     )?;
-    Ok(Some(super::security_barrier(policy, filter)?))
+    if !locks {
+        return Ok(select);
+    }
+    let update = build_rls_predicate(
+        &table.schema,
+        &table.name,
+        ast::PolicyCommand::Update,
+        scope,
+        catalog,
+    )?;
+    Ok(and_exprs(select, update))
 }
 
 /// Build the row predicate that selects which rows a non-superuser may touch on `table` for a
@@ -2294,7 +2319,13 @@ fn analyze_select_scoped(
         base_is_real_table,
         joins,
         scope: scope_vec,
-    } = resolve_from(sel.from.as_ref(), sel.filter.as_ref(), catalog, &ctes)?;
+    } = resolve_from(
+        sel.from.as_ref(),
+        sel.filter.as_ref(),
+        sel.lock.is_some(),
+        catalog,
+        &ctes,
+    )?;
     let scope: &[ScopedColumn] = &scope_vec;
 
     // Resolve `GROUP BY` (incl. ROLLUP/CUBE/GROUPING SETS). `group_keys` is the union of
@@ -2381,7 +2412,14 @@ fn analyze_select_scoped(
     // Row-level security: fold the base table's applicable policies into the filter for a
     // non-superuser (single-table only; joins over an RLS table are refused). Runs per query block,
     // so subqueries enforce their own base independently.
-    let filter = apply_rls(filter, table.as_ref(), !joins.is_empty(), scope, catalog)?;
+    let filter = apply_rls(
+        filter,
+        table.as_ref(),
+        !joins.is_empty(),
+        sel.lock.is_some(),
+        scope,
+        catalog,
+    )?;
 
     // Set-returning functions expand rows, so v1 supports exactly one per projection and not
     // combined with aggregation/grouping/windows/DISTINCT (each would need a second evaluation phase).
