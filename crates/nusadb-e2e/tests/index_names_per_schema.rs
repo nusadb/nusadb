@@ -495,3 +495,75 @@ async fn a_vector_index_name_already_held_is_a_duplicate_relation() {
     .await;
     ok(&mut c, "CREATE INDEX IF NOT EXISTS hv ON t (a)").await;
 }
+
+/// `CREATE INDEX IF NOT EXISTS` looks for the name in the schema of the table it names only: an
+/// index of that name in another schema does not stop it, and one in the same schema does.
+#[tokio::test]
+async fn create_index_if_not_exists_looks_in_the_tables_schema() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.a (x INT)",
+        "CREATE TABLE a (x INT)",
+        "CREATE INDEX ix ON a (x)",
+        "CREATE INDEX IF NOT EXISTS ix ON app.a (x)",
+        "CREATE INDEX jx ON app.a (x)",
+        "CREATE INDEX IF NOT EXISTS jx ON a (x)",
+        "CREATE INDEX IF NOT EXISTS ix ON a (x)",
+        "CREATE INDEX IF NOT EXISTS jx ON app.a (x)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    let held = ok(
+        &mut c,
+        "SELECT schema, name FROM nusadb_indexes WHERE name IN ('ix', 'jx') ORDER BY 1, 2",
+    )
+    .await;
+    let held: Vec<(String, String)> = held
+        .into_iter()
+        .map(|r| (r[0].clone().unwrap(), r[1].clone().unwrap()))
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("app", "ix"),
+        ("app", "jx"),
+        ("public", "ix"),
+        ("public", "jx"),
+    ]
+    .iter()
+    .map(|(s, n)| ((*s).to_owned(), (*n).to_owned()))
+    .collect();
+    assert_eq!(held, want);
+}
+
+/// A directory whose indexes repeat a name across schemas records the newer format when it is
+/// opened, whatever its format file said: here one restored without that file, which an open
+/// stamps with the oldest format this release writes before it finds the repeated name.
+#[tokio::test]
+async fn an_open_records_the_format_of_names_already_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (a INT)",
+        "CREATE TABLE t (a INT)",
+        "CREATE INDEX ia ON app.t (a)",
+        "CREATE INDEX ia ON t (a)",
+        "CHECKPOINT",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    drop(c);
+    close(engine).await;
+    let mut format_file = wal.as_os_str().to_owned();
+    format_file.push(".format");
+    std::fs::remove_file(&format_file).unwrap();
+    let engine = engine_at(&wal);
+    assert_eq!(
+        format_of(&wal),
+        nusadb_btree::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    );
+    close(engine).await;
+}
