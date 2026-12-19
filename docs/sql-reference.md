@@ -3068,7 +3068,11 @@ including one from `SET`, `RESET` or `SHOW` (an unknown parameter, a read-only o
 and a statement the server refuses before it runs, and the refused statements include the ones the
 server answers itself, such as `SET`, `SHOW`, `LISTEN` and `BEGIN`. The one exception is a query
 that holds no statement (empty, only `;` or only comments): it gets `42601`, since the protocol has
-no message for an empty query, but leaves the block as it was. `ROLLBACK TO SAVEPOINT` or
+no message for an empty query, but leaves the block as it was. Over the extended protocol, where
+the server skips the messages after an error up to `Sync`, it fails the block after all when the
+server skips any message after it but `Sync` and the `Describe`, `Execute` or `Close` of a
+statement or portal that holds nothing (see
+[wire protocol](wire-protocol.md#93-several-statements-in-one-query)). `ROLLBACK TO SAVEPOINT` or
 `RELEASE SAVEPOINT` of a name the transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
 `nusadb_prepared_xacts` view are described in [transactions](transactions.md#two-phase-commit).
 

@@ -462,10 +462,16 @@ own: such a query is refused with `0A000` and runs nothing.
 The extended protocol (§10) takes exactly one statement: a `Parse` of SQL holding more than one
 fails with `42601` when the statement is described or executed. So does a `Parse` of SQL holding
 none (only `;` or comments, or nothing): the `Describe` of its portal or its `Execute` gets
-`42601`, and the server skips to `Sync` as after any error (§10.2), but an open transaction block
-is left as it was, as for an empty simple query. Outside a block that error rolls back the
-pipeline's implicit transaction like any other. A `Describe` of the statement itself answers
-`NoData`.
+`42601`, and the server skips to `Sync` as after any error (§10.2). Inside a transaction block
+that error leaves the block as it was, as for an empty simple query, when the only messages the
+server skips after it are `Describe`, `Execute` or `Close` messages of statements or portals that
+hold no statement themselves (the rest of the empty statement, say). When it skips any other
+message before `Sync` (a `Query`, `Parse` or `Bind`, or a `Describe`, `Execute` or `Close` of a
+statement or portal that holds a statement or does not exist), part of what the client sent did
+not run, and the block fails as after any other error: status `E` at the `ReadyForQuery`, later
+statements get `25P02`, `COMMIT` rolls back, and `ROLLBACK TO SAVEPOINT` recovers it. A failed
+block stays failed. Outside a block that error rolls back the pipeline's implicit transaction like
+any other. A `Describe` of the statement itself answers `ParameterDescription` and `NoData`.
 
 ### 9.4 Notices (protocol 1.3)
 A statement may send its client notices besides its result: `DROP TABLE IF EXISTS` of a table that
@@ -586,7 +592,7 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
      SQL-level `EXECUTE name(...)` is described with the columns of the statement `PREPARE` stored.
    - An error while describing behaves like any other extended-query error (§10.2), and inside a
      transaction block it also fails the block (`ReadyForQuery` status `E`), except the `42601` of
-     a portal whose SQL holds no statement (§9.3).
+     a portal whose SQL holds no statement, which fails the block only in the cases §9.3 lists.
    - Inside a transaction block the portal is described in that block's transaction, so it sees
      what the block has done and not yet committed (a table it created, the owner and grants that
      come with it), exactly as `Execute` will. In a failed block, `Describe` fails with `25P02`,
@@ -659,7 +665,9 @@ each statement applied on its own, whatever happens to the next one, sends a `Sy
 Inside a transaction block every error leaves the block failed (status `E` at the next
 `ReadyForQuery`), whichever message drew it: a `Bind` of an unknown statement, a `Describe` of an
 unknown portal, or the `Execute` of any statement, `SET`, `RESET` and `SHOW` included. The one
-exception is the `42601` of SQL that holds no statement (§9.3), which leaves the block as it was.
+exception is the `42601` of SQL that holds no statement (§9.3), which leaves the block as it was
+unless the server then skips, before `Sync`, a `Query`, `Parse` or `Bind`, or a `Describe`,
+`Execute` or `Close` of a statement or portal that holds a statement or does not exist.
 In a failed block every statement but `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and
 `PREPARE TRANSACTION` is refused with `25P02`, through either protocol.
 

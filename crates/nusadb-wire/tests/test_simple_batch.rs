@@ -983,8 +983,8 @@ async fn a_query_holding_no_statement_leaves_the_open_block_as_it_was() {
         assert_eq!(ext(&mut c, sql, &[]).await, ["E:42601", "Z:E"], "{sql:?}");
         assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
     }
-    // In a pipeline inside a block, the messages after the empty statement are skipped up to
-    // Sync, as after any error, and the block keeps what ran before it.
+    // In a pipeline inside a block, an empty statement right before Sync leaves the block with
+    // what ran before it.
     q(&mut c, "DELETE FROM t").await;
     q(&mut c, "BEGIN").await;
     let out = pipeline(
@@ -992,7 +992,6 @@ async fn a_query_holding_no_statement_leaves_the_open_block_as_it_was() {
         [
             run_unnamed("INSERT INTO t VALUES (2)", 0).to_vec(),
             run_unnamed("-- c", 0).to_vec(),
-            run_unnamed("INSERT INTO t VALUES (3)", 0).to_vec(),
             sync(),
         ]
         .concat(),
@@ -1049,6 +1048,252 @@ async fn a_query_holding_no_statement_leaves_the_open_block_as_it_was() {
     q(&mut c, "BEGIN").await;
     assert_eq!(q(&mut c, "/* c").await, ["E:42601", "Z:E"]);
     assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+}
+
+/// Parse, Bind, Describe (portal) and Execute of `sql`, in the named statement and portal.
+fn run_named(statement: &str, portal: &str, sql: &str) -> [FrontendMessage; 4] {
+    [
+        FrontendMessage::Parse {
+            name: statement.to_owned(),
+            sql: sql.to_owned(),
+            param_types: vec![],
+        },
+        FrontendMessage::Bind {
+            portal: portal.to_owned(),
+            statement: statement.to_owned(),
+            params: vec![],
+            result_formats: vec![],
+        },
+        FrontendMessage::Describe {
+            target: DescribeTarget::Portal,
+            name: portal.to_owned(),
+        },
+        FrontendMessage::Execute {
+            portal: portal.to_owned(),
+            max_rows: 0,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    let sync = || vec![FrontendMessage::Sync];
+    let ids = |list: &str| {
+        [
+            "T".to_owned(),
+            format!("D:{list}"),
+            "C:SELECT 1".to_owned(),
+            "Z:I".to_owned(),
+        ]
+    };
+    let insert = |k: u32| run_unnamed(&format!("INSERT INTO t VALUES ({k})"), 0).to_vec();
+    let close = |target: DescribeTarget, name: &str| FrontendMessage::Close {
+        target,
+        name: name.to_owned(),
+    };
+    // Each case runs in a block that holds row 1; then the status after it, and what COMMIT
+    // keeps. The empty statement's messages after its error (its own Describe, Execute or Close)
+    // and Sync skip nothing the client asked for, so the block stays as it was. Any other message
+    // skipped after it is part of the client's work that did not run, so the block fails.
+    let cases: Vec<(&str, Vec<FrontendMessage>, Vec<&str>, &str)> = vec![
+        (
+            "a statement after it",
+            [insert(2), run_unnamed("", 0).to_vec(), insert(3), sync()].concat(),
+            vec!["C:INSERT 1", "E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "an error after it",
+            [
+                run_unnamed("", 0).to_vec(),
+                run_unnamed("SELECT 1/0", 0).to_vec(),
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a comment-only statement, then a statement",
+            [run_unnamed("/* c */ ;", 0).to_vec(), insert(3), sync()].concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a second empty statement",
+            [
+                run_unnamed("", 0).to_vec(),
+                run_unnamed(";", 0).to_vec(),
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a Bind after it",
+            [
+                run_unnamed("", 0).to_vec(),
+                run_unnamed("", 0)[1..].to_vec(),
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "an Execute of a portal that does not exist",
+            [
+                run_unnamed("", 0).to_vec(),
+                vec![FrontendMessage::Execute {
+                    portal: "missing".to_owned(),
+                    max_rows: 0,
+                }],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a Close of another statement",
+            [
+                run_named("s1", "p1", "INSERT INTO t VALUES (2)").to_vec(),
+                run_named("s2", "p2", "").to_vec(),
+                vec![close(DescribeTarget::Statement, "s1")],
+                sync(),
+            ]
+            .concat(),
+            vec!["NoData", "C:INSERT 1", "E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "only Sync after it",
+            [insert(2), run_unnamed("", 0).to_vec(), sync()].concat(),
+            vec!["C:INSERT 1", "E:42601", "Z:T"],
+            "1,2",
+        ),
+        (
+            "a named statement and portal",
+            [
+                run_named("s3", "p3", "-- c")[..2].to_vec(),
+                vec![FrontendMessage::Execute {
+                    portal: "p3".to_owned(),
+                    max_rows: 0,
+                }],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
+        (
+            "its own Describe, Execute and Close after it",
+            [
+                insert(2),
+                run_named("s4", "p4", "").to_vec(),
+                vec![
+                    FrontendMessage::Describe {
+                        target: DescribeTarget::Statement,
+                        name: "s4".to_owned(),
+                    },
+                    close(DescribeTarget::Portal, "p4"),
+                    close(DescribeTarget::Statement, "s4"),
+                ],
+                sync(),
+            ]
+            .concat(),
+            vec!["C:INSERT 1", "E:42601", "Z:T"],
+            "1,2",
+        ),
+    ];
+    for (name, msgs, replies, kept) in cases {
+        q(&mut c, "DELETE FROM t").await;
+        q(&mut c, "BEGIN").await;
+        q(&mut c, "INSERT INTO t VALUES (1)").await;
+        assert_eq!(pipeline(&mut c, msgs).await, replies, "{name}");
+        if kept.is_empty() {
+            assert_eq!(q(&mut c, "SELECT 1").await, ["E:25P02", "Z:E"], "{name}");
+            assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"], "{name}");
+            assert_eq!(
+                q(&mut c, "SELECT count(*) FROM t").await,
+                ["T", "D:0", "C:SELECT 1", "Z:I"],
+                "{name}"
+            );
+        } else {
+            assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"], "{name}");
+            assert_eq!(
+                q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+                ids(kept),
+                "{name}"
+            );
+        }
+        q(&mut c, "DEALLOCATE ALL").await;
+    }
+    // ROLLBACK TO a savepoint taken before it recovers the block.
+    q(&mut c, "DELETE FROM t").await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO t VALUES (1)").await;
+    q(&mut c, "SAVEPOINT a").await;
+    assert_eq!(
+        pipeline(
+            &mut c,
+            [insert(2), run_unnamed("", 0).to_vec(), insert(3), sync()].concat()
+        )
+        .await,
+        ["C:INSERT 1", "E:42601", "Z:E"]
+    );
+    assert_eq!(
+        q(&mut c, "ROLLBACK TO SAVEPOINT a").await,
+        ["C:ROLLBACK", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        ids("1")
+    );
+    // A failed block stays failed.
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "SELECT 1/0").await;
+    assert_eq!(
+        pipeline(
+            &mut c,
+            [run_unnamed("", 0).to_vec(), insert(3), sync()].concat()
+        )
+        .await,
+        ["E:42601", "Z:E"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+    // Outside a block nothing changes: the error rolls the pipeline's group back, and the
+    // statements after it do not run.
+    assert_eq!(
+        pipeline(
+            &mut c,
+            [insert(2), run_unnamed("", 0).to_vec(), insert(3), sync()].concat()
+        )
+        .await,
+        ["C:INSERT 1", "E:42601", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        ids("1")
+    );
+    // A simple query holds one request, so nothing is skipped after an empty one: the block
+    // stays as it was.
+    q(&mut c, "BEGIN").await;
+    assert_eq!(q(&mut c, "").await, ["E:42601", "Z:T"]);
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (2)").await,
+        ["C:INSERT 1", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        ids("1,2")
+    );
 }
 
 #[tokio::test]

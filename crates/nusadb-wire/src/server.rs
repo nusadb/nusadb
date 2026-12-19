@@ -67,7 +67,8 @@ pub struct Connection<S> {
     sent: u64,
     /// How many error replies have been queued, less those taken back by
     /// [`replay`](Self::replay). The reply to a request that holds no statement is not
-    /// counted (see [`write_empty_query_error`](Self::write_empty_query_error)).
+    /// counted (see [`write_empty_query_error`](Self::write_empty_query_error)) unless
+    /// [`count_error_reply`](Self::count_error_reply) counts it later.
     errors: u64,
 }
 
@@ -238,7 +239,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     /// Queue the error reply to a request that holds no statement, without counting it among
     /// [`error_replies`](Self::error_replies). The protocol has no message for an empty query,
-    /// so it is answered with an error, but one that leaves an open transaction block as it was.
+    /// so it is answered with an error, but one that leaves an open transaction block as it was,
+    /// unless [`count_error_reply`](Self::count_error_reply) counts it later.
     ///
     /// # Errors
     /// Propagates write/flush errors from a threshold flush.
@@ -248,6 +250,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             self.flush_now().await?;
         }
         Ok(())
+    }
+
+    /// Count an error reply queued by [`write_empty_query_error`](Self::write_empty_query_error)
+    /// after all, once a message it made the server skip shows that part of what the client sent
+    /// did not run.
+    const fn count_error_reply(&mut self) {
+        self.errors += 1;
     }
 
     /// Transmit everything queued by [`write_frame`](Self::write_frame) as one write, then flush.
@@ -998,6 +1007,10 @@ where
     let mut statements: HashMap<String, PreparedEntry> = HashMap::new();
     let mut portals = PortalStore::default();
     let mut failed = false;
+    // Whether `failed` was set by the uncounted error of a portal that holds no statement, and no
+    // message skipped since has left out part of what the client sent (see `skips_a_statement`).
+    // The first such message counts that error after all, so that it fails an open block.
+    let mut empty_uncounted = false;
     // Per-connection `ON COMMIT` registry for temporary tables (`DELETE ROWS` / `DROP`). Populated
     // when such a table is created and consumed after each successful commit; the connection loop owns
     // it because it is the only place that observes every transaction boundary.
@@ -1177,6 +1190,7 @@ where
                             }
                             portals = g.portals;
                             failed = false;
+                            empty_uncounted = false;
                             group_attempt += 1;
                             replayed = true;
                         }
@@ -1201,7 +1215,8 @@ where
     // transaction block, whichever path answered with it (a statement, `SET`, `SHOW`, a Bind or a
     // Describe, a refusal the server makes itself): later statements then get `25P02` until the
     // block ends, `COMMIT` rolls it back, and `ROLLBACK TO SAVEPOINT` recovers it. The reply to a
-    // request that holds no statement is not counted, so it leaves the block as it was.
+    // request that holds no statement is not counted, so it leaves the block as it was, unless the
+    // server then skipped a message that left out part of what the client sent.
     macro_rules! ready_for_query {
         () => {{
             // Each statement path opens the transaction a `COMMIT AND CHAIN` asked for once it
@@ -1252,7 +1267,15 @@ where
         {
             group = None;
         }
-        match FrontendMessage::decode(&frame).map_err(io::Error::other)? {
+        let message = FrontendMessage::decode(&frame).map_err(io::Error::other)?;
+        // The error of a portal that holds no statement leaves an open block as it was only until
+        // the server skips a message that leaves out part of what the client sent: then the error
+        // counts after all, and the block fails at the `Sync`.
+        if failed && empty_uncounted && skips_a_statement(&message, &statements, &portals) {
+            conn.count_error_reply();
+            empty_uncounted = false;
+        }
+        match message {
             FrontendMessage::Query { sql } => {
                 // After an error the server skips every message up to `Sync`, a simple query too.
                 if failed {
@@ -1620,7 +1643,8 @@ where
                     listed_waiting = false;
                 }
                 // A portal that holds no statement is answered with the error its `Execute`
-                // would give, which leaves an open block as it was.
+                // would give, which leaves an open block as it was unless a message skipped after
+                // it leaves out part of what the client sent (see `skips_a_statement`).
                 if matches!(target, DescribeTarget::Portal)
                     && let Some(reply) = portals
                         .portals
@@ -1632,6 +1656,7 @@ where
                         m.query(false);
                     }
                     failed = true;
+                    empty_uncounted = true;
                     conn.write_empty_query_error(&reply.encode()?).await?;
                     continue;
                 }
@@ -1791,7 +1816,8 @@ where
                     listed_waiting = false;
                 }
                 // A portal that holds no statement gets its error, and the messages up to `Sync`
-                // are skipped as after any error, but an open block is left as it was.
+                // are skipped as after any error. An open block is left as it was unless one of
+                // them leaves out part of what the client sent (see `skips_a_statement`).
                 if let Some(reply) = portals
                     .portals
                     .get(&portal)
@@ -1802,6 +1828,7 @@ where
                         m.query(false);
                     }
                     failed = true;
+                    empty_uncounted = true;
                     conn.write_empty_query_error(&reply.encode()?).await?;
                     continue;
                 }
@@ -2099,6 +2126,7 @@ where
                     continue;
                 }
                 failed = false;
+                empty_uncounted = false;
                 ready_for_query!();
                 idle = true;
             },
@@ -3546,13 +3574,52 @@ const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 /// The reply to SQL that holds no statement (nothing but whitespace, `;` and comments), or `None`
 /// when it holds one. The protocol has no message for an empty query, so the reply is the parser's
 /// error, `42601`; it is sent with [`Connection::write_empty_query_error`], so that unlike any other
-/// error it leaves an open transaction block as it was.
+/// error it leaves an open transaction block as it was, as long as no message skipped after it
+/// leaves out part of what the client sent (see [`skips_a_statement`]).
 fn empty_query_reply(sql: &str) -> Option<BackendMessage> {
     if !nusadb_sql::split_statements(sql).is_empty() {
         return None;
     }
     let e = parse(sql).err()?;
     Some(error_response_coded(&e.to_string(), &e.code()))
+}
+
+/// Whether skipping `message` after the error of a portal that holds no statement leaves out part
+/// of what the client sent: every `Query`, `Parse` and `Bind` does, and so does a `Describe`,
+/// `Execute` or `Close` unless the statement or portal it names exists and holds no statement.
+/// `Sync` does not. Since a skipped `Parse` or `Bind` already answers `true`, the statements and
+/// portals looked up here are still those the client meant.
+fn skips_a_statement(
+    message: &FrontendMessage,
+    statements: &HashMap<String, PreparedEntry>,
+    portals: &PortalStore,
+) -> bool {
+    let holds = |sql: &str| empty_query_reply(sql).is_none();
+    let statement = |name: &str| statements.get(name).is_none_or(|(sql, _)| holds(sql));
+    let portal = |name: &str| portals.portals.get(name).is_none_or(|p| holds(&p.sql));
+    match message {
+        FrontendMessage::Query { .. }
+        | FrontendMessage::Parse { .. }
+        | FrontendMessage::Bind { .. } => true,
+        FrontendMessage::Describe {
+            target: DescribeTarget::Statement,
+            name,
+        }
+        | FrontendMessage::Close {
+            target: DescribeTarget::Statement,
+            name,
+        } => statement(name),
+        FrontendMessage::Describe {
+            target: DescribeTarget::Portal,
+            name,
+        }
+        | FrontendMessage::Close {
+            target: DescribeTarget::Portal,
+            name,
+        }
+        | FrontendMessage::Execute { portal: name, .. } => portal(name),
+        _ => false,
+    }
 }
 
 /// Write an error response with an explicit SQLSTATE and enter the "skip until Sync" state.
