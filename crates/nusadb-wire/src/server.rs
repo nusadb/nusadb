@@ -160,6 +160,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         None
     }
 
+    /// Put `reply` in place of the first error reply queued since `mark`, while those replies are
+    /// all in hand; the replies before and after it stay as they are.
+    fn replace_error_since(&mut self, mark: OutputMark, reply: &Frame) {
+        if !self.output_in_hand(mark) {
+            return;
+        }
+        let Some(queued) = self.out.get(mark.len..) else {
+            return;
+        };
+        let mut rest = BytesMut::from(queued);
+        let mut at = mark.len;
+        while let Ok(Some(frame)) = Frame::decode(&mut rest) {
+            let next = self.out.len() - rest.len();
+            if matches!(
+                BackendMessage::decode(&frame),
+                Ok(BackendMessage::Error { .. })
+            ) {
+                let tail = self.out.split_off(next);
+                self.out.truncate(at);
+                reply.encode(&mut self.out);
+                self.out.extend_from_slice(&tail);
+                return;
+            }
+            at = next;
+        }
+    }
+
     /// Drop the replies queued since `mark` and put `frames` back in front of the unread input,
     /// so they are read again in order. Returns `false`, changing nothing, once any reply queued
     /// since `mark` has been transmitted.
@@ -1029,6 +1056,9 @@ where
     // the current one has been run again.
     let mut group: Option<PipelineGroup> = None;
     let mut group_attempt = 0_u32;
+    // When the first attempt of the current group began: the statement timeout of its retries
+    // counts from there.
+    let mut group_began: Option<tokio::time::Instant> = None;
 
     // `idle` is true whenever the connection sits at a `ReadyForQuery` boundary (after startup, a
     // simple query, or a `Sync`) — the only safe point to inject an unsolicited notification, never
@@ -1047,6 +1077,7 @@ where
                 user: &user,
                 pid: key.pid,
                 cancel: &cancel_token,
+                group_attempt,
                 statement_timeout,
                 typed: typed_row_description,
                 array_elements: array_element_types,
@@ -1066,10 +1097,13 @@ where
         };
     }
     // At the end of a pipeline group (its `Sync`, or the simple query that ends it): run the group
-    // again when it failed on a write conflict and none of its replies has been sent, with the
-    // budget and back-off of the auto-commit retry. Its replies are dropped, the prepared
+    // again when it failed on a write conflict the engine raised and none of its replies has been
+    // sent, with the budget and back-off of the auto-commit retry, unless the attempt did something
+    // a rollback does not undo (see `nusadb_sql::retry`). Its replies are dropped, the prepared
     // statements and portals are put back as they were when it began, and its messages are read
-    // again. Evaluates to whether it did.
+    // again. A cancel request, or the statement timeout counted from the group's first attempt,
+    // stops the retries: the group then fails with `57014` instead of its conflict. Evaluates to
+    // whether it ran the group again.
     macro_rules! replay_group {
         () => {{
             let mut replayed = false;
@@ -1077,6 +1111,8 @@ where
                 let conflict = conn
                     .first_error_since(g.mark)
                     .is_some_and(|code| code == "40001" || code == "40P01");
+                // Asked whatever the outcome, so that what this attempt noted is forgotten.
+                let lasting = nusadb_sql::retry::take_lasting_effect(&temp_schema_name);
                 let budget = nusadb_sql::retry::budget(
                     settings
                         .lock()
@@ -1085,30 +1121,44 @@ where
                         .as_deref(),
                 );
                 if conflict
+                    && !lasting
                     && group_attempt < budget
                     && matches!(*txn_state, TxnState::Auto)
-                    && !cancel_token.load(Ordering::Relaxed)
-                    && conn.replay(g.mark, &g.frames)
+                    && conn.output_in_hand(g.mark)
                 {
-                    for (name, previous) in g.statements.into_iter().rev() {
-                        match previous {
-                            Some(entry) => {
-                                statements.insert(name, entry);
-                            },
-                            None => {
-                                statements.remove(&name);
-                            },
+                    let deadline = group_began.and_then(|began| {
+                        effective_statement_timeout(&settings, statement_timeout)
+                            .map(|timeout| began + timeout)
+                    });
+                    let delay = nusadb_sql::retry::back_off_delay(group_attempt + 1);
+                    if pause_before_retry(delay, &cancel_token, deadline).await {
+                        if conn.replay(g.mark, &g.frames) {
+                            for (name, previous) in g.statements.into_iter().rev() {
+                                match previous {
+                                    Some(entry) => {
+                                        statements.insert(name, entry);
+                                    },
+                                    None => {
+                                        statements.remove(&name);
+                                    },
+                                }
+                            }
+                            portals = g.portals;
+                            failed = false;
+                            group_attempt += 1;
+                            replayed = true;
                         }
+                    } else {
+                        let cancelled = nusadb_sql::Error::Cancelled;
+                        let reply =
+                            error_response_coded(&cancelled.to_string(), cancelled.sqlstate());
+                        conn.replace_error_since(g.mark, &reply.encode()?);
                     }
-                    portals = g.portals;
-                    failed = false;
-                    group_attempt += 1;
-                    tokio::time::sleep(nusadb_sql::retry::back_off_delay(group_attempt)).await;
-                    replayed = true;
                 }
             }
             if !replayed {
                 group_attempt = 0;
+                group_began = None;
             }
             replayed
         }};
@@ -1355,6 +1405,7 @@ where
                     // `CommandComplete` — bounding the wire layer's memory to the channel capacity
                     // instead of buffering the whole result set. The frame sequence and bytes are
                     // identical to the buffered path.
+                    clear_cancel(&cancel_token, group_attempt);
                     let (ok, new_state, new_cache) = stream_query_to_conn(
                         &mut conn,
                         &engine,
@@ -1639,6 +1690,20 @@ where
                 if failed {
                     continue;
                 }
+                // While the server runs a group again, a cancel request that came between its
+                // statements stops it before the next one runs.
+                if group_attempt > 0 && cancel_token.load(Ordering::Relaxed) {
+                    let cancelled = nusadb_sql::Error::Cancelled;
+                    fail_coded(
+                        &mut conn,
+                        &mut failed,
+                        &cancelled.to_string(),
+                        cancelled.sqlstate(),
+                    )
+                    .await?;
+                    continue;
+                }
+                clear_cancel(&cancel_token, group_attempt);
                 if let Some(p) = portals.portals.get(&portal) {
                     session.statement_started(&p.sql, block_start(*txn_state));
                     listed_waiting = false;
@@ -1717,6 +1782,11 @@ where
                             continue;
                         }
                         pipeline_implicit = true;
+                        if group_attempt == 0 {
+                            group_began = Some(tokio::time::Instant::now());
+                        }
+                        // Start clean: only what this attempt does may keep it from running again.
+                        let _ = nusadb_sql::retry::take_lasting_effect(&temp_schema_name);
                         group = replays_safely(&sql).then(|| PipelineGroup {
                             frames: vec![frame.clone()],
                             bytes: frame.payload.len(),
@@ -2749,10 +2819,9 @@ async fn run_blocking(
     TxnState,
     Vec<BackendMessage>,
 ) {
-    // The per-connection cancel flag. Reset it for this statement: a cancel that
-    // arrived between statements (when nothing was running) must not abort this one. It is tripped
-    // by the statement-timeout timer below or by an out-of-band `CancelRequest` mid-statement.
-    cancel.store(false, Ordering::Relaxed);
+    // The per-connection cancel flag, which the caller cleared for this statement (see
+    // `clear_cancel`). It is tripped by the statement-timeout timer below or by an out-of-band
+    // `CancelRequest` mid-statement.
     let timer = effective_statement_timeout(settings, statement_timeout).map(|deadline| {
         let token = Arc::clone(&cancel);
         tokio::spawn(async move {
@@ -4313,6 +4382,7 @@ fn stream_stmt_autocommit(
     let mut spare = (!inline && budget > 0).then(|| stmt.clone());
     let mut current = stmt;
     let mut attempt = 0_u32;
+    let _ = nusadb_sql::retry::take_lasting_effect(lasting_effect_key(snapshot));
     loop {
         // A re-attempt reports only its own notices, not the abandoned attempt's.
         nusadb_sql::notice::clear();
@@ -4370,6 +4440,11 @@ fn stream_stmt_autocommit(
         // A failure re-running cannot resolve, or one there is no attempt left for: reported exactly
         // as it arrived, so an application's own retry loop still sees its `40001`.
         if !nusadb_sql::retry::is_retryable_conflict(&failure) {
+            return StmtRun::Done(Err(failure), TxnState::Auto);
+        }
+        // An attempt that did something a rollback does not undo is not run again, here or on
+        // the pool.
+        if nusadb_sql::retry::take_lasting_effect(lasting_effect_key(snapshot)) {
             return StmtRun::Done(Err(failure), TxnState::Auto);
         }
         // Rows already on their way to the client cannot be unsaid, so the conflict stands.
@@ -4455,9 +4530,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let state = *txn_state;
-    // Reset the per-connection cancel flag for this statement (matching `run_blocking`): a cancel
-    // that arrived between statements must not abort this one.
-    cancel.store(false, Ordering::Relaxed);
 
     // Parse on the reactor (pure CPU, microseconds) — the parse error path writes its response
     // here exactly as the blocking path used to after the join, and the parsed statement drives
@@ -5829,6 +5901,7 @@ fn run_session_stmt_in_state(
             let mut spare = (budget > 0).then(|| stmt.clone());
             let mut current = stmt;
             let mut attempt = 0_u32;
+            let _ = nusadb_sql::retry::take_lasting_effect(lasting_effect_key(&snapshot));
             loop {
                 let txn = match begin_auto(engine, &snapshot) {
                     Ok(txn) => txn,
@@ -5851,7 +5924,7 @@ fn run_session_stmt_in_state(
                         e
                     },
                 };
-                if !nusadb_sql::retry::is_retryable_conflict(&failure) {
+                if !retries_after(&failure, &snapshot) {
                     return (Err(failure), TxnState::Auto);
                 }
                 let Some(next) = spare.take() else {
@@ -7247,6 +7320,7 @@ fn run_stmt_in_state(
             let mut spare = (budget > 0).then(|| stmt.clone());
             let mut current = stmt;
             let mut attempt = 0_u32;
+            let _ = nusadb_sql::retry::take_lasting_effect(lasting_effect_key(&snapshot));
             loop {
                 // A re-attempt reports only its own notices, not the abandoned attempt's.
                 nusadb_sql::notice::clear();
@@ -7272,7 +7346,7 @@ fn run_stmt_in_state(
                         err
                     },
                 };
-                if !nusadb_sql::retry::is_retryable_conflict(&failure) {
+                if !retries_after(&failure, &snapshot) {
                     return (Err(failure), TxnState::Auto);
                 }
                 let Some(next) = spare.take() else {
@@ -7757,6 +7831,9 @@ struct SimpleBatch<'a, S> {
     user: &'a str,
     pid: u32,
     cancel: &'a nusadb_sql::cancel::CancelToken,
+    // The attempt of the pipeline group the batch runs in, zero for a first attempt: a cancel
+    // request that arrived since the group's first attempt still applies (see `clear_cancel`).
+    group_attempt: u32,
     statement_timeout: Option<Duration>,
     typed: bool,
     array_elements: bool,
@@ -7945,9 +8022,10 @@ impl PipelineGroup {
 }
 
 /// Whether a statement of a pipeline group may run again when the server retries the group: a
-/// query or a row change, whose effects the group's rollback undoes. Anything else (transaction
-/// control, DDL, `SET`, `PREPARE`, cursors) and any call of an advisory-lock function, whose hold
-/// outlives the transaction, keeps the group from being retried.
+/// query or a row change, whose rows the group's rollback undoes. Anything else (transaction
+/// control, DDL, `SET`, `PREPARE`, cursors) keeps the group from being retried. What a query or a
+/// row change calls is judged as it runs: a call whose effect a rollback does not undo, wherever it
+/// is made, notes a lasting effect that stops the retry (see `nusadb_sql::retry`).
 fn replays_safely(sql: &str) -> bool {
     let head = nusadb_sql::skip_leading_comments(sql).trim_start_matches('(');
     let word: String = head
@@ -7958,7 +8036,60 @@ fn replays_safely(sql: &str) -> bool {
     matches!(
         word.as_str(),
         "select" | "insert" | "update" | "delete" | "with" | "values" | "table"
-    ) && !sql.to_ascii_lowercase().contains("advisory")
+    )
+}
+
+/// Clear the connection's cancel flag before a statement runs: a cancel request that arrived while
+/// nothing was running must not stop the next statement. While a pipeline group runs again
+/// (`group_attempt` above zero) the flag is kept, since the client is still waiting on that group
+/// and a cancel request it sent since the first attempt is meant for it.
+fn clear_cancel(cancel: &nusadb_sql::cancel::CancelToken, group_attempt: u32) {
+    if group_attempt == 0 {
+        cancel.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether an auto-commit statement that failed with `failure` may run again: the engine reported a
+/// conflict and the failed attempt left no effect a rollback does not undo.
+fn retries_after(failure: &nusadb_sql::Error, snapshot: &HashMap<String, String>) -> bool {
+    nusadb_sql::retry::is_retryable_conflict(failure)
+        && !nusadb_sql::retry::take_lasting_effect(lasting_effect_key(snapshot))
+}
+
+/// The key a session's lasting effects are noted under (see `nusadb_sql::retry`): its temporary
+/// schema's name, which every statement's settings carry.
+fn lasting_effect_key(snapshot: &HashMap<String, String>) -> &str {
+    snapshot
+        .get(nusadb_sql::CONNECTION_TEMP_SCHEMA_SETTING)
+        .map_or("", String::as_str)
+}
+
+/// Wait `delay` before a pipeline group runs again, watching the connection's cancel flag and the
+/// group's `deadline` (its statement timeout, counted from its first attempt). `false` when a
+/// cancel request arrived, at once, or when the deadline comes before the wait ends, at the
+/// deadline: the group is not to run again.
+async fn pause_before_retry(
+    delay: Duration,
+    cancel: &nusadb_sql::cancel::CancelToken,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    /// How often the wait looks at the cancel flag, which nothing wakes it for.
+    const STEP: Duration = Duration::from_millis(1);
+    let mut end = tokio::time::Instant::now() + delay;
+    let timed_out = deadline.is_some_and(|deadline| deadline <= end);
+    if let Some(deadline) = deadline.filter(|_| timed_out) {
+        end = deadline;
+    }
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            return !timed_out;
+        }
+        tokio::time::sleep(STEP.min(end - now)).await;
+    }
 }
 
 /// Whether an `Execute` of `sql` outside a transaction block opens the implicit transaction of the
@@ -8173,6 +8304,7 @@ where
     let old_state = *batch.txn_state;
     let on_commit_create = detect_on_commit_create(piece, batch.temp_schema);
     let cache = std::mem::replace(batch.plan_cache, nusadb_sql::PlanCache::new());
+    clear_cancel(batch.cancel, batch.group_attempt);
     let (ok, new_state, new_cache) = stream_query_to_conn(
         batch.conn,
         batch.engine,
@@ -8451,6 +8583,53 @@ fn error_response_coded(message: &str, code: &str) -> BackendMessage {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    /// Replies sent to the client cannot be taken back: once the queue was transmitted, the
+    /// replies queued before it are no longer in hand, however much is queued after.
+    #[tokio::test]
+    async fn replies_sent_since_a_mark_are_not_in_hand() {
+        let (client, _peer) = tokio::io::duplex(64 * 1024);
+        let mut conn = Connection::new(client);
+        let done = command_complete("SELECT 1").encode().unwrap();
+        conn.write_frame(&done).await.unwrap();
+        let mark = conn.output_mark();
+        conn.write_frame(&done).await.unwrap();
+        assert!(conn.output_in_hand(mark));
+        assert!(conn.first_error_since(mark).is_none());
+        conn.flush_now().await.unwrap();
+        for _ in 0..4 {
+            conn.write_frame(&error_response_coded("conflict", "40001").encode().unwrap())
+                .await
+                .unwrap();
+        }
+        assert!(!conn.output_in_hand(mark));
+        assert!(conn.first_error_since(mark).is_none());
+        assert!(!conn.replay(mark, &[]));
+    }
+
+    /// The reply put in place of a group's error keeps the replies around it.
+    #[tokio::test]
+    async fn an_error_reply_since_a_mark_can_be_replaced() {
+        let (client, _peer) = tokio::io::duplex(64 * 1024);
+        let mut conn = Connection::new(client);
+        let done = command_complete("INSERT 0 1").encode().unwrap();
+        conn.write_frame(&done).await.unwrap();
+        let mark = conn.output_mark();
+        conn.write_frame(&done).await.unwrap();
+        conn.write_frame(&error_response_coded("conflict", "40001").encode().unwrap())
+            .await
+            .unwrap();
+        let cancelled = error_response_coded("statement cancelled", "57014")
+            .encode()
+            .unwrap();
+        conn.replace_error_since(mark, &cancelled);
+        assert_eq!(conn.first_error_since(mark).as_deref(), Some("57014"));
+        let mut expected = BytesMut::new();
+        done.encode(&mut expected);
+        done.encode(&mut expected);
+        cancelled.encode(&mut expected);
+        assert_eq!(conn.out, expected);
+    }
 
     /// The guard the streaming auto-commit retry asks before every re-attempt.
     ///

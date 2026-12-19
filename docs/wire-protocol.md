@@ -644,12 +644,16 @@ A statement of the group that meets a write conflict (`40001`, or `40P01`) fails
 other error, but the server first tries to run the whole group again, from the statement that
 opened its implicit transaction, with the auto-commit retry's budget (`max_autocommit_retries`) and
 back-off. It does so only while the client has received none of the group's replies, which the
-server holds until it has to wait for more messages or the replies pass 64 KiB, and only when every
+server holds until it has to wait for more messages or the replies pass 64 KiB, only when every
 statement of the group is a `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `VALUES`, `TABLE` or `WITH`
-query that calls no advisory-lock function, and the group's messages total at most 8 MiB. The
-client then sees the replies of the attempt that succeeded only. Otherwise the client gets the
-error, nothing of the group was applied, and the client retries the group. A lone statement
-followed by its `Sync` is retried as an auto-commit statement.
+query and the group's messages total at most 8 MiB, and only when the conflict came from the engine
+and the failed attempt did nothing a rollback does not undo (an advisory lock taken or released, a
+sequence set, a session's statement cancelled, wherever the call was made). The client then sees the
+replies of the attempt that succeeded only. Otherwise the client gets the error, nothing of the
+group was applied, and the client retries the group. A `CancelRequest` that arrives while the group
+is being retried, or a `statement_timeout` counted from the start of the group's first attempt,
+ends the retries, and the group fails with `57014` instead. A lone statement followed by its `Sync`
+is retried as an auto-commit statement, under the same rules.
 
 ### 10.3 Result-column format codes (`Bind`)
 The `result_formats` list (`0` = text, `1` = binary) selects per-column output encoding:

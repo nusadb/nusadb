@@ -1037,6 +1037,8 @@ fn eval_advisory_call(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<ast::
                 .to_owned(),
         )
     })?;
+    // A lock taken or given back is not given back or taken again by a rollback.
+    crate::retry::note_lasting_effect();
     if matches!(func, ast::ScalarFunc::AdvisoryUnlockAll) {
         crate::executor::advisory::unlock_all(&session);
         return Ok(ast::Value::Bool(true));
@@ -1274,6 +1276,8 @@ fn eval_sequence_call(
                 })?
             };
             engine.sequence_set(id, counter)?;
+            // A rollback leaves the sequence where it was set.
+            crate::retry::note_lasting_effect();
             Ok(value)
         },
         _ => unreachable!("eval_sequence_call is only called for sequence built-ins"),

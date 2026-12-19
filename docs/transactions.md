@@ -338,8 +338,10 @@ DDL statement run outside a transaction block is retried like any other autocomm
 about a quarter of a second in all) and goes through if the writer ends meanwhile; past that, or
 inside a transaction block, the `40001` is reported for you to retry. The statements of an
 extended-query pipeline between two `Sync` messages run as one implicit transaction, and the server
-retries that whole group on a conflict only while the client has received none of its replies and
-every statement in it is a query or a row change; the exact rule is in the SQL reference, under
+retries that whole group on a conflict only while the client has received none of its replies,
+every statement in it is a query or a row change, and its failed attempt did nothing a rollback
+does not undo, such as taking an advisory lock; a cancel request or `statement_timeout` ends the
+retries with `57014`. The exact rule is in the SQL reference, under
 "Serialization conflicts and the auto-commit retry". Otherwise the client gets the `40001`, nothing
 of the group was applied, and the client retries the group. A prepared
 transaction is not a long transaction to leave lying around: it keeps its locks and holds back the

@@ -4695,9 +4695,10 @@ an error rather than a silent downgrade.
 Concurrency control is optimistic and locks do not wait: two sessions writing the same row make one
 fail with SQLSTATE `40001` rather than queue.
 
-A single statement outside a transaction is retried by the server, because it committed nothing
-and showed the application no intermediate result. Inside `BEGIN ... COMMIT` it is not, because a
-statement there may follow others whose results the application already acted on.
+A single statement outside a transaction is retried by the server when the engine reports such a
+conflict, because it committed nothing and showed the application no intermediate result. Inside
+`BEGIN ... COMMIT` it is not, because a statement there may follow others whose results the
+application already acted on.
 
 The statements an extended-query pipeline sends between two `Sync` messages, outside a transaction
 block, run as one implicit transaction (see the wire protocol, section 10.2). When one of them
@@ -4708,13 +4709,24 @@ of its statements, with the same budget and back-off, provided that:
   to wait for more of the client's messages, or until they pass 64 KiB, so a group sent in one
   write whose replies stay small qualifies;
 - every statement of the group is a `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `VALUES`, `TABLE` or
-  `WITH` query, and none calls an advisory-lock function, whose hold would outlive the rollback;
+  `WITH` query;
 - the group's messages total at most 8 MiB.
 
 A simple query sent before the group's `Sync` is part of the group and runs again with it. When
 the group cannot be run again, or the budget runs out, the client gets the `40001` and nothing of
 the group was applied, so the client retries the whole group. A query of several statements sent
 as one simple query is not retried by the server.
+
+Neither a statement nor a group is run again when its failed attempt did something a rollback does
+not undo: took or released an advisory lock, set a sequence with `setval`, or cancelled a session's
+statement with `nusadb_cancel_session`. This holds wherever the call was made, in the statement
+itself or in a view, function or trigger it ran. The client then gets the `40001`, and the
+advisory lock is held once. A `40001` or `40P01` that a function raises itself
+(`RAISE ... USING ERRCODE = '40001'`) is that function's answer and is never retried.
+
+A cancel request, or `statement_timeout`, also ends the retries of a group: the timeout counts from
+the start of the group's first attempt, and the group then fails with `57014` instead of its
+conflict, with nothing of it applied.
 
 ```sql
 SET max_autocommit_retries = 50;   -- 0 turns the retry off

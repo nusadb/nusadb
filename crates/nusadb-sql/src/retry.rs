@@ -32,8 +32,66 @@
 //!
 //! One path deliberately has no retry at all: [`Session::stream_select`](crate::Session), which
 //! writes into a caller-supplied sink it cannot recall rows from.
+//!
+//! A rollback undoes the rows an attempt wrote, but not everything a statement can do: an advisory
+//! lock it took stays held, a session it cancelled stays cancelled, a sequence it set stays set. Each
+//! such call notes a lasting effect for its session (`note_lasting_effect`), and every site asks
+//! [`take_lasting_effect`] before it runs anything again: an attempt that left a lasting effect is
+//! not repeated, and its conflict reaches the client. The note is taken where the effect happens,
+//! so it holds whether the call was written in the statement, in a view, a policy, a default, a
+//! routine or a trigger. A routine that raises `40001` or `40P01` itself notes one too, so its own
+//! decision reaches the client instead of being run again.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use crate::error::Error;
+
+/// The sessions (by their unique temporary-schema name) whose current attempt left an effect a
+/// rollback does not undo, since each last asked [`take_lasting_effect`].
+static LASTING_EFFECTS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Whether [`LASTING_EFFECTS`] may hold a session, so that the common case, where no statement
+/// anywhere made such an effect, costs a load instead of a lock.
+static ANY_LASTING_EFFECT: AtomicBool = AtomicBool::new(false);
+
+/// Note that the statement running on this thread did something a rollback does not undo. A thread
+/// with no session behind it notes nothing: it runs no retry either.
+pub(crate) fn note_lasting_effect() {
+    if let Some(session) = crate::executor::current_temp_schema() {
+        lasting_effects().insert(session);
+        ANY_LASTING_EFFECT.store(true, Ordering::Release);
+    }
+}
+
+/// Whether `session` made an effect a rollback does not undo since it last asked, forgetting it.
+///
+/// `session` is the session's unique temporary-schema name. A site that may run statements again
+/// asks once before the first attempt, to start clean, and again before each retry, which it skips
+/// when the answer is `true`.
+#[must_use]
+pub fn take_lasting_effect(session: &str) -> bool {
+    if !ANY_LASTING_EFFECT.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut noted = lasting_effects();
+    let taken = noted.remove(session);
+    if noted.is_empty() {
+        ANY_LASTING_EFFECT.store(false, Ordering::Release);
+    }
+    drop(noted);
+    taken
+}
+
+/// The noted sessions, recovering the set from a poisoned lock: a panic elsewhere cannot leave a
+/// plain set half-changed.
+fn lasting_effects() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    LASTING_EFFECTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Session setting bounding the extra attempts: `SET max_autocommit_retries = N`.
 pub const MAX_AUTOCOMMIT_RETRIES: &str = "max_autocommit_retries";
@@ -199,6 +257,17 @@ mod tests {
                 err.sqlstate()
             );
         }
+    }
+
+    #[test]
+    fn a_lasting_effect_is_taken_once_and_only_by_its_session() {
+        let session = "nusadb_temp_retry_effect_test";
+        assert!(!take_lasting_effect(session));
+        lasting_effects().insert(session.to_owned());
+        ANY_LASTING_EFFECT.store(true, Ordering::Release);
+        assert!(!take_lasting_effect("nusadb_temp_another_session"));
+        assert!(take_lasting_effect(session));
+        assert!(!take_lasting_effect(session), "taken once, then forgotten");
     }
 
     #[test]

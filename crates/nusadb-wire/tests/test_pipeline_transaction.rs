@@ -631,3 +631,220 @@ async fn a_statement_that_runs_outside_transactions_may_open_a_pipeline() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// How many holds of advisory lock `key` the session has: release until one is refused.
+async fn advisory_holds(conn: &mut Conn, key: i64) -> usize {
+    let mut held = 0;
+    while q(conn, &format!("SELECT nusadb_advisory_unlock({key})")).await
+        == ["T", "D:true", "C:SELECT 1", "Z:I"]
+    {
+        held += 1;
+    }
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_did_what_a_rollback_keeps_is_not_run_again() {
+    let (engine, mut c) = setup_hot().await;
+    for sql in [
+        "CREATE FUNCTION take_lock() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT nusadb_try_advisory_lock(42) $$",
+        "CREATE FUNCTION take_lock_script() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN PERFORM nusadb_try_advisory_lock(42); RETURN 1; END $$",
+        "CREATE VIEW locking AS SELECT take_lock() AS taken",
+        "CREATE TABLE stamped (id INT PRIMARY KEY)",
+        "CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE nusascript AS \
+         $$ BEGIN PERFORM nusadb_try_advisory_lock(42); RETURN NEW; END $$",
+        "CREATE TRIGGER stamp BEFORE INSERT ON stamped FOR EACH ROW EXECUTE FUNCTION stamp()",
+        "CREATE SEQUENCE calls",
+        "CREATE FUNCTION give_up() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN PERFORM nextval('calls'); RAISE EXCEPTION 'busy' USING ERRCODE = '40001'; END $$",
+    ] {
+        assert_eq!(q(&mut c, sql).await.last().map(String::as_str), Some("Z:I"));
+    }
+    // A lock taken through a function, a routine, a view or a trigger is not given back by the
+    // rollback, so the group is not run again: the conflict reaches the client and the lock is
+    // held once.
+    for first in [
+        "SELECT take_lock()",
+        "SELECT take_lock_script()",
+        "SELECT taken FROM locking",
+        "INSERT INTO stamped VALUES (1)",
+    ] {
+        let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+        let out = pipeline(&mut c, &[first, "UPDATE hot SET n = n + 1 WHERE k = 1"]).await;
+        holder.await.unwrap();
+        assert_eq!(
+            out.get(out.len() - 2).map(String::as_str),
+            Some("E:40001"),
+            "{first}"
+        );
+        assert_eq!(advisory_holds(&mut c, 42).await, 1, "{first}");
+    }
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM stamped").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+    // A routine that raises a conflict itself runs once, in a group as alone.
+    let out = pipeline(&mut c, &["INSERT INTO t VALUES (1)", "SELECT give_up()"]).await;
+    assert_eq!(out, ["C:INSERT 1", "E:40001", "Z:I"]);
+    let out = pipeline(&mut c, &["SELECT give_up()"]).await;
+    assert_eq!(out, ["E:40001", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT nextval('calls')").await,
+        ["T", "D:3", "C:SELECT 1", "Z:I"]
+    );
+    // A statement alone is not run again either once it took a lock.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = q(
+        &mut c,
+        "UPDATE hot SET n = n + 1 WHERE k = 1 AND take_lock_script() = 1",
+    )
+    .await;
+    holder.await.unwrap();
+    assert_eq!(out, ["E:40001", "Z:I"]);
+    assert_eq!(advisory_holds(&mut c, 42).await, 1);
+    // A group that did nothing of the kind is still run again.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(20)).await;
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (2)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    holder.await.unwrap();
+    assert_eq!(out, ["C:INSERT 1", "C:UPDATE 1", "Z:I"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_or_the_timeout_stops_the_retries_of_a_group() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    // Open by hand to keep the cancel key.
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let _server = tokio::spawn(handle_client(server, Arc::clone(&engine)));
+    let mut c = Connection::new(client);
+    send(
+        &mut c,
+        FrontendMessage::Startup {
+            major: 1,
+            minor: 0,
+            user: "nusadb-root".to_owned(),
+            database: "d".to_owned(),
+        },
+    )
+    .await;
+    let mut key = None;
+    loop {
+        match next(&mut c).await {
+            BackendMessage::BackendKeyData { pid, secret } => key = Some((pid, secret)),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    let (pid, secret) = key.unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TABLE hot (k INT PRIMARY KEY, n INT)",
+        "INSERT INTO hot VALUES (1, 0)",
+    ] {
+        assert_eq!(q(&mut c, sql).await.last().map(String::as_str), Some("Z:I"));
+    }
+    // A cancel request that arrives while the server waits to run the group again ends it with
+    // 57014, not with the conflict once the retries run out.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_secs(2)).await;
+    let started = std::time::Instant::now();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(nusadb_wire::cancel::cancel(pid, secret));
+    });
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (1)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    canceller.await.unwrap();
+    assert_eq!(out.get(out.len() - 2).map(String::as_str), Some("E:57014"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // The statement timeout counts from the group's first attempt, across its retries.
+    assert_eq!(
+        q(&mut c, "SET statement_timeout = 100").await,
+        ["C:SET", "Z:I"]
+    );
+    let started = std::time::Instant::now();
+    let out = pipeline(
+        &mut c,
+        &[
+            "INSERT INTO t VALUES (1)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    let took = started.elapsed();
+    assert_eq!(out, ["C:INSERT 1", "E:57014", "Z:I"]);
+    assert!(took >= std::time::Duration::from_millis(100), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    holder.await.unwrap();
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_whose_replies_were_sent_is_not_run_again() {
+    let (engine, mut c) = setup_hot().await;
+    // More than 64 KiB of rows leave the server before the conflict: running the group again
+    // would send them twice, so the conflict reaches the client and nothing is applied.
+    let holder = hold_hot_row(&engine, std::time::Duration::from_millis(50)).await;
+    let out = pipeline(
+        &mut c,
+        &[
+            "SELECT repeat('x', 1000) FROM generate_series(1, 100)",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE hot SET n = n + 1 WHERE k = 1",
+        ],
+    )
+    .await;
+    holder.await.unwrap();
+    let rows = out.iter().filter(|m| m.starts_with("D:")).count();
+    let rest: Vec<&str> = out
+        .iter()
+        .filter(|m| !m.starts_with("D:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(rows, 100);
+    assert_eq!(rest, ["C:SELECT 100", "C:INSERT 1", "E:40001", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_simple_query_rolls_the_pipeline_back() {
+    let (_engine, mut c) = setup().await;
+    // A query refused before it runs (a syntax error) ends the pipeline's transaction too: the
+    // statements before it are rolled back.
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (1)").await;
+    execute_unsynced(&mut c, "INSERT INTO t VALUES (2)").await;
+    send(
+        &mut c,
+        FrontendMessage::Query {
+            sql: "INSERT INTO t VALUES (3); SELEC 1".to_owned(),
+        },
+    )
+    .await;
+    let mut out = until_ready(&mut c).await;
+    out.extend(sync(&mut c).await);
+    out.retain(|m| m != "ParseComplete" && m != "BindComplete");
+    assert_eq!(out, ["C:INSERT 1", "C:INSERT 1", "E:42601", "Z:I", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}

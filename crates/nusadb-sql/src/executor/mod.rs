@@ -65,6 +65,7 @@ pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement
 /// client's advisory locks never outlive it; safe to call for a session that holds none.
 pub fn release_advisory_locks(session_token: &str) {
     advisory::unlock_all(session_token);
+    let _ = crate::retry::take_lasting_effect(session_token);
 }
 pub use trigger::view_has_instead_of_trigger;
 
@@ -2587,6 +2588,7 @@ impl<'engine> Session<'engine> {
             let mut spare = (budget > 0).then(|| stmt.clone());
             let mut current = stmt;
             let mut attempt = 0_u32;
+            let _ = crate::retry::take_lasting_effect(&self.temp_schema);
             loop {
                 let txn = self.begin_auto()?;
                 let failure = match self.analyze_plan_dispatch(current, txn, self.default_read_only)
@@ -2606,7 +2608,9 @@ impl<'engine> Session<'engine> {
                         err
                     },
                 };
-                if !crate::retry::is_retryable_conflict(&failure) {
+                if !crate::retry::is_retryable_conflict(&failure)
+                    || crate::retry::take_lasting_effect(&self.temp_schema)
+                {
                     return Err(failure);
                 }
                 let Some(next) = spare.take() else {
@@ -3216,6 +3220,7 @@ impl<'engine> Session<'engine> {
             // place rather than by a counter that could drift from it.
             let mut spare = (budget > 0).then(|| plan.clone());
             let mut current = plan;
+            let _ = crate::retry::take_lasting_effect(&self.temp_schema);
             loop {
                 // A re-attempt reports only its own notices, not the abandoned attempt's.
                 crate::notice::clear();
@@ -3238,8 +3243,11 @@ impl<'engine> Session<'engine> {
                 };
                 // A failure re-running cannot resolve, or one there is no attempt left for: report
                 // it exactly as it arrived. A `40001` that outlives the budget still reaches the
-                // client as `40001`, so an application's own retry loop is not deprived of it.
-                if !crate::retry::is_retryable_conflict(&failure) {
+                // client as `40001`, so an application's own retry loop is not deprived of it. Nor
+                // is an attempt run again that did something a rollback does not undo.
+                if !crate::retry::is_retryable_conflict(&failure)
+                    || crate::retry::take_lasting_effect(&self.temp_schema)
+                {
                     return Err(failure);
                 }
                 let Some(next) = spare.take() else {
@@ -3268,7 +3276,9 @@ impl Drop for Session<'_> {
         }
         // Release any advisory locks this session held, so they never outlive it. Keyed by the
         // session's temporary-schema name, the same token the lock functions use.
-        advisory::unlock_all(&self.temp_schema_name());
+        let session = self.temp_schema_name();
+        advisory::unlock_all(&session);
+        let _ = crate::retry::take_lasting_effect(&session);
     }
 }
 

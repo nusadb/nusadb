@@ -3634,6 +3634,8 @@ fn eval_cancel_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Erro
         },
     };
     let caller = super::session_ctx::current_user();
+    // A cancelled statement stays cancelled whatever happens to this one's transaction.
+    crate::retry::note_lasting_effect();
     let outcome = with_exec_context(|engine, txn| {
         let session = crate::rbac::ResolvedSession::resolve(engine, txn, &caller)?;
         crate::sessions::cancel_statement(

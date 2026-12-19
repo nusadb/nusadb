@@ -688,6 +688,11 @@ fn raise_with(
             if code == "P0001" && detail.is_none() && hint.is_none() {
                 return Err(Error::Raised(message));
             }
+            // A conflict the routine raises itself is its own decision: running it again would
+            // only repeat it, so no retry may follow.
+            if matches!(code.as_str(), "40001" | "40P01") {
+                crate::retry::note_lasting_effect();
+            }
             return Err(Error::RaisedWith {
                 sqlstate: code,
                 message,
