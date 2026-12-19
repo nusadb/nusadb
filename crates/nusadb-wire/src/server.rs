@@ -138,7 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     /// Where the queued output stands: replies queued from here on can be taken back with
-    /// [`recall_output`](Self::recall_output) until the queue is next transmitted.
+    /// [`replay`](Self::replay) until the queue is next transmitted.
     fn output_mark(&self) -> OutputMark {
         OutputMark {
             len: self.out.len(),
@@ -3543,11 +3543,6 @@ const INVALID_CURSOR_NAME: &str = "34000";
 /// `$n` placeholders than the wire's `u16` count can carry). A limit of the interface, not a fault.
 const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 
-/// Write an error response with an explicit SQLSTATE and enter the "skip until Sync" state.
-///
-/// Every extended-query failure names its own class here. There is deliberately no variant that
-/// defaults to the internal-error class: the helper that once did had only misclassified callers,
-/// and every one of them was a client mistake reported to drivers as a server fault.
 /// The reply to SQL that holds no statement (nothing but whitespace, `;` and comments), or `None`
 /// when it holds one. The protocol has no message for an empty query, so the reply is the parser's
 /// error, `42601`; it is sent with [`Connection::write_empty_query_error`], so that unlike any other
@@ -3560,6 +3555,11 @@ fn empty_query_reply(sql: &str) -> Option<BackendMessage> {
     Some(error_response_coded(&e.to_string(), &e.code()))
 }
 
+/// Write an error response with an explicit SQLSTATE and enter the "skip until Sync" state.
+///
+/// Every extended-query failure names its own class here. There is deliberately no variant that
+/// defaults to the internal-error class: the helper that once did had only misclassified callers,
+/// and every one of them was a client mistake reported to drivers as a server fault.
 async fn fail_coded<S>(
     conn: &mut Connection<S>,
     failed: &mut bool,
