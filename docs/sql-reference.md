@@ -4573,8 +4573,11 @@ results of a `CASE`, takes the type the other arguments decide: `COALESCE(age, '
 when `age` is one, and `CASE WHEN d IS NULL THEN '2026-01-01' ELSE d END` is a `DATE`. The values a
 simple `CASE x WHEN '1' THEN ...` compares with take the type of `x`. When every argument is a
 literal the result is `TEXT`. A literal that does not read as the type is refused as the value it
-is, as in a comparison. A `DEFAULT` set by `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` reads a
-quoted literal as the column's type, as one in `CREATE TABLE` or `ADD COLUMN` does.
+is, as in a comparison. The literal takes the type without its modifier, so it is not rounded: with
+`n NUMERIC(10,2)`, `COALESCE(n, '2.345')` is `2.345` where `n` is NULL, and the result is a plain
+`NUMERIC`. A `DEFAULT` set by `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` reads a quoted literal
+as the column's type, as one in `CREATE TABLE` or `ADD COLUMN` does; it is stored in the column, so
+it takes the column's scale (`SET DEFAULT '2.345'` on a `NUMERIC(10,2)` column stores `2.35`).
 
 A value of another type written to a column (by `INSERT ... VALUES`, `INSERT ... SELECT`, `UPDATE`,
 `ON CONFLICT DO UPDATE` or `MERGE`) is converted when the pair has an assignment cast, and refused

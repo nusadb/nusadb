@@ -127,3 +127,53 @@ SELECT n, m FROM d
 
 statement error
 ALTER TABLE d ALTER COLUMN n SET DEFAULT 'four'
+
+# The literal takes the other arguments' type without its modifier, so a NUMERIC(10,2) argument
+# does not round it; the result is plain NUMERIC.
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, n NUMERIC(10,2))
+
+statement ok
+INSERT INTO m VALUES (1, 1.51), (2, NULL)
+
+query T
+SELECT COALESCE(n, '2.345') FROM m WHERE id = 2
+----
+2.345
+
+query T
+SELECT CASE WHEN id = 1 THEN '9.999' ELSE n END FROM m WHERE id = 1
+----
+9.999
+
+query T
+SELECT CASE WHEN id = 2 THEN n ELSE '7.777' END FROM m WHERE id = 1
+----
+7.777
+
+query TT
+SELECT GREATEST(n, '1.519'), NULLIF(n, '1.505') FROM m WHERE id = 1
+----
+1.519 1.51
+
+query T
+SELECT LEAST(n, '1.505') FROM m WHERE id = 1
+----
+1.505
+
+query T
+SELECT COALESCE(n, '2.345') * 2 FROM m WHERE id = 2
+----
+4.690
+
+# A default is stored in the column, so it takes the column's scale, as an INSERT would.
+statement ok
+ALTER TABLE m ALTER COLUMN n SET DEFAULT '2.345'
+
+statement ok
+INSERT INTO m (id) VALUES (3)
+
+query T
+SELECT n FROM m WHERE id = 3
+----
+2.35

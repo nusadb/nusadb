@@ -688,12 +688,14 @@ pub(super) fn analyze_coalesce(
     }
     // Every argument NULL → an untyped NULL, which materializes as TEXT (the reference engine's unknown -> text), like
     // an all-NULL CASE — `COALESCE(NULL, NULL)` is NULL, not an "ambiguous type" error.
-    let resolved = result_ty.unwrap_or(ColumnType::Text);
+    let mut resolved = result_ty.unwrap_or(ColumnType::Text);
     for i in literals {
         if let Some(slot) = slots.get_mut(i)
             && let Some(literal) = slot.take()
         {
-            *slot = Some(resolve_text_literal(literal, resolved, "COALESCE")?);
+            let (literal, ty) = resolve_text_literal(literal, resolved, "COALESCE")?;
+            *slot = Some(literal);
+            resolved = ty;
         }
     }
     for i in deferred {
@@ -3169,12 +3171,14 @@ fn analyze_conditional_function(
         result_ty = Some(unify_result_ty(result_ty, typed.ty, name)?);
         slots.push(Some(typed));
     }
-    let resolved = result_ty.unwrap_or(ColumnType::Text);
+    let mut resolved = result_ty.unwrap_or(ColumnType::Text);
     for i in literals {
         if let Some(slot) = slots.get_mut(i)
             && let Some(literal) = slot.take()
         {
-            *slot = Some(resolve_text_literal(literal, resolved, name)?);
+            let (literal, ty) = resolve_text_literal(literal, resolved, name)?;
+            *slot = Some(literal);
+            resolved = ty;
         }
     }
     for i in deferred {
@@ -5029,7 +5033,7 @@ pub(super) fn analyze_case(
 
     // Unify across every typed branch; with no typed branch at all (every result is NULL) the reference engine yields an
     // untyped NULL, materialized here as TEXT.
-    let resolved_ty = result_ty.unwrap_or(ColumnType::Text);
+    let mut resolved_ty = result_ty.unwrap_or(ColumnType::Text);
     for slot in literal_then_slots {
         if let Some(branch) = typed_branches.get_mut(slot) {
             let literal = std::mem::replace(
@@ -5039,15 +5043,17 @@ pub(super) fn analyze_case(
                     ty: resolved_ty,
                 },
             );
-            branch.then = resolve_text_literal(literal, resolved_ty, "CASE THEN")?;
+            let (literal, ty) = resolve_text_literal(literal, resolved_ty, "CASE THEN")?;
+            branch.then = literal;
+            resolved_ty = ty;
         }
     }
     let default_typed = match (default_typed, default) {
-        (Some(d), Some(expr)) if is_text_literal(expr) => Some(Box::new(resolve_text_literal(
-            *d,
-            resolved_ty,
-            "CASE ELSE",
-        )?)),
+        (Some(d), Some(expr)) if is_text_literal(expr) => {
+            let (literal, ty) = resolve_text_literal(*d, resolved_ty, "CASE ELSE")?;
+            resolved_ty = ty;
+            Some(Box::new(literal))
+        },
         (d, _) => d,
     };
     let make_null = || TypedExpr {
@@ -5103,19 +5109,33 @@ const fn is_text_literal(expr: &ast::Expr) -> bool {
 }
 
 /// Type a string literal that was set aside while the other arguments decided `resolved`: it is
-/// read as `resolved` where an unknown literal compared with that type is, and is otherwise a
-/// mismatch, as any other argument of another type is.
+/// read as the type of `resolved` without its modifier (a `NUMERIC(10,2)` argument reads
+/// `'2.345'` as `NUMERIC`, so it is not rounded), where an unknown literal compared with that type
+/// is, and is otherwise a mismatch, as any other argument of another type is. Returns the literal
+/// and the result type with it taken into account.
 fn resolve_text_literal(
     literal: TypedExpr,
     resolved: ColumnType,
     context: &str,
-) -> Result<TypedExpr, Error> {
+) -> Result<(TypedExpr, ColumnType), Error> {
     if resolved == ColumnType::Text {
-        return Ok(literal);
+        return Ok((literal, resolved));
     }
-    let coerced = coerce_unknown_literal(literal, resolved);
-    unify_result_ty(Some(resolved), coerced.ty, context)?;
-    Ok(coerced)
+    let coerced = coerce_unknown_literal(literal, without_modifier(resolved));
+    let resolved = unify_result_ty(Some(resolved), coerced.ty, context)?;
+    Ok((coerced, resolved))
+}
+
+/// `ty` without the modifier that rounds or limits its values: a `NUMERIC(p,s)` is plain
+/// `NUMERIC`. Every other type is returned as it is.
+pub(super) const fn without_modifier(ty: ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Numeric { .. } => ColumnType::Numeric {
+            precision: 0,
+            scale: 0,
+        },
+        other => other,
+    }
 }
 
 /// Pick the result type that unifies `seen` (already-decided) with `next`
