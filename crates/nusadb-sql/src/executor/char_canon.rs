@@ -559,22 +559,27 @@ fn reindex_tables(
     };
     match target {
         ast::ReindexTarget::Index { schema, name } => {
-            let candidates: Vec<String> = schema.as_ref().map_or_else(
+            // An index takes its name in the schema of its table: `schema.name` is looked for in
+            // that schema only, and a bare name in the session's temporary schema, its path and
+            // then the default schema, the first holding it, as `DROP INDEX` looks. A constraint's
+            // index on a table of another schema may also carry the name `schema.name`.
+            let schemas = schema.as_ref().map_or_else(
                 || {
-                    let mut c = vec![name.clone()];
-                    c.extend(
-                        search_path()
-                            .iter()
-                            .map(|s| crate::analyzer::qualified_display(s, name)),
-                    );
-                    c
+                    let mut path = search_path();
+                    path.push(nusadb_core::PUBLIC_SCHEMA.to_owned());
+                    let mut seen = std::collections::HashSet::new();
+                    path.retain(|s| seen.insert(s.clone()));
+                    path
                 },
-                |s| vec![crate::analyzer::qualified_display(s, name)],
+                |s| vec![s.clone()],
             );
-            for table in user_tables(schema.as_deref())? {
-                let found = named_index(engine, txn, table, &candidates)?;
-                if !found.is_empty() {
-                    return Ok(found);
+            for s in schemas {
+                let candidates = vec![name.clone(), crate::analyzer::qualified_display(&s, name)];
+                for table in user_tables(Some(&s))? {
+                    let found = named_index(engine, txn, table, &candidates)?;
+                    if !found.is_empty() {
+                        return Ok(found);
+                    }
                 }
             }
             Err(Error::ObjectNotFound(format!(

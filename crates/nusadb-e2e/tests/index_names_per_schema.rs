@@ -424,3 +424,37 @@ async fn an_index_on_a_temporary_table_keeps_the_data_format() {
     drop(c);
     close(engine).await;
 }
+
+/// `REINDEX INDEX` finds an index the way `DROP INDEX` does: a qualified name in that schema only,
+/// a bare one through the session's `search_path`, then the default schema.
+#[tokio::test]
+async fn reindex_index_finds_the_index_of_the_named_or_searched_schema() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE ROLE alice LOGIN",
+        "CREATE SCHEMA aaa",
+        "CREATE TABLE aaa.a (x INT)",
+        "CREATE INDEX q ON aaa.a (x)",
+        "CREATE TABLE a (x INT)",
+        "ALTER TABLE a OWNER TO alice",
+        "GRANT USAGE ON SCHEMA aaa TO alice",
+        "CREATE SCHEMA rx",
+        "CREATE TABLE rx.t (x INT)",
+        "CREATE INDEX rq ON rx.t (x)",
+        "REINDEX INDEX aaa.q",
+        "REINDEX INDEX rx.rq",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    // A bare name outside the path is not found; on the path it is.
+    refused(&mut c, "REINDEX INDEX rq", "42704").await;
+    ok(&mut c, "SET search_path TO rx, public").await;
+    ok(&mut c, "REINDEX INDEX rq").await;
+    // alice owns public.a and its index q; root owns aaa.q. A bare name reaches public's index.
+    let mut alice = open(&engine, "alice").await;
+    ok(&mut alice, "CREATE INDEX q ON a (x)").await;
+    ok(&mut alice, "REINDEX INDEX q").await;
+    ok(&mut alice, "REINDEX INDEX public.q").await;
+    refused(&mut alice, "REINDEX INDEX aaa.q", "42501").await;
+}
