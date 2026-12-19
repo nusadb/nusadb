@@ -1655,7 +1655,7 @@ to drop its own. While a role owns a database it cannot be dropped or renamed, a
 renamed to its name (`2BP01`).
 
 `CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` run outside a transaction
-block only (`25001`). A database cannot be dropped while the session is connected to it or another
+block only (`25001`, which fails the block). A database cannot be dropped while the session is connected to it or another
 session uses it (`55006`), and the default database cannot be dropped. `ALTER DATABASE` forms other
 than `OWNER TO` (`RENAME TO`, `SET`, `RESET`, `WITH ...`) are accepted and change nothing; inside a
 transaction block, one refused fails the block like any other statement.
@@ -3054,9 +3054,12 @@ can be set at any point; outside a transaction it is refused (`25P01`).
 read-only transaction refuses every write with `25006`, including the writes of the functions,
 procedures and triggers it runs; what it allows is listed in
 [transactions](transactions.md#read-only-transactions).
-After an error inside a transaction, every further statement is refused with `25P02` until
-`ROLLBACK` (or `ROLLBACK TO SAVEPOINT`). `ROLLBACK TO SAVEPOINT` or `RELEASE SAVEPOINT` of a name the
-transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
+After an error inside a transaction block, every further statement is refused with `25P02` until
+`ROLLBACK` (or `ROLLBACK TO SAVEPOINT`); `COMMIT` then rolls the block back. Any error counts,
+including one from `SET`, `RESET` or `SHOW` (an unknown parameter, a read-only one, a bad value)
+and a statement the server refuses before it runs, and the refused statements include the ones the
+server answers itself, such as `SET`, `SHOW`, `LISTEN` and `BEGIN`. `ROLLBACK TO SAVEPOINT` or
+`RELEASE SAVEPOINT` of a name the transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
 `nusadb_prepared_xacts` view are described in [transactions](transactions.md#two-phase-commit).
 
 Several statements sent as one simple query (`INSERT ...; UPDATE ...`) run as one transaction

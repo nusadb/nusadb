@@ -54,7 +54,7 @@ const T_READY: u8 = b'Z';
 // space (distinct from the frontend `T_STARTUP`, which is decoded by a separate enum).
 const T_PARAMETER_STATUS: u8 = b'S';
 const T_COMMAND_COMPLETE: u8 = b'C';
-const T_ERROR: u8 = b'E';
+pub(crate) const T_ERROR: u8 = b'E';
 const T_ROW_DESCRIPTION: u8 = b'T';
 // Typed row description (protocol 1.1). A distinct message byte (not a version-gated `T`
 // layout) so a client disambiguates typed vs untyped by message type, with no extra negotiation.

@@ -57,7 +57,7 @@ statement*, which is a different instruction:
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `25P02` | a statement already failed, so the transaction is aborted and every later statement is refused | `ROLLBACK` (or roll back to a `SAVEPOINT` taken before the failure), then start again |
+| `25P02` | a statement already failed (any error counts, one from `SET`, `RESET` or `SHOW` too), so the transaction is aborted and every later statement is refused, `SET` and `SHOW` included | `ROLLBACK` (or roll back to a `SAVEPOINT` taken before the failure), then start again |
 | `25P01` | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` outside a transaction block | open a transaction first; there is no savepoint scope without one |
 | `25001` | `SET TRANSACTION ISOLATION LEVEL` or `SET TRANSACTION READ WRITE` after the transaction has already run a query, `SET TRANSACTION READ WRITE` inside a savepoint of a read-only transaction, or `COMMIT PREPARED` / `ROLLBACK PREPARED` inside a transaction block | issue it before the transaction's first statement, or outside the block |
 | `25006` | a write in a read-only transaction (see [Read-only transactions](#read-only-transactions)) | run it in a read-write transaction |

@@ -642,6 +642,12 @@ each statement applied on its own, whatever happens to the next one, sends a `Sy
 - Inside a transaction block the statements run in that block, and an error leaves it failed
   (status `E`), as a single statement's error does.
 
+Inside a transaction block every error leaves the block failed (status `E` at the next
+`ReadyForQuery`), whichever message drew it: a `Bind` of an unknown statement, a `Describe` of an
+unknown portal, or the `Execute` of any statement, `SET`, `RESET` and `SHOW` included. In a failed
+block every statement but `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and `PREPARE TRANSACTION`
+is refused with `25P02`, through either protocol.
+
 A statement of the group that meets a write conflict (`40001`, or `40P01`) fails the group like any
 other error, but the server first tries to run the whole group again, from the statement that
 opened its implicit transaction, with the auto-commit retry's budget (`max_autocommit_retries`) and

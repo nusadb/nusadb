@@ -651,8 +651,9 @@ async fn database_ops_are_refused_inside_a_transaction_block() {
     );
     assert!(cluster.list().contains(&"keepme".to_owned()));
 
-    // Aborted (Failed) transaction block: a prior error doomed the transaction, but DROP DATABASE is
-    // still refused — not executed (the bug this guards against missed the `Failed` state).
+    // Aborted (Failed) transaction block: a prior error doomed the transaction, so DROP DATABASE is
+    // refused like any statement there (25P02), not executed (the bug this guards against missed
+    // the `Failed` state).
     assert_eq!(
         run(&mut c, "BEGIN").await,
         Outcome::Done("BEGIN".to_owned())
@@ -663,7 +664,7 @@ async fn database_ops_are_refused_inside_a_transaction_block() {
     ));
     assert_eq!(
         run(&mut c, "DROP DATABASE keepme").await,
-        Outcome::Error("25001".to_owned())
+        Outcome::Error("25P02".to_owned())
     );
     assert!(
         cluster.list().contains(&"keepme".to_owned()),

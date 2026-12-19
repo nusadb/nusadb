@@ -65,6 +65,9 @@ pub struct Connection<S> {
     /// How many times queued output has been transmitted: output queued after a reading of this
     /// count is still in hand while the count is unchanged.
     sent: u64,
+    /// How many error replies have been queued, less those taken back by
+    /// [`replay`](Self::replay).
+    errors: u64,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
@@ -75,6 +78,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             buf: BytesMut::with_capacity(8 * 1024),
             out: BytesMut::with_capacity(8 * 1024),
             sent: 0,
+            errors: 0,
         }
     }
 
@@ -194,6 +198,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         if !self.output_in_hand(mark) {
             return false;
         }
+        let mut dropped = BytesMut::from(self.out.get(mark.len..).unwrap_or_default());
+        while let Ok(Some(frame)) = Frame::decode(&mut dropped) {
+            if frame.message_type == crate::messages::T_ERROR {
+                self.errors = self.errors.saturating_sub(1);
+            }
+        }
         self.out.truncate(mark.len);
         let mut input = BytesMut::new();
         for frame in frames {
@@ -212,11 +222,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// # Errors
     /// Propagates write/flush errors from a threshold flush.
     pub async fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
+        if frame.message_type == crate::messages::T_ERROR {
+            self.errors += 1;
+        }
         frame.encode(&mut self.out);
         if self.out.len() >= OUT_FLUSH_THRESHOLD {
             self.flush_now().await?;
         }
         Ok(())
+    }
+
+    /// How many error replies the connection has queued so far (see the `errors` field).
+    const fn error_replies(&self) -> u64 {
+        self.errors
     }
 
     /// Transmit everything queued by [`write_frame`](Self::write_frame) as one write, then flush.
@@ -1163,6 +1181,22 @@ where
             replayed
         }};
     }
+    // How many error replies the connection had sent at its last `ReadyForQuery`.
+    let mut errors_at_ready = conn.error_replies();
+    // End a request with `ReadyForQuery`. An error reply sent since the last one fails an open
+    // transaction block, whichever path answered with it (a statement, `SET`, `SHOW`, a Bind or a
+    // Describe, a refusal the server makes itself): later statements then get `25P02` until the
+    // block ends, `COMMIT` rolls it back, and `ROLLBACK TO SAVEPOINT` recovers it.
+    macro_rules! ready_for_query {
+        () => {{
+            if conn.error_replies() != errors_at_ready {
+                *txn_state = txn_state.aborted();
+            }
+            conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
+                .await?;
+            errors_at_ready = conn.error_replies();
+        }};
+    }
     // Whether the session registry already shows the connection waiting at this boundary.
     let mut listed_waiting = true;
     loop {
@@ -1230,8 +1264,7 @@ where
                     if replay_group!() {
                         continue;
                     }
-                    conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
-                        .await?;
+                    ready_for_query!();
                     idle = true;
                     continue;
                 }
@@ -1242,8 +1275,7 @@ where
                     let mut batch = session_batch!();
                     run_simple_batch(&mut batch, &pieces, false).await?;
                     end_implicit_portals(&mut portals, *txn_state);
-                    conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
-                        .await?;
+                    ready_for_query!();
                     idle = true;
                     continue;
                 }
@@ -1492,8 +1524,7 @@ where
                     end_implicit(&mut batch, commit).await?;
                 }
                 end_implicit_portals(&mut portals, *txn_state);
-                conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
-                    .await?;
+                ready_for_query!();
                 idle = true;
             },
             FrontendMessage::Parse {
@@ -1990,8 +2021,7 @@ where
                     continue;
                 }
                 failed = false;
-                conn.write_frame(&BackendMessage::ReadyForQuery(txn_state.status()).encode()?)
-                    .await?;
+                ready_for_query!();
                 idle = true;
             },
             FrontendMessage::Close { target, name } => {
@@ -2239,7 +2269,8 @@ fn pubsub_statement(sql: &str) -> Option<nusadb_sql::ast::Statement> {
 /// backend id and `database` the database it is bound to (notifications are delivered only within a
 /// database, like the reference engine). `phase` gates `NOTIFY` for transactional delivery: in autocommit it delivers
 /// immediately; inside an active transaction it is queued in `pending` (flushed by the caller on
-/// COMMIT, discarded on ROLLBACK); inside a failed transaction it is rejected, like any other command.
+/// COMMIT, discarded on ROLLBACK). Inside a failed transaction all three are rejected with `25P02`,
+/// like any other command.
 /// `LISTEN`/`UNLISTEN` take effect immediately (a minor deviation from the reference engine, which also undoes them on
 /// rollback) — they have no external side effect a rollback must take back.
 /// Returns whether the statement succeeded, for the statement counters.
@@ -2256,6 +2287,11 @@ where
 {
     use nusadb_sql::ast::Statement;
     let outcome: Result<&str, (String, &str)> = match stmt {
+        Statement::Listen(_) | Statement::Unlisten(_) if phase == NotifyPhase::Aborted => Err((
+            "current transaction is aborted, commands ignored until end of transaction block"
+                .to_owned(),
+            "25P02", // in_failed_sql_transaction
+        )),
         Statement::Listen(channel) => {
             notify::listen(pid, channel);
             Ok("LISTEN")
@@ -4544,6 +4580,11 @@ where
             return Ok((false, *txn_state, plan_cache));
         },
     };
+    if let Some(refused) = refused_in_failed_block(state, &stmt) {
+        conn.write_frame(&error_response_coded(&refused.to_string(), &refused.code()).encode()?)
+            .await?;
+        return Ok((false, state, plan_cache));
+    }
 
     // Reactor-inline statements skip the measured ~36us spawn_blocking dispatch+join hop:
     // FROM-less pure SELECTs (bounded CPU over one synthesized row) and unique-key
@@ -5666,6 +5707,9 @@ fn run_query_txn(
         // A statement refused before it runs fails an open block like any other error.
         Err(e) => return (Err(e), state.aborted()),
     };
+    if let Some(refused) = refused_in_failed_block(state, &stmt) {
+        return (Err(refused), state);
+    }
     // CREATE/DROP/ALTER DATABASE are cluster operations handled by the server, not the engine.
     if let Some(outcome) = intercept_database_stmt(
         cluster.as_ref(),
@@ -6534,6 +6578,31 @@ pub fn inline_point_get_count() -> u64 {
 /// call sites cannot drift (a `Failed`-block miss would let an irreversible drop run mid-transaction).
 const fn in_transaction_block(state: &TxnState) -> bool {
     !matches!(state, TxnState::Auto)
+}
+
+/// The refusal of `stmt` inside a failed transaction block: there only a statement that ends the
+/// block (`COMMIT`, which then rolls back, `ROLLBACK`, `PREPARE TRANSACTION`, which also rolls
+/// back) or `ROLLBACK TO SAVEPOINT` runs. Every other statement, the ones the server answers
+/// itself (`SET`, `SHOW`, `BEGIN`, `CHECKPOINT`, database statements) included, is refused with
+/// `25P02` before anything else is checked. `None` outside a failed block.
+fn refused_in_failed_block(
+    state: TxnState,
+    stmt: &nusadb_sql::ast::Statement,
+) -> Option<nusadb_sql::Error> {
+    use nusadb_sql::ast::Statement;
+    let ends_block = matches!(
+        stmt,
+        Statement::Commit
+            | Statement::Rollback
+            | Statement::PrepareTransaction(_)
+            | Statement::RollbackToSavepoint(_)
+    );
+    (matches!(state, TxnState::Failed { .. }) && !ends_block).then(|| {
+        nusadb_sql::Error::TransactionAborted(
+            "current transaction is aborted, commands ignored until end of transaction block"
+                .to_owned(),
+        )
+    })
 }
 
 /// Intercept `CREATE`, `DROP` and `ALTER DATABASE` at the wire: these act on the

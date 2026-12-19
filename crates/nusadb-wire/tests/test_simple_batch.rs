@@ -566,3 +566,154 @@ async fn a_statement_refused_before_it_runs_fails_the_open_block() {
         ["T", "D:1", "C:SELECT 1", "Z:I"]
     );
 }
+
+#[tokio::test]
+async fn an_error_the_server_answers_itself_fails_the_open_block() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    // Errors from SET, RESET and SHOW, which the server answers from the session's settings
+    // rather than through the executor: an unknown name, a read-only parameter, a bad value.
+    let refused = [
+        ("SET nosuch_param_x = 1", "E:42704"),
+        ("SET LOCAL nosuch_param_x = 1", "E:42704"),
+        ("RESET nosuch_param_x", "E:42704"),
+        ("SHOW nosuch_param_x", "E:42704"),
+        ("SET server_version = '1'", "E:55P02"),
+        ("SET statement_timeout = 'abc'", "E:22023"),
+    ];
+    for (sql, code) in refused {
+        for extended in [false, true] {
+            assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+            assert_eq!(
+                q(&mut c, "INSERT INTO t VALUES (1)").await,
+                ["C:INSERT 1", "Z:T"]
+            );
+            let out = if extended {
+                ext_bare(&mut c, sql).await
+            } else {
+                q(&mut c, sql).await
+            };
+            assert_eq!(out, [code, "Z:E"], "{sql} extended={extended}");
+            assert_eq!(q(&mut c, "SELECT 1").await, ["E:25P02", "Z:E"], "{sql}");
+            assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"], "{sql}");
+        }
+        // A savepoint taken before the error recovers the block.
+        q(&mut c, "BEGIN").await;
+        q(&mut c, "INSERT INTO t VALUES (1)").await;
+        q(&mut c, "SAVEPOINT s").await;
+        assert_eq!(q(&mut c, sql).await, [code, "Z:E"], "{sql}");
+        assert_eq!(
+            q(&mut c, "ROLLBACK TO SAVEPOINT s").await,
+            ["C:ROLLBACK", "Z:T"]
+        );
+        q(&mut c, "INSERT INTO t VALUES (2)").await;
+        assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"], "{sql}");
+        assert_eq!(
+            q(&mut c, "SELECT count(*) FROM t").await,
+            ["T", "D:2", "C:SELECT 1", "Z:I"],
+            "{sql}"
+        );
+        q(&mut c, "DELETE FROM t").await;
+    }
+    // In a query of several statements and in a pipeline the error ends the block's work too.
+    q(&mut c, "BEGIN").await;
+    assert_eq!(
+        q(
+            &mut c,
+            "INSERT INTO t VALUES (3); SET nosuch_param_x = 1; INSERT INTO t VALUES (4)"
+        )
+        .await,
+        ["C:INSERT 1", "E:42704", "Z:E"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+    q(&mut c, "BEGIN").await;
+    for sql in [
+        "INSERT INTO t VALUES (3)",
+        "SHOW nosuch_param_x",
+        "INSERT INTO t VALUES (4)",
+    ] {
+        for msg in [
+            FrontendMessage::Parse {
+                name: String::new(),
+                sql: sql.to_owned(),
+                param_types: vec![],
+            },
+            FrontendMessage::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                params: vec![],
+                result_formats: vec![],
+            },
+            FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            },
+        ] {
+            send(&mut c, msg).await;
+        }
+    }
+    send(&mut c, FrontendMessage::Sync).await;
+    let out: Vec<String> = until_ready(&mut c)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect();
+    assert_eq!(out, ["C:INSERT 1", "E:42704", "Z:E"]);
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+    // A Bind that names no prepared statement, and a Describe of an unknown portal.
+    for msg in [
+        FrontendMessage::Bind {
+            portal: String::new(),
+            statement: "nosuch".to_owned(),
+            params: vec![],
+            result_formats: vec![],
+        },
+        FrontendMessage::Describe {
+            target: DescribeTarget::Portal,
+            name: "nosuch".to_owned(),
+        },
+    ] {
+        q(&mut c, "BEGIN").await;
+        q(&mut c, "INSERT INTO t VALUES (5)").await;
+        send(&mut c, msg).await;
+        send(&mut c, FrontendMessage::Sync).await;
+        let out = until_ready(&mut c).await;
+        assert_eq!(out.last().map(String::as_str), Some("Z:E"), "{out:?}");
+        assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
+    }
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_block_refuses_the_statements_the_server_answers_itself() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    for sql in [
+        "SET application_name = 'inside'",
+        "SET LOCAL application_name = 'inside'",
+        "RESET application_name",
+        "RESET ALL",
+        "SHOW application_name",
+        "SHOW ALL",
+        "SET TIME ZONE 'UTC'",
+        "LISTEN chan",
+        "UNLISTEN *",
+        "BEGIN",
+        "CHECKPOINT",
+    ] {
+        assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
+        assert_eq!(q(&mut c, "SELECT 1/0").await, ["T", "E:22012", "Z:E"]);
+        assert_eq!(q(&mut c, sql).await, ["E:25P02", "Z:E"], "{sql}");
+        assert_eq!(ext_bare(&mut c, sql).await, ["E:25P02", "Z:E"], "{sql}");
+        assert_eq!(q(&mut c, "ROLLBACK").await, ["C:ROLLBACK", "Z:I"]);
+    }
+    // Nothing set inside the failed block took effect.
+    assert_eq!(
+        q(&mut c, "SHOW application_name").await,
+        ["T", "D:", "C:SHOW", "Z:I"]
+    );
+}
