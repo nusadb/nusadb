@@ -1438,14 +1438,18 @@ this release wrote opens with the release before it as long as no index name rep
 schemas. The first time an index takes a name another schema's index holds (`CREATE INDEX ix ON
 app.t` beside `public.ix`, or two tables of one name in two schemas each given an index of the
 default name), the database's data format goes from 2 to 4 (from 3 to 5 when it is encrypted),
-before the index is made. An earlier release reads one list of index names and would reach a table
+before the index is made. An index on a temporary table does not count, in either order: temporary
+tables and their indexes are never written to the log, the checkpoint image, a backup or a standby,
+so no other release ever reads them. An earlier release reads one list of index names and would reach a table
 through the other schema's index, so it refuses a database in format 4 or 5 by its number, with
 nothing changed. The format stays raised after the indexes are dropped. To keep the option of going
 back, back up the data directory first, or keep index names apart across schemas; this query, run
-as `nusadb-root` in each database, lists names that repeat:
+as `nusadb-root` in each database, lists names that repeat among the indexes that count:
 
 ```sql
-SELECT name, count(*) FROM nusadb_indexes GROUP BY name HAVING count(*) > 1;
+SELECT name, count(*) FROM nusadb_indexes
+WHERE schema NOT LIKE 'nusadb_temp_%'
+GROUP BY name HAVING count(*) > 1;
 ```
 
 **Vector indexes outside the default schema.** Earlier releases recorded a `USING hnsw` index by the

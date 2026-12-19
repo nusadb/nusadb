@@ -368,3 +368,59 @@ async fn a_name_repeated_across_schemas_raises_the_data_format_first() {
     drop(c);
     close(engine).await;
 }
+
+/// An index on a temporary table never reaches the log, the checkpoint image, a backup or a
+/// standby, so its name repeating a permanent index's name does not raise the data format, in
+/// either order, and the directory keeps opening with older releases.
+#[tokio::test]
+async fn an_index_on_a_temporary_table_keeps_the_data_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let engine = engine_at(&wal);
+    let mut c = open(&engine, ROOT).await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX ix ON t (v)",
+        "CREATE TEMP TABLE tt (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX ix ON tt (v)",
+        "CREATE INDEX iy ON tt (v)",
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX iy ON u (v)",
+        "INSERT INTO tt VALUES (1, 7)",
+        "INSERT INTO t VALUES (1, 7)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    assert_eq!(format_of(&wal), nusadb_btree::format::PLAIN_FORMAT_VERSION);
+    assert_eq!(
+        rows(&mut c, "SELECT count(*) FROM tt WHERE v = 7").await,
+        ["1"]
+    );
+    drop(c);
+    close(engine).await;
+    let engine = engine_at(&wal);
+    assert_eq!(format_of(&wal), nusadb_btree::format::PLAIN_FORMAT_VERSION);
+    let mut c = open(&engine, ROOT).await;
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT name FROM nusadb_indexes WHERE name IN ('ix', 'iy') ORDER BY 1"
+        )
+        .await,
+        ["ix", "iy"]
+    );
+    // Two permanent indexes of one name still raise it.
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX ix ON app.t (v)",
+    ] {
+        ok(&mut c, sql).await;
+    }
+    assert_eq!(
+        format_of(&wal),
+        nusadb_btree::format::PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+    );
+    drop(c);
+    close(engine).await;
+}

@@ -2119,20 +2119,28 @@ impl BtreeEngine {
         }
     }
 
-    /// Before an index takes the name `key` holds in its schema: when another schema's index holds
-    /// the same name, raise the database's data format so that a release keeping one index per
-    /// name refuses the directory instead of reading a table through the other schema's index.
-    /// The format file (and the archive's) is written and synced first, so no such pair is ever
-    /// on disk under the old number.
+    /// Before an index on `table` takes the name `key` holds in its schema: when another schema's
+    /// index holds the same name, raise the database's data format so that a release keeping one
+    /// index per name refuses the directory instead of reading a table through the other schema's
+    /// index. The format file (and the archive's) is written and synced first, so no such pair is
+    /// ever on disk under the old number.
+    ///
+    /// Indexes of temporary tables do not count: they never reach the log, the checkpoint image, a
+    /// backup or a standby, so no other release can ever read them.
     ///
     /// # Errors
     /// The format file cannot be written.
-    fn allow_repeated_index_name(&self, cat: &Catalog, key: &(String, String)) -> Result<()> {
+    fn allow_repeated_index_name(
+        &self,
+        cat: &Catalog,
+        table: u64,
+        key: &(String, String),
+    ) -> Result<()> {
         if self.schema_index_names.load(Ordering::Acquire)
-            || !cat
-                .idx_by_name
-                .keys()
-                .any(|(schema, name)| *name == key.1 && *schema != key.0)
+            || !cat.table_is_durable(table)
+            || !cat.idx_by_name.iter().any(|((schema, name), id)| {
+                *name == key.1 && *schema != key.0 && cat.index_is_durable(*id)
+            })
         {
             return Ok(());
         }
@@ -2151,8 +2159,9 @@ impl BtreeEngine {
             let cat = self.catalog.read().map_err(|_| poisoned())?;
             let mut seen: HashMap<&str, &str> = HashMap::new();
             cat.idx_by_name
-                .keys()
-                .any(|(schema, name)| seen.insert(name, schema).is_some_and(|s| s != schema))
+                .iter()
+                .filter(|(_, id)| cat.index_is_durable(**id))
+                .any(|((schema, name), _)| seen.insert(name, schema).is_some_and(|s| s != schema))
         };
         if repeated {
             self.raise_schema_index_names()?;
@@ -10168,7 +10177,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // An index built while another transaction has unfinished writes on the table would miss
         // them: the build only sees committed rows, and those writes were not indexed into it.
         self.lock_for_ddl(&cat, txn, def.table.0)?;
-        self.allow_repeated_index_name(&cat, &key)?;
+        self.allow_repeated_index_name(&cat, def.table.0, &key)?;
         let id = cat.next_index_id;
         cat.next_index_id += 1;
         cat.idx_by_name.insert(key, id);
