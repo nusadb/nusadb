@@ -7878,6 +7878,19 @@ fn show_columns_table(opts: &sql::ShowStatementOptions) -> Result<sql::ObjectNam
 fn convert_show_variable(variable: &[sql::Ident]) -> Result<ast::Statement, Error> {
     // An application's own parameter arrives as its two parts, so join them back into the name it
     // was set under — `SHOW myapp.tenant` has to read what `SET myapp.tenant` wrote.
+    let words: Vec<String> = variable.iter().map(fold_ident).collect();
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["transaction", "isolation", "level"] => {
+            return Ok(ast::Statement::Show("transaction_isolation".to_owned()));
+        },
+        ["time", "zone"] => return Ok(ast::Statement::Show("timezone".to_owned())),
+        _ => {},
+    }
     match variable {
         [name] => Ok(ast::Statement::Show(fold_ident(name))),
         [class, setting] => Ok(ast::Statement::Show(format!(

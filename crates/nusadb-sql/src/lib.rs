@@ -94,9 +94,9 @@ pub use executor::{
     session_temp_schema_name, set_maintenance_work_mem, set_max_value_bytes, set_memory_shares,
     set_spill_config, set_spill_encryption, set_spill_limit, set_stages_share, set_work_mem,
     settle_incremental_views, settle_materialized_views, settle_unowned_sequences,
-    show_session_variable, spilled_bytes, stamp_transaction_start, statement_tz_offset_secs,
-    sync_routine_dependencies, view_filed_in, view_has_instead_of_trigger, wall_clock_micros,
-    work_mem,
+    show_all_session_variables, show_session_variable, spilled_bytes, stamp_transaction_start,
+    statement_tz_offset_secs, sync_routine_dependencies, view_filed_in,
+    view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 pub use executor::{ColumnOrigin, plan_column_origins};
 

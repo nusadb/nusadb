@@ -5083,6 +5083,64 @@ fn set_show_reset_session_variable_round_trip() {
     );
 }
 
+/// `SHOW ALL` lists every built-in parameter with its value, and the application parameters the
+/// session has set; `application_name` is set and read back; the multi-word forms name the
+/// parameter they stand for.
+#[test]
+fn show_all_lists_every_parameter_and_client_parameters_read_back() {
+    let engine = BtreeEngine::new();
+    let mut session = Session::new(&engine);
+    for sql in [
+        "SET application_name = 'billing'",
+        "SET myapp.tenant = '7'",
+        "SET statement_timeout = '5s'",
+    ] {
+        session.execute(build_plan(&engine, sql)).unwrap();
+    }
+    let text = |v: &Value| match v {
+        Value::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    let all: Vec<(String, String)> =
+        rows(session.execute(build_plan(&engine, "SHOW ALL")).unwrap())
+            .iter()
+            .map(|r| (text(&r[0]), text(&r[1])))
+            .collect();
+    let get = |name: &str| {
+        all.iter()
+            .find(|(n, _)| n == name)
+            .map_or_else(|| panic!("{name} missing from {all:?}"), |(_, v)| v.clone())
+    };
+    assert_eq!(get("application_name"), "billing");
+    assert_eq!(get("myapp.tenant"), "7");
+    assert_eq!(get("statement_timeout"), "5s");
+    assert_eq!(get("TimeZone"), "UTC");
+    assert_eq!(get("transaction_isolation"), "read committed");
+    assert_eq!(get("server_version_num"), "100");
+    assert!(all.len() >= 20, "{all:?}");
+    for (sql, want) in [
+        ("SHOW application_name", "billing"),
+        ("SHOW TRANSACTION ISOLATION LEVEL", "read committed"),
+        ("SHOW TIME ZONE", "UTC"),
+        ("SHOW server_version_num", "100"),
+        ("SHOW hnsw_ef_search", "64"),
+    ] {
+        assert_eq!(
+            rows(session.execute(build_plan(&engine, sql)).unwrap()),
+            vec![vec![Value::Text(want.to_owned())]],
+            "{sql}"
+        );
+    }
+    let err = session
+        .execute(build_plan(&engine, "SET server_version_num = 1"))
+        .unwrap_err();
+    assert_eq!(err.code(), "55P02");
+    for sql in ["SHOW lock_timeout", "SHOW nosuch"] {
+        let err = session.execute(build_plan(&engine, sql)).unwrap_err();
+        assert_eq!(err.code(), "42704", "{sql}");
+    }
+}
+
 #[test]
 fn show_reports_builtin_defaults_for_well_known_gucs() {
     // A well-known read-only/session GUC that was never SET reports an honest built-in default

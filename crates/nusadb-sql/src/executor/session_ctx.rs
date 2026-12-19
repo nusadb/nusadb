@@ -363,6 +363,84 @@ pub(super) fn setting(name: &str) -> Option<String> {
         .or_else(|| builtin_guc_static_default(name).map(ToOwned::to_owned))
 }
 
+/// The server version as one number: major times 10000, plus minor times 100, plus patch, so
+/// `0.1.0` is `100`. A pre-release suffix (`-beta.25`) is left out.
+static SERVER_VERSION_NUM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let core = crate::VERSION.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    let (major, minor, patch) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    (major * 10_000 + minor * 100 + patch).to_string()
+});
+
+/// Every built-in parameter `SHOW ALL` lists: the name it is shown under, and what it does.
+pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
+    (
+        "application_name",
+        "The name the application gives itself; stored and shown, not read by the engine.",
+    ),
+    (
+        "client_encoding",
+        "The client's character set; always UTF8.",
+    ),
+    (
+        "client_min_messages",
+        "The least severe message sent to the client.",
+    ),
+    ("DateStyle", "The date output style; always ISO, MDY."),
+    (
+        "default_transaction_isolation",
+        "The isolation level of each new transaction.",
+    ),
+    (
+        "default_transaction_read_only",
+        "Whether each new transaction is read-only.",
+    ),
+    (
+        "hnsw_ef_search",
+        "The candidate list size of a vector index search.",
+    ),
+    (
+        "integer_datetimes",
+        "Whether date and time values are kept as integers.",
+    ),
+    (
+        "max_autocommit_retries",
+        "How many times a statement outside a transaction is run again after a write conflict.",
+    ),
+    (
+        "search_path",
+        "The schemas searched, in order, for a name given without one.",
+    ),
+    ("server_encoding", "The database character set."),
+    ("server_version", "The server version."),
+    ("server_version_num", "The server version as a number."),
+    (
+        "standard_conforming_strings",
+        "Whether a backslash in an ordinary string literal is kept as written.",
+    ),
+    (
+        "statement_timeout",
+        "The longest a statement may run, in milliseconds; 0 for no limit.",
+    ),
+    ("TimeZone", "The session time zone."),
+    (
+        "transaction_isolation",
+        "The isolation level of the current transaction.",
+    ),
+    (
+        "transaction_read_only",
+        "Whether the current transaction is read-only.",
+    ),
+    (
+        "work_mem",
+        "The memory a sort, aggregate or join stage may use before it spills to disk.",
+    ),
+];
+
 /// Built-in default for a well-known read-only/session GUC whose value is a fixed constant (so it can
 /// be shared by both `SHOW name` and `current_setting(name)` without a session handle). `server_version`
 /// reports NusaDB's own version — the wire protocol is the Nusa protocol, so the honest engine version
@@ -371,6 +449,10 @@ pub(super) fn setting(name: &str) -> Option<String> {
 pub(super) fn builtin_guc_static_default(name: &str) -> Option<&'static str> {
     Some(match name {
         "server_version" => crate::VERSION,
+        "server_version_num" => SERVER_VERSION_NUM.as_str(),
+        "application_name" => "",
+        // The floor of a vector index search's candidate list, which a query widens to its `LIMIT`.
+        "hnsw_ef_search" => "64",
         "server_encoding" | "client_encoding" => "UTF8",
         "standard_conforming_strings" | "integer_datetimes" => "on",
         "datestyle" => "ISO, MDY",
@@ -450,7 +532,7 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
     let folded = name.to_ascii_lowercase();
     if matches!(
         folded.as_str(),
-        "server_version" | "server_encoding" | "integer_datetimes"
+        "server_version" | "server_version_num" | "server_encoding" | "integer_datetimes"
     ) {
         return Err(Error::Coded {
             message: format!("parameter \"{name}\" cannot be changed"),
@@ -467,6 +549,7 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
                 | "hnsw_ef_search"
                 | crate::retry::MAX_AUTOCOMMIT_RETRIES
                 // Reported parameters a session may still set.
+                | "application_name"
                 | "client_encoding"
                 | "client_min_messages"
                 | "standard_conforming_strings"

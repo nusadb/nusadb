@@ -4427,7 +4427,8 @@ RESET ALL;
 | `timezone` (also `SET TIME ZONE`) | the session time zone: `UTC`, `GMT`, or a fixed offset; see [Dates, times and intervals](#dates-times-and-intervals) |
 | `client_min_messages` | client message threshold (`debug5`..`error`); the engine sends no sub-error messages, so any level is honoured |
 | `client_encoding`, `datestyle`, `standard_conforming_strings` | accepted and echoed back; the engine is UTF-8, ISO dates |
-| `server_version`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`) |
+| `application_name` | the name a client gives itself; stored and shown, the engine does not read it (empty until set) |
+| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`) |
 | `<class>.<name>` | application-defined; any dotted name |
 
 `search_path` is `"$user", public` until a session sets it. `"$user"` names the schema named after
@@ -4441,6 +4442,12 @@ written (`"$user", public`).
 The server keeps some per-connection state in settings whose names start with a NUL character.
 They are not parameters: `SET` refuses such a name (`55P02`), `SHOW` reports it as unknown
 (`42704`), and `current_setting` returns `NULL` for it.
+
+`SHOW ALL` lists every parameter in the table above with its current value and a description,
+as `name`, `setting` and `description`, followed in name order by the application parameters the
+session has set. `SHOW TRANSACTION ISOLATION LEVEL` is `SHOW transaction_isolation`, and
+`SHOW TIME ZONE` is `SHOW timezone`. `hnsw_ef_search` reads `64` until set: the least candidate
+list a vector index search keeps, which a query widens to its `LIMIT`.
 
 An unrecognised parameter name is an error (`42704`) rather than a silent no-op, in `SET`, `RESET`
 and `SHOW` alike, and a bad value for a known parameter is `22023`. `SHOW` of an application's own

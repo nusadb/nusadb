@@ -6321,6 +6321,9 @@ fn show_result(
             sqlstate: "42704", // undefined_object
         });
     }
+    if name == "all" {
+        return Ok(nusadb_sql::show_all_session_variables(snapshot));
+    }
     let set = snapshot.contains_key(name) && !nusadb_sql::is_reserved_setting(name);
     nusadb_sql::check_showable_parameter(name, set)?;
     Ok(show_session_variable(name, snapshot))

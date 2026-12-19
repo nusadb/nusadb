@@ -960,6 +960,64 @@ pub fn execute_in_txn_as_with_settings(
     execute_in_txn(plan, engine, txn)
 }
 
+/// Render `SHOW ALL`: one row of `(name, setting, description)` for each built-in parameter, then
+/// for each application parameter the session has set, in name order, each read as `value` reads
+/// it.
+fn show_all_rows<'a>(
+    value: impl Fn(&str) -> String,
+    set: impl Iterator<Item = &'a String>,
+) -> ExecutionResult {
+    let mut rows: Vec<(String, String, String)> = session_ctx::BUILT_IN_PARAMETERS
+        .iter()
+        .map(|(name, description)| {
+            let setting = value(&name.to_ascii_lowercase());
+            ((*name).to_owned(), setting, (*description).to_owned())
+        })
+        .collect();
+    for name in set.filter(|n| n.contains('.') && !crate::is_reserved_setting(n)) {
+        rows.push((name.clone(), value(name), String::new()));
+    }
+    rows.sort_by_key(|(name, ..)| name.to_ascii_lowercase());
+    ExecutionResult::Rows {
+        columns: vec![
+            "name".to_owned(),
+            "setting".to_owned(),
+            "description".to_owned(),
+        ],
+        rows: rows
+            .into_iter()
+            .map(|(n, s, d)| {
+                vec![
+                    ast::Value::Text(n),
+                    ast::Value::Text(s),
+                    ast::Value::Text(d),
+                ]
+            })
+            .collect(),
+        command: RowsCommand::Select,
+    }
+}
+
+/// Render `SHOW ALL` against an explicit per-connection `SET` store, as
+/// [`show_session_variable`] renders one parameter.
+#[must_use]
+#[allow(
+    clippy::implicit_hasher,
+    reason = "the wire server's per-connection GUC store is a default-hasher HashMap"
+)]
+pub fn show_all_session_variables(settings: &HashMap<String, String>) -> ExecutionResult {
+    show_all_rows(
+        |name| match show_session_variable(name, settings) {
+            ExecutionResult::Rows { mut rows, .. } => match rows.pop().and_then(|mut r| r.pop()) {
+                Some(ast::Value::Text(v)) => v,
+                _ => String::new(),
+            },
+            _ => String::new(),
+        },
+        settings.keys(),
+    )
+}
+
 /// Render `SHOW name` against an explicit per-connection `SET` store (session-state-over-wire).
 ///
 /// An explicit `SET` wins, else a well-known read-only/session GUC reports its honest built-in default
@@ -2299,6 +2357,18 @@ impl<'engine> Session<'engine> {
             },
             PhysicalPlan::SetVariable { name, value, local } => {
                 self.set_variable(name, value, local)
+            },
+            PhysicalPlan::ShowVariable(name) if name == "all" => {
+                let value = |name: &str| match self.show_variable(name) {
+                    ExecutionResult::Rows { mut rows, .. } => {
+                        match rows.pop().and_then(|mut r| r.pop()) {
+                            Some(ast::Value::Text(v)) => v,
+                            _ => String::new(),
+                        }
+                    },
+                    _ => String::new(),
+                };
+                Ok(show_all_rows(value, self.variables.keys()))
             },
             PhysicalPlan::ShowVariable(name) => {
                 let set = self.variables.contains_key(&name) && !crate::is_reserved_setting(&name);
