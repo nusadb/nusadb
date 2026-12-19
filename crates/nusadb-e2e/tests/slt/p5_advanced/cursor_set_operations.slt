@@ -69,3 +69,30 @@ DECLARE l CURSOR FOR SELECT n FROM cs UNION SELECT 1 FOR UPDATE
 
 statement ok
 ROLLBACK
+
+# A cursor over a WITH that changes data is refused before anything runs, so it changes nothing.
+statement ok
+BEGIN
+
+statement error must not contain data-modifying statements in WITH
+DECLARE c1 CURSOR FOR WITH q AS (DELETE FROM cs RETURNING n) SELECT n FROM q
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error must not contain data-modifying statements in WITH
+DECLARE c3 CURSOR FOR WITH q AS (DELETE FROM cs WHERE n = 1 RETURNING n) SELECT n FROM q UNION ALL SELECT 99
+
+statement ok
+ROLLBACK
+
+statement error must not contain data-modifying statements in WITH
+DECLARE c2 CURSOR WITH HOLD FOR WITH q AS (INSERT INTO cs VALUES (10) RETURNING n) SELECT n FROM q
+
+query I
+SELECT count(*) FROM cs
+----
+3

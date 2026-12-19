@@ -6289,12 +6289,25 @@ fn convert_declare_cursor(stmts: Vec<sql::Declare>) -> Result<ast::Statement, Er
         ast::Statement::SetOperation(set_op) => dml::select_all_from(set_op),
         _ => return unsupported("a cursor over a query that is not a SELECT"),
     };
+    // A cursor reads rows; a `WITH` that changes data would run its change when the cursor is
+    // declared, whether or not it is ever fetched.
+    if modifies_data(&query.with)
+        || matches!(&query.from, Some(from) if from.base.set_op.as_ref().is_some_and(|op| modifies_data(&op.with)))
+    {
+        return unsupported("DECLARE CURSOR must not contain data-modifying statements in WITH");
+    }
     Ok(ast::Statement::DeclareCursor(ast::DeclareCursor {
         name: fold_ident(cursor_name),
         scroll: declare.scroll == Some(true),
         hold: declare.hold == Some(true),
         query: Box::new(query),
     }))
+}
+
+/// Whether one of `with`'s common table expressions changes data (`INSERT`, `UPDATE`, `DELETE`).
+fn modifies_data(with: &[ast::Cte]) -> bool {
+    with.iter()
+        .any(|cte| matches!(cte.body, ast::CteBody::Modifying(_)))
 }
 
 /// Convert a `FETCH <direction> [FROM | IN] name` into [`ast::Statement::FetchCursor`]. The
