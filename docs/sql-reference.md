@@ -4770,6 +4770,8 @@ message rather than half-implemented:
   ... CONCURRENTLY` or `... WITH NO DATA`;
 - a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
   parameter (`LIMIT 1 + 1`, `LIMIT (SELECT 2)`);
+- a cursor over a `WITH` query that changes data
+  (`DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`);
 - a column named with its schema outside `public` (`app.t.x`; write `t.x`, or the table's alias);
 - a foreign key that references columns covered only by a unique index (`CREATE UNIQUE INDEX`)
   rather than by a `PRIMARY KEY` or `UNIQUE` constraint (`42601`; declare the columns `UNIQUE`, or
