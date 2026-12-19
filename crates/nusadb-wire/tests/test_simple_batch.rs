@@ -717,3 +717,177 @@ async fn a_failed_block_refuses_the_statements_the_server_answers_itself() {
         ["T", "D:", "C:SHOW", "Z:I"]
     );
 }
+
+/// The value of `SHOW name`, which the session answers with one row.
+async fn show(conn: &mut Conn, name: &str) -> String {
+    let out = q(conn, &format!("SHOW {name}")).await;
+    out.iter()
+        .find_map(|m| m.strip_prefix("D:").map(str::to_owned))
+        .unwrap_or_else(|| panic!("SHOW {name}: {out:?}"))
+}
+
+#[tokio::test]
+async fn and_chain_begins_a_new_transaction_with_the_same_characteristics() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    let count = |rows: &str| ["T".to_owned(), format!("D:{rows}"), "C:SELECT 1".to_owned()];
+    // The chained transaction is a block: its work is kept or dropped with it.
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO t VALUES (1)").await;
+    assert_eq!(q(&mut c, "COMMIT AND CHAIN").await, ["C:COMMIT", "Z:T"]);
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (2)").await,
+        ["C:INSERT 1", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "ROLLBACK AND CHAIN").await, ["C:ROLLBACK", "Z:T"]);
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (3)").await,
+        ["C:INSERT 1", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "COMMIT AND NO CHAIN").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await[..3],
+        count("1,3")
+    );
+    // It keeps the isolation level and access mode of the transaction that ended, also those
+    // SET TRANSACTION gave it, and not the session defaults changed meanwhile.
+    q(&mut c, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY").await;
+    q(
+        &mut c,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+    )
+    .await;
+    assert_eq!(q(&mut c, "COMMIT AND CHAIN").await, ["C:COMMIT", "Z:T"]);
+    assert_eq!(show(&mut c, "transaction_isolation").await, "serializable");
+    assert_eq!(show(&mut c, "transaction_read_only").await, "on");
+    assert_eq!(
+        q(&mut c, "INSERT INTO t VALUES (4)").await,
+        ["E:25006", "Z:E"]
+    );
+    // A failed block chains too, after its rollback.
+    assert_eq!(q(&mut c, "COMMIT AND CHAIN").await, ["C:ROLLBACK", "Z:T"]);
+    assert_eq!(show(&mut c, "transaction_isolation").await, "serializable");
+    assert_eq!(show(&mut c, "transaction_read_only").await, "on");
+    assert_eq!(q(&mut c, "ROLLBACK").await, ["C:ROLLBACK", "Z:I"]);
+    assert_eq!(
+        show(&mut c, "transaction_isolation").await,
+        "repeatable read"
+    );
+    q(
+        &mut c,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    )
+    .await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").await;
+    q(&mut c, "SET TRANSACTION READ ONLY").await;
+    assert_eq!(
+        ext_bare(&mut c, "ROLLBACK AND CHAIN").await,
+        ["C:ROLLBACK", "Z:T"]
+    );
+    assert_eq!(
+        show(&mut c, "transaction_isolation").await,
+        "repeatable read"
+    );
+    assert_eq!(show(&mut c, "transaction_read_only").await, "on");
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(show(&mut c, "transaction_read_only").await, "off");
+    // The old transaction's savepoints, SET LOCAL values and cursors without HOLD end with it.
+    q(&mut c, "SET application_name = 'outer'").await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "SAVEPOINT a").await;
+    q(&mut c, "SET LOCAL application_name = 'inner'").await;
+    q(&mut c, "DECLARE c1 CURSOR FOR SELECT k FROM t ORDER BY k").await;
+    q(
+        &mut c,
+        "DECLARE c2 CURSOR WITH HOLD FOR SELECT k FROM t ORDER BY k",
+    )
+    .await;
+    assert_eq!(q(&mut c, "COMMIT AND CHAIN").await, ["C:COMMIT", "Z:T"]);
+    assert_eq!(show(&mut c, "application_name").await, "outer");
+    assert_eq!(q(&mut c, "FETCH c1").await, ["E:34000", "Z:E"]);
+    assert_eq!(q(&mut c, "ROLLBACK AND CHAIN").await, ["C:ROLLBACK", "Z:T"]);
+    assert_eq!(q(&mut c, "FETCH c2").await[..2], ["T", "D:1"]);
+    assert_eq!(
+        q(&mut c, "ROLLBACK TO SAVEPOINT a").await,
+        ["E:3B001", "Z:E"]
+    );
+    assert_eq!(q(&mut c, "ROLLBACK").await, ["C:ROLLBACK", "Z:I"]);
+    q(&mut c, "CLOSE c2").await;
+}
+
+#[tokio::test]
+async fn and_chain_outside_a_transaction_block_is_refused() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    for sql in ["COMMIT AND CHAIN", "ROLLBACK AND CHAIN", "END AND CHAIN"] {
+        assert_eq!(q(&mut c, sql).await, ["E:25P01", "Z:I"], "{sql}");
+        assert_eq!(ext_bare(&mut c, sql).await, ["E:25P01", "Z:I"], "{sql}");
+    }
+    assert_eq!(q(&mut c, "COMMIT AND NO CHAIN").await, ["C:COMMIT", "Z:I"]);
+    // The implicit transaction of a query of several statements, or of a pipeline, is not a
+    // transaction block: the refusal ends it and nothing of it is kept.
+    for sql in [
+        "INSERT INTO t VALUES (1); COMMIT AND CHAIN; INSERT INTO t VALUES (2)",
+        "INSERT INTO t VALUES (1); ROLLBACK AND CHAIN; INSERT INTO t VALUES (2)",
+    ] {
+        assert_eq!(
+            q(&mut c, sql).await,
+            ["C:INSERT 1", "E:25P01", "Z:I"],
+            "{sql}"
+        );
+    }
+    for sql in [
+        "INSERT INTO t VALUES (1)",
+        "COMMIT AND CHAIN",
+        "INSERT INTO t VALUES (2)",
+    ] {
+        for msg in [
+            FrontendMessage::Parse {
+                name: String::new(),
+                sql: sql.to_owned(),
+                param_types: vec![],
+            },
+            FrontendMessage::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                params: vec![],
+                result_formats: vec![],
+            },
+            FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            },
+        ] {
+            send(&mut c, msg).await;
+        }
+    }
+    send(&mut c, FrontendMessage::Sync).await;
+    let out: Vec<String> = until_ready(&mut c)
+        .await
+        .into_iter()
+        .filter(|m| m != "ParseComplete" && m != "BindComplete")
+        .collect();
+    assert_eq!(out, ["C:INSERT 1", "E:25P01", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:0", "C:SELECT 1", "Z:I"]
+    );
+    // Inside a block a query of several statements chains, and its later statements run in the
+    // new transaction.
+    assert_eq!(
+        q(
+            &mut c,
+            "BEGIN; INSERT INTO t VALUES (5); COMMIT AND CHAIN; INSERT INTO t VALUES (6)"
+        )
+        .await,
+        ["C:BEGIN", "C:INSERT 1", "C:COMMIT", "C:INSERT 1", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "ROLLBACK").await, ["C:ROLLBACK", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT count(*) FROM t").await,
+        ["T", "D:1", "C:SELECT 1", "Z:I"]
+    );
+}

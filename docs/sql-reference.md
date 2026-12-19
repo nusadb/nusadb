@@ -3034,6 +3034,8 @@ RELEASE SAVEPOINT s1;
 SET CONSTRAINTS ALL DEFERRED;                      -- see Deferrable constraints
 COMMIT;                                            -- or END
 ROLLBACK;
+COMMIT AND CHAIN;                                  -- end it and begin the next one at once
+ROLLBACK AND CHAIN;
 
 SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE;   -- session default
 
@@ -3050,6 +3052,12 @@ The default isolation level is `READ COMMITTED`. A statement outside `BEGIN` run
 transaction. `SET TRANSACTION` configures the open transaction: an isolation level, and a switch
 back to `READ WRITE`, must come before its first statement (`25001` after it), while `READ ONLY`
 can be set at any point; outside a transaction it is refused (`25P01`).
+`COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` (also `END AND CHAIN`) end the transaction and begin a
+new transaction block at once, with the isolation level and access mode of the one that ended,
+including those `SET TRANSACTION` gave it. Its savepoints, `SET LOCAL` values and cursors without
+`WITH HOLD` end with it, and a `COMMIT` that fails begins nothing. `AND NO CHAIN` is the plain form.
+Outside a transaction block, and in the implicit transaction of a query of several statements or
+of a pipeline, `AND CHAIN` is refused with `25P01`.
 `SET SESSION CHARACTERISTICS AS TRANSACTION` sets the default for transactions begun later. A
 read-only transaction refuses every write with `25006`, including the writes of the functions,
 procedures and triggers it runs; what it allows is listed in
@@ -4514,7 +4522,7 @@ on the message text.
 | `23514` | check violation | also a row that fits no partition, or the wrong partition |
 | `25001` | active transaction | `SET TRANSACTION` after the first query |
 | `25006` | read-only transaction | a write in a `READ ONLY` transaction |
-| `25P01` | no active transaction | `SAVEPOINT`, or `DECLARE` without `WITH HOLD`, outside `BEGIN` |
+| `25P01` | no active transaction | `SAVEPOINT`, `DECLARE` without `WITH HOLD`, or `COMMIT AND CHAIN`, outside `BEGIN` |
 | `25P02` | transaction aborted | `ROLLBACK`, then start again |
 | `26000` | unknown prepared statement | `PREPARE` it again |
 | `2BP01` | dependent objects exist | drop them, or use `CASCADE` |

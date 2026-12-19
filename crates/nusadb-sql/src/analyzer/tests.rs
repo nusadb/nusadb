@@ -986,11 +986,23 @@ fn plain_begin_still_executes() {
     ));
     assert!(matches!(
         plan("COMMIT", &catalog()),
-        Ok(LogicalPlan::Commit)
+        Ok(LogicalPlan::Commit { chain: false })
     ));
     assert!(matches!(
         plan("ROLLBACK", &catalog()),
-        Ok(LogicalPlan::Rollback),
+        Ok(LogicalPlan::Rollback { chain: false }),
+    ));
+    assert!(matches!(
+        plan("COMMIT AND CHAIN", &catalog()),
+        Ok(LogicalPlan::Commit { chain: true })
+    ));
+    assert!(matches!(
+        plan("ROLLBACK AND CHAIN", &catalog()),
+        Ok(LogicalPlan::Rollback { chain: true }),
+    ));
+    assert!(matches!(
+        plan("COMMIT AND NO CHAIN", &catalog()),
+        Ok(LogicalPlan::Commit { chain: false })
     ));
 }
 

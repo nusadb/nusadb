@@ -863,9 +863,15 @@ pub enum LogicalPlan {
     /// isolation / access-mode characteristics.
     BeginTransaction(TxnCharacteristics),
     /// `COMMIT` — commit the explicit transaction.
-    Commit,
+    Commit {
+        /// `AND CHAIN`: begin a new transaction with the same characteristics.
+        chain: bool,
+    },
     /// `ROLLBACK` — abort the explicit transaction.
-    Rollback,
+    Rollback {
+        /// `AND CHAIN`: begin a new transaction with the same characteristics.
+        chain: bool,
+    },
     /// `PREPARE TRANSACTION 'gid'`: prepare the explicit transaction for a two-phase commit.
     PrepareTransaction(String),
     /// `COMMIT PREPARED 'gid'`: commit a prepared transaction.
@@ -3665,9 +3671,15 @@ pub enum PhysicalPlan {
     /// `BEGIN` — open an explicit transaction with the requested characteristics.
     BeginTransaction(TxnCharacteristics),
     /// `COMMIT` — commit the explicit transaction.
-    Commit,
+    Commit {
+        /// `AND CHAIN`: begin a new transaction with the same characteristics.
+        chain: bool,
+    },
     /// `ROLLBACK` — abort the explicit transaction.
-    Rollback,
+    Rollback {
+        /// `AND CHAIN`: begin a new transaction with the same characteristics.
+        chain: bool,
+    },
     /// `PREPARE TRANSACTION 'gid'`: prepare the explicit transaction for a two-phase commit.
     PrepareTransaction(String),
     /// `COMMIT PREPARED 'gid'`: commit a prepared transaction.

@@ -543,8 +543,8 @@ pub enum StreamOutcome {
 pub fn execute(plan: PhysicalPlan, engine: &dyn StorageEngine) -> Result<ExecutionResult, Error> {
     match plan {
         PhysicalPlan::BeginTransaction(_)
-        | PhysicalPlan::Commit
-        | PhysicalPlan::Rollback
+        | PhysicalPlan::Commit { .. }
+        | PhysicalPlan::Rollback { .. }
         | PhysicalPlan::PrepareTransaction(_)
         | PhysicalPlan::CommitPrepared(_)
         | PhysicalPlan::RollbackPrepared(_)
@@ -903,8 +903,8 @@ pub fn execute_in_txn(
     // `execute_in_txn` is never re-entered per-operator, so it fires once.
     run_statement_atomically(engine, txn, || match plan {
         PhysicalPlan::BeginTransaction(_)
-        | PhysicalPlan::Commit
-        | PhysicalPlan::Rollback
+        | PhysicalPlan::Commit { .. }
+        | PhysicalPlan::Rollback { .. }
         | PhysicalPlan::PrepareTransaction(_)
         | PhysicalPlan::CommitPrepared(_)
         | PhysicalPlan::RollbackPrepared(_)
@@ -2336,8 +2336,8 @@ impl<'engine> Session<'engine> {
         }
         match plan {
             PhysicalPlan::BeginTransaction(c) => self.begin(c),
-            PhysicalPlan::Commit => self.commit(),
-            PhysicalPlan::Rollback => self.rollback(),
+            PhysicalPlan::Commit { chain } => self.commit(chain),
+            PhysicalPlan::Rollback { chain } => self.rollback(chain),
             PhysicalPlan::PrepareTransaction(gid) => self.prepare_transaction(&gid),
             PhysicalPlan::CommitPrepared(gid) => self.finish_prepared(&gid, true),
             PhysicalPlan::RollbackPrepared(gid) => self.finish_prepared(&gid, false),
@@ -3101,10 +3101,27 @@ impl<'engine> Session<'engine> {
         ExecutionResult::TransactionCharacteristicsSet
     }
 
-    fn commit(&mut self) -> Result<ExecutionResult, Error> {
-        let txn = self.current_txn.take().ok_or_else(|| {
-            Error::NoActiveTransaction("COMMIT without an active transaction".to_owned())
+    /// The characteristics `AND CHAIN` gives the next transaction: those of `txn`, the one ending.
+    fn chained_characteristics(&self, txn: TxnId) -> TxnCharacteristics {
+        TxnCharacteristics {
+            isolation: Some(
+                self.engine
+                    .txn_isolation(txn)
+                    .unwrap_or(self.default_isolation),
+            ),
+            read_only: Some(self.txn_read_only),
+        }
+    }
+
+    /// `COMMIT`, and with `chain` (`COMMIT AND CHAIN`) a new transaction begun at once with the
+    /// isolation level and access mode of the one committed. A commit that fails chains nothing.
+    fn commit(&mut self, chain: bool) -> Result<ExecutionResult, Error> {
+        let txn = self.current_txn.ok_or_else(|| {
+            let what = if chain { "COMMIT AND CHAIN" } else { "COMMIT" };
+            Error::NoActiveTransaction(format!("{what} without an active transaction"))
         })?;
+        let next = chain.then(|| self.chained_characteristics(txn));
+        self.current_txn = None;
         // A failed COMMIT (e.g. a failed group fsync) must NOT leak the transaction: roll it back so
         // the engine releases it and its locks and purge is not blocked forever
         // `current_txn` is already cleared, so the session returns to
@@ -3119,19 +3136,34 @@ impl<'engine> Session<'engine> {
         self.txn_read_only = false;
         self.end_txn_gucs(true);
         self.cursors.end_transaction(true);
+        if let Some(next) = next {
+            self.begin(next)?;
+        }
         Ok(ExecutionResult::TransactionCommitted)
     }
 
-    fn rollback(&mut self) -> Result<ExecutionResult, Error> {
-        let txn = self.current_txn.take().ok_or_else(|| {
-            Error::NoActiveTransaction("ROLLBACK without an active transaction".to_owned())
+    /// `ROLLBACK`, and with `chain` (`ROLLBACK AND CHAIN`) a new transaction begun at once with the
+    /// isolation level and access mode of the one rolled back.
+    fn rollback(&mut self, chain: bool) -> Result<ExecutionResult, Error> {
+        let txn = self.current_txn.ok_or_else(|| {
+            let what = if chain {
+                "ROLLBACK AND CHAIN"
+            } else {
+                "ROLLBACK"
+            };
+            Error::NoActiveTransaction(format!("{what} without an active transaction"))
         })?;
+        let next = chain.then(|| self.chained_characteristics(txn));
+        self.current_txn = None;
         // The cursors close with the transaction even if the engine reports a failed rollback:
         // the session leaves the transaction either way.
         self.cursors.end_transaction(false);
         deferred::rollback(self.engine, txn)?;
         self.txn_read_only = false;
         self.end_txn_gucs(false);
+        if let Some(next) = next {
+            self.begin(next)?;
+        }
         Ok(ExecutionResult::TransactionRolledBack)
     }
 
@@ -3643,8 +3675,8 @@ pub(super) fn dispatch_routine_statement(
 fn routine_refusal(plan: &PhysicalPlan) -> Option<String> {
     let transaction_control = match plan {
         PhysicalPlan::BeginTransaction(_) => "BEGIN",
-        PhysicalPlan::Commit => "COMMIT",
-        PhysicalPlan::Rollback => "ROLLBACK",
+        PhysicalPlan::Commit { .. } => "COMMIT",
+        PhysicalPlan::Rollback { .. } => "ROLLBACK",
         PhysicalPlan::PrepareTransaction(_) => "PREPARE TRANSACTION",
         PhysicalPlan::CommitPrepared(_) => "COMMIT PREPARED",
         PhysicalPlan::RollbackPrepared(_) => "ROLLBACK PREPARED",
@@ -3821,8 +3853,8 @@ fn dispatch_plan(
         PhysicalPlan::Comment(p) => comment::run_comment(&p, engine, txn),
         PhysicalPlan::SetConstraints(s) => deferred::set_constraints(&s, engine, txn),
         PhysicalPlan::BeginTransaction(_)
-        | PhysicalPlan::Commit
-        | PhysicalPlan::Rollback
+        | PhysicalPlan::Commit { .. }
+        | PhysicalPlan::Rollback { .. }
         | PhysicalPlan::PrepareTransaction(_)
         | PhysicalPlan::CommitPrepared(_)
         | PhysicalPlan::RollbackPrepared(_)
@@ -4440,11 +4472,11 @@ fn format_plan_step(
             lines
         },
         PhysicalPlan::BeginTransaction(_) => vec![format!("{indent}BeginTransaction")],
-        PhysicalPlan::Commit => vec![format!("{indent}Commit")],
+        PhysicalPlan::Commit { .. } => vec![format!("{indent}Commit")],
         PhysicalPlan::PrepareTransaction(gid) => vec![format!("{indent}PrepareTransaction: {gid}")],
         PhysicalPlan::CommitPrepared(gid) => vec![format!("{indent}CommitPrepared: {gid}")],
         PhysicalPlan::RollbackPrepared(gid) => vec![format!("{indent}RollbackPrepared: {gid}")],
-        PhysicalPlan::Rollback => vec![format!("{indent}Rollback")],
+        PhysicalPlan::Rollback { .. } => vec![format!("{indent}Rollback")],
         PhysicalPlan::SetTransaction(_) => vec![format!("{indent}SetTransaction")],
         PhysicalPlan::SetSessionCharacteristics(_) => {
             vec![format!("{indent}SetSessionCharacteristics")]

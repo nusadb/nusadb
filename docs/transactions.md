@@ -58,14 +58,15 @@ statement*, which is a different instruction:
 | Code | What happened | What to do |
 | --- | --- | --- |
 | `25P02` | a statement already failed (any error counts, one from `SET`, `RESET` or `SHOW` too), so the transaction is aborted and every later statement is refused, `SET` and `SHOW` included | `ROLLBACK` (or roll back to a `SAVEPOINT` taken before the failure), then start again |
-| `25P01` | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` outside a transaction block | open a transaction first; there is no savepoint scope without one |
+| `25P01` | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, or `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`, outside a transaction block | open a transaction first; there is no savepoint scope without one |
 | `25001` | `SET TRANSACTION ISOLATION LEVEL` or `SET TRANSACTION READ WRITE` after the transaction has already run a query, `SET TRANSACTION READ WRITE` inside a savepoint of a read-only transaction, or `COMMIT PREPARED` / `ROLLBACK PREPARED` inside a transaction block | issue it before the transaction's first statement, or outside the block |
 | `25006` | a write in a read-only transaction (see [Read-only transactions](#read-only-transactions)) | run it in a read-write transaction |
 
 Two things the server does **not** treat as errors, which a client should not code around:
 
-- `COMMIT` and `ROLLBACK` outside a transaction block **succeed as no-ops**. A pool that ends a
-  transaction defensively before returning a connection can do so unconditionally.
+- `COMMIT` and `ROLLBACK` outside a transaction block **succeed as no-ops** (their `AND CHAIN`
+  forms are refused with `25P01`). A pool that ends a transaction defensively before returning a
+  connection can do so unconditionally.
 - A redundant `BEGIN` inside an open transaction is a **no-op**, not `25001`. Transactions do not
   nest; use `SAVEPOINT` for a nested scope.
 

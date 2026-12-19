@@ -436,6 +436,9 @@ Transactions:
   after it run in a new implicit transaction.
 - `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` need a transaction block, so in an
   implicit transaction they fail with `25P01`. After a `BEGIN` in the same string they work as usual.
+  So do `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN`: in an implicit transaction they fail with
+  `25P01`, and after a `BEGIN` they end the block and open the next one, in which the statements
+  after them run (status `T` after the query).
 - Inside a transaction block (opened by an earlier query or earlier in the string), the statements
   run in that block, and an error leaves it failed (status `E`), exactly as a single statement's
   error would.
@@ -628,8 +631,9 @@ each statement applied on its own, whatever happens to the next one, sends a `Sy
   send it first.
 - `COMMIT` or `ROLLBACK` in the pipeline ends the implicit transaction at that point; the statements
   after it run in a new implicit transaction.
-- `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `PREPARE TRANSACTION` need a
-  transaction block, so after another statement of the pipeline they fail with `25P01`.
+- `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `PREPARE TRANSACTION`,
+  `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` need a transaction block, so after another statement
+  of the pipeline they fail with `25P01`.
 - Statements that cannot run inside a transaction block (`CREATE DATABASE`, `DROP DATABASE`,
   `COMMIT PREPARED`, `ROLLBACK PREPARED`, `CHECKPOINT`) run on their own when no statement of the
   pipeline ran before them. After one did they fail, with `25001` (`55000` for `CHECKPOINT`, which

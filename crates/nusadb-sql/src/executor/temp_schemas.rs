@@ -923,7 +923,7 @@ mod tests {
                 table,
                 op: AlterColumnOp::SetNotNull { index: 0 },
             }),
-            PhysicalPlan::Commit,
+            PhysicalPlan::Commit { chain: false },
             PhysicalPlan::ShowTables,
         ];
         for plan in &data {

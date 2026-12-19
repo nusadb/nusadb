@@ -393,9 +393,16 @@ pub enum Statement {
     /// `ISOLATION LEVEL` / `READ ONLY|WRITE` characteristics.
     BeginTransaction(TransactionSettings),
     /// `COMMIT` — commit the explicit transaction opened by `BEGIN`.
-    Commit,
+    Commit {
+        /// `AND CHAIN`: start a new transaction at once, with the isolation level and access
+        /// mode of the one that ended.
+        chain: bool,
+    },
     /// `ROLLBACK` — abort the explicit transaction opened by `BEGIN`.
-    Rollback,
+    Rollback {
+        /// `AND CHAIN`, as for [`Commit`](Self::Commit).
+        chain: bool,
+    },
     /// `SAVEPOINT name` — mark a rollback point within the current transaction.
     Savepoint(String),
     /// `ROLLBACK TO [SAVEPOINT] name` — undo back to a named savepoint.

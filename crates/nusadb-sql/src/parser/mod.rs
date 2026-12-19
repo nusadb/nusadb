@@ -7509,10 +7509,11 @@ fn convert_statement_step(stmt: sql::Statement) -> Result<ast::Statement, Error>
         sql::Statement::StartTransaction { modes, .. } => {
             convert_transaction_modes(modes).map(ast::Statement::BeginTransaction)
         },
-        sql::Statement::Commit { .. } => Ok(ast::Statement::Commit),
+        sql::Statement::Commit { chain, .. } => Ok(ast::Statement::Commit { chain }),
         sql::Statement::Rollback {
-            savepoint: None, ..
-        } => Ok(ast::Statement::Rollback),
+            savepoint: None,
+            chain,
+        } => Ok(ast::Statement::Rollback { chain }),
         sql::Statement::Rollback {
             savepoint: Some(name),
             ..

@@ -1568,8 +1568,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         ast::Statement::BeginTransaction(settings) => Ok(LogicalPlan::BeginTransaction(
             txn_characteristics(&settings),
         )),
-        ast::Statement::Commit => Ok(LogicalPlan::Commit),
-        ast::Statement::Rollback => Ok(LogicalPlan::Rollback),
+        ast::Statement::Commit { chain } => Ok(LogicalPlan::Commit { chain }),
+        ast::Statement::Rollback { chain } => Ok(LogicalPlan::Rollback { chain }),
         // Two-phase commit needs the session (which transaction is open, who runs it), so it is
         // checked and run by whoever holds it (see `crate::two_phase`).
         ast::Statement::PrepareTransaction(gid) => Ok(LogicalPlan::PrepareTransaction(gid)),

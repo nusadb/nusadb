@@ -413,8 +413,8 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         | P::Do(_)
         | P::SetRole(_)
         | P::BeginTransaction(_)
-        | P::Commit
-        | P::Rollback
+        | P::Commit { .. }
+        | P::Rollback { .. }
         | P::PrepareTransaction(_)
         | P::CommitPrepared(_)
         | P::RollbackPrepared(_)

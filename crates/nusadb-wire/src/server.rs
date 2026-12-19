@@ -1189,6 +1189,9 @@ where
     // block ends, `COMMIT` rolls it back, and `ROLLBACK TO SAVEPOINT` recovers it.
     macro_rules! ready_for_query {
         () => {{
+            // Each statement path opens the transaction a `COMMIT AND CHAIN` asked for once it
+            // has settled the old one; this only makes sure no request ends with one still due.
+            *txn_state = begin_chained(engine.as_ref(), &settings, *txn_state);
             if conn.error_replies() != errors_at_ready {
                 *txn_state = txn_state.aborted();
             }
@@ -1512,6 +1515,7 @@ where
                             None => {},
                         }
                     }
+                    *txn_state = begin_chained(engine.as_ref(), &settings, *txn_state);
                     if let Some(m) = &metrics {
                         m.query(ok);
                     }
@@ -1793,6 +1797,16 @@ where
                                 *txn_state = txn_state.aborted();
                                 continue;
                             },
+                            // `AND CHAIN` needs a transaction block, which this is not.
+                            Some(ref c @ (TxnControl::Commit | TxnControl::Rollback))
+                                if chain_requested(&sql) =>
+                            {
+                                let e = chain_refusal(c);
+                                fail_coded(&mut conn, &mut failed, &e.to_string(), &e.code())
+                                    .await?;
+                                *txn_state = txn_state.aborted();
+                                continue;
+                            },
                             // `COMMIT` and `ROLLBACK` end it, and run as they do in a block.
                             Some(TxnControl::Commit | TxnControl::Rollback) => {
                                 pipeline_implicit = false;
@@ -1920,6 +1934,7 @@ where
                         old_state,
                         new_state,
                     );
+                    *txn_state = begin_chained(engine.as_ref(), &settings, *txn_state);
                     continue;
                 }
                 // Count the query exactly once — on the execution itself, not on every `Execute` of
@@ -2006,6 +2021,7 @@ where
                     },
                 }
                 settle_portals_after_stmt(&mut portals, control.as_ref(), ok, old_state, new_state);
+                *txn_state = begin_chained(engine.as_ref(), &settings, *txn_state);
             },
             FrontendMessage::Sync => {
                 // The pipeline's implicit transaction commits, or rolls back after an error, so
@@ -3099,8 +3115,8 @@ async fn describe_portal(
             TxnState::Failed { .. }
                 if matches!(
                     stmt,
-                    nusadb_sql::ast::Statement::Commit
-                        | nusadb_sql::ast::Statement::Rollback
+                    nusadb_sql::ast::Statement::Commit { .. }
+                        | nusadb_sql::ast::Statement::Rollback { .. }
                         | nusadb_sql::ast::Statement::RollbackToSavepoint(_)
                         | nusadb_sql::ast::Statement::PrepareTransaction(_)
                 ) =>
@@ -3976,8 +3992,8 @@ fn run_statement_streaming(
     // unused, so the connection side immediately sees an empty row stream.
     let control = match &stmt {
         Statement::BeginTransaction(ts) => Some(begin_txn(engine, state, settings, ts)),
-        Statement::Commit => Some(commit_txn(engine, state, settings)),
-        Statement::Rollback => Some(rollback_txn(engine, state, settings)),
+        Statement::Commit { chain } => Some(commit_txn(engine, state, settings, *chain)),
+        Statement::Rollback { chain } => Some(rollback_txn(engine, state, settings, *chain)),
         Statement::PrepareTransaction(gid) => Some(prepare_txn(
             engine,
             state,
@@ -5311,8 +5327,8 @@ fn txn_control_kind(sql: &str) -> Option<TxnControl> {
     }
     match parse(sql).ok()? {
         Statement::BeginTransaction(_) => Some(TxnControl::Begin),
-        Statement::Commit => Some(TxnControl::Commit),
-        Statement::Rollback => Some(TxnControl::Rollback),
+        Statement::Commit { .. } => Some(TxnControl::Commit),
+        Statement::Rollback { .. } => Some(TxnControl::Rollback),
         Statement::Savepoint(name) => Some(TxnControl::Savepoint(name)),
         Statement::ReleaseSavepoint(name) => Some(TxnControl::Release(name)),
         Statement::RollbackToSavepoint(name) => Some(TxnControl::RollbackTo(name)),
@@ -5729,8 +5745,8 @@ fn run_query_txn(
     rewrite_database_catalog(&mut stmt, cluster.as_ref());
     match stmt {
         Statement::BeginTransaction(ts) => begin_txn(engine, state, settings, &ts),
-        Statement::Commit => commit_txn(engine, state, settings),
-        Statement::Rollback => rollback_txn(engine, state, settings),
+        Statement::Commit { chain } => commit_txn(engine, state, settings, chain),
+        Statement::Rollback { chain } => rollback_txn(engine, state, settings, chain),
         Statement::PrepareTransaction(gid) => prepare_txn(
             engine,
             state,
@@ -6008,6 +6024,11 @@ const ASSUMED_ROLE_SETTING: &str = "nusadb.assumed_role";
 /// `NOTIFY`, which `PREPARE TRANSACTION` then refuses. Set by the connection loop, cleared at
 /// `BEGIN`; the leading NUL keeps it out of reach of `SET`.
 const TXN_PUBSUB_SETTING: &str = "\u{0}txn_pubsub";
+
+/// The reserved settings key holding the isolation level and access mode of the transaction a
+/// `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` just ended, until [`begin_chained`] opens the next
+/// one. The leading NUL keeps it out of reach of `SET`.
+const TXN_CHAIN_SETTING: &str = "\u{0}txn_chain";
 
 /// Reserved settings key present when the connection negotiated protocol `minor >= 4`, so the
 /// statement paths describe result columns with `RowDescriptionMeta`.
@@ -6592,8 +6613,8 @@ fn refused_in_failed_block(
     use nusadb_sql::ast::Statement;
     let ends_block = matches!(
         stmt,
-        Statement::Commit
-            | Statement::Rollback
+        Statement::Commit { .. }
+            | Statement::Rollback { .. }
             | Statement::PrepareTransaction(_)
             | Statement::RollbackToSavepoint(_)
     );
@@ -6995,12 +7016,19 @@ fn begin_txn(
 }
 
 /// `COMMIT`: commit an active transaction; roll back an aborted one (standard SQL semantics); no-op
-/// in `Auto`.
+/// in `Auto`. With `chain` (`COMMIT AND CHAIN`) the transaction that ended, committed or rolled
+/// back, is followed by a new one with its isolation level and access mode, which
+/// [`begin_chained`] opens once the end of the old one has been settled; outside a transaction
+/// block `AND CHAIN` is an error (`25P01`), and a commit that fails chains nothing.
 fn commit_txn(
     engine: &dyn StorageEngine,
     state: TxnState,
     settings: &std::sync::Mutex<HashMap<String, String>>,
+    chain: bool,
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    if chain {
+        note_chain(engine, state, settings);
+    }
     match state {
         TxnState::Active { txn, .. } => match deferred::commit(engine, txn) {
             Ok(()) => {
@@ -7010,6 +7038,7 @@ fn commit_txn(
             Err(e) => {
                 let _ = deferred::rollback(engine, txn);
                 end_txn_gucs(settings, false);
+                take_chain(settings);
                 (Err(e), TxnState::Auto)
             },
         },
@@ -7019,6 +7048,7 @@ fn commit_txn(
             end_txn_gucs(settings, false);
             (Ok(ExecutionResult::TransactionRolledBack), TxnState::Auto)
         },
+        TxnState::Auto if chain => (Err(chain_outside_block("COMMIT")), TxnState::Auto),
         TxnState::Auto => (Ok(ExecutionResult::TransactionCommitted), TxnState::Auto),
     }
 }
@@ -7034,17 +7064,137 @@ fn set_constraints_outside_block() -> ExecutionResult {
     ExecutionResult::ConstraintsSet
 }
 
-/// `ROLLBACK`: roll back any open transaction; no-op in `Auto`.
+/// `ROLLBACK`: roll back any open transaction; no-op in `Auto`. With `chain` (`ROLLBACK AND
+/// CHAIN`) a new transaction follows, as for [`commit_txn`].
 fn rollback_txn(
     engine: &dyn StorageEngine,
     state: TxnState,
     settings: &std::sync::Mutex<HashMap<String, String>>,
+    chain: bool,
 ) -> (Result<ExecutionResult, nusadb_sql::Error>, TxnState) {
+    if chain && matches!(state, TxnState::Auto) {
+        return (Err(chain_outside_block("ROLLBACK")), TxnState::Auto);
+    }
+    if chain {
+        note_chain(engine, state, settings);
+    }
     if let Some(txn) = state.open_txn() {
         let _ = deferred::rollback(engine, txn);
     }
     end_txn_gucs(settings, false);
     (Ok(ExecutionResult::TransactionRolledBack), TxnState::Auto)
+}
+
+/// The `25P01` refusal of `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` where no transaction block is
+/// open: outside one, or in the implicit transaction of a pipeline or of a query of several
+/// statements, which is not a transaction block.
+fn chain_outside_block(what: &str) -> nusadb_sql::Error {
+    nusadb_sql::Error::NoActiveTransaction(format!(
+        "{what} AND CHAIN can only be used in transaction blocks"
+    ))
+}
+
+/// [`chain_outside_block`] for the `COMMIT` or `ROLLBACK` that `control` classifies.
+fn chain_refusal(control: &TxnControl) -> nusadb_sql::Error {
+    chain_outside_block(if matches!(control, TxnControl::Commit) {
+        "COMMIT"
+    } else {
+        "ROLLBACK"
+    })
+}
+
+/// Send the refusal `e` of a statement of a multi-statement query; returns `false`, the statement's
+/// outcome.
+async fn refuse_in_batch<S>(
+    batch: &mut SimpleBatch<'_, S>,
+    e: &nusadb_sql::Error,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    batch
+        .conn
+        .write_frame(&error_response_coded(&e.to_string(), &e.code()).encode()?)
+        .await?;
+    Ok(false)
+}
+
+/// Whether `sql` is `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` (also as `END AND CHAIN`).
+fn chain_requested(sql: &str) -> bool {
+    matches!(
+        parse(sql),
+        Ok(nusadb_sql::ast::Statement::Commit { chain: true }
+            | nusadb_sql::ast::Statement::Rollback { chain: true })
+    )
+}
+
+/// Note, before the open transaction of `state` ends, the isolation level and access mode the
+/// transaction chained after it begins with. Nothing is noted in `Auto`.
+fn note_chain(
+    engine: &dyn StorageEngine,
+    state: TxnState,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+) {
+    let (TxnState::Active { txn, isolation, .. } | TxnState::Failed { txn, isolation, .. }) = state
+    else {
+        return;
+    };
+    let read_only = read_only::is_read_only(engine, txn);
+    if let Ok(mut store) = settings.lock() {
+        store.insert(
+            TXN_CHAIN_SETTING.to_owned(),
+            format!(
+                "{}|{}",
+                isolation_guc_text(isolation),
+                if read_only { "on" } else { "off" }
+            ),
+        );
+    }
+}
+
+/// Take the note [`note_chain`] left: the isolation level and access mode of the transaction to
+/// chain, or `None` when no chain is due.
+fn take_chain(
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+) -> Option<(IsolationLevel, bool)> {
+    let note = settings.lock().ok()?.remove(TXN_CHAIN_SETTING)?;
+    let (level, read_only) = note.split_once('|')?;
+    Some((parse_isolation_guc(level)?, read_only == "on"))
+}
+
+/// Open the transaction `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` asked for, once the connection
+/// has settled the end of the one before it (its cursors, portals, `ON COMMIT` actions and queued
+/// notifications), so the new one starts after all of that, as a transaction block with the
+/// isolation level and access mode of the old one. Returns `state` unchanged when no chain is due.
+fn begin_chained(
+    engine: &dyn StorageEngine,
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    state: TxnState,
+) -> TxnState {
+    let Some((isolation, read_only)) = take_chain(settings) else {
+        return state;
+    };
+    if !matches!(state, TxnState::Auto) {
+        return state;
+    }
+    if let Ok(mut store) = settings.lock() {
+        store.remove(TXN_PUBSUB_SETTING);
+    }
+    match engine.begin(isolation) {
+        Ok(txn) => {
+            read_only::set_read_only(engine, txn, read_only);
+            TxnState::Active {
+                txn,
+                dirty: false,
+                isolation,
+                started: nusadb_sql::wall_clock_micros(),
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "could not begin the chained transaction");
+            TxnState::Auto
+        },
+    }
 }
 
 /// `PREPARE TRANSACTION 'gid'`: the open transaction becomes a prepared transaction owned by
@@ -8003,6 +8153,12 @@ where
                     false
                 }
             },
+            // `AND CHAIN` needs a transaction block, which the implicit transaction is not.
+            (Some(c @ (TxnControl::Commit | TxnControl::Rollback)), true)
+                if chain_requested(piece) =>
+            {
+                refuse_in_batch(batch, &chain_refusal(c)).await?
+            },
             (
                 Some(
                     TxnControl::Savepoint(_)
@@ -8014,12 +8170,7 @@ where
             ) => {
                 // An implicit transaction is not a transaction block, so there is nothing to
                 // prepare, exactly as for a single `PREPARE TRANSACTION` outside one.
-                let e = needs_block(control.as_ref());
-                batch
-                    .conn
-                    .write_frame(&error_response_coded(&e.to_string(), &e.code()).encode()?)
-                    .await?;
-                false
+                refuse_in_batch(batch, &needs_block(control.as_ref())).await?
             },
             _ => {
                 if control.is_none() && matches!(batch.txn_state, TxnState::Auto) {
@@ -8209,8 +8360,8 @@ fn joins_pipeline_transaction(sql: &str) -> bool {
     !matches!(
         stmt,
         Statement::BeginTransaction(_)
-            | Statement::Commit
-            | Statement::Rollback
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
             | Statement::Savepoint(_)
             | Statement::ReleaseSavepoint(_)
             | Statement::RollbackToSavepoint(_)
@@ -8292,9 +8443,9 @@ where
     let (result, new_state) = tokio::task::spawn_blocking(move || {
         let _busy = in_flight.enter();
         if commit {
-            commit_txn(engine.as_ref(), old_state, &settings)
+            commit_txn(engine.as_ref(), old_state, &settings, false)
         } else {
-            rollback_txn(engine.as_ref(), old_state, &settings)
+            rollback_txn(engine.as_ref(), old_state, &settings, false)
         }
     })
     .await
@@ -8441,6 +8592,7 @@ where
             None => {},
         }
     }
+    *batch.txn_state = begin_chained(batch.engine.as_ref(), batch.settings, *batch.txn_state);
     Ok(ok)
 }
 

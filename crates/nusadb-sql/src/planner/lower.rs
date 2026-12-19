@@ -119,8 +119,8 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
             PhysicalPlan::Explain(Box::new(plan(*inner)), options)
         },
         LogicalPlan::BeginTransaction(c) => PhysicalPlan::BeginTransaction(c),
-        LogicalPlan::Commit => PhysicalPlan::Commit,
-        LogicalPlan::Rollback => PhysicalPlan::Rollback,
+        LogicalPlan::Commit { chain } => PhysicalPlan::Commit { chain },
+        LogicalPlan::Rollback { chain } => PhysicalPlan::Rollback { chain },
         LogicalPlan::PrepareTransaction(gid) => PhysicalPlan::PrepareTransaction(gid),
         LogicalPlan::CommitPrepared(gid) => PhysicalPlan::CommitPrepared(gid),
         LogicalPlan::RollbackPrepared(gid) => PhysicalPlan::RollbackPrepared(gid),
