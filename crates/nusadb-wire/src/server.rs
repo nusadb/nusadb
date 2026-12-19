@@ -10,7 +10,7 @@
 //! TLS upgrade ([`tls`](crate::tls)) slot in before `AuthOk` in a later batch.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -1007,10 +1007,11 @@ where
     let mut statements: HashMap<String, PreparedEntry> = HashMap::new();
     let mut portals = PortalStore::default();
     let mut failed = false;
-    // Whether `failed` was set by the uncounted error of a portal that holds no statement, and no
-    // message skipped since has left out part of what the client sent (see `skips_a_statement`).
-    // The first such message counts that error after all, so that it fails an open block.
-    let mut empty_uncounted = false;
+    // Set while `failed` comes from the uncounted error of a portal that holds no statement and no
+    // message skipped since has left out part of what the client sent (see `skips_a_statement`);
+    // it holds the names whose `Close` was skipped since. The first such message counts that error
+    // after all, so that it fails an open block.
+    let mut empty_uncounted: Option<SkippedCloses> = None;
     // Per-connection `ON COMMIT` registry for temporary tables (`DELETE ROWS` / `DROP`). Populated
     // when such a table is created and consumed after each successful commit; the connection loop owns
     // it because it is the only place that observes every transaction boundary.
@@ -1190,7 +1191,7 @@ where
                             }
                             portals = g.portals;
                             failed = false;
-                            empty_uncounted = false;
+                            empty_uncounted = None;
                             group_attempt += 1;
                             replayed = true;
                         }
@@ -1270,10 +1271,15 @@ where
         let message = FrontendMessage::decode(&frame).map_err(io::Error::other)?;
         // The error of a portal that holds no statement leaves an open block as it was only until
         // the server skips a message that leaves out part of what the client sent: then the error
-        // counts after all, and the block fails at the `Sync`.
-        if failed && empty_uncounted && skips_a_statement(&message, &statements, &portals) {
-            conn.count_error_reply();
-            empty_uncounted = false;
+        // counts after all, and the block fails at the `Sync`. A skipped `Close` that does not
+        // count is noted, so that a later `Describe` or `Execute` of its name counts.
+        if failed && let Some(closed) = empty_uncounted.as_mut() {
+            if skips_a_statement(&message, &statements, &portals, closed) {
+                conn.count_error_reply();
+                empty_uncounted = None;
+            } else if let FrontendMessage::Close { target, name } = &message {
+                closed.note(*target, name);
+            }
         }
         match message {
             FrontendMessage::Query { sql } => {
@@ -1656,7 +1662,7 @@ where
                         m.query(false);
                     }
                     failed = true;
-                    empty_uncounted = true;
+                    empty_uncounted = Some(SkippedCloses::default());
                     conn.write_empty_query_error(&reply.encode()?).await?;
                     continue;
                 }
@@ -1828,7 +1834,7 @@ where
                         m.query(false);
                     }
                     failed = true;
-                    empty_uncounted = true;
+                    empty_uncounted = Some(SkippedCloses::default());
                     conn.write_empty_query_error(&reply.encode()?).await?;
                     continue;
                 }
@@ -2126,7 +2132,7 @@ where
                     continue;
                 }
                 failed = false;
-                empty_uncounted = false;
+                empty_uncounted = None;
                 ready_for_query!();
                 idle = true;
             },
@@ -3587,12 +3593,19 @@ fn empty_query_reply(sql: &str) -> Option<BackendMessage> {
 /// Whether skipping `message` after the error of a portal that holds no statement leaves out part
 /// of what the client sent: every `Query`, `Parse` and `Bind` does, and so does a `Describe`,
 /// `Execute` or `Close` unless the statement or portal it names exists and holds no statement.
-/// `Sync` does not. Since a skipped `Parse` or `Bind` already answers `true`, the statements and
-/// portals looked up here are still those the client meant.
+/// `Sync` does not. A `Describe` or `Execute` of a name in `closed` does too, since the client has
+/// closed that statement or portal. Since the error, the server's statements and portals can
+/// differ from the client's only through a skipped `Query`, `Parse`, `Bind` or `Close`, or an
+/// `Execute` of a portal that holds a statement. All but a `Close` answer `true`, and the caller
+/// notes in `closed` each skipped `Close` that answers `false`. So until this answers `true`, a
+/// `Describe` or `Execute` is judged as the client sees the names. A `Close` is judged by the
+/// server's maps alone: a second `Close` of a name in `closed` closes nothing the client still
+/// has, so it does not count.
 fn skips_a_statement(
     message: &FrontendMessage,
     statements: &HashMap<String, PreparedEntry>,
     portals: &PortalStore,
+    closed: &SkippedCloses,
 ) -> bool {
     let holds = |sql: &str| empty_query_reply(sql).is_none();
     let statement = |name: &str| statements.get(name).is_none_or(|(sql, _)| holds(sql));
@@ -3604,8 +3617,8 @@ fn skips_a_statement(
         FrontendMessage::Describe {
             target: DescribeTarget::Statement,
             name,
-        }
-        | FrontendMessage::Close {
+        } => closed.statements.contains(name) || statement(name),
+        FrontendMessage::Close {
             target: DescribeTarget::Statement,
             name,
         } => statement(name),
@@ -3613,12 +3626,35 @@ fn skips_a_statement(
             target: DescribeTarget::Portal,
             name,
         }
-        | FrontendMessage::Close {
+        | FrontendMessage::Execute { portal: name, .. } => {
+            closed.portals.contains(name) || portal(name)
+        },
+        FrontendMessage::Close {
             target: DescribeTarget::Portal,
             name,
-        }
-        | FrontendMessage::Execute { portal: name, .. } => portal(name),
+        } => portal(name),
         _ => false,
+    }
+}
+
+/// The statements and portals whose `Close` the server skipped after the error of a portal that
+/// holds no statement, without counting that error. The client has closed them, but the skipped
+/// `Close` left them in the connection's maps, so [`skips_a_statement`] treats a `Describe` or
+/// `Execute` of one as naming something that does not exist.
+#[derive(Default)]
+struct SkippedCloses {
+    statements: HashSet<String>,
+    portals: HashSet<String>,
+}
+
+impl SkippedCloses {
+    /// Note a skipped `Close` of `name`.
+    fn note(&mut self, target: DescribeTarget, name: &str) {
+        let names = match target {
+            DescribeTarget::Statement => &mut self.statements,
+            DescribeTarget::Portal => &mut self.portals,
+        };
+        names.insert(name.to_owned());
     }
 }
 

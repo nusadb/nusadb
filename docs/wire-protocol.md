@@ -465,13 +465,17 @@ none (only `;` or comments, or nothing): the `Describe` of its portal or its `Ex
 `42601`, and the server skips to `Sync` as after any error (§10.2). Inside a transaction block
 that error leaves the block as it was, as for an empty simple query, when the only messages the
 server skips after it are `Describe`, `Execute` or `Close` messages of statements or portals that
-hold no statement themselves (the rest of the empty statement, say). When it skips any other
-message before `Sync` (a `Query`, `Parse` or `Bind`, or a `Describe`, `Execute` or `Close` of a
-statement or portal that holds a statement or does not exist), part of what the client sent did
+exist and hold no statement themselves (the rest of the empty statement, say). When it skips any
+other message before `Sync` (a `Query`, `Parse` or `Bind`, or a `Describe`, `Execute` or `Close` of
+a statement or portal that holds a statement or does not exist), part of what the client sent did
 not run, and the block fails as after any other error: status `E` at the `ReadyForQuery`, later
 statements get `25P02`, `COMMIT` rolls back, and `ROLLBACK TO SAVEPOINT` recovers it. A failed
 block stays failed. Outside a block that error rolls back the pipeline's implicit transaction like
-any other. A `Describe` of the statement itself answers `ParameterDescription` and `NoData`.
+any other. For a `Describe` or `Execute`, a statement or portal that a `Close` sent before it in
+the pipeline closed does not exist, also when the server skipped that `Close`: after the error, a
+`Close` of the empty statement followed by a `Describe` of it before `Sync` fails the block, while
+a second `Close` of it does not. A `Describe` of the statement itself answers
+`ParameterDescription` and `NoData`.
 
 ### 9.4 Notices (protocol 1.3)
 A statement may send its client notices besides its result: `DROP TABLE IF EXISTS` of a table that
@@ -667,7 +671,9 @@ Inside a transaction block every error leaves the block failed (status `E` at th
 unknown portal, or the `Execute` of any statement, `SET`, `RESET` and `SHOW` included. The one
 exception is the `42601` of SQL that holds no statement (§9.3), which leaves the block as it was
 unless the server then skips, before `Sync`, a `Query`, `Parse` or `Bind`, or a `Describe`,
-`Execute` or `Close` of a statement or portal that holds a statement or does not exist.
+`Execute` or `Close` of a statement or portal that holds a statement or does not exist (for a
+`Describe` or `Execute`, one closed by an earlier `Close` of the pipeline does not exist, even when
+the server skipped that `Close`).
 In a failed block every statement but `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and
 `PREPARE TRANSACTION` is refused with `25P02`, through either protocol.
 

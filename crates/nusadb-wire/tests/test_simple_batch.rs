@@ -1094,10 +1094,35 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
         target,
         name: name.to_owned(),
     };
+    let describe = |target: DescribeTarget, name: &str| FrontendMessage::Describe {
+        target,
+        name: name.to_owned(),
+    };
+    let execute = |portal: &str| FrontendMessage::Execute {
+        portal: portal.to_owned(),
+        max_rows: 0,
+    };
+    let bind = |portal: &str, statement: &str| FrontendMessage::Bind {
+        portal: portal.to_owned(),
+        statement: statement.to_owned(),
+        params: vec![],
+        result_formats: vec![],
+    };
+    // Parse, Bind and Execute of an empty statement, named as given.
+    let empty_named = |statement: &str, portal: &str| {
+        [
+            run_named(statement, portal, "")[..2].to_vec(),
+            vec![execute(portal)],
+        ]
+        .concat()
+    };
     // Each case runs in a block that holds row 1; then the status after it, and what COMMIT
-    // keeps. The empty statement's messages after its error (its own Describe, Execute or Close)
-    // and Sync skip nothing the client asked for, so the block stays as it was. Any other message
-    // skipped after it is part of the client's work that did not run, so the block fails.
+    // keeps. After the empty statement's error the server skips every message up to Sync. When it
+    // skips only Sync and the Describe, Execute or Close of a statement or portal that exists and
+    // holds nothing, it leaves out nothing that would have run, so the block stays as it was. For
+    // a Describe or Execute, a statement or portal closed by a Close before it does not exist,
+    // though the server skipped that Close too. Any other message skipped after it is part of what
+    // the client sent that did not run, so the block fails.
     let cases: Vec<(&str, Vec<FrontendMessage>, Vec<&str>, &str)> = vec![
         (
             "a statement after it",
@@ -1171,6 +1196,42 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
             "",
         ),
         (
+            "a Describe of its statement after a Close of it",
+            [
+                empty_named("s5", "p5"),
+                vec![
+                    close(DescribeTarget::Statement, "s5"),
+                    describe(DescribeTarget::Statement, "s5"),
+                ],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "an Execute of its portal after a Close of it",
+            [
+                empty_named("s5", "p5"),
+                vec![close(DescribeTarget::Portal, "p5"), execute("p5")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a Bind of its statement after a Close of it",
+            [
+                empty_named("s5", "p5"),
+                vec![close(DescribeTarget::Statement, "s5"), bind("p6", "s5")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
             "only Sync after it",
             [insert(2), run_unnamed("", 0).to_vec(), sync()].concat(),
             vec!["C:INSERT 1", "E:42601", "Z:T"],
@@ -1209,6 +1270,59 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
             vec!["C:INSERT 1", "E:42601", "Z:T"],
             "1,2",
         ),
+        (
+            "a Close of its statement, then Sync",
+            [
+                empty_named("s5", "p5"),
+                vec![close(DescribeTarget::Statement, "s5")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
+        (
+            "a Close of its portal, then Sync",
+            [
+                empty_named("s5", "p5"),
+                vec![close(DescribeTarget::Portal, "p5")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
+        (
+            "a second Close of its statement",
+            [
+                empty_named("s5", "p5"),
+                vec![
+                    close(DescribeTarget::Statement, "s5"),
+                    close(DescribeTarget::Statement, "s5"),
+                ],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
+        (
+            "an Execute of its portal after a Close of its statement of the same name",
+            [
+                empty_named("e1", "e1"),
+                vec![close(DescribeTarget::Statement, "e1"), execute("e1")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
+        (
+            "Parse, Bind, Describe and Execute of it, unnamed",
+            [run_named("", "", "").to_vec(), sync()].concat(),
+            vec!["E:42601", "Z:T"],
+            "1",
+        ),
     ];
     for (name, msgs, replies, kept) in cases {
         q(&mut c, "DELETE FROM t").await;
@@ -1233,6 +1347,33 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
         }
         q(&mut c, "DEALLOCATE ALL").await;
     }
+    // A driver that describes the statement in a pipeline of its own, then binds and executes it
+    // in the next, keeps the block.
+    q(&mut c, "DELETE FROM t").await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO t VALUES (1)").await;
+    let described = pipeline(
+        &mut c,
+        vec![
+            run_unnamed("", 0)[0].clone(),
+            describe(DescribeTarget::Statement, ""),
+            FrontendMessage::Sync,
+        ],
+    )
+    .await;
+    assert_eq!(
+        described,
+        ["ParameterDescription { count: 0 }", "NoData", "Z:T"]
+    );
+    assert_eq!(
+        pipeline(&mut c, [run_unnamed("", 0)[1..].to_vec(), sync()].concat()).await,
+        ["E:42601", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+    assert_eq!(
+        q(&mut c, "SELECT string_agg(k::TEXT, ',' ORDER BY k) FROM t").await,
+        ids("1")
+    );
     // ROLLBACK TO a savepoint taken before it recovers the block.
     q(&mut c, "DELETE FROM t").await;
     q(&mut c, "BEGIN").await;
