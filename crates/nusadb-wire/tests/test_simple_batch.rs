@@ -1050,3 +1050,86 @@ async fn a_query_holding_no_statement_leaves_the_open_block_as_it_was() {
     assert_eq!(q(&mut c, "/* c").await, ["E:42601", "Z:E"]);
     assert_eq!(q(&mut c, "COMMIT").await, ["C:ROLLBACK", "Z:I"]);
 }
+
+#[tokio::test]
+async fn a_commit_and_chain_that_fails_begins_nothing() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    let (mut other, _o) = open(&engine, "nusadb-root").await;
+    q(&mut c, "CREATE TABLE t (k INT PRIMARY KEY)").await;
+    q(&mut c, "CREATE TABLE p (id INT PRIMARY KEY)").await;
+    q(
+        &mut c,
+        "CREATE TABLE ch (pid INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    q(&mut c, "CREATE TABLE dr (id INT PRIMARY KEY, on_call BOOL)").await;
+    let count = |n: &str| {
+        [
+            "T".to_owned(),
+            format!("D:{n}"),
+            "C:SELECT 1".to_owned(),
+            "Z:I".to_owned(),
+        ]
+    };
+    // After the COMMIT AND CHAIN fails, no transaction is open: the status is I and the next
+    // statement runs and commits on its own, so another session sees its row at once.
+    let mut key = 0;
+    let mut runs_on_its_own = async |c: &mut Conn, other: &mut Conn, how: &str| {
+        key += 1;
+        assert_eq!(
+            q(c, &format!("INSERT INTO t VALUES ({key})")).await,
+            ["C:INSERT 1", "Z:I"],
+            "{how}"
+        );
+        assert_eq!(
+            q(other, &format!("SELECT count(*) FROM t WHERE k = {key}")).await,
+            count("1"),
+            "{how}"
+        );
+        assert_eq!(show(c, "transaction_isolation").await, "read committed");
+    };
+    // A deferred foreign key violated at commit, over the simple and the extended protocol.
+    for extended in [false, true] {
+        q(&mut c, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        assert_eq!(
+            q(&mut c, "INSERT INTO ch VALUES (99)").await,
+            ["C:INSERT 1", "Z:T"]
+        );
+        let out = if extended {
+            ext_bare(&mut c, "COMMIT AND CHAIN").await
+        } else {
+            q(&mut c, "COMMIT AND CHAIN").await
+        };
+        assert_eq!(out, ["E:23503", "Z:I"], "extended={extended}");
+        runs_on_its_own(&mut c, &mut other, "deferred").await;
+    }
+    assert_eq!(q(&mut c, "SELECT count(*) FROM ch").await, count("0"));
+    // A serialization failure (40001) found at commit under SERIALIZABLE: the two sessions
+    // each read both rows and then change a different one.
+    for extended in [false, true] {
+        q(&mut c, "DELETE FROM dr").await;
+        q(&mut c, "INSERT INTO dr VALUES (1, true), (2, true)").await;
+        for s in [&mut c, &mut other] {
+            q(s, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+            assert_eq!(
+                q(s, "SELECT count(*) FROM dr WHERE on_call").await[..2],
+                ["T", "D:2"]
+            );
+        }
+        q(&mut c, "UPDATE dr SET on_call = false WHERE id = 1").await;
+        q(&mut other, "UPDATE dr SET on_call = false WHERE id = 2").await;
+        assert_eq!(q(&mut other, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+        let out = if extended {
+            ext_bare(&mut c, "COMMIT AND CHAIN").await
+        } else {
+            q(&mut c, "COMMIT AND CHAIN").await
+        };
+        assert_eq!(out, ["E:40001", "Z:I"], "extended={extended}");
+        runs_on_its_own(&mut c, &mut other, "serializable").await;
+        assert_eq!(
+            q(&mut c, "SELECT count(*) FROM dr WHERE on_call").await,
+            count("1")
+        );
+    }
+}
