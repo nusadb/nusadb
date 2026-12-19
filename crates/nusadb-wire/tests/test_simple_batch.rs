@@ -1297,6 +1297,61 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
 }
 
 #[tokio::test]
+async fn an_empty_simple_query_ends_the_portals_of_its_implicit_transaction() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    let bind = |portal: &str| {
+        vec![
+            FrontendMessage::Parse {
+                name: "s1".to_owned(),
+                sql: "SELECT 1".to_owned(),
+                param_types: vec![],
+            },
+            FrontendMessage::Bind {
+                portal: portal.to_owned(),
+                statement: "s1".to_owned(),
+                params: vec![],
+                result_formats: vec![],
+            },
+        ]
+    };
+    let execute = |portal: &str| {
+        vec![
+            FrontendMessage::Execute {
+                portal: portal.to_owned(),
+                max_rows: 0,
+            },
+            FrontendMessage::Sync,
+        ]
+    };
+    // Outside a block a query ends the implicit transaction, and with it the portals bound
+    // before it, whether it holds statements or none.
+    for sql in ["SELECT 2", "", "-- c"] {
+        let mut msgs = bind("p1");
+        msgs.push(FrontendMessage::Query {
+            sql: sql.to_owned(),
+        });
+        let out = pipeline(&mut c, msgs).await;
+        assert_eq!(out.last().map(String::as_str), Some("Z:I"), "{sql:?}");
+        assert_eq!(
+            pipeline(&mut c, execute("p1")).await,
+            ["E:34000", "Z:I"],
+            "{sql:?}"
+        );
+    }
+    // Inside a block the portals live until the block ends, so an empty query leaves them.
+    q(&mut c, "BEGIN").await;
+    let mut msgs = bind("p2");
+    msgs.push(FrontendMessage::Query { sql: String::new() });
+    assert_eq!(pipeline(&mut c, msgs).await, ["E:42601", "Z:T"]);
+    assert_eq!(
+        pipeline(&mut c, execute("p2")).await,
+        ["D:1", "C:SELECT 1", "Z:T"]
+    );
+    assert_eq!(q(&mut c, "COMMIT").await, ["C:COMMIT", "Z:I"]);
+}
+
+#[tokio::test]
 async fn a_commit_and_chain_that_fails_begins_nothing() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut c, _h) = open(&engine, "nusadb-root").await;
