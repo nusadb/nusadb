@@ -1196,6 +1196,53 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
             "",
         ),
         (
+            "a Parse after it",
+            [
+                run_unnamed("", 0).to_vec(),
+                run_unnamed("INSERT INTO t VALUES (3)", 0)[..1].to_vec(),
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a simple query after it",
+            [
+                insert(2),
+                run_unnamed("", 0).to_vec(),
+                vec![FrontendMessage::Query {
+                    sql: "INSERT INTO t VALUES (3)".to_owned(),
+                }],
+                sync(),
+            ]
+            .concat(),
+            vec!["C:INSERT 1", "E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a Describe of a statement that does not exist",
+            [
+                run_unnamed("", 0).to_vec(),
+                vec![describe(DescribeTarget::Statement, "missing")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
+            "a Close of a statement that does not exist",
+            [
+                run_unnamed("", 0).to_vec(),
+                vec![close(DescribeTarget::Statement, "missing")],
+                sync(),
+            ]
+            .concat(),
+            vec!["E:42601", "Z:E"],
+            "",
+        ),
+        (
             "a Describe of its statement after a Close of it",
             [
                 empty_named("s5", "p5"),
