@@ -624,9 +624,11 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
    a portal made under a savepoint that was released belongs to the enclosing level. Since a
    portal's result is computed in full by its first `Execute`, together with any row locks it
    takes, a portal counts as made when it first runs: one bound before a savepoint but first
-   executed after it is dropped by a `ROLLBACK TO` that savepoint. A simple `Query` runs in the
-   unnamed portal, so it also drops the client's unnamed portal. An `Execute` or `Describe` of a
-   portal that does not exist fails with `34000` and, inside a block, fails the block. In a failed
+   executed after it is dropped by a `ROLLBACK TO` that savepoint. A portal that holds no
+   statement never runs (its `Execute` answers `42601`), so it counts as made when it is bound. A
+   simple `Query` runs in the unnamed portal, so it also drops the client's unnamed portal. An
+   `Execute` or `Describe` of a portal that does not exist fails with `34000` and, inside a block,
+   fails the block. In a failed
    block an `Execute` of a suspended portal fails with `25P02` instead of returning rows it read
    earlier. Prepared statements are not portals: they stay until `Close` or the end of the
    connection.

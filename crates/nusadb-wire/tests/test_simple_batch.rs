@@ -1120,9 +1120,9 @@ async fn an_empty_statement_before_a_skipped_one_fails_the_block() {
     // keeps. After the empty statement's error the server skips every message up to Sync. When it
     // skips only Sync and the Describe, Execute or Close of a statement or portal that exists and
     // holds nothing, it leaves out nothing that would have run, so the block stays as it was. For
-    // a Describe or Execute, a statement or portal closed by a Close before it does not exist,
-    // though the server skipped that Close too. Any other message skipped after it is part of what
-    // the client sent that did not run, so the block fails.
+    // a Describe or Execute, a statement or portal closed by a Close before it in the same
+    // pipeline does not exist, though the server skipped that Close too. Any other message skipped
+    // after it is part of what the client sent that did not run, so the block fails.
     let cases: Vec<(&str, Vec<FrontendMessage>, Vec<&str>, &str)> = vec![
         (
             "a statement after it",

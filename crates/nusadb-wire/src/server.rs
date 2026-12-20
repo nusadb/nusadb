@@ -3594,13 +3594,15 @@ fn empty_query_reply(sql: &str) -> Option<BackendMessage> {
 /// of what the client sent: every `Query`, `Parse` and `Bind` does, and so does a `Describe`,
 /// `Execute` or `Close` unless the statement or portal it names exists and holds no statement.
 /// `Sync` does not. A `Describe` or `Execute` of a name in `closed` does too, since the client has
-/// closed that statement or portal. Since the error, the server's statements and portals can
-/// differ from the client's only through a skipped `Query`, `Parse`, `Bind` or `Close`, or an
-/// `Execute` of a portal that holds a statement. All but a `Close` answer `true`, and the caller
-/// notes in `closed` each skipped `Close` that answers `false`. So until this answers `true`, a
-/// `Describe` or `Execute` is judged as the client sees the names. A `Close` is judged by the
-/// server's maps alone: a second `Close` of a name in `closed` closes nothing the client still
-/// has, so it does not count.
+/// closed that statement or portal earlier in the same pipeline. Within one pipeline, the server's
+/// statements and portals can come to differ from the client's after the error only through a
+/// skipped `Query`, `Parse`, `Bind` or `Close`, or an `Execute` of a portal that holds a statement.
+/// All but a `Close` answer `true`, and the caller notes in `closed` each skipped `Close` that
+/// answers `false`, until `Sync`. So until this answers `true`, a `Describe` or `Execute` is
+/// judged as the client sees the names, with one exception: a name whose `Close` was skipped in
+/// an earlier pipeline is judged by what the server holds under it now, since that `Close` never
+/// ran. A `Close` is judged by the server's maps alone: a second `Close` of a name in
+/// `closed` closes nothing the client still has, so it does not count.
 fn skips_a_statement(
     message: &FrontendMessage,
     statements: &HashMap<String, PreparedEntry>,

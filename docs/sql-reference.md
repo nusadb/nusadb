@@ -3072,7 +3072,8 @@ no message for an empty query, but leaves the block as it was. Over the extended
 the server skips the messages after an error up to `Sync`, it fails the block after all when the
 server skips any message after it but `Sync` and the `Describe`, `Execute` or `Close` of a
 statement or portal that holds nothing (for a `Describe` or `Execute`, one that no `Close` sent
-before it closed; see
+before it in the same pipeline closed; a `Close` the server skipped in an earlier pipeline is not
+taken into account; see
 [wire protocol](wire-protocol.md#93-several-statements-in-one-query)). `ROLLBACK TO SAVEPOINT` or
 `RELEASE SAVEPOINT` of a name the transaction does not hold is such an error, `3B001`. Two-phase commit, its error codes and the
 `nusadb_prepared_xacts` view are described in [transactions](transactions.md#two-phase-commit).
