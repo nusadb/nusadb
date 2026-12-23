@@ -2446,8 +2446,9 @@ impl<'engine> Session<'engine> {
     /// Safe by construction: caching is enabled only when the engine reports a `data_version` (so any
     /// committed write bumps it and invalidates every entry); a cached row set is reused only while
     /// that version is unchanged; the cache key includes the session user (so row-level security can
-    /// never leak across users); and a plan whose rendering mentions a volatile/non-deterministic
-    /// built-in or UDF is never cached (so `NOW()`/`RANDOM()`/`CURRENT_USER`/… are always recomputed).
+    /// never leak across users) and the session's settings (so a later `SET TIME ZONE` is seen); and
+    /// a plan whose rendering mentions a volatile/non-deterministic built-in or UDF is never cached
+    /// (so `NOW()`/`RANDOM()`/`CURRENT_USER`/… are always recomputed).
     fn execute_select_cached(&mut self, plan: PhysicalPlan) -> Result<ExecutionResult, Error> {
         // Pin the session context up front (run_within_txn re-pins identically on a miss) so the
         // cache-hit path's work_mem enforcement below reads THIS statement's session settings —
@@ -2461,7 +2462,14 @@ impl<'engine> Session<'engine> {
         if plan_is_volatile(&rendered) {
             return self.run_within_txn(plan);
         }
-        let key = (self.current_user.clone(), rendered);
+        // The session's settings are part of the key: the time zone, the date style and the like
+        // change what the same plan returns.
+        let mut settings: Vec<_> = self.variables.iter().collect();
+        settings.sort_unstable();
+        let key = (
+            self.current_user.clone(),
+            format!("{rendered}\n{settings:?}"),
+        );
         if let Some((cached_version, columns, rows)) = self.result_cache.get(&key)
             && *cached_version == version
         {

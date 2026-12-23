@@ -157,3 +157,27 @@ SELECT at::text FROM tz_t
 
 statement ok
 DROP TABLE tz_t
+
+# The same query after the zone changes renders in the new zone: a result kept from the earlier run
+# is not reused.
+statement ok
+CREATE TABLE tz_u (at TIMESTAMPTZ)
+
+statement ok
+INSERT INTO tz_u VALUES ('2024-01-01 12:00:00+00')
+
+query T
+SELECT to_char(at, 'YYYY-MM-DD HH24:MI') FROM tz_u
+----
+2024-01-01 12:00
+
+statement ok
+SET TIME ZONE '+07'
+
+query T
+SELECT to_char(at, 'YYYY-MM-DD HH24:MI') FROM tz_u
+----
+2024-01-01 19:00
+
+statement ok
+DROP TABLE tz_u
