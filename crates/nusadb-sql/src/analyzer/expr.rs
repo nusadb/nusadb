@@ -2470,6 +2470,24 @@ fn analyze_json_construct(
             args.len()
         )));
     }
+    // A row value is an object: `to_json(ROW(1, 'x'))` keys its fields `f1`, `f2`, and
+    // `to_json(t)` of a table or alias in the FROM clause keys them by column name, as
+    // `row_to_json` does. A column of that name is read as the column.
+    if func == F::ToJson
+        && let [arg] = args
+        && match arg {
+            ast::Expr::Row(_) => true,
+            ast::Expr::Column(name) => {
+                !scope.iter().any(|c| c.def.name == *name)
+                    && scope
+                        .iter()
+                        .any(|c| &c.qualifier == name && !c.qualified_only)
+            },
+            _ => false,
+        }
+    {
+        return analyze_row_to_json(args, scope, catalog, aggregates);
+    }
     if func == F::JsonBuildObject && !args.len().is_multiple_of(2) {
         return Err(Error::FunctionArgs(format!(
             "{name}() requires an even number of arguments (key, value pairs), got {}",
@@ -2540,13 +2558,21 @@ fn analyze_row_to_json(
             let mut typed = Vec::with_capacity(items.len() * 2);
             for (i, item) in items.iter().enumerate() {
                 typed.push(text_key(format!("f{}", i + 1)));
-                typed.push(analyze_expr_agg(
-                    item,
-                    scope,
-                    catalog,
-                    None,
-                    aggregates.as_deref_mut(),
-                )?);
+                typed.push(match item {
+                    // A row inside the row is an object inside the object.
+                    ast::Expr::Row(_) => analyze_row_to_json(
+                        std::slice::from_ref(item),
+                        scope,
+                        catalog,
+                        aggregates.as_deref_mut(),
+                    )?,
+                    // A bare NULL is a JSON null whatever its type.
+                    ast::Expr::Literal(ast::Value::Null) => TypedExpr {
+                        kind: TypedExprKind::Literal(ast::Value::Null),
+                        ty: ColumnType::Text,
+                    },
+                    _ => analyze_expr_agg(item, scope, catalog, None, aggregates.as_deref_mut())?,
+                });
             }
             typed
         },

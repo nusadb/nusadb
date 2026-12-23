@@ -3747,6 +3747,10 @@ forms without parentheses, everything else as `random()`.
 
 ### JSON
 
+`to_json` and `to_jsonb` of a row give an object, as `row_to_json` does: `to_jsonb(ROW(1, 'x'))` is
+`{"f1": 1, "f2": "x"}`, and `to_jsonb(t)` of a table or alias in the `FROM` clause keys the
+columns by name (a column named `t` is read as that column).
+
 Scalar: `json_typeof`, `json_array_length`, `to_json`, `to_jsonb`, `row_to_json`,
 `json_build_object`, `json_build_array`, `json_object`, `json_set`, `jsonb_set`, `jsonb_set_lax`,
 `json_insert`, `json_strip_nulls`, `json_pretty`, `json_extract_path`, `json_extract_path_text`,
