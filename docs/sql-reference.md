@@ -2424,7 +2424,7 @@ For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` 
 
 A function is `LANGUAGE SQL` (the default) or NusaScript (`LANGUAGE nusascript`; `plpgsql` is
 accepted as an alias). A SQL body is a single `SELECT <expression>` without `FROM`, inlined at
-each call site. A NusaScript body is a `BEGIN ... END` block whose `RETURN <expr>` produces the
+each call site (a `STRICT` function's call may run per row instead, see below). A NusaScript body is a `BEGIN ... END` block whose `RETURN <expr>` produces the
 value, coerced to the declared `RETURNS` type; it may run several statements, branch, loop, and
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.
@@ -2436,10 +2436,26 @@ After `RETURNS`, in any order with `LANGUAGE` and `AS`, a function may declare:
   [Volatility](#volatility)). It is not checked against the body.
 - `STRICT`, also written `RETURNS NULL ON NULL INPUT`: a call with a `NULL` argument returns `NULL`
   without running the body. `CALLED ON NULL INPUT`, the default, runs the body for any arguments.
+  How a `STRICT` SQL function's call runs is described below.
 - `SECURITY INVOKER` (also `EXTERNAL SECURITY INVOKER`), `NOT LEAKPROOF` and `PARALLEL SAFE`,
   `RESTRICTED` or `UNSAFE`: accepted with no effect, since a function always runs with the rights
   of its caller, is never treated as leakproof, and a statement does not run in parallel workers.
 - `SECURITY DEFINER` and `LEAKPROOF` are not accepted (`0A000`).
+
+A SQL function's call is inlined: the body takes its place, with each argument expression where
+the body reads the parameter, and the value has the type of the body's expression (the declared
+`RETURNS` type is not applied). A function that is not `STRICT` is always inlined, so an argument
+whose parameter the body reads twice is evaluated twice: with a body `SELECT x + x`,
+`f(nextval('s'))` takes two values of the sequence. A `STRICT` function also tests each argument
+for `NULL`, so its call is inlined only when every argument is safe to evaluate more than once. A
+call with an argument that may give another value each time or runs a query (`nextval('s')`,
+`random()`, a call of a user function, a subquery) instead evaluates each argument once, returns
+`NULL` if one is `NULL`, and then runs the body over the values as a small statement of its own,
+once for each row. The body's names resolve as in the inlined call. Such a call is slower, about as
+slow as running that statement for each row, and its value is converted to the declared `RETURNS`
+type, so a value that does not fit fails (`22003` for a `SMALLINT` result too large) where the
+inlined call would return it. To have such an argument evaluated once, declare the function
+`STRICT` when a `NULL` result for a `NULL` argument suits it.
 
 Each kind of attribute may be given once: a second one, or two that contradict each other such as
 `CALLED ON NULL INPUT STRICT`, is `42601`. A function made by an earlier release reads as
