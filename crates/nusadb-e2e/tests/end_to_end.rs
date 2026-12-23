@@ -12572,3 +12572,18 @@ fn a_non_key_update_does_not_enrol_the_child_table_in_the_read_set() {
     a.execute(build_plan(&engine, "COMMIT"))
         .expect("a never read c4, so b's write to it must not abort a");
 }
+
+#[test]
+fn truncate_of_a_referenced_table_is_feature_not_supported() {
+    let engine = BtreeEngine::new();
+    run(&engine, "CREATE TABLE p (id INT PRIMARY KEY)");
+    run(&engine, "CREATE TABLE c (pid INT REFERENCES p (id))");
+    let err = run_try(&engine, "TRUNCATE p").expect_err("a referenced table is not truncated");
+    assert_eq!(err.sqlstate(), "0A000");
+    assert!(
+        err.to_string()
+            .contains("cannot truncate a table referenced in a foreign key constraint"),
+        "{err}"
+    );
+    run(&engine, "TRUNCATE p CASCADE");
+}

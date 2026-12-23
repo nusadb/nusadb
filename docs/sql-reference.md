@@ -2019,6 +2019,10 @@ DROP TABLE shipment;
 DROP TABLE stock;
 ```
 
+`TRUNCATE` of a table that another table references through a foreign key is refused (`0A000`)
+unless `CASCADE` is given, whether or not the referencing table holds rows. A table that references
+itself may be truncated.
+
 The source of `INSERT ... SELECT` may be a set operation (`INSERT INTO t SELECT ... UNION ALL
 SELECT ...`). A bare `NULL` in the select list takes the type of the column it goes into, as in
 `VALUES`, so `INSERT INTO t (id, parent) SELECT g, NULL FROM generate_series(1, 3) AS g` works on a

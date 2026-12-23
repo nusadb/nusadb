@@ -7248,6 +7248,37 @@ fn run_delete_single(
     }
 }
 
+/// Without CASCADE, a referencing key from any table outside the statement refuses the whole
+/// statement outright (`0A000`), even when that referencing table holds no rows. Emptiness is a
+/// point-in-time accident; the reference itself is what makes the truncate unsafe to order freely.
+/// A self-reference is fine: the referencing table *is* being truncated.
+fn refuse_outside_references(
+    members: &[&TableSchema],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let member_ids: HashSet<nusadb_core::TableId> = members.iter().map(|t| t.id).collect();
+    for table in members {
+        for fk in engine.list_foreign_keys_as_of(txn, table.id)? {
+            if fk.parent_table == table.id && !member_ids.contains(&fk.child_table) {
+                // Error path only: worth a catalog walk to name the referencing table.
+                let child = table_name_by_id(engine, txn, fk.child_table)?
+                    .unwrap_or_else(|| "?".to_owned());
+                return Err(Error::Coded {
+                    message: format!(
+                        "cannot truncate a table referenced in a foreign key constraint: table \
+                         \"{child}\" references \"{}\" through foreign key \"{}\" (use \
+                         TRUNCATE ... CASCADE)",
+                        table.name, fk.name
+                    ),
+                    sqlstate: "0A000", // feature_not_supported
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `TRUNCATE [CASCADE]` — empty the target (and, with `CASCADE`, every table that references it,
 /// directly or transitively, through a FOREIGN KEY).
 ///
@@ -7355,25 +7386,7 @@ pub(super) fn run_truncate(
             })
         })
         .collect::<Result<_, _>>()?;
-    // Without CASCADE, a referencing key from any table outside the statement refuses the whole
-    // statement outright — even when that referencing table holds no rows. Emptiness is a
-    // point-in-time accident; the reference itself is what makes the truncate unsafe to order
-    // freely. A self-reference is fine: the referencing table *is* being truncated.
-    let member_ids: HashSet<nusadb_core::TableId> = members.iter().map(|t| t.id).collect();
-    for table in &members {
-        for fk in engine.list_foreign_keys_as_of(txn, table.id)? {
-            if fk.parent_table == table.id && !member_ids.contains(&fk.child_table) {
-                // Error path only: worth a catalog walk to name the referencing table.
-                let child = table_name_by_id(engine, txn, fk.child_table)?
-                    .unwrap_or_else(|| "?".to_owned());
-                return Err(nusadb_core::Error::ConstraintViolation(format!(
-                    "cannot truncate \"{}\": table \"{child}\" references it through foreign key \"{}\" (use TRUNCATE ... CASCADE)",
-                    table.name, fk.name
-                ))
-                .into());
-            }
-        }
-    }
+    refuse_outside_references(&members, engine, txn)?;
     if truncate_fast_path_applies(&members, engine, txn)? {
         truncate_rebuild(&members, engine, txn)?;
     } else {

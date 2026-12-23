@@ -17,7 +17,7 @@ statement ok
 INSERT INTO child VALUES (10, 1)
 
 # RESTRICT (the default): the referencing FK blocks the truncate, same as DROP TABLE.
-statement error
+statement error cannot truncate a table referenced in a foreign key constraint
 TRUNCATE parent
 
 statement ok
