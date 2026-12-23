@@ -16,11 +16,13 @@
 //! conflicts are **no-wait**
 //! and **first-updater-wins at every isolation level** (the OCC discipline):
 //! writing over a row whose newest version was written by a concurrent (still-active) transaction,
-//! **or by any transaction this one's `BEGIN` snapshot cannot see** (i.e. committed after it
-//! began), raises `SerializationConflict` (SQLSTATE 40001) instead of blocking or silently
-//! last-writer-wins. Reads stay per-level (`READ COMMITTED` sees the latest committed value); only
-//! write admission consults the begin snapshot, so a `v = v + 1` computed from a now-stale read
-//! aborts-and-retries rather than losing the concurrent update.
+//! **or by any transaction the writer's snapshot cannot see**, raises `SerializationConflict`
+//! (SQLSTATE 40001) instead of blocking or silently last-writer-wins. Write admission checks the
+//! same snapshot the statement reads with: `REPEATABLE READ` and `SERIALIZABLE` keep the one taken
+//! at `BEGIN`, so a row committed after the transaction began is a conflict, while `READ COMMITTED`
+//! and `READ UNCOMMITTED` take a fresh one at the start of each statement, so only a row committed
+//! after the current statement began is. Either way a `v = v + 1` computed from a read that went
+//! stale under the statement aborts-and-retries rather than losing the concurrent update.
 //!
 //! `ROLLBACK` / `ROLLBACK TO SAVEPOINT` restore the exact previous **encoded** leaf entries
 //! (header included), so an aborted transaction leaves no version behind — which is precisely

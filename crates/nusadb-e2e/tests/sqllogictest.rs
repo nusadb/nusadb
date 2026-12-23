@@ -1016,6 +1016,11 @@ fn slt_p5_sequence_defaults() {
 }
 
 #[test]
+fn slt_p1_fk_set_default() {
+    run_slt("tests/slt/p1_ddl/fk_set_default.slt");
+}
+
+#[test]
 fn slt_p13_length_log_case() {
     run_slt("tests/slt/p13_functions/length_log_case.slt");
 }

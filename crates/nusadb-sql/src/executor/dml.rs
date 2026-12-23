@@ -5027,11 +5027,12 @@ impl DeleteWalk {
                     }
                     self.null_tables.entry(child.id).or_insert(child);
                 },
-                // SET DEFAULT needs a column DEFAULT clause, which the CREATE TABLE surface does
-                // not yet carry: reject honestly rather than silently nulling.
+                // SET DEFAULT is accepted in a definition but not run: reject honestly rather than
+                // silently nulling.
                 nusadb_core::FkAction::SetDefault => {
                     return Err(Error::Unsupported(format!(
-                        "foreign key \"{}\" ON DELETE SET DEFAULT is not supported (no column DEFAULT)",
+                        "foreign key \"{}\" ON DELETE SET DEFAULT cannot run: setting the referencing \
+                         columns to their defaults is not supported",
                         fk.name
                     )));
                 },
@@ -5106,7 +5107,7 @@ fn table_is_fk_parent(
 /// Enforce referential actions when a parent `table`'s rows are updated: for any row whose
 /// PRIMARY KEY changed, apply each pointing foreign key's `ON UPDATE` action to the children that
 /// referenced the *old* key — `NO ACTION`/`RESTRICT` (reject), `CASCADE` (rewrite the child FK to
-/// the new key), or `SET NULL` (null the child FK). `SET DEFAULT` is rejected (no column DEFAULT).
+/// the new key), or `SET NULL` (null the child FK). `SET DEFAULT` is rejected when it has to run.
 /// Refuse when a repairing `ON UPDATE` action would have to rewrite a row this statement is already
 /// rewriting.
 ///
@@ -5355,7 +5356,8 @@ fn parent_update_step(
                 },
                 nusadb_core::FkAction::SetDefault => {
                     return Err(Error::Unsupported(format!(
-                        "foreign key \"{}\" ON UPDATE SET DEFAULT is not supported (no column DEFAULT)",
+                        "foreign key \"{}\" ON UPDATE SET DEFAULT cannot run: setting the referencing \
+                         columns to their defaults is not supported",
                         fk.name
                     )));
                 },

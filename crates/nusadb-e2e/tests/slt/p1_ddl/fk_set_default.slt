@@ -1,0 +1,30 @@
+# p1_ddl/fk_set_default: ON DELETE / ON UPDATE SET DEFAULT are accepted in a definition, and a
+# statement that would run them is refused with a message that says so (the column's own DEFAULT
+# is not what is missing).
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)
+
+statement ok
+INSERT INTO p VALUES (0), (1)
+
+statement ok
+INSERT INTO c VALUES (10, 1)
+
+statement error ON DELETE SET DEFAULT cannot run: setting the referencing columns to their defaults is not supported
+DELETE FROM p WHERE id = 1
+
+statement error ON UPDATE SET DEFAULT cannot run: setting the referencing columns to their defaults is not supported
+UPDATE p SET id = 2 WHERE id = 1
+
+# A row no child references is deleted as usual.
+statement ok
+DELETE FROM p WHERE id = 0
+
+query II
+SELECT id, pid FROM c
+----
+10 1

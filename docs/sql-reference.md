@@ -4678,8 +4678,16 @@ unchanged. The two also compare and unify, the `TIMESTAMP` side read in the sess
 
 The engine does not insert implicit coercions between unrelated types. Cast explicitly with
 `::TYPE` when mixing them. The exceptions are the numeric widenings, `DATE` / `TIMESTAMP` /
-`TIMESTAMPTZ` mixing, a quoted literal taking the type it is compared with or assigned to, and a
-bare `NULL` taking the type its operator needs.
+`TIMESTAMPTZ` mixing, a quoted literal taking the type it is compared with or assigned to, a
+bare `NULL` taking the type its operator needs, a `NUMERIC` or floating point value assigned to an
+integer column, and `||` with one text operand.
+
+A `NUMERIC` or floating point value assigned to an integer column (`INSERT`, `UPDATE`, and the other
+assignments listed below) is rounded to the nearest integer, a `NUMERIC` half away from zero and a
+floating point value half to even: `2.5` stores `3` and `-2.5` stores `-3`, while `2.5::FLOAT8`
+stores `2`. A value past the column's width is `22003`. `||` with a text operand on one side
+converts the other operand to its text, so `'a' || 1` is `'a1'` and `'d' || true` is `'dtrue'`; with
+no text operand, as in `1 || 2`, it is refused (`42804`).
 
 A quoted literal assigned to a column takes the column's type wherever a statement assigns one:
 `INSERT ... VALUES`, `UPDATE ... SET` (with or without `FROM`), `ON CONFLICT DO UPDATE SET`, a
@@ -4883,7 +4891,8 @@ message rather than half-implemented:
 - full-text configurations other than `simple`, `english`, and `indonesian`, and full-text prefix matching;
 - `IGNORE NULLS` / `RESPECT NULLS` on window functions;
 - a `DEFAULT` or `COLLATE` on a domain;
-- `LANGUAGE` other than `SQL` for functions and procedures;
+- a `LANGUAGE` other than `SQL` or `nusascript` for a function, or other than `SQL` for a procedure
+  (whose body may still be a NusaScript `BEGIN ... END` block);
 - a type, domain or materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW
   ... CONCURRENTLY` or `... WITH NO DATA`;
 - a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
