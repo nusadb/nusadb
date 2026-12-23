@@ -286,32 +286,40 @@ pub(super) fn run_function_block(
     }
 }
 
-/// Evaluate a SQL function's `body` (`SELECT <expr>`, as validated at `CREATE FUNCTION`) with its
-/// parameters bound to `params`, by name and as `$1`..`$n`, and coerce the value to `return_ty`.
+/// Evaluate the body of the SQL function `def` (`SELECT <expr>`, as validated at `CREATE FUNCTION`)
+/// for a call that evaluated its arguments first, and coerce the value to its return type.
+///
+/// The arguments' values, `params`, of the types `param_tys` the argument expressions have, take the
+/// place of the parameters exactly where inlining the call would put the argument expressions (by
+/// position and by name, outside subqueries; see [`crate::params::substitute_param_exprs`]), so a
+/// name resolves as in the inlined call: a column of a subquery's `FROM` keeps its name.
 pub(super) fn run_sql_function_body(
-    body: &str,
+    def: &crate::planner::NusaCallDef,
     params: &[ast::Value],
-    param_names: &[String],
+    param_tys: &[ColumnType],
     engine: &dyn StorageEngine,
     txn: TxnId,
-    return_ty: ColumnType,
 ) -> Result<ast::Value, Error> {
-    let ast::Statement::Select(select) = crate::parse(body)? else {
+    let ast::Statement::Select(select) = crate::parse(&def.body)? else {
         return Err(Error::Unsupported(
             "a SQL function body is not a SELECT".to_owned(),
         ));
     };
-    let Some(ast::SelectItem::Expr { expr, .. }) = select.projection.into_iter().next() else {
+    let Some(ast::SelectItem::Expr { mut expr, .. }) = select.projection.into_iter().next() else {
         return Err(Error::Unsupported(
             "a SQL function body has no scalar expression".to_owned(),
         ));
     };
-    let mut env = Env::new();
-    for (name, value) in param_names.iter().zip(params) {
+    let mut values = Vec::with_capacity(params.len());
+    for (value, &ty) in params.iter().zip(param_tys) {
         super::eval::room_for_copy(value)?;
-        env.insert(name.clone(), value.clone());
+        values.push(column_value(value, ty));
     }
-    super::eval::cast_value(eval_value(&expr, &env, params, engine, txn)?, return_ty)
+    crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names);
+    super::eval::cast_value(
+        eval_value(&expr, &Env::new(), &[], engine, txn)?,
+        def.return_type,
+    )
 }
 
 /// Execute a block, honoring its `EXCEPTION WHEN OTHERS THEN` handler: if the body errors and

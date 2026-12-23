@@ -147,19 +147,19 @@ fn invoke_nusa_function(
     )
 }
 
-/// Run a SQL function's `body` (`SELECT <expr>`) over the evaluated `arg_values`, for a call that is
-/// not inlined so that each argument is evaluated once; the result is coerced to `return_type`.
+/// Run the body of the SQL function `def` (`SELECT <expr>`) over the evaluated `arg_values`, of the
+/// types `arg_types`, for a call that is not inlined so that each argument is evaluated once; the
+/// result is coerced to the declared return type.
 fn invoke_sql_function(
-    name: &str,
-    body: &str,
-    param_names: &[String],
+    def: &crate::planner::NusaCallDef,
     arg_values: &[ast::Value],
-    return_type: ColumnType,
+    arg_types: &[ColumnType],
 ) -> Result<ast::Value, Error> {
     let Some(ctx) = EXEC_CONTEXT.with(Cell::get) else {
         return Err(Error::Unsupported(format!(
-            "function `{name}` cannot be called in this context with an argument that must be \
-             evaluated once"
+            "function `{}` cannot be called in this context with an argument that must be \
+             evaluated once",
+            def.name
         )));
     };
     crate::stack::check()?;
@@ -167,14 +167,7 @@ fn invoke_sql_function(
     // pinned for the whole of the statement's execution on this thread, and this is reached only
     // from within that execution.
     let engine: &dyn StorageEngine = unsafe { &*ctx.engine };
-    super::script::run_sql_function_body(
-        body,
-        arg_values,
-        param_names,
-        engine,
-        ctx.txn,
-        return_type,
-    )
+    super::script::run_sql_function_body(def, arg_values, arg_types, engine, ctx.txn)
 }
 
 /// Read an `OuterColumn` from the bound outer-row stack: `level = 1` is the innermost enclosing
@@ -445,13 +438,8 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
                 return Ok(ast::Value::Null);
             }
             if def.sql_body {
-                return invoke_sql_function(
-                    &def.name,
-                    &def.body,
-                    &def.param_names,
-                    &values,
-                    def.return_type,
-                );
+                let types: Vec<ColumnType> = args.iter().map(|arg| arg.ty).collect();
+                return invoke_sql_function(def, &values, &types);
             }
             invoke_nusa_function(
                 &def.name,
