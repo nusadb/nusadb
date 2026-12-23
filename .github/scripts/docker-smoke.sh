@@ -386,7 +386,11 @@ stop "$old"
 start "$c" "$c" -m 1g --memory-swap 1g "$image"
 check "upgrade: rows" "5000,12502500" "$(rows "$c" 'SELECT count(*), sum(v) FROM u')"
 check "upgrade: matview" "5000" "$(rows "$c" 'SELECT c FROM mu')"
-check "upgrade: serial" "5001" "$(rows "$c" 'INSERT INTO u (v) VALUES (1) RETURNING id')"
+# A sequence records a block of 32 values on disk at a time, so after a restart the next id
+# may skip the rest of the last block. It must come after every id the old release handed out.
+id="$(rows "$c" 'INSERT INTO u (v) VALUES (1) RETURNING id')"
+check "upgrade: serial after the old ids, within one block" "yes" \
+    "$(if [ "$id" -gt 5000 ] 2>/dev/null && [ "$id" -le 5032 ]; then echo yes; else echo "no: $id"; fi)"
 check "upgrade: grant" "5001" "$(rows "$c" 'SELECT count(*) FROM u' -u r2)"
 stop "$c"
 
