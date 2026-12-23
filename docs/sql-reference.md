@@ -2553,8 +2553,12 @@ with a policy, the writer a trigger fires for, the owner refreshing a materializ
 A NusaScript function whose body ends without reaching a `RETURN <value>` fails with `2F005`. A
 function may call itself, directly or through other functions, triggers and views, as deep as the
 stack its statement runs on holds; a recursion that goes deeper is refused with `54001` (stack
-depth limit exceeded), and the session goes on. A SQL function is inlined where it is called, so
-one that calls itself, directly or through others, is refused with `54000`.
+depth limit exceeded), and the session goes on. A SQL function cannot call itself: a call of one
+inside its own body or its own argument, directly or through other SQL functions (`f(f(1))`
+included), is refused with `54000`, whether the call is inlined or evaluates its arguments first
+(see [Functions](#functions)). A statement that is run stops at its statement timeout or on a
+cancel request also while its calls are being expanded; describing a statement without running it
+is not stopped.
 
 ### Procedures and `CALL`
 

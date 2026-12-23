@@ -191,7 +191,7 @@ async fn nesting_composed_across_definitions_is_answered_or_refused() {
         .await;
     }
     assert_eq!(one(root, "SELECT f199(0)").await, "200");
-    // A SQL function cannot call itself: it is inlined where it is called.
+    // A SQL function cannot call itself, directly or through others.
     ok(
         root,
         "CREATE OR REPLACE FUNCTION f0(x INT) RETURNS INT LANGUAGE sql AS 'SELECT f5(x) + 1'",
@@ -204,6 +204,120 @@ async fn nesting_composed_across_definitions_is_answered_or_refused() {
     ok(root, "CREATE OR REPLACE VIEW cyc_a AS SELECT a FROM cyc_b").await;
     refused(root, "SELECT * FROM cyc_a", "42P17").await;
     assert_eq!(one(root, "SELECT count(*) FROM v100").await, "1");
+}
+
+/// Run `body`, a test over an in-process server, on a thread and runtime of its own, and fail if it
+/// has not finished within `secs` seconds. A statement that never ends keeps its server thread busy,
+/// and the runtime it runs on cannot shut down while it is, so the test is failed from here rather
+/// than left waiting; the busy thread is left behind.
+fn within<Fut>(secs: u64, body: impl FnOnce() -> Fut + Send + 'static)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(body());
+        done.send(()).unwrap();
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(()) => {},
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the test did not finish within {secs} seconds")
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the test failed"),
+    }
+}
+
+/// A SQL function that calls itself is refused with `54000` also when its call evaluates its
+/// arguments first (a `STRICT` call with a volatile argument), directly, through another function
+/// or in its own argument; and planning such calls nested takes time in proportion to the depth.
+#[test]
+fn sql_calls_that_evaluate_arguments_first_do_not_recurse() {
+    within(60, || async {
+        let mut db = Db::new().await;
+        let root = &mut db.root;
+        ok(
+            root,
+            "CREATE FUNCTION rs(x INT) RETURNS INT STRICT LANGUAGE sql AS 'SELECT x'",
+        )
+        .await;
+        ok(
+            root,
+            "CREATE OR REPLACE FUNCTION rs(x INT) RETURNS INT STRICT LANGUAGE sql AS \
+             'SELECT CASE WHEN x <= 0 THEN 0 ELSE rs((x - 1 + random() * 0)::INT) + 1 END'",
+        )
+        .await;
+        refused(root, "SELECT rs(3)", "54000").await;
+        refused(root, "SELECT rs((3 + random() * 0)::INT)", "54000").await;
+        ok(
+            root,
+            "CREATE FUNCTION ra(x INT) RETURNS INT STRICT LANGUAGE sql AS 'SELECT x'",
+        )
+        .await;
+        ok(
+            root,
+            "CREATE FUNCTION rb(x INT) RETURNS INT STRICT LANGUAGE sql AS \
+             'SELECT ra((x + random() * 0)::INT)'",
+        )
+        .await;
+        ok(
+            root,
+            "CREATE OR REPLACE FUNCTION ra(x INT) RETURNS INT STRICT LANGUAGE sql AS \
+             'SELECT rb((x + random() * 0)::INT)'",
+        )
+        .await;
+        refused(root, "SELECT ra((1 + random() * 0)::INT)", "54000").await;
+        ok(
+            root,
+            "CREATE FUNCTION up0(x INT) RETURNS INT STRICT LANGUAGE sql AS 'SELECT x + 1'",
+        )
+        .await;
+        refused(root, "SELECT up0(up0((random() * 0)::INT))", "54000").await;
+        for i in 1..=40 {
+            ok(
+                root,
+                &format!(
+                    "CREATE FUNCTION up{i}(x INT) RETURNS INT STRICT LANGUAGE sql AS 'SELECT x + 1'"
+                ),
+            )
+            .await;
+        }
+        // Forty levels that each doubled the work would not finish within the deadline.
+        let nested = (1..=40).fold("(random() * 0)::INT".to_owned(), |arg, i| {
+            format!("up{i}({arg})")
+        });
+        assert_eq!(one(root, &format!("SELECT {nested}")).await, "40");
+        assert_eq!(one(root, "SELECT 1").await, "1");
+    });
+}
+
+/// Planning nested SQL functions whose bodies read their parameter twice can take long, so a
+/// statement timeout ends it with `57014`.
+#[test]
+fn a_statement_timeout_ends_a_long_planning() {
+    within(60, || async {
+        let mut db = Db::new().await;
+        let root = &mut db.root;
+        for i in 1..=40 {
+            ok(
+                root,
+                &format!(
+                    "CREATE FUNCTION twice{i}(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + x - x'"
+                ),
+            )
+            .await;
+        }
+        let nested = (1..=40).fold("1".to_owned(), |arg, i| format!("twice{i}({arg})"));
+        ok(root, "SET statement_timeout = '300ms'").await;
+        refused(root, &format!("SELECT {nested}"), "57014").await;
+        ok(root, "SET statement_timeout = 0").await;
+        assert_eq!(one(root, "SELECT 1").await, "1");
+    });
 }
 
 /// Statements nested in their text up to the bound are answered; past it they are refused before

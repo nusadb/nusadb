@@ -758,6 +758,20 @@ pub(crate) fn expr_is_volatile(expr: &TypedExpr) -> bool {
     false
 }
 
+/// Run `work`, the evaluation of the body of the SQL function `name` for a call that evaluated its
+/// arguments first, with the function counted as being expanded, as while its body is inlined: a
+/// call of it inside the body, directly or through other functions, is refused with `54000`.
+///
+/// # Errors
+/// `54000` when the function is already being expanded on this thread; otherwise what `work` gives.
+pub(crate) fn running_sql_function_body<R>(
+    name: &str,
+    work: impl FnOnce() -> Result<R, Error>,
+) -> Result<R, Error> {
+    let _expanding = expanding_sql_function(name)?;
+    work()
+}
+
 /// Whether evaluating `expr` twice may give two values or do something twice: it is volatile (see
 /// [`expr_is_volatile`]) or runs a subquery, whose query may itself call a volatile function.
 pub(crate) fn expr_must_run_once(expr: &TypedExpr) -> bool {

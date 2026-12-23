@@ -1055,14 +1055,16 @@ fn analyze_advisory_function(
 }
 
 thread_local! {
-    /// The SQL functions being inlined on this thread, outermost first: a function met again inside
-    /// its own body calls itself (directly or through others), which inlining cannot end. How deep a
-    /// chain of distinct functions goes is bounded by the stack check of the analysis.
+    /// The SQL functions whose body is being expanded on this thread, outermost first: inlined where
+    /// they are called, or run for a call that evaluates its arguments first
+    /// ([`super::running_sql_function_body`]). A function met again inside its own body calls itself
+    /// (directly or through others), which is refused. How deep a chain of distinct functions goes
+    /// is bounded by the stack check of the analysis.
     static FNS_INLINING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Takes the function [`analyze_sql_function`] is inlining off [`FNS_INLINING`] again.
-struct InliningFn;
+pub(super) struct InliningFn;
 
 impl Drop for InliningFn {
     fn drop(&mut self) {
@@ -1070,9 +1072,24 @@ impl Drop for InliningFn {
     }
 }
 
+/// Counts the SQL function `name` as being expanded until the returned guard drops, or refuses it
+/// with `54000` when it already is: it would call itself.
+pub(super) fn expanding_sql_function(name: &str) -> Result<InliningFn, Error> {
+    if FNS_INLINING.with(|fns| fns.borrow().iter().any(|f| f == name)) {
+        return Err(Error::LimitExceeded(format!(
+            "function `{name}` calls itself: a SQL function cannot call itself, directly or \
+             through other functions"
+        )));
+    }
+    FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
+    Ok(InliningFn)
+}
+
 /// Inline a SQL scalar function: substitute the call's argument expressions for the body's
 /// `$1..$n` and analyze the resulting expression in place of the call, against the caller's scope.
 /// A function that calls itself, directly or through others, is refused: inlining it would not end.
+/// A `STRICT` call whose arguments must each be evaluated once runs per row instead
+/// ([`strict_call_per_row`]).
 fn analyze_sql_function(
     name: &str,
     func: &crate::analyzer::FunctionDef,
@@ -1102,19 +1119,14 @@ fn analyze_sql_function(
             found: args.len(),
         });
     }
+    // Expanding nested calls can take long; a statement timeout or a cancel ends it here.
+    crate::cancel::check()?;
     if let Some(call) =
-        sql_call_running_args_once(name, func, args, scope, catalog, aggregates.as_deref_mut())?
+        strict_call_per_row(name, func, args, scope, catalog, aggregates.as_deref_mut())?
     {
         return Ok(call);
     }
-    if FNS_INLINING.with(|fns| fns.borrow().iter().any(|f| f == name)) {
-        return Err(Error::LimitExceeded(format!(
-            "function `{name}` calls itself: a SQL function is inlined where it is called, so it \
-             cannot recurse"
-        )));
-    }
-    FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
-    let _inlining = InliningFn;
+    let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.
     let caller_is_a_body = super::in_routine_body();
     let _spliced = SplicedArgs::open();
@@ -1176,38 +1188,49 @@ fn analyze_sql_function(
     })
 }
 
-/// The call of a SQL function that is not inlined because inlining would evaluate an argument more
-/// than once, or `None` when it can be inlined. A `STRICT` function tests each argument for `NULL`
-/// before its body reads it, so inlining copies each argument into the test and into the body; that
-/// is harmless for a column or a constant but not for an argument whose value may change between
-/// evaluations or that runs a query (`f(nextval('s'))` would take two values). Such a call evaluates
-/// each argument once and runs the body over the values, as a NusaScript function's call does.
-fn sql_call_running_args_once(
+/// The call of a `STRICT` SQL function that is not inlined because inlining would evaluate an
+/// argument more than once, or `None` when it is inlined.
+///
+/// A `STRICT` function tests each argument for `NULL` before its body reads it, so inlining copies
+/// each argument into the test and into the body; that is harmless for a column or a constant but
+/// not for an argument whose value may change between evaluations or that runs a query
+/// (`f(nextval('s'))` would take two values). Such a call evaluates each argument once and runs the
+/// body over the values. The arguments are analyzed once, as the inlined call's are: with the
+/// function counted as being expanded, so `f(f(random()))` is refused as `f(f(1))` is. A function
+/// that is not `STRICT` is always inlined.
+fn strict_call_per_row(
     name: &str,
     func: &crate::analyzer::FunctionDef,
     args: &[ast::Expr],
     scope: &[ScopedColumn],
     catalog: &dyn Catalog,
-    aggregates: Option<&mut Vec<AggregateCall>>,
+    mut aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<Option<TypedExpr>, Error> {
     if !func.attributes.strict {
         return Ok(None);
     }
-    let must_run_once = {
-        // Only the arguments' volatility is read here; the call's names are bound below or where
-        // the call is inlined.
-        let _not_recorded = super::pause_bindings();
-        args.iter().enumerate().any(|(i, arg)| {
-            let hint = func.param_types.get(i).copied().flatten();
-            let mut aggregates_here = Vec::new();
-            analyze_expr_agg(arg, scope, catalog, hint, Some(&mut aggregates_here))
-                .is_ok_and(|typed| super::expr_must_run_once(&typed))
-        })
-    };
-    if !must_run_once {
-        return Ok(None);
+    let _expanding = expanding_sql_function(name)?;
+    let aggregates_before = aggregates.as_deref().map_or(0, Vec::len);
+    let mut typed_args = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let hint = func.param_types.get(i).copied().flatten();
+        typed_args.push(analyze_expr_agg(
+            arg,
+            scope,
+            catalog,
+            hint,
+            aggregates.as_deref_mut(),
+        )?);
     }
-    call_per_row(name, func, args, scope, catalog, aggregates, true).map(Some)
+    if typed_args.iter().any(super::expr_must_run_once) {
+        return Ok(Some(per_row_call(name, func, typed_args, true)));
+    }
+    // Inlined: the arguments are analyzed again in the body, and the aggregates they hold are
+    // collected there.
+    if let Some(aggregates) = aggregates {
+        aggregates.truncate(aggregates_before);
+    }
+    Ok(None)
 }
 
 /// A call of `func` that the executor runs once per row through the per-statement execution context
@@ -1235,7 +1258,17 @@ fn call_per_row(
             aggregates.as_deref_mut(),
         )?);
     }
-    Ok(TypedExpr {
+    Ok(per_row_call(name, func, typed_args, sql_body))
+}
+
+/// The per-row call of `func` over its typed arguments (see [`call_per_row`]).
+fn per_row_call(
+    name: &str,
+    func: &crate::analyzer::FunctionDef,
+    typed_args: Vec<TypedExpr>,
+    sql_body: bool,
+) -> TypedExpr {
+    TypedExpr {
         kind: TypedExprKind::NusaCall {
             args: typed_args,
             def: Box::new(crate::planner::NusaCallDef {
@@ -1248,7 +1281,7 @@ fn call_per_row(
             }),
         },
         ty: super::expr_type(func.return_type),
-    })
+    }
 }
 
 /// The body of a `STRICT` SQL function, `body`, made to give `NULL` without being evaluated when any

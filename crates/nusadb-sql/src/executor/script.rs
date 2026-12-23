@@ -292,7 +292,9 @@ pub(super) fn run_function_block(
 /// The arguments' values, `params`, of the types `param_tys` the argument expressions have, take the
 /// place of the parameters exactly where inlining the call would put the argument expressions (by
 /// position and by name, outside subqueries; see [`crate::params::substitute_param_exprs`]), so a
-/// name resolves as in the inlined call: a column of a subquery's `FROM` keeps its name.
+/// name resolves as in the inlined call: a column of a subquery's `FROM` keeps its name. A call of
+/// the function inside its own body, directly or through others, is refused with `54000`, as when it
+/// is inlined.
 pub(super) fn run_sql_function_body(
     def: &crate::planner::NusaCallDef,
     params: &[ast::Value],
@@ -316,10 +318,10 @@ pub(super) fn run_sql_function_body(
         values.push(column_value(value, ty));
     }
     crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names);
-    super::eval::cast_value(
-        eval_value(&expr, &Env::new(), &[], engine, txn)?,
-        def.return_type,
-    )
+    let value = crate::analyzer::running_sql_function_body(&def.name, || {
+        eval_value(&expr, &Env::new(), &[], engine, txn)
+    })?;
+    super::eval::cast_value(value, def.return_type)
 }
 
 /// Execute a block, honoring its `EXCEPTION WHEN OTHERS THEN` handler: if the body errors and
