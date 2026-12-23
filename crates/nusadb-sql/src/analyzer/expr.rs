@@ -1177,13 +1177,11 @@ fn analyze_sql_function(
 }
 
 /// The call of a SQL function that is not inlined because inlining would evaluate an argument more
-/// than once, or `None` when it can be inlined. Inlining copies each argument wherever the body reads
-/// its parameter, and a `STRICT` function also tests each argument for `NULL` before the body runs.
-/// That is harmless for a column or a constant, but not for an argument whose value may change
-/// between evaluations or that runs a query (`f(nextval('s'))` would take two values). A call with
-/// such an argument, to a `STRICT` function or to one whose body reads that parameter more than
-/// once, evaluates each argument once and runs the body over the values, as a NusaScript call does.
-/// An argument whose parameter a body that is not `STRICT` never reads is dropped, as inlined.
+/// than once, or `None` when it can be inlined. A `STRICT` function tests each argument for `NULL`
+/// before its body reads it, so inlining copies each argument into the test and into the body; that
+/// is harmless for a column or a constant but not for an argument whose value may change between
+/// evaluations or that runs a query (`f(nextval('s'))` would take two values). Such a call evaluates
+/// each argument once and runs the body over the values, as a NusaScript function's call does.
 fn sql_call_running_args_once(
     name: &str,
     func: &crate::analyzer::FunctionDef,
@@ -1192,56 +1190,24 @@ fn sql_call_running_args_once(
     catalog: &dyn Catalog,
     aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<Option<TypedExpr>, Error> {
-    let must_run_once: Vec<bool> = {
+    if !func.attributes.strict {
+        return Ok(None);
+    }
+    let must_run_once = {
         // Only the arguments' volatility is read here; the call's names are bound below or where
         // the call is inlined.
         let _not_recorded = super::pause_bindings();
-        args.iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                let hint = func.param_types.get(i).copied().flatten();
-                let mut aggregates_here = Vec::new();
-                analyze_expr_agg(arg, scope, catalog, hint, Some(&mut aggregates_here))
-                    .is_ok_and(|typed| super::expr_must_run_once(&typed))
-            })
-            .collect()
+        args.iter().enumerate().any(|(i, arg)| {
+            let hint = func.param_types.get(i).copied().flatten();
+            let mut aggregates_here = Vec::new();
+            analyze_expr_agg(arg, scope, catalog, hint, Some(&mut aggregates_here))
+                .is_ok_and(|typed| super::expr_must_run_once(&typed))
+        })
     };
-    if !must_run_once.contains(&true) {
-        return Ok(None);
-    }
-    let per_row = func.attributes.strict
-        || parameter_uses(&func.body, &func.param_names, args.len())
-            .iter()
-            .zip(&must_run_once)
-            .any(|(&uses, &once)| once && uses > 1);
-    if !per_row {
+    if !must_run_once {
         return Ok(None);
     }
     call_per_row(name, func, args, scope, catalog, aggregates, true).map(Some)
-}
-
-/// How many times the body of a SQL function, `body` (`SELECT <expr>`), reads each of its `count`
-/// parameters where inlining substitutes them: by position or by name, outside a subquery (see
-/// [`crate::params::substitute_param_exprs`]). A body that does not parse reads none; the inlining
-/// reports why.
-fn parameter_uses(body: &str, param_names: &[String], count: usize) -> Vec<usize> {
-    let Ok(ast::Statement::Select(select)) = crate::parse(body) else {
-        return vec![0; count];
-    };
-    let Some(ast::SelectItem::Expr { mut expr, .. }) = select.projection.into_iter().next() else {
-        return vec![0; count];
-    };
-    // Each parameter is replaced by a text literal no body can hold (it starts and ends with a NUL
-    // character), so its copies can be counted in the substituted expression.
-    let markers: Vec<ast::Expr> = (0..count)
-        .map(|i| ast::Expr::Literal(ast::Value::Text(format!("\u{0}parameter {i}\u{0}"))))
-        .collect();
-    crate::params::substitute_param_exprs(&mut expr, &markers, param_names);
-    let substituted = format!("{expr:?}");
-    markers
-        .iter()
-        .map(|marker| substituted.matches(&format!("{marker:?}")).count())
-        .collect()
 }
 
 /// A call of `func` that the executor runs once per row through the per-statement execution context
