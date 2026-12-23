@@ -2424,7 +2424,11 @@ For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` 
 
 A function is `LANGUAGE SQL` (the default) or NusaScript (`LANGUAGE nusascript`; `plpgsql` is
 accepted as an alias). A SQL body is a single `SELECT <expression>` without `FROM`, inlined at
-each call site. A NusaScript body is a `BEGIN ... END` block whose `RETURN <expr>` produces the
+each call site. Each argument is still evaluated once per call: when an argument may give another
+value each time it is evaluated or runs a query (`nextval('s')`, `random()`, a NusaScript function,
+a subquery) and the function is `STRICT` or its body reads that parameter more than once, the call
+evaluates its arguments first and then runs the body, instead of being inlined. An argument whose
+parameter the body of a function that is not `STRICT` never reads is not evaluated. A NusaScript body is a `BEGIN ... END` block whose `RETURN <expr>` produces the
 value, coerced to the declared `RETURNS` type; it may run several statements, branch, loop, and
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.

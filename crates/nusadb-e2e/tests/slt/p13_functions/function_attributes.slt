@@ -126,6 +126,55 @@ SELECT count(*) FROM strict_log
 ----
 2
 
+# A body that reads a parameter twice still evaluates its argument once; one that reads it once
+# inlines it, and one that never reads it does not evaluate it.
+statement ok
+CREATE SEQUENCE twice_seq
+
+statement ok
+CREATE FUNCTION f_twice(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + $1'
+
+statement ok
+CREATE FUNCTION f_once(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'
+
+statement ok
+CREATE FUNCTION f_never(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 7'
+
+query I
+SELECT f_twice(nextval('twice_seq')::INT)
+----
+2
+
+query I
+SELECT currval('twice_seq')
+----
+1
+
+query I
+SELECT f_twice(f_logged())
+----
+10
+
+query I
+SELECT count(*) FROM strict_log
+----
+3
+
+query II
+SELECT f_once(nextval('twice_seq')::INT), f_never(nextval('twice_seq')::INT)
+----
+3 7
+
+query I
+SELECT currval('twice_seq')
+----
+2
+
+query II
+SELECT f_twice(3), f_twice(NULL)
+----
+6 NULL
+
 # OR REPLACE replaces the attributes with the body.
 statement ok
 CREATE FUNCTION f_def(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT coalesce($1, 0) + 1'
