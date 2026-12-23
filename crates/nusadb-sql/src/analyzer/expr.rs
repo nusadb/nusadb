@@ -2994,6 +2994,28 @@ fn analyze_trunc_unary(
     })
 }
 
+/// LN(x), LOG(x) and LOG10(x) of an integer take it as double precision and return double
+/// precision; of a NUMERIC they return NUMERIC. LOG(b, x) has only the NUMERIC form. Casts the one
+/// integer argument in `args` to double precision and returns `true`, or returns `false`.
+fn integer_log_as_float(args: &mut [TypedExpr]) -> bool {
+    let [only] = args else {
+        return false;
+    };
+    if !is_integer_type(only.ty) {
+        return false;
+    }
+    let placeholder = TypedExpr {
+        kind: TypedExprKind::Literal(ast::Value::Null),
+        ty: ColumnType::Float,
+    };
+    let arg = std::mem::replace(only, placeholder);
+    *only = TypedExpr {
+        kind: TypedExprKind::Cast(Box::new(arg), false),
+        ty: ColumnType::Float,
+    };
+    true
+}
+
 /// Analyze a numeric math built-in. Every argument must be numeric (`INT`/`FLOAT`/
 /// `NUMERIC`) or a bare `NULL` (typed `FLOAT`, so e.g. `ABS(NULL)` is a `FLOAT` `NULL` rather than
 /// ambiguous). Type-preserving functions (`ABS`/`CEIL`/`FLOOR`/`SIGN`/`ROUND`/`MOD`) return the
@@ -3089,6 +3111,9 @@ fn analyze_numeric_function(
             expected: Int,
             found: d.ty,
         });
+    }
+    if is_log && integer_log_as_float(&mut typed_args) {
+        unified = Float;
     }
     let result = if is_log {
         // NUMERIC (unconstrained) for an int/numeric argument; double precision for a float.

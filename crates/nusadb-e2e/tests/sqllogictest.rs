@@ -1006,6 +1006,11 @@ fn slt_p10_temporal_precision() {
 }
 
 #[test]
+fn slt_p13_length_log_case() {
+    run_slt("tests/slt/p13_functions/length_log_case.slt");
+}
+
+#[test]
 fn slt_p13_to_char_zone() {
     run_slt("tests/slt/p13_functions/to_char_zone.slt");
 }

@@ -1,0 +1,28 @@
+# p13_functions/length_log_case: octet_length counts the blank padding of a cast to CHAR(n) as it
+# does for a CHAR(n) column; ln, log and log10 of an integer return double precision (of a numeric,
+# numeric); upper, lower and initcap map each character to one character.
+
+query III
+SELECT octet_length('a'::char(3)), octet_length(CAST('ab' AS CHAR(4))), length('a'::char(3))
+----
+3 4 1
+
+query T
+SELECT CAST(log(100) AS TEXT) || ' ' || CAST(log10(1000) AS TEXT) || ' ' || CAST(ln(1) AS TEXT)
+----
+2 3 0
+
+query T
+SELECT CAST(log(100.0) AS TEXT)
+----
+2.0000000000000000
+
+query T
+SELECT CAST(log(CAST(100 AS BIGINT)) AS TEXT)
+----
+2
+
+query TTT
+SELECT upper('straße é'), lower('ÀÉ'), initcap('straße ßtest élan')
+----
+STRAßE É àé Straße ßtest Élan

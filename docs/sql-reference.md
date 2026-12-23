@@ -3664,11 +3664,15 @@ Regular expressions: `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp
 
 `encode` / `decode` accept `base64`, `hex` and `escape`. `convert_to` / `convert_from` accept `UTF8`.
 
+`upper`, `lower` and `initcap` map each character to one character: a character whose case
+mapping is longer than one character keeps its own (`upper('ß')` is `ß`).
+
 ### Numeric
 
 `abs`, `round`, `trunc`, `ceil`, `ceiling`, `floor`, `sign`, `mod`, `div`, `power`, `pow`, `sqrt`
 (also the prefix `|/` operator; `||/` is `cbrt`),
-`cbrt`, `exp`, `ln`, `log` (`log(x)` is base 10, `log(b, x)` is base `b`), `log10`, `sin`, `cos`,
+`cbrt`, `exp`, `ln`, `log` (`log(x)` is base 10, `log(b, x)` is base `b`; `ln`, `log` and `log10`
+of an integer return `DOUBLE PRECISION`, of a `NUMERIC` a `NUMERIC`), `log10`, `sin`, `cos`,
 `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`,
 `degrees`, `radians`, `pi`, `gcd`, `lcm`, `factorial`, `bit_count`, `to_hex`, `to_number`,
 `width_bucket`, `scale`, `min_scale`, `trim_scale`, `isfinite`, `random`, `setseed`.
@@ -4612,7 +4616,7 @@ SELECT 'a' < 'B' AS byte_order;   -- false: 'B' (0x42) precedes 'a' (0x61)
 `CHAR(n)` is a fixed-width type. A value is stored with its trailing spaces trimmed, so comparison
 and `||` treat `'ab'` and `'ab   '` as equal and `length` counts only the real characters. A `CHAR(n)`
 column read out as a result on its own is blank-padded back to `n` characters, and `octet_length`
-reports that full width.
+reports that full width, as it does for a cast to `CHAR(n)` (`octet_length('a'::char(3))` is 3).
 
 ### `NUMERIC` division precision
 

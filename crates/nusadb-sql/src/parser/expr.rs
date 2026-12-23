@@ -1311,6 +1311,9 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
     {
         return convert_make_interval_named(arg_list.args);
     }
+    // `octet_length(x::char(n))` counts the blank padding of `CHAR(n)`, as it does for such a
+    // column (see the analyzer); the cast reads as a trimmed text, so add the pad here.
+    let mut char_pad = None;
     let mut args = Vec::with_capacity(arg_list.args.len());
     for arg in arg_list.args {
         let expr = match arg {
@@ -1324,7 +1327,26 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
                 | sql::FunctionArgExpr::WildcardWithOptions(_),
             ) => return unsupported("`*` is not valid in this scalar function call"),
         };
+        if name == "octet_length" {
+            char_pad = char_cast_width(&expr);
+        }
         args.push(convert_expr(expr)?);
+    }
+    if let (Some(n), [arg]) = (char_pad, args.as_slice()) {
+        let call = |func| ast::Expr::ScalarFunction {
+            func,
+            args: vec![arg.clone()],
+        };
+        // octet_length(arg) + (n - char_length(arg))
+        return Ok(ast::Expr::Binary {
+            left: Box::new(call(ast::ScalarFunc::OctetLength)),
+            op: ast::BinaryOp::Plus,
+            right: Box::new(ast::Expr::Binary {
+                left: Box::new(ast::Expr::Literal(ast::Value::Int(i64::from(n)))),
+                op: ast::BinaryOp::Minus,
+                right: Box::new(call(ast::ScalarFunc::Length)),
+            }),
+        });
     }
     match name.as_str() {
         "coalesce" => {
@@ -1754,6 +1776,19 @@ pub(super) fn char_cast_limit(ty: &sql::DataType) -> Option<(u32, bool)> {
             Some((u32::try_from(*length).ok()?, blank_padded))
         },
         sql::CharacterLength::Max => None,
+    }
+}
+
+/// The width `n` of `expr` when it is a cast to `CHAR(n)` (in parentheses or not).
+fn char_cast_width(expr: &sql::Expr) -> Option<u32> {
+    match expr {
+        sql::Expr::Nested(inner) => char_cast_width(inner),
+        sql::Expr::Cast { data_type, .. } => {
+            let data_type =
+                super::ddl::bpchar_as_character(data_type).unwrap_or_else(|| data_type.clone());
+            char_cast_limit(&data_type).and_then(|(n, blank_padded)| blank_padded.then_some(n))
+        },
+        _ => None,
     }
 }
 

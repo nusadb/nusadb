@@ -1295,8 +1295,8 @@ fn eval_scalar_function(
         },
         // Over a `tsvector`, LENGTH is the number of distinct lexemes, as an INT.
         (F::Length, [ast::Value::Tsvector(v)]) => Int(i64::from(crate::fts::tsvector_length(v)?)),
-        (F::Upper, [Text(s)]) => Text(s.to_uppercase()),
-        (F::Lower, [Text(s)]) => Text(s.to_lowercase()),
+        (F::Upper, [Text(s)]) => Text(s.chars().map(upper_char).collect()),
+        (F::Lower, [Text(s)]) => Text(s.chars().map(lower_char).collect()),
         // XML_IS_WELL_FORMED[_CONTENT] check content mode; the _DOCUMENT form checks a single root.
         (F::XmlIsWellFormed | F::XmlIsWellFormedContent, [Text(s)]) => {
             ast::Value::Bool(crate::xml::validate(s, crate::xml::XmlMode::Content).is_ok())
@@ -4563,6 +4563,22 @@ fn quote_ident(s: &str) -> String {
     out
 }
 
+/// The upper case of `c` as one character: its upper case when that is one character, else `c`
+/// itself, so `upper('ß')` keeps `ß` rather than growing to `SS`.
+fn upper_char(c: char) -> char {
+    let mut mapped = c.to_uppercase();
+    match (mapped.next(), mapped.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+/// The lower case of `c` as one character: its lower case when that is one character, else the
+/// first character of it (`İ` lowers to `i`).
+fn lower_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 /// `INITCAP(s)` — upper-case the first letter of each word and lower-case the rest. A word
 /// boundary is any non-alphanumeric character.
 fn initcap(s: &str) -> String {
@@ -4570,11 +4586,11 @@ fn initcap(s: &str) -> String {
     let mut at_word_start = true;
     for c in s.chars() {
         if c.is_alphanumeric() {
-            if at_word_start {
-                out.extend(c.to_uppercase());
+            out.push(if at_word_start {
+                upper_char(c)
             } else {
-                out.extend(c.to_lowercase());
-            }
+                lower_char(c)
+            });
             at_word_start = false;
         } else {
             out.push(c);
