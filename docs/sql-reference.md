@@ -2963,8 +2963,8 @@ DEALLOCATE by_country;       -- or DEALLOCATE ALL
 ```
 
 A name stays taken until `DEALLOCATE` frees it: `PREPARE` of a name already prepared on the
-connection is refused (`42P05`), and so is a protocol-level Parse of a named statement that is
-already prepared (Close it first; the unnamed statement is replaced by each Parse).
+connection is refused (`42P05`). A protocol-level Parse is not a `PREPARE`: it replaces the
+statement an earlier Parse made under the same name.
 
 A `$n` may stand wherever a value may: in `VALUES`, in the `SELECT` of an `INSERT ... SELECT`,
 in the `SET` and `WHERE` of an `ON CONFLICT ... DO UPDATE`, and in `RETURNING`, as well as in the
