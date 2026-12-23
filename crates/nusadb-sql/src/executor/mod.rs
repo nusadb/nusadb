@@ -55,7 +55,8 @@ pub use function::{ListedSignature, signature_display};
 pub use function::{role_schema, routine_key, routine_search_path};
 pub use procedure::lookup_procedure_def;
 pub use session_ctx::{
-    canonicalize_bool_setting, check_settable_parameter, check_showable_parameter,
+    SessionWrite, canonical_setting_value, canonicalize_bool_setting, check_settable_parameter,
+    check_showable_parameter, take_session_writes, unset_parameter_value,
 };
 pub use session_ctx::{pin_statement_timezone, stamp_transaction_start, statement_tz_offset_secs};
 
@@ -1036,23 +1037,29 @@ pub fn show_session_variable(name: &str, settings: &HashMap<String, String>) -> 
         .get(name)
         .filter(|_| !crate::is_reserved_setting(name))
         .cloned()
-        .or_else(|| match name {
-            "transaction_isolation" | "default_transaction_isolation" => {
-                Some(isolation_guc_text(IsolationLevel::default()).to_owned())
-            },
-            // A memory/timeout GUC read after a `RESET` (or never set) reports its effective default
-            // rather than an empty string: the process work-memory budget (or spill threshold), and
-            // `0` for a disabled statement timeout.
-            "work_mem" => Some(ops::format_work_mem(ops::reported_work_mem())),
-            "statement_timeout" => Some("0".to_owned()),
-            "max_autocommit_retries" => Some(crate::retry::default_retries().to_string()),
-            _ => session_ctx::builtin_guc_static_default(name).map(ToOwned::to_owned),
-        })
+        .or_else(|| reported_default(name))
         .unwrap_or_default();
     ExecutionResult::Rows {
         columns: vec![name.to_owned()],
         rows: vec![vec![ast::Value::Text(value)]],
         command: RowsCommand::Select,
+    }
+}
+
+/// What `SHOW name` and `current_setting(name)` report for a built-in parameter the session has
+/// not set, or `None` for one with no default to report.
+fn reported_default(name: &str) -> Option<String> {
+    match name {
+        "transaction_isolation" | "default_transaction_isolation" => {
+            Some(isolation_guc_text(IsolationLevel::default()).to_owned())
+        },
+        // A memory/timeout GUC read after a `RESET` (or never set) reports its effective default
+        // rather than an empty string: the process work-memory budget (or spill threshold), and
+        // `0` for a disabled statement timeout.
+        "work_mem" => Some(ops::format_work_mem(ops::reported_work_mem())),
+        "statement_timeout" => Some("0".to_owned()),
+        "max_autocommit_retries" => Some(crate::retry::default_retries().to_string()),
+        _ => session_ctx::builtin_guc_static_default(name).map(ToOwned::to_owned),
     }
 }
 
@@ -2106,7 +2113,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 /// `ScalarUdf`, so a genuine volatile call is never missed; an incidental match (e.g. a quoted
 /// identifier) only skips caching, which is always safe. Keep in step with the analyzer's
 /// `is_volatile_scalar_func`.
-const VOLATILE_PLAN_MARKERS: [&str; 28] = [
+const VOLATILE_PLAN_MARKERS: [&str; 29] = [
     "ScalarUdf",
     // Sequence built-ins advance / read engine + session state per call, so a memoized result would
     // hand out a stale (or duplicate) value — never cache a plan that mentions one.
@@ -2131,6 +2138,7 @@ const VOLATILE_PLAN_MARKERS: [&str; 28] = [
     "CurrentUser",
     "SessionUser",
     "CurrentSetting",
+    "SetConfig",
     "Random",
     "Setseed",
     "UuidGenerateV4",
@@ -2334,7 +2342,18 @@ impl<'engine> Session<'engine> {
         // Whatever this thread raised before belongs to someone else: set it aside, keep only this
         // statement's, and put the rest back.
         let earlier = crate::notice::take_buffer();
-        let result = crate::stack::with_statement_stack(|| self.execute_plan(plan));
+        let _ = session_ctx::take_session_writes();
+        let mut result = crate::stack::with_statement_stack(|| self.execute_plan(plan));
+        // What `set_config` set lasts once the statement succeeded.
+        let writes = session_ctx::take_session_writes();
+        if result.is_ok() {
+            for write in writes {
+                if let Err(e) = self.set_variable(write.name, write.value, write.local) {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
         self.notices.absorb(crate::notice::take_buffer());
         crate::notice::restore(earlier);
         result
@@ -2792,70 +2811,11 @@ impl<'engine> Session<'engine> {
         if name == "transaction_read_only" {
             return self.set_transaction_read_only(value.as_deref());
         }
-        // `work_mem` feeds the executor's budget checks, so an unparseable value is rejected here
-        // at SET time instead of being stored and then silently ignored by
-        // `effective_work_mem`'s fallback.
-        if name.eq_ignore_ascii_case("work_mem")
-            && let Some(v) = &value
-            && ops::parse_work_mem(v).is_none()
-        {
-            return Err(Error::Coded {
-                message: format!(
-                    "invalid value for parameter \"work_mem\": {v:?} — expected an integer with \
-                     an optional kB/MB/GB/TB unit (a bare integer is kilobytes; 0 = unlimited)"
-                ),
-                sqlstate: "22023", // invalid_parameter_value
-            });
-        }
-        // `statement_timeout` arms the wire server's per-statement cancel timer; same loud
-        // SET-time rejection so a typo cannot silently disable the timeout.
-        if name.eq_ignore_ascii_case("statement_timeout")
-            && let Some(v) = &value
-            && crate::cancel::parse_statement_timeout(v).is_none()
-        {
-            return Err(Error::Coded {
-                message: format!(
-                    "invalid value for parameter \"statement_timeout\": {v:?} — expected an \
-                     integer with an optional us/ms/s/min/h/d unit (a bare integer is \
-                     milliseconds; 0 = no timeout)"
-                ),
-                sqlstate: "22023", // invalid_parameter_value
-            });
-        }
-        // `max_autocommit_retries` bounds the auto-commit conflict retry; same loud SET-time
-        // rejection, so a typo cannot leave a session believing it changed the budget.
-        if name == crate::retry::MAX_AUTOCOMMIT_RETRIES
-            && let Some(v) = &value
-            && crate::retry::parse_max_autocommit_retries(v).is_none()
-        {
-            return Err(Error::Coded {
-                message: format!(
-                    "invalid value for parameter \"max_autocommit_retries\": {v:?} — expected a \
-                     non-negative integer (0 = report the first conflict instead of retrying)"
-                ),
-                sqlstate: "22023", // invalid_parameter_value
-            });
-        }
-        // `timezone` is validated and canonicalized at SET time: the stored form is exactly what
-        // `SHOW timezone` reports and what the zone-dependent temporal paths parse back, so an
-        // unusable value must be refused here rather than silently rendering everything in UTC.
-        let mut value = value;
-        if name == "timezone"
-            && let Some(v) = &value
-        {
-            value = Some(canonicalize_timezone_setting(v)?);
-        }
-        // Same loud SET-time validation for the message-threshold level.
-        if name == "client_min_messages"
-            && let Some(v) = &value
-        {
-            value = Some(canonicalize_client_min_messages(v)?);
-        }
-        if name == "default_transaction_read_only"
-            && let Some(v) = &value
-        {
-            value = Some(session_ctx::canonicalize_bool_setting(&name, v)?.to_owned());
-        }
+        // Each value is checked, and brought to the form `SHOW` reports, at SET time, so a typo is
+        // refused rather than stored and silently ignored (shared with the wire server).
+        let value = value
+            .map(|v| session_ctx::canonical_setting_value(&name, &v))
+            .transpose()?;
         let is_search_path = name == "search_path";
         if self.current_txn.is_some() {
             // Record the pre-transaction value once per variable; a plain (session-scoped)
@@ -2870,10 +2830,15 @@ impl<'engine> Session<'engine> {
             }
         } else if local {
             // `SET LOCAL` outside a transaction block has no effect (the reference engine
-            // warns and applies nothing — this engine sends no sub-error messages).
+            // warns and applies nothing; this engine sends no sub-error messages), but an
+            // application's parameter it names is defined from then on.
+            if let Some(empty) = session_ctx::unset_parameter_value(&name) {
+                self.variables.entry(name).or_insert(empty);
+            }
             return Ok(ExecutionResult::VariableSet);
         }
-        match value {
+        // An application's own parameter stays defined, empty, once reset.
+        match value.or_else(|| session_ctx::unset_parameter_value(&name)) {
             Some(v) => {
                 self.variables.insert(name, v);
             },
@@ -3013,7 +2978,7 @@ impl<'engine> Session<'engine> {
             } else {
                 original
             };
-            match settled {
+            match settled.or_else(|| session_ctx::unset_parameter_value(&name)) {
                 Some(v) => {
                     self.variables.insert(name, v);
                 },

@@ -360,7 +360,203 @@ pub(super) fn setting(name: &str) -> Option<String> {
                 .as_ref()
                 .and_then(|ctx| ctx.settings.get(name).cloned())
         })
-        .or_else(|| builtin_guc_static_default(name).map(ToOwned::to_owned))
+        .or_else(|| super::reported_default(name))
+}
+
+/// `current_setting(name [, missing_ok])`: the value of parameter `name` as `SHOW name` reports it.
+/// A parameter that is neither one this engine knows nor one the session set is an error, or with
+/// `missing_ok` a `None` (SQL `NULL`).
+///
+/// # Errors
+/// `42704` for an unrecognized parameter without `missing_ok`.
+pub(super) fn current_setting_value(name: &str, missing_ok: bool) -> Result<Option<String>, Error> {
+    if !crate::is_reserved_setting(name) {
+        if let Some(value) = setting(name) {
+            return Ok(Some(value));
+        }
+        // A built-in parameter with no value to report reads as empty, as `SHOW` gives it.
+        if check_showable_parameter(&name.to_ascii_lowercase(), false).is_ok() {
+            return Ok(Some(String::new()));
+        }
+    }
+    if missing_ok {
+        return Ok(None);
+    }
+    Err(Error::Coded {
+        message: format!(
+            "unrecognized configuration parameter \"{}\"",
+            name.escape_default()
+        ),
+        sqlstate: "42704", // undefined_object
+    })
+}
+
+/// A parameter a running statement set with `set_config`, for the session to keep once the
+/// statement succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWrite {
+    /// The parameter's name, folded to lower case.
+    pub name: String,
+    /// Its new value, or `None` to reset it.
+    pub value: Option<String>,
+    /// Whether it lasts only to the end of the transaction (`is_local`).
+    pub local: bool,
+}
+
+thread_local! {
+    /// The parameters the running statement set with `set_config`, in order.
+    static SESSION_WRITES: RefCell<Vec<SessionWrite>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Take the parameters the last statement on this thread set with `set_config`, leaving none.
+///
+/// The caller applies them to the session when the statement succeeded and drops them when it
+/// failed; one that runs a statement takes them first too, so a write never outlives its statement.
+#[must_use]
+pub fn take_session_writes() -> Vec<SessionWrite> {
+    SESSION_WRITES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// The value a parameter the session had not set takes when it is reset.
+///
+/// So also when a transaction that set it ends without keeping it: an application's own parameter
+/// (a name with a dot) stays defined with an empty value, a built-in one goes back to its default
+/// (`None`).
+#[must_use]
+pub fn unset_parameter_value(name: &str) -> Option<String> {
+    name.contains('.').then(String::new)
+}
+
+/// `set_config(name, value, is_local)`: check and record the change for the session to apply
+/// when the statement succeeds, make it visible to the rest of the statement, and return the
+/// parameter's new value as `SHOW` would report it. A `NULL` value resets the parameter.
+///
+/// # Errors
+/// What `SET` gives for the same name and value (`42704`, `55P02`, `22023`, `0A000`), and `0A000`
+/// for a parameter `SET` changes through its own statement (the transaction's isolation level and
+/// access mode).
+pub(super) fn set_config(name: &str, value: Option<&str>, local: bool) -> Result<String, Error> {
+    if crate::is_reserved_setting(name) || name.eq_ignore_ascii_case(ASSUMED_ROLE_SETTING) {
+        return Err(Error::Coded {
+            message: format!("parameter \"{}\" cannot be changed", name.escape_default()),
+            sqlstate: "55P02", // cant_change_runtime_param
+        });
+    }
+    check_settable_parameter(name)?;
+    let name = name.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "transaction_isolation" | "transaction_read_only"
+    ) {
+        return Err(Error::Unsupported(format!(
+            "set_config of \"{name}\"; use SET TRANSACTION"
+        )));
+    }
+    let value = value
+        .map(|v| canonical_setting_value(&name, v))
+        .transpose()?;
+    let stored = value.clone().or_else(|| unset_parameter_value(&name));
+    SESSION_CONTEXT.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            match &stored {
+                Some(v) => {
+                    ctx.settings.insert(name.clone(), v.clone());
+                },
+                None => {
+                    ctx.settings.remove(&name);
+                },
+            }
+        }
+    });
+    let shown = stored
+        .or_else(|| super::reported_default(&name))
+        .unwrap_or_default();
+    SESSION_WRITES.with(|cell| {
+        cell.borrow_mut().push(SessionWrite { name, value, local });
+    });
+    Ok(shown)
+}
+
+/// The setting the server keeps the role a session switched to with `SET ROLE` under. Written only
+/// by the server; neither `SET` nor `set_config` may change it.
+const ASSUMED_ROLE_SETTING: &str = "nusadb.assumed_role";
+
+/// Check `value` for parameter `name` (folded to lower case) and return the form to store, which
+/// `SHOW` then reports: what `SET name = value` and `set_config(name, value, ...)` both store.
+///
+/// # Errors
+/// `22023` for a value the parameter does not take, and `0A000` for one it names but this engine
+/// does not carry out.
+pub fn canonical_setting_value(name: &str, value: &str) -> Result<String, Error> {
+    let invalid = |expected: &str| Error::Coded {
+        message: format!("invalid value for parameter \"{name}\": {value:?} ({expected})"),
+        sqlstate: "22023", // invalid_parameter_value
+    };
+    let duration = "an integer with an optional us, ms, s, min, h or d unit; a bare integer is \
+                    milliseconds and 0 is no limit";
+    Ok(match name {
+        "timezone" => super::canonicalize_timezone_setting(value)?,
+        "client_min_messages" => super::canonicalize_client_min_messages(value)?,
+        "default_transaction_read_only" => canonicalize_bool_setting(name, value)?.to_owned(),
+        "default_transaction_isolation" => {
+            let level = value.trim().to_ascii_lowercase();
+            if !matches!(
+                level.as_str(),
+                "read uncommitted" | "read committed" | "repeatable read" | "serializable"
+            ) {
+                return Err(Error::Coded {
+                    message: format!(
+                        "invalid value for parameter \"default_transaction_isolation\": {value:?}"
+                    ),
+                    sqlstate: "22023", // invalid_parameter_value
+                });
+            }
+            value.to_owned()
+        },
+        "work_mem" if super::ops::parse_work_mem(value).is_none() => {
+            return Err(invalid(
+                "an integer with an optional kB, MB, GB or TB unit; a bare integer is kilobytes \
+                 and 0 is no limit",
+            ));
+        },
+        "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout"
+            if crate::cancel::parse_statement_timeout(value).is_none() =>
+        {
+            return Err(invalid(duration));
+        },
+        crate::retry::MAX_AUTOCOMMIT_RETRIES
+            if crate::retry::parse_max_autocommit_retries(value).is_none() =>
+        {
+            return Err(invalid(
+                "a non-negative integer; 0 reports the first conflict instead of retrying",
+            ));
+        },
+        "extra_float_digits" => {
+            let digits = value.trim().parse::<i64>().map_err(|_| Error::Coded {
+                message: format!("invalid value for parameter \"{name}\": {value:?}"),
+                sqlstate: "22023", // invalid_parameter_value
+            })?;
+            if !(-15..=3).contains(&digits) {
+                return Err(Error::Coded {
+                    message: format!(
+                        "{digits} is outside the valid range for parameter \"{name}\" (-15 .. 3)"
+                    ),
+                    sqlstate: "22023", // invalid_parameter_value
+                });
+            }
+            // Every value from 1 up gives the shortest text that reads back as the same number,
+            // which is how this engine writes a double precision value; fewer digits are not
+            // carried out.
+            if digits < 1 {
+                return Err(Error::Unsupported(format!(
+                    "extra_float_digits {digits}: a double precision value is always written in \
+                     the shortest form that reads back exactly (values 1 to 3)"
+                )));
+            }
+            digits.to_string()
+        },
+        _ => value.to_owned(),
+    })
 }
 
 /// The server version as one number: major times 10000, plus minor times 100, plus patch, so
@@ -400,12 +596,26 @@ pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
         "Whether each new transaction is read-only.",
     ),
     (
+        "extra_float_digits",
+        "Digits added to a double precision value's text; any value from 1 to 3 gives the \
+         shortest exact form, which is the only one written.",
+    ),
+    (
         "hnsw_ef_search",
         "The candidate list size of a vector index search.",
     ),
     (
+        "idle_in_transaction_session_timeout",
+        "The longest a session may wait inside a transaction block before it is ended; 0 for no \
+         limit.",
+    ),
+    (
         "integer_datetimes",
         "Whether date and time values are kept as integers.",
+    ),
+    (
+        "lock_timeout",
+        "Accepted for compatibility: a lock is never waited for, a conflicting write fails at once.",
     ),
     (
         "max_autocommit_retries",
@@ -465,6 +675,9 @@ pub(super) fn builtin_guc_static_default(name: &str) -> Option<&'static str> {
         // (its effective behavior), while the reported value matches the reference engine.
         "search_path" => "\"$user\", public",
         "default_transaction_read_only" | "transaction_read_only" => "off",
+        // Locks never wait (a conflicting write fails at once), so no lock wait is ever bounded.
+        "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
+        "extra_float_digits" => "1",
         _ => return None,
     })
 }
@@ -559,6 +772,9 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
                 | "default_transaction_isolation"
                 | "transaction_read_only"
                 | "default_transaction_read_only"
+                | "lock_timeout"
+                | "idle_in_transaction_session_timeout"
+                | "extra_float_digits"
         );
     if recognized {
         return Ok(());

@@ -206,6 +206,10 @@ the application wants to give up on a busy row. `SKIP LOCKED` steps over such ro
 which is the usual shape for a job queue: each worker claims a different row and none of them
 conflict.
 
+`SET lock_timeout` is accepted and shown, and changes nothing: there is no lock wait for it to bound.
+`SET idle_in_transaction_session_timeout` ends a session that waits inside a transaction block
+longer than it (`25P03`), and the block is rolled back.
+
 ```sql
 BEGIN;
 SELECT * FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;

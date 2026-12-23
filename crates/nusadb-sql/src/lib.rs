@@ -67,11 +67,11 @@ pub use error::{Error, INTERNAL_ERROR};
 pub use executor::{
     AmbiguousDefault, AmbiguousKeys, ColumnShape, CursorStore, DeadTemporarySchemas, DefaultRepair,
     ExecutionResult, OrphanedSchemaObject, PreparedStore, Row, RowSink, RowsCommand, Session,
-    SettledMatviews, SettledSequences, SettledViews, SpillConfig, StreamOutcome,
-    SyncedDependencies, auto_analyze_stale_tables, canonicalize_bool_setting,
-    canonicalize_client_min_messages, canonicalize_timezone_setting, catalog_approx_row_count,
-    catalog_approx_row_count_in, catalog_list_indexes, catalog_list_indexes_in,
-    catalog_table_stats, catalog_table_stats_in, check_settable_parameter,
+    SessionWrite, SettledMatviews, SettledSequences, SettledViews, SpillConfig, StreamOutcome,
+    SyncedDependencies, auto_analyze_stale_tables, canonical_setting_value,
+    canonicalize_bool_setting, canonicalize_client_min_messages, canonicalize_timezone_setting,
+    catalog_approx_row_count, catalog_approx_row_count_in, catalog_list_indexes,
+    catalog_list_indexes_in, catalog_table_stats, catalog_table_stats_in, check_settable_parameter,
     check_showable_parameter, copy_column_count_in, copy_from, copy_from_bytes_in,
     copy_from_bytes_with_settings_in, copy_from_in, copy_to, copy_to_bytes_in,
     copy_to_bytes_with_columns_in, copy_to_bytes_with_settings_in, copy_to_in,
@@ -95,8 +95,8 @@ pub use executor::{
     set_spill_config, set_spill_encryption, set_spill_limit, set_stages_share, set_work_mem,
     settle_incremental_views, settle_materialized_views, settle_unowned_sequences,
     show_all_session_variables, show_session_variable, spilled_bytes, stamp_transaction_start,
-    statement_tz_offset_secs, sync_routine_dependencies, view_filed_in,
-    view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    statement_tz_offset_secs, sync_routine_dependencies, take_session_writes,
+    unset_parameter_value, view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 pub use executor::{ColumnOrigin, plan_column_origins};
 

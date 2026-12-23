@@ -3863,7 +3863,8 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 ### System
 
 `version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
-`current_catalog`, `current_schema`, `current_setting(name)`, `nusadb_typeof(expr)`,
+`current_catalog`, `current_schema`, `current_setting(name [, missing_ok])`,
+`set_config(name, value, is_local)` (see [Session settings](#session-settings)), `nusadb_typeof(expr)`,
 `nusadb_backend_pid()`, `nusadb_cancel_session(pid)`. `nusadb_backend_pid()` is the process id of
 the session's connection, a `BIGINT`: the `pid` it is listed under in `nusadb_sessions`.
 `current_user`,
@@ -4496,6 +4497,8 @@ SET TIME ZONE '+07';                   -- session zone: UTC/GMT or a fixed offse
 SET client_min_messages = warning;     -- client message threshold
 SET myapp.tenant = '7';                -- application variables need a class prefix
 SELECT current_setting('myapp.tenant');
+SELECT current_setting('myapp.region', true);   -- NULL when the session never set it
+SELECT set_config('myapp.tenant', '8', true);   -- like SET LOCAL; false is like SET
 SHOW search_path;
 RESET search_path;
 RESET ALL;
@@ -4515,8 +4518,14 @@ RESET ALL;
 | `client_min_messages` | client message threshold (`debug5`..`error`); the engine sends no sub-error messages, so any level is honoured |
 | `client_encoding`, `datestyle`, `standard_conforming_strings` | accepted and echoed back; the engine is UTF-8, ISO dates |
 | `application_name` | the name a client gives itself; stored and shown, the engine does not read it (empty until set) |
+| `idle_in_transaction_session_timeout` | ends a session that waits inside a transaction block longer than this (`25P03`), rolling the block back; same units as `statement_timeout`, `0` (the default) for no limit |
+| `lock_timeout` | accepted and shown, with no effect: a lock is never waited for, a conflicting write fails at once (`40001`); same units as `statement_timeout` |
+| `extra_float_digits` | `1` to `3` (default `1`), all giving the shortest text that reads back as the same double precision value, which is how such a value is always written; a lower value is refused (`0A000`) and one outside `-15` to `3` is `22023` |
 | `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`), and it is the same for every 0.1.0 pre-release, so `version()` is the way to tell them apart |
 | `<class>.<name>` | application-defined; any dotted name |
+
+An interval has one text form (`INTERVAL '1 day 2 hours'` reads back as `1 day 02:00:00`), and no
+parameter chooses another: `SET IntervalStyle` and `SHOW IntervalStyle` are `42704`.
 
 `search_path` is `"$user", public` until a session sets it. `"$user"` names the schema named after
 the current role (`CURRENT_USER`, which `SET ROLE` changes) when such a schema exists, and is
@@ -4527,8 +4536,8 @@ for where an unqualified `CREATE` puts an object: a role `alice` with a schema `
 written (`"$user", public`).
 
 The server keeps some per-connection state in settings whose names start with a NUL character.
-They are not parameters: `SET` refuses such a name (`55P02`), `SHOW` reports it as unknown
-(`42704`), and `current_setting` returns `NULL` for it.
+They are not parameters: `SET` and `set_config` refuse such a name (`55P02`), and `SHOW` and
+`current_setting` report it as unknown (`42704`).
 
 `SHOW ALL` lists every parameter in the table above with its current value and a description,
 as `name`, `setting` and `description`, followed in name order by the application parameters the
@@ -4536,9 +4545,19 @@ session has set. `SHOW TRANSACTION ISOLATION LEVEL` is `SHOW transaction_isolati
 `SHOW TIME ZONE` is `SHOW timezone`. `hnsw_ef_search` reads `64` until set: the least candidate
 list a vector index search keeps, which a query widens to its `LIMIT`.
 
-An unrecognised parameter name is an error (`42704`) rather than a silent no-op, in `SET`, `RESET`
-and `SHOW` alike, and a bad value for a known parameter is `22023`. `SHOW` of an application's own
-dotted parameter that the session has not set is `42704` too. `SET NAMES` is not accepted.
+An unrecognised parameter name is an error (`42704`) rather than a silent no-op, in `SET`, `RESET`,
+`SHOW`, `current_setting` and `set_config` alike, and a bad value for a known parameter is `22023`.
+`SHOW` and `current_setting` of an application's own dotted parameter that the session has never
+set are `42704` too; `current_setting(name, true)` returns `NULL` instead. Once a session has set
+such a parameter it stays defined: after `RESET`, or the end of the transaction of a `SET LOCAL`, it
+reads as an empty string. `SET NAMES` is not accepted.
+
+`set_config(name, value, is_local)` sets a parameter as `SET` (or, with `is_local` true,
+`SET LOCAL`) does and returns the value `SHOW` then reports; a `NULL` value resets it. The rest of
+the statement sees the new value, and the session keeps it once the statement succeeds: a
+statement that fails keeps nothing it set. It takes the same names and values as `SET`, except the
+transaction's own `transaction_isolation` and `transaction_read_only` (`0A000`; use
+`SET TRANSACTION`).
 
 `SET LOCAL name = value` scopes the assignment to the current transaction: the value holds until
 `COMMIT` or `ROLLBACK`, then reverts (outside a transaction block it has no effect). A plain

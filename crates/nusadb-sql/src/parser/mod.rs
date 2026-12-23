@@ -7869,6 +7869,13 @@ fn set_value_text(expr: &sql::Expr) -> Result<String, Error> {
     }
     match expr {
         sql::Expr::Identifier(id) => Ok(id.value.clone()),
+        // A negative number (`SET extra_float_digits = -2`).
+        sql::Expr::UnaryOp {
+            op: sql::UnaryOperator::Minus,
+            expr: inner,
+        } if matches!(inner.as_ref(), sql::Expr::Value(v) if matches!(v.value, sql::Value::Number(..))) => {
+            Ok(format!("-{}", set_value_text(inner)?))
+        },
         _ => unsupported("SET value must be a literal or identifier"),
     }
 }

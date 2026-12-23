@@ -1064,6 +1064,27 @@ pub(crate) fn round_temporal(value: &ast::Value, precision: i64) -> ast::Value {
     }
 }
 
+/// `set_config(name, value, is_local)`: a `NULL` value resets the parameter, a `NULL` `is_local`
+/// is false, and a `NULL` name is refused.
+fn eval_set_config(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let [name, value, local] = args else {
+        return Err(Error::FunctionArgs(
+            "set_config() expects 3 arguments".to_owned(),
+        ));
+    };
+    let ast::Value::Text(name) = eval(name, row)? else {
+        return Err(Error::InvalidParameterValue(
+            "set_config() requires a parameter name".to_owned(),
+        ));
+    };
+    let value = match eval(value, row)? {
+        ast::Value::Text(v) => Some(v),
+        _ => None,
+    };
+    let local = matches!(eval(local, row)?, ast::Value::Bool(true));
+    super::session_ctx::set_config(&name, value.as_deref(), local).map(ast::Value::Text)
+}
+
 /// Evaluate a scalar built-in function. Most functions are NULL-strict: every
 /// argument is evaluated and a `NULL` in any of them yields `NULL`. The variadic `CONCAT`/`CONCAT_WS`
 /// are the exception — they skip `NULL` arguments and are dispatched first. The analyzer guarantees
@@ -1249,6 +1270,8 @@ fn eval_scalar_function(
         // STRING_TO_ARRAY is not NULL-strict on its delimiter: a NULL delimiter means "split into
         // individual characters" rather than propagating NULL, so it skips the NULL-strict collection.
         F::StringToArray => return eval_string_to_array(args, row),
+        // SET_CONFIG reads a NULL value as a reset and a NULL `is_local` as false.
+        F::SetConfig => return eval_set_config(args, row),
         _ => {},
     }
     let mut vals = Vec::with_capacity(args.len());
@@ -1667,9 +1690,13 @@ fn eval_scalar_function(
                 ast::Value::Bool(after),
             ],
         ) => json_insert(target, path, new, *after),
-        // `current_setting(name)` → the session setting's value, or NULL if it is unset.
+        // `current_setting(name [, missing_ok])` → the parameter's value as `SHOW` reports it.
         (F::CurrentSetting, [Text(name)]) => {
-            super::session_ctx::setting(name).map_or(ast::Value::Null, Text)
+            super::session_ctx::current_setting_value(name, false)?.map_or(ast::Value::Null, Text)
+        },
+        (F::CurrentSetting, [Text(name), ast::Value::Bool(missing_ok)]) => {
+            super::session_ctx::current_setting_value(name, *missing_ok)?
+                .map_or(ast::Value::Null, Text)
         },
         // Date/time functions. The field is the leading Text literal the analyzer attached.
         // EXTRACT yields an exact NUMERIC; DATE_PART the double-precision form.

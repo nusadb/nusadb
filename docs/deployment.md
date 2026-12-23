@@ -733,8 +733,9 @@ transaction, while one stopped inside a transaction block fails the block, and t
 stays open until the client rolls it back. A session listed `idle in transaction` has no statement
 to stop: its transaction ends when its client commits, rolls back or closes the connection (which
 rolls it back), and `--idle-timeout` closes any connection that waits on its client longer than
-that, inside a transaction block too. The pause is
-capped at 60 seconds. A prepared transaction (two-phase commit, see
+that, inside a transaction block too, while a session's own
+`SET idle_in_transaction_session_timeout` ends it with `25P03` (rolling the block back) once it
+waits inside a block longer than that. The pause is capped at 60 seconds. A prepared transaction (two-phase commit, see
 [transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
 on its coordinator indefinitely, so the checkpoint carries it into the new image instead of
 waiting for it, and the log is truncated as usual.

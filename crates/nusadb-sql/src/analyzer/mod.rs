@@ -2362,7 +2362,8 @@ pub(crate) const fn scalar_func_volatility(func: ast::ScalarFunc, arity: usize) 
         | F::TryAdvisoryLock
         | F::AdvisoryUnlock
         | F::AdvisoryUnlockAll
-        | F::CancelSession => Volatility::Volatile,
+        | F::CancelSession
+        | F::SetConfig => Volatility::Volatile,
         F::Now
         | F::StatementTimestamp
         | F::LocalTimestamp

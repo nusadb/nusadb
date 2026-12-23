@@ -591,9 +591,13 @@ pub enum ScalarFunc {
     /// `SESSION_USER`: the role the session logged in as, as `TEXT`, which `SET ROLE` does not
     /// change. Niladic.
     SessionUser,
-    /// `current_setting(name)` — the value of session setting `name` as `TEXT`, or `NULL` if it is
-    /// unset. Reads the session's `SET`/`RESET` store.
+    /// `current_setting(name [, missing_ok])`: the value of parameter `name` as `TEXT`, as `SHOW`
+    /// reports it. An unknown parameter the session has not set is an error, or `NULL` with
+    /// `missing_ok` true.
     CurrentSetting,
+    /// `set_config(name, value, is_local)`: set parameter `name` to `value` as `SET` (or `SET LOCAL`
+    /// when `is_local`) does, once the statement succeeds, and return the new value.
+    SetConfig,
     /// `EXTRACT(field FROM source)` — a date/time field of `source` as an exact `NUMERIC`. The field
     /// is carried as a lowercase text-literal first argument; `source` is the temporal value.
     Extract,
@@ -1199,6 +1203,7 @@ impl ScalarFunc {
             Self::CurrentUser => "current_user",
             Self::SessionUser => "session_user",
             Self::CurrentSetting => "current_setting",
+            Self::SetConfig => "set_config",
             Self::Extract => "extract",
             Self::DatePart => "date_part",
             Self::DateTrunc => "date_trunc",

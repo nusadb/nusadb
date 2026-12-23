@@ -1521,6 +1521,7 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         "session_user" => F::SessionUser,
         // `current_setting(name)` reads a session `SET` variable.
         "current_setting" => F::CurrentSetting,
+        "set_config" => F::SetConfig,
         // Date/time functions reachable through the ordinary call form. `EXTRACT` has its
         // own special syntax (`EXTRACT(field FROM source)`) handled in `convert_expr`.
         "date_trunc" => F::DateTrunc,

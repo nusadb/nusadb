@@ -737,6 +737,26 @@ where
     }
 }
 
+/// The session's `idle_in_transaction_session_timeout`, or `None` when it is 0 or unset.
+fn idle_in_transaction_timeout(
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+) -> Option<Duration> {
+    let value = settings
+        .lock()
+        .ok()?
+        .get("idle_in_transaction_session_timeout")
+        .cloned()?;
+    nusadb_sql::cancel::parse_statement_timeout(&value).filter(|d| !d.is_zero())
+}
+
+/// Sleep for `duration`, or forever when there is none.
+async fn sleep_for(duration: Option<Duration>) {
+    match duration {
+        Some(d) => tokio::time::sleep(d).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// `read_frame` bounded by an optional idle timeout; an elapsed timeout closes the connection.
 async fn read_with_idle<S>(
     conn: &mut Connection<S>,
@@ -1239,7 +1259,25 @@ where
             session.waiting(state, block_start);
             listed_waiting = true;
         }
+        // A session waiting inside a transaction block longer than its
+        // `idle_in_transaction_session_timeout` is ended; its block is rolled back below.
+        let idle_in_txn = if idle && txn_state.open_txn().is_some() {
+            idle_in_transaction_timeout(&settings)
+        } else {
+            None
+        };
         let frame = tokio::select! {
+            () = sleep_for(idle_in_txn), if idle_in_txn.is_some() => {
+                conn.write_frame(
+                    &error_response_coded(
+                        "terminating connection due to idle-in-transaction timeout",
+                        "25P03", // idle_in_transaction_session_timeout
+                    )
+                    .encode()?,
+                )
+                .await?;
+                break;
+            },
             maybe_notif = notif_rx.recv(), if idle => {
                 match maybe_notif {
                     Some(n) => {
@@ -4296,6 +4334,8 @@ fn run_statement_streaming(
     // Everything past the control statements runs as the assumed role when `SET ROLE` set one, so
     // a switched session's reads and writes are checked against the role it switched to.
     let acting = effective_user(user, settings);
+    // A `set_config` of an earlier statement on this thread is never this statement's.
+    drop(nusadb_sql::take_session_writes());
     let run = stream_stmt_in_state(
         engine,
         stmt,
@@ -4310,6 +4350,8 @@ fn run_statement_streaming(
         point_get_gate,
         bypass_cache,
     );
+    // What `set_config` set lasts once the statement succeeded, as `SET` would have set it.
+    let writes = nusadb_sql::take_session_writes();
     let (outcome, new_state) = match run {
         StmtRun::Done(outcome, new_state) => (outcome, new_state),
         // Nothing survives to the client and state is unchanged — either the gate refused before
@@ -4318,6 +4360,12 @@ fn run_statement_streaming(
         // parameterized one bypasses the cache and the pool simply re-plans it fresh.
         StmtRun::Punt => return StreamedRun::Punt(plan_cache),
     };
+    if outcome.is_ok() {
+        let in_txn = matches!(state, TxnState::Active { .. });
+        for write in writes {
+            store_setting(settings, write.name, write.value, write.local, in_txn);
+        }
+    }
     StreamedRun::Done((
         outcome
             .map(|o| stream_command_tag(&o))
@@ -6299,7 +6347,7 @@ fn end_txn_gucs(settings: &std::sync::Mutex<HashMap<String, String>>, committed:
         } else {
             decode_guc_state(&backup)
         };
-        match settled {
+        match settled.or_else(|| nusadb_sql::unset_parameter_value(&name)) {
             Some(v) => {
                 store.insert(name, v);
             },
@@ -6519,101 +6567,50 @@ fn apply_set_variable(
         name: sv.name.to_ascii_lowercase(),
         ..sv
     };
-    // `timezone` is validated and canonicalized at SET time (shared logic with the embedded
-    // session): the stored form is what `SHOW timezone` reports and what every zone-dependent
-    // temporal path parses back, so an unusable value is refused loudly here.
-    if sv.name == "timezone"
-        && let Some(value) = &sv.value
-    {
-        sv.value = Some(nusadb_sql::canonicalize_timezone_setting(value)?);
-    }
-    // Same loud SET-time validation for the message-threshold level.
-    if sv.name == "client_min_messages"
-        && let Some(value) = &sv.value
-    {
-        sv.value = Some(nusadb_sql::canonicalize_client_min_messages(value)?);
-    }
-    // The default access mode reads as `on` / `off`, whichever spelling set it.
-    if sv.name == "default_transaction_read_only"
-        && let Some(value) = &sv.value
-    {
-        sv.value = Some(nusadb_sql::canonicalize_bool_setting(&sv.name, value)?.to_owned());
-    }
-    if sv
-        .name
-        .eq_ignore_ascii_case("default_transaction_isolation")
-        && let Some(value) = &sv.value
-        && parse_isolation_guc(value).is_none()
-    {
-        return Err(nusadb_sql::Error::Coded {
-            message: format!(
-                "invalid value for parameter \"default_transaction_isolation\": {value:?}"
-            ),
-            sqlstate: "22023", // invalid_parameter_value
-        });
-    }
-    // `work_mem` feeds the executor's statement-effective budget; reject an unparseable value at
-    // SET time instead of storing a string the budget check would then fall back past.
-    if sv.name.eq_ignore_ascii_case("work_mem")
-        && let Some(value) = &sv.value
-        && nusadb_sql::parse_work_mem(value).is_none()
-    {
-        return Err(nusadb_sql::Error::Coded {
-            message: format!(
-                "invalid value for parameter \"work_mem\": {value:?} — expected an integer with \
-                 an optional kB/MB/GB/TB unit (a bare integer is kilobytes; 0 = unlimited)"
-            ),
-            sqlstate: "22023", // invalid_parameter_value
-        });
-    }
-    // `statement_timeout` arms the per-statement cancel timer; same loud SET-time rejection so a
-    // typo cannot silently disable the timeout.
-    if sv.name.eq_ignore_ascii_case("statement_timeout")
-        && let Some(value) = &sv.value
-        && nusadb_sql::cancel::parse_statement_timeout(value).is_none()
-    {
-        return Err(nusadb_sql::Error::Coded {
-            message: format!(
-                "invalid value for parameter \"statement_timeout\": {value:?} — expected an \
-                 integer with an optional us/ms/s/min/h/d unit (a bare integer is milliseconds; \
-                 0 = no timeout)"
-            ),
-            sqlstate: "22023", // invalid_parameter_value
-        });
-    }
-    // `max_autocommit_retries` bounds the auto-commit conflict retry; same loud SET-time rejection,
-    // so a typo cannot leave a connection believing it changed the budget.
-    if sv.name == nusadb_sql::retry::MAX_AUTOCOMMIT_RETRIES
-        && let Some(value) = &sv.value
-        && nusadb_sql::retry::parse_max_autocommit_retries(value).is_none()
-    {
-        return Err(nusadb_sql::Error::Coded {
-            message: format!(
-                "invalid value for parameter \"max_autocommit_retries\": {value:?} — expected a \
-                 non-negative integer (0 = report the first conflict instead of retrying)"
-            ),
-            sqlstate: "22023", // invalid_parameter_value
-        });
+    // Each value is checked, and brought to the form `SHOW` reports, at SET time (shared with the
+    // embedded session): a typo is refused rather than stored and silently ignored.
+    if let Some(value) = &sv.value {
+        sv.value = Some(nusadb_sql::canonical_setting_value(&sv.name, value)?);
     }
     // `SET LOCAL` outside a transaction block has no effect (the reference engine warns and
-    // applies nothing — this engine sends no sub-error messages).
-    if sv.local && !in_txn {
-        return Ok(ExecutionResult::VariableSet);
-    }
-    if let Ok(mut store) = settings.lock() {
-        if in_txn {
-            record_txn_guc(&mut store, &sv.name, sv.value.as_deref(), sv.local);
-        }
-        match sv.value {
-            Some(value) => {
-                store.insert(sv.name, value);
-            },
-            None => {
-                store.remove(&sv.name);
-            },
-        }
-    }
+    // applies nothing; this engine sends no sub-error messages).
+    store_setting(settings, sv.name, sv.value, sv.local, in_txn);
     Ok(ExecutionResult::VariableSet)
+}
+
+/// Store parameter `name`'s new `value` (`None` resets it) in the connection's settings, as
+/// `SET`, or with `local` as `SET LOCAL`, does: inside a transaction block the change is recorded
+/// so the block's end keeps or undoes it, and `SET LOCAL` outside one does nothing. An application's
+/// own parameter that is reset, or named by such a `SET LOCAL`, stays defined, empty.
+fn store_setting(
+    settings: &std::sync::Mutex<HashMap<String, String>>,
+    name: String,
+    value: Option<String>,
+    local: bool,
+    in_txn: bool,
+) {
+    let Ok(mut store) = settings.lock() else {
+        return;
+    };
+    // Outside a block a local change does nothing, but an application's parameter it names is
+    // defined from then on.
+    if local && !in_txn {
+        if let Some(empty) = nusadb_sql::unset_parameter_value(&name) {
+            store.entry(name).or_insert(empty);
+        }
+        return;
+    }
+    if in_txn {
+        record_txn_guc(&mut store, &name, value.as_deref(), local);
+    }
+    match value.or_else(|| nusadb_sql::unset_parameter_value(&name)) {
+        Some(value) => {
+            store.insert(name, value);
+        },
+        None => {
+            store.remove(&name);
+        },
+    }
 }
 
 /// The name of the wire-level system catalog that lists the cluster's databases, following the

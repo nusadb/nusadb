@@ -5139,7 +5139,7 @@ fn show_all_lists_every_parameter_and_client_parameters_read_back() {
         .execute(build_plan(&engine, "SET server_version_num = 1"))
         .unwrap_err();
     assert_eq!(err.code(), "55P02");
-    for sql in ["SHOW lock_timeout", "SHOW nosuch"] {
+    for sql in ["SHOW lock_timeouts", "SHOW nosuch"] {
         let err = session.execute(build_plan(&engine, sql)).unwrap_err();
         assert_eq!(err.code(), "42704", "{sql}");
     }
@@ -9840,9 +9840,10 @@ fn session_functions_end_to_end() {
         }
     }
 
-    // current_setting reads a SET parameter within the same session; an unset name reads back NULL.
-    // An application's own parameter carries a class prefix — that prefix is what distinguishes it
-    // from a misspelled built-in, so a bare unknown name is reported rather than silently stored.
+    // current_setting reads a SET parameter within the same session; a name never set reads back
+    // NULL when missing is ok, and is an error otherwise. An application's own parameter carries a
+    // class prefix: that prefix is what distinguishes it from a misspelled built-in, so a bare
+    // unknown name is reported rather than silently stored.
     {
         let mut session = Session::new(&engine);
         session
@@ -9851,7 +9852,7 @@ fn session_functions_end_to_end() {
         match session
             .execute(build_plan(
                 &engine,
-                "SELECT current_setting('myapp.tenant'), current_setting('myapp.missing')",
+                "SELECT current_setting('myapp.tenant'), current_setting('myapp.missing', true)",
             ))
             .unwrap()
         {

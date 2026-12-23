@@ -1994,8 +1994,11 @@ pub(super) fn analyze_scalar_function(
         | F::Md5
         | F::QuoteLiteral
         | F::QuoteNullable
-        | F::QuoteIdent
-        | F::CurrentSetting => ScalarSig::Fixed(&[Text], &[], Text),
+        | F::QuoteIdent => ScalarSig::Fixed(&[Text], &[], Text),
+        // `current_setting(name [, missing_ok])`.
+        F::CurrentSetting => ScalarSig::Fixed(&[Text], &[ColumnType::Bool], Text),
+        // `set_config(name, value, is_local)`.
+        F::SetConfig => ScalarSig::Fixed(&[Text, Text, ColumnType::Bool], &[], Text),
         // The SHA-2 digests take one BYTEA argument → BYTEA (a bare string literal is coerced to
         // bytea by the unknown-literal rule), so `encode(sha256(x), 'hex')` round-trips.
         F::Sha224 | F::Sha256 | F::Sha384 | F::Sha512 => {
