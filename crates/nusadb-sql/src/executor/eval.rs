@@ -1096,10 +1096,10 @@ pub(crate) fn round_temporal(value: &ast::Value, precision: i64) -> ast::Value {
     let precision = u8::try_from(precision.clamp(0, 6)).unwrap_or(6);
     match value {
         ast::Value::Timestamp(t) => {
-            ast::Value::Timestamp(crate::temporal::round_micros(*t, precision))
+            ast::Value::Timestamp(crate::temporal::round_instant_micros(*t, precision))
         },
         ast::Value::TimestampTz(t) => {
-            ast::Value::TimestampTz(crate::temporal::round_micros(*t, precision))
+            ast::Value::TimestampTz(crate::temporal::round_instant_micros(*t, precision))
         },
         ast::Value::Time(t) => ast::Value::Time(crate::temporal::round_micros(*t, precision)),
         ast::Value::TimeTz(t) => ast::Value::TimeTz(crate::temporal::round_timetz(*t, precision)),

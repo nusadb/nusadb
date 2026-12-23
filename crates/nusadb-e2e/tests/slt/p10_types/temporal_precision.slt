@@ -35,6 +35,35 @@ SELECT CAST('12:00:00.5+07'::timetz(0) AS TEXT)
 ----
 12:00:01+07
 
+# An exact half rounds away from 2000-01-01 00:00:00: down before it (also between 1970 and 2000),
+# up after it.
+query TTT
+SELECT CAST('1985-06-15 12:00:00.5'::timestamp(0) AS TEXT), CAST('1985-06-15 12:00:00.125'::timestamp(2) AS TEXT), CAST('2010-06-15 12:00:00.5'::timestamp(0) AS TEXT)
+----
+1985-06-15 12:00:00 1985-06-15 12:00:00.12 2010-06-15 12:00:01
+
+query TT
+SELECT CAST('1999-12-31 23:59:59.5+00'::timestamptz(0) AS TEXT), CAST('2000-01-01 00:00:00.5+00'::timestamptz(0) AS TEXT)
+----
+1999-12-31 23:59:59+00 2000-01-01 00:00:01+00
+
+query T
+SELECT CAST('1999-12-31 23:59:59.999999'::timestamp(5) AS TEXT)
+----
+2000-01-01 00:00:00
+
+statement ok
+CREATE TABLE ep (a TIMESTAMP(0))
+
+statement ok
+INSERT INTO ep VALUES ('1990-01-01 00:00:00.5'), ('2020-01-01 00:00:00.5')
+
+query T rowsort
+SELECT CAST(a AS TEXT) FROM ep
+----
+1990-01-01 00:00:00
+2020-01-01 00:00:01
+
 # Six digits or no precision keep the value as it is.
 query TT
 SELECT CAST('2024-01-01 00:00:00.123456'::timestamp(6) AS TEXT), CAST('2024-01-01 00:00:00.5'::timestamp AS TEXT)

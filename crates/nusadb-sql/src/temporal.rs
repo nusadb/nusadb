@@ -332,6 +332,35 @@ pub fn round_micros(micros: i64, precision: u8) -> i64 {
     }
 }
 
+/// Microseconds from 1970-01-01 00:00:00, from which instants are counted, to 2000-01-01 00:00:00,
+/// from which the reference engine counts them when it rounds one.
+const MICROS_1970_TO_2000: i64 = 946_684_800_000_000;
+
+/// A `TIMESTAMP` or `TIMESTAMPTZ` instant, `micros` after 1970-01-01, rounded to `precision` digits.
+///
+/// An exact half rounds away from 2000-01-01 00:00:00, as the reference engine counts instants:
+/// down before 2000 and up after it. A precision of six or more leaves the value unchanged; at the
+/// very ends of the range a value that cannot round outward rounds inward.
+#[must_use]
+pub fn round_instant_micros(micros: i64, precision: u8) -> i64 {
+    if precision >= 6 {
+        return micros;
+    }
+    let scale = i128::from(10_i64.pow(6 - u32::from(precision)));
+    let half = scale / 2;
+    let from_2000 = i128::from(micros) - i128::from(MICROS_1970_TO_2000);
+    let rounded = if from_2000 >= 0 {
+        (from_2000 + half) / scale * scale
+    } else {
+        -((half - from_2000) / scale * scale)
+    };
+    let back = rounded + i128::from(MICROS_1970_TO_2000);
+    let inward = if back > 0 { back - scale } else { back + scale };
+    i64::try_from(back)
+        .or_else(|_| i64::try_from(inward))
+        .unwrap_or(micros)
+}
+
 /// A packed `timetz` with its local time rounded to `precision` fractional digits, its zone kept.
 #[must_use]
 pub fn round_timetz(packed: i64, precision: u8) -> i64 {
@@ -2287,6 +2316,66 @@ mod tests {
         assert_eq!(round_micros(86_399_900_000, 0), 86_400_000_000);
         let packed = pack_timetz(43_200_500_000, 25_200);
         assert_eq!(round_timetz(packed, 0), pack_timetz(43_201_000_000, 25_200));
+    }
+
+    /// An instant `y-m-d h:mi:s` plus `micros`, in microseconds after 1970-01-01.
+    fn instant(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, micros: i64) -> i64 {
+        let day = days_from_civil(y, mo, d);
+        day * 86_400_000_000 + ((h * 60 + mi) * 60 + s) * 1_000_000 + micros
+    }
+
+    #[test]
+    fn an_instant_rounds_half_away_from_2000() {
+        let r = round_instant_micros;
+        // After 2000 an exact half rounds up, before it (also before 1970) it rounds down.
+        assert_eq!(
+            r(instant(2010, 6, 15, 12, 0, 0, 500_000), 0),
+            instant(2010, 6, 15, 12, 0, 1, 0)
+        );
+        assert_eq!(
+            r(instant(1985, 6, 15, 12, 0, 0, 500_000), 0),
+            instant(1985, 6, 15, 12, 0, 0, 0)
+        );
+        assert_eq!(
+            r(instant(1960, 6, 15, 12, 0, 0, 500_000), 0),
+            instant(1960, 6, 15, 12, 0, 0, 0)
+        );
+        assert_eq!(
+            r(instant(1985, 6, 15, 12, 0, 0, 125_000), 2),
+            instant(1985, 6, 15, 12, 0, 0, 120_000)
+        );
+        assert_eq!(
+            r(instant(2010, 6, 15, 12, 0, 0, 125_000), 2),
+            instant(2010, 6, 15, 12, 0, 0, 130_000)
+        );
+        // Either side of 1970 and of 2000.
+        assert_eq!(r(500_000, 0), 0);
+        assert_eq!(r(-500_000, 0), -1_000_000);
+        let y2k = instant(2000, 1, 1, 0, 0, 0, 0);
+        assert_eq!(r(y2k + 500_000, 0), y2k + 1_000_000);
+        assert_eq!(r(y2k - 500_000, 0), y2k - 1_000_000);
+        assert_eq!(r(y2k + 499_999, 0), y2k);
+        assert_eq!(r(y2k - 499_999, 0), y2k);
+        // The last half second of 1999 stays in 1999; 0.9999995 more than that carries.
+        assert_eq!(
+            r(instant(1999, 12, 31, 23, 59, 59, 500_000), 0),
+            instant(1999, 12, 31, 23, 59, 59, 0)
+        );
+        assert_eq!(r(instant(1999, 12, 31, 23, 59, 59, 999_999), 0), y2k);
+        assert_eq!(
+            r(instant(2026, 12, 31, 23, 59, 59, 999_999), 5),
+            instant(2027, 1, 1, 0, 0, 0, 0)
+        );
+        // Before the common era.
+        let bc = instant(-100, 3, 1, 10, 0, 0, 500_000);
+        assert_eq!(r(bc, 0), bc - 500_000);
+        assert_eq!(r(bc + 1, 0), bc + 500_000);
+        // Six digits or more leave the value alone; the ends of the range stay in range.
+        assert_eq!(r(123_456_789, 6), 123_456_789);
+        assert_eq!(r(i64::MAX, 0) % 1_000_000, 0);
+        assert!(r(i64::MAX, 0) > i64::MAX - 1_000_000);
+        assert_eq!(r(i64::MIN, 3) % 1_000, 0);
+        assert!(r(i64::MIN, 3) < i64::MIN + 1_000);
     }
 
     use super::*;

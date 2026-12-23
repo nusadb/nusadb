@@ -198,8 +198,10 @@ SELECT now()                                   AS instant,
 from 0 to 6; without `p`, or with a larger one, they keep six. A cast to such a type and every write
 to such a column (`INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `COPY`, a default, a stored generated
 column, a column of a domain over such a type, the rows `ALTER TABLE ... ADD COLUMN` fills) round the
-value to `p` digits, half away from zero, so `'2026-08-30 23:59:59.6'::timestamp(0)` is
-`2026-08-31 00:00:00` and `'23:59:59.9'::time(0)` is `24:00:00`. `ALTER COLUMN ... TYPE
+value to `p` digits, so `'2026-08-30 23:59:59.6'::timestamp(0)` is `2026-08-31 00:00:00` and
+`'23:59:59.9'::time(0)` is `24:00:00`. An exact half rounds away from midnight for a time of day, and
+away from `2000-01-01 00:00:00` for a timestamp: `'2010-06-15 12:00:00.5'::timestamp(0)` is
+`2010-06-15 12:00:01`, but `'1985-06-15 12:00:00.5'::timestamp(0)` is `1985-06-15 12:00:00`. `ALTER COLUMN ... TYPE
 TIMESTAMP(p)` rounds the rows the column holds. A column an earlier release created with a
 precision kept no record of it: its rows stay as stored and new values keep six digits until
 `ALTER COLUMN ... TYPE` gives it the precision again. `INTERVAL(p)` is not accepted.
