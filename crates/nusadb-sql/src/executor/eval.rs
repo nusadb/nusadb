@@ -410,6 +410,10 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             for arg in args {
                 values.push(eval(arg, row)?);
             }
+            // A STRICT function does not run on a NULL argument: the call is NULL.
+            if def.strict && values.iter().any(|v| matches!(v, ast::Value::Null)) {
+                return Ok(ast::Value::Null);
+            }
             invoke_nusa_function(
                 &def.name,
                 &def.body,

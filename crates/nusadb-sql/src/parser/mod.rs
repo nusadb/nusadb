@@ -5355,7 +5355,11 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     // engine writes `LANGUAGE` last); collect them in a small loop. `LANGUAGE` defaults to SQL.
     let mut language: Option<ast::FunctionLanguage> = None;
     let mut body: Option<String> = None;
+    let mut attributes = FunctionAttributeClauses::default();
     loop {
+        if attributes.parse_one(&mut parser)? {
+            continue;
+        }
         if parser.parse_keyword(Keyword::LANGUAGE) {
             if language.is_some() {
                 return unsupported("CREATE FUNCTION with a repeated LANGUAGE clause");
@@ -5402,7 +5406,145 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
         return_type,
         language,
         body,
+        attributes: attributes.declared,
     }))
+}
+
+/// The attribute clauses of a `CREATE FUNCTION`, read in any order between its `RETURNS` type and
+/// the end of the statement, and which of them were given (each may be given once).
+#[derive(Default)]
+struct FunctionAttributeClauses {
+    declared: ast::FunctionAttributes,
+    /// The kinds of clause given so far, one bit each (`VOLATILITY`, `NULL_INPUT`, ...).
+    given: u8,
+}
+
+impl FunctionAttributeClauses {
+    const VOLATILITY: u8 = 1;
+    const NULL_INPUT: u8 = 2;
+    const LEAKPROOF: u8 = 4;
+    const SECURITY: u8 = 8;
+    const PARALLEL: u8 = 16;
+
+    /// Read one attribute clause at the parser's position, returning whether there was one.
+    ///
+    /// `IMMUTABLE`, `STABLE` and `VOLATILE` set the volatility; `STRICT` and `RETURNS NULL ON NULL
+    /// INPUT` make the function strict and `CALLED ON NULL INPUT` keeps it from being so;
+    /// `NOT LEAKPROOF`, `[EXTERNAL] SECURITY INVOKER` and `PARALLEL { SAFE | RESTRICTED | UNSAFE }`
+    /// are accepted and change nothing (a function is never treated as leakproof, it always runs
+    /// with the caller's rights, and statements do not run in parallel workers). `LEAKPROOF` and
+    /// `SECURITY DEFINER` are refused (`0A000`). A clause of a kind already given is `42601`.
+    fn parse_one(&mut self, parser: &mut Parser) -> Result<bool, Error> {
+        let Some(word) = peek_unquoted_word(parser, 0) else {
+            return Ok(false);
+        };
+        let second = peek_unquoted_word(parser, 1);
+        let volatility = match word.as_str() {
+            "immutable" => Some(ast::FunctionVolatility::Immutable),
+            "stable" => Some(ast::FunctionVolatility::Stable),
+            "volatile" => Some(ast::FunctionVolatility::Volatile),
+            _ => None,
+        };
+        if let Some(volatility) = volatility {
+            self.once(Self::VOLATILITY)?;
+            let _ = parser.next_token();
+            self.declared.volatility = volatility;
+            return Ok(true);
+        }
+        let strict = match (word.as_str(), second.as_deref()) {
+            ("strict", _) => Some((1, true)),
+            ("returns", Some("null")) => Some((5, true)),
+            ("called", Some("on")) => Some((4, false)),
+            _ => None,
+        };
+        if let Some((words, strict)) = strict {
+            self.once(Self::NULL_INPUT)?;
+            let expected: &[&str] = match words {
+                1 => &["strict"],
+                5 => &["returns", "null", "on", "null", "input"],
+                _ => &["called", "on", "null", "input"],
+            };
+            expect_words(parser, expected)?;
+            self.declared.strict = strict;
+            return Ok(true);
+        }
+        match (word.as_str(), second.as_deref()) {
+            ("leakproof", _) => {
+                unsupported("a LEAKPROOF function (a user function is never treated as leakproof)")
+            },
+            ("not", Some("leakproof")) => {
+                self.once(Self::LEAKPROOF)?;
+                expect_words(parser, &["not", "leakproof"])?;
+                Ok(true)
+            },
+            ("external" | "security", _) => {
+                self.once(Self::SECURITY)?;
+                if word == "external" {
+                    let _ = parser.next_token();
+                }
+                expect_words(parser, &["security"])?;
+                match peek_unquoted_word(parser, 0).as_deref() {
+                    Some("invoker") => {
+                        let _ = parser.next_token();
+                        Ok(true)
+                    },
+                    Some("definer") => unsupported(
+                        "SECURITY DEFINER (a function always runs with the rights of its caller)",
+                    ),
+                    _ => Err(Error::Syntax(
+                        "expected INVOKER or DEFINER after SECURITY".to_owned(),
+                    )),
+                }
+            },
+            ("parallel", _) => {
+                self.once(Self::PARALLEL)?;
+                let _ = parser.next_token();
+                match peek_unquoted_word(parser, 0).as_deref() {
+                    Some("safe" | "restricted" | "unsafe") => {
+                        let _ = parser.next_token();
+                        Ok(true)
+                    },
+                    _ => Err(Error::Syntax(
+                        "PARALLEL must be SAFE, RESTRICTED or UNSAFE".to_owned(),
+                    )),
+                }
+            },
+            _ => Ok(false),
+        }
+    }
+
+    /// Mark the kind of clause `kind` as given, refusing a second one (`42601`).
+    fn once(&mut self, kind: u8) -> Result<(), Error> {
+        if self.given & kind != 0 {
+            return Err(Error::Syntax("conflicting or redundant options".to_owned()));
+        }
+        self.given |= kind;
+        Ok(())
+    }
+}
+
+/// The `n`th token ahead as an unquoted word folded to lowercase, or `None` when it is not one.
+fn peek_unquoted_word(parser: &Parser, n: usize) -> Option<String> {
+    match parser.peek_nth_token_ref(n).token {
+        sqlparser::tokenizer::Token::Word(ref word) if word.quote_style.is_none() => {
+            Some(word.value.to_lowercase())
+        },
+        _ => None,
+    }
+}
+
+/// Consume the unquoted words `words`, in order, or fail with a syntax error.
+fn expect_words(parser: &mut Parser, words: &[&str]) -> Result<(), Error> {
+    for word in words {
+        if peek_unquoted_word(parser, 0).as_deref() != Some(*word) {
+            return Err(Error::Syntax(format!(
+                "expected {} in a function attribute",
+                word.to_uppercase()
+            )));
+        }
+        let _ = parser.next_token();
+    }
+    Ok(())
 }
 
 /// Validate a `CREATE FUNCTION` body against its language at creation time, so a malformed body is a

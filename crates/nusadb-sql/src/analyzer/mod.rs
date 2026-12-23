@@ -828,6 +828,9 @@ pub struct FunctionDef {
     pub return_type: ColumnType,
     /// The function body — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for NusaScript.
     pub body: String,
+    /// The declared volatility and null handling; a function made by an earlier release, which
+    /// recorded none, is `VOLATILE` and not strict.
+    pub attributes: crate::ast::FunctionAttributes,
 }
 
 /// A stored procedure as the [`Catalog`] reports it for a `CALL`.
@@ -1298,6 +1301,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 language: cf.language,
                 return_type: cf.return_type,
                 body: cf.body,
+                attributes: cf.attributes,
             }))
         },
         ast::Statement::DropFunction(df) => Ok(LogicalPlan::DropFunction(DropFunctionPlan {
@@ -2470,9 +2474,68 @@ fn push_children<'e>(node: &'e TypedExpr, stack: &mut Vec<&'e TypedExpr>) {
     }
 }
 
-/// Refuse `expr` in an index key, an index predicate or a generated column (`what`) unless every
-/// built-in it calls is immutable: `42P17`, as for a partition key.
-pub(crate) fn require_immutable(expr: &TypedExpr, what: &str) -> Result<(), Error> {
+thread_local! {
+    /// The user functions called by the expressions being analyzed under the innermost open
+    /// [`UserCalls`] on this thread, with their declared volatility; `None` when none is open.
+    static USER_CALLS: std::cell::RefCell<Option<Vec<(String, ast::FunctionVolatility)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Note a call of the user function `name`, declared `volatility`, for the open [`UserCalls`].
+pub(crate) fn note_user_call(name: &str, volatility: ast::FunctionVolatility) {
+    USER_CALLS.with(|calls| {
+        if let Some(calls) = calls.borrow_mut().as_mut() {
+            calls.push((name.to_owned(), volatility));
+        }
+    });
+}
+
+/// The user functions the expressions analyzed while it is open call, for a definition that may
+/// call only immutable functions: open one, analyze the expression, then pass it to
+/// [`require_immutable`].
+pub(crate) struct UserCalls(Option<Vec<(String, ast::FunctionVolatility)>>);
+
+impl UserCalls {
+    pub(crate) fn open() -> Self {
+        Self(USER_CALLS.with(|calls| calls.replace(Some(Vec::new()))))
+    }
+
+    #[allow(
+        clippy::unused_self,
+        reason = "the calls are read through the scope that collects them, which must be open"
+    )]
+    fn calls(&self) -> Vec<(String, ast::FunctionVolatility)> {
+        USER_CALLS.with(|calls| calls.borrow().clone().unwrap_or_default())
+    }
+}
+
+impl Drop for UserCalls {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        USER_CALLS.with(|calls| {
+            calls.replace(outer);
+        });
+    }
+}
+
+/// Refuse `expr` in an index key, an index predicate, an exclusion constraint or a generated
+/// column (`what`) unless every function it calls is immutable: `42P17`, as for a partition key.
+/// A user function (`calls`, noted while `expr` was analyzed) must be declared `IMMUTABLE`
+/// (`42P17` otherwise), and one that is cannot be used there yet (`0A000`): such a definition is
+/// evaluated where no user function is resolved.
+pub(crate) fn require_immutable(
+    expr: &TypedExpr,
+    what: &str,
+    calls: &UserCalls,
+) -> Result<(), Error> {
+    let calls = calls.calls();
+    let worst = calls
+        .iter()
+        .find(|(_, volatility)| *volatility != ast::FunctionVolatility::Immutable)
+        .or_else(|| calls.first());
+    if let Some((name, volatility)) = worst {
+        return Err(refuse_user_function(what, name, *volatility));
+    }
     match expr_volatility(expr) {
         None => Ok(()),
         Some((_, func)) => Err(Error::Coded {
@@ -2482,6 +2545,45 @@ pub(crate) fn require_immutable(expr: &TypedExpr, what: &str) -> Result<(), Erro
             ),
             sqlstate: "42P17", // invalid_object_definition
         }),
+    }
+}
+
+/// The refusal of the user function `name`, declared `volatility`, in `what` (an index key, an
+/// index predicate, an exclusion constraint or a generated column): `42P17` unless it is declared
+/// `IMMUTABLE`, and `0A000` when it is, since such a definition is evaluated where no user function
+/// is resolved.
+pub(crate) fn refuse_user_function(
+    what: &str,
+    name: &str,
+    volatility: ast::FunctionVolatility,
+) -> Error {
+    if volatility == ast::FunctionVolatility::Immutable {
+        Error::Unsupported(format!(
+            "the user function {name} in {what} (only built-in functions are allowed there)"
+        ))
+    } else {
+        Error::Coded {
+            message: format!("functions in {what} must be marked IMMUTABLE, but {name} is not"),
+            sqlstate: "42P17", // invalid_object_definition
+        }
+    }
+}
+
+/// Explain `err`, from analyzing a definition `what` under a catalog that resolves no user
+/// function: an unknown function that `catalog` does resolve is refused as
+/// [`refuse_user_function`] says, rather than reported as missing. Any other error is returned as
+/// it is.
+pub(crate) fn explain_unresolved_function(err: Error, what: &str, catalog: &dyn Catalog) -> Error {
+    let Error::UnknownFunction(called) = &err else {
+        return err;
+    };
+    let found = match called.rsplit_once('.') {
+        Some((schema, name)) => catalog.lookup_function_in(schema, name),
+        None => catalog.lookup_function(called),
+    };
+    match found {
+        Ok(Some(def)) => refuse_user_function(what, called, def.attributes.volatility),
+        _ => err,
     }
 }
 

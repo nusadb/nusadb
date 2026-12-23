@@ -1,18 +1,19 @@
 //! SQL scalar functions — `CREATE`/`DROP FUNCTION` persistence + lookup.
 //!
 //! A function is persisted in an engine-scoped `nusadb_functions` catalog (`(name, param_count,
-//! param_names, body, language, return_type)`), mirroring the view/procedure system-table pattern — no
-//! storage-spine change. A SQL function's body is a `SELECT <expr>` that the analyzer inlines at the
+//! param_names, body, language, return_type, schema, param_types, attributes)`), mirroring the
+//! view/procedure system-table pattern, with no storage-spine change. A SQL function's body is a `SELECT <expr>` that the analyzer inlines at the
 //! call site (substituting the call's arguments for the body's `$1..$n` **or** the declared parameter
 //! names), so it composes exactly like a built-in; its result type is the inlined body's type. A
 //! NusaScript function's `BEGIN … END` body (under `language = "nusascript"`) is run by the
 //! interpreter, which yields the value of its `RETURN expr` coerced to the stored `return_type`.
 //!
 //! The catalog schema grew over time — `param_names` (named-parameter calls), then `language`
-//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, so the current row has
-//! eight text columns. [`decode_function_row`] decodes the current shape and every older shape (six
-//! without `schema` and `param_types`, five without `return_type`, four without `language`, three
-//! without `param_names`), each older column defaulting sensibly (no schema → `public`, no types →
+//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, then `attributes`, so
+//! the current row has nine text columns. [`decode_function_row`] decodes the current shape and
+//! every older shape (eight without `attributes`, six without `schema` and `param_types`, five
+//! without `return_type`, four without `language`, three without `param_names`), each older column
+//! defaulting sensibly (no attributes → `VOLATILE`, not strict; no schema → `public`, no types →
 //! untyped parameters, no names → positional-only, no language → `SQL`, no return type → `TEXT`), so
 //! the change needs no migration. A release that predates a column reads the leading columns it
 //! knows and passes over the rest.
@@ -28,13 +29,17 @@ use crate::FunctionDef;
 use crate::planner::{CreateFunctionPlan, DropFunctionPlan};
 
 /// Engine-scoped system catalog of functions: `(name, param_count, param_names, body, language,
-/// return_type, schema, param_types)` text columns.
+/// return_type, schema, param_types, attributes)` text columns.
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const FUNCTION_CATALOG: &str = "nusadb_functions";
 
-/// The current eight-text-column schema of [`FUNCTION_CATALOG`]: `(name, param_count, param_names,
-/// body, language, return_type, schema, param_types)`.
-const FUNCTION_CATALOG_SCHEMA: [ColumnType; 8] = [ColumnType::Text; 8];
+/// The current nine-text-column schema of [`FUNCTION_CATALOG`]: `(name, param_count, param_names,
+/// body, language, return_type, schema, param_types, attributes)`.
+const FUNCTION_CATALOG_SCHEMA: [ColumnType; 9] = [ColumnType::Text; 9];
+
+/// The eight-column schema (`…, schema, param_types`) of rows written before `attributes` was
+/// tracked: decoded as a fallback (the function is `VOLATILE` and not strict).
+const FUNCTION_CATALOG_SCHEMA_V8: [ColumnType; 8] = [ColumnType::Text; 8];
 
 /// The six-column schema (`…, language, return_type`) of rows written before `schema` and
 /// `param_types` were tracked: decoded as a fallback (the function is in `public`, its parameters
@@ -84,6 +89,37 @@ const fn decode_language(text: &str) -> ast::FunctionLanguage {
     }
 }
 
+/// Encode a function's attributes for the catalog's `attributes` column: its volatility, then
+/// `strict` when it is strict (`"immutable strict"`, `"volatile"`).
+fn encode_attributes(attributes: ast::FunctionAttributes) -> String {
+    let volatility = match attributes.volatility {
+        ast::FunctionVolatility::Immutable => "immutable",
+        ast::FunctionVolatility::Stable => "stable",
+        ast::FunctionVolatility::Volatile => "volatile",
+    };
+    if attributes.strict {
+        format!("{volatility} strict")
+    } else {
+        volatility.to_owned()
+    }
+}
+
+/// Decode the catalog's `attributes` column. A word it does not know is passed over, so a value a
+/// later release writes still reads; no volatility word is `VOLATILE`.
+fn decode_attributes(text: &str) -> ast::FunctionAttributes {
+    let mut attributes = ast::FunctionAttributes::default();
+    for word in text.split_whitespace() {
+        match word {
+            "immutable" => attributes.volatility = ast::FunctionVolatility::Immutable,
+            "stable" => attributes.volatility = ast::FunctionVolatility::Stable,
+            "volatile" => attributes.volatility = ast::FunctionVolatility::Volatile,
+            "strict" => attributes.strict = true,
+            _ => {},
+        }
+    }
+    attributes
+}
+
 /// Join parameter names for the `param_names` catalog column. Names are lowercase-folded identifiers,
 /// so a comma never appears inside one; an empty list stores as the empty string. Shared with the
 /// procedure catalog, which stores its `IN` parameter names the same way.
@@ -111,6 +147,7 @@ pub(super) struct DecodedFunction {
     pub(super) language: ast::FunctionLanguage,
     pub(super) return_type: ColumnType,
     pub(super) body: String,
+    pub(super) attributes: ast::FunctionAttributes,
 }
 
 impl DecodedFunction {
@@ -153,8 +190,34 @@ fn decode_return_type(text: &str) -> ColumnType {
     reason = "one arm per historical row shape, each a flat field mapping"
 )]
 fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
-    // Current eight-column row.
+    // Current nine-column row.
     if let Ok(row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA)
+        && let [
+            ast::Value::Text(name),
+            ast::Value::Text(count),
+            ast::Value::Text(names),
+            ast::Value::Text(body),
+            ast::Value::Text(language),
+            ast::Value::Text(return_type),
+            ast::Value::Text(schema),
+            ast::Value::Text(types),
+            ast::Value::Text(attributes),
+        ] = row.as_slice()
+    {
+        return Ok(DecodedFunction {
+            schema: schema.clone(),
+            name: name.clone(),
+            param_types: decode_param_types(types),
+            param_count: count.parse::<usize>().unwrap_or(0),
+            param_names: decode_param_names(names),
+            language: decode_language(language),
+            return_type: decode_return_type(return_type),
+            body: body.clone(),
+            attributes: decode_attributes(attributes),
+        });
+    }
+    // Eight-column row (no `attributes`).
+    if let Ok(row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA_V8)
         && let [
             ast::Value::Text(name),
             ast::Value::Text(count),
@@ -175,6 +238,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             language: decode_language(language),
             return_type: decode_return_type(return_type),
             body: body.clone(),
+            attributes: ast::FunctionAttributes::default(),
         });
     }
     // Six-column row (no `schema`, `param_types`): `(name, param_count, param_names, body,
@@ -198,6 +262,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             language: decode_language(language),
             return_type: decode_return_type(return_type),
             body: body.clone(),
+            attributes: ast::FunctionAttributes::default(),
         });
     }
     // Five-column row (no `return_type`): `(name, param_count, param_names, body, language)`.
@@ -219,6 +284,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             language: decode_language(language),
             return_type: ColumnType::Text,
             body: body.clone(),
+            attributes: ast::FunctionAttributes::default(),
         });
     }
     // Four-column row (no `language`): `(name, param_count, param_names, body)` — an `SQL` function.
@@ -239,6 +305,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             language: ast::FunctionLanguage::Sql,
             return_type: ColumnType::Text,
             body: body.clone(),
+            attributes: ast::FunctionAttributes::default(),
         });
     }
     // Legacy three-column row: `(name, param_count, body)` with no parameter names.
@@ -258,6 +325,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             language: ast::FunctionLanguage::Sql,
             return_type: ColumnType::Text,
             body: body.clone(),
+            attributes: ast::FunctionAttributes::default(),
         });
     }
     Err(Error::MalformedTuple { offset: 0 })
@@ -467,6 +535,7 @@ pub(super) fn run_create_function(
         ast::Value::Text(super::ddl::type_name(plan.return_type)),
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_param_types(&plan.param_types)),
+        ast::Value::Text(encode_attributes(plan.attributes)),
     ];
     engine.insert(txn, cat, &row::encode(&row, &FUNCTION_CATALOG_SCHEMA)?)?;
     if !replacing {
@@ -670,6 +739,7 @@ impl DecodedFunction {
             language: self.language,
             return_type: self.return_type,
             body: self.body,
+            attributes: self.attributes,
         }
     }
 }
@@ -782,6 +852,7 @@ fn ensure_function_catalog(
         "return_type",
         "schema",
         "param_types",
+        "attributes",
     ]
     .into_iter()
     .map(|name| ColumnDef {
@@ -927,8 +998,42 @@ mod tests {
     /// taking their documented defaults. This pins the on-disk backward-compat contract so a future
     /// schema change cannot silently break loading old function definitions.
     #[test]
+    fn decode_function_row_reads_the_declared_attributes() {
+        // Current nine-column shape: the declared attributes too.
+        let nine = row::encode(
+            &[
+                text("f9"),
+                text("1"),
+                text("a"),
+                text("SELECT $1"),
+                text("sql"),
+                text("INT"),
+                text("public"),
+                text(&encode_param_types(&[ColumnType::Int])),
+                text("immutable strict"),
+            ],
+            &FUNCTION_CATALOG_SCHEMA,
+        )
+        .expect("encode nine-column row");
+        let d = decode_function_row(&nine).expect("decode nine-column row");
+        assert_eq!(d.name, "f9");
+        assert_eq!(
+            d.attributes,
+            ast::FunctionAttributes {
+                volatility: ast::FunctionVolatility::Immutable,
+                strict: true,
+            }
+        );
+        // An earlier release reads the leading eight columns of such a row and passes over the
+        // rest.
+        let old = row::decode(&nine, &FUNCTION_CATALOG_SCHEMA_V8).expect("leading eight columns");
+        assert_eq!(old.len(), 8);
+    }
+
+    #[test]
     fn decode_function_row_accepts_every_historical_shape() {
-        // Current eight-column shape: a schema and the parameters' types.
+        // Eight-column shape: a schema and the parameters' types, no attributes (VOLATILE, not
+        // strict).
         let eight = row::encode(
             &[
                 text("f8"),
@@ -940,11 +1045,12 @@ mod tests {
                 text("app"),
                 text(&encode_param_types(&[ColumnType::Int, ColumnType::Text])),
             ],
-            &FUNCTION_CATALOG_SCHEMA,
+            &FUNCTION_CATALOG_SCHEMA_V8,
         )
         .expect("encode eight-column row");
         let d = decode_function_row(&eight).expect("decode eight-column row");
         assert_eq!((d.schema.as_str(), d.name.as_str()), ("app", "f8"));
+        assert_eq!(d.attributes, ast::FunctionAttributes::default());
         assert_eq!(
             d.param_types,
             vec![Some(ColumnType::Int), Some(ColumnType::Text)]

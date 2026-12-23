@@ -1021,6 +1021,11 @@ fn slt_p1_fk_set_default() {
 }
 
 #[test]
+fn slt_p13_function_attributes() {
+    run_slt("tests/slt/p13_functions/function_attributes.slt");
+}
+
+#[test]
 fn slt_p13_length_log_case() {
     run_slt("tests/slt/p13_functions/length_log_case.slt");
 }

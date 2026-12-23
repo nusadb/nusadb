@@ -1,0 +1,136 @@
+# p13_functions/function_attributes: what CREATE FUNCTION may declare after RETURNS, and what each
+# declaration does.
+
+# Volatility, null handling, and the accepted no-op attributes, in any order with LANGUAGE and AS.
+statement ok
+CREATE FUNCTION f_imm(t TEXT) RETURNS TEXT IMMUTABLE LANGUAGE SQL AS 'SELECT lower($1)'
+
+statement ok
+CREATE FUNCTION f_vol(t TEXT) RETURNS TEXT LANGUAGE SQL AS 'SELECT lower($1)'
+
+statement ok
+CREATE FUNCTION f_st(t TEXT) RETURNS TEXT STABLE PARALLEL SAFE LANGUAGE SQL AS 'SELECT lower($1)'
+
+statement ok
+CREATE FUNCTION f_strict(a INT, b INT) RETURNS INT STRICT LANGUAGE SQL AS 'SELECT coalesce($1, 0) + coalesce($2, 0)'
+
+statement ok
+CREATE FUNCTION f_called(a INT, b INT) RETURNS INT LANGUAGE SQL CALLED ON NULL INPUT AS 'SELECT coalesce($1, 0) + coalesce($2, 0)'
+
+statement ok
+CREATE FUNCTION f_rnn(a INT) RETURNS INT RETURNS NULL ON NULL INPUT LANGUAGE SQL AS 'SELECT coalesce($1, 5)'
+
+statement ok
+CREATE FUNCTION f_noop(a INT) RETURNS INT LANGUAGE SQL EXTERNAL SECURITY INVOKER NOT LEAKPROOF PARALLEL RESTRICTED VOLATILE AS 'SELECT $1'
+
+# A STRICT function gives NULL for a NULL argument without running its body; one called on NULL
+# input runs it.
+query IIII
+SELECT f_strict(1, NULL), f_strict(1, 2), f_called(1, NULL), f_rnn(NULL)
+----
+NULL 3 1 NULL
+
+query IT
+SELECT f_noop(4), f_imm('AbC')
+----
+4 abc
+
+# The attributes may also follow the body.
+statement ok
+CREATE FUNCTION f_after(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT coalesce($1, 9)' STRICT IMMUTABLE
+
+query II
+SELECT f_after(NULL), f_after(2)
+----
+NULL 2
+
+# A STRICT NusaScript function does not run its body on a NULL argument either.
+statement ok
+CREATE FUNCTION f_raise(a INT) RETURNS INT STRICT LANGUAGE nusascript AS $$ BEGIN RAISE EXCEPTION 'ran'; END $$
+
+query I
+SELECT f_raise(NULL)
+----
+NULL
+
+statement error ran
+SELECT f_raise(1)
+
+# OR REPLACE replaces the attributes with the body.
+statement ok
+CREATE FUNCTION f_def(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT coalesce($1, 0) + 1'
+
+query I
+SELECT f_def(NULL)
+----
+1
+
+statement ok
+CREATE OR REPLACE FUNCTION f_def(a INT) RETURNS INT LANGUAGE SQL STRICT AS 'SELECT coalesce($1, 0) + 1'
+
+query I
+SELECT f_def(NULL)
+----
+NULL
+
+# Each kind of attribute may be given once.
+statement error conflicting or redundant options
+CREATE FUNCTION f_bad(a INT) RETURNS INT IMMUTABLE VOLATILE LANGUAGE SQL AS 'SELECT $1'
+
+statement error conflicting or redundant options
+CREATE FUNCTION f_bad(a INT) RETURNS INT LANGUAGE SQL CALLED ON NULL INPUT STRICT AS 'SELECT $1'
+
+statement error PARALLEL must be SAFE, RESTRICTED or UNSAFE
+CREATE FUNCTION f_bad(a INT) RETURNS INT LANGUAGE SQL PARALLEL WRONG AS 'SELECT $1'
+
+# What is not built is refused.
+statement error SECURITY DEFINER
+CREATE FUNCTION f_bad(a INT) RETURNS INT SECURITY DEFINER LANGUAGE SQL AS 'SELECT $1'
+
+statement error a LEAKPROOF function
+CREATE FUNCTION f_bad(a INT) RETURNS INT LEAKPROOF LANGUAGE SQL AS 'SELECT $1'
+
+statement error unknown function: f_bad
+SELECT f_bad(1)
+
+# A generated column, an index key or predicate and an exclusion constraint may call only immutable
+# built-ins: a user function not declared IMMUTABLE is refused as such, and one that is declared
+# IMMUTABLE is not supported there.
+statement ok
+CREATE TABLE ft (x TEXT, r INT4RANGE)
+
+statement error functions in generation expression must be marked IMMUTABLE, but f_vol is not
+CREATE TABLE fg (x TEXT, y TEXT GENERATED ALWAYS AS (f_vol(x)) STORED)
+
+statement error functions in generation expression must be marked IMMUTABLE, but f_st is not
+CREATE TABLE fg (x TEXT, y TEXT GENERATED ALWAYS AS (f_st(x)) STORED)
+
+statement error the user function f_imm in generation expression
+CREATE TABLE fg (x TEXT, y TEXT GENERATED ALWAYS AS (f_imm(x)) STORED)
+
+statement error functions in generation expression must be marked IMMUTABLE, but f_vol is not
+ALTER TABLE ft ADD COLUMN y TEXT GENERATED ALWAYS AS (f_vol(x)) STORED
+
+statement error functions in index expression must be marked IMMUTABLE, but f_vol is not
+CREATE INDEX ft_vol ON ft (f_vol(x))
+
+statement error the user function f_imm in index expression
+CREATE INDEX ft_imm ON ft (f_imm(x))
+
+statement error functions in index predicate must be marked IMMUTABLE, but f_vol is not
+CREATE INDEX ft_part ON ft (x) WHERE f_vol(x) = 'a'
+
+statement error functions in an exclusion constraint must be marked IMMUTABLE, but f_vol is not
+ALTER TABLE ft ADD CONSTRAINT ft_ex EXCLUDE USING gist (f_vol(x) WITH =, r WITH &&)
+
+# The built-in the function wraps is fine there.
+statement ok
+CREATE INDEX ft_lower ON ft (lower(x))
+
+statement ok
+INSERT INTO ft VALUES ('AbC', '[1,2)')
+
+query T
+SELECT x FROM ft WHERE f_imm(x) = 'abc'
+----
+AbC

@@ -672,6 +672,29 @@ pub enum FunctionLanguage {
     NusaScript,
 }
 
+/// How far a function's result may change for the same arguments, as declared by `IMMUTABLE`,
+/// `STABLE` or `VOLATILE` (the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FunctionVolatility {
+    /// The same arguments always give the same result.
+    Immutable,
+    /// The result is fixed within a statement but may change between statements.
+    Stable,
+    /// The result may change on every call (the default).
+    #[default]
+    Volatile,
+}
+
+/// The attributes a `CREATE FUNCTION` declares besides its signature, language and body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FunctionAttributes {
+    /// `IMMUTABLE`, `STABLE` or `VOLATILE`.
+    pub volatility: FunctionVolatility,
+    /// `STRICT` (or `RETURNS NULL ON NULL INPUT`): a call with a `NULL` argument returns `NULL`
+    /// without running the body.
+    pub strict: bool,
+}
+
 /// `CREATE [OR REPLACE] FUNCTION name(p type, ...) RETURNS type [LANGUAGE lang] AS <body>`.
 ///
 /// A `LANGUAGE SQL` body is a `SELECT <expr>` whose single scalar projection references the parameters
@@ -694,6 +717,8 @@ pub struct CreateFunction {
     /// The function body as raw text — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for
     /// NusaScript.
     pub body: String,
+    /// The declared volatility and null handling.
+    pub attributes: FunctionAttributes,
 }
 
 /// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...] [CASCADE | RESTRICT]`.

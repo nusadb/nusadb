@@ -1846,6 +1846,8 @@ pub struct CreateFunctionPlan {
     pub return_type: ColumnType,
     /// The function body — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for NusaScript.
     pub body: String,
+    /// The declared volatility and null handling.
+    pub attributes: crate::ast::FunctionAttributes,
 }
 
 /// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...]`.
@@ -2995,6 +2997,9 @@ pub struct NusaCallDef {
     pub body: String,
     /// The declared return type; the `RETURN` value is coerced to it and it is the call's `ty`.
     pub return_type: ColumnType,
+    /// Whether the function is `STRICT`: a call with a `NULL` argument is `NULL` and the body
+    /// does not run.
+    pub strict: bool,
 }
 
 /// The shape of a [`TypedExpr`].

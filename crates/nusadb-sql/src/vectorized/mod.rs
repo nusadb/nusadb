@@ -595,6 +595,7 @@ mod tests {
                     param_names: Vec::new(),
                     body: "BEGIN RETURN 1; END".to_owned(),
                     return_type: ColumnType::BigInt,
+                    strict: false,
                 }),
             },
             ty: ColumnType::BigInt,

@@ -557,18 +557,21 @@ pub(super) fn analyze_create_index(
     // and Rust UDFs resolve without a catalog, so they still pass.
     let index_catalog = EmptyCatalog;
     for expr_sql in &ci.key_exprs {
-        validate_index_key_expr(expr_sql, &table, &index_catalog)?;
+        validate_index_key_expr(expr_sql, &table, &index_catalog)
+            .map_err(|e| super::explain_unresolved_function(e, "index expression", catalog))?;
     }
     // Partial-index predicate: must be a boolean, subquery-free expression over the table's columns
     // (same contract as a CHECK predicate).
     if let Some(pred) = &ci.predicate {
         let expr = crate::parser::parse_expression(pred)?;
+        let calls = super::UserCalls::open();
         let typed = analyze_expr(
             &expr,
             &single_table_scope(&table),
             &index_catalog,
             Some(ColumnType::Bool),
-        )?;
+        )
+        .map_err(|e| super::explain_unresolved_function(e, "index predicate", catalog))?;
         if typed.ty != ColumnType::Bool {
             return Err(Error::TypeMismatch {
                 context: "partial index predicate".to_owned(),
@@ -582,7 +585,7 @@ pub(super) fn analyze_create_index(
             ));
         }
         // Only new DDL is checked: an index already in the catalog keeps loading and working.
-        super::require_immutable(&typed, "index predicate")?;
+        super::require_immutable(&typed, "index predicate", &calls)?;
     }
     let vector = if ci.using.as_deref() == Some("hnsw") {
         Some(analyze_hnsw_index(&ci, &table)?)
@@ -644,6 +647,7 @@ fn validate_index_key_expr(
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     let expr = crate::parser::parse_expression(expr_sql)?;
+    let calls = super::UserCalls::open();
     let typed = analyze_expr(&expr, &single_table_scope(table), catalog, None)?;
     if crate::executor::ops::contains_subquery(&typed) {
         return Err(Error::Unsupported(
@@ -653,7 +657,7 @@ fn validate_index_key_expr(
     // A key must map a row to the same value whenever it is computed, or a lookup misses the entry
     // written for it. Checked only here, at `CREATE INDEX`: an index already in the catalog keeps
     // loading and being maintained.
-    super::require_immutable(&typed, "index expression")
+    super::require_immutable(&typed, "index expression", &calls)
 }
 
 /// Validate a `USING hnsw` vector index: exactly one `VECTOR(n)` key column, no `UNIQUE`,

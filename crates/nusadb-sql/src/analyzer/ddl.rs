@@ -513,6 +513,7 @@ pub(super) fn validate_exclusion(
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     for element in &decl.elements {
+        let calls = super::UserCalls::open();
         let typed = analyze_expr(&element.expr, scope, catalog, None)?;
         if element.op == ast::ExclusionOp::Overlap && !matches!(typed.ty, ColumnType::Range(_)) {
             return Err(Error::Coded {
@@ -530,9 +531,10 @@ pub(super) fn validate_exclusion(
         }
         // Each write re-evaluates the elements of the existing rows it compares with, so their
         // value must never change: immutable functions only (42P17), as for an index key.
-        super::require_immutable(&typed, "an exclusion constraint")?;
+        super::require_immutable(&typed, "an exclusion constraint", &calls)?;
     }
     if let Some(predicate) = &decl.predicate {
+        let calls = super::UserCalls::open();
         let typed = analyze_expr(predicate, scope, catalog, Some(ColumnType::Bool))?;
         if typed.ty != ColumnType::Bool {
             return Err(Error::TypeMismatch {
@@ -546,7 +548,7 @@ pub(super) fn validate_exclusion(
                 "an exclusion constraint WHERE predicate may not contain a subquery".to_owned(),
             ));
         }
-        super::require_immutable(&typed, "an exclusion constraint WHERE predicate")?;
+        super::require_immutable(&typed, "an exclusion constraint WHERE predicate", &calls)?;
     }
     Ok(())
 }
@@ -676,13 +678,14 @@ fn resolve_column_defaults(
                 ));
             }
             let ty = checked_column_type(column, catalog)?;
+            let calls = super::UserCalls::open();
             let typed = analyze_expr(&generated.expr, &non_generated_scope, catalog, Some(ty))?;
             if crate::executor::ops::contains_subquery(&typed) {
                 return Err(Error::Unsupported(
                     "a GENERATED column expression may not contain a subquery".to_owned(),
                 ));
             }
-            super::require_immutable(&typed, "generation expression")?;
+            super::require_immutable(&typed, "generation expression", &calls)?;
             let col = ColumnDef {
                 name: column.name.clone(),
                 ty,
@@ -1195,6 +1198,7 @@ pub(super) fn analyze_alter_table(
                     ));
                 }
                 let ty = checked_column_type(&column, catalog)?;
+                let calls = super::UserCalls::open();
                 let typed = analyze_expr(
                     &generated.expr,
                     &super::select::single_table_scope(&table),
@@ -1212,7 +1216,7 @@ pub(super) fn analyze_alter_table(
                     nullable: column.nullable,
                 };
                 super::typecheck::check_assignable(&col, &typed)?;
-                super::require_immutable(&typed, "generation expression")?;
+                super::require_immutable(&typed, "generation expression", &calls)?;
             }
             // The default of a column of an enum or a domain is checked as `CREATE TABLE` checks it.
             if column.udt_name.is_some()

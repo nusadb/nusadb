@@ -1081,6 +1081,7 @@ fn analyze_sql_function(
     catalog: &dyn Catalog,
     mut aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
+    super::note_user_call(name, func.attributes.volatility);
     // A NusaScript function is run by the interpreter per row, not inlined like a SQL function. Type
     // its argument expressions, then emit a `NusaCall` the executor invokes through the per-statement
     // execution context; the result type is the declared return type.
@@ -1112,6 +1113,7 @@ fn analyze_sql_function(
                     param_names: func.param_names.clone(),
                     body: func.body.clone(),
                     return_type: func.return_type,
+                    strict: func.attributes.strict,
                 }),
             },
             // The value is coerced to the declared return type; the expression takes its physical
@@ -1161,7 +1163,11 @@ fn analyze_sql_function(
                 "function `{name}` body has no scalar expression"
             )));
         };
-        let mut inlined = expr;
+        let mut inlined = if func.attributes.strict {
+            strict_body(expr, func.param_count)
+        } else {
+            expr
+        };
         // An argument with no type of its own (a NULL, or a parameter being described) takes the
         // declared type of its parameter, so the body types as the signature says.
         let args: Vec<ast::Expr> = args
@@ -1189,6 +1195,32 @@ fn analyze_sql_function(
             analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
         })
     })
+}
+
+/// The body of a `STRICT` SQL function, `body`, made to give `NULL` without being evaluated when any
+/// of its `param_count` parameters is `NULL`: `CASE WHEN $1 IS NULL OR ... THEN NULL ELSE body END`.
+fn strict_body(body: ast::Expr, param_count: usize) -> ast::Expr {
+    let any_null = (0..param_count)
+        .map(|i| ast::Expr::IsNull {
+            expr: Box::new(ast::Expr::Parameter(i)),
+            negated: false,
+        })
+        .reduce(|left, right| ast::Expr::Binary {
+            left: Box::new(left),
+            op: ast::BinaryOp::Or,
+            right: Box::new(right),
+        });
+    match any_null {
+        Some(when) => ast::Expr::Case {
+            operand: None,
+            branches: vec![ast::CaseBranch {
+                when,
+                then: ast::Expr::Literal(ast::Value::Null),
+            }],
+            default: Some(Box::new(body)),
+        },
+        None => body,
+    }
 }
 
 thread_local! {

@@ -753,7 +753,9 @@ The rules:
   `UPDATE` that changes a row's `=` values locks only the new values: the row's old version stays
   visible to everyone else until the update commits, so a writer conflicting with it is still
   refused.
-- Elements and the `WHERE` predicate may call only immutable functions (`42P17` otherwise).
+- Elements and the `WHERE` predicate may call only immutable built-ins (see
+  [Volatility](#volatility)); anything else is refused (`42P17`, or `0A000` for a user-defined
+  function declared `IMMUTABLE`).
 - Cost: the rows a statement writes are grouped by their `=` values and, with one `&&` element,
   swept in range order, so a group of `n` rows costs `O(n log n)` (with several `&&` elements a
   group is compared pairwise). When every `=` element is a plain column, a b-tree index over those
@@ -2421,11 +2423,30 @@ value, coerced to the declared `RETURNS` type; it may run several statements, br
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.
 
+After `RETURNS`, in any order with `LANGUAGE` and `AS`, a function may declare:
+
+- `IMMUTABLE`, `STABLE` or `VOLATILE` (the default): how far its result may change for the same
+  arguments. It is recorded with the function and decides where the function may be called (see
+  [Volatility](#volatility)). It is not checked against the body.
+- `STRICT`, also written `RETURNS NULL ON NULL INPUT`: a call with a `NULL` argument returns `NULL`
+  without running the body. `CALLED ON NULL INPUT`, the default, runs the body for any arguments.
+- `SECURITY INVOKER` (also `EXTERNAL SECURITY INVOKER`), `NOT LEAKPROOF` and `PARALLEL SAFE`,
+  `RESTRICTED` or `UNSAFE`: accepted with no effect, since a function always runs with the rights
+  of its caller, is never treated as leakproof, and a statement does not run in parallel workers.
+- `SECURITY DEFINER` and `LEAKPROOF` are not accepted (`0A000`).
+
+Each kind of attribute may be given once: a second one, or two that contradict each other such as
+`CALLED ON NULL INPUT STRICT`, is `42601`. A function made by an earlier release reads as
+`VOLATILE` and `CALLED ON NULL INPUT`, and an earlier release ignores the attributes of a function
+this one made.
+
 ```sql
 CREATE FUNCTION with_tax(amount NUMERIC) RETURNS NUMERIC
 LANGUAGE SQL AS 'SELECT $1 * 1.11';
 
 CREATE OR REPLACE FUNCTION greet(name TEXT) RETURNS TEXT AS $$ SELECT 'hello, ' || $1 $$;
+
+CREATE FUNCTION norm(t TEXT) RETURNS TEXT LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT lower(trim($1))';
 
 CREATE FUNCTION fact(n INT) RETURNS INT LANGUAGE plpgsql AS $$
 BEGIN
@@ -3754,12 +3775,15 @@ Every built-in function belongs to one of three classes, which decide where it m
   `gen_random_uuid()` and `uuid_generate_v4()`, `uuidv7()`, `nextval`, `currval`, `setval`, the
   advisory-lock functions and `nusadb_cancel_session()`.
 
-An index key expression, a partial-index `WHERE` predicate and a generated column may call only
-immutable built-ins; anything else is refused with `42P17`. A `CHECK` constraint, on a table or a
-domain, may not call a volatile built-in (`42P17`), but it may call a stable one: `CHECK (placed <= now())` is accepted and
-tests each row against the time of the transaction that writes it. Such a check is not re-run
-later, so rows already stored stay valid as time moves on. User-defined functions carry no
-volatility marking and are not checked by these rules. A partition key is stricter: it accepts
+An index key expression, a partial-index `WHERE` predicate, an exclusion constraint and a
+generated column may call only immutable built-ins. A built-in that is not immutable is refused
+with `42P17`, and so is a user-defined function not declared `IMMUTABLE` (a function is `VOLATILE`
+unless it says otherwise, see [Functions](#functions)); a user-defined function declared
+`IMMUTABLE` is refused there too, with `0A000`, because these definitions are evaluated where no
+user-defined function is resolved. A `CHECK` constraint, on a table or a domain, may not call a
+volatile built-in (`42P17`), but it may call a stable one: `CHECK (placed <= now())` is accepted
+and tests each row against the time of the transaction that writes it. Such a check is not re-run
+later, so rows already stored stay valid as time moves on. A partition key is stricter: it accepts
 immutable built-ins only, and no user-defined functions.
 
 These rules apply when an object is created. An index, generated column, `CHECK` constraint or
@@ -4893,6 +4917,7 @@ message rather than half-implemented:
 - a `DEFAULT` or `COLLATE` on a domain;
 - a `LANGUAGE` other than `SQL` or `nusascript` for a function, or other than `SQL` for a procedure
   (whose body may still be a NusaScript `BEGIN ... END` block);
+- `SECURITY DEFINER` and `LEAKPROOF` functions;
 - a type, domain or materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW
   ... CONCURRENTLY` or `... WITH NO DATA`;
 - a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
