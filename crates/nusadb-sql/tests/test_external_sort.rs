@@ -3,8 +3,9 @@
 //! many runs that are k-way merged. Each ORDER BY ends in a unique tiebreaker (`id`), so the order
 //! is total and the comparison is exact-sequence (stronger than a multiset).
 //!
-//! `spill_config` is a process-wide static, so this lives in its own test binary (run sequentially)
-//! and resets the config to `None` before returning.
+//! `spill_config` is a process-wide static, so this lives in its own test binary, each test holds
+//! [`SPILL_CONFIG`] while it sets the config (the test harness runs tests in parallel), and each
+//! resets the config to `None` before returning.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +20,10 @@ use nusadb_sql::{
     Catalog, Error, ExecutionResult, IndexInfo, Row, RowSink, Session, SpillConfig, analyze, parse,
     plan, set_spill_config,
 };
+
+/// Held by each test for as long as it sets the process-wide spill config, so two tests never set
+/// it under one another.
+static SPILL_CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Collects the rows a streamed statement passes on, in order.
 #[derive(Default)]
@@ -67,6 +72,10 @@ fn ordered(engine: &dyn StorageEngine, session: &mut Session, sql: &str) -> Vec<
 
 #[test]
 fn external_sort_matches_in_memory_then_resets() {
+    // Poisoned only by a test that failed holding it; each test sets the config it needs first.
+    let _config = SPILL_CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
     let mut session = Session::new(engine);
 
@@ -133,6 +142,10 @@ fn external_sort_matches_in_memory_then_resets() {
 /// still returns every row in order, rows of equal keys in the order they were read.
 #[test]
 fn a_sort_of_thousands_of_runs_merges_them_in_levels() {
+    // Poisoned only by a test that failed holding it; each test sets the config it needs first.
+    let _config = SPILL_CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let engine: &'static BtreeEngine = Box::leak(Box::new(BtreeEngine::new()));
     let mut session = Session::new(engine);
     exec(engine, &mut session, "CREATE TABLE big (id INT, grp INT)");
