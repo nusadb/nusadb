@@ -750,7 +750,7 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
     ];
     // Each definition that keeps SQL text the engine reads where it is used: `<c:x>` is the call
     // with argument `x`.
-    let held: [(&str, &[&str]); 11] = [
+    let held: [(&str, &[&str]); 10] = [
         (
             "policy using",
             &[
@@ -783,10 +783,6 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
         (
             "default",
             &["CREATE TABLE <t> (id INT, d INT DEFAULT <c:5>)"],
-        ),
-        (
-            "generated",
-            &["CREATE TABLE <t> (v INT, g INT GENERATED ALWAYS AS (<c:v>) STORED)"],
         ),
         ("check", &["CREATE TABLE <t> (v INT CHECK (<c:v> > 0))"]),
         (

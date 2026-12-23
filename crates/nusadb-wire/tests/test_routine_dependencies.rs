@@ -248,7 +248,7 @@ async fn the_record_follows_the_definition() {
         ],
     )
     .await;
-    let cases: [(&[&str], &[&str]); 9] = [
+    let cases: [(&[&str], &[&str]); 8] = [
         (
             &["CREATE MATERIALIZED VIEW mv AS SELECT f(1) AS x"],
             &["DROP MATERIALIZED VIEW mv"],
@@ -281,10 +281,6 @@ async fn the_record_follows_the_definition() {
         (
             &["ALTER TABLE t ADD CONSTRAINT ck CHECK (f(v) > 0)"],
             &["ALTER TABLE t DROP CONSTRAINT ck"],
-        ),
-        (
-            &["CREATE TABLE gen (v INT, g INT GENERATED ALWAYS AS (f(v)) STORED)"],
-            &["DROP TABLE gen"],
         ),
         (
             &["CREATE DOMAIN dom AS INT CHECK (f(VALUE) > 0)"],

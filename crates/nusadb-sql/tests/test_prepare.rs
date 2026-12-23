@@ -139,18 +139,24 @@ fn execute_errors_and_deallocate() {
         ExecutionResult::Deallocated
     ));
 
-    // Re-preparing a name overwrites it.
+    // A name in use is not prepared again (42P05) until DEALLOCATE frees it.
     exec(
         engine,
         &mut session,
         "PREPARE q AS SELECT a FROM t WHERE a = $1",
     );
+    let again = try_exec(
+        engine,
+        &mut session,
+        "PREPARE q AS SELECT a FROM t WHERE a > $1",
+    );
+    assert_eq!(again.err().map(|e| e.sqlstate()), Some("42P05"));
+    exec(engine, &mut session, "DEALLOCATE q");
     exec(
         engine,
         &mut session,
         "PREPARE q AS SELECT a FROM t WHERE a > $1",
     );
-    // (Both are valid; the second definition is the one that runs — a smoke check that it executes.)
     let _ = exec(engine, &mut session, "EXECUTE q (0)");
 }
 

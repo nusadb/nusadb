@@ -170,8 +170,22 @@ async fn reserved_settings_cannot_be_shown_or_read() {
         q(&mut c, "ROLLBACK").await;
         q(&mut c, "BEGIN").await;
         q(&mut c, "SELECT now()").await;
+        // current_setting reports it as unknown, as SHOW does.
         assert_eq!(
             q(&mut c, &format!("SELECT current_setting('{key}')")).await,
+            ["T", "E:42704", "Z:E"],
+            "{key:?}"
+        );
+        assert_eq!(
+            q(&mut c, &format!("SELECT current_setting('{key}', true)")).await,
+            ["E:25P02", "Z:E"],
+            "{key:?}"
+        );
+        q(&mut c, "ROLLBACK").await;
+        q(&mut c, "BEGIN").await;
+        q(&mut c, "SELECT now()").await;
+        assert_eq!(
+            q(&mut c, &format!("SELECT current_setting('{key}', true)")).await,
             ["T", "D:NULL", "C:SELECT 1", "Z:T"],
             "{key:?}"
         );

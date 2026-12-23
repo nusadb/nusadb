@@ -2498,8 +2498,9 @@ name a routine the same way, with or without its schema.
 
 A function cannot be dropped (`2BP01`, `CASCADE` included) while a stored definition calls it: a
 view, a materialized view, a row-level security policy, a trigger (its `WHEN` condition or its
-function), a column default or generated column, a table or domain `CHECK`, or an index key or
-partial index predicate. When such a definition is made or replaced, the engine analyzes its text
+function), a column default, or a table or domain `CHECK` (an index key, an index predicate and
+a generated column may not call a user-defined function, see [Volatility](#volatility)). When such
+a definition is made or replaced, the engine analyzes its text
 and records each function the analysis resolves in the catalog `nusadb_dependencies`; the refusal
 names every definition that calls the function. Drop or change what calls it first. A trigger
 whose `WHEN` names a function that does not exist, in a database an earlier release wrote, keeps
