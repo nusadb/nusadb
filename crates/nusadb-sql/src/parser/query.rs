@@ -327,7 +327,7 @@ pub(super) fn reject_query_envelope(query: &sql::Query, allow_locks: bool) -> Re
             if offset.is_some() {
                 return unsupported(
                     "OFFSET in a set-operation envelope is not yet supported (applies OFFSET to \
-                     the whole UNION/INTERSECT/EXCEPT result — use it on a plain SELECT instead)",
+                     the whole UNION/INTERSECT/EXCEPT result; use it on a plain SELECT instead)",
                 );
             }
         },
@@ -341,7 +341,7 @@ pub(super) fn reject_query_envelope(query: &sql::Query, allow_locks: bool) -> Re
     if fetch.is_some() {
         return unsupported(
             "FETCH FIRST/NEXT in a set-operation envelope is not yet supported (applies to the \
-             whole UNION/INTERSECT/EXCEPT result — use LIMIT on a plain SELECT instead)",
+             whole UNION/INTERSECT/EXCEPT result; use LIMIT on a plain SELECT instead)",
         );
     }
     // `allow_locks` callers (plain SELECT) consume `locks` themselves via `convert_locks`; the

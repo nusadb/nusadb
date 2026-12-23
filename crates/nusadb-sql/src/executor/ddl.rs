@@ -1925,7 +1925,7 @@ pub(super) fn refuse_relation_rename_with_dependents(
         }
         Error::DependentObjects(format!(
             "cannot rename table \"{old}\": {what} \"{name}\" refers to it by name and would stop \
-             resolving — drop it, rename the table, then declare it again"
+             resolving; drop it, rename the table, then declare it again"
         ))
     };
     // The caller holds the table exclusively; a definition over it committed since this
@@ -1944,7 +1944,7 @@ pub(super) fn refuse_relation_rename_with_dependents(
     if view.is_none() && super::covered_by_unrecorded_namespace(engine, txn, old)? {
         return Err(Error::DependentObjects(format!(
             "cannot rename table \"{old}\": its row-security marker was recorded without a \
-             namespace and covers every schema's table of this name — disable and re-enable row \
+             namespace and covers every schema's table of this name; disable and re-enable row \
              level security on it first"
         )));
     }
@@ -2004,7 +2004,7 @@ pub(super) fn refuse_relation_rename_with_dependents(
     {
         return Err(Error::DependentObjects(format!(
             "cannot rename table \"{old}\": a materialized view is incrementally maintained from \
-             it and would stop following it — drop the view, rename the table, then declare it again"
+             it and would stop following it; drop the view, rename the table, then declare it again"
         )));
     }
     for row in scan_text_catalog(engine, txn, super::partition::PARTITION_CATALOG, &[5])? {
@@ -2347,7 +2347,7 @@ pub(super) fn register_foreign_key(
     };
     if parent_columns.is_empty() {
         return Err(Error::InvalidStatement(format!(
-            "foreign key \"{}\" references \"{}\", which has no PRIMARY KEY — name the referenced \
+            "foreign key \"{}\" references \"{}\", which has no PRIMARY KEY; name the referenced \
              UNIQUE columns explicitly with REFERENCES \"{}\" (columns)",
             fk.name, fk.parent_table, fk.parent_table
         )));

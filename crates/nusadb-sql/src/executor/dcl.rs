@@ -210,7 +210,7 @@ pub(super) fn run_grant(
             }
             let Some(grantor) = session.grantor_for(engine, txn, kind, &object, privilege)? else {
                 return Err(Error::PermissionDenied(format!(
-                    "cannot grant {privilege} on {noun} `{object}` — the session neither owns it \
+                    "cannot grant {privilege} on {noun} `{object}`; the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
                     privilege = privilege.as_str(),
                     noun = kind.noun(),
@@ -243,7 +243,7 @@ pub(super) fn run_grant(
                 )?
                 else {
                     return Err(Error::PermissionDenied(format!(
-                        "cannot grant {privilege} on columns of table `{object}` — the session \
+                        "cannot grant {privilege} on columns of table `{object}`; the session \
                          neither owns it nor holds that privilege WITH GRANT OPTION",
                         privilege = column_privilege.privilege.as_str(),
                     )));
@@ -325,7 +325,7 @@ pub(super) fn run_revoke(
             }
             if !session.may_grant(engine, txn, kind, object, privilege)? {
                 return Err(Error::PermissionDenied(format!(
-                    "cannot revoke {privilege} on {noun} `{object}` — the session neither owns it \
+                    "cannot revoke {privilege} on {noun} `{object}`; the session neither owns it \
                      nor holds that privilege WITH GRANT OPTION",
                     privilege = privilege.as_str(),
                     noun = kind.noun(),
@@ -360,7 +360,7 @@ pub(super) fn run_revoke(
                     column_privilege.privilege,
                 )? {
                     return Err(Error::PermissionDenied(format!(
-                        "cannot revoke {privilege} on columns of table `{object}` — the session \
+                        "cannot revoke {privilege} on columns of table `{object}`; the session \
                          neither owns it nor holds that privilege WITH GRANT OPTION",
                         privilege = column_privilege.privilege.as_str(),
                     )));
@@ -686,7 +686,7 @@ pub(super) fn run_drop_role(
         }
         if let Some(object) = first_object_owned_by(engine, txn, name)? {
             return Err(Error::DependentObjects(format!(
-                "cannot drop role `{name}`: it still owns `{object}` — reassign or drop the \
+                "cannot drop role `{name}`: it still owns `{object}`; reassign or drop the \
                  objects it owns first"
             )));
         }
@@ -1118,7 +1118,7 @@ pub(super) fn run_set_role(
     let permitted = rbac::may_assume_role(engine, txn, &actor, role)?;
     if !permitted {
         return Err(Error::PermissionDenied(format!(
-            "cannot SET ROLE to `{role}` — the session is not a member of it"
+            "cannot SET ROLE to `{role}`; the session is not a member of it"
         )));
     }
     Ok(ExecutionResult::RoleSet(Some(role.clone())))

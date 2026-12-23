@@ -562,7 +562,7 @@ where
 
     tracing::info!(
         in_flight = tasks.len(),
-        "shutdown requested — draining connections"
+        "shutdown requested, draining connections"
     );
     let _ = shutdown_tx.send(true); // wake idle connections so they close promptly
     drain(tasks, config.drain_timeout).await;
@@ -579,7 +579,7 @@ async fn drain(mut tasks: JoinSet<()>, timeout: Option<Duration>) {
             if drained.is_err() {
                 tracing::warn!(
                     remaining = tasks.len(),
-                    "drain timeout — aborting connections"
+                    "drain timeout, aborting connections"
                 );
                 tasks.shutdown().await;
             }

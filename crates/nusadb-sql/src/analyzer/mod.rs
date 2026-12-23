@@ -1553,8 +1553,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // COPY is parsed but its data rides the wire's COPY sub-protocol, so the
         // executor/wire pipeline drives it rather than the normal plan path.
         ast::Statement::Copy(_) => Err(Error::Unsupported(
-            "COPY runs over the wire protocol's COPY sub-protocol \
-             — issue it through a client connection"
+            "COPY runs over the wire protocol's COPY sub-protocol; \
+             issue it through a client connection"
                 .to_owned(),
         )),
         // MERGE: a join-driven matched/not-matched apply over a single named source table.
@@ -1918,7 +1918,7 @@ fn analyze_create_materialized_view(
         let base = ivm_base_table(&body).ok_or_else(|| {
             Error::Unsupported(
                 "WITH (incremental = true) needs a body that is a single table with only a \
-                 projection and an optional WHERE — no join, aggregate, GROUP BY, window, \
+                 projection and an optional WHERE; no join, aggregate, GROUP BY, window, \
                  DISTINCT, HAVING, LIMIT/OFFSET, CTE or subquery"
                     .to_owned(),
             )
@@ -4221,7 +4221,7 @@ fn resolve_scoped(
         }
         if found.is_some() {
             return Err(Error::AmbiguousColumn(format!(
-                "ambiguous column reference `{name}` — qualify it with a table name"
+                "ambiguous column reference `{name}`; qualify it with a table name"
             )));
         }
         // Column-scoped SELECT: a base-table column the session may not read (no table-wide SELECT

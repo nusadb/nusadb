@@ -3760,7 +3760,7 @@ fn analyze_array_literal(
             _ => None,
         })
         .ok_or_else(|| Error::AmbiguousNull {
-            context: "an empty ARRAY[] — add an explicit cast, e.g. ARRAY[]::INT[]".to_owned(),
+            context: "an empty ARRAY[]; add an explicit cast, e.g. ARRAY[]::INT[]".to_owned(),
         })?;
     // Map the unified element type to a storable array element. NUMERIC is a supported element type
     // (exact decimals — `ARRAY[1, 2.0]` is `NUMERIC[]`). A **nested** array element makes this a

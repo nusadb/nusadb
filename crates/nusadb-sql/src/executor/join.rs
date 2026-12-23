@@ -53,7 +53,7 @@ pub(super) fn run_nested_loop_join(
                     if out_bytes > budget {
                         return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
                             "nested-loop join output exceeded work_mem of {budget} bytes \
-                             ({out_bytes} bytes materialized) — add a more selective join \
+                             ({out_bytes} bytes materialized); add a more selective join \
                              predicate / WHERE, or raise --work-mem"
                         ))));
                     }

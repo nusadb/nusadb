@@ -5082,7 +5082,7 @@ fn materialize_recursive_cte(
             return Err(Error::LimitExceeded(format!(
                 "recursive CTE exceeded the {MAX_RECURSIVE_ITERATIONS}-round safety backstop \
                  (likely a non-terminating recursion under an unlimited work_mem and no statement \
-                 timeout) — add a termination condition, set a statement timeout, or a work_mem cap"
+                 timeout); add a termination condition, set a statement timeout, or a work_mem cap"
             )));
         }
         // Bind the working set so the recursive term's self-reference scans exactly those rows.
@@ -5128,7 +5128,7 @@ fn materialize_recursive_cte(
         if budget != 0 && accumulated_bytes > budget {
             return Err(Error::Core(nusadb_core::Error::OutOfMemory(format!(
                 "recursive CTE exceeded work_mem of {budget} bytes ({accumulated_bytes} bytes \
-                 accumulated) — add a termination condition, a more selective query, or raise \
+                 accumulated); add a termination condition, a more selective query, or raise \
                  work_mem (SET work_mem / --work-mem)"
             ))));
         }

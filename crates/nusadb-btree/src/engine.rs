@@ -5244,7 +5244,7 @@ fn read_checkpoint_image(path: &Path, key: Option<&DataKey>) -> Result<ImageCont
         Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "nusadb-btree: checkpoint image {} is invalid ({what}) — refusing to open (the \
+                "nusadb-btree: checkpoint image {} is invalid ({what}); refusing to open (the \
                  log prefix it covers was truncated, so ignoring the image would silently lose \
                  the data it holds). Restore the image from a backup or repair it before \
                  reopening.",
@@ -7199,7 +7199,7 @@ fn mid_log_hole_error(path: &Path, hole: &nusadb_wal::MidLogHole) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!(
-            "nusadb-btree: WAL corruption in the MIDDLE of the log at byte {} of {}, {after} — \
+            "nusadb-btree: WAL corruption in the MIDDLE of the log at byte {} of {}, {after}; \
              refusing to open (truncating here would silently lose every committed transaction \
              past the corruption). Restore the WAL from a backup or repair it before reopening.",
             hole.at,
@@ -8617,7 +8617,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             // commit honestly. `process::abort`, not `panic!` (a panic in the server's
             // `spawn_blocking` task is caught by the runtime and would keep serving).
             eprintln!(
-                "nusadb-btree: FATAL — txns lock poisoned after a durable commit; aborting so \
+                "nusadb-btree: FATAL: txns lock poisoned after a durable commit; aborting so \
                  recovery replays the committed transaction on restart"
             );
             std::process::abort();
@@ -8639,7 +8639,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             // by the runtime and the process would keep serving.
             drop(t);
             eprintln!(
-                "nusadb-btree: FATAL — WAL commit fsync failed ({e}); aborting to preserve \
+                "nusadb-btree: FATAL: WAL commit fsync failed ({e}); aborting to preserve \
                  durability (an fsync failure is unrecoverable; the database recovers its durable \
                  prefix on restart)"
             );
@@ -11450,7 +11450,7 @@ impl BtreeEngine {
             // (purge pinned, locks held). A poisoned lock is an undefined-state situation; stop so
             // recovery rebuilds clean, leak-free state on restart.
             eprintln!(
-                "nusadb-btree: FATAL — txns lock poisoned during abort teardown; aborting so \
+                "nusadb-btree: FATAL: txns lock poisoned during abort teardown; aborting so \
                  recovery rebuilds a clean state on restart"
             );
             std::process::abort();
@@ -11476,12 +11476,12 @@ impl BtreeEngine {
             return;
         }
         if log_marker && let Err(e) = self.log(&WalRecord::AbortTxn { txn }) {
-            eprintln!("nusadb-btree: WARN — could not log advisory AbortTxn for {txn:?}: {e}");
+            eprintln!("nusadb-btree: WARN: could not log advisory AbortTxn for {txn:?}: {e}");
         }
         for id in created_sequences {
             if let Err(e) = self.log_durable(&LoggedOp::SeqDrop { txn: 0, id }.to_record()) {
                 eprintln!(
-                    "nusadb-btree: WARN — could not log SeqDrop compensation for sequence {id}: {e}"
+                    "nusadb-btree: WARN: could not log SeqDrop compensation for sequence {id}: {e}"
                 );
             }
         }

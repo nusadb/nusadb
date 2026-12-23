@@ -781,8 +781,8 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
     }
     Err(Error::Coded {
         message: format!(
-            "unrecognized configuration parameter \"{name}\" — an application's own parameter \
-             must carry a class prefix, as in \"myapp.{folded}\""
+            "unrecognized configuration parameter \"{name}\" (an application's own parameter \
+             must carry a class prefix, as in \"myapp.{folded}\")"
         ),
         sqlstate: "42704", // undefined_object
     })

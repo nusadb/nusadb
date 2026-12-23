@@ -1466,7 +1466,7 @@ fn convert_view_options(
         };
         if !fold_ident(key).eq_ignore_ascii_case("incremental") {
             return unsupported(&format!(
-                "CREATE MATERIALIZED VIEW ... WITH ({key} = ...) — the only option is `incremental`"
+                "CREATE MATERIALIZED VIEW ... WITH ({key} = ...); the only option is `incremental`"
             ));
         }
         incremental = match value {
@@ -1474,14 +1474,14 @@ fn convert_view_options(
                 sql::Value::Boolean(b) => *b,
                 other => {
                     return unsupported(&format!(
-                        "CREATE MATERIALIZED VIEW ... WITH (incremental = {other}) — \
+                        "CREATE MATERIALIZED VIEW ... WITH (incremental = {other}); \
                          expected TRUE or FALSE"
                     ));
                 },
             },
             other => {
                 return unsupported(&format!(
-                    "CREATE MATERIALIZED VIEW ... WITH (incremental = {other}) — \
+                    "CREATE MATERIALIZED VIEW ... WITH (incremental = {other}); \
                      expected TRUE or FALSE"
                 ));
             },

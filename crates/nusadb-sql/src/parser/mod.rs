@@ -1015,7 +1015,7 @@ fn strip_like_including(
                 },
                 other => {
                     return Err(Error::Syntax(format!(
-                        "syntax error at or near \"{other}\" — LIKE options are ALL, DEFAULTS, \
+                        "syntax error at or near \"{other}\"; LIKE options are ALL, DEFAULTS, \
                          CONSTRAINTS, INDEXES, IDENTITY, GENERATED, COMMENTS, STATISTICS, \
                          STORAGE, COMPRESSION"
                     )));
@@ -5427,7 +5427,7 @@ fn validate_function_body(
                 )
             {
                 return unsupported(
-                    "a SQL function body must be `SELECT <expr>` — a single scalar expression with no FROM",
+                    "a SQL function body must be `SELECT <expr>`: a single scalar expression with no FROM",
                 );
             }
             if crate::params::parameter_count(&ast::Statement::Select(select)) > param_count {
@@ -7984,7 +7984,7 @@ fn object_name(name: &sql::ObjectName) -> Result<String, Error> {
                 Ok(ident)
             } else {
                 unsupported(
-                    "a schema qualifier on this statement (it does not resolve one yet — \
+                    "a schema qualifier on this statement (it does not resolve one yet; \
                      name the object without a schema, or qualify it with `public.`)",
                 )
             }

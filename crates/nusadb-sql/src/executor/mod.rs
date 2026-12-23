@@ -119,7 +119,7 @@ pub fn canonicalize_timezone_setting(value: &str) -> Result<String, Error> {
         Err(crate::temporal::SessionZoneError::NeedsTzDatabase) => {
             Err(Error::Unsupported(format!(
                 "time zone \"{value}\" is a region name, which needs a time-zone database this \
-                 engine does not carry — supported: UTC, GMT, and fixed offsets (e.g. '+07', \
+                 engine does not carry; supported: UTC, GMT, and fixed offsets (e.g. '+07', \
                  '-05:30', or a numeric hour count)"
             )))
         },
@@ -3004,7 +3004,7 @@ impl<'engine> Session<'engine> {
     fn begin(&mut self, characteristics: TxnCharacteristics) -> Result<ExecutionResult, Error> {
         if self.current_txn.is_some() {
             return Err(Error::ActiveTransaction(
-                "nested BEGIN — already inside a transaction".to_owned(),
+                "nested BEGIN; already inside a transaction".to_owned(),
             ));
         }
         self.txn_gucs.backup.clear();

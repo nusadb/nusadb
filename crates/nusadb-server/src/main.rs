@@ -995,11 +995,11 @@ async fn wait_for_shutdown() {
             Ok(mut term) => {
                 tokio::select! {
                     r = tokio::signal::ctrl_c() => match r {
-                        Ok(()) => tracing::info!("Ctrl-C received — shutting down gracefully"),
+                        Ok(()) => tracing::info!("Ctrl-C received, shutting down gracefully"),
                         Err(e) => tracing::error!("failed to listen for Ctrl-C: {e}"),
                     },
                     _ = term.recv() => {
-                        tracing::info!("SIGTERM received — shutting down gracefully");
+                        tracing::info!("SIGTERM received, shutting down gracefully");
                     }
                 }
             },
@@ -1008,7 +1008,7 @@ async fn wait_for_shutdown() {
                 if let Err(e) = tokio::signal::ctrl_c().await {
                     tracing::error!("failed to listen for Ctrl-C: {e}");
                 } else {
-                    tracing::info!("Ctrl-C received — shutting down gracefully");
+                    tracing::info!("Ctrl-C received, shutting down gracefully");
                 }
             },
         }
@@ -1018,7 +1018,7 @@ async fn wait_for_shutdown() {
         if let Err(e) = tokio::signal::ctrl_c().await {
             tracing::error!("failed to listen for Ctrl-C: {e}");
         } else {
-            tracing::info!("Ctrl-C received — shutting down gracefully");
+            tracing::info!("Ctrl-C received, shutting down gracefully");
         }
     }
 }
@@ -1205,7 +1205,7 @@ async fn serve_from_args(
         storage_engine = ?args.storage_engine,
         databases = ?cluster.list(),
         "opened durable database cluster catalog; per-database engines open lazily on first \
-         connection — a corrupt WAL is detected and refused then (logged at ERROR), not at startup"
+         connection; a corrupt WAL is detected and refused then (logged at ERROR), not at startup"
     );
 
     let listener = TcpListener::bind(&args.listen).await?;
@@ -1246,7 +1246,7 @@ async fn serve_from_args(
         // NUSADB_USER/NUSADB_PASSWORD to require SCRAM authentication.
         tracing::warn!(
             "running UNAUTHENTICATED (trust-on-startup): any client is accepted without a \
-             password. For local/dev/testing only — set --auth-user USER:PASSWORD or the \
+             password. For local/dev/testing only; set --auth-user USER:PASSWORD or the \
              NUSADB_USER/NUSADB_PASSWORD environment variables for any shared or public deployment."
         );
     }

@@ -518,7 +518,7 @@ fn check_may_grant(
             }
             if !catalog.may_grant_object(object.kind, &object.name, privilege)? {
                 return Err(Error::PermissionDenied(format!(
-                    "cannot grant {privilege} on {noun} `{name}` — the session neither owns it nor \
+                    "cannot grant {privilege} on {noun} `{name}`; the session neither owns it nor \
                      holds that privilege WITH GRANT OPTION",
                     privilege = privilege.as_str(),
                     noun = object.kind.noun(),
@@ -584,7 +584,7 @@ fn check_column_privileges(
                 column_privilege.privilege,
             )? {
                 return Err(Error::PermissionDenied(format!(
-                    "cannot grant {privilege} on columns of table `{name}` — the session neither \
+                    "cannot grant {privilege} on columns of table `{name}`; the session neither \
                      owns it nor holds that privilege WITH GRANT OPTION",
                     privilege = column_privilege.privilege.as_str(),
                     name = object.name,
@@ -684,7 +684,7 @@ pub(super) fn analyze_grant_role(
         if !catalog.may_administer_role(role)? {
             superuser_role_refusal(catalog, "grant", role)?;
             return Err(Error::PermissionDenied(format!(
-                "cannot grant membership in role `{role}` — the session is neither a superuser, a \
+                "cannot grant membership in role `{role}`; the session is neither a superuser, a \
                  CREATEROLE role, nor a member of it WITH ADMIN OPTION"
             )));
         }
@@ -717,7 +717,7 @@ pub(super) fn analyze_revoke_role(
         if !catalog.may_administer_role(role)? {
             superuser_role_refusal(catalog, "revoke", role)?;
             return Err(Error::PermissionDenied(format!(
-                "cannot revoke membership in role `{role}` — the session is neither a superuser, a \
+                "cannot revoke membership in role `{role}`; the session is neither a superuser, a \
                  CREATEROLE role, nor a member of it WITH ADMIN OPTION"
             )));
         }
@@ -756,7 +756,7 @@ pub(super) fn analyze_create_role(
         if !catalog.may_administer_role(role)? {
             superuser_role_refusal(catalog, "add a member to", role)?;
             return Err(Error::PermissionDenied(format!(
-                "cannot add the new role to `{role}` — the session may not administer that role"
+                "cannot add the new role to `{role}`; the session may not administer that role"
             )));
         }
     }
@@ -781,7 +781,7 @@ pub(super) fn analyze_drop_role(
         if !catalog.may_administer_role(name)? {
             superuser_role_refusal(catalog, "drop", name)?;
             return Err(Error::PermissionDenied(format!(
-                "cannot drop role `{name}` — requires a superuser or a role with CREATEROLE"
+                "cannot drop role `{name}`; requires a superuser or a role with CREATEROLE"
             )));
         }
     }
@@ -811,7 +811,7 @@ pub(super) fn analyze_alter_role(
     if !catalog.may_administer_role(&a.name)? {
         superuser_role_refusal(catalog, "alter", &a.name)?;
         return Err(Error::PermissionDenied(format!(
-            "cannot alter role `{name}` — requires a superuser or a role with CREATEROLE",
+            "cannot alter role `{name}`; requires a superuser or a role with CREATEROLE",
             name = a.name
         )));
     }
@@ -863,7 +863,7 @@ pub(super) fn analyze_set_role(
         }
         if !catalog.may_assume_role(role)? {
             return Err(Error::PermissionDenied(format!(
-                "cannot SET ROLE to `{role}` — the session is not a member of it"
+                "cannot SET ROLE to `{role}`; the session is not a member of it"
             )));
         }
     }

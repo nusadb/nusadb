@@ -242,7 +242,7 @@ fn analyze_on_conflict(
     };
     let Some(target) = resolve_conflict_target(conflict.target, table, catalog)? else {
         return Err(Error::InvalidStatement(
-            "ON CONFLICT DO UPDATE requires a conflict target — \
+            "ON CONFLICT DO UPDATE requires a conflict target; \
              `ON CONFLICT (columns)` or `ON CONFLICT ON CONSTRAINT name`"
                 .to_owned(),
         ));

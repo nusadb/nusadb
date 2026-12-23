@@ -1198,7 +1198,7 @@ fn eval_scalar_function(
         // silently under-advance the sequence — so reject it loudly rather than return a wrong value.
         F::SequenceNext | F::SequenceCurrent | F::SequenceSet => {
             return Err(Error::Unsupported(format!(
-                "{}() is only supported where it is evaluated once — a SELECT without FROM or a \
+                "{}() is only supported where it is evaluated once, in a SELECT without FROM or a \
                  VALUES row; it cannot be used in a per-row query (scan, WHERE, or UPDATE)",
                 func.name()
             )));
@@ -1209,7 +1209,7 @@ fn eval_scalar_function(
         // lock taken once and broadcast to every row would be wrong — reject it loudly.
         F::TryAdvisoryLock | F::AdvisoryUnlock | F::AdvisoryUnlockAll => {
             return Err(Error::Unsupported(format!(
-                "{}() is only supported where it is evaluated once — a SELECT without FROM; it \
+                "{}() is only supported where it is evaluated once, in a SELECT without FROM; it \
                  cannot be used in a per-row query (scan, WHERE, or UPDATE)",
                 func.name()
             )));

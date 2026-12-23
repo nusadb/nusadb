@@ -1282,7 +1282,7 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
             None => false,
             Some(sql::DuplicateTreatment::Distinct) => true,
             Some(sql::DuplicateTreatment::All) => {
-                return unsupported("COUNT(ALL ...) — use COUNT(expr) for non-distinct counting");
+                return unsupported("COUNT(ALL ...); use COUNT(expr) for non-distinct counting");
             },
         };
         let filter = function
@@ -2378,7 +2378,7 @@ fn convert_make_interval_named(args: Vec<sql::FunctionArg>) -> Result<ast::Expr,
                 let folded = name.value.to_ascii_lowercase();
                 let Some(slot) = SLOTS.iter().position(|s| *s == folded) else {
                     return Err(Error::FunctionArgs(format!(
-                        "make_interval() has no parameter \"{}\" — the parameters are years,                          months, weeks, days, hours, mins, secs",
+                        "make_interval() has no parameter \"{}\"; the parameters are years,                          months, weeks, days, hours, mins, secs",
                         name.value
                     )));
                 };

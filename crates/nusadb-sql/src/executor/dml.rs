@@ -1548,7 +1548,7 @@ fn insert_encoded_batch(
     let tids = engine.insert_batch(txn, table.id, &encoded)?;
     if tids.len() != rows.len() {
         return Err(Error::Internal(format!(
-            "storage engine returned {} tids for a {}-row insert batch — the treaty requires one \
+            "storage engine returned {} tids for a {}-row insert batch; the treaty requires one \
              per row, in input order",
             tids.len(),
             rows.len()
@@ -5147,7 +5147,7 @@ fn refuse_action_the_statement_would_overwrite(
     Err(nusadb_core::Error::ConstraintViolation(format!(
         "update on \"{}\" violates foreign key \"{}\": the row ({referenced}) both \
          references the old key and is rewritten by this statement, so the ON UPDATE action \
-         cannot be applied to it — give that row its new reference in this statement instead",
+         cannot be applied to it; give that row its new reference in this statement instead",
         table.name, fk.name
     ))
     .into())
@@ -6612,7 +6612,7 @@ fn run_update_single(
     if !plan.partition_via_parent && moved_mask.iter().any(|&moved| moved) {
         return Err(Error::Coded {
             message: format!(
-                "new row for relation \"{}\" violates partition constraint — the updated \
+                "new row for relation \"{}\" violates partition constraint; the updated \
                  partition key leaves this partition's bound; UPDATE the partitioned parent \
                  instead to move the row",
                 plan.table.name

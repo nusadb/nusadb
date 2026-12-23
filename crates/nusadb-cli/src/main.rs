@@ -314,7 +314,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let interactive = args.command.is_none() && args.file.is_none();
     if interactive {
-        println!("nusadb-cli (NusaDB) — type \\q to quit");
+        println!("nusadb-cli (NusaDB). Type \\q to quit");
     }
 
     let tcp = TcpStream::connect(&args.host).await?;

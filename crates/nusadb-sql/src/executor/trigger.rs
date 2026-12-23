@@ -127,7 +127,7 @@ pub(super) fn run_create_trigger(
         if !is_view {
             return Err(Error::Coded {
                 message: format!(
-                    "\"{}\" is a table — INSTEAD OF triggers attach to views",
+                    "\"{}\" is a table; INSTEAD OF triggers attach to views",
                     plan.table
                 ),
                 sqlstate: "42809", // wrong_object_type
@@ -148,7 +148,7 @@ pub(super) fn run_create_trigger(
     } else if is_view {
         return Err(Error::Coded {
             message: format!(
-                "\"{}\" is a view — views need INSTEAD OF triggers, not BEFORE/AFTER",
+                "\"{}\" is a view; views need INSTEAD OF triggers, not BEFORE/AFTER",
                 plan.table
             ),
             sqlstate: "42809", // wrong_object_type

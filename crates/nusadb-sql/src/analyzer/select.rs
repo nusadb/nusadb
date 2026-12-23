@@ -115,7 +115,7 @@ fn analyze_values_table(
         .enumerate()
         .map(|(j, seen)| {
             seen.ok_or_else(|| Error::AmbiguousNull {
-                context: format!("VALUES column {} is entirely NULL — add a cast", j + 1),
+                context: format!("VALUES column {} is entirely NULL; add a cast", j + 1),
             })
         })
         .collect::<Result<_, _>>()?;
@@ -794,8 +794,8 @@ fn resolve_join_input(
                 None,
             )),
             CteSource::Recursive | CteSource::Modifying => Err(Error::Unsupported(
-                "a recursive or data-modifying CTE referenced in a JOIN is not yet supported \
-                 — reference it as the FROM base"
+                "a recursive or data-modifying CTE referenced in a JOIN is not yet supported; \
+                 reference it as the FROM base"
                     .to_owned(),
             )),
         };
@@ -2464,7 +2464,7 @@ fn analyze_select_scoped(
     {
         return Err(Error::Unsupported(
             "a set-returning function that produces more than one column (jsonb_each / \
-             jsonb_each_text / multi-array unnest) must be the last item in its SELECT list — the \
+             jsonb_each_text / multi-array unnest) must be the last item in its SELECT list; the \
              extra columns are appended after it"
                 .to_owned(),
         ));
@@ -4072,7 +4072,7 @@ pub(super) fn intern_group_key(
     let typed = analyze_expr(effective, scope, catalog, None)?;
     if matches!(typed.kind, TypedExprKind::Literal(_)) {
         return Err(Error::InvalidColumnReference(
-            "GROUP BY on a constant — group by a column or expression".to_owned(),
+            "GROUP BY on a constant; group by a column or expression".to_owned(),
         ));
     }
     // De-duplicate by structural equality so `GROUP BY a, a` and a repeated expression share a slot.
@@ -4141,7 +4141,7 @@ fn positional_group_key(n: i64, projection: &[ast::SelectItem]) -> Result<&ast::
         // The arm below reports an out-of-range position as an invalid column reference; a position
         // that lands on a wildcard is the same kind of mistake and reports the same class.
         Some(_) => Err(Error::InvalidColumnReference(
-            "positional GROUP BY over a `*` / `table.*` wildcard — name the column".to_owned(),
+            "positional GROUP BY over a `*` / `table.*` wildcard; name the column".to_owned(),
         )),
         None => Err(Error::InvalidColumnReference(format!(
             "GROUP BY position {n} is out of range (1..={})",

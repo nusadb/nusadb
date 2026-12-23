@@ -138,7 +138,7 @@ fn parse_grant_item(parser: &mut Parser) -> Result<GrantItem, Error> {
                     | ast::Privilege::References
             ) {
                 return unsupported(&format!(
-                    "{} cannot be granted on specific columns — only SELECT, INSERT, UPDATE, and \
+                    "{} cannot be granted on specific columns; only SELECT, INSERT, UPDATE, and \
                      REFERENCES take a column list",
                     privilege.as_str()
                 ));
@@ -312,7 +312,7 @@ fn items_as_roles(items: Vec<GrantItem>) -> Result<Vec<String>, Error> {
         .map(|item| match item {
             GrantItem::Name(name) => Ok(name),
             GrantItem::Privilege(p, _) => Err(Error::InvalidStatement(format!(
-                "`{}` is a privilege keyword, not a role name — a privilege grant needs an `ON` \
+                "`{}` is a privilege keyword, not a role name; a privilege grant needs an `ON` \
                  clause naming what it applies to",
                 p.as_str()
             ))),
@@ -588,7 +588,7 @@ fn parse_role_options(parser: &mut Parser) -> Result<(ast::RoleOptions, Vec<Stri
             },
             "password" | "encrypted" | "unencrypted" => {
                 return unsupported(
-                    "PASSWORD is not settable through SQL — connection credentials come from the \
+                    "PASSWORD is not settable through SQL; connection credentials come from the \
                      server's authentication store (`--auth-user`), so a password set here would \
                      never be checked at login",
                 );
