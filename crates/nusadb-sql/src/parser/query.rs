@@ -445,6 +445,57 @@ pub(super) fn convert_set_expr(body: sql::SetExpr) -> Result<ast::SelectBody, Er
     }
 }
 
+/// `SELECT * FROM (<query>) AS set_operation`, for a `query` whose body is a set operation: the
+/// derived-table form takes the set operation together with its own `ORDER BY` and `LIMIT`.
+fn set_operation_as_derived_table(query: sql::Query) -> Result<ast::Select, Error> {
+    let ast::Statement::SetOperation(set_op) = convert_query(query)? else {
+        return unsupported("a set operation in a subquery could not be lowered");
+    };
+    let name = "set_operation".to_owned();
+    Ok(ast::Select {
+        with: Vec::new(),
+        distinct: None,
+        projection: vec![ast::SelectItem::Wildcard],
+        from: Some(ast::FromClause {
+            base: ast::TableRef {
+                // Derived table: the schema field is unused (it has a set-operation body).
+                schema: None,
+                name: name.clone(),
+                alias: Some(name),
+                subquery: None,
+                values: None,
+                set_op: Some(Box::new(set_op)),
+                lateral: false,
+                column_aliases: Vec::new(),
+                with_ordinality: false,
+                only: false,
+                sample: None,
+            },
+            joins: Vec::new(),
+        }),
+        filter: None,
+        group_by: ast::GroupBy::Expressions(Vec::new()),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        limit_with_ties: false,
+        offset: None,
+        limit_param: None,
+        offset_param: None,
+        lock: None,
+    })
+}
+
+/// Convert the query of a subquery expression (`IN`, `EXISTS`, `ANY` / `ALL`, scalar). A set
+/// operation there is read as a SELECT of every column of it as a derived table, which takes the
+/// set operation with its own `ORDER BY` and `LIMIT`; any other query is a plain SELECT.
+pub(super) fn convert_subquery(query: sql::Query) -> Result<ast::Select, Error> {
+    if matches!(*query.body, sql::SetExpr::SetOperation { .. }) {
+        return set_operation_as_derived_table(query);
+    }
+    convert_select(query)
+}
+
 pub(super) fn convert_select(mut query: sql::Query) -> Result<ast::Select, Error> {
     // Extract LIMIT / OFFSET and FETCH FIRST before reject_query_envelope sees them, so
     // that the exhaustive-destructure guard does not reject them while they are legitimately

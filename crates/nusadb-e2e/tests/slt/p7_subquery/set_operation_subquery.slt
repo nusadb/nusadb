@@ -1,0 +1,111 @@
+# p7_subquery/set_operation_subquery: UNION, INTERSECT and EXCEPT (with or without ALL) as the
+# query of an IN, NOT IN, EXISTS, ANY / ALL or scalar subquery. Each expected result was worked out
+# by hand from the rows below.
+
+statement ok
+CREATE TABLE a (x INT)
+
+statement ok
+CREATE TABLE b (x INT)
+
+statement ok
+INSERT INTO a VALUES (1), (2), (3), (NULL)
+
+statement ok
+INSERT INTO b VALUES (2), (3), (4)
+
+query B
+SELECT 3 IN (SELECT 1 UNION SELECT 3)
+----
+1
+
+query B
+SELECT 5 IN (SELECT 1 UNION ALL SELECT 3)
+----
+0
+
+query B
+SELECT EXISTS (SELECT 1 UNION SELECT 2)
+----
+1
+
+query B
+SELECT 3 IN (SELECT 1 INTERSECT SELECT 3)
+----
+0
+
+query B
+SELECT 3 IN (SELECT 1 EXCEPT SELECT 3)
+----
+0
+
+query I
+SELECT x FROM a WHERE x IN (SELECT x FROM b UNION SELECT 1) ORDER BY x
+----
+1
+2
+3
+
+query I
+SELECT x FROM a WHERE x NOT IN (SELECT x FROM b EXCEPT SELECT 3) ORDER BY x
+----
+1
+3
+
+query I
+SELECT x FROM a WHERE x = ANY (SELECT x FROM b INTERSECT SELECT 3) ORDER BY x
+----
+3
+
+query I
+SELECT x FROM a WHERE x > ALL (SELECT 1 UNION ALL SELECT 2) ORDER BY x
+----
+3
+
+query I
+SELECT x FROM a WHERE x IN (SELECT x FROM b UNION ALL SELECT x FROM b) ORDER BY x
+----
+2
+3
+
+# A NULL in the set makes NOT IN unknown for a value it does not hold.
+query B
+SELECT 3 NOT IN (SELECT 1 UNION SELECT NULL)
+----
+NULL
+
+query I
+SELECT 1 WHERE NULL::int NOT IN (SELECT 1 UNION SELECT 2)
+----
+
+# The set operation keeps its own ORDER BY and LIMIT.
+query I
+SELECT (SELECT max(x) FROM b UNION SELECT 0 ORDER BY 1 DESC LIMIT 1)
+----
+4
+
+query I
+SELECT (SELECT 7 INTERSECT SELECT 7)
+----
+7
+
+statement error more than one row
+SELECT (SELECT 1 UNION SELECT 2)
+
+query I
+SELECT count(*) FROM a WHERE x IN (SELECT x FROM b INTERSECT ALL SELECT x FROM a)
+----
+2
+
+query I
+SELECT count(*) FROM a WHERE x IN (SELECT x FROM a EXCEPT ALL SELECT x FROM b)
+----
+1
+
+# A set operation inside the subquery cannot read a column of the enclosing query.
+statement error belongs to an enclosing query
+SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x UNION SELECT 1)
+
+# Outside a subquery expression nothing changes: a view is still a plain SELECT.
+statement error set operations
+CREATE VIEW v_union AS SELECT x FROM a UNION SELECT x FROM b

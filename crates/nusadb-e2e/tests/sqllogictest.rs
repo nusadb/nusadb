@@ -1341,6 +1341,11 @@ fn slt_p7_nested_outer_ref() {
 }
 
 #[test]
+fn slt_p7_set_operation_subquery() {
+    run_slt("tests/slt/p7_subquery/set_operation_subquery.slt");
+}
+
+#[test]
 fn slt_p6_setops_null_dup() {
     run_slt("tests/slt/p6_setops/setops_null_dup.slt");
 }

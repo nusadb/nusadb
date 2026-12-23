@@ -582,14 +582,14 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
             conditions,
             else_result,
         } => convert_case(operand, conditions, else_result),
-        // Subqueries. Each subquery is converted through `convert_select`, so a
-        // set-operation or otherwise out-of-surface subquery body is rejected there.
-        sql::Expr::Subquery(query) => {
-            Ok(ast::Expr::ScalarSubquery(Box::new(convert_select(*query)?)))
-        },
+        // Subqueries. Each subquery is converted through `convert_subquery`, which takes a
+        // set-operation body as a derived table and rejects an out-of-surface body.
+        sql::Expr::Subquery(query) => Ok(ast::Expr::ScalarSubquery(Box::new(convert_subquery(
+            *query,
+        )?))),
         sql::Expr::Exists { subquery, negated } => Ok(ast::Expr::Exists {
             negated,
-            subquery: Box::new(convert_select(*subquery)?),
+            subquery: Box::new(convert_subquery(*subquery)?),
         }),
         sql::Expr::InSubquery {
             expr,
@@ -598,7 +598,7 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
         } => Ok(ast::Expr::InSubquery {
             expr: Box::new(convert_expr(*expr)?),
             negated,
-            subquery: Box::new(convert_select(*subquery)?),
+            subquery: Box::new(convert_subquery(*subquery)?),
         }),
         sql::Expr::Function(function) => convert_function_call(function),
         // `SUBSTRING(s FROM a FOR b)` / `SUBSTRING(s, a, b)` — both reach here.
@@ -796,14 +796,14 @@ fn desugar_quantified(
                 return Ok(ast::Expr::InSubquery {
                     expr: Box::new(convert_expr(left)?),
                     negated: false,
-                    subquery: Box::new(convert_select(*query)?),
+                    subquery: Box::new(convert_subquery(*query)?),
                 });
             },
             (ast::BinaryOp::And, sql::BinaryOperator::NotEq) => {
                 return Ok(ast::Expr::InSubquery {
                     expr: Box::new(convert_expr(left)?),
                     negated: true,
-                    subquery: Box::new(convert_select(*query)?),
+                    subquery: Box::new(convert_subquery(*query)?),
                 });
             },
             _ => {},
@@ -813,7 +813,7 @@ fn desugar_quantified(
             expr: Box::new(convert_expr(left)?),
             op: convert_binary_op(compare_op)?,
             all: combine == ast::BinaryOp::And,
-            subquery: Box::new(convert_select(*query)?),
+            subquery: Box::new(convert_subquery(*query)?),
         });
     }
     let arr = match right {

@@ -2170,7 +2170,11 @@ Join types: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL`, `LATERAL`, and
 `USING` and `NATURAL` read each column they join on from both sides, so a role needs `SELECT` on it
 in both tables, however the output is used.
 Subqueries may be scalar, `IN` / `NOT IN`, `EXISTS`, quantified (`ANY` / `SOME` / `ALL`), correlated,
-and used in `FROM` as a derived table. `IN (subquery)` and a quantified comparison take the same
+and used in `FROM` as a derived table. The query of any of them may be a set operation, such as
+`x IN (SELECT a FROM t UNION SELECT b FROM u)` or `EXISTS (SELECT 1 INTERSECT SELECT 2)`, with its
+own `ORDER BY` and `LIMIT`. A set operation or `VALUES` list does not read the columns of an
+enclosing query: `EXISTS (SELECT 1 FROM t WHERE t.a = c.id UNION ...)` is refused with 0A000;
+join or filter outside the set operation instead. `IN (subquery)` and a quantified comparison take the same
 pairs of types as `=`: integers of any width, an integer against `NUMERIC` or `REAL`, `DATE` against
 `TIMESTAMP`, `TEXT` against `VARCHAR`. A pair `=` refuses, such as `INTEGER` against `TEXT`, is
 refused with 42804; cast one side. Nothing is a member of an empty set, a `NULL` included: when the subquery or array
