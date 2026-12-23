@@ -360,7 +360,7 @@ pub(super) fn setting(name: &str) -> Option<String> {
                 .as_ref()
                 .and_then(|ctx| ctx.settings.get(name).cloned())
         })
-        .or_else(|| super::reported_default(name))
+        .or_else(|| builtin_guc_static_default(name).map(ToOwned::to_owned))
 }
 
 /// `current_setting(name [, missing_ok])`: the value of parameter `name` as `SHOW name` reports it.
@@ -371,7 +371,11 @@ pub(super) fn setting(name: &str) -> Option<String> {
 /// `42704` for an unrecognized parameter without `missing_ok`.
 pub(super) fn current_setting_value(name: &str, missing_ok: bool) -> Result<Option<String>, Error> {
     if !crate::is_reserved_setting(name) {
-        if let Some(value) = setting(name) {
+        // The defaults `SHOW` computes (such as `work_mem` from the server's budget) are read here
+        // rather than in `setting`, which the executor's own budget lookups go through.
+        if let Some(value) =
+            setting(name).or_else(|| super::reported_default(&name.to_ascii_lowercase()))
+        {
             return Ok(Some(value));
         }
         // A built-in parameter with no value to report reads as empty, as `SHOW` gives it.
