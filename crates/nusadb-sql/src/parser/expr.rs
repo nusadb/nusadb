@@ -726,6 +726,21 @@ pub(super) fn convert_expr(expr: sql::Expr) -> Result<ast::Expr, Error> {
                     ],
                 });
             }
+            // A temporal type with fewer than six fractional digits (`TIMESTAMP(0)`, `TIME(3)`)
+            // rounds the cast value to them.
+            if let Some(precision) = super::ddl::temporal_precision(&data_type) {
+                return Ok(ast::Expr::ScalarFunction {
+                    func: ast::ScalarFunc::TimeNarrow,
+                    args: vec![
+                        ast::Expr::Cast {
+                            expr: Box::new(convert_expr(*expr)?),
+                            target: convert_data_type(&data_type)?,
+                            try_cast,
+                        },
+                        ast::Expr::Literal(ast::Value::Int(i64::from(precision))),
+                    ],
+                });
+            }
             match convert_data_type(&data_type) {
                 Ok(target) => Ok(ast::Expr::Cast {
                     expr: Box::new(convert_expr(*expr)?),
@@ -1604,6 +1619,8 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         "array_ndims" => F::ArrayNdims,
         "nusadb_array_fits" => F::ArrayFits,
         "nusadb_array_narrow" => F::ArrayNarrow,
+        "nusadb_time_fits" => F::TimeFits,
+        "nusadb_time_narrow" => F::TimeNarrow,
         // Vector distance functions.
         "l2_distance" => F::L2Distance,
         "cosine_distance" => F::CosineDistance,

@@ -1621,6 +1621,53 @@ pub(super) fn analyze_scalar_function(
             ty,
         });
     }
+    // NUSADB_TIME_FITS(value, p) / NUSADB_TIME_NARROW(value, p): a time or timestamp of either
+    // kind and a constant precision from 0 to 6.
+    if matches!(func, F::TimeFits | F::TimeNarrow) {
+        let name = func.name();
+        let [value_expr, precision_expr] = args else {
+            return Err(Error::FunctionArgs(format!(
+                "{name}() expects 2 arguments, got {}",
+                args.len()
+            )));
+        };
+        let value = analyze_expr_agg(value_expr, scope, catalog, None, aggregates.as_deref_mut())?;
+        if !matches!(
+            value.ty,
+            ColumnType::Timestamp | ColumnType::TimestampTz | ColumnType::Time | ColumnType::TimeTz
+        ) && !is_null_literal(&value)
+        {
+            return Err(Error::FunctionArgs(format!(
+                "{name}() expects a time or timestamp argument"
+            )));
+        }
+        let precision = match precision_expr {
+            ast::Expr::Literal(ast::Value::Int(p)) if (0..=6).contains(p) => *p,
+            _ => {
+                return Err(Error::FunctionArgs(format!(
+                    "{name}() expects a precision from 0 to 6"
+                )));
+            },
+        };
+        let ty = if func == F::TimeNarrow {
+            value.ty
+        } else {
+            ColumnType::Bool
+        };
+        return Ok(TypedExpr {
+            kind: TypedExprKind::ScalarFunction {
+                func,
+                args: vec![
+                    value,
+                    TypedExpr {
+                        kind: TypedExprKind::Literal(ast::Value::Int(precision)),
+                        ty: Int,
+                    },
+                ],
+            },
+            ty,
+        });
+    }
     // ISFINITE(value) accepts a NUMERIC or temporal value of any of several types, so it is not
     // expressible with the fixed table; it always yields BOOL.
     if matches!(func, F::IsFinite) {
@@ -2220,6 +2267,8 @@ pub(super) fn analyze_scalar_function(
         | F::ArrayNdims
         | F::ArrayFits
         | F::ArrayNarrow
+        | F::TimeFits
+        | F::TimeNarrow
         | F::L2Distance
         | F::CosineDistance
         | F::InnerProduct

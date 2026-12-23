@@ -315,6 +315,32 @@ fn parse_fraction(frac: &str) -> Option<i64> {
     Some(micros)
 }
 
+/// `micros` rounded to `precision` fractional digits of a second, half away from zero, as a
+/// column or cast with that precision keeps it. A precision of six or more leaves it unchanged.
+#[must_use]
+pub fn round_micros(micros: i64, precision: u8) -> i64 {
+    if precision >= 6 {
+        return micros;
+    }
+    let scale = 10_i64.pow(6 - u32::from(precision));
+    let half = scale / 2;
+    let up = |v: i64| (v.saturating_add(half) / scale) * scale;
+    if micros >= 0 {
+        up(micros)
+    } else {
+        -up(micros.saturating_neg())
+    }
+}
+
+/// A packed `timetz` with its local time rounded to `precision` fractional digits, its zone kept.
+#[must_use]
+pub fn round_timetz(packed: i64, precision: u8) -> i64 {
+    pack_timetz(
+        round_micros(timetz_local_micros(packed), precision),
+        timetz_offset_east_secs(packed),
+    )
+}
+
 // ---- TimeTz ------------------------------------------------------------------------------------
 //
 // A `TIMETZ` value is one packed `i64` carrying BOTH the as-entered local time-of-day and its
@@ -2122,6 +2148,23 @@ pub fn format_uuid(bytes: &[u8; 16]) -> String {
     reason = "unit-test assertions unwrap on known-good inputs; UUID slices are fixed-width"
 )]
 mod tests {
+
+    #[test]
+    fn round_micros_rounds_half_away_from_zero() {
+        assert_eq!(round_micros(500_000, 0), 1_000_000);
+        assert_eq!(round_micros(499_999, 0), 0);
+        assert_eq!(round_micros(-500_000, 0), -1_000_000);
+        assert_eq!(round_micros(-499_999, 0), 0);
+        assert_eq!(round_micros(123_450, 4), 123_500);
+        assert_eq!(round_micros(123_449, 4), 123_400);
+        assert_eq!(round_micros(123_456, 6), 123_456);
+        assert_eq!(round_micros(i64::MAX, 0), 9_223_372_036_854_000_000);
+        // A time of day that rounds up reaches midnight at the end of the day.
+        assert_eq!(round_micros(86_399_900_000, 0), 86_400_000_000);
+        let packed = pack_timetz(43_200_500_000, 25_200);
+        assert_eq!(round_timetz(packed, 0), pack_timetz(43_201_000_000, 25_200));
+    }
+
     use super::*;
 
     #[test]

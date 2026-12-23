@@ -3835,9 +3835,12 @@ pub(super) fn run_alter_table(
             // `INTEGER[]`) fills its rows with a default whose elements are brought to the declared
             // element, as an `INSERT` brings them.
             let element = added_array_element(&add, &constraints)?;
+            let precision = added_time_precision(&add, &constraints)?;
             let previous = ADDED_ARRAY_ELEMENT.with(|cell| cell.replace(element));
+            let previous_precision = ADDED_TIME_PRECISION.with(|cell| cell.replace(precision));
             let added = run_alter_table(*add, engine, txn);
             ADDED_ARRAY_ELEMENT.with(|cell| cell.set(previous));
+            ADDED_TIME_PRECISION.with(|cell| cell.set(previous_precision));
             added?;
             for constraint in constraints {
                 // The column's type-range check: the partitions and children that just gained
@@ -4498,7 +4501,14 @@ fn apply_column_op(
             for (check, _) in synthetic_type_checks_on_column(table, &column, engine, txn)? {
                 engine.drop_constraint(txn, table.id, &check)?;
             }
-            rewrite_set_type(table, *index, *ty, &old_types, engine, txn)?;
+            // A temporal type with fewer than six fractional digits rounds the rows to them.
+            let mut precision = None;
+            for check in checks {
+                if let Some((_, p)) = dml::time_precision_check(&check.predicate_sql)? {
+                    precision = Some(p);
+                }
+            }
+            rewrite_set_type(table, *index, *ty, precision, &old_types, engine, txn)?;
             engine.alter_table(
                 txn,
                 table.id,
@@ -5231,6 +5241,39 @@ thread_local! {
     /// narrower than an array keeps; read where the column's default fills the rows.
     static ADDED_ARRAY_ELEMENT: std::cell::Cell<Option<ColumnType>> =
         const { std::cell::Cell::new(None) };
+    /// The fractional digits of the temporal column the running `ADD COLUMN` adds, when it keeps
+    /// fewer than six (`TIMESTAMP(0)`); read where the column's default fills the rows.
+    static ADDED_TIME_PRECISION: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The precision named by the synthetic precision check that `constraints` give the column `add`
+/// adds, if any.
+fn added_time_precision(
+    add: &AlterTablePlan,
+    constraints: &[AlterTablePlan],
+) -> Result<Option<u8>, Error> {
+    let AlterTablePlan::Apply {
+        op: AlterColumnOp::AddColumn(column),
+        ..
+    } = add
+    else {
+        return Ok(None);
+    };
+    for constraint in constraints {
+        if let AlterTablePlan::AddCheck {
+            name,
+            predicate_sql,
+            ..
+        } = constraint
+            && name.starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX)
+            && let Some((checked, precision)) = dml::time_precision_check(predicate_sql)?
+            && checked == column.name
+        {
+            return Ok(Some(precision));
+        }
+    }
+    Ok(None)
 }
 
 /// The element type named by the synthetic element check that `constraints` give the column `add`
@@ -5300,6 +5343,9 @@ fn fit_added_value(
     }
     if let Some((udt, labels)) = labels {
         row::coerce_enum(value, labels, udt)?;
+    }
+    if let Some(precision) = ADDED_TIME_PRECISION.with(std::cell::Cell::get) {
+        dml::round_to_precision(value, ty, precision)?;
     }
     row::encode(std::slice::from_ref(value), &[ty])?;
     Ok(())
@@ -5392,6 +5438,7 @@ pub(super) fn rewrite_set_type(
     table: &TableSchema,
     index: usize,
     ty: ColumnType,
+    precision: Option<u8>,
     old_types: &[ColumnType],
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -5417,7 +5464,11 @@ pub(super) fn rewrite_set_type(
     for (tid, old_row) in scan_table(table, engine, txn)? {
         let mut row = old_row.clone();
         let old = row.get(index).ok_or_else(|| internal_index(index))?.clone();
-        set_at(&mut row, index, eval::cast_value(old, ty)?)?;
+        let mut cast = eval::cast_value(old, ty)?;
+        if let Some(precision) = precision {
+            dml::round_to_precision(&mut cast, ty, precision)?;
+        }
+        set_at(&mut row, index, cast)?;
         let bytes = row::encode(&row, &new_types)?;
         let new_tid = engine.update(txn, table.id, tid, &bytes)?;
         dml::resync_index_entries(

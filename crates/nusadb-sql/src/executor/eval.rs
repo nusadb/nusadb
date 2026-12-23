@@ -1047,6 +1047,23 @@ fn documents_read(
     }
 }
 
+/// A `TIMESTAMP`, `TIMESTAMPTZ`, `TIME` or `TIMETZ` value rounded to `precision` fractional
+/// digits of a second; any other value as it is.
+pub(crate) fn round_temporal(value: &ast::Value, precision: i64) -> ast::Value {
+    let precision = u8::try_from(precision.clamp(0, 6)).unwrap_or(6);
+    match value {
+        ast::Value::Timestamp(t) => {
+            ast::Value::Timestamp(crate::temporal::round_micros(*t, precision))
+        },
+        ast::Value::TimestampTz(t) => {
+            ast::Value::TimestampTz(crate::temporal::round_micros(*t, precision))
+        },
+        ast::Value::Time(t) => ast::Value::Time(crate::temporal::round_micros(*t, precision)),
+        ast::Value::TimeTz(t) => ast::Value::TimeTz(crate::temporal::round_timetz(*t, precision)),
+        other => other.clone(),
+    }
+}
+
 /// Evaluate a scalar built-in function. Most functions are NULL-strict: every
 /// argument is evaluated and a `NULL` in any of them yields `NULL`. The variadic `CONCAT`/`CONCAT_WS`
 /// are the exception — they skip `NULL` arguments and are dispatched first. The analyzer guarantees
@@ -1997,6 +2014,10 @@ fn eval_scalar_function(
             super::row::fit_array_elements(&mut value, super::row::narrowed_element_type(ty)?)?;
             ast::Value::Bool(true)
         },
+        // NUSADB_TIME_NARROW(value, p): the value rounded to p fractional digits; NUSADB_TIME_FITS
+        // whether it has no more than that.
+        (F::TimeNarrow, [value, Int(p)]) => round_temporal(value, *p),
+        (F::TimeFits, [value, Int(p)]) => ast::Value::Bool(round_temporal(value, *p) == *value),
         // NUSADB_ARRAY_NARROW(arr, 'type'): the array with its elements brought to the type.
         (F::ArrayNarrow, [array @ ast::Value::Array(_), Text(ty)]) => {
             let mut value = array.clone();

@@ -844,6 +844,14 @@ pub enum ScalarFunc {
     /// (`smallint`, `integer`, `numeric(p, s)`), or an out-of-range error (`22003`) for one that
     /// does not fit. A cast to an array of such an element type reads as this.
     ArrayNarrow,
+    /// `NUSADB_TIME_FITS(value, p)`: `TRUE` when the `TIMESTAMP`, `TIMESTAMPTZ`, `TIME` or `TIMETZ`
+    /// `value` has no more than `p` fractional digits of a second (or is `NULL`). The check behind
+    /// a column declared with a precision, such as `TIMESTAMP(0)`.
+    TimeFits,
+    /// `NUSADB_TIME_NARROW(value, p)`: the `TIMESTAMP`, `TIMESTAMPTZ`, `TIME` or `TIMETZ` `value`
+    /// rounded to `p` fractional digits of a second, half away from zero. A cast to such a type with
+    /// a precision (`'12:00:00.5'::time(0)`) reads as this.
+    TimeNarrow,
     /// `L2_DISTANCE(a, b)` — Euclidean distance between two `VECTOR(n)`s, as `FLOAT`.
     L2Distance,
     /// `COSINE_DISTANCE(a, b)` — cosine distance `1 − cosθ` between two `VECTOR(n)`s, as `FLOAT`;
@@ -1292,6 +1300,8 @@ impl ScalarFunc {
             Self::ArrayNdims => "array_ndims",
             Self::ArrayFits => "nusadb_array_fits",
             Self::ArrayNarrow => "nusadb_array_narrow",
+            Self::TimeFits => "nusadb_time_fits",
+            Self::TimeNarrow => "nusadb_time_narrow",
             Self::L2Distance => "l2_distance",
             Self::CosineDistance => "cosine_distance",
             Self::InnerProduct => "inner_product",

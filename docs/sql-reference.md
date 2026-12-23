@@ -194,6 +194,16 @@ SELECT now()                                   AS instant,
        to_char(now(), 'YYYY-MM-DD HH24:MI')    AS formatted;
 ```
 
+`TIMESTAMP(p)`, `TIMESTAMPTZ(p)`, `TIME(p)` and `TIMETZ(p)` keep `p` fractional digits of a second,
+from 0 to 6; without `p`, or with a larger one, they keep six. A cast to such a type and every write
+to such a column (`INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `COPY`, a default, a stored generated
+column, a column of a domain over such a type, the rows `ALTER TABLE ... ADD COLUMN` fills) round the
+value to `p` digits, half away from zero, so `'2026-08-30 23:59:59.6'::timestamp(0)` is
+`2026-08-31 00:00:00` and `'23:59:59.9'::time(0)` is `24:00:00`. `ALTER COLUMN ... TYPE
+TIMESTAMP(p)` rounds the rows the column holds. A column an earlier release created with a
+precision kept no record of it: its rows stay as stored and new values keep six digits until
+`ALTER COLUMN ... TYPE` gives it the precision again. `INTERVAL(p)` is not accepted.
+
 An interval literal counts any of `year`, `month`, `week`, `day`, `hour`, `minute`, `second`,
 `millisecond` (`ms`, `msec`) and `microsecond` (`us`, `usec`), singular or plural, and an
 `HH:MM:SS` clock. A time may give its hour with one digit (`TIME '3:16:17'`). A `DATE` read from

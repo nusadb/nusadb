@@ -457,6 +457,9 @@ pub(super) fn convert_column_def(
         if let Some(check) = array_element_check(&name, &col.data_type)? {
             lifted.push(check);
         }
+        if let Some(check) = time_precision_check(&name, &col.data_type)? {
+            lifted.push(check);
+        }
     }
     let column = ast::ColumnDef {
         name,
@@ -589,6 +592,40 @@ pub(super) fn array_element_check(
     Ok(Some(ast::TableConstraint::Check {
         // A reserved synthetic name so introspection can hide this type-bound check (it is still
         // enforced); the column name keeps it unique within the table.
+        name: Some(format!("{}{name}", crate::SYNTHETIC_TYPE_CHECK_PREFIX)),
+        predicate_sql,
+        expr,
+    }))
+}
+
+/// The fractional-second digits a `TIMESTAMP(p)`, `TIMESTAMPTZ(p)`, `TIME(p)` or `TIMETZ(p)` keeps,
+/// when fewer than the six a value holds: `Some(p)` for `p` below six, `None` for any other type or
+/// precision. A precision above six keeps six digits, as no precision does.
+pub(super) fn temporal_precision(data_type: &sql::DataType) -> Option<u8> {
+    use sql::DataType as D;
+    let precision = match data_type {
+        D::Timestamp(Some(p), _) | D::Time(Some(p), _) | D::Datetime(Some(p)) => *p,
+        _ => return None,
+    };
+    u8::try_from(precision).ok().filter(|p| *p < 6)
+}
+
+/// Desugar a temporal column declared with fewer than six fractional digits (`TIMESTAMP(0)`,
+/// `TIME(3)`) into a synthetic `CHECK (nusadb_time_fits("col", p))`. A write rounds the value to
+/// the declared digits first; the check names the precision for it and guards every row.
+pub(super) fn time_precision_check(
+    name: &str,
+    data_type: &sql::DataType,
+) -> Result<Option<ast::TableConstraint>, Error> {
+    let Some(precision) = temporal_precision(data_type) else {
+        return Ok(None);
+    };
+    let predicate_sql = format!(
+        "nusadb_time_fits(\"{}\", {precision})",
+        name.replace('"', "\"\"")
+    );
+    let expr = super::parse_expression(&predicate_sql)?;
+    Ok(Some(ast::TableConstraint::Check {
         name: Some(format!("{}{name}", crate::SYNTHETIC_TYPE_CHECK_PREFIX)),
         predicate_sql,
         expr,
@@ -1663,6 +1700,7 @@ pub(super) fn convert_column_change(
                 char_length_check(column, &data_type)?.map(|c| (c, "22001")),
                 int_range_check(column, &data_type)?.map(|c| (c, "22003")),
                 array_element_check(column, &data_type)?.map(|c| (c, "22003")),
+                time_precision_check(column, &data_type)?.map(|c| (c, "22008")),
             ]
             .into_iter()
             .flatten()

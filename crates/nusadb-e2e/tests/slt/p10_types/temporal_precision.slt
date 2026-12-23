@@ -1,0 +1,154 @@
+# p10_types/temporal_precision: TIMESTAMP(p), TIMESTAMPTZ(p), TIME(p) and TIMETZ(p) keep p
+# fractional digits of a second. A cast to such a type and every write to such a column round the
+# value to p digits, half away from zero; a value that rounds past midnight moves to the next day.
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query T
+SELECT CAST('2024-01-01 00:00:00.12345'::timestamp(3) AS TEXT)
+----
+2024-01-01 00:00:00.123
+
+query T
+SELECT CAST('2024-01-01 23:59:59.9'::timestamp(0) AS TEXT)
+----
+2024-01-02 00:00:00
+
+query T
+SELECT CAST('1969-12-31 23:59:59.5'::timestamp(0) AS TEXT)
+----
+1969-12-31 23:59:59
+
+query T
+SELECT CAST('2024-01-01 00:00:00.6'::timestamptz(0) AS TEXT)
+----
+2024-01-01 00:00:01+00
+
+query TT
+SELECT CAST('12:00:00.45'::time(1) AS TEXT), CAST('23:59:59.9'::time(0) AS TEXT)
+----
+12:00:00.5 24:00:00
+
+query T
+SELECT CAST('12:00:00.5+07'::timetz(0) AS TEXT)
+----
+12:00:01+07
+
+# Six digits or no precision keep the value as it is.
+query TT
+SELECT CAST('2024-01-01 00:00:00.123456'::timestamp(6) AS TEXT), CAST('2024-01-01 00:00:00.5'::timestamp AS TEXT)
+----
+2024-01-01 00:00:00.123456 2024-01-01 00:00:00.5
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a TIMESTAMP(0), b TIMESTAMPTZ(3), c TIME(0), d TIMETZ(2), e TIMESTAMP DEFAULT '2024-01-01 00:00:00.6', f TIMESTAMP(1) DEFAULT '2024-01-01 00:00:00.66')
+
+statement ok
+INSERT INTO t (id, a, b, c, d) VALUES (1, '2024-01-01 00:00:00.6', '2024-01-01 00:00:00.12345', '10:00:00.5', '10:00:00.555+02')
+
+query TTTTTT
+SELECT CAST(a AS TEXT), CAST(b AS TEXT), CAST(c AS TEXT), CAST(d AS TEXT), CAST(e AS TEXT), CAST(f AS TEXT) FROM t
+----
+2024-01-01 00:00:01 2024-01-01 00:00:00.123+00 10:00:01 10:00:00.56+02 2024-01-01 00:00:00.6 2024-01-01 00:00:00.7
+
+statement ok
+UPDATE t SET a = '2024-06-01 23:59:59.7'
+
+statement ok
+INSERT INTO t (id, a) VALUES (1, '2024-01-01 00:00:00.4') ON CONFLICT (id) DO UPDATE SET c = '11:00:00.5'
+
+query TT
+SELECT CAST(a AS TEXT), CAST(c AS TEXT) FROM t
+----
+2024-06-02 00:00:00 11:00:01
+
+statement ok
+INSERT INTO t (id, a) SELECT 2, CAST('2024-01-02 00:00:00.5' AS TIMESTAMP)
+
+query T
+SELECT CAST(a AS TEXT) FROM t WHERE id = 2
+----
+2024-01-02 00:00:01
+
+# A column added with a default rounds the default it fills the rows with.
+statement ok
+ALTER TABLE t ADD COLUMN g TIMESTAMP(1) DEFAULT '2024-01-01 00:00:00.66'
+
+query T
+SELECT DISTINCT CAST(g AS TEXT) FROM t
+----
+2024-01-01 00:00:00.7
+
+# Changing a column to a type with fewer digits rounds its rows; changing it back keeps them and
+# lets new values keep six digits.
+statement ok
+CREATE TABLE u (ts TIMESTAMP)
+
+statement ok
+INSERT INTO u VALUES ('2024-01-01 00:00:00.75')
+
+statement ok
+ALTER TABLE u ALTER COLUMN ts TYPE TIMESTAMP(1)
+
+statement ok
+INSERT INTO u VALUES ('2024-01-01 00:00:00.33')
+
+query T
+SELECT CAST(ts AS TEXT) FROM u ORDER BY ts
+----
+2024-01-01 00:00:00.3
+2024-01-01 00:00:00.8
+
+statement ok
+ALTER TABLE u ALTER COLUMN ts TYPE TIMESTAMP
+
+statement ok
+INSERT INTO u VALUES ('2024-01-01 00:00:00.123456')
+
+query T
+SELECT CAST(ts AS TEXT) FROM u ORDER BY ts
+----
+2024-01-01 00:00:00.123456
+2024-01-01 00:00:00.3
+2024-01-01 00:00:00.8
+
+# A domain over such a type, a partition and a stored generated column round as a column does.
+statement ok
+CREATE DOMAIN whole_second AS TIMESTAMP(0)
+
+statement ok
+CREATE TABLE dom (a whole_second)
+
+statement ok
+INSERT INTO dom VALUES ('2024-01-01 00:00:00.5')
+
+query T
+SELECT CAST(a AS TEXT) FROM dom
+----
+2024-01-01 00:00:01
+
+statement ok
+CREATE TABLE p (a TIMESTAMP(0), k INT) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+INSERT INTO p VALUES ('2024-01-01 00:00:00.5', 1)
+
+query T
+SELECT CAST(a AS TEXT) FROM p
+----
+2024-01-01 00:00:01
+
+statement ok
+CREATE TABLE gen (a TIMESTAMP, b TIMESTAMP(0) GENERATED ALWAYS AS (a) STORED)
+
+statement ok
+INSERT INTO gen (a) VALUES ('2024-01-01 00:00:00.5')
+
+query T
+SELECT CAST(b AS TEXT) FROM gen
+----
+2024-01-01 00:00:01

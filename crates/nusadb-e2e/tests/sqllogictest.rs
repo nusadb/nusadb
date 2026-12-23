@@ -1001,6 +1001,11 @@ fn slt_p5_analyze() {
 }
 
 #[test]
+fn slt_p10_temporal_precision() {
+    run_slt("tests/slt/p10_types/temporal_precision.slt");
+}
+
+#[test]
 fn slt_p10_temporal() {
     run_slt("tests/slt/p10_types/temporal.slt");
 }

@@ -1571,6 +1571,10 @@ pub(super) struct ColumnCoercion {
     /// before such columns had one): its values are written as the 64-bit integers it has always
     /// taken.
     unranged: bool,
+    /// For a temporal column declared with fewer than six fractional digits (`TIMESTAMP(0)`), those
+    /// digits (named by the column's synthetic `nusadb_time_fits` check): a value is rounded to
+    /// them.
+    time_precision: Option<u8>,
 }
 
 impl ColumnCoercion {
@@ -1602,8 +1606,99 @@ impl ColumnCoercion {
             }
             row::fit_array_elements(value, elem)?;
         }
+        if let Some(precision) = self.time_precision {
+            round_to_precision(value, ty, precision)?;
+        }
         Ok(())
     }
+}
+
+/// Round `value`, about to be written to a temporal column of type `ty` that keeps `precision`
+/// fractional digits, to those digits. A value still in the text it was written as is first read
+/// as the column would store it.
+pub(super) fn round_to_precision(
+    value: &mut ast::Value,
+    ty: ColumnType,
+    precision: u8,
+) -> Result<(), Error> {
+    if matches!(value, ast::Value::Text(_)) {
+        let schema = [ty];
+        let stored = row::decode(&row::encode(std::slice::from_ref(value), &schema)?, &schema)?;
+        if let Some(typed) = stored.into_iter().next() {
+            *value = typed;
+        }
+    }
+    *value = eval::round_temporal(value, i64::from(precision));
+    Ok(())
+}
+
+/// The column and precision the predicate of a synthetic `nusadb_time_fits("col", p)` check
+/// names, or `None` for any other predicate.
+pub(super) fn time_precision_check(sql: &str) -> Result<Option<(String, u8)>, Error> {
+    if !sql.starts_with("nusadb_time_fits(") {
+        return Ok(None);
+    }
+    let ast::Expr::ScalarFunction {
+        func: ast::ScalarFunc::TimeFits,
+        args,
+    } = crate::parser::parse_expression(sql)?
+    else {
+        return Ok(None);
+    };
+    let [
+        ast::Expr::Column(column),
+        ast::Expr::Literal(ast::Value::Int(precision)),
+    ] = args.as_slice()
+    else {
+        return Ok(None);
+    };
+    Ok(u8::try_from(*precision)
+        .ok()
+        .map(|precision| (column.clone(), precision)))
+}
+
+/// The precision a temporal column of `table` was declared with, by column name, for each column
+/// declared with fewer than six fractional digits.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn declared_time_precisions(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    table: &nusadb_core::TableSchema,
+) -> Result<std::collections::HashMap<String, u8>, Error> {
+    let mut declared = std::collections::HashMap::new();
+    if !table.columns.iter().any(|c| is_temporal(c.ty)) {
+        return Ok(declared);
+    }
+    for constraint in engine.list_constraints_as_of(txn, table.id)? {
+        if constraint.kind != nusadb_core::ConstraintKind::Check
+            || !constraint
+                .name
+                .starts_with(crate::SYNTHETIC_TYPE_CHECK_PREFIX)
+        {
+            continue;
+        }
+        let Some(sql) = constraint
+            .expr
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        if let Some((column, precision)) = time_precision_check(sql)? {
+            declared.insert(column, precision);
+        }
+    }
+    Ok(declared)
+}
+
+/// Whether `ty` is a type a precision applies to: `TIMESTAMP`, `TIMESTAMPTZ`, `TIME` or `TIMETZ`.
+pub(super) const fn is_temporal(ty: ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Timestamp | ColumnType::TimestampTz | ColumnType::Time | ColumnType::TimeTz
+    )
 }
 
 /// For each column of `table` (indexed by ordinal), what a write does to its value: an enum
@@ -1627,6 +1722,14 @@ fn column_coercions(
             coercion.enum_type = Some((name, labels));
         }
         coercions.push(coercion);
+    }
+    let precisions = declared_time_precisions(engine, txn, table)?;
+    if !precisions.is_empty() {
+        for (coercion, col) in coercions.iter_mut().zip(&table.columns) {
+            if is_temporal(col.ty) {
+                coercion.time_precision = precisions.get(&col.name).copied();
+            }
+        }
     }
     let narrowable = table.columns.iter().any(|c| {
         matches!(

@@ -4508,11 +4508,13 @@ pub fn parse_column_type(text: &str) -> Result<nusadb_core::ColumnType, Error> {
     ddl::convert_data_type(&dt)
 }
 
-/// The synthetic element check of a column of the array type `type_sql`, as `(name, predicate)`.
+/// The synthetic element or precision check of a column of the type `type_sql`, as
+/// `(name, predicate)`.
 ///
 /// Only an array narrower than the one an array keeps (`SMALLINT[]`, `INTEGER[]`,
-/// `NUMERIC(p, s)[]`) has one; any other type gives `None`. A domain over such an array holds its
-/// columns to that element, as a column declared of the base type is held.
+/// `NUMERIC(p, s)[]`) and a temporal type with fewer than six fractional digits (`TIMESTAMP(0)`)
+/// have one; any other type gives `None`. A domain over such a type holds its columns to that
+/// element or precision, as a column declared of the base type is held.
 pub fn array_element_type_check(
     column: &str,
     type_sql: &str,
@@ -4525,7 +4527,11 @@ pub fn array_element_type_check(
         .try_with_sql(type_sql)
         .map_err(syntax)?;
     let dt = parser.parse_data_type().map_err(syntax)?;
-    Ok(match ddl::array_element_check(column, &dt)? {
+    let check = match ddl::array_element_check(column, &dt)? {
+        Some(check) => Some(check),
+        None => ddl::time_precision_check(column, &dt)?,
+    };
+    Ok(match check {
         Some(ast::TableConstraint::Check {
             name: Some(name),
             predicate_sql,

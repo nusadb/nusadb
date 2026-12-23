@@ -5244,7 +5244,7 @@ fn projection_name_step(expr: &ast::Expr) -> String {
         ast::Expr::Aggregate { func, .. } => func.name().to_owned(),
         // A cast to a narrower array keeps the name of what it converts, as any cast does.
         ast::Expr::ScalarFunction {
-            func: ast::ScalarFunc::ArrayNarrow,
+            func: ast::ScalarFunc::ArrayNarrow | ast::ScalarFunc::TimeNarrow,
             args,
         } => args
             .first()
