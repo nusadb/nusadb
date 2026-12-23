@@ -53,6 +53,6 @@ async fn show_all_and_client_parameters_over_both_protocols() {
     ok(&mut c, "RESET application_name").await;
     assert_eq!(one(&mut c, "SHOW application_name").await, "");
     refused(&mut c, "SET server_version_num = 1", "55P02").await;
-    refused(&mut c, "SHOW lock_timeout", "42704").await;
+    refused(&mut c, "SHOW lock_timeouts", "42704").await;
     refused(&mut c, "SHOW myapp.unset", "42704").await;
 }

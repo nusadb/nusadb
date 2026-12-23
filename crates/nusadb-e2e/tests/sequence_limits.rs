@@ -59,13 +59,18 @@ fn int(session: &mut Session, engine: &dyn StorageEngine, sql: &str) -> i64 {
 fn an_exhausted_sequence_is_2200h_on_every_path() {
     let engine = BtreeEngine::new();
     let mut s = Session::new(&engine);
-    ok(&mut s, &engine, "CREATE SEQUENCE up MAXVALUE 1");
+    // MINVALUE must stay below MAXVALUE, so the one value left is START.
+    ok(
+        &mut s,
+        &engine,
+        "CREATE SEQUENCE up MINVALUE 0 MAXVALUE 1 START 1",
+    );
     ok(&mut s, &engine, "SELECT nextval('up')");
     assert_eq!(code(&mut s, &engine, "SELECT nextval('up')"), "2200H");
     ok(
         &mut s,
         &engine,
-        "CREATE SEQUENCE down INCREMENT -1 MINVALUE 0 MAXVALUE 0 START 0",
+        "CREATE SEQUENCE down INCREMENT -1 MINVALUE -1 MAXVALUE 0 START -1",
     );
     ok(&mut s, &engine, "SELECT nextval('down')");
     assert_eq!(code(&mut s, &engine, "SELECT nextval('down')"), "2200H");
