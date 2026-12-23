@@ -3357,9 +3357,17 @@ fn recognize_reset(sql: &str) -> Option<Result<ast::Statement, Error>> {
     if !first.eq_ignore_ascii_case("reset") {
         return None; // e.g. an identifier merely starting with "reset"
     }
-    let Some(name) = words.next() else {
+    let Some(mut name) = words.next() else {
         return Some(unsupported("RESET requires a variable name"));
     };
+    // `RESET TIME ZONE` is `RESET timezone`, as `SET TIME ZONE` is `SET timezone`.
+    let mut rest = words.clone();
+    if name.eq_ignore_ascii_case("time")
+        && rest.next().is_some_and(|w| w.eq_ignore_ascii_case("zone"))
+    {
+        name = "timezone";
+        words = rest;
+    }
     if words.next().is_some() {
         return Some(unsupported("RESET takes a single variable name"));
     }

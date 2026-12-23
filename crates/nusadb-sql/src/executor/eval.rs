@@ -2496,16 +2496,21 @@ fn to_char_value(value: &ast::Value, fmt: &str) -> ast::Value {
             fmt,
         ));
     }
-    let micros = match value {
-        V::Date(days) => super::clock::day_start_micros(*days),
-        V::Timestamp(m) => Some(*m),
+    // An instant, and a date (read as midnight in the session's zone), render in that zone.
+    let zone = crate::temporal::RenderZone::for_setting(
+        super::current_timezone_setting().as_deref(),
+        super::statement_tz_offset_secs(),
+    );
+    let (micros, zone) = match value {
+        V::Date(days) => (super::clock::day_start_micros(*days), Some(zone)),
+        V::Timestamp(m) => (Some(*m), None),
         // An instant renders its session-local wall-clock fields.
-        V::TimestampTz(m) => Some(m.saturating_add(session_zone_micros())),
-        V::Time(t) => Some(*t),
-        _ => None,
+        V::TimestampTz(m) => (Some(m.saturating_add(session_zone_micros())), Some(zone)),
+        V::Time(t) => (Some(*t), None),
+        _ => (None, None),
     };
     micros.map_or(V::Null, |m| {
-        V::Text(crate::temporal::format_with_pattern(m, fmt))
+        V::Text(crate::temporal::format_with_zone(m, fmt, zone))
     })
 }
 

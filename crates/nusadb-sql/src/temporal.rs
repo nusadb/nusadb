@@ -1420,6 +1420,15 @@ enum FmtToken {
     /// `FM` — fill-mode modifier: suppress the leading zeros / trailing blanks of the *next* field.
     /// Emits nothing itself.
     FillMode,
+    /// `TZ`/`tz`: the zone's abbreviation (`UTC`, or the offset `+07` for a fixed-offset zone),
+    /// upper or lower case; empty for a value without a zone.
+    ZoneAbbr(bool),
+    /// `TZH`: the zone's signed hours (`+07`, `-03`).
+    ZoneHours,
+    /// `TZM`: the zone's minutes (`00`, `30`).
+    ZoneMinutes,
+    /// `OF`: the zone's offset from UTC (`+07`, `+05:30`).
+    ZoneOffset,
     /// Verbatim text (a quoted `"..."` run, a separator, or any unrecognised character).
     Literal(String),
 }
@@ -1508,6 +1517,81 @@ struct TimeParts {
     s: i64,
     us: i64,
     days: i64,
+    /// The zone of a value that has one. `None` for a value without a zone, whose offset reads
+    /// as `+00`.
+    zone: Option<RenderZone>,
+}
+
+/// The zone of a `TIMESTAMPTZ` rendered by [`format_with_zone`]: its offset east of UTC in seconds,
+/// and the abbreviation of a named zone (`UTC`, `GMT`), which `TZ` renders instead of the offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderZone {
+    /// Seconds east of UTC.
+    pub east_secs: i64,
+    /// The abbreviation of the session's zone when it is a named one.
+    pub abbrev: Option<&'static str>,
+}
+
+impl RenderZone {
+    /// The zone a canonical [`parse_session_timezone`] form (or no setting, which is UTC) renders
+    /// as, at `east_secs` east of UTC.
+    #[must_use]
+    pub fn for_setting(setting: Option<&str>, east_secs: i64) -> Self {
+        let abbrev = match setting.map(str::trim) {
+            None => Some("UTC"),
+            Some(name)
+                if name.eq_ignore_ascii_case("utc") || name.eq_ignore_ascii_case("etc/utc") =>
+            {
+                Some("UTC")
+            },
+            Some(name)
+                if name.eq_ignore_ascii_case("gmt") || name.eq_ignore_ascii_case("etc/gmt") =>
+            {
+                Some("GMT")
+            },
+            Some(_) => None,
+        };
+        Self { east_secs, abbrev }
+    }
+}
+
+/// Render the zone pattern `tok` (`TZ`, `tz`, `OF`, `TZH`, `TZM`) of a value in `zone` (`None` for
+/// a value without one, whose offset reads as `+00` and whose abbreviation is empty) onto `out`.
+fn render_zone(tok: &FmtToken, zone: Option<RenderZone>, out: &mut String) {
+    let east = zone.map_or(0, |z| z.east_secs);
+    match tok {
+        FmtToken::ZoneAbbr(upper) => {
+            if let Some(zone) = zone {
+                let abbr = zone
+                    .abbrev
+                    .map_or_else(|| zone_offset_text(zone.east_secs), str::to_owned);
+                out.push_str(&if *upper { abbr } else { abbr.to_lowercase() });
+            }
+        },
+        FmtToken::ZoneOffset => out.push_str(&zone_offset_text(east)),
+        FmtToken::ZoneHours => {
+            let sign = if east < 0 { '-' } else { '+' };
+            let _ = write!(out, "{sign}{:02}", east.abs() / 3600);
+        },
+        FmtToken::ZoneMinutes => {
+            let _ = write!(out, "{:02}", (east.abs() % 3600) / 60);
+        },
+        _ => {},
+    }
+}
+
+/// The `OF` rendering of an offset east of UTC: `+07`, `-03:30`, `+05:30:15`.
+fn zone_offset_text(east_secs: i64) -> String {
+    let sign = if east_secs < 0 { '-' } else { '+' };
+    let abs = east_secs.abs();
+    let (h, m, s) = (abs / 3600, (abs % 3600) / 60, abs % 60);
+    if s != 0 {
+        format!("{sign}{h:02}:{m:02}:{s:02}")
+    } else if m != 0 {
+        format!("{sign}{h:02}:{m:02}")
+    } else {
+        format!("{sign}{h:02}")
+    }
 }
 
 /// The `(value, zero-pad width)` a numeric `TO_CHAR` field renders, or `None` for a non-numeric
@@ -1590,6 +1674,22 @@ fn ci_prefix(s: &[char], pat: &str) -> bool {
             .all(|(c, p)| c.eq_ignore_ascii_case(&p))
 }
 
+/// Match a zone pattern (`TZH`, `TZM`, `TZ` / `tz`, `OF`) at the start of `s`, returning it and
+/// its char width.
+fn match_zone_pattern(s: &[char]) -> Option<(FmtToken, usize)> {
+    if ci_prefix(s, "TZH") {
+        return Some((FmtToken::ZoneHours, 3));
+    }
+    if ci_prefix(s, "TZM") {
+        return Some((FmtToken::ZoneMinutes, 3));
+    }
+    if ci_prefix(s, "TZ") {
+        let upper = s.first().is_some_and(char::is_ascii_uppercase);
+        return Some((FmtToken::ZoneAbbr(upper), 2));
+    }
+    ci_prefix(s, "OF").then_some((FmtToken::ZoneOffset, 2))
+}
+
 /// Match the longest known format token at the start of `s`, returning it and its char width.
 ///
 /// `th`/`TH` is deliberately *not* matched here: it is an ordinal-suffix modifier that
@@ -1615,6 +1715,9 @@ fn match_pattern(s: &[char]) -> Option<(FmtToken, usize)> {
     }
     if ci_prefix(s, "AD") || ci_prefix(s, "BC") {
         return Some((T::Era(upper(), false), 2));
+    }
+    if let Some(zone) = match_zone_pattern(s) {
+        return Some(zone);
     }
     // Longest patterns first so `HH24` wins over `HH`, `YYYY` over `YY`, `MONTH` over `MON`/`MM`,
     // `IYYY` over `IYY`/`IY`/`I`, `SSSSS` over `SSSS`/`SS`, `WW` over `W`.
@@ -1793,6 +1896,17 @@ fn weekday_name(days: i64, table: &[&str; 7], case: NameCase) -> String {
     reason = "conventional y/m/d/h/s calendar component names"
 )]
 pub fn format_with_pattern(micros: i64, fmt: &str) -> String {
+    format_with_zone(micros, fmt, None)
+}
+
+/// [`format_with_pattern`] of a value in `zone`: `micros` are its wall-clock fields in that zone,
+/// and `TZ`, `TZH`, `TZM` and `OF` render the zone. `None` is a value without a zone.
+#[must_use]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "conventional y/m/d/h/s calendar component names"
+)]
+pub fn format_with_zone(micros: i64, fmt: &str, zone: Option<RenderZone>) -> String {
     let (y, m, d, h, mi, s, us) = decompose_micros(micros);
     let days = micros.div_euclid(MICROS_PER_DAY);
     format_parts(
@@ -1805,6 +1919,7 @@ pub fn format_with_pattern(micros: i64, fmt: &str) -> String {
             s,
             us,
             days,
+            zone,
         },
         fmt,
     )
@@ -1829,6 +1944,7 @@ pub fn format_interval_with_pattern(months: i64, days: i64, micros: i64, fmt: &s
             s: (micros / MICROS_PER_SEC) % 60,
             us: micros % MICROS_PER_SEC,
             days: 0,
+            zone: None,
         },
         fmt,
     )
@@ -1922,6 +2038,10 @@ fn format_parts(parts: &TimeParts, fmt: &str) -> String {
                     (false, false) => "pm",
                 });
             },
+            FmtToken::ZoneAbbr(_)
+            | FmtToken::ZoneOffset
+            | FmtToken::ZoneHours
+            | FmtToken::ZoneMinutes => render_zone(&tok, parts.zone, &mut out),
             FmtToken::Literal(lit) => out.push_str(&lit),
             // `FillMode` is handled before the match and every numeric field is handled above, so
             // the remaining tokens (and the unreachable `FillMode`) render nothing here.
@@ -2077,7 +2197,11 @@ pub fn parse_with_pattern(input: &str, fmt: &str) -> Option<i64> {
             | FmtToken::RomanMonth(_)
             | FmtToken::SecondsPastMidnight
             | FmtToken::YearComma
-            | FmtToken::Era(_, _) => return None,
+            | FmtToken::Era(_, _)
+            | FmtToken::ZoneAbbr(_)
+            | FmtToken::ZoneHours
+            | FmtToken::ZoneMinutes
+            | FmtToken::ZoneOffset => return None,
         }
     }
     if let Some(doy) = day_of_year {

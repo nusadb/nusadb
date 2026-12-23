@@ -1,0 +1,61 @@
+# p13_functions/to_char_zone: to_char of a TIMESTAMPTZ renders the session's zone with OF (offset),
+# TZH (hours), TZM (minutes) and TZ / tz (the zone's abbreviation, or its offset when it has none).
+# A TIMESTAMP has no zone: OF and TZH read +00, TZM 00, and TZ is empty.
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'HH24:MI:SS OF TZH TZM TZ tz')
+----
+12:00:09 +00 +00 00 UTC utc
+
+statement ok
+SET TIME ZONE 'GMT'
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'TZ OF')
+----
+GMT +00
+
+statement ok
+SET TIME ZONE '+07'
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'HH24:MI:SS OF TZH TZM TZ tz')
+----
+19:00:09 +07 +07 00 +07 +07
+
+statement ok
+SET TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'HH24:MI:SS OF TZH TZM TZ')
+----
+17:30:09 +05:30 +05 30 +05:30
+
+statement ok
+SET TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'OF TZH TZM TZ FMTZH')
+----
+-03:30 -03 30 -03:30 -03
+
+query T
+SELECT to_char(DATE '2024-01-01', 'OF TZH')
+----
+-03:30 -03
+
+query T
+SELECT to_char(TIMESTAMP '2024-01-01 12:00:09', 'HH24:MI:SS "x"OF"x" TZH TZM "x"TZ"x"')
+----
+12:00:09 x+00x +00 00 xx
+
+statement ok
+RESET TIME ZONE
+
+query T
+SELECT to_char(TIMESTAMPTZ '2024-01-01 12:00:09+00', 'TZ OF')
+----
+UTC +00

@@ -238,7 +238,7 @@ The session time zone defaults to UTC and can be changed with `SET TIME ZONE` (e
 `SET timezone = ...`). Supported zones are `UTC`/`GMT` and fixed offsets: a bare `'+07'` means
 seven hours east, a colon form such as `'+05:30'` follows the POSIX convention (five and a half
 hours *west*), and a number or `INTERVAL` value counts hours east. `SET TIME ZONE LOCAL`,
-`SET TIME ZONE DEFAULT`, and `RESET timezone` restore UTC. The zone shifts how `timestamptz`
+`SET TIME ZONE DEFAULT`, `RESET timezone` and `RESET TIME ZONE` restore UTC. The zone shifts how `timestamptz`
 values render and how input without an explicit offset is read, along with `CURRENT_TIME`,
 `CURRENT_DATE`, `LOCALTIMESTAMP`, wall-clock casts, `EXTRACT`, `date_trunc`, and `to_char`.
 Region names such as `'Asia/Jakarta'` are refused: they need a time-zone database (daylight-saving
@@ -3686,6 +3686,11 @@ Regular expressions: `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp
 `make_timestamptz`, `make_interval` (positional or named: `make_interval(days => 5)`),
 `justify_days`, `justify_hours`, `justify_interval`,
 `x AT TIME ZONE zone`.
+
+`to_char` of a `TIMESTAMPTZ` (or a `DATE`) renders the session's zone with `OF` (its offset,
+`+07` or `-03:30`), `TZH` (offset hours), `TZM` (offset minutes) and `TZ` / `tz` (the zone's
+abbreviation, `UTC` or `GMT`, or its offset for a fixed-offset zone). A `TIMESTAMP` has no zone:
+`OF` and `TZH` render `+00`, `TZM` `00`, and `TZ` nothing.
 
 `EXTRACT` fields: `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`, `dow`,
 `isodow`, `doy`, `isoyear`, `epoch`, `decade`, `century`, `millennium`, `microseconds`,
