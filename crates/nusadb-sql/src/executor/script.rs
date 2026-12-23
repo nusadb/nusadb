@@ -286,6 +286,34 @@ pub(super) fn run_function_block(
     }
 }
 
+/// Evaluate a SQL function's `body` (`SELECT <expr>`, as validated at `CREATE FUNCTION`) with its
+/// parameters bound to `params`, by name and as `$1`..`$n`, and coerce the value to `return_ty`.
+pub(super) fn run_sql_function_body(
+    body: &str,
+    params: &[ast::Value],
+    param_names: &[String],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    return_ty: ColumnType,
+) -> Result<ast::Value, Error> {
+    let ast::Statement::Select(select) = crate::parse(body)? else {
+        return Err(Error::Unsupported(
+            "a SQL function body is not a SELECT".to_owned(),
+        ));
+    };
+    let Some(ast::SelectItem::Expr { expr, .. }) = select.projection.into_iter().next() else {
+        return Err(Error::Unsupported(
+            "a SQL function body has no scalar expression".to_owned(),
+        ));
+    };
+    let mut env = Env::new();
+    for (name, value) in param_names.iter().zip(params) {
+        super::eval::room_for_copy(value)?;
+        env.insert(name.clone(), value.clone());
+    }
+    super::eval::cast_value(eval_value(&expr, &env, params, engine, txn)?, return_ty)
+}
+
 /// Execute a block, honoring its `EXCEPTION WHEN OTHERS THEN` handler: if the body errors and
 /// a handler is present, roll the body's writes back to a savepoint and run the handler instead.
 /// `Error::Cancelled` (a statement timeout / cancel) is never caught — it always propagates.

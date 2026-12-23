@@ -758,6 +758,12 @@ pub(crate) fn expr_is_volatile(expr: &TypedExpr) -> bool {
     false
 }
 
+/// Whether evaluating `expr` twice may give two values or do something twice: it is volatile (see
+/// [`expr_is_volatile`]) or runs a subquery, whose query may itself call a volatile function.
+pub(crate) fn expr_must_run_once(expr: &TypedExpr) -> bool {
+    expr_is_volatile(expr) || calls_routine_or_subquery(expr)
+}
+
 /// Re-parse and type-check a stored `GENERATED ALWAYS AS (<expr>) STORED` column expression against
 /// `table`'s columns, to the target column type. Unlike a `DEFAULT`, a generated expression
 /// references the row's other columns, so it is analyzed against the table scope (like a CHECK). It

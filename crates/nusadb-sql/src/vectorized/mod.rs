@@ -596,6 +596,7 @@ mod tests {
                     body: "BEGIN RETURN 1; END".to_owned(),
                     return_type: ColumnType::BigInt,
                     strict: false,
+                    sql_body: false,
                 }),
             },
             ty: ColumnType::BigInt,

@@ -1093,33 +1093,7 @@ fn analyze_sql_function(
                 found: args.len(),
             });
         }
-        let mut typed_args = Vec::with_capacity(args.len());
-        for (i, arg) in args.iter().enumerate() {
-            // A declared parameter type types an argument that has none of its own (a NULL).
-            let hint = func.param_types.get(i).copied().flatten();
-            typed_args.push(analyze_expr_agg(
-                arg,
-                scope,
-                catalog,
-                hint,
-                aggregates.as_deref_mut(),
-            )?);
-        }
-        return Ok(TypedExpr {
-            kind: TypedExprKind::NusaCall {
-                args: typed_args,
-                def: Box::new(crate::planner::NusaCallDef {
-                    name: name.to_owned(),
-                    param_names: func.param_names.clone(),
-                    body: func.body.clone(),
-                    return_type: func.return_type,
-                    strict: func.attributes.strict,
-                }),
-            },
-            // The value is coerced to the declared return type; the expression takes its physical
-            // type, as for a built-in function.
-            ty: super::expr_type(func.return_type),
-        });
+        return call_per_row(name, func, args, scope, catalog, aggregates, false);
     }
     if args.len() != func.param_count {
         return Err(Error::ArityMismatch {
@@ -1127,6 +1101,11 @@ fn analyze_sql_function(
             expected: func.param_count,
             found: args.len(),
         });
+    }
+    if let Some(call) =
+        sql_call_running_args_once(name, func, args, scope, catalog, aggregates.as_deref_mut())?
+    {
+        return Ok(call);
     }
     if FNS_INLINING.with(|fns| fns.borrow().iter().any(|f| f == name)) {
         return Err(Error::LimitExceeded(format!(
@@ -1194,6 +1173,81 @@ fn analyze_sql_function(
         super::reading_routine_body(true, || {
             analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
         })
+    })
+}
+
+/// The call of a SQL function that is not inlined because inlining would evaluate an argument more
+/// than once, or `None` when it can be inlined. A `STRICT` function tests each argument for `NULL`
+/// before its body reads it, so inlining copies each argument into the test and into the body; that
+/// is harmless for a column or a constant but not for an argument whose value may change between
+/// evaluations or that runs a query (`f(nextval('s'))` would take two values). Such a call evaluates
+/// each argument once and runs the body over the values, as a NusaScript function's call does.
+fn sql_call_running_args_once(
+    name: &str,
+    func: &crate::analyzer::FunctionDef,
+    args: &[ast::Expr],
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+    aggregates: Option<&mut Vec<AggregateCall>>,
+) -> Result<Option<TypedExpr>, Error> {
+    if !func.attributes.strict {
+        return Ok(None);
+    }
+    let must_run_once = {
+        // Only the arguments' volatility is read here; the call's names are bound below or where
+        // the call is inlined.
+        let _not_recorded = super::pause_bindings();
+        args.iter().enumerate().any(|(i, arg)| {
+            let hint = func.param_types.get(i).copied().flatten();
+            let mut aggregates_here = Vec::new();
+            analyze_expr_agg(arg, scope, catalog, hint, Some(&mut aggregates_here))
+                .is_ok_and(|typed| super::expr_must_run_once(&typed))
+        })
+    };
+    if !must_run_once {
+        return Ok(None);
+    }
+    call_per_row(name, func, args, scope, catalog, aggregates, true).map(Some)
+}
+
+/// A call of `func` that the executor runs once per row through the per-statement execution context
+/// instead of inlining it: each argument is typed (a declared parameter type types an argument that
+/// has none of its own, a NULL) and evaluated once, then the body runs over the values. `sql_body`
+/// says the body is a SQL function's rather than a NusaScript block. The value is coerced to the
+/// declared return type, which the expression takes, as for a built-in function.
+fn call_per_row(
+    name: &str,
+    func: &crate::analyzer::FunctionDef,
+    args: &[ast::Expr],
+    scope: &[ScopedColumn],
+    catalog: &dyn Catalog,
+    mut aggregates: Option<&mut Vec<AggregateCall>>,
+    sql_body: bool,
+) -> Result<TypedExpr, Error> {
+    let mut typed_args = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let hint = func.param_types.get(i).copied().flatten();
+        typed_args.push(analyze_expr_agg(
+            arg,
+            scope,
+            catalog,
+            hint,
+            aggregates.as_deref_mut(),
+        )?);
+    }
+    Ok(TypedExpr {
+        kind: TypedExprKind::NusaCall {
+            args: typed_args,
+            def: Box::new(crate::planner::NusaCallDef {
+                name: name.to_owned(),
+                param_names: func.param_names.clone(),
+                body: func.body.clone(),
+                return_type: func.return_type,
+                strict: func.attributes.strict,
+                sql_body,
+            }),
+        },
+        ty: super::expr_type(func.return_type),
     })
 }
 

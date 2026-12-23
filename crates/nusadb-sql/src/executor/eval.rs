@@ -147,6 +147,36 @@ fn invoke_nusa_function(
     )
 }
 
+/// Run a SQL function's `body` (`SELECT <expr>`) over the evaluated `arg_values`, for a call that is
+/// not inlined so that each argument is evaluated once; the result is coerced to `return_type`.
+fn invoke_sql_function(
+    name: &str,
+    body: &str,
+    param_names: &[String],
+    arg_values: &[ast::Value],
+    return_type: ColumnType,
+) -> Result<ast::Value, Error> {
+    let Some(ctx) = EXEC_CONTEXT.with(Cell::get) else {
+        return Err(Error::Unsupported(format!(
+            "function `{name}` cannot be called in this context with an argument that must be \
+             evaluated once"
+        )));
+    };
+    crate::stack::check()?;
+    // SAFETY: as in `invoke_nusa_function`: the guard of `bind_exec_context` keeps `ctx.engine`
+    // pinned for the whole of the statement's execution on this thread, and this is reached only
+    // from within that execution.
+    let engine: &dyn StorageEngine = unsafe { &*ctx.engine };
+    super::script::run_sql_function_body(
+        body,
+        arg_values,
+        param_names,
+        engine,
+        ctx.txn,
+        return_type,
+    )
+}
+
 /// Read an `OuterColumn` from the bound outer-row stack: `level = 1` is the innermost enclosing
 /// row. Returns `NULL` defensively if the stack is shorter than `level` or the ordinal is out of
 /// range (an analyzer/executor bug rather than a user error).
@@ -413,6 +443,15 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             // A STRICT function does not run on a NULL argument: the call is NULL.
             if def.strict && values.iter().any(|v| matches!(v, ast::Value::Null)) {
                 return Ok(ast::Value::Null);
+            }
+            if def.sql_body {
+                return invoke_sql_function(
+                    &def.name,
+                    &def.body,
+                    &def.param_names,
+                    &values,
+                    def.return_type,
+                );
             }
             invoke_nusa_function(
                 &def.name,

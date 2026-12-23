@@ -2985,21 +2985,28 @@ pub struct TypedExpr {
     pub ty: ColumnType,
 }
 
-/// The static definition of a NusaScript function, carried (boxed) by a [`TypedExprKind::NusaCall`]
-/// so the call node stays small. Identical for every call to the function.
+/// The static definition of a function run per call rather than inlined.
+///
+/// That is a NusaScript function, or a SQL function whose arguments must each be evaluated once. It
+/// is carried (boxed) by a [`TypedExprKind::NusaCall`] so the call node stays small, and is identical
+/// for every call to the function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NusaCallDef {
     /// The function name (folded), for error messages and recursion accounting.
     pub name: String,
     /// Declared parameter names (folded), bound to the arguments positionally (`$1`..`$n`) and by name.
     pub param_names: Vec<String>,
-    /// The `BEGIN … END` body text, parsed on invocation.
+    /// The body text, parsed on invocation: a NusaScript `BEGIN … END` block, or a SQL function's
+    /// `SELECT <expr>` (see `sql_body`).
     pub body: String,
     /// The declared return type; the `RETURN` value is coerced to it and it is the call's `ty`.
     pub return_type: ColumnType,
     /// Whether the function is `STRICT`: a call with a `NULL` argument is `NULL` and the body
     /// does not run.
     pub strict: bool,
+    /// Whether `body` is a SQL function's `SELECT <expr>` rather than a NusaScript block: a SQL
+    /// function whose call is not inlined, so that each argument is evaluated once.
+    pub sql_body: bool,
 }
 
 /// The shape of a [`TypedExpr`].

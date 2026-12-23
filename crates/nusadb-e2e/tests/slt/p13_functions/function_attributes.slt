@@ -56,6 +56,76 @@ NULL
 statement error ran
 SELECT f_raise(1)
 
+# A STRICT function evaluates each argument once: the NULL test does not evaluate it again, so a
+# sequence advances once and an argument that writes a row writes it once.
+statement ok
+CREATE SEQUENCE strict_seq
+
+statement ok
+CREATE FUNCTION f_id(x INT) RETURNS INT LANGUAGE SQL STRICT AS 'SELECT x'
+
+statement ok
+CREATE FUNCTION f_pair(a INT, b INT) RETURNS INT LANGUAGE SQL STRICT AS 'SELECT a * 10 + b'
+
+query I
+SELECT f_id(nextval('strict_seq')::INT)
+----
+1
+
+query I
+SELECT currval('strict_seq')
+----
+1
+
+query I
+SELECT f_pair(nextval('strict_seq')::INT, 7)
+----
+27
+
+query I
+SELECT currval('strict_seq')
+----
+2
+
+statement ok
+CREATE TABLE strict_log (n INT)
+
+statement ok
+CREATE FUNCTION f_logged() RETURNS INT LANGUAGE nusascript AS $$ BEGIN INSERT INTO strict_log VALUES (1); RETURN 5; END $$
+
+query I
+SELECT f_id(f_logged())
+----
+5
+
+query I
+SELECT count(*) FROM strict_log
+----
+1
+
+# A NULL argument still gives NULL, from a column or from the evaluated argument.
+statement ok
+CREATE TABLE strict_t (id INT, v INT)
+
+statement ok
+INSERT INTO strict_t VALUES (1, 10), (2, NULL)
+
+query III rowsort
+SELECT id, f_id(v), f_id(v + (SELECT 1)) FROM strict_t
+----
+1 10 11
+2 NULL NULL
+
+query I
+SELECT f_id(NULLIF(f_logged(), 5))
+----
+NULL
+
+query I
+SELECT count(*) FROM strict_log
+----
+2
+
 # OR REPLACE replaces the attributes with the body.
 statement ok
 CREATE FUNCTION f_def(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT coalesce($1, 0) + 1'
