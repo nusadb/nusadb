@@ -1,0 +1,51 @@
+# p5_advanced/sequence_defaults: the bounds and start a sequence takes when they are not given.
+#
+# An ascending sequence counts from 1 up to the largest BIGINT. A descending one counts from -1
+# down to the smallest BIGINT, and its START defaults to the bound it counts from, so a given
+# MAXVALUE is where it starts.
+
+statement ok
+CREATE SEQUENCE down_default INCREMENT BY -1
+
+query II
+SELECT nextval('down_default'), nextval('down_default')
+----
+-1 -2
+
+statement ok
+CREATE SEQUENCE down_from INCREMENT BY -5 MAXVALUE 100
+
+query I
+SELECT nextval('down_from')
+----
+100
+
+statement ok
+CREATE SEQUENCE down_to INCREMENT BY -1 MINVALUE -3
+
+query III
+SELECT nextval('down_to'), nextval('down_to'), nextval('down_to')
+----
+-1 -2 -3
+
+statement error nextval: reached minimum value of sequence "down_to" \(-3\)
+SELECT nextval('down_to')
+
+# A START outside the bounds, bounds the wrong way round and a zero step are refused.
+statement error START value \(5\) cannot be greater than MAXVALUE \(-1\)
+CREATE SEQUENCE bad_start INCREMENT BY -1 START 5
+
+statement error START value \(0\) cannot be less than MINVALUE \(1\)
+CREATE SEQUENCE bad_start START 0
+
+statement error START value \(200\) cannot be greater than MAXVALUE \(100\)
+CREATE SEQUENCE bad_start START 200 MAXVALUE 100
+
+statement error MINVALUE \(10\) must be less than MAXVALUE \(5\)
+CREATE SEQUENCE bad_bounds MINVALUE 10 MAXVALUE 5
+
+statement error INCREMENT must not be zero
+CREATE SEQUENCE bad_step INCREMENT BY 0
+
+statement error sequence "bad_start" does not exist
+SELECT nextval('bad_start')

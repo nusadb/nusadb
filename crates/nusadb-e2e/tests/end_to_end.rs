@@ -12587,3 +12587,38 @@ fn truncate_of_a_referenced_table_is_feature_not_supported() {
     );
     run(&engine, "TRUNCATE p CASCADE");
 }
+
+#[test]
+fn a_prepared_statement_name_is_not_reused_until_deallocated() {
+    let engine = BtreeEngine::new();
+    let mut session = Session::new(&engine);
+    session
+        .execute(build_plan(&engine, "PREPARE q AS SELECT 1"))
+        .unwrap();
+    let err = session
+        .execute(build_plan(&engine, "PREPARE q AS SELECT 2"))
+        .expect_err("the name is taken");
+    assert_eq!(err.sqlstate(), "42P05");
+    session
+        .execute(build_plan(&engine, "DEALLOCATE q"))
+        .unwrap();
+    session
+        .execute(build_plan(&engine, "PREPARE q AS SELECT 3"))
+        .unwrap();
+}
+
+#[test]
+fn an_upsert_that_meets_one_key_twice_is_a_cardinality_violation() {
+    let engine = BtreeEngine::new();
+    run(&engine, "CREATE TABLE u (k INT PRIMARY KEY, v INT)");
+    let err = run_try(
+        &engine,
+        "INSERT INTO u VALUES (1, 10), (1, 20) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+    )
+    .expect_err("one key twice");
+    assert_eq!(err.sqlstate(), "21000");
+    assert_eq!(
+        rows(run(&engine, "SELECT count(*) FROM u")),
+        vec![vec![Value::Int(0)]]
+    );
+}

@@ -661,7 +661,8 @@ also works through `ALTER TABLE ... ADD`. `ON CONFLICT` compares keys the same w
 whose key holds a NULL conflicts with the row holding the equal key, so `DO UPDATE` updates that
 row and `DO NOTHING` skips the proposed one, whether the target names the columns or the
 constraint (`ON CONFLICT ON CONSTRAINT`). Two proposed rows of one statement with the same NULL key
-are a row affected twice for `DO UPDATE` (refused), and `DO NOTHING` keeps the first. Under the
+are a row affected twice for `DO UPDATE` (refused with `21000`, as for any two proposed rows with
+the same key), and `DO NOTHING` keeps the first. Under the
 default `NULLS DISTINCT` a key holding a NULL never conflicts, and the row is inserted.
 
 ```sql
@@ -1852,6 +1853,10 @@ base table is that session's alone and changes nothing for the view, but that se
 directly or through a view, is refused (`0A000`), since the view would hand that table's rows to
 other sessions.
 
+`CREATE SEQUENCE` without bounds counts up from 1 to the largest `BIGINT`, or with a negative
+`INCREMENT` down from -1 to the smallest; `START` defaults to the bound it counts from. A zero
+`INCREMENT`, a `MINVALUE` not below `MAXVALUE` and a `START` outside them are refused (`22023`).
+
 `ALTER SEQUENCE` takes any mix of `INCREMENT [BY]`, `MINVALUE` / `NO MINVALUE`, `MAXVALUE` /
 `NO MAXVALUE`, `START [WITH]`, `RESTART [[WITH] n]`, `CACHE n` (accepted, no effect) and
 `CYCLE` / `NO CYCLE`, validates the merged definition, and `IF EXISTS` makes a missing sequence a
@@ -2935,6 +2940,10 @@ EXECUTE by_country('ID');
 EXECUTE by_country('SG');
 DEALLOCATE by_country;       -- or DEALLOCATE ALL
 ```
+
+A name stays taken until `DEALLOCATE` frees it: `PREPARE` of a name already prepared on the
+connection is refused (`42P05`), and so is a protocol-level Parse of a named statement that is
+already prepared (Close it first; the unnamed statement is replaced by each Parse).
 
 A `$n` may stand wherever a value may: in `VALUES`, in the `SELECT` of an `INSERT ... SELECT`,
 in the `SET` and `WHERE` of an `ON CONFLICT ... DO UPDATE`, and in `RETURNING`, as well as in the

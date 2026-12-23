@@ -1,0 +1,38 @@
+# p12_txn/abort: ABORT [WORK | TRANSACTION] is ROLLBACK.
+
+statement ok
+CREATE TABLE ab (v INT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ab VALUES (1)
+
+statement ok
+ABORT
+
+query I
+SELECT count(*) FROM ab
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ab VALUES (2)
+
+statement ok
+ABORT TRANSACTION
+
+statement ok
+BEGIN
+
+statement ok
+ABORT WORK
+
+query I
+SELECT count(*) FROM ab
+----
+0

@@ -637,3 +637,33 @@ async fn a_portal_first_run_inside_a_savepoint_counts_as_made_there() {
     );
     run(&mut conn, &[Query("ROLLBACK")]).await;
 }
+
+/// A named statement keeps its name until it is closed: a second Parse of the name fails and the
+/// first statement still runs, while the unnamed statement is replaced by each Parse.
+#[tokio::test]
+async fn a_parse_of_a_name_already_prepared_fails() {
+    let (_engine, mut conn) = seeded().await;
+    assert_eq!(run(&mut conn, &[Parse("st", SEL), Sync]).await, "1 Z:I");
+    assert_eq!(
+        run(&mut conn, &[Parse("st", "SELECT 2"), Sync]).await,
+        "E:42P05 Z:I"
+    );
+    assert_eq!(
+        run(&mut conn, &[Bind("p1", "st"), Execute("p1", 1), Sync]).await,
+        "2 D:1|100 s Z:I"
+    );
+    assert_eq!(
+        run(
+            &mut conn,
+            &[
+                Parse("", SEL),
+                Parse("", "SELECT 2"),
+                Bind("", ""),
+                Execute("", 0),
+                Sync
+            ]
+        )
+        .await,
+        "1 1 2 D:2 C:SELECT 1 Z:I"
+    );
+}

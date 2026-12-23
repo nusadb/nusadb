@@ -2423,11 +2423,14 @@ fn upsert_rows(
             continue;
         };
         if affected_keys.iter().any(|seen| unique_key_eq(seen, &key)) {
-            return Err(nusadb_core::Error::ConstraintViolation(format!(
-                "ON CONFLICT DO UPDATE on \"{}\" cannot affect one row a second time",
-                table.name
-            ))
-            .into());
+            return Err(Error::Coded {
+                message: format!(
+                    "ON CONFLICT DO UPDATE command cannot affect row a second time: two rows \
+                     proposed for \"{}\" have the same key",
+                    table.name
+                ),
+                sqlstate: "21000", // cardinality_violation
+            });
         }
         let mut hit = None;
         for (tid, erow) in &existing {

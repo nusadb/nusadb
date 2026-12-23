@@ -1331,7 +1331,7 @@ pub fn execute_in_txn_as_streaming_with_prepared(
             statement,
             param_count,
         } => {
-            store.prepare(name, *statement, param_count);
+            store.prepare(name, *statement, param_count)?;
             Ok(StreamOutcome::Other(ExecutionResult::Prepared))
         },
         PhysicalPlan::Deallocate(target) => {
@@ -1652,8 +1652,20 @@ impl PreparedStore {
         Self::default()
     }
 
-    /// Store (or replace) a prepared statement under `name`.
-    fn prepare(&mut self, name: String, statement: ast::Statement, param_count: usize) {
+    /// Store a prepared statement under `name`. A name already held is refused (`42P05`): the
+    /// statement must be deallocated first.
+    fn prepare(
+        &mut self,
+        name: String,
+        statement: ast::Statement,
+        param_count: usize,
+    ) -> Result<(), Error> {
+        if self.prepared.contains_key(&name) {
+            return Err(Error::Coded {
+                message: format!("prepared statement \"{name}\" already exists"),
+                sqlstate: "42P05", // duplicate_prepared_statement
+            });
+        }
         self.prepared.insert(
             name,
             PreparedStatement {
@@ -1661,6 +1673,7 @@ impl PreparedStore {
                 param_count,
             },
         );
+        Ok(())
     }
 
     /// Discard the named prepared statement, or all of them. `Err(PreparedStatementNotFound)` when a
@@ -2391,7 +2404,7 @@ impl<'engine> Session<'engine> {
                 statement,
                 param_count,
             } => {
-                self.prepared.prepare(name, *statement, param_count);
+                self.prepared.prepare(name, *statement, param_count)?;
                 Ok(ExecutionResult::Prepared)
             },
             // CHECKPOINT needs a quiesced engine, so it runs outside any data transaction. If this

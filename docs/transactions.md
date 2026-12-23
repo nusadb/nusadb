@@ -64,6 +64,7 @@ statement*, which is a different instruction:
 
 Two things the server does **not** treat as errors, which a client should not code around:
 
+- `ABORT` (with or without `WORK` or `TRANSACTION`) is `ROLLBACK` under another name.
 - `COMMIT` and `ROLLBACK` outside a transaction block **succeed as no-ops** (their `AND CHAIN`
   forms are refused with `25P01`). A pool that ends a transaction defensively before returning a
   connection can do so unconditionally.

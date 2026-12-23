@@ -639,6 +639,10 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     if let Some(stmt) = recognize_checkpoint(sql) {
         return Ok(stmt);
     }
+    // `ABORT [WORK | TRANSACTION] [AND [NO] CHAIN]` is `ROLLBACK` spelled another way.
+    if let Some(rest) = abort_tail(sql) {
+        return parse_statement(&format!("ROLLBACK{rest}"));
+    }
     // `PREPARE TRANSACTION 'gid'`, `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED 'gid'`: two-phase
     // commit; the generic grammar reads the first as a prepared statement and refuses the others.
     if let Some(result) = recognize_two_phase(sql) {
@@ -3709,6 +3713,19 @@ fn fold_table_ref_str(raw: &str) -> (Option<String>, String) {
         },
         _ => (None, fold_ident_str(raw)),
     }
+}
+
+/// The text after a leading `ABORT` keyword of `sql`, or `None` when `sql` does not begin with it.
+fn abort_tail(sql: &str) -> Option<&str> {
+    let trimmed = sql.trim_start();
+    let head = trimmed.get(..5)?;
+    let rest = trimmed.get(5..)?;
+    (head.eq_ignore_ascii_case("abort")
+        && rest
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == ';'))
+    .then_some(rest)
 }
 
 /// True when `sql` begins with the two given keywords (case-insensitive), the cheap guard the policy

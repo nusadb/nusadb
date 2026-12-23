@@ -1599,6 +1599,13 @@ where
                 if failed {
                     continue;
                 }
+                // A named statement is replaced only once it is closed; the unnamed one is
+                // replaced by each Parse.
+                if !name.is_empty() && statements.contains_key(&name) {
+                    let msg = format!("prepared statement \"{name}\" already exists");
+                    fail_coded(&mut conn, &mut failed, &msg, DUPLICATE_PREPARED_STATEMENT).await?;
+                    continue;
+                }
                 if let Some(g) = group.as_mut() {
                     g.statements.push((name.clone(), statements.get(&name).cloned()));
                 }
@@ -3568,6 +3575,9 @@ where
 /// not exist on this connection. A client mistake in the extended-query protocol, not an engine
 /// fault, so it must not carry the internal-error class.
 const INVALID_SQL_STATEMENT_NAME: &str = "26000";
+
+/// SQLSTATE for a Parse that names a statement already prepared (`duplicate_prepared_statement`).
+const DUPLICATE_PREPARED_STATEMENT: &str = "42P05";
 
 /// SQLSTATE `34000` — *`invalid_cursor_name`*: the client named a portal that does not exist on this
 /// connection. Like [`INVALID_SQL_STATEMENT_NAME`], a protocol-level client mistake.

@@ -1006,6 +1006,16 @@ fn slt_p10_temporal_precision() {
 }
 
 #[test]
+fn slt_p12_abort() {
+    run_slt("tests/slt/p12_txn/abort.slt");
+}
+
+#[test]
+fn slt_p5_sequence_defaults() {
+    run_slt("tests/slt/p5_advanced/sequence_defaults.slt");
+}
+
+#[test]
 fn slt_p13_length_log_case() {
     run_slt("tests/slt/p13_functions/length_log_case.slt");
 }

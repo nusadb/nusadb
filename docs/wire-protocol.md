@@ -572,7 +572,9 @@ Backend replies: `ParseComplete` (`1`), `BindComplete` (`2`), `CloseComplete` (`
    with no tag, or tag `0x00`, has its type inferred from its value text (§10.4). `Parse` does
    not analyze the SQL: a mistake in it, such as a quoted literal that does not read as the type
    of the column it is assigned to (`22P02`, `22003`), is reported when its portal is described or
-   executed, as any extended-query error is (§10.2).
+   executed, as any extended-query error is (§10.2). A named statement is replaced only after a
+   `Close` of it: a `Parse` that names a statement already prepared on the connection fails with
+   `42P05`. Each `Parse` of the unnamed statement replaces it.
 2. `Bind` creates a portal from a statement plus parameter values and result-format codes. The
    server replies `BindComplete`. `params` is a `Fields` list (§4.3); each present field is the
    parameter's value in text format (§10.4). An empty `portal`/`statement` name is the unnamed

@@ -707,9 +707,11 @@ fn analyze_hnsw_index(
 /// Fold a `CREATE SEQUENCE` statement's options into a [`SequenceDef`].
 ///
 /// Options must be integer constants (the realistic surface); a non-constant is rejected. Unspecified
-/// bounds default to a standard ascending sequence: `MINVALUE 1`, `MAXVALUE` of `i64::MAX`,
-/// `START` = the minimum, `INCREMENT 1`, no cycle. `CACHE` is accepted and ignored (the engine has
-/// no cache concept). Descending sequences must give explicit bounds.
+/// bounds default to `MINVALUE 1` and `MAXVALUE` of `i64::MAX` for an ascending sequence and to
+/// `MINVALUE` of `i64::MIN` and `MAXVALUE -1` for a descending one; `START` defaults to the bound the
+/// sequence starts from (the minimum ascending, the maximum descending), `INCREMENT` to 1, no cycle.
+/// A zero increment, `MINVALUE` not below `MAXVALUE` and a `START` outside the bounds are refused
+/// (`22023`). `CACHE` is accepted and ignored (the engine has no cache concept).
 pub(super) fn analyze_create_sequence(
     cs: ast::CreateSequence,
 ) -> Result<CreateSequencePlan, Error> {
@@ -739,9 +741,31 @@ pub(super) fn analyze_create_sequence(
             },
         }
     }
-    let min_value = min_value.unwrap_or(1);
-    let max_value = max_value.unwrap_or(i64::MAX);
-    let start = start.unwrap_or(min_value);
+    if increment == 0 {
+        return Err(Error::InvalidParameterValue(
+            "INCREMENT must not be zero".to_owned(),
+        ));
+    }
+    // A descending sequence runs from -1 down to the smallest BIGINT unless told otherwise.
+    let descending = increment < 0;
+    let min_value = min_value.unwrap_or(if descending { i64::MIN } else { 1 });
+    let max_value = max_value.unwrap_or(if descending { -1 } else { i64::MAX });
+    if min_value >= max_value {
+        return Err(Error::InvalidParameterValue(format!(
+            "MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"
+        )));
+    }
+    let start = start.unwrap_or(if descending { max_value } else { min_value });
+    if start < min_value {
+        return Err(Error::InvalidParameterValue(format!(
+            "START value ({start}) cannot be less than MINVALUE ({min_value})"
+        )));
+    }
+    if start > max_value {
+        return Err(Error::InvalidParameterValue(format!(
+            "START value ({start}) cannot be greater than MAXVALUE ({max_value})"
+        )));
+    }
     let schema = cs
         .schema
         .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());

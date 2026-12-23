@@ -107,7 +107,7 @@ SELECT created_at, v FROM ev WHERE id = '00000000-0000-0000-0000-000000000002'
 ----
 2026-02-05 00:00:00 up2
 
-statement error cannot affect one row a second time
+statement error cannot affect row a second time
 INSERT INTO ev VALUES ('00000000-0000-0000-0000-000000000002', '2026-01-21', 'p'), ('00000000-0000-0000-0000-000000000002', '2026-02-21', 'q') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
 
 # --- MERGE and INSERT ... SELECT ------------------------------------------------------------------
