@@ -223,6 +223,52 @@ async fn set_config_cannot_switch_the_role() {
 }
 
 #[tokio::test]
+async fn set_config_cannot_write_the_connections_reserved_settings() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb").await;
+    q(&mut c, "CREATE ROLE lowly").await;
+    let (mut l, _hl) = open(&engine, "lowly").await;
+    // The connection's own settings carry a NUL first character, which no parameter name has; a
+    // statement cannot write them, so the session user and database stay the connection's.
+    for key in [
+        nusadb_sql::CONNECTION_SESSION_USER_SETTING,
+        nusadb_sql::CONNECTION_DATABASE_SETTING,
+    ] {
+        let name = key.trim_start_matches('\0');
+        for local in ["false", "true"] {
+            let sql = format!("SELECT set_config(U&'\\0000{name}', 'nusadb', {local})");
+            assert_eq!(q(&mut l, &sql).await, ["T", "E:55P02", "Z:I"], "{sql}");
+        }
+    }
+    assert_eq!(
+        q(&mut l, "SELECT session_user, current_user").await,
+        ["T", "D:lowly,lowly", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
+async fn set_config_leaves_the_transaction_characteristics_to_set_transaction() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb").await;
+    for (name, value) in [
+        ("transaction_isolation", "serializable"),
+        ("TRANSACTION_ISOLATION", "serializable"),
+        ("transaction_read_only", "on"),
+    ] {
+        let sql = format!("SELECT set_config('{name}', '{value}', false)");
+        assert_eq!(q(&mut c, &sql).await, ["T", "E:0A000", "Z:I"], "{sql}");
+    }
+    assert_eq!(
+        q(&mut c, "SHOW transaction_isolation").await,
+        ["T", "D:read committed", "C:SHOW", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SHOW transaction_read_only").await,
+        ["T", "D:off", "C:SHOW", "Z:I"]
+    );
+}
+
+#[tokio::test]
 async fn an_applications_parameter_stays_defined_once_set() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut c, _h) = open(&engine, "nusadb").await;
@@ -296,12 +342,26 @@ async fn a_session_idle_in_a_transaction_too_long_is_ended() {
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert_eq!(q(&mut c, "BEGIN").await, ["C:BEGIN", "Z:T"]);
     q(&mut c, "INSERT INTO t VALUES (1)").await;
-    assert_eq!(render(&next(&mut c).await), "E:25P03");
+    // A deadline well past the timeout, so a timer that never fires fails the test instead of
+    // leaving it waiting.
+    let deadline = std::time::Duration::from_secs(10);
+    let ended = tokio::time::timeout(deadline, next(&mut c))
+        .await
+        .expect("the idle session is ended within the deadline");
+    assert_eq!(render(&ended), "E:25P03");
     assert!(
-        c.read_frame().await.unwrap().is_none(),
+        tokio::time::timeout(deadline, c.read_frame())
+            .await
+            .expect("the connection closes within the deadline")
+            .unwrap()
+            .is_none(),
         "the connection is closed"
     );
-    h.await.unwrap().unwrap();
+    tokio::time::timeout(deadline, h)
+        .await
+        .expect("the connection task ends within the deadline")
+        .unwrap()
+        .unwrap();
     // Its block was rolled back.
     let (mut d, _hd) = open(&engine, "nusadb").await;
     assert_eq!(
