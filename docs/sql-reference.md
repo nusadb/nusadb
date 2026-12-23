@@ -4368,6 +4368,12 @@ a permissive one grants them its rows. A member created `NOINHERIT` reads with i
 and its own policies until it runs `SET ROLE r`. A membership granted, revoked or changed by
 `ALTER ROLE ... [NO]INHERIT` takes effect at the next statement, a prepared one included.
 
+A policy without `TO`, or `TO PUBLIC`, applies to every role. A `TO` list that names `PUBLIC`
+beside other roles applies to every role as well; the other names are dropped with a warning
+(`ignoring specified roles other than PUBLIC`) and the policy lists only `{public}`. A policy an
+earlier release stored with `PUBLIC` in its list, which then matched no role, applies to every
+role from this release on.
+
 The policies decide on every row before anything the statement itself evaluates on it. A function
 the statement calls in its `WHERE` (or in a subquery there), whatever its arguments, a cast,
 arithmetic, and its select list, sort and grouping keys run only on rows the policies accept: a

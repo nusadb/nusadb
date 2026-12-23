@@ -3695,6 +3695,7 @@ fn analyze_create_policy(
     for role in &cp.roles {
         crate::rbac::refuse_comma_in_role_name(role)?;
     }
+    let roles = policy_role_list(cp.roles);
     let table = lookup_table_ref(cp.schema.as_deref(), &cp.table, catalog)?.ok_or_else(|| {
         Error::TableNotFound {
             name: qualified_display_opt(cp.schema.as_deref(), &cp.table),
@@ -3721,11 +3722,30 @@ fn analyze_create_policy(
         replace: false,
         permissive: cp.permissive,
         command: cp.command,
-        roles: cp.roles,
+        roles,
         using: cp.using,
         check: cp.check,
         bindings,
     }))
+}
+
+/// The role list a policy stores for the roles its `TO` clause names. `PUBLIC` is every role, so a
+/// list that names it is stored as the empty list (which means `PUBLIC`), and any other role named
+/// beside it is dropped with a warning, as it adds nothing.
+fn policy_role_list(roles: Vec<String>) -> Vec<String> {
+    if !roles.iter().any(|r| r == ast::PUBLIC_GRANTEE) {
+        return roles;
+    }
+    if roles.iter().any(|r| r != ast::PUBLIC_GRANTEE) {
+        crate::notice::raise_notice(crate::notice::Notice {
+            severity: crate::notice::Severity::Warning,
+            code: "01000".to_owned(),
+            message: "ignoring specified roles other than PUBLIC".to_owned(),
+            detail: None,
+            hint: Some("All roles are members of the PUBLIC role.".to_owned()),
+        });
+    }
+    Vec::new()
 }
 
 /// Validate an `ALTER POLICY` against its table and produce a (replacing) [`CreatePolicyPlan`].
@@ -3763,7 +3783,7 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
         |names| view_path::Bound::new(catalog, names),
     );
     // Omitted clauses keep the existing policy's parts; a `Some` replaces them.
-    let roles = ap.roles.unwrap_or(existing.roles);
+    let roles = ap.roles.map_or(existing.roles, policy_role_list);
     let using_is_new = ap.using.is_some();
     let check_is_new = ap.check.is_some();
     let using = ap.using.or(existing.using);

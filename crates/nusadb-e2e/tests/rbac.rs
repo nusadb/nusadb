@@ -1698,3 +1698,113 @@ fn a_recursive_term_is_checked_like_any_other_read() {
     root(&engine, "GRANT SELECT ON guarded TO app");
     assert_eq!(rows(ok_as(&engine, "app", read)).len(), 2);
 }
+
+/// The ids `user` reads from `table`, in order.
+fn ids_as(engine: &BtreeEngine, user: &str, table: &str) -> Vec<i64> {
+    rows(ok_as(
+        engine,
+        user,
+        &format!("SELECT id FROM {table} ORDER BY id"),
+    ))
+    .into_iter()
+    .map(|row| match row.first() {
+        Some(Value::Int(id)) => *id,
+        other => panic!("expected an id, got {other:?}"),
+    })
+    .collect()
+}
+
+/// An engine with roles `app` and `other`, and a table `p` of three rows that both may read,
+/// under row-level security with no policy yet.
+fn policy_fixture() -> BtreeEngine {
+    let engine = fixture();
+    root(&engine, "CREATE ROLE other LOGIN");
+    root(&engine, "CREATE TABLE p (id INT)");
+    root(&engine, "INSERT INTO p VALUES (1), (2), (3)");
+    root(&engine, "GRANT SELECT ON p TO PUBLIC");
+    root(&engine, "ALTER TABLE p ENABLE ROW LEVEL SECURITY");
+    engine
+}
+
+/// A policy `TO PUBLIC` applies to every role, as a policy without `TO` does, alone or beside
+/// other roles, permissive or restrictive, and when `ALTER POLICY` gives it `PUBLIC`.
+#[test]
+fn a_policy_to_public_applies_to_every_role() {
+    let engine = policy_fixture();
+    root(&engine, "CREATE POLICY one ON p TO PUBLIC USING (id = 1)");
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1]);
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1]);
+
+    // Beside another role, `PUBLIC` still means every role; the list keeps only `PUBLIC`.
+    root(
+        &engine,
+        "CREATE POLICY two ON p TO app, public USING (id = 2)",
+    );
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1, 2]);
+    assert_eq!(
+        rows(root(
+            &engine,
+            "SELECT policy_name, roles FROM information_schema.nusadb_policies ORDER BY policy_name"
+        )),
+        vec![
+            vec![
+                Value::Text("one".to_owned()),
+                Value::Array(vec![Value::Text("public".to_owned())])
+            ],
+            vec![
+                Value::Text("two".to_owned()),
+                Value::Array(vec![Value::Text("public".to_owned())])
+            ],
+        ]
+    );
+
+    // A restrictive policy to `PUBLIC` narrows every role.
+    root(&engine, "CREATE POLICY wide ON p USING (true)");
+    root(
+        &engine,
+        "CREATE POLICY narrow ON p AS RESTRICTIVE TO PUBLIC USING (id < 3)",
+    );
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1, 2]);
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1, 2]);
+
+    // `ALTER POLICY ... TO app` narrows it to `app`, `TO PUBLIC` widens it again.
+    root(&engine, "ALTER POLICY narrow ON p TO app");
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1, 2, 3]);
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1, 2]);
+    root(&engine, "ALTER POLICY narrow ON p TO PUBLIC");
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1, 2]);
+}
+
+/// A policy an earlier release stored with `public` in its role list (it kept the name instead of
+/// the empty list, and the policy matched no role) applies to every role.
+#[test]
+fn a_stored_public_role_list_applies_to_every_role() {
+    let engine = policy_fixture();
+    let plant = |name: &str, permissive: bool, roles: &[&str], using: &str| {
+        let mut session = Session::new(&engine);
+        session.set_current_user(ROOT);
+        session
+            .execute(plan(nusadb_sql::planner::LogicalPlan::CreatePolicy(
+                nusadb_sql::planner::CreatePolicyPlan {
+                    schema: "public".to_owned(),
+                    name: name.to_owned(),
+                    table: "p".to_owned(),
+                    replace: false,
+                    permissive,
+                    command: nusadb_sql::ast::PolicyCommand::All,
+                    roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+                    using: Some(using.to_owned()),
+                    check: None,
+                    bindings: nusadb_sql::analyzer::NameBindings::default(),
+                },
+            )))
+            .unwrap();
+    };
+    plant("old_one", true, &["public"], "id = 1");
+    plant("old_two", true, &["public", "app"], "id = 2");
+    assert_eq!(ids_as(&engine, "other", "p"), vec![1, 2]);
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1, 2]);
+    plant("old_narrow", false, &["other", "public"], "id = 2");
+    assert_eq!(ids_as(&engine, "app", "p"), vec![2]);
+    assert_eq!(ids_as(&engine, "other", "p"), vec![2]);
+}

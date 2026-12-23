@@ -1518,6 +1518,17 @@ DROP SEQUENCE leftover_seq;
 ALTER SEQUENCE leftover_seq OWNER TO app;
 ```
 
+**Policies `TO PUBLIC`.** Up to 0.1.0-beta.25 a row-level security policy written `TO PUBLIC`
+was stored with `public` in its role list and matched no role. From 0.1.0-beta.26 such a policy
+applies to every role, as a policy without `TO` does: a permissive one now grants its rows to
+every role that may read the table, and a restrictive one narrows what every role sees. To list
+them before upgrading, so a policy meant for one role can be given that role first:
+
+```sql
+SELECT schema, "table", name, roles FROM nusadb_policies WHERE roles LIKE '%public%';
+ALTER POLICY p ON t TO app;
+```
+
 **Grant options held by `PUBLIC`.** Earlier releases accepted `GRANT ... TO PUBLIC WITH GRANT
 OPTION`; this release refuses it (`0LP01`) but keeps the rows such a grant left. Every role belongs
 to `PUBLIC`, so while such an option stands every role may grant the privilege on. When the owner (or

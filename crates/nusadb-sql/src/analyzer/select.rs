@@ -1518,16 +1518,21 @@ fn combine_rls_policies(
 /// A list a role with a comma in its name (made by an earlier release) can be read in is read on
 /// the safe side. A restrictive policy, which only narrows what a role sees, applies to every name
 /// the list can be read as; a permissive one, which grants rows, applies to none of them.
+///
+/// A list that names `PUBLIC` (stored that way by an earlier release, which kept the name instead
+/// of the empty list) applies to every role, as the empty list does.
 fn policy_applies_to(policy: &PolicyDef, roles: &[String]) -> bool {
     if policy.roles.is_empty() {
         return true;
     }
+    let names_public = policy.roles.iter().any(|r| r == ast::PUBLIC_GRANTEE);
     if policy.permissive {
-        !policy.roles_ambiguous && policy.roles.iter().any(|r| roles.contains(r))
+        !policy.roles_ambiguous && (names_public || policy.roles.iter().any(|r| roles.contains(r)))
     } else {
-        roles
-            .iter()
-            .any(|role| crate::rbac::role_list_may_name(&policy.roles, role))
+        names_public
+            || roles
+                .iter()
+                .any(|role| crate::rbac::role_list_may_name(&policy.roles, role))
     }
 }
 
