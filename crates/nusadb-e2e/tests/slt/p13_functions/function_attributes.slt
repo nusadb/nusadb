@@ -136,6 +136,32 @@ SELECT n_shadow(10), n_shadow((10 + random() * 0)::INT)
 ----
 23 23
 
+# Its value keeps the type of the body's expression, whatever the argument, and an argument whose
+# parameter the body reads twice is evaluated twice.
+statement ok
+CREATE FUNCTION n_half(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x / 2.0'
+
+query RR
+SELECT n_half(5), n_half((5 + random() * 0)::INT)
+----
+2.5000000000000000 2.5000000000000000
+
+statement ok
+CREATE SEQUENCE n_twice_seq
+
+statement ok
+CREATE FUNCTION n_twice(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + x'
+
+query I
+SELECT n_twice(nextval('n_twice_seq')::INT)
+----
+3
+
+query I
+SELECT currval('n_twice_seq')
+----
+2
+
 # A STRICT call that evaluates its arguments first resolves the names of its body as the inlined
 # call does: a column of a FROM item in a subquery keeps its name over a parameter of the same name,
 # whatever the item is. Each shape gives the same value for a constant argument (inlined), a
