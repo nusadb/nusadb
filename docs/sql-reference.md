@@ -2424,8 +2424,9 @@ For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` 
 
 A function is `LANGUAGE SQL` (the default) or NusaScript (`LANGUAGE nusascript`; `plpgsql` is
 accepted as an alias). A SQL body is a single `SELECT <expression>` without `FROM`, inlined at
-each call site (a `STRICT` function's call may run per row instead, see below). A NusaScript body is a `BEGIN ... END` block whose `RETURN <expr>` produces the
-value, coerced to the declared `RETURNS` type; it may run several statements, branch, loop, and
+each call site (a `STRICT` function's call may run per row instead, see below). A NusaScript body
+is a `BEGIN ... END` block whose `RETURN <expr>` produces the value, coerced to the declared
+`RETURNS` type; it may run several statements, branch, loop, and
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.
 
@@ -2451,11 +2452,13 @@ for `NULL`, so its call is inlined only when every argument is safe to evaluate 
 call with an argument that may give another value each time or runs a query (`nextval('s')`,
 `random()`, a call of a user function, a subquery) instead evaluates each argument once, returns
 `NULL` if one is `NULL`, and then runs the body over the values as a small statement of its own,
-once for each row. The body's names resolve as in the inlined call. Such a call is slower, about as
-slow as running that statement for each row, and its value is converted to the declared `RETURNS`
-type, so a value that does not fit fails (`22003` for a `SMALLINT` result too large) where the
-inlined call would return it. To have such an argument evaluated once, declare the function
-`STRICT` when a `NULL` result for a `NULL` argument suits it.
+once for each row. The body's names resolve as in the inlined call with one difference: a name
+that is neither a parameter nor a column of a table the body reads fails with `42703`, where the
+inlined call would read the caller's column of that name. Such a call is slower,
+about as slow as running that statement for each row, and its value is converted to the declared
+`RETURNS` type, so a value that does not fit fails (`22003` for a `SMALLINT` result too large)
+where the inlined call would return it. To have such an argument evaluated once, declare the
+function `STRICT` when a `NULL` result for a `NULL` argument suits it.
 
 Each kind of attribute may be given once: a second one, or two that contradict each other such as
 `CALLED ON NULL INPUT STRICT`, is `42601`. A function made by an earlier release reads as
@@ -2572,9 +2575,13 @@ stack its statement runs on holds; a recursion that goes deeper is refused with 
 depth limit exceeded), and the session goes on. A SQL function cannot call itself: a call of one
 inside its own body or its own argument, directly or through other SQL functions (`f(f(1))`
 included), is refused with `54000`, whether the call is inlined or evaluates its arguments first
-(see [Functions](#functions)). A statement that is run stops at its statement timeout or on a
-cancel request also while its calls are being expanded; describing a statement without running it
-is not stopped.
+(see [Functions](#functions)). Expanding deeply nested SQL function calls can take long. A
+statement stops at its statement timeout or on a cancel request also while its calls are being
+expanded, when it is sent as a simple query and in the execute step of the extended protocol. The
+describe step of the extended protocol, which drivers send before running a statement with
+parameters, is stopped by neither, nor by closing the connection: the expansion keeps one server
+thread busy until it ends, without slowing other sessions. An earlier release stopped the expansion
+in neither protocol.
 
 ### Procedures and `CALL`
 
