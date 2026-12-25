@@ -353,3 +353,56 @@ query T
 SELECT x FROM ft WHERE f_imm(x) = 'abc'
 ----
 AbC
+
+# The catalogs show what was declared: nusadb_functions the volatility and whether the function is
+# strict, information_schema.routines is_deterministic (YES for IMMUTABLE), is_null_call (YES for
+# STRICT) and security_type (always INVOKER).
+query TTI rowsort
+SELECT name, volatility, strict FROM nusadb_functions WHERE name IN ('f_imm', 'f_vol', 'f_st', 'f_strict', 'f_called', 'f_rnn', 'f_noop')
+----
+f_called volatile 0
+f_imm immutable 0
+f_noop volatile 0
+f_rnn volatile 1
+f_st stable 0
+f_strict volatile 1
+f_vol volatile 0
+
+query TTTT rowsort
+SELECT routine_name, is_deterministic, is_null_call, security_type FROM information_schema.routines WHERE routine_name IN ('f_imm', 'f_vol', 'f_st', 'f_strict', 'f_called', 'f_rnn', 'f_noop')
+----
+f_called NO NO INVOKER
+f_imm YES NO INVOKER
+f_noop NO NO INVOKER
+f_rnn NO YES INVOKER
+f_st NO NO INVOKER
+f_strict NO YES INVOKER
+f_vol NO NO INVOKER
+
+# A procedure is not deterministic and has no null-call rule.
+statement ok
+CREATE PROCEDURE p_attr() AS 'SELECT 1'
+
+query TTTT
+SELECT routine_type, is_deterministic, is_null_call, security_type FROM information_schema.routines WHERE routine_name = 'p_attr'
+----
+PROCEDURE NO NULL INVOKER
+
+# A function declared RETURNS trigger is listed as returning trigger.
+statement ok
+CREATE FUNCTION f_trg() RETURNS trigger LANGUAGE nusascript AS $$ BEGIN RETURN NEW; END $$
+
+statement ok
+CREATE FUNCTION f_txt() RETURNS text LANGUAGE nusascript AS $$ BEGIN RETURN 'x'; END $$
+
+query TT rowsort
+SELECT name, return_type FROM nusadb_functions WHERE name IN ('f_trg', 'f_txt')
+----
+f_trg TRIGGER
+f_txt TEXT
+
+query TT rowsort
+SELECT routine_name, data_type FROM information_schema.routines WHERE routine_name IN ('f_trg', 'f_txt')
+----
+f_trg trigger
+f_txt text

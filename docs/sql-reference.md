@@ -3514,7 +3514,7 @@ SELECT * FROM information_schema.enabled_roles;
 SELECT constraint_name, unique_constraint_name, update_rule, delete_rule
 FROM   information_schema.referential_constraints;    -- foreign keys and their rules
 SELECT constraint_name, check_clause FROM information_schema.check_constraints;
-SELECT routine_name, routine_type, data_type, external_language
+SELECT routine_name, routine_type, data_type, external_language, is_deterministic, is_null_call
 FROM   information_schema.routines;                   -- functions and procedures
 SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type
 FROM   information_schema.parameters;                 -- their parameters
@@ -3694,7 +3694,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_triggers` | `name`, `table`, `timing`, `events`, `for_each`, `when`, `action`, `enabled` (BOOLEAN), `schema` |
 | `nusadb_policies` | `table`, `name`, `command`, `roles`, `using`, `check`, `permissive` (BOOLEAN), `schema` |
 | `nusadb_rls` | `table`, `schema` |
-| `nusadb_functions` | `name`, `param_count` (INTEGER), `param_names`, `body`, `language`, `return_type`, `schema`, `param_types` (TEXT[]) |
+| `nusadb_functions` | `name`, `param_count` (INTEGER), `param_names`, `body`, `language`, `return_type`, `schema`, `param_types` (TEXT[]), `volatility`, `strict` (BOOLEAN) |
 | `nusadb_procedures` | `name`, `param_count` (INTEGER), `out_params`, `param_names`, `body`, `schema`, `params`, `param_modes` (TEXT[]), `param_types` (TEXT[]) |
 | `nusadb_matviews` | `name`, `def`, `schema` |
 | `nusadb_partitions` | `role`, `table`, `aux`, `kind`, `payload` |
@@ -3769,7 +3769,16 @@ estimates, not counts taken by the query that reads them:
 `nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
 true; every role created has `builtin` false. A function's `param_count` counts its parameters and
 `param_names` joins their names with commas; `param_types` holds each parameter's type in order,
-as the function was declared with it (`{INT,"NUMERIC(10,2)"}`). A procedure's `param_count` counts
+as the function was declared with it (`{INT,"NUMERIC(10,2)"}`). `volatility` is `immutable`,
+`stable` or `volatile` and `strict` is true for a function declared `STRICT` (or `RETURNS NULL ON
+NULL INPUT`); a function an earlier release stored without them shows `volatile` and false, the
+rules it runs with. A function declared `RETURNS trigger` has `return_type` `TRIGGER`. A release
+before 0.1.0-beta.28 stored such a function with return type `TEXT`; it is listed as `TRIGGER` when
+it is a NusaScript function returning `TEXT` that a trigger runs or whose body has a `RETURN NEW`
+or `RETURN OLD`. `information_schema.routines` shows the same facts in its own words: `data_type`
+`trigger`, `is_deterministic` `YES` for an `IMMUTABLE` function, `is_null_call` `YES` for a strict
+one, and `security_type` `INVOKER`, since a routine always runs with its caller's rights; a
+procedure has `is_deterministic` `NO` and `is_null_call` `NULL`. A procedure's `param_count` counts
 its input (`IN`, `INOUT`) parameters, `out_params` and `param_names` name its output and input
 ones, and `param_modes` and `param_types` hold the mode (`IN`, `OUT`, `INOUT`) and the type of
 each parameter in order; `params` is the stored form of the same list. A routine an earlier
@@ -3783,8 +3792,9 @@ that writes it; a query reads the catalog's view of that table, while a superuse
 `information_schema`. `nusadb_dependencies` holds one row for each stored definition and function
 it calls: `kind` is `view`, `materialized view`, `policy`, `trigger`, `column default`, `generated
 column`, `check constraint`, `index` or `domain`; a definition of a table has the table's `schema`
-and name in `relation` and its own name (a column's, for a default) in `name`, a view its key in
-`name`; `routine_kind` is `function`, and `routine_schema` and `routine_name` name the function,
+and name in `relation` and its own name (a column's, for a default) in `name`, a view, a
+materialized view or a domain its schema in `schema` and its name in `name` (a row a release before
+0.1.0-beta.28 wrote left `schema` empty and held `schema.name` in `name`; it is shown the same way); `routine_kind` is `function`, and `routine_schema` and `routine_name` name the function,
 `routine_args` its parameter types, and `source` a digest of the text the row was recorded from. A
 definition whose text does not analyze when its calls are recorded also has a row whose
 `routine_kind` is `unresolved` and which names no routine. A definition is analyzed when it is made,

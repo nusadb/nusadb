@@ -4414,6 +4414,10 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Null
         })
     };
+    let yes_no = |yes: bool| ast::Value::Text(if yes { "YES" } else { "NO" }.to_owned());
+    // A routine always runs with the rights of its caller.
+    let invoker = || ast::Value::Text("INVOKER".to_owned());
+    let run_by_triggers = super::function::functions_run_by_triggers(engine, txn)?;
     let mut rows = Vec::new();
     for f in super::function::all_functions(engine, txn)? {
         let key = keys.routine(&f.schema, &f.name);
@@ -4426,14 +4430,24 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::FunctionLanguage::Sql => "SQL",
             ast::FunctionLanguage::NusaScript => "NUSASCRIPT",
         };
+        let data_type = if f.is_trigger_function(&run_by_triggers) {
+            "trigger"
+        } else {
+            info_schema_data_type(f.return_type)
+        };
+        let deterministic = f.attributes.volatility == ast::FunctionVolatility::Immutable;
+        let strict = f.attributes.strict;
         rows.push(vec![
             catalog_name(),
             ast::Value::Text(f.schema),
             ast::Value::Text(f.name),
             ast::Value::Text("FUNCTION".to_owned()),
-            ast::Value::Text(info_schema_data_type(f.return_type).to_owned()),
+            ast::Value::Text(data_type.to_owned()),
             ast::Value::Text(language.to_owned()),
             body(ast::ObjectKind::Function, key, f.body)?,
+            yes_no(deterministic),
+            yes_no(strict),
+            invoker(),
         ]);
     }
     for proc in super::procedure::all_procedures(engine, txn)? {
@@ -4460,6 +4474,9 @@ fn info_schema_routines(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Ro
             ast::Value::Null,
             ast::Value::Text(language.to_owned()),
             body(ast::ObjectKind::Procedure, key, text)?,
+            yes_no(false),
+            ast::Value::Null,
+            invoker(),
         ]);
     }
     Ok(rows)

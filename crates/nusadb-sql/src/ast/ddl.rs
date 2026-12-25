@@ -688,6 +688,18 @@ pub enum FunctionVolatility {
     Volatile,
 }
 
+impl FunctionVolatility {
+    /// The keyword, in lowercase: `immutable`, `stable` or `volatile`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Immutable => "immutable",
+            Self::Stable => "stable",
+            Self::Volatile => "volatile",
+        }
+    }
+}
+
 /// The attributes a `CREATE FUNCTION` declares besides its signature, language and body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FunctionAttributes {
@@ -715,6 +727,9 @@ pub struct CreateFunction {
     pub params: Vec<ProcedureParam>,
     /// The declared return type.
     pub return_type: ColumnType,
+    /// Whether the return type was written `trigger`: the function is meant to be run by a
+    /// trigger, and `return_type` holds an inert `TEXT`.
+    pub returns_trigger: bool,
     /// The implementation language (`SQL` or NusaScript).
     pub language: FunctionLanguage,
     /// The function body as raw text — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for

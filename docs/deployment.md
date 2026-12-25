@@ -1633,6 +1633,17 @@ dropped it and left the column failing every insert; the sequence goes with its 
 `CREATE SCHEMA` of a schema another transaction has not finished creating fails with `40001`
 instead of `42P06`.
 
+**Function catalogs from 0.1.0-beta.28.** `nusadb_functions` gains the columns `volatility` and
+`strict`, and `information_schema.routines` the columns `is_deterministic`, `is_null_call` and
+`security_type`; a function an earlier release made shows the attributes it was stored with. A
+function declared `RETURNS trigger` is now stored with the return type `TRIGGER`, which an earlier
+release reads as the `TEXT` it stored before, so a data directory stays readable by it. One an
+earlier release made is listed as `TRIGGER` when a trigger runs it or its body returns `NEW` or
+`OLD`. `nusadb_dependencies` names a view, materialized view or domain by its schema and its bare
+name; rows an earlier release wrote are shown that way without being rewritten, and the release
+before this one reads the new rows (it records a view outside `public` again as the database
+opens).
+
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
 a fresh `--data-dir`.

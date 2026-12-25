@@ -186,6 +186,87 @@ impl Dependent {
     }
 }
 
+/// Whether a definition of `kind` is held here under one key that names its schema too (a view
+/// under its view catalog key, a materialized view and a domain under their names), while its row
+/// keeps the schema and the bare name apart.
+const fn keyed(kind: Kind) -> bool {
+    matches!(kind, Kind::View | Kind::MaterializedView | Kind::Domain)
+}
+
+/// The `(schema, name)` a row keeps for `dependent`: a keyed definition's schema and its name in
+/// it, any other's own fields. `attributed` is the object schema record views are split by.
+fn stored_names(
+    dependent: &Dependent,
+    attributed: &HashMap<(String, String), String>,
+) -> (String, String) {
+    if !keyed(dependent.kind) || !dependent.schema.is_empty() {
+        return (dependent.schema.clone(), dependent.name.clone());
+    }
+    if dependent.kind == Kind::View {
+        return super::ops::split_view_key(attributed, &dependent.name);
+    }
+    match crate::analyzer::split_qualified(&dependent.name) {
+        (Some(schema), name) => (schema.to_owned(), name.to_owned()),
+        (None, name) => (nusadb_core::PUBLIC_SCHEMA.to_owned(), name.to_owned()),
+    }
+}
+
+/// The definition a row names. A keyed definition is held under its key: the bare name in the
+/// default schema, `schema.name` in another. A row an earlier release wrote keeps the key itself
+/// in `name` and leaves `schema` empty, and reads the same.
+fn stored_dependent(kind: Kind, schema: &str, relation: &str, name: &str) -> Dependent {
+    if keyed(kind) && !schema.is_empty() {
+        let key = if schema == nusadb_core::PUBLIC_SCHEMA {
+            name.to_owned()
+        } else {
+            format!("{schema}.{name}")
+        };
+        return Dependent::on(kind, "", relation, &key);
+    }
+    Dependent::on(kind, schema, relation, name)
+}
+
+/// The rows of the catalog's view (`nusadb_dependencies`) from its stored rows, whose columns are
+/// `names`: a row an earlier release wrote for a view, a materialized view or a domain, which left
+/// `schema` empty and kept the qualified key in `name`, shows the schema and the bare name.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn listed_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: &[String],
+    mut rows: Vec<Vec<ast::Value>>,
+) -> Result<Vec<Vec<ast::Value>>, Error> {
+    let at = |column: &str| names.iter().position(|n| n == column);
+    let (Some(kind_at), Some(schema_at), Some(name_at)) = (at("kind"), at("schema"), at("name"))
+    else {
+        return Ok(rows);
+    };
+    let attributed = super::object_schema::load(engine, txn)?;
+    for row in &mut rows {
+        let text = |i: usize| match row.get(i) {
+            Some(ast::Value::Text(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let Some(kind) = Kind::parse(&text(kind_at)) else {
+            continue;
+        };
+        if !keyed(kind) || !text(schema_at).is_empty() {
+            continue;
+        }
+        let (schema, name) =
+            stored_names(&Dependent::on(kind, "", "", &text(name_at)), &attributed);
+        if let Some(slot) = row.get_mut(schema_at) {
+            *slot = ast::Value::Text(schema);
+        }
+        if let Some(slot) = row.get_mut(name_at) {
+            *slot = ast::Value::Text(name);
+        }
+    }
+    Ok(rows)
+}
+
 /// One catalog row.
 struct Row {
     tid: Tid,
@@ -272,12 +353,12 @@ fn rows_where(
                     continue;
                 };
                 Kind::parse(&text(cols.first())).is_some_and(|kind| {
-                    scope(&Dependent {
+                    scope(&stored_dependent(
                         kind,
-                        schema: text(cols.get(1)),
-                        relation: text(cols.get(2)),
-                        name: text(cols.get(3)),
-                    })
+                        &text(cols.get(1)),
+                        &text(cols.get(2)),
+                        &text(cols.get(3)),
+                    ))
                 })
             },
             Select::Calling(schema, name) => {
@@ -325,7 +406,7 @@ fn rows_where(
         };
         out.push(Row {
             tid,
-            dependent: Dependent::on(kind, schema, relation, name),
+            dependent: stored_dependent(kind, schema, relation, name),
             routine_kind: (*routine_kind).to_owned(),
             routine_schema: (*routine_schema).to_owned(),
             routine_name: (*routine_name).to_owned(),
@@ -714,6 +795,12 @@ fn write(
         return Ok(true);
     }
     let id = ensure(engine, txn)?;
+    let attributed = if keyed(dependent.kind) {
+        super::object_schema::load(engine, txn)?
+    } else {
+        HashMap::new()
+    };
+    let (dependent_schema, dependent_name) = stored_names(dependent, &attributed);
     let rows = calls
         .iter()
         .map(|call| {
@@ -729,9 +816,9 @@ fn write(
     for (routine_kind, routine_schema, routine_name, args) in rows {
         let values = [
             dependent.kind.as_str(),
-            &dependent.schema,
+            &dependent_schema,
             &dependent.relation,
-            &dependent.name,
+            &dependent_name,
             routine_kind,
             routine_schema,
             routine_name,
@@ -957,6 +1044,7 @@ fn move_rows(
     let Some(id) = catalog_id(engine, txn)? else {
         return Ok(());
     };
+    let attributed = super::object_schema::load(engine, txn)?;
     let mut moves = Vec::new();
     let mut scan = engine.scan(txn, id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
@@ -970,13 +1058,10 @@ fn move_rows(
         let Some(kind) = Kind::parse(&text(0)) else {
             continue;
         };
-        let from = Dependent::on(kind, &text(1), &text(2), &text(3));
+        let from = stored_dependent(kind, &text(1), &text(2), &text(3));
         if let Some(to) = rename(&from) {
-            for (slot, value) in values
-                .iter_mut()
-                .skip(1)
-                .zip([to.schema, to.relation, to.name])
-            {
+            let (schema, name) = stored_names(&to, &attributed);
+            for (slot, value) in values.iter_mut().skip(1).zip([schema, to.relation, name]) {
                 *slot = ast::Value::Text(value);
             }
             moves.push((tid, row::encode(&values, &ROW_SCHEMA)?));
@@ -1855,4 +1940,40 @@ fn sync_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SyncedDependencies,
         }
     }
     Ok(synced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_definitions_are_stored_by_schema_and_bare_name() {
+        let attributed = HashMap::from([(
+            (
+                super::super::object_schema::VIEW.to_owned(),
+                "s.v".to_owned(),
+            ),
+            "s".to_owned(),
+        )]);
+        for (kind, key, schema, name) in [
+            (Kind::View, "s.v", "s", "v"),
+            (Kind::View, "v", "public", "v"),
+            (Kind::MaterializedView, "m", "public", "m"),
+            (Kind::Domain, "d", "public", "d"),
+        ] {
+            let dependent = Dependent::on(kind, "", "", key);
+            let stored = stored_names(&dependent, &attributed);
+            assert_eq!(stored, (schema.to_owned(), name.to_owned()));
+            assert_eq!(stored_dependent(kind, schema, "", name), dependent);
+            // A row an earlier release wrote: the key in `name`, `schema` empty.
+            assert_eq!(stored_dependent(kind, "", "", key), dependent);
+        }
+        // A definition of a table keeps its fields.
+        let policy = Dependent::on(Kind::Policy, "s", "t", "p");
+        assert_eq!(
+            stored_names(&policy, &attributed),
+            ("s".to_owned(), "p".to_owned())
+        );
+        assert_eq!(stored_dependent(Kind::Policy, "s", "t", "p"), policy);
+    }
 }

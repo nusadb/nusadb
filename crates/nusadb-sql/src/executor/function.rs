@@ -71,6 +71,15 @@ const FUNCTION_CATALOG_SCHEMA_V4: [ColumnType; 4] = [
 const FUNCTION_CATALOG_SCHEMA_LEGACY: [ColumnType; 3] =
     [ColumnType::Text, ColumnType::Text, ColumnType::Text];
 
+/// The `return_type` text of a function declared `RETURNS trigger`. A release that does not know
+/// it reads it as `TEXT`, the placeholder such a function was always stored with.
+const TRIGGER_RETURN_TYPE: &str = "TRIGGER";
+
+/// Whether a stored `return_type` text is [`TRIGGER_RETURN_TYPE`].
+const fn is_trigger_return(text: &str) -> bool {
+    text.eq_ignore_ascii_case(TRIGGER_RETURN_TYPE)
+}
+
 /// Encode a function's implementation language for the catalog's `language` column.
 const fn encode_language(language: ast::FunctionLanguage) -> &'static str {
     match language {
@@ -92,11 +101,7 @@ const fn decode_language(text: &str) -> ast::FunctionLanguage {
 /// Encode a function's attributes for the catalog's `attributes` column: its volatility, then
 /// `strict` when it is strict (`"immutable strict"`, `"volatile"`).
 fn encode_attributes(attributes: ast::FunctionAttributes) -> String {
-    let volatility = match attributes.volatility {
-        ast::FunctionVolatility::Immutable => "immutable",
-        ast::FunctionVolatility::Stable => "stable",
-        ast::FunctionVolatility::Volatile => "volatile",
-    };
+    let volatility = attributes.volatility.word();
     if attributes.strict {
         format!("{volatility} strict")
     } else {
@@ -146,6 +151,8 @@ pub(super) struct DecodedFunction {
     param_names: Vec<String>,
     pub(super) language: ast::FunctionLanguage,
     pub(super) return_type: ColumnType,
+    /// Whether the row records `RETURNS trigger`.
+    returns_trigger: bool,
     pub(super) body: String,
     pub(super) attributes: ast::FunctionAttributes,
 }
@@ -172,6 +179,40 @@ pub(super) fn all_functions(
         out.push(decode_function_row(&bytes)?);
     }
     Ok(out)
+}
+
+/// The functions some trigger runs (`EXECUTE FUNCTION`), as `(schema, name)`.
+pub(super) fn functions_run_by_triggers(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<HashSet<(String, String)>, Error> {
+    Ok(super::trigger::all_triggers(engine, txn)?
+        .iter()
+        .filter_map(|(_, _, trig)| super::trigger::execute_function_target(&trig.action))
+        .map(|key| {
+            let (schema, name) = split_routine_key(key);
+            (schema.to_owned(), name.to_owned())
+        })
+        .collect())
+}
+
+impl DecodedFunction {
+    /// Whether the function is listed as returning `trigger`: it was declared so, or it is a
+    /// NusaScript function an earlier release stored with the `TEXT` placeholder that a trigger
+    /// runs (`run_by_triggers`) or whose body returns `NEW` or `OLD`.
+    pub(super) fn is_trigger_function(&self, run_by_triggers: &HashSet<(String, String)>) -> bool {
+        if self.returns_trigger {
+            return true;
+        }
+        if self.language != ast::FunctionLanguage::NusaScript
+            || self.return_type != ColumnType::Text
+        {
+            return false;
+        }
+        run_by_triggers.contains(&(self.schema.clone(), self.name.clone()))
+            || crate::parser::parse_script(&self.body)
+                .is_ok_and(|block| crate::parser::returns_trigger_row(&block))
+    }
 }
 
 /// Parse a stored return-type string back to a [`ColumnType`], defaulting to `TEXT` for an absent
@@ -212,6 +253,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: decode_param_names(names),
             language: decode_language(language),
             return_type: decode_return_type(return_type),
+            returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: decode_attributes(attributes),
         });
@@ -237,6 +279,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: decode_param_names(names),
             language: decode_language(language),
             return_type: decode_return_type(return_type),
+            returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
         });
@@ -261,6 +304,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: decode_param_names(names),
             language: decode_language(language),
             return_type: decode_return_type(return_type),
+            returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
         });
@@ -283,6 +327,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: decode_param_names(names),
             language: decode_language(language),
             return_type: ColumnType::Text,
+            returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
         });
@@ -304,6 +349,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: decode_param_names(names),
             language: ast::FunctionLanguage::Sql,
             return_type: ColumnType::Text,
+            returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
         });
@@ -324,6 +370,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             param_names: Vec::new(),
             language: ast::FunctionLanguage::Sql,
             return_type: ColumnType::Text,
+            returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
         });
@@ -532,7 +579,11 @@ pub(super) fn run_create_function(
         ast::Value::Text(encode_param_names(&plan.param_names)),
         ast::Value::Text(plan.body.clone()),
         ast::Value::Text(encode_language(plan.language).to_owned()),
-        ast::Value::Text(super::ddl::type_name(plan.return_type)),
+        ast::Value::Text(if plan.returns_trigger {
+            TRIGGER_RETURN_TYPE.to_owned()
+        } else {
+            super::ddl::type_name(plan.return_type)
+        }),
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_param_types(&plan.param_types)),
         ast::Value::Text(encode_attributes(plan.attributes)),
@@ -989,6 +1040,52 @@ mod signature_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nine(return_type: &str, language: &str, body: &str) -> Vec<u8> {
+        let row = [
+            "f",
+            "0",
+            "",
+            body,
+            language,
+            return_type,
+            "public",
+            "",
+            "volatile",
+        ]
+        .map(|v| ast::Value::Text(v.to_owned()));
+        row::encode(&row, &FUNCTION_CATALOG_SCHEMA).expect("encode")
+    }
+
+    #[test]
+    fn trigger_return_type_is_kept_and_read_by_earlier_shapes_as_text() {
+        let stored = nine(TRIGGER_RETURN_TYPE, "nusascript", "BEGIN RETURN 1; END");
+        let d = decode_function_row(&stored).expect("decode");
+        assert!(d.returns_trigger);
+        assert_eq!(d.return_type, ColumnType::Text);
+        assert!(d.is_trigger_function(&HashSet::new()));
+    }
+
+    #[test]
+    fn text_placeholder_of_an_earlier_release_reads_as_trigger_when_used_as_one() {
+        let run_by = HashSet::from([("public".to_owned(), "f".to_owned())]);
+        // A body that returns a trigger row.
+        let d = decode_function_row(&nine("TEXT", "nusascript", "BEGIN RETURN NEW; END"))
+            .expect("decode");
+        assert!(!d.returns_trigger);
+        assert!(d.is_trigger_function(&HashSet::new()));
+        // A body run by a trigger.
+        let d = decode_function_row(&nine("TEXT", "nusascript", "BEGIN RETURN 'x'; END"))
+            .expect("decode");
+        assert!(!d.is_trigger_function(&HashSet::new()));
+        assert!(d.is_trigger_function(&run_by));
+        // Neither a SQL function nor one of another return type.
+        let d = decode_function_row(&nine("TEXT", "sql", "SELECT 'x'")).expect("decode");
+        assert!(!d.is_trigger_function(&run_by));
+        let d =
+            decode_function_row(&nine("INT", "nusascript", "BEGIN RETURN 1; END")).expect("decode");
+        assert!(!d.is_trigger_function(&run_by));
+    }
 
     fn text(s: &str) -> ast::Value {
         ast::Value::Text(s.to_owned())

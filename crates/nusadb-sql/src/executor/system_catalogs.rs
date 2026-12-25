@@ -31,6 +31,7 @@ pub(super) fn rows(
         SystemCatalog::Indexes => index_defs::rows(engine, txn),
         SystemCatalog::TableStats => table_stats(engine, txn),
         SystemCatalog::TablePartitions => partition::catalog_rows(engine, txn),
+        SystemCatalog::Dependencies => dependencies(engine, txn),
         _ => stored_rows(catalog, engine, txn),
     }
 }
@@ -146,6 +147,17 @@ fn typed_rows(catalog: SystemCatalog, names: &[String], stored: &[Row]) -> Vec<R
         .collect()
 }
 
+/// `nusadb_dependencies`: the stored rows, a view, materialized view or domain named by its schema
+/// and its bare name also in a row an earlier release wrote.
+fn dependencies(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let catalog = SystemCatalog::Dependencies;
+    let Some((names, stored)) = stored_table(catalog.name(), engine, txn)? else {
+        return Ok(Vec::new());
+    };
+    let stored = routine_deps::listed_rows(engine, txn, &names, stored)?;
+    Ok(typed_rows(catalog, &names, &stored))
+}
+
 /// `nusadb_roles`: the built-in superuser, then every role created, each flagged `builtin` or not.
 fn roles(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let builtin = crate::BOOTSTRAP_SUPERUSER;
@@ -188,25 +200,32 @@ fn functions(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> 
         return Ok(Vec::new());
     };
     let mut out = typed_rows(catalog, &names, &stored);
-    let Some(types_at) = names.iter().position(|name| name == "param_types") else {
-        // A table an earlier release made has no `param_types` column, while the rows this release
-        // writes into it still carry their types: decode each row whole for them.
-        let decoded = function::all_functions(engine, txn)?;
-        for (row, function) in out.iter_mut().zip(decoded) {
-            if let Some(slot) = row.get_mut(7) {
-                *slot = listed_types(function.param_count > 0, &function.param_types);
-            }
-        }
-        return Ok(out);
-    };
-    for (row, raw) in out.iter_mut().zip(&stored) {
-        let has_params = matches!(row.get(1), Some(ast::Value::Int(count)) if *count > 0);
-        let types = match raw.get(types_at) {
+    // Each row decoded whole as well, in the same scan order: a table an earlier release made has
+    // no `param_types` column while the rows this release writes into it still carry their types,
+    // and the attributes are stored as one text column the view splits.
+    let decoded = function::all_functions(engine, txn)?;
+    let run_by_triggers = function::functions_run_by_triggers(engine, txn)?;
+    let types_at = names.iter().position(|name| name == "param_types");
+    for ((row, raw), function) in out.iter_mut().zip(&stored).zip(decoded) {
+        let types = match types_at.and_then(|at| raw.get(at)) {
             Some(ast::Value::Text(text)) => function::decode_param_types(text),
+            _ if types_at.is_none() => function.param_types.clone(),
             _ => Vec::new(),
         };
+        let has_params = matches!(row.get(1), Some(ast::Value::Int(count)) if *count > 0);
         if let Some(slot) = row.get_mut(7) {
             *slot = listed_types(has_params, &types);
+        }
+        if function.is_trigger_function(&run_by_triggers)
+            && let Some(slot) = row.get_mut(5)
+        {
+            *slot = ast::Value::Text("TRIGGER".to_owned());
+        }
+        if let Some(slot) = row.get_mut(8) {
+            *slot = ast::Value::Text(function.attributes.volatility.word().to_owned());
+        }
+        if let Some(slot) = row.get_mut(9) {
+            *slot = ast::Value::Bool(function.attributes.strict);
         }
     }
     Ok(out)

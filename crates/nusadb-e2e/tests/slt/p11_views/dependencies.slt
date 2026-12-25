@@ -112,3 +112,44 @@ SELECT * FROM dep_sv
 
 statement ok
 DROP VIEW dep_name_only
+
+# A view that calls a function is recorded in nusadb_dependencies by its schema and its bare name,
+# also after a rename.
+statement ok
+CREATE SCHEMA dep_f
+
+statement ok
+CREATE TABLE dep_f.rp (id INT PRIMARY KEY)
+
+statement ok
+CREATE FUNCTION dep_dbl(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT x * 2 $$
+
+statement ok
+CREATE VIEW dep_f.vf2 AS SELECT dep_dbl(id) AS d FROM dep_f.rp
+
+statement ok
+CREATE VIEW dep_vf3 AS SELECT dep_dbl(id) AS d FROM dep_f.rp
+
+query TTTTT rowsort
+SELECT kind, schema, coalesce(nullif(relation, ''), '-'), name, routine_name FROM nusadb_dependencies WHERE routine_name = 'dep_dbl'
+----
+view dep_f - vf2 dep_dbl
+view public - dep_vf3 dep_dbl
+
+statement ok
+ALTER VIEW dep_f.vf2 RENAME TO vf4
+
+query TT rowsort
+SELECT schema, name FROM nusadb_dependencies WHERE routine_name = 'dep_dbl'
+----
+dep_f vf4
+public dep_vf3
+
+statement error view dep_f.vf4 depends on function dep_dbl
+DROP FUNCTION dep_dbl
+
+statement ok
+DROP SCHEMA dep_f CASCADE
+
+statement ok
+DROP FUNCTION dep_dbl

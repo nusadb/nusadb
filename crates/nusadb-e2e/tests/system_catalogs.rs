@@ -211,7 +211,8 @@ async fn a_catalog_of_an_earlier_shape_reads_with_defaults() {
     }
     assert_eq!(
         lines(&mut root, "SELECT * FROM nusadb_functions").await,
-        ["old|1|x|SELECT x|sql|INT|public|-"]
+        // A function stored without attributes runs as VOLATILE and not strict.
+        ["old|1|x|SELECT x|sql|INT|public|-|volatile|false"]
     );
     // A function this release adds to that table lists the types of its parameters.
     ok(

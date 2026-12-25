@@ -1330,6 +1330,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 param_types: cf.params.iter().map(|p| p.ty).collect(),
                 language: cf.language,
                 return_type: cf.return_type,
+                returns_trigger: cf.returns_trigger,
                 body: cf.body,
                 attributes: cf.attributes,
             }))

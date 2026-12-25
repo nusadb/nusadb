@@ -215,6 +215,24 @@ pub(crate) fn is_script(body: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("begin"))
 }
 
+/// Whether `block` hands back a trigger row anywhere: a `RETURN NEW` or `RETURN OLD`, which only
+/// a body run by a trigger can do.
+pub(crate) fn returns_trigger_row(block: &ScriptBlock) -> bool {
+    fn any(stmts: &[ScriptStmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            ScriptStmt::Return(Some(ast::Expr::Column(name))) => name == "new" || name == "old",
+            ScriptStmt::ReturnRow(_) => true,
+            ScriptStmt::If { arms, els } => {
+                arms.iter().any(|(_, body)| any(body)) || els.as_deref().is_some_and(any)
+            },
+            ScriptStmt::While { body, .. } | ScriptStmt::For { body, .. } => any(body),
+            ScriptStmt::Block(block) => returns_trigger_row(block),
+            _ => false,
+        })
+    }
+    any(&block.body) || block.handler.as_deref().is_some_and(any)
+}
+
 /// How many routine bodies [`parse_script_once`] keeps parsed on one thread before it starts over.
 const PARSED_SCRIPTS_KEPT: usize = 64;
 

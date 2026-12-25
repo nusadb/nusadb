@@ -55,7 +55,7 @@ use expr::*;
 use query::*;
 pub(crate) use script::{
     RaiseLevel, RaiseOption, RaiseSpec, RaiseText, ScriptBlock, ScriptStmt, TriggerReturn,
-    is_script, parse_script, parse_script_once,
+    is_script, parse_script, parse_script_once, returns_trigger_row,
 };
 use select::*;
 
@@ -5411,8 +5411,10 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::RETURNS).map_err(syntax)?;
     // `RETURNS trigger` names the trigger pseudo-type — a function so declared is meant to be run by
     // a `CREATE TRIGGER ... EXECUTE FUNCTION`, which discards the returned row. The engine never
-    // materializes the type, so store an inert `TEXT` placeholder and accept the declaration.
-    let return_type = if parser.parse_keyword(Keyword::TRIGGER) {
+    // materializes the type, so it keeps an inert `TEXT` placeholder and the catalog records that
+    // the declaration said `trigger`.
+    let returns_trigger = parser.parse_keyword(Keyword::TRIGGER);
+    let return_type = if returns_trigger {
         ColumnType::Text
     } else {
         convert_data_type(&parser.parse_data_type().map_err(syntax)?)?
@@ -5471,6 +5473,7 @@ fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
         or_replace,
         params,
         return_type,
+        returns_trigger,
         language,
         body,
         attributes: attributes.declared,

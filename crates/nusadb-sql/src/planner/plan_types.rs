@@ -268,6 +268,8 @@ impl SystemCatalog {
                 ("return_type", Text),
                 ("schema", Text),
                 ("param_types", text_array),
+                ("volatility", Text),
+                ("strict", Bool),
             ],
             Self::Procedures => vec![
                 ("name", Text),
@@ -578,6 +580,9 @@ impl InfoSchemaView {
                 text("data_type"),
                 text("external_language"),
                 text("routine_definition"),
+                text("is_deterministic"),
+                text("is_null_call"),
+                text("security_type"),
             ],
             Self::Parameters => vec![
                 text("specific_catalog"),
@@ -1846,6 +1851,8 @@ pub struct CreateFunctionPlan {
     pub language: crate::ast::FunctionLanguage,
     /// The declared return type (persisted; a NusaScript call types to it and coerces its `RETURN`).
     pub return_type: ColumnType,
+    /// Whether the return type was written `trigger` (stored as `TRIGGER`).
+    pub returns_trigger: bool,
     /// The function body — a `SELECT <expr>` for `SQL`, or a `BEGIN … END` block for NusaScript.
     pub body: String,
     /// The declared volatility and null handling.
