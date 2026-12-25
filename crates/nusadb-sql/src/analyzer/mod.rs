@@ -3903,6 +3903,7 @@ fn analyze_create_policy(
         permissive: cp.permissive,
         command: cp.command,
         roles,
+        roles_named: true,
         using: cp.using,
         check: cp.check,
         bindings,
@@ -3963,6 +3964,7 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
         |names| view_path::Bound::new(catalog, names),
     );
     // Omitted clauses keep the existing policy's parts; a `Some` replaces them.
+    let roles_named = ap.roles.is_some();
     let roles = ap.roles.map_or(existing.roles, policy_role_list);
     let using_is_new = ap.using.is_some();
     let check_is_new = ap.check.is_some();
@@ -3993,6 +3995,7 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
         permissive: existing.permissive,
         command: existing.command,
         roles,
+        roles_named,
         using,
         check,
         bindings,

@@ -1891,6 +1891,9 @@ pub struct CreatePolicyPlan {
     pub command: crate::ast::PolicyCommand,
     /// Roles the policy applies to; empty means `PUBLIC`.
     pub roles: Vec<String>,
+    /// Whether the statement named `roles` (`CREATE POLICY`, or `ALTER POLICY ... TO`), so each
+    /// must exist; an `ALTER POLICY` without `TO` keeps the list the policy has.
+    pub roles_named: bool,
     /// `USING` row-visibility predicate as canonical SQL, or `None`.
     pub using: Option<String>,
     /// `WITH CHECK` write predicate as canonical SQL, or `None`.

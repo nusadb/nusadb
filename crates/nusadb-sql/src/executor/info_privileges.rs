@@ -3,7 +3,9 @@
 //! Both list the privileges granted, each with its grantor, grantee and whether it may be passed
 //! on, under the rule `information_schema.table_privileges` follows: a superuser sees every row,
 //! any other role the rows whose grantee is `PUBLIC` or a role it acts as, and the rows a role it
-//! acts as granted. An owner's own privileges on what it owns are not grants and are not listed.
+//! acts as granted. An owner holds every privilege on what it owns without a grant; those are
+//! listed too, as granted by the owner to itself with the grant option, to the owner, a role that
+//! acts as the owner, and a superuser ([`owned_relations`]).
 
 use std::collections::BTreeSet;
 
@@ -63,9 +65,72 @@ fn yes_no(flag: bool) -> ast::Value {
     ast::Value::Text(if flag { "YES" } else { "NO" }.to_owned())
 }
 
+/// A table or plain view whose owner's privileges the session sees: its owner, schema and name,
+/// and the key it is owned and granted under.
+pub(super) struct OwnedRelation {
+    pub(super) owner: String,
+    pub(super) schema: String,
+    pub(super) name: String,
+}
+
+/// The tables and plain views whose owner's privileges the session sees, in no set order: all of
+/// them for a superuser, else those whose owner is a role the session acts as. The owner is the one
+/// a privilege decision reads, so each row stands for privileges the owner holds. A materialized
+/// view is not listed, as the reference lists none in these views; a system catalog neither.
+pub(super) fn owned_relations(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<OwnedRelation>, Error> {
+    let viewer = Viewer::current(engine, txn)?;
+    let matviews: BTreeSet<String> =
+        super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[2])?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect();
+    // (schema, name, key)
+    let mut relations: Vec<(String, String, String)> = Vec::new();
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        let matview = if schema == nusadb_core::PUBLIC_SCHEMA {
+            matviews.contains(&name)
+        } else {
+            matviews.contains(&format!("{schema}.{name}"))
+        };
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || matview {
+            continue;
+        }
+        let key = format!("{schema}.{name}");
+        relations.push((schema, name, key));
+    }
+    let attributed = super::object_schema::load(engine, txn)?;
+    for row in super::ddl::scan_text_catalog(engine, txn, super::VIEW_CATALOG, &[2])? {
+        if let Some(key) = row.first() {
+            let (schema, name) = super::ops::split_view_key(&attributed, key);
+            relations.push((schema, name, super::ownership::view_object(key)));
+        }
+    }
+    let objects: Vec<(ObjectKind, String)> = relations
+        .iter()
+        .map(|(_, _, key)| (ObjectKind::Table, key.clone()))
+        .collect();
+    let owners = crate::rbac::decided_owners(engine, txn, &objects)?;
+    Ok(relations
+        .into_iter()
+        .zip(owners)
+        .filter(|((_, _, key), owner)| {
+            viewer.sees(owner, &Grantee::Role(owner.clone()), ObjectKind::Table, key)
+        })
+        .map(|((schema, name, _), owner)| OwnedRelation {
+            owner,
+            schema,
+            name,
+        })
+        .collect())
+}
+
 /// `information_schema.column_privileges`: one row per privilege on a column, from a grant on the
 /// column (`GRANT SELECT (email) ON customers TO ...`) or from a grant of `SELECT`, `INSERT`,
-/// `UPDATE` or `REFERENCES` on its whole table, which covers each of its columns.
+/// `UPDATE` or `REFERENCES` on its whole table, which covers each of its columns, and the owner's
+/// own privileges on each column of a table or view.
 pub(super) fn column_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let viewer = Viewer::current(engine, txn)?;
     // (grantor, grantee, schema, table, column, privilege, grantable), deduplicated and ordered.
@@ -109,6 +174,32 @@ pub(super) fn column_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
                 grant.privilege.as_str(),
                 grant.grantable,
             ));
+        }
+    }
+    let owned = owned_relations(engine, txn)?;
+    // The owner holds every privilege with the grant option, so a grant it recorded to itself
+    // says nothing more, and one without the option would contradict it.
+    let owned_keys: std::collections::HashSet<(&str, &str, &str)> = owned
+        .iter()
+        .map(|o| (o.owner.as_str(), o.schema.as_str(), o.name.as_str()))
+        .collect();
+    out.retain(|(grantor, grantee, schema, name, ..)| {
+        grantor != grantee
+            || !owned_keys.contains(&(grantor.as_str(), schema.as_str(), name.as_str()))
+    });
+    for owned in &owned {
+        for column in relation_columns(engine, txn, &owned.schema, &owned.name)? {
+            for privilege in COLUMN_PRIVILEGES {
+                out.insert((
+                    owned.owner.clone(),
+                    owned.owner.clone(),
+                    owned.schema.clone(),
+                    owned.name.clone(),
+                    column.clone(),
+                    privilege.as_str(),
+                    true,
+                ));
+            }
         }
     }
     let catalog = ast::Value::Text(super::session_ctx::current_database());

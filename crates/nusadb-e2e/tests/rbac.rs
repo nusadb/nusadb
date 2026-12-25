@@ -1795,6 +1795,8 @@ fn a_stored_public_role_list_applies_to_every_role() {
                     permissive,
                     command: nusadb_sql::ast::PolicyCommand::All,
                     roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+                    // Planted the way an earlier release stored it, without checking the roles.
+                    roles_named: false,
                     using: Some(using.to_owned()),
                     check: None,
                     bindings: nusadb_sql::analyzer::NameBindings::default(),
@@ -1809,4 +1811,81 @@ fn a_stored_public_role_list_applies_to_every_role() {
     plant("old_narrow", false, &["other", "public"], "id = 2");
     assert_eq!(ids_as(&engine, "app", "p"), vec![2]);
     assert_eq!(ids_as(&engine, "other", "p"), vec![2]);
+}
+
+/// `CREATE POLICY` and `ALTER POLICY ... TO` refuse a role that does not exist, as `GRANT` does,
+/// and leave the policy as it was. A policy an earlier release stored with a missing role keeps
+/// working: that name matches no session, the other roles of its list still apply, and an
+/// `ALTER POLICY` that does not name roles keeps the list. A role a policy names cannot be dropped.
+#[test]
+fn a_policy_names_only_roles_that_exist() {
+    let engine = policy_fixture();
+    let missing = |sql: &str, role: &str| {
+        let err = as_role(&engine, ROOT, sql).expect_err(sql);
+        assert!(
+            err.contains(&format!("role `{role}` does not exist")),
+            "`{sql}`: {err}"
+        );
+    };
+    missing("CREATE POLICY gone ON p TO ghost USING (true)", "ghost");
+    missing(
+        "CREATE POLICY gone ON p TO app, ghost USING (true)",
+        "ghost",
+    );
+    missing(
+        "CREATE POLICY gone ON p TO current_user USING (true)",
+        "current_user",
+    );
+    let listed = |name: &str| {
+        rows(root(
+            &engine,
+            &format!("SELECT roles FROM nusadb_policies WHERE name = '{name}'"),
+        ))
+    };
+    assert!(listed("gone").is_empty());
+    root(&engine, "CREATE POLICY one ON p TO app USING (id = 1)");
+    missing("ALTER POLICY one ON p TO ghost", "ghost");
+    missing("ALTER POLICY one ON p TO other, ghost", "ghost");
+    assert_eq!(listed("one"), vec![vec![Value::Text("app".to_owned())]]);
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1]);
+
+    // Stored by an earlier release with a role that has since gone.
+    let mut session = Session::new(&engine);
+    session.set_current_user(ROOT);
+    session
+        .execute(plan(nusadb_sql::planner::LogicalPlan::CreatePolicy(
+            nusadb_sql::planner::CreatePolicyPlan {
+                schema: "public".to_owned(),
+                name: "old".to_owned(),
+                table: "p".to_owned(),
+                replace: false,
+                permissive: true,
+                command: nusadb_sql::ast::PolicyCommand::All,
+                roles: vec!["ghost".to_owned(), "other".to_owned()],
+                roles_named: false,
+                using: Some("id = 2".to_owned()),
+                check: None,
+                bindings: nusadb_sql::analyzer::NameBindings::default(),
+            },
+        )))
+        .unwrap();
+    assert_eq!(ids_as(&engine, "other", "p"), vec![2]);
+    assert_eq!(ids_as(&engine, "app", "p"), vec![1]);
+    root(&engine, "ALTER POLICY old ON p USING (id = 3)");
+    assert_eq!(
+        listed("old"),
+        vec![vec![Value::Text("ghost,other".to_owned())]]
+    );
+    assert_eq!(ids_as(&engine, "other", "p"), vec![3]);
+    // Naming roles again replaces the list, and every name is checked.
+    missing("ALTER POLICY old ON p TO ghost, other", "ghost");
+    root(&engine, "ALTER POLICY old ON p TO other");
+    assert_eq!(listed("old"), vec![vec![Value::Text("other".to_owned())]]);
+
+    // A role a policy names is not dropped while the policy names it.
+    let err = as_role(&engine, ROOT, "DROP ROLE other").expect_err("refused");
+    assert!(err.contains("target of policy `old`"), "{err}");
+    root(&engine, "ALTER POLICY old ON p TO PUBLIC");
+    root(&engine, "REVOKE ALL ON p FROM other");
+    root(&engine, "DROP ROLE other");
 }

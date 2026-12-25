@@ -9196,6 +9196,10 @@ fn create_policy_filters_rows_end_to_end() {
         "INSERT INTO doc VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2')",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
 
     // Run `sql` as a non-superuser `user`: analyze with that user's catalog (so the right policies
     // are selected and the RLS predicate is injected) AND execute in a session set to the same user
@@ -9269,6 +9273,10 @@ fn restrictive_policy_narrows_access_end_to_end() {
         "INSERT INTO doc VALUES (1, 'alice', 0), (2, 'alice', 1), (3, 'bob', 0), (4, 'alice', 0)",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
 
     let as_user = |user: &'static str, sql: &str| {
         let logical = analyze(
@@ -9335,6 +9343,10 @@ fn alter_policy_end_to_end() {
         "INSERT INTO doc VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     run(
         &engine,
         "CREATE POLICY own ON doc FOR SELECT TO alice USING (owner = CURRENT_USER)",
@@ -9421,6 +9433,10 @@ fn alter_policy_preserves_kind_end_to_end() {
     run(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     run(&engine, "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob')");
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     // A permissive grant for everyone, narrowed by a restrictive own-rows policy.
     run(
         &engine,
@@ -9486,6 +9502,10 @@ fn rls_admin_requires_ownership_end_to_end() {
     run(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     run(&engine, "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob')");
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     run(
         &engine,
         "CREATE POLICY own ON doc FOR SELECT TO alice USING (owner = CURRENT_USER)",
@@ -9562,6 +9582,10 @@ fn rls_no_bypass_via_subquery_or_setop_end_to_end() {
         "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob'), (3, 'alice')",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     run(
         &engine,
         "CREATE POLICY own ON doc FOR SELECT TO alice USING (owner = CURRENT_USER)",
@@ -9607,6 +9631,10 @@ fn restrictive_with_check_narrows_writes_end_to_end() {
         "CREATE TABLE doc (id INT NOT NULL, owner TEXT, classified INT)",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     run(
         &engine,
         "CREATE POLICY ins ON doc FOR INSERT TO alice WITH CHECK (owner = CURRENT_USER)",
@@ -9663,6 +9691,10 @@ fn delete_policy_filters_rows_end_to_end() {
         "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob'), (3, 'alice')",
     );
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
 
     // Run a statement as a non-superuser, analyzing and executing as the same user (matched identity).
     let alice_exec = |sql: &str| {
@@ -9714,6 +9746,10 @@ fn insert_with_check_end_to_end() {
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
 
     // Try `sql` as a non-superuser, returning the Result (so violations can be asserted).
     let alice_try = |sql: &str| -> Result<ExecutionResult, nusadb_sql::Error> {
@@ -9767,6 +9803,10 @@ fn update_with_check_end_to_end() {
     run(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     run(&engine, "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob')");
     run(&engine, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY");
+    // A policy names only roles that exist.
+    for role in ["alice", "bob"] {
+        run(&engine, &format!("CREATE ROLE {role}"));
+    }
     run(
         &engine,
         "CREATE POLICY upd ON doc FOR UPDATE TO alice USING (owner = CURRENT_USER)",

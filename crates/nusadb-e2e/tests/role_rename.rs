@@ -66,6 +66,30 @@ fn plant_grant(db: &Db, object: &str, grantee: &str, grantor: &str) {
     engine.commit(txn).unwrap();
 }
 
+/// Record a policy `name` on `public.table` for `role`, without checking that the role exists, as
+/// an earlier release stored one.
+fn plant_policy(db: &Db, name: &str, table: &str, role: &str) {
+    let mut session = nusadb_sql::Session::new(&*db.engine);
+    session.set_current_user(wire_session::ROOT);
+    session
+        .execute(nusadb_sql::plan(
+            nusadb_sql::planner::LogicalPlan::CreatePolicy(nusadb_sql::planner::CreatePolicyPlan {
+                schema: "public".to_owned(),
+                name: name.to_owned(),
+                table: table.to_owned(),
+                replace: false,
+                permissive: true,
+                command: nusadb_sql::ast::PolicyCommand::All,
+                roles: vec![role.to_owned()],
+                roles_named: false,
+                using: Some("true".to_owned()),
+                check: None,
+                bindings: nusadb_sql::analyzer::NameBindings::default(),
+            }),
+        ))
+        .unwrap();
+}
+
 /// Record `owner` as the owner of `object`, as a login without a role of its own could leave it.
 fn plant_owner(db: &Db, kind: ObjectKind, object: &str, owner: &str) {
     let engine = &*db.engine;
@@ -538,10 +562,11 @@ async fn a_rename_takes_over_nothing_recorded_under_the_new_name() {
         "CREATE TABLE r (id INT)",
         "INSERT INTO r VALUES (1)",
         "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY pol ON r TO px USING (true)",
     ] {
         ok(&mut db.root, sql).await;
     }
+    // A policy naming `px`, with no role of that name, as an earlier release could store it.
+    plant_policy(&db, "pol", "r", "px");
     // `app` logs in with no role of its own: it owns what it creates under its login name.
     let mut app = wire_session::open(&db.engine, "app").await;
     ok(&mut app, "CREATE TABLE orders (id INT, secret TEXT)").await;

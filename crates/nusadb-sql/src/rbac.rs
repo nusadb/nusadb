@@ -1940,6 +1940,32 @@ pub fn recorded_owner(
     Ok(found)
 }
 
+/// The owner a privilege decision reads for each of `objects`, in order.
+///
+/// That is the recorded one as last committed (plus `txn`'s own writes), else the bootstrap
+/// superuser, as [`ResolvedSession::has_privilege`] reads it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn decided_owners(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    objects: &[(ObjectKind, String)],
+) -> Result<Vec<String>, Error> {
+    let _latest = LatestReads::begin(engine, txn)?;
+    let found = recorded_owners(engine, txn, objects)?;
+    Ok(objects
+        .iter()
+        .map(|object| {
+            found
+                .get(object)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned())
+        })
+        .collect())
+}
+
 /// [`recorded_owner`] of each of `objects`, in one pass over the owner catalog.
 ///
 /// # Errors

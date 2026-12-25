@@ -7056,7 +7056,9 @@ pub(super) fn rename_role_in_policies(
 ///
 /// The roles the policy names are held shared for the rest of the transaction (see
 /// [`crate::rbac::claim_role_names`]), so a `DROP ROLE` of one of them in another open transaction
-/// and this statement do not both commit: whichever comes second is refused with `40001`.
+/// and this statement do not both commit: whichever comes second is refused with `40001`. A role
+/// the statement names must exist as last committed (`42704`, as `GRANT` refuses it); an `ALTER
+/// POLICY` without `TO` keeps the policy's list as it is, a role no longer there included.
 fn run_create_policy(
     p: &crate::planner::CreatePolicyPlan,
     engine: &dyn StorageEngine,
@@ -7068,6 +7070,15 @@ fn run_create_policy(
         p.roles.iter().map(String::as_str),
         nusadb_core::engine::RowLockMode::Shared,
     )?;
+    if p.roles_named {
+        for name in &p.roles {
+            if !crate::rbac::role_exists(engine, txn, name)? {
+                return Err(Error::ObjectNotFound(format!(
+                    "role `{name}` does not exist"
+                )));
+            }
+        }
+    }
     let cat = ensure_policy_catalog(engine, txn)?;
     if p.replace {
         delete_policy_row(engine, txn, &p.schema, &p.table, &p.name)?;

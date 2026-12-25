@@ -3623,8 +3623,15 @@ every role, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC` (grantor `nusadb-
 that ran `GRANT CREATE ON SCHEMA public TO PUBLIC`). A grant to `PUBLIC` has grantee `public`, as in
 `table_privileges`. Like `table_privileges`, both list to a
 superuser every grant, and to any other role the grants to `PUBLIC`, to a role it acts as (itself
-or a role it is a member of), and the ones such a role made; an owner's own rights on what it owns
-are not grants and are not listed.
+or a role it is a member of), and the ones such a role made. The owner of a table or view holds
+every privilege on it without a grant, and `table_privileges` lists each of them (`SELECT`,
+`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`) with the owner as both grantor
+and grantee and `is_grantable` `YES`; `column_privileges` lists the owner's `SELECT`, `INSERT`,
+`UPDATE` and `REFERENCES` on each column the same way. These rows are listed to the owner, to a
+role that inherits the owner's privileges, and to a superuser: a role that holds the owner without
+inheriting it (`NOINHERIT`) sees them only after `SET ROLE` to the owner, which is also when it may
+use them. A grant an owner made to itself is folded into these rows. A materialized view is not
+listed.
 
 `information_schema.view_table_usage (view_catalog, view_schema, view_name, table_catalog,
 table_schema, table_name)` lists each table and view that a plain view's own text reads, and
@@ -4604,6 +4611,14 @@ schema and the `search_path`. A policy belongs to the one table it was made on, 
 name in two schemas each keep their own policies, under the same names if wanted. The table's owner
 (or a member of the owning role) and a superuser may create, alter, rename or drop a policy; any
 other role is refused with `42501`.
+
+Each role a `TO` list names must exist, as for `GRANT`: `CREATE POLICY` and `ALTER POLICY ... TO`
+with a role that does not exist are refused with `42704` and change nothing (`PUBLIC` names every
+role and is always accepted; `CURRENT_USER` is not a role name here and is refused the same way).
+A role a policy names cannot be dropped while it does (`DROP ROLE` is refused with `2BP01`, naming
+the policy). A policy an earlier release stored with a role that does not exist still opens and
+works: that name matches no session, the other roles in its list still apply, and an `ALTER POLICY`
+that does not name roles keeps the list; one that names roles replaces it and checks every name.
 
 The policies of a table with row-level security enabled apply to every role but these: a
 superuser, and the table's owner, which is itself or a role whose privileges it inherits through

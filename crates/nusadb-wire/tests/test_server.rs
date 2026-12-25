@@ -2628,6 +2628,8 @@ async fn row_level_security_is_enforced_per_connection_user() {
     )
     .await;
     run_ok(&mut su, "ALTER TABLE doc ENABLE ROW LEVEL SECURITY").await;
+    // A policy names only roles that exist.
+    run_ok(&mut su, "CREATE ROLE alice").await;
     run_ok(
         &mut su,
         "CREATE POLICY own ON doc FOR SELECT TO alice USING (owner = CURRENT_USER)",

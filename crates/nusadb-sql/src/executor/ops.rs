@@ -4516,11 +4516,14 @@ fn info_schema_sequences(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<R
     Ok(rows)
 }
 
-/// `information_schema.table_privileges`: one row per privilege granted on a table.
+/// `information_schema.table_privileges`: one row per privilege granted on a table, and one per
+/// privilege an owner holds on its table or view without a grant (granted by the owner to itself,
+/// with the grant option).
 ///
 /// Only grants the session can already see are listed — those held by a role it effectively has,
 /// or by `PUBLIC` — unless it is a superuser, which sees all. A view that listed every grant would
-/// tell any connected user the shape of the whole access-control configuration.
+/// tell any connected user the shape of the whole access-control configuration. An owner's rows
+/// are listed to the owner, a role acting as it, and a superuser.
 fn info_schema_table_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let user = super::session_ctx::current_user();
     let superuser = crate::rbac::principal(engine, txn, &user)?.superuser;
@@ -4552,6 +4555,39 @@ fn info_schema_table_privileges(engine: &dyn StorageEngine, txn: TxnId) -> Resul
             ast::Value::Text(grant.privilege.as_str().to_owned()),
             ast::Value::Text(if grant.grantable { "YES" } else { "NO" }.to_owned()),
         ]);
+    }
+    let owned = super::info_privileges::owned_relations(engine, txn)?;
+    // The owner holds every privilege with the grant option, so a grant it recorded to itself
+    // says nothing more, and one without the option would contradict it.
+    let owned_keys: std::collections::HashSet<(&str, &str, &str)> = owned
+        .iter()
+        .map(|o| (o.owner.as_str(), o.schema.as_str(), o.name.as_str()))
+        .collect();
+    let text = |row: &Row, at: usize| match row.get(at) {
+        Some(ast::Value::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
+    rows.retain(|row| {
+        let (grantor, grantee) = (text(row, 0), text(row, 1));
+        grantor != grantee
+            || !owned_keys.contains(&(
+                grantor.as_str(),
+                text(row, 3).as_str(),
+                text(row, 4).as_str(),
+            ))
+    });
+    for owned in &owned {
+        for privilege in super::info_access::TABLE_PRIVILEGES {
+            rows.push(vec![
+                ast::Value::Text(owned.owner.clone()),
+                ast::Value::Text(owned.owner.clone()),
+                catalog_name(),
+                ast::Value::Text(owned.schema.clone()),
+                ast::Value::Text(owned.name.clone()),
+                ast::Value::Text(privilege.as_str().to_owned()),
+                ast::Value::Text("YES".to_owned()),
+            ]);
+        }
     }
     Ok(rows)
 }
