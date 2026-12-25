@@ -1474,6 +1474,14 @@ where
                 fault::in_task(&sql);
                 #[cfg(test)]
                 fault::terminate_on_read(&sql, &terminate_on_read);
+                // A session told to end after its request was read runs none of it, whichever
+                // path it would take (statements, `COPY`, `LISTEN`/`NOTIFY`): the request fails
+                // with `57P01`, the connection closes and its block rolls back.
+                if conn.terminating() {
+                    *txn_state = txn_state.aborted();
+                    conn.end_terminated().await?;
+                    break;
+                }
                 let pieces = nusadb_sql::split_statements(&sql);
                 // A query that holds no statement gets its error and leaves an open block as it
                 // was. Inside a pipeline it ends the pipeline's implicit transaction below
@@ -2002,6 +2010,13 @@ where
                     fault::terminate_on_read(&p.sql, &terminate_on_read);
                 }
                 clear_cancel(&cancel_token, group_attempt, conn.terminating());
+                // The same for an `Execute`, before either the streaming or the buffered path
+                // (a row limit or a binary result) can start its statement.
+                if conn.terminating() {
+                    *txn_state = txn_state.aborted();
+                    conn.end_terminated().await?;
+                    break;
+                }
                 if let Some(p) = portals.portals.get(&portal) {
                     session.statement_started(&p.sql, block_start(*txn_state));
                     listed_waiting = false;
@@ -9807,6 +9822,104 @@ mod teardown_tests {
             )
             .await,
             Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
+        );
+    }
+
+    /// Send one extended-query statement (`Parse`, `Bind`, `Execute`, `Sync`) and read the reply.
+    async fn extended(
+        c: &mut Client,
+        sql: String,
+        max_rows: u32,
+        result_formats: Vec<u16>,
+    ) -> Reply {
+        for msg in [
+            FrontendMessage::Parse {
+                name: String::new(),
+                sql,
+                param_types: Vec::new(),
+            },
+            FrontendMessage::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                params: Vec::new(),
+                result_formats,
+            },
+            FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows,
+            },
+            FrontendMessage::Sync,
+        ] {
+            send(c, msg).await;
+        }
+        reply(c).await
+    }
+
+    /// The buffered `Execute` path (a row limit, or a binary result) does not start a statement
+    /// once the session is told to end either: a `COMMIT` of an open block and an autocommit DDL
+    /// sent that way commit nothing.
+    #[tokio::test]
+    async fn a_terminate_landing_before_a_buffered_execute_commits_nothing() {
+        let (engine, mut admin) = engine_with_row().await;
+        let marker = fault::TERMINATE_ON_READ;
+        let mut c = connect(&engine).await;
+        assert!(run(&mut c, "BEGIN").await.is_ok());
+        assert!(run(&mut c, "INSERT INTO t VALUES (6, 0)").await.is_ok());
+        let commit = format!("COMMIT /* {marker} */");
+        assert_eq!(extended(&mut c, commit, 1, Vec::new()).await, Reply::Closed);
+        let mut d = connect(&engine).await;
+        assert!(run(&mut d, "BEGIN").await.is_ok());
+        assert!(run(&mut d, "INSERT INTO t VALUES (7, 0)").await.is_ok());
+        let binary = format!("COMMIT /* {marker} binary */");
+        assert_eq!(extended(&mut d, binary, 0, vec![1]).await, Reply::Closed);
+        let mut e = connect(&engine).await;
+        let ddl = format!("CREATE TABLE u (a INT) /* {marker} */");
+        assert_eq!(extended(&mut e, ddl, 1, Vec::new()).await, Reply::Closed);
+        assert_eq!(
+            eventually_eq(
+                &mut admin,
+                "SELECT count(*) FROM t",
+                &Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
+            )
+            .await,
+            Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
+        );
+        assert_eq!(
+            run(&mut admin, "SELECT count(*) FROM u").await.code(),
+            Some("42P01"),
+            "the DDL sent after the terminate ran"
+        );
+    }
+
+    /// A `NOTIFY` read after the session is told to end is not sent to listeners.
+    #[tokio::test]
+    async fn a_notify_read_after_a_terminate_is_not_delivered() {
+        let (engine, _admin) = engine_with_row().await;
+        let marker = fault::TERMINATE_ON_READ;
+        let mut listener = connect(&engine).await;
+        assert!(run(&mut listener, "LISTEN ch").await.is_ok());
+        let mut c = connect(&engine).await;
+        let notify = format!("NOTIFY ch /* {marker} */");
+        assert_eq!(run(&mut c, &notify).await, Reply::Closed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send(
+            &mut listener,
+            FrontendMessage::Query {
+                sql: "SELECT 1".to_owned(),
+            },
+        )
+        .await;
+        let mut delivered = false;
+        loop {
+            match next(&mut listener).await {
+                Some(BackendMessage::NotificationResponse { .. }) => delivered = true,
+                Some(BackendMessage::ReadyForQuery(_)) | None => break,
+                Some(_) => {},
+            }
+        }
+        assert!(
+            !delivered,
+            "the NOTIFY sent after the terminate was delivered"
         );
     }
 
