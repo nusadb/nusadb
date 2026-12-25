@@ -369,7 +369,7 @@ pub enum ExecutionResult {
     },
     /// `COMMENT ON` — the target was resolved and the statement accepted.
     Commented,
-    /// `ALTER VIEW ... SET | RESET (...)` — the view's options were changed.
+    /// `ALTER VIEW ... SET | RESET (...)`: the view's options were changed.
     ViewAltered,
     /// `LOCK TABLE` — the requested table locks were acquired.
     TableLocked,

@@ -6402,9 +6402,9 @@ pub(super) fn try_point_get_rows(
     };
     let (metas, partial) = point_metas(table, engine, txn)?;
     // Reuse the SELECT index-selection (single source of truth for matching a predicate to an
-    // index), but take only a *unique point lookup* — a `SeqScan`-superset guarantee plus the ≤1-row
-    // bound. No stats are passed: an equality on a unique whole key is always cheaper than a full
-    // scan, so the cost gate is unnecessary here.
+    // index), but take only a *unique point lookup*: a `SeqScan`-superset guarantee plus the
+    // bound of at most one row. No stats are passed: an equality on a unique whole key is always
+    // cheaper than a full scan, so the cost gate is unnecessary here.
     let mut found = unique_point_scan(table, &metas, filter);
     if found.is_none() && !partial.is_empty() {
         let predicates = super::partial_index_predicates(table);
@@ -6775,8 +6775,9 @@ fn run_update_single(
     // `via_index` records that the whole-table image (`result_rows`) was NOT materialized, so the
     // uniqueness fallback rebuilds it on demand (see `enforce_unique_over_rows` call below).
     // Resolve any *uncorrelated* subquery in the SET values / WHERE to a literal once, before the
-    // target rows are found and the per-row loop runs — e.g. `SET x = (SELECT max(v) FROM other)`, or
-    // `WHERE id IN (SELECT ...)`, whose list of keys can then find the rows through the key's index.
+    // target rows are found and the per-row loop runs, for example
+    // `SET x = (SELECT max(v) FROM other)`, or `WHERE id IN (SELECT ...)`, whose list of keys can
+    // then find the rows through the key's index.
     // A correlated subquery (one referencing the target row) is left in place for `per_row`, which
     // runs it for each row.
     let mut assignments = plan.assignments.clone();
@@ -7527,9 +7528,9 @@ fn run_delete_single(
     // a plain `DELETE` (a `USING` join needs the whole target relation); the per-row `WHERE` below is
     // re-applied unchanged, so the index path only narrows the candidate set to a correct superset.
     // Resolve any uncorrelated subquery in the WHERE to a literal once, before the target rows are
-    // found — e.g. `DELETE FROM t WHERE id IN (SELECT id FROM stale)`, whose list of keys can then
-    // find them through the key's index. A correlated subquery is left in place for `per_row`, which
-    // runs it for each row.
+    // found, for example `DELETE FROM t WHERE id IN (SELECT id FROM stale)`, whose list of keys
+    // can then find them through the key's index. A correlated subquery is left in place for
+    // `per_row`, which runs it for each row.
     let mut filter = plan.filter.clone();
     resolve_uncorrelated(filter.as_mut(), reads, engine, txn)?;
     let mut rows = match plan
