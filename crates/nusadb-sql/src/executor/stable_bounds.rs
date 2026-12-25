@@ -92,26 +92,6 @@ impl Narrowed {
         }
         Ok(Box::new(KeptColumns { rows, keep }))
     }
-
-    /// The rows of the index scan, cut down to the columns the replaced scan kept.
-    ///
-    /// # Errors
-    /// Storage errors.
-    pub(super) fn rows(&self, engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
-        let rows = super::ops::execute_op(&self.scan, engine, txn)?;
-        if self.keep.is_empty() {
-            return Ok(rows);
-        }
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                self.keep
-                    .iter()
-                    .map(|&c| row.get(c).cloned().unwrap_or(ast::Value::Null))
-                    .collect()
-            })
-            .collect())
-    }
 }
 
 /// The rows of each key of an index in turn, read through one index cursor per key, opened when

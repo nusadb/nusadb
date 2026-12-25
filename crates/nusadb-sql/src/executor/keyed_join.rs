@@ -6,6 +6,11 @@
 //! from the right table only the rows with those keys, through the index, one key at a time. The
 //! hash join then runs over those rows as it would over the whole table: a right row with any other
 //! key could not match, so the result is the same.
+//!
+//! Statistics can be stale. The left input is read through its stream and held only while its keys
+//! stay few and its rows, with the right rows looked up, fit in the memory a join may hold before
+//! it spills; past either limit the rows read are dropped and the join runs as it would without
+//! the lookup, reading the left input again, spilling if it must.
 
 use nusadb_core::{ColumnType, StorageEngine, TableSchema, TxnId};
 
@@ -114,6 +119,15 @@ pub(super) fn keyed_right<'a>(
     {
         return Ok(None);
     }
+    // The left input may be read twice (see the module docs): not when that could change what it
+    // returns or does, as a sequence, a random value or a user function could.
+    let rendered = format!("{left:?}");
+    if super::rendered_plan_varies_per_call(&rendered)
+        || rendered.contains("ScalarUdf")
+        || rendered.contains("NusaCall")
+    {
+        return Ok(None);
+    }
     let metas = super::stable_bounds::column_index_metas(table, engine, txn)?;
     let Some(sample) = super::ops::sample_value(key.right.ty) else {
         return Ok(None);
@@ -136,31 +150,49 @@ pub(super) fn keyed_right<'a>(
     }))
 }
 
+/// The left input's rows and the right rows looked up for their keys.
+pub(super) type JoinRows = (Vec<Row>, Vec<Row>);
+
 impl KeyedRight<'_> {
-    /// The right rows whose key is one of the keys of `left_rows`, read through the index and
-    /// passed through the right input's filter, in the right input's row shape; `None` when the
-    /// keys are too many (the caller reads the whole right input).
+    /// The rows of `left` and the right rows whose key is one of theirs, read through the index
+    /// and passed through the right input's filter, in the right input's row shape. `None` once
+    /// the left input holds more than [`MAX_KEYS`] distinct keys, or the rows read so far need
+    /// more memory than a join may hold before it spills: the rows read are dropped and the caller
+    /// runs the join without the lookup.
     ///
     /// # Errors
     /// Storage errors, and errors evaluating a key or the filter.
     pub(super) fn rows(
         &self,
-        left_rows: &[Row],
+        left: &PhysicalOperator,
         engine: &dyn StorageEngine,
         txn: TxnId,
-    ) -> Result<Option<Vec<Row>>, Error> {
+    ) -> Result<Option<JoinRows>, Error> {
+        let budget = budget();
+        let mut used = 0_usize;
+        let mut fits = |row: &Row| {
+            used = used.saturating_add(super::ops::row_bytes(row));
+            budget.is_none_or(|budget| used <= budget)
+        };
+        let mut left_rows = Vec::new();
         let mut values: Vec<ast::Value> = Vec::new();
-        for row in left_rows {
-            let value = super::eval::eval(self.left_key, row)?;
+        let mut source = super::stream::stream_op(left, engine, txn)?;
+        while let Some(row) = source.try_next()? {
+            let value = super::eval::eval(self.left_key, &row)?;
             if !matches!(value, ast::Value::Null) && !values.contains(&value) {
                 if values.len() == MAX_KEYS {
                     return Ok(None);
                 }
                 values.push(value);
             }
+            if !fits(&row) {
+                return Ok(None);
+            }
+            left_rows.push(row);
         }
+        drop(source);
         if values.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((left_rows, Vec::new())));
         }
         let list = key_list(self.table, self.column, self.left_key.ty, values);
         let Some(scan) = crate::planner::try_index_scan_for(self.table, &self.metas, &list, None)
@@ -173,19 +205,29 @@ impl KeyedRight<'_> {
         ) {
             return Ok(None);
         }
-        let mut rows =
-            super::stable_bounds::Narrowed::new(scan, self.columns.to_vec()).rows(engine, txn)?;
-        if let Some(filter) = self.filter {
-            let mut kept = Vec::with_capacity(rows.len());
-            for row in rows {
-                if matches!(super::eval::eval(filter, &row)?, ast::Value::Bool(true)) {
-                    kept.push(row);
-                }
+        let mut right = super::stable_bounds::Narrowed::new(scan, self.columns.to_vec())
+            .into_source(engine, txn)?;
+        let mut right_rows = Vec::new();
+        while let Some(row) = right.try_next()? {
+            if let Some(filter) = self.filter
+                && !matches!(super::eval::eval(filter, &row)?, ast::Value::Bool(true))
+            {
+                continue;
             }
-            rows = kept;
+            if !fits(&row) {
+                return Ok(None);
+            }
+            right_rows.push(row);
         }
-        Ok(Some(rows))
+        Ok(Some((left_rows, right_rows)))
     }
+}
+
+/// The bytes a join may hold before it spills: the spill threshold when spilling is on, else the
+/// statement's `work_mem`; `None` when neither is set.
+fn budget() -> Option<usize> {
+    super::spill::spill_threshold()
+        .or_else(|| Some(super::ops::effective_work_mem()).filter(|&bytes| bytes > 0))
 }
 
 /// `column IN (values)` over `table`'s own row, the values literals of type `ty`.

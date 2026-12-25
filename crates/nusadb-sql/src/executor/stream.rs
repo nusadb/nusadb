@@ -657,7 +657,8 @@ pub(super) fn stream_op<'a>(
             // A few left rows joined to a large table on a key it indexes: the left input is read
             // first and the right rows with its keys are looked up in the index, so the large
             // table is not read in full. The hash table is then built on the left rows.
-            if let Some(keyed) = super::keyed_join::keyed_right(
+            // A left input that turns out large (stale statistics) runs the join below instead.
+            let keyed = super::keyed_join::keyed_right(
                 left,
                 right,
                 keys,
@@ -666,12 +667,12 @@ pub(super) fn stream_op<'a>(
                 *left_width,
                 engine,
                 txn,
-            )? {
-                let left_rows = execute_op(left, engine, txn)?;
-                let right: Box<dyn RowSource + 'a> = match keyed.rows(&left_rows, engine, txn)? {
-                    Some(rows) => Box::new(Materialized(rows.into_iter())),
-                    None => stream_op(right, engine, txn)?,
-                };
+            )?;
+            if let Some((left_rows, right_rows)) = match keyed {
+                Some(keyed) => keyed.rows(left, engine, txn)?,
+                None => None,
+            } {
+                let right: Box<dyn RowSource + 'a> = Box::new(Materialized(right_rows.into_iter()));
                 let table = super::join::JoinIndex::build_left(&left_rows, keys, *left_width)?;
                 return Ok(counted(
                     op,

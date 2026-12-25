@@ -2688,16 +2688,9 @@ fn execute_op_inner(
                 engine,
                 txn,
             )?;
-            // The left input is read once: with too many keys the right input is read in full.
+            // A left input that turns out large (stale statistics) runs the join below instead.
             let looked_up = match keyed {
-                Some(keyed) => {
-                    let left_rows = execute_op(left, engine, txn)?;
-                    let right_rows = match keyed.rows(&left_rows, engine, txn)? {
-                        Some(rows) => rows,
-                        None => execute_op(right, engine, txn)?,
-                    };
-                    Some((left_rows, right_rows))
-                },
+                Some(keyed) => keyed.rows(left, engine, txn)?,
                 None => None,
             };
             let rows = if let Some((left_rows, right_rows)) = looked_up {
