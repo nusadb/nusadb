@@ -1250,3 +1250,101 @@ async fn a_session_ending_itself_gets_its_statements_result_first() {
     );
     assert_eq!(errors, terminated());
 }
+
+/// Send `sql` on `victim` as one simple-query request without reading the reply, wait until it
+/// runs, then end the session from `root` a moment later. The victim reads `57P01` and closes.
+async fn terminate_mid_request(root: &mut Client, victim: &mut Client, pid: &str, sql: &str) {
+    send(
+        victim,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    victim.flush_now().await.unwrap();
+    let state = format!("SELECT state FROM nusadb_sessions WHERE pid = {pid}");
+    for _ in 0..3000 {
+        if ok(root, &state).await == one("active") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        ok(root, &format!("SELECT nusadb_terminate_session({pid})")).await,
+        one("true")
+    );
+    let ended = ends_terminated(victim).await;
+    assert_eq!(ended.last(), terminated().last(), "{ended:?}");
+}
+
+#[tokio::test]
+async fn a_request_of_many_statements_terminated_mid_way_commits_nothing() {
+    let addr = start().await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    ok(&mut root, "CREATE TABLE b (x INT)").await;
+
+    // An implicit transaction of many statements in one request.
+    let mut victim = connect(addr, "nusadb-root", "nusadb").await;
+    let victim_pid = pid(&mut victim).await;
+    let batch = (0..20_000)
+        .map(|i| format!("INSERT INTO b VALUES ({i})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    terminate_mid_request(&mut root, &mut victim, &victim_pid, &batch).await;
+    gone(&mut root, &victim_pid).await;
+    assert_eq!(ok(&mut root, "SELECT count(*) FROM b").await, one("0"));
+
+    // A transaction block opened and committed by the same request.
+    let mut block = connect(addr, "nusadb-root", "nusadb").await;
+    let block_pid = pid(&mut block).await;
+    let sql = format!("BEGIN; {batch}; COMMIT");
+    terminate_mid_request(&mut root, &mut block, &block_pid, &sql).await;
+    gone(&mut root, &block_pid).await;
+    assert_eq!(ok(&mut root, "SELECT count(*) FROM b").await, one("0"));
+}
+
+#[tokio::test]
+async fn a_session_ending_itself_runs_no_later_statement_of_its_request() {
+    let addr = start().await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    ok(&mut root, "CREATE TABLE b (x INT)").await;
+    let mut own = connect(addr, "nusadb-root", "nusadb").await;
+    send(
+        &mut own,
+        FrontendMessage::Query {
+            sql: "SELECT nusadb_terminate_session(nusadb_backend_pid()); \
+                  INSERT INTO b VALUES (1); INSERT INTO b VALUES (2)"
+                .to_owned(),
+        },
+    )
+    .await;
+    // The call's own statement returns its row; the session ends before the next statement.
+    let read = async {
+        let (mut rows, mut errors) = (Vec::new(), Vec::new());
+        loop {
+            let Ok(Some(frame)) = own.read_frame().await else {
+                return (rows, errors);
+            };
+            match BackendMessage::decode(&frame).unwrap() {
+                BackendMessage::DataRow { values } => rows.push(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                        .collect::<Vec<_>>(),
+                ),
+                BackendMessage::Error { code, message } => errors.push((code, message)),
+                BackendMessage::ReadyForQuery(_) if !errors.is_empty() => {
+                    panic!("the session went on after {errors:?}")
+                },
+                _ => {},
+            }
+        }
+    };
+    let (rows, errors) = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+        .await
+        .expect("the session ends");
+    assert_eq!(rows, one("true"));
+    assert_eq!(errors, terminated());
+    assert_eq!(ok(&mut root, "SELECT count(*) FROM b").await, one("0"));
+}

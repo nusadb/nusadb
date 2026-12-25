@@ -1112,6 +1112,8 @@ where
             wake.notify_one();
         })
     };
+    #[cfg(test)]
+    let terminate_on_read = terminate.clone();
     conn.terminating = Some(Arc::clone(&terminating));
     conn.terminate_wake = Some(Arc::clone(&terminate_wake));
     let session = nusadb_sql::sessions::register(nusadb_sql::sessions::SessionStart {
@@ -1470,6 +1472,8 @@ where
                 portals.portals.remove("");
                 #[cfg(test)]
                 fault::in_task(&sql);
+                #[cfg(test)]
+                fault::terminate_on_read(&sql, &terminate_on_read);
                 let pieces = nusadb_sql::split_statements(&sql);
                 // A query that holds no statement gets its error and leaves an open block as it
                 // was. Inside a pipeline it ends the pipeline's implicit transaction below
@@ -1677,7 +1681,7 @@ where
                     // `CommandComplete` — bounding the wire layer's memory to the channel capacity
                     // instead of buffering the whole result set. The frame sequence and bytes are
                     // identical to the buffered path.
-                    clear_cancel(&cancel_token, group_attempt);
+                    clear_cancel(&cancel_token, group_attempt, conn.terminating());
                     let (ok, new_state, new_cache) = stream_query_to_conn(
                         &mut conn,
                         &engine,
@@ -1993,7 +1997,11 @@ where
                     .await?;
                     continue;
                 }
-                clear_cancel(&cancel_token, group_attempt);
+                #[cfg(test)]
+                if let Some(p) = portals.portals.get(&portal) {
+                    fault::terminate_on_read(&p.sql, &terminate_on_read);
+                }
+                clear_cancel(&cancel_token, group_attempt, conn.terminating());
                 if let Some(p) = portals.portals.get(&portal) {
                     session.statement_started(&p.sql, block_start(*txn_state));
                     listed_waiting = false;
@@ -4947,6 +4955,16 @@ where
 {
     let state = *txn_state;
 
+    // A session told to end runs nothing more: the statement fails before it starts, and its
+    // error is sent as the session's end (`57P01`); the block it leaves rolls back as the
+    // connection closes.
+    if conn.terminating() {
+        *txn_state = state.aborted();
+        conn.write_frame(&error_response_coded(TERMINATED_MESSAGE, TERMINATED_CODE).encode()?)
+            .await?;
+        return Ok((false, *txn_state, plan_cache));
+    }
+
     // Parse on the reactor (pure CPU, microseconds) — the parse error path writes its response
     // here exactly as the blocking path used to after the join, and the parsed statement drives
     // the inline gate below.
@@ -7432,6 +7450,14 @@ where
     Ok(false)
 }
 
+/// The error a statement of a session told to end fails with (`57P01`).
+fn terminated_error() -> nusadb_sql::Error {
+    nusadb_sql::Error::Coded {
+        message: TERMINATED_MESSAGE.to_owned(),
+        sqlstate: TERMINATED_CODE,
+    }
+}
+
 /// Whether `sql` is `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` (also as `END AND CHAIN`).
 fn chain_requested(sql: &str) -> bool {
     matches!(
@@ -8482,6 +8508,9 @@ where
     for piece in pieces {
         let control = txn_control_kind(piece);
         let ok = match (&control, implicit) {
+            // A session told to end, by another session or by a statement before this one, runs
+            // no further statement of the request; the implicit transaction rolls back below.
+            _ if batch.conn.terminating() => refuse_in_batch(batch, &terminated_error()).await?,
             // `BEGIN` inside an implicit transaction makes it a transaction block. Its
             // characteristics could only apply before the first statement, which has run.
             (Some(TxnControl::Begin), true) => {
@@ -8622,9 +8651,12 @@ fn replays_safely(sql: &str) -> bool {
 /// Clear the connection's cancel flag before a statement runs: a cancel request that arrived while
 /// nothing was running must not stop the next statement. While a pipeline group runs again
 /// (`group_attempt` above zero) the flag is kept, since the client is still waiting on that group
-/// and a cancel request it sent since the first attempt is meant for it.
-fn clear_cancel(cancel: &nusadb_sql::cancel::CancelToken, group_attempt: u32) {
-    if group_attempt == 0 {
+/// and a cancel request it sent since the first attempt is meant for it. A session told to end
+/// (`terminating`) keeps it set instead, so whatever still runs stops at its next check point.
+fn clear_cancel(cancel: &nusadb_sql::cancel::CancelToken, group_attempt: u32, terminating: bool) {
+    if terminating {
+        cancel.store(true, Ordering::Relaxed);
+    } else if group_attempt == 0 {
         cancel.store(false, Ordering::Relaxed);
     }
 }
@@ -8789,6 +8821,17 @@ async fn end_implicit<S>(batch: &mut SimpleBatch<'_, S>, commit: bool) -> io::Re
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A session told to end commits nothing more: the transaction rolls back and the client is
+    // sent the session's end.
+    let commit = if commit && batch.conn.terminating() {
+        batch
+            .conn
+            .write_frame(&error_response_coded(TERMINATED_MESSAGE, TERMINATED_CODE).encode()?)
+            .await?;
+        false
+    } else {
+        commit
+    };
     let old_state = *batch.txn_state;
     let engine = Arc::clone(batch.engine);
     let settings = Arc::clone(batch.settings);
@@ -8884,7 +8927,7 @@ where
     let old_state = *batch.txn_state;
     let on_commit_create = detect_on_commit_create(piece, batch.temp_schema);
     let cache = std::mem::replace(batch.plan_cache, nusadb_sql::PlanCache::new());
-    clear_cancel(batch.cancel, batch.group_attempt);
+    clear_cancel(batch.cancel, batch.group_attempt, batch.conn.terminating());
     let (ok, new_state, new_cache) = stream_query_to_conn(
         batch.conn,
         batch.engine,
@@ -9172,10 +9215,14 @@ mod timeout_tests {
     #[test]
     fn a_cancel_is_kept_while_a_group_runs_again() {
         let token: nusadb_sql::cancel::CancelToken = Arc::new(AtomicBool::new(true));
-        clear_cancel(&token, 1);
+        clear_cancel(&token, 1, false);
         assert!(token.load(Ordering::Relaxed));
-        clear_cancel(&token, 0);
+        clear_cancel(&token, 0, false);
         assert!(!token.load(Ordering::Relaxed));
+        // A session told to end keeps the flag set, so a terminate that landed before the
+        // statement started is not wiped.
+        clear_cancel(&token, 0, true);
+        assert!(token.load(Ordering::Relaxed));
     }
 
     /// Replies sent to the client cannot be taken back: once the queue was transmitted, the
@@ -9532,6 +9579,16 @@ mod fault {
         }
     }
 
+    /// A request carrying this marker is told to end the moment the server has read it, before
+    /// its statement starts, as a `nusadb_terminate_session` landing right then would.
+    pub(super) const TERMINATE_ON_READ: &str = "nusadb_fault_terminate_on_read";
+
+    pub(super) fn terminate_on_read(sql: &str, hook: &nusadb_sql::sessions::TerminateHook) {
+        if sql.contains(TERMINATE_ON_READ) {
+            hook.terminate(true);
+        }
+    }
+
     pub(super) fn in_task(sql: &str) {
         assert!(
             !sql.contains(PANIC_IN_TASK),
@@ -9703,6 +9760,53 @@ mod teardown_tests {
             run(b, "UPDATE t SET n = 6 WHERE id = 1").await.code(),
             Some("40001"),
             "the open block holds the row"
+        );
+    }
+
+    /// A terminate that lands right after the server read a request, before its statement starts,
+    /// stops the statement: nothing it would write is committed, the client reads `57P01` and the
+    /// connection closes. Simple query, a statement batch, and an extended-query `Execute`.
+    #[tokio::test]
+    async fn a_terminate_landing_as_a_statement_starts_commits_nothing() {
+        let (engine, mut admin) = engine_with_row().await;
+        let marker = fault::TERMINATE_ON_READ;
+        let mut a = connect(&engine).await;
+        let single = format!("INSERT INTO t VALUES (2, 0) /* {marker} */");
+        assert_eq!(run(&mut a, &single).await, Reply::Closed);
+        let mut b = connect(&engine).await;
+        let batch =
+            format!("INSERT INTO t VALUES (3, 0); INSERT INTO t VALUES (4, 0) /* {marker} */");
+        assert_eq!(run(&mut b, &batch).await, Reply::Closed);
+        let mut c = connect(&engine).await;
+        for msg in [
+            FrontendMessage::Parse {
+                name: String::new(),
+                sql: format!("INSERT INTO t VALUES (5, 0) /* {marker} */"),
+                param_types: Vec::new(),
+            },
+            FrontendMessage::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                params: Vec::new(),
+                result_formats: Vec::new(),
+            },
+            FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            },
+            FrontendMessage::Sync,
+        ] {
+            send(&mut c, msg).await;
+        }
+        assert_eq!(reply(&mut c).await, Reply::Closed);
+        assert_eq!(
+            eventually_eq(
+                &mut admin,
+                "SELECT count(*) FROM t",
+                &Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
+            )
+            .await,
+            Reply::Done("SELECT 1".to_owned(), vec!["1".to_owned()], TxnStatus::Idle)
         );
     }
 

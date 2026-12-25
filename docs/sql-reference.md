@@ -4111,7 +4111,9 @@ rolled back. Who may end which session, and what an unknown `pid` or `NULL` give
 `nusadb_cancel_session`: refused with `42501` for a superuser's session or a session of a role the
 caller does not hold, `false` and a `WARNING` for a `pid` not found. Called with its own `pid`, the
 calling statement is not stopped: it runs to the end and returns its result, and then the session
-ends with `57P01`.
+ends with `57P01`. Once a session is told to end, nothing more of what it sent runs: the statements
+left in a request of several, an `Execute` or a pipeline waiting for its `Sync`, are not run, and a
+transaction they were part of is rolled back rather than committed.
 
 ```sql
 SELECT pid, nusadb_terminate_session(pid) FROM nusadb_sessions
