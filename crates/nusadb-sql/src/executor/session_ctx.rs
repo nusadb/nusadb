@@ -456,7 +456,7 @@ pub fn unset_parameter_value(name: &str) -> Option<String> {
 /// for a parameter `SET` changes through its own statement (the transaction's isolation level and
 /// access mode).
 pub(super) fn set_config(name: &str, value: Option<&str>, local: bool) -> Result<String, Error> {
-    if crate::is_reserved_setting(name) || name.eq_ignore_ascii_case(ASSUMED_ROLE_SETTING) {
+    if is_server_kept_setting(name) {
         return Err(Error::Coded {
             message: format!("parameter \"{}\" cannot be changed", name.escape_default()),
             sqlstate: "55P02", // cant_change_runtime_param
@@ -500,6 +500,12 @@ pub(super) fn set_config(name: &str, value: Option<&str>, local: bool) -> Result
 /// The setting the server keeps the role a session switched to with `SET ROLE` under. Written only
 /// by the server; neither `SET` nor `set_config` may change it.
 const ASSUMED_ROLE_SETTING: &str = "nusadb.assumed_role";
+
+/// Whether `name` is a setting the server keeps for itself rather than a parameter of the session:
+/// `SHOW ALL` and `nusadb_settings` leave it out.
+pub(super) fn is_server_kept_setting(name: &str) -> bool {
+    crate::is_reserved_setting(name) || name.eq_ignore_ascii_case(ASSUMED_ROLE_SETTING)
+}
 
 /// Check `value` for parameter `name` (folded to lower case) and return the form to store, which
 /// `SHOW` then reports: what `SET name = value` and `set_config(name, value, ...)` both store.
@@ -797,8 +803,8 @@ pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
     ),
     (
         "max_identifier_length",
-        "The longest name the engine makes up for an object, in bytes; a name a statement gives \
-         may be longer and is kept whole.",
+        "The longest name CREATE INDEX makes up for an index, in bytes; a key or constraint \
+         name the engine makes up, and a name a statement gives, are not shortened.",
     ),
     (
         "search_path",

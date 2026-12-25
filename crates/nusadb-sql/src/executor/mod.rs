@@ -980,7 +980,7 @@ fn show_all_rows<'a>(
             ((*name).to_owned(), setting, (*description).to_owned())
         })
         .collect();
-    for name in set.filter(|n| n.contains('.') && !crate::is_reserved_setting(n)) {
+    for name in set.filter(|n| n.contains('.') && !session_ctx::is_server_kept_setting(n)) {
         rows.push((name.clone(), value(name), String::new()));
     }
     rows.sort_by_key(|(name, ..)| name.to_ascii_lowercase());

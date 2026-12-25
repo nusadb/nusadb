@@ -384,6 +384,85 @@ async fn connection_parameters_are_accepted_and_shown() {
 }
 
 #[tokio::test]
+async fn settings_list_only_the_sessions_parameters() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    assert_eq!(
+        q(&mut c, "CREATE ROLE helper").await,
+        ["C:CREATE ROLE", "Z:I"]
+    );
+    q(&mut c, "SET app.tag = 'x'").await;
+    assert_eq!(q(&mut c, "SET ROLE helper").await, ["C:SET", "Z:I"]);
+    // The role a session switched to is kept by the server, not a parameter: neither SHOW ALL nor
+    // nusadb_settings lists it, while an application parameter the session set is listed.
+    let all = q(&mut c, "SHOW ALL").await;
+    assert!(
+        all.iter().any(|row| row.starts_with("D:app.tag,x")),
+        "{all:?}"
+    );
+    assert!(
+        !all.iter()
+            .any(|row| row.to_ascii_lowercase().contains("assumed_role")),
+        "{all:?}"
+    );
+    q(&mut c, "RESET ROLE").await;
+    q(&mut c, "SET ROLE helper").await;
+    assert_eq!(
+        q(
+            &mut c,
+            "SELECT name FROM nusadb_settings WHERE name LIKE 'nusadb.%' OR name = 'app.tag'"
+        )
+        .await,
+        ["T", "D:app.tag", "C:SELECT 1", "Z:I"]
+    );
+    q(&mut c, "RESET ROLE").await;
+}
+
+#[tokio::test]
+async fn max_identifier_length_says_which_names_are_shortened() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut c, _h) = open(&engine, "nusadb-root").await;
+    let table = format!("t60_{}", "x".repeat(56));
+    assert_eq!(table.len(), 60);
+    q(
+        &mut c,
+        &format!("CREATE TABLE {table} (id INT PRIMARY KEY)"),
+    )
+    .await;
+    // The engine makes up a 65-byte name for the key, past the 63 the parameter reports, while the
+    // name CREATE INDEX makes up stays within it.
+    assert_eq!(
+        q(
+            &mut c,
+            &format!("SELECT length(name) FROM nusadb_indexes WHERE \"table\" = '{table}'")
+        )
+        .await,
+        ["T", "D:65", "C:SELECT 1", "Z:I"]
+    );
+    q(&mut c, &format!("CREATE INDEX ON {table} (id)")).await;
+    assert_eq!(
+        q(
+            &mut c,
+            &format!(
+                "SELECT max(length(name)) FROM nusadb_indexes WHERE \"table\" = '{table}' \
+                 AND name LIKE '%idx'"
+            )
+        )
+        .await,
+        ["T", "D:63", "C:SELECT 1", "Z:I"]
+    );
+    assert_eq!(
+        q(
+            &mut c,
+            "SELECT setting, description LIKE '%CREATE INDEX%not shortened%' FROM \
+             nusadb_settings WHERE name = 'max_identifier_length'"
+        )
+        .await,
+        ["T", "D:63,true", "C:SELECT 1", "Z:I"]
+    );
+}
+
+#[tokio::test]
 async fn a_session_idle_in_a_transaction_too_long_is_ended() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut c, h) = open(&engine, "nusadb").await;
