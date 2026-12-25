@@ -73,6 +73,9 @@ pub struct Connection<S> {
     /// Set once the session has been told to end (`nusadb_terminate_session`): the error reply of
     /// the statement that stops then is sent as the session's end instead.
     terminating: Option<Arc<AtomicBool>>,
+    /// Woken when the session is told to end, so a wait on the client (a `COPY FROM STDIN` read,
+    /// or a write the client does not take) gives up instead of holding the session's block.
+    terminate_wake: Option<Arc<tokio::sync::Notify>>,
     /// Whether the session's end has been queued; nothing is queued after it.
     ended: bool,
 }
@@ -82,6 +85,10 @@ const TERMINATED_MESSAGE: &str = "terminating connection due to administrator co
 
 /// Its SQLSTATE (`admin_shutdown`).
 const TERMINATED_CODE: &str = "57P01";
+
+/// How long a session told to end waits for its client to take output still queued before the
+/// connection is dropped without it.
+const TERMINATED_WRITE_GRACE: Duration = Duration::from_secs(5);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Wrap a stream.
@@ -93,6 +100,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             sent: 0,
             errors: 0,
             terminating: None,
+            terminate_wake: None,
             ended: false,
         }
     }
@@ -312,8 +320,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             return Ok(());
         }
         self.sent += 1;
-        self.stream.write_all_buf(&mut self.out).await?;
-        self.stream.flush().await
+        let Some(wake) = self.terminate_wake.clone() else {
+            self.stream.write_all_buf(&mut self.out).await?;
+            return self.stream.flush().await;
+        };
+        // A client that stops reading must not keep a session told to end, and the block it
+        // holds, open: once told, the write gets a short grace, then the connection drops (its
+        // block is rolled back on the way out).
+        if !self.terminating() {
+            let write = async {
+                self.stream.write_all_buf(&mut self.out).await?;
+                self.stream.flush().await
+            };
+            tokio::select! {
+                result = write => return result,
+                () = wake.notified() => {},
+            }
+        }
+        let write = async {
+            self.stream.write_all_buf(&mut self.out).await?;
+            self.stream.flush().await
+        };
+        tokio::time::timeout(TERMINATED_WRITE_GRACE, write)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "session ended while its client was not reading",
+                ))
+            })
     }
 }
 
@@ -779,6 +814,37 @@ where
     }
 }
 
+/// The next frame of a `COPY FROM STDIN` stream, or the failure that ends the statement: the
+/// connection closed (`08006`), or the session was told to end while it waited (`57P01`), which
+/// stops the wait; the connection then closes and its block rolls back.
+async fn next_copy_frame<S>(
+    conn: &mut Connection<S>,
+    idle_timeout: Option<Duration>,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) -> io::Result<Result<Frame, Failure>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let read = loop {
+        if conn.terminating() {
+            return Ok(Err((TERMINATED_MESSAGE.to_owned(), TERMINATED_CODE.into())));
+        }
+        let Some(wake) = conn.terminate_wake.clone() else {
+            break read_next(conn, idle_timeout, shutdown).await?;
+        };
+        tokio::select! {
+            () = wake.notified() => {},
+            frame = read_next(conn, idle_timeout, shutdown) => break frame?,
+        }
+    };
+    Ok(read.ok_or_else(|| {
+        (
+            "connection closed during COPY FROM".to_owned(),
+            "08006".into(), // connection_failure
+        )
+    }))
+}
+
 /// The session's `idle_in_transaction_session_timeout`, or `None` when it is 0 or unset.
 fn idle_in_transaction_timeout(
     settings: &std::sync::Mutex<HashMap<String, String>>,
@@ -1036,13 +1102,18 @@ where
             Arc::clone(&terminate_wake),
             Arc::clone(&cancel_token),
         );
-        nusadb_sql::sessions::TerminateHook::new(move || {
+        nusadb_sql::sessions::TerminateHook::new(move |stop_statement| {
             terminating.store(true, Ordering::Release);
-            cancel.store(true, Ordering::Relaxed);
+            if stop_statement {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            // Wake every wait of the connection now, and leave a permit for the next one.
+            wake.notify_waiters();
             wake.notify_one();
         })
     };
     conn.terminating = Some(Arc::clone(&terminating));
+    conn.terminate_wake = Some(Arc::clone(&terminate_wake));
     let session = nusadb_sql::sessions::register(nusadb_sql::sessions::SessionStart {
         pid: key.pid,
         server: Arc::as_ptr(&cluster).cast::<()>().addr(),
@@ -2598,11 +2669,9 @@ where
     let mut buf: Vec<u8> = Vec::new();
     let mut overflow = false;
     loop {
-        let Some(frame) = read_next(conn, idle_timeout, shutdown).await? else {
-            return Ok(Err((
-                "connection closed during COPY FROM".to_owned(),
-                "08006".into(), // connection_failure
-            )));
+        let frame = match next_copy_frame(conn, idle_timeout, shutdown).await? {
+            Ok(frame) => frame,
+            Err(failure) => return Ok(Err(failure)),
         };
         match FrontendMessage::decode(&frame).map_err(io::Error::other)? {
             FrontendMessage::CopyData { data } => {

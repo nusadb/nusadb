@@ -3753,9 +3753,9 @@ fn eval_cancel_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Erro
 /// `nusadb_terminate_session(pid)`: end the session `pid`, as the role the statement acts as, under
 /// the rule of `nusadb_cancel_session` (see [`crate::sessions::terminate_session`]). `NULL` for a
 /// `NULL` pid; `false` with a `WARNING` when no session the caller may reach has the pid; `true`
-/// once the session is told to end, the caller's own included. The session ends at its next check
-/// point, or at once when it waits for its client, with `57P01`, and its open transaction rolls
-/// back.
+/// once the session is told to end, the caller's own included. Another session ends at its next
+/// check point, or at once when it waits for its client, with `57P01`, and its open transaction
+/// rolls back; the caller's own session ends that way after this statement returns.
 fn eval_terminate_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     let [arg] = args else {
         return Err(Error::ArityMismatch {

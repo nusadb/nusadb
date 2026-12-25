@@ -4103,11 +4103,15 @@ WHERE state = 'active' AND query_start < now() - INTERVAL '5 minutes'
 `nusadb_terminate_session(pid)` ends the session with process id `pid` and returns `true`. The
 session's client is sent `57P01` (`terminating connection due to administrator command`) and the
 connection is closed; a statement it was running stops, and a transaction block it held open,
-running or waiting for its client, is rolled back, releasing its locks. Who may end which session,
-and what an unknown `pid` or `NULL` gives, are as for `nusadb_cancel_session`: refused with `42501`
-for a superuser's session or a session of a role the caller does not hold, `false` and a `WARNING`
-for a `pid` not found. Called with its own `pid`, the calling statement returns, and then its
-session ends.
+running or waiting for its client, is rolled back, releasing its locks. A session waiting for its
+client in the middle of a `COPY ... FROM STDIN` ends the same way at once. A session whose client
+does not take the output the server is sending (a large result or `COPY ... TO STDOUT` it never
+reads) is given a few seconds, then its connection is dropped without the `57P01`, and its block is
+rolled back. Who may end which session, and what an unknown `pid` or `NULL` gives, are as for
+`nusadb_cancel_session`: refused with `42501` for a superuser's session or a session of a role the
+caller does not hold, `false` and a `WARNING` for a `pid` not found. Called with its own `pid`, the
+calling statement is not stopped: it runs to the end and returns its result, and then the session
+ends with `57P01`.
 
 ```sql
 SELECT pid, nusadb_terminate_session(pid) FROM nusadb_sessions

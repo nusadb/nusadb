@@ -89,26 +89,28 @@ pub struct SessionStart {
     pub client_addr: Option<String>,
     /// The flag that stops the statement the connection runs: the one its cancel key trips.
     pub cancel: crate::cancel::CancelToken,
-    /// What ends the connection: it stops the statement the connection runs, as
-    /// [`cancel`](Self::cancel) does, and makes the connection close with `57P01` at once if it
-    /// waits for its client, else as soon as its statement stops.
+    /// What ends the connection: it makes the connection close with `57P01` at once if it waits
+    /// for its client, else as soon as its statement stops, and, when asked to, stops that
+    /// statement as [`cancel`](Self::cancel) does.
     pub terminate: TerminateHook,
 }
 
-/// Ends one connection (see [`SessionStart::terminate`]); the server that owns the connection
-/// provides it. Calling it more than once is the same as calling it once.
+/// Ends one connection (see [`SessionStart::terminate`]).
+///
+/// The server that owns the connection provides it. Calling it more than once is the same as
+/// calling it once, except that a call asking to stop the running statement stops it.
 #[derive(Clone)]
-pub struct TerminateHook(Arc<dyn Fn() + Send + Sync>);
+pub struct TerminateHook(Arc<dyn Fn(bool) + Send + Sync>);
 
 impl TerminateHook {
-    /// A hook that runs `end`.
-    pub fn new(end: impl Fn() + Send + Sync + 'static) -> Self {
+    /// A hook that runs `end`, which is told whether to stop the statement the connection runs.
+    pub fn new(end: impl Fn(bool) + Send + Sync + 'static) -> Self {
         Self(Arc::new(end))
     }
 
-    /// End the connection.
-    pub fn terminate(&self) {
-        (self.0)();
+    /// End the connection; `stop_statement` also stops the statement it runs.
+    pub fn terminate(&self, stop_statement: bool) {
+        (self.0)(stop_statement);
     }
 }
 
@@ -121,7 +123,7 @@ impl std::fmt::Debug for TerminateHook {
 impl Default for TerminateHook {
     /// A hook that does nothing, for a session with no connection to end.
     fn default() -> Self {
-        Self::new(|| {})
+        Self::new(|_| {})
     }
 }
 
@@ -367,7 +369,8 @@ pub fn cancel_statement(
 /// End the session `pid`, for the session `own_pid` acting as `caller`.
 ///
 /// The rule is that of [`cancel_statement`]; the answer is whether the session was found and told
-/// to end. The caller's own session is ended too, once its statement stops.
+/// to end. The caller's own session is ended too, after the statement that asked returns: that
+/// statement is not stopped.
 ///
 /// # Errors
 /// `42501` when the caller may not end the session: its role is a superuser's, or the caller does
@@ -378,7 +381,7 @@ pub fn terminate_session(
     caller: &crate::rbac::ResolvedSession,
     role_is_superuser: impl FnOnce(&str) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
-    let Some((_, _, target)) = reachable(
+    let Some((own, target_pid, target)) = reachable(
         own_pid,
         pid,
         caller,
@@ -388,7 +391,7 @@ pub fn terminate_session(
     else {
         return Ok(false);
     };
-    target.start.terminate.terminate();
+    target.start.terminate.terminate(target_pid != own);
     Ok(true)
 }
 

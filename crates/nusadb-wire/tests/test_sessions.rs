@@ -1067,3 +1067,186 @@ async fn a_role_terminates_only_the_sessions_it_may_cancel() {
     assert_eq!(ok(&mut root, &stop(&bob_pid)).await, one("true"));
     assert_eq!(ends_terminated(&mut bob).await, terminated());
 }
+
+/// Wait until session `pid` is no longer listed to `watch`; panics after half a minute.
+async fn gone(watch: &mut Client, pid: &str) {
+    let listed = format!("SELECT count(*) FROM nusadb_sessions WHERE pid = {pid}");
+    for _ in 0..3000 {
+        if ok(watch, &listed).await == one("0") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("session {pid} is still listed after it was told to end");
+}
+
+/// `sql` succeeds on `client` within ten seconds (a lock a terminated session held is given back
+/// while its connection closes).
+async fn succeeds_soon(client: &mut Client, sql: &str) {
+    let mut last = Err(String::new());
+    for _ in 0..1000 {
+        last = run(client, sql).await;
+        if last.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{sql} still fails: {last:?}");
+}
+
+/// A table `cp` with the row `10`, which alice may read, insert into and update.
+async fn copy_table(root: &mut Client) {
+    for sql in [
+        "CREATE TABLE cp (x INT)",
+        "INSERT INTO cp VALUES (10)",
+        "GRANT SELECT, INSERT, UPDATE ON cp TO alice",
+    ] {
+        ok(root, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_waiting_inside_copy_from_stdin_is_terminated() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    copy_table(&mut root).await;
+
+    // Inside a block that holds a row lock and a row of its own, a COPY FROM STDIN whose client
+    // sends one line and then nothing more.
+    let mut stalled = connect(addr, "alice", "nusadb").await;
+    let stalled_pid = pid(&mut stalled).await;
+    ok(&mut stalled, "BEGIN").await;
+    ok(&mut stalled, "UPDATE cp SET x = 11 WHERE x = 10").await;
+    ok(&mut stalled, "INSERT INTO cp VALUES (1)").await;
+    send(
+        &mut stalled,
+        FrontendMessage::Query {
+            sql: "COPY cp FROM STDIN".to_owned(),
+        },
+    )
+    .await;
+    stalled.flush_now().await.unwrap();
+    loop {
+        let frame = stalled.read_frame().await.unwrap().unwrap();
+        match BackendMessage::decode(&frame).unwrap() {
+            BackendMessage::CopyInResponse { .. } => break,
+            BackendMessage::Error { code, message } => panic!("COPY refused: {code} {message}"),
+            _ => {},
+        }
+    }
+    send(
+        &mut stalled,
+        FrontendMessage::CopyData {
+            data: b"2\n".to_vec(),
+        },
+    )
+    .await;
+    stalled.flush_now().await.unwrap();
+
+    assert_eq!(
+        ok(
+            &mut root,
+            &format!("SELECT nusadb_terminate_session({stalled_pid})")
+        )
+        .await,
+        one("true")
+    );
+    assert_eq!(ends_terminated(&mut stalled).await, terminated());
+    gone(&mut root, &stalled_pid).await;
+    // The block rolled back: neither its row, nor the line it sent, nor its update is kept.
+    assert_eq!(
+        ok(&mut root, "SELECT x FROM cp ORDER BY x").await,
+        one("10")
+    );
+    // And its row lock went with it.
+    ok(&mut root, "UPDATE cp SET x = 12 WHERE x = 10").await;
+    assert_eq!(ok(&mut root, "SELECT x FROM cp").await, one("12"));
+}
+
+#[tokio::test]
+async fn a_session_whose_client_stops_reading_is_terminated() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    let mut watch = connect(addr, "nusadb-root", "nusadb").await;
+    copy_table(&mut root).await;
+
+    // Inside a block that holds a row lock, a result far larger than what the sockets buffer,
+    // which the client never reads: the server blocks writing it.
+    let mut deaf = connect(addr, "alice", "nusadb").await;
+    let deaf_pid = pid(&mut deaf).await;
+    ok(&mut deaf, "BEGIN").await;
+    ok(&mut deaf, "UPDATE cp SET x = 11 WHERE x = 10").await;
+    let big = "COPY (SELECT repeat('x', 1000) FROM generate_series(1, 32000)) TO STDOUT";
+    send(
+        &mut deaf,
+        FrontendMessage::Query {
+            sql: big.to_owned(),
+        },
+    )
+    .await;
+    deaf.flush_now().await.unwrap();
+    // Give the server time to fill the sockets and block.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    assert_eq!(
+        ok(
+            &mut root,
+            &format!("SELECT nusadb_terminate_session({deaf_pid})")
+        )
+        .await,
+        one("true")
+    );
+    // The connection is dropped although its client never reads, and the block rolls back.
+    gone(&mut watch, &deaf_pid).await;
+    succeeds_soon(&mut root, "UPDATE cp SET x = 12 WHERE x = 10").await;
+    assert_eq!(ok(&mut root, "SELECT x FROM cp").await, one("12"));
+    drop(deaf);
+}
+
+#[tokio::test]
+async fn a_session_ending_itself_gets_its_statements_result_first() {
+    let addr = start().await;
+    let mut own = connect(addr, "nusadb-root", "nusadb").await;
+    // The statement goes on after the call and returns its rows, and the request completes; then
+    // the session ends.
+    send(
+        &mut own,
+        FrontendMessage::Query {
+            sql: "WITH t AS MATERIALIZED (SELECT nusadb_terminate_session(nusadb_backend_pid()) \
+                  AS ok) SELECT ok, (SELECT count(*) FROM generate_series(1, 3000000)) FROM t"
+                .to_owned(),
+        },
+    )
+    .await;
+    let read = async {
+        let (mut rows, mut errors) = (Vec::new(), Vec::new());
+        loop {
+            let Ok(Some(frame)) = own.read_frame().await else {
+                return (rows, errors);
+            };
+            match BackendMessage::decode(&frame).unwrap() {
+                BackendMessage::DataRow { values } => rows.push(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                        .collect::<Vec<_>>(),
+                ),
+                BackendMessage::Error { code, message } => errors.push((code, message)),
+                BackendMessage::ReadyForQuery(_) if !errors.is_empty() => {
+                    panic!("the session went on after {errors:?}")
+                },
+                _ => {},
+            }
+        }
+    };
+    let (rows, errors) = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+        .await
+        .expect("the session ends");
+    assert_eq!(
+        rows,
+        vec![vec![Some("true".to_owned()), Some("3000000".to_owned())]]
+    );
+    assert_eq!(errors, terminated());
+}
