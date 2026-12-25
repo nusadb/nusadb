@@ -62,6 +62,18 @@ pub(crate) fn try_point_get_index(
 ) -> Option<PhysicalOperator> {
     lower::try_index_scan(table, indexes, filter, None)
 }
+
+/// The index scan `filter` maps onto among `indexes` of `table`, weighed with `stats` when the table
+/// has them, exactly as the planner weighs a query's `WHERE`; `None` when a full scan is better or
+/// no index serves it.
+pub(crate) fn try_index_scan_for(
+    table: &nusadb_core::TableSchema,
+    indexes: &[IndexMeta],
+    filter: &TypedExpr,
+    stats: Option<&crate::executor::cost::ScanStats>,
+) -> Option<PhysicalOperator> {
+    lower::try_index_scan(table, indexes, filter, stats)
+}
 #[allow(clippy::wildcard_imports)]
 pub use plan_types::*;
 

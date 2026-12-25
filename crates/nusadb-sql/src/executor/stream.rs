@@ -413,10 +413,20 @@ pub(super) fn stream_op<'a>(
             // per-row resolution — exactly as the materializing Filter arm does.
             let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
             let correlated = contains_subquery(&predicate);
+            // A full scan whose `WHERE` compares a column with `now()` and the like may be read
+            // through an index now that the statement's clock gives the bound its value. Its rows
+            // are read here, as the scan built for them lives only in this call.
+            let child: Box<dyn RowSource + 'a> =
+                match super::stable_bounds::narrowed_input(input, &predicate, engine, txn)? {
+                    Some(narrowed) => {
+                        Box::new(Materialized(narrowed.rows(engine, txn)?.into_iter()))
+                    },
+                    None => stream_op(input, engine, txn)?,
+                };
             Ok(counted(
                 op,
                 Box::new(FilterSource {
-                    child: stream_op(input, engine, txn)?,
+                    child,
                     predicate,
                     correlated,
                     engine,

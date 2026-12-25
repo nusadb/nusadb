@@ -1023,6 +1023,58 @@ pub(super) fn try_index_scan(
         return Some(scan);
     }
     best.map(|(_, _, _, scan)| scan)
+        .or_else(|| whole_partial_index_scan(table, indexes, &conjuncts, stats))
+}
+
+/// A read of a whole partial index whose predicate the `WHERE` implies, when nothing bounds a key
+/// of any index: the index holds every row the predicate accepts, NULL keys included, so every row
+/// the `WHERE` may keep is among them (`WHERE status = 'pending'` over an index `ON jobs (due_at)
+/// WHERE status = 'pending'`). With `stats` it is taken only when the predicate keeps few enough
+/// rows that reading them through the index beats the full scan, and of several such indexes the
+/// one keeping the fewest; without statistics the first one is taken, as a bound is assumed
+/// selective then. Only an index keyed on columns is read this way.
+fn whole_partial_index_scan(
+    table: &TableSchema,
+    indexes: &[IndexMeta],
+    conjuncts: &[&TypedExpr],
+    stats: Option<&crate::executor::cost::ScanStats>,
+) -> Option<PhysicalOperator> {
+    let mut best: Option<(f64, &IndexMeta)> = None;
+    for meta in indexes {
+        let Some(predicate) = &meta.predicate else {
+            continue;
+        };
+        if meta.columns.is_empty() || !super::implication::implies(conjuncts, predicate) {
+            continue;
+        }
+        let selectivity = match stats {
+            Some(ctx) => {
+                let selectivity: f64 = predicate
+                    .iter()
+                    .map(|part| crate::executor::cost::selectivity(part, ctx))
+                    .product();
+                if !crate::executor::cost::prefers_index_scan(ctx.row_count(), selectivity) {
+                    continue;
+                }
+                selectivity
+            },
+            None => 1.0,
+        };
+        if best.is_none_or(|(taken, _)| selectivity < taken) {
+            best = Some((selectivity, meta));
+        }
+    }
+    let (_, meta) = best?;
+    Some(PhysicalOperator::IndexScan {
+        table: table.clone(),
+        index: meta.name.clone(),
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+        key_columns: meta.columns.len(),
+        unique_point: false,
+        direction: nusadb_core::engine::ScanDirection::Forward,
+        limit: None,
+    })
 }
 
 /// With only inner and cross joins, a column the `WHERE` fixes to a constant fixes every column an
@@ -1209,8 +1261,8 @@ fn best_points_scan(
     best.map(|(columns, selectivity, _, scan)| (columns, selectivity, scan))
 }
 
-/// The distinct values a conjunct lists for column `col` (`col IN (a, b)` or `col = a OR col = b`,
-/// either side of each `=`), coerced to the column's type `ty`, in the order written, with the conjunct. A
+/// The distinct values a conjunct lists for column `col` (`col IN (a, b)`, `col = ANY (ARRAY[a, b])`
+/// or `col = a OR col = b`, either side of each `=`), coerced to the column's type `ty`, in the order written, with the conjunct. A
 /// `NULL` in the list matches nothing and is left out. `None` when no conjunct lists the column,
 /// or a value cannot be used as an index key.
 fn listed_values<'a>(
@@ -1237,6 +1289,25 @@ fn listed_values<'a>(
                 op: ast::BinaryOp::Or,
                 ..
             } => or_equalities(conjunct, &part, &mut literals),
+            TypedExprKind::QuantifiedArray {
+                expr,
+                op: ast::BinaryOp::Eq,
+                all: false,
+                array,
+            } if part.is(expr) => match &array.kind {
+                TypedExprKind::ArrayLiteral(items) => items.iter().all(|item| match &item.kind {
+                    TypedExprKind::Literal(value) => {
+                        literals.push(value);
+                        true
+                    },
+                    _ => false,
+                }),
+                TypedExprKind::Literal(ast::Value::Array(items)) => {
+                    literals.extend(items);
+                    true
+                },
+                _ => false,
+            },
             _ => false,
         };
         if !listed || literals.is_empty() {
@@ -1645,7 +1716,98 @@ fn try_ordered_index_scan(
     // `WITH TIES`/`DISTINCT`/set-returning projection) bounds the rows — exactly the gate we need.
     let cap = usize::try_from(top_n_cap?).ok()?;
     capped_ordered_index_scan(op, order_by, indexes, cap)
+        .or_else(|| prefix_fixed_capped_scan(op, order_by, indexes, cap))
         .or_else(|| try_partial_ordered_scan(op, order_by, indexes))
+}
+
+/// The capped ordered read of a multi-column index whose leading columns the `WHERE` fixes to one
+/// value each, and whose next columns are the `ORDER BY` keys: `WHERE tenant = 1 ORDER BY id LIMIT
+/// 10` over an index on `(tenant, id)`. The rows of one prefix lie in the index in key order, so the
+/// read stops after `cap` of them instead of reading the whole prefix and sorting it. The `WHERE`
+/// must be exactly those equalities, each a literal of its column's own type, so the index range
+/// keeps every row the retained `Filter` keeps; the ordering columns must be `NOT NULL`, as for any
+/// sort served by an index.
+fn prefix_fixed_capped_scan(
+    op: &PhysicalOperator,
+    order_by: &[OrderByKey],
+    indexes: &[IndexMeta],
+    cap: usize,
+) -> Option<PhysicalOperator> {
+    let PhysicalOperator::Filter { input, predicate } = op else {
+        return None;
+    };
+    let (PhysicalOperator::SeqScan { table, .. } | PhysicalOperator::IndexScan { table, .. }) =
+        input.as_ref()
+    else {
+        return None;
+    };
+    let (direction, order_cols) = ordered_scan_keys(table, order_by)?;
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(predicate, &mut conjuncts);
+    let mut fixed: Vec<usize> = Vec::with_capacity(conjuncts.len());
+    for conjunct in &conjuncts {
+        let TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::Eq,
+            right,
+        } = &conjunct.kind
+        else {
+            return None;
+        };
+        let (column, value) = match (&left.kind, &right.kind) {
+            (TypedExprKind::Column(c), TypedExprKind::Literal(v))
+            | (TypedExprKind::Literal(v), TypedExprKind::Column(c)) => (*c, v),
+            _ => return None,
+        };
+        if left.ty != right.ty
+            || !is_index_safe_value(value)
+            || matches!(value, ast::Value::Null)
+            || fixed.contains(&column)
+            || order_cols.contains(&column)
+        {
+            return None;
+        }
+        fixed.push(column);
+    }
+    let k = fixed.len();
+    let meta = indexes.iter().find(|meta| {
+        meta.predicate.is_none()
+            && k > 0
+            && meta
+                .columns
+                .get(..k)
+                .is_some_and(|lead| lead.iter().all(|c| fixed.contains(c)))
+            && meta.columns.get(k..k + order_cols.len()) == Some(&order_cols[..])
+    })?;
+    let PhysicalOperator::IndexScan {
+        table,
+        index,
+        lo,
+        hi,
+        key_columns,
+        unique_point,
+        ..
+    } = try_index_scan(table, std::slice::from_ref(meta), predicate, None)?
+    else {
+        return None;
+    };
+    // The range must be exactly the fixed prefix: every key starting with those values.
+    if !matches!((&lo, &hi), (Bound::Included(l), Bound::Included(h)) if l == h && l.len() == k) {
+        return None;
+    }
+    Some(PhysicalOperator::Filter {
+        input: Box::new(PhysicalOperator::IndexScan {
+            table,
+            index,
+            lo,
+            hi,
+            key_columns,
+            unique_point,
+            direction,
+            limit: Some(cap),
+        }),
+        predicate: predicate.clone(),
+    })
 }
 
 /// The capped ordered scans of [`try_ordered_index_scan`]: those whose rows the retained `Filter`
@@ -1765,7 +1927,16 @@ fn predicate_only_capped_scan(
     let PhysicalOperator::Filter { input, predicate } = op else {
         return None;
     };
-    let PhysicalOperator::SeqScan { table, .. } = input.as_ref() else {
+    // A full scan, or the read of a whole partial index chosen for the same `WHERE`.
+    let (PhysicalOperator::SeqScan { table, .. }
+    | PhysicalOperator::IndexScan {
+        table,
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+        limit: None,
+        ..
+    }) = input.as_ref()
+    else {
         return None;
     };
     let (direction, order_col) = ordered_scan_direction(table, order_by)?;

@@ -1502,18 +1502,36 @@ but never used to answer a query, because the session's `TimeZone` setting chang
 (`CAST(ts AS DATE)`, `extract(hour FROM ts)`), so the key stored when a row was written need not be
 the value a later query computes. Index such a value through a stored generated column instead.
 
-A list of values for an indexed column, `col IN (a, b, c)` or `col = a OR col = b`, is looked up
-through the index one value at a time, after equalities on the columns before it in a composite
-index as well (`a = 1 AND b IN (2, 3)` on an index over `(a, b)` reads two keys; `a IN (1, 2) AND
-b IN (3, 4)` reads four). `EXPLAIN` shows the scan with the number of keys (`IndexScan: orders using
-orders_customer (3 keys)`). Values bound as parameters of a prepared statement count as constants.
-At most 256 keys are looked up this way. A longer list, an `OR` over different columns, `NOT IN`
-and an `IN` list that holds a column are read with a range or a full scan.
+A list of values for an indexed column, `col IN (a, b, c)`, `col = ANY (ARRAY[a, b])` or
+`col = a OR col = b`, is looked up through the index one value at a time, after equalities on the
+columns before it in a composite index as well (`a = 1 AND b IN (2, 3)` on an index over `(a, b)`
+reads two keys; `a IN (1, 2) AND b IN (3, 4)` reads four). `EXPLAIN` shows the scan with the number
+of keys (`IndexScan: orders using orders_customer (3 keys)`). Values bound as parameters of a
+prepared statement count as constants. At most 256 keys are looked up this way. A longer list, an
+`OR` over different columns, `NOT IN` and an `IN` list that holds a column are read with a range or
+a full scan.
 
 In a query whose joins are all inner or cross joins, a column the `WHERE` fixes to a constant also
 fixes every column a join condition or another equality makes equal to it, when the two columns
 have the same type: in `SELECT ... FROM orders o JOIN customers c ON c.id = o.customer WHERE c.id =
 5`, `orders` is read through `orders_customer` for `o.customer = 5` before the join.
+
+A query whose `WHERE` fixes the leading columns of a composite index to one constant each, and
+orders by the columns that follow them with a `LIMIT`, reads that part of the index in order and
+stops once the `LIMIT` is filled, in either direction: `WHERE tenant = 1 ORDER BY id DESC LIMIT 10`
+over an index on `(tenant, id)` reads 10 rows, with no sort. The `WHERE` must hold nothing but
+those equalities, each constant of its column's own type, and the ordering columns must be
+`NOT NULL`; otherwise the rows are read and sorted.
+
+A comparison of an indexed column with an expression that reads no column and calls stable
+functions such as `now()` or `current_date` (`due_at < now() - interval '6 days'`,
+`d = current_date`, `due_at BETWEEN now() AND now() + interval '1 hour'`) is weighed for an
+index when the statement runs, with the value the expression has in that statement, just as the
+same bound written as a constant is. `EXPLAIN` shows the index the statement reads through at that
+moment. This applies to the scan of a single table under its `WHERE`, through indexes on plain
+columns that hold every row; partial and expression indexes are not used for such a bound. A
+`WHERE` that calls a volatile function, such as `clock_timestamp()` or `random()`, keeps the full
+scan.
 
 #### Partial indexes
 
@@ -1556,7 +1574,12 @@ for the reason given above for key expressions.
 
 The index must also serve the query as any index does: the `WHERE` bounds its leading key column
 (or key expression of an expression index), or the query orders by its leading key columns with a
-`LIMIT`. In the ordered case the order must be ascending: the index is read in order under the
+`LIMIT`. When the `WHERE` bounds no key of any index, a partial index keyed on columns whose
+predicate it implies is read whole, since it holds exactly the rows the predicate accepts:
+`WHERE status = 'pending'` alone can read all of `jobs_due`. With statistics this is done only
+when the predicate keeps few enough rows that the index read beats the full scan, and of several
+such indexes the one keeping the fewest rows is read. In the ordered case the order must be
+ascending: the index is read in order under the
 `WHERE`, with no sort, and the read stops once the `LIMIT` is filled, which is what a queue polled
 with `WHERE status = 'pending' AND due_at <= now() ORDER BY due_at LIMIT n` needs. In a
 `SERIALIZABLE` transaction an index read records every entry of its range, so there it reads all

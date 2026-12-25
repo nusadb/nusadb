@@ -49,6 +49,10 @@ async fn a_list_of_values_is_looked_up_through_the_index() {
     for (filter, scan) in [
         ("k IN (5, 7)", "IndexScan: items using items_k (2 keys)"),
         (
+            "k = ANY (ARRAY[5, 7])",
+            "IndexScan: items using items_k (2 keys)",
+        ),
+        (
             "k = 5 OR k = 7 OR 9 = k",
             "IndexScan: items using items_k (3 keys)",
         ),
@@ -80,7 +84,12 @@ async fn a_list_of_values_is_looked_up_through_the_index() {
         );
     }
     // Not a list of one column's values: read in full.
-    for filter in ["k NOT IN (5, 7)", "k = 5 OR v = 1", "k IN (5, v)"] {
+    for filter in [
+        "k NOT IN (5, 7)",
+        "k = 5 OR v = 1",
+        "k IN (5, v)",
+        "k <> ALL (ARRAY[5, 7])",
+    ] {
         let lines = plan(root, &format!("SELECT * FROM items WHERE {filter}")).await;
         assert!(
             lines.iter().all(|l| !l.contains("keys)")),
@@ -98,6 +107,8 @@ async fn the_lookups_return_what_a_full_read_returns() {
         "k IN (5, 7)",
         "k IN (7, 5, 7, NULL)",
         "k = 5 OR k = 7 OR 9 = k",
+        "k = ANY (ARRAY[5, 7, NULL])",
+        "id = ANY (ARRAY[1, 2, 2])",
         "k IN (5, 6) AND v IN (1, 2, 3)",
         "k = 5 AND v IN (0, 5)",
         "(k = 5 OR k = 6) AND v = 5 AND id > 100",

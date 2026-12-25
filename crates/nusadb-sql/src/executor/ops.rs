@@ -2297,9 +2297,17 @@ fn execute_op_inner(
             // correlated and is resolved per row against the bound outer row.
             let predicate = resolved_expr(predicate, engine, txn)?;
             let correlated = contains_subquery(&predicate);
+            // A full scan whose `WHERE` compares a column with `now()` and the like may be read
+            // through an index now that the statement's clock gives the bound its value.
             // Pull the input through the streaming cursor, so only the rows that pass are held:
             // a selective WHERE over a large table no longer materializes the whole table first.
-            let mut rows = super::stream::stream_op(input, engine, txn)?;
+            let mut rows: Box<dyn super::stream::RowSource + '_> =
+                match super::stable_bounds::narrowed_input(input, &predicate, engine, txn)? {
+                    Some(narrowed) => Box::new(super::stream::Materialized(
+                        narrowed.rows(engine, txn)?.into_iter(),
+                    )),
+                    None => super::stream::stream_op(input, engine, txn)?,
+                };
             let mut out = Vec::new();
             while let Some(row) = rows.try_next()? {
                 let verdict = if correlated {

@@ -212,6 +212,7 @@ mod info_access;
 mod info_columns;
 mod info_privileges;
 mod info_rules;
+mod stable_bounds;
 mod stream;
 mod system_catalogs;
 use agg::*;
@@ -4730,6 +4731,12 @@ fn format_op_step(
         PhysicalOperator::Filter { input, predicate } => {
             lines.push(format!("{indent}Filter"));
             lines.extend(subplan_lines([predicate], depth + 1, engine, txn));
+            // The index a bound computed when the statement runs (`now()`) reads through, as the
+            // scan below will: computed now, with this statement's clock.
+            let narrowed = stable_bounds::narrowed_input(input, predicate, engine, txn)
+                .ok()
+                .flatten();
+            let input = narrowed.as_ref().map_or(&**input, |n| &n.scan);
             lines.extend(format_op(input, depth + 1, ctx, actuals, engine, txn));
         },
         PhysicalOperator::Sample { input, percent, .. } => {

@@ -3018,10 +3018,10 @@ fn srf_projection_func(projection: &[Projection]) -> Option<ast::SetReturningFun
 /// resolve is skipped (it cannot be matched safely). Returns empty for a CTE / no-`FROM` base.
 ///
 /// A partial index carries its resolved predicate. `referenced`, when given, lists the columns the
-/// query's `WHERE` and `ORDER BY` read: a partial column index whose leading column is not among
-/// them could serve neither a bound nor an order, so its predicate is not even resolved, and one
-/// whose predicate reads a column not among them cannot have it implied, so it is left out too
-/// (that keeps a point query on a table with many partial indexes cheap to plan).
+/// query's `WHERE` and `ORDER BY` read: a partial index whose predicate reads a column not among
+/// them cannot have it implied, so it is left out (that keeps a point query on a table with many
+/// partial indexes cheap to plan). One whose leading column is not among them is kept, as a `WHERE`
+/// that implies its predicate may read it whole.
 fn resolve_table_indexes(
     table: Option<&TableSchema>,
     catalog: &dyn Catalog,
@@ -3034,16 +3034,6 @@ fn resolve_table_indexes(
     let mut out = Vec::with_capacity(infos.len());
     let mut predicates = None;
     for info in infos {
-        // A partial index whose leading column the query never reads cannot be chosen.
-        if info.predicate.is_some()
-            && info.key_exprs.is_empty()
-            && let (Some(referenced), Some(lead)) = (referenced, info.columns.first())
-            && !referenced
-                .iter()
-                .any(|&ord| schema.columns.get(ord).is_some_and(|c| &c.name == lead))
-        {
-            continue;
-        }
         let predicate = match &info.predicate {
             Some(sql) => match predicates
                 .get_or_insert_with(|| crate::executor::partial_index_predicates(schema))

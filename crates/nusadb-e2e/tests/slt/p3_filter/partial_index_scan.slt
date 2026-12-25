@@ -603,7 +603,8 @@ SELECT id FROM cq_plain WHERE status = 'pending' AND due <= abs(-150) ORDER BY d
 280
 260
 
-# descending over a nullable column keeps the sort
+# descending over a nullable column keeps the sort (over a read of the whole partial index,
+# which holds every row the WHERE keeps)
 
 query T
 EXPLAIN SELECT id FROM cq WHERE status = 'pending' AND due IS NOT NULL ORDER BY due DESC LIMIT 4
@@ -612,7 +613,7 @@ Limit 4
   Project (1 column(s))
     Sort (1 key(s)) top-4
       Filter
-        SeqScan: cq (project 3/4 cols)
+        IndexScan: cq using cq_due_pending
 
 query I
 SELECT id FROM cq WHERE status = 'pending' AND due IS NOT NULL ORDER BY due DESC LIMIT 4
@@ -630,7 +631,8 @@ SELECT id FROM cq_plain WHERE status = 'pending' AND due IS NOT NULL ORDER BY du
 40
 50
 
-# a nullable ordering column the WHERE does not prove non-NULL keeps the sort (NULL sorts last)
+# a nullable ordering column the WHERE does not prove non-NULL keeps the sort (NULL sorts last),
+# over a read of the whole partial index
 
 query T
 EXPLAIN SELECT id FROM cq WHERE status = 'pending' ORDER BY due LIMIT 30
@@ -639,7 +641,7 @@ Limit 30
   Project (1 column(s))
     Sort (1 key(s)) top-30
       Filter
-        SeqScan: cq (project 3/4 cols)
+        IndexScan: cq using cq_due_pending
 
 query I
 SELECT id FROM cq WHERE status = 'pending' ORDER BY due LIMIT 30
@@ -849,7 +851,7 @@ Limit 3
   Project (1 column(s))
     Sort (1 key(s)) top-3
       Filter
-        SeqScan: cqn
+        IndexScan: cqn using cqn_due_pending
 
 query I
 SELECT id FROM cqn WHERE status = 'pending' AND due <= abs(-150) ORDER BY due DESC LIMIT 3
@@ -874,7 +876,7 @@ Limit 3
   Project (1 column(s))
     Sort (1 key(s)) top-3
       Filter
-        SeqScan: cqn
+        IndexScan: cqn using cqn_due_pending
 
 query I
 SELECT id FROM cqn WHERE status = 'pending' AND id > 5 ORDER BY due DESC LIMIT 3
@@ -1430,4 +1432,4 @@ Limit 3
   Project (1 column(s))
     Sort (1 key(s)) top-3
       Filter
-        SeqScan: cqs
+        IndexScan: cqs using cqs_due
