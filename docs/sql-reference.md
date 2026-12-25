@@ -1668,7 +1668,8 @@ ON CONFLICT (account) WHERE state = 'active' DO UPDATE SET state = 'replaced';
   `ON CONFLICT (cols) WHERE pred`, when each `AND`-ed condition of the index's predicate also appears
   in `pred`. This works wherever the `INSERT` appears, including `PREPARE ... AS` and a
   data-modifying `WITH`. A bare `ON CONFLICT DO NOTHING` skips a row that would collide on any
-  unique index.
+  unique index, one keyed by an expression such as `lower(name)` included; a conflict target names
+  columns only, so it never infers an index keyed by an expression.
   `ON CONFLICT ON CONSTRAINT` names a constraint, not an index.
 - The setting is kept across restarts and dropped with `DROP INDEX`. `information_schema.statistics`
   lists the index with `non_unique = 0`; the setting itself is not shown there, as for a constraint.

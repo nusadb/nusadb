@@ -6681,10 +6681,17 @@ fn on_conflict_never_reports_a_duplicate_of_its_own_arbiter_key() {
         "CREATE TABLE p (k TEXT PRIMARY KEY, n INT NOT NULL)",
         "CREATE TABLE q (id INT PRIMARY KEY, k TEXT UNIQUE, n INT NOT NULL)",
         "CREATE TABLE c (k TEXT PRIMARY KEY REFERENCES p (k), n INT NOT NULL)",
+        // Arbiters that are unique indexes: over a column, over an expression, partial.
+        "CREATE TABLE ui (id INT PRIMARY KEY, k TEXT, n INT NOT NULL)",
+        "CREATE UNIQUE INDEX ui_k ON ui (k)",
+        "CREATE TABLE ue (id INT PRIMARY KEY, k TEXT, n INT NOT NULL)",
+        "CREATE UNIQUE INDEX ue_k ON ue (lower(k))",
+        "CREATE TABLE up (id INT PRIMARY KEY, k TEXT, n INT NOT NULL, live BOOL NOT NULL)",
+        "CREATE UNIQUE INDEX up_k ON up (k) WHERE live",
     ];
     // (table, the statement's insert, the concurrent insert, isolation, expected SQLSTATE or
     // None for success)
-    let cases: &[(&str, &str, &str, &str, Option<&str>)] = &[
+    let mut cases: Vec<(&str, &str, &str, &str, Option<&str>)> = vec![
         (
             "p",
             "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT (k) DO NOTHING",
@@ -6756,6 +6763,38 @@ fn on_conflict_never_reports_a_duplicate_of_its_own_arbiter_key() {
             Some("40001"),
         ),
     ];
+    // Each index arbiter answers as a key constraint does: under READ COMMITTED DO NOTHING skips
+    // the row and DO UPDATE fails with 40001; under one snapshot both fail with 40001.
+    let index_arbiters: &[(&str, &str, &str, &str)] = &[
+        (
+            "ui",
+            "INSERT INTO ui VALUES ({i}, '{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO ui VALUES ({i}, '{k}', 1) ON CONFLICT (k) DO UPDATE SET n = ui.n + 1",
+            "INSERT INTO ui VALUES ({j}, '{k}', 7)",
+        ),
+        (
+            "ue",
+            "INSERT INTO ue VALUES ({i}, '{k}', 1) ON CONFLICT DO NOTHING",
+            "",
+            "INSERT INTO ue VALUES ({j}, '{k}', 7)",
+        ),
+        (
+            "up",
+            "INSERT INTO up VALUES ({i}, '{k}', 1, true) ON CONFLICT (k) WHERE live DO NOTHING",
+            "INSERT INTO up VALUES ({i}, '{k}', 1, true) ON CONFLICT (k) WHERE live \
+             DO UPDATE SET n = up.n + 1",
+            "INSERT INTO up VALUES ({j}, '{k}', 7, true)",
+        ),
+    ];
+    for &(table, nothing, update, other) in index_arbiters {
+        for isolation in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+            let refused = (isolation != "READ COMMITTED").then_some("40001");
+            cases.push((table, nothing, other, isolation, refused));
+            if !update.is_empty() {
+                cases.push((table, update, other, isolation, Some("40001")));
+            }
+        }
+    }
 
     let engine = BtreeEngine::new();
     let mut setup = super::Session::new(&engine);

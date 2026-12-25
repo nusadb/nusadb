@@ -3726,7 +3726,7 @@ thread_local! {
 
 /// The test hook [`AFTER_CONFLICT_SNAPSHOT`], taken and run once.
 #[cfg(test)]
-fn after_conflict_snapshot() {
+pub(super) fn after_conflict_snapshot() {
     if let Some(hook) = AFTER_CONFLICT_SNAPSHOT.with(|h| h.borrow_mut().take()) {
         hook();
     }
@@ -3734,7 +3734,7 @@ fn after_conflict_snapshot() {
 
 /// Without tests there is no hook.
 #[cfg(not(test))]
-const fn after_conflict_snapshot() {}
+pub(super) const fn after_conflict_snapshot() {}
 
 /// The `PRIMARY KEY`/`UNIQUE` constraints of `table` that can arbitrate an `ON CONFLICT`: every
 /// one that is not deferrable.
@@ -3758,7 +3758,7 @@ fn arbiter_constraints(
 
 /// Whether `txn` reads one snapshot for its whole life (`REPEATABLE READ`, `SERIALIZABLE`): such a
 /// transaction cannot act on a row committed after that snapshot.
-fn reads_one_snapshot(engine: &dyn StorageEngine, txn: TxnId) -> bool {
+pub(super) fn reads_one_snapshot(engine: &dyn StorageEngine, txn: TxnId) -> bool {
     matches!(
         engine.txn_isolation(txn),
         Some(
@@ -3845,8 +3845,7 @@ fn keys_committed_since(
 /// when another transaction committed one of those keys after the snapshot was taken, the insert
 /// would fail with a duplicate key on the statement's own arbiter, and the row to update is one the
 /// statement cannot see. That is a serialization failure (`40001`), retried like any other, at
-/// every isolation level. An arbiter that is a unique index rather than a constraint is checked by
-/// the index's own write path.
+/// every isolation level, whether the arbiter is a key constraint or a unique index.
 fn refuse_arbiter_keys_committed_since(
     table: &TableSchema,
     arbiter: &super::unique_index::ArbiterKey,
@@ -3854,8 +3853,13 @@ fn refuse_arbiter_keys_committed_since(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    if inserts.is_empty() || arbiter.predicate.is_some() {
+    if inserts.is_empty() {
         return Ok(());
+    }
+    if let Some((id, _)) = arbiter.index {
+        return super::unique_index::refuse_keys_committed_since(
+            table, id, arbiter, inserts, engine, txn,
+        );
     }
     let mut wanted = arbiter.ordinals.clone();
     wanted.sort_unstable();

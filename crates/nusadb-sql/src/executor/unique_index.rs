@@ -121,14 +121,20 @@ pub(super) fn duplicate(name: &str) -> Error {
         .into()
 }
 
-/// One unique index usable as an `ON CONFLICT` arbiter: plain key columns, optionally partial.
+/// One key usable as an `ON CONFLICT` arbiter: a key constraint, or a unique index over plain
+/// columns or expressions, optionally partial.
 pub(super) struct ArbiterKey {
-    /// The key column ordinals, in index order.
+    /// The key column ordinals, in index order. Empty for an index keyed by expressions.
     pub(super) ordinals: Vec<usize>,
+    /// The key expressions of an index keyed by expressions, in index order; empty otherwise.
+    pub(super) exprs: Vec<TypedExpr>,
     /// Whether two `NULL` keys collide.
     pub(super) nulls_not_distinct: bool,
     /// The partial-index predicate; a row it does not accept holds no key.
     pub(super) predicate: Option<TypedExpr>,
+    /// The unique index the key is, with whether it needs the legacy probe; `None` for a key
+    /// constraint.
+    pub(super) index: Option<(nusadb_core::IndexId, bool)>,
 }
 
 impl ArbiterKey {
@@ -137,8 +143,10 @@ impl ArbiterKey {
     pub(super) const fn constraint(ordinals: Vec<usize>, nulls_not_distinct: bool) -> Self {
         Self {
             ordinals,
+            exprs: Vec::new(),
             nulls_not_distinct,
             predicate: None,
+            index: None,
         }
     }
 
@@ -149,15 +157,27 @@ impl ArbiterKey {
         {
             return Ok(None);
         }
-        Ok(dml::unique_key(
-            row,
-            &self.ordinals,
-            self.nulls_not_distinct,
-        ))
+        if self.exprs.is_empty() {
+            return Ok(dml::unique_key(
+                row,
+                &self.ordinals,
+                self.nulls_not_distinct,
+            ));
+        }
+        let key = self
+            .exprs
+            .iter()
+            .map(|e| eval::eval(e, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !self.nulls_not_distinct && key.iter().any(|v| matches!(v, ast::Value::Null)) {
+            return Ok(None);
+        }
+        Ok(Some(key))
     }
 }
 
-/// `table`'s unique indexes over plain columns that back no constraint, with their definitions.
+/// `table`'s unique indexes that back no constraint, over plain columns or expressions, with their
+/// definitions.
 fn user_unique_indexes(
     table: &TableSchema,
     engine: &dyn StorageEngine,
@@ -166,7 +186,7 @@ fn user_unique_indexes(
     let defs: Vec<_> = engine
         .list_indexes_as_of(txn, table.id)?
         .into_iter()
-        .filter(|d| d.unique && d.key_exprs.is_empty())
+        .filter(|d| d.unique)
         .collect();
     if defs.is_empty() {
         return Ok(Vec::new());
@@ -191,13 +211,31 @@ fn user_unique_indexes(
             },
             None => None,
         };
-        let Ok(ordinals) = dml::constraint_ordinals(table, &def.columns) else {
-            continue;
+        // An index keyed by expressions holds every key part as an expression, plain columns too.
+        let (ordinals, exprs) = if def.key_exprs.is_empty() {
+            let Ok(ordinals) = dml::constraint_ordinals(table, &def.columns) else {
+                continue;
+            };
+            (ordinals, Vec::new())
+        } else {
+            let exprs: Result<Vec<_>, _> = def
+                .key_exprs
+                .iter()
+                .map(|sql| crate::analyzer::analyze_index_key_expr(sql, table, &dml::EmptyCatalog))
+                .collect();
+            // An index whose key no longer analyzes is not maintained either.
+            let Ok(exprs) = exprs else {
+                continue;
+            };
+            (Vec::new(), exprs)
         };
+        let legacy = super::char_canon::needs_legacy_probe(engine, txn, id, &def, table)?;
         let key = ArbiterKey {
             ordinals,
+            exprs,
             nulls_not_distinct,
             predicate,
+            index: Some((id, legacy)),
         };
         out.push((def, id, key));
     }
@@ -223,6 +261,10 @@ pub(super) fn infer_arbiter(
     // A full index wins over a partial one, as it covers every row.
     let mut partial = None;
     for (def, _, key) in user_unique_indexes(table, engine, txn)? {
+        // A target names columns, never an index keyed by expressions.
+        if !key.exprs.is_empty() {
+            continue;
+        }
         let mut got = key.ordinals.clone();
         got.sort_unstable();
         if got != wanted {
@@ -247,6 +289,11 @@ pub(super) fn infer_arbiter(
 /// Each key is probed through its index, reading the latest committed rows plus this transaction's
 /// own, the state the write's own check sees; a key found free is locked as the write locks it and
 /// probed again.
+///
+/// A key held by a row the statement's snapshot does not show was committed after the snapshot was
+/// taken. Under `READ COMMITTED` the row is skipped, as one the snapshot showed would be; a
+/// transaction that reads one snapshot for its whole life cannot act on a row it does not see, and
+/// fails with `40001`, as it does for a key constraint.
 pub(super) fn keep_non_conflicting(
     table: &TableSchema,
     rows: Vec<Row>,
@@ -257,17 +304,24 @@ pub(super) fn keep_non_conflicting(
     if indexes.is_empty() || rows.is_empty() {
         return Ok(rows);
     }
+    dml::after_conflict_snapshot();
     let types = column_types(table);
-    let legacy: Vec<bool> = indexes
-        .iter()
-        .map(|(def, id, _)| super::char_canon::needs_legacy_probe(engine, txn, *id, def, table))
-        .collect::<Result<_, _>>()?;
+    let one_snapshot = dml::reads_one_snapshot(engine, txn);
+    // A key some row holds: under one snapshot, the snapshot must show such a row.
+    let skip_held = |index: &ArbiterKey, encoded: &[u8], key: &[ast::Value]| {
+        if one_snapshot && !seen_by_snapshot(table, index, encoded, key, &types, engine, txn)? {
+            return Err(Error::from(nusadb_core::Error::SerializationConflict {
+                txn,
+            }));
+        }
+        Ok(())
+    };
     // Per index, the encoded keys of the rows kept so far.
     let mut kept_keys: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); indexes.len()];
     let mut kept = Vec::with_capacity(rows.len());
     'rows: for row in rows {
         let mut keys = Vec::with_capacity(indexes.len());
-        for (((_, id, index), taken), &legacy) in indexes.iter().zip(&kept_keys).zip(&legacy) {
+        for ((_, id, index), taken) in indexes.iter().zip(&kept_keys) {
             let Some(key) = index.key(&row)? else {
                 keys.push(None);
                 continue;
@@ -277,13 +331,10 @@ pub(super) fn keep_non_conflicting(
                 continue 'rows;
             }
             let held = |engine: &dyn StorageEngine| -> Result<bool, Error> {
-                if legacy {
-                    held_by_a_row_legacy(table, *id, index, &key, &types, engine, txn)
-                } else {
-                    held_by_a_row(*id, index, &encoded, &key, &types, engine, txn)
-                }
+                held_by_any(table, *id, index, &encoded, &key, &types, engine, txn)
             };
             if held(engine)? {
+                skip_held(index, &encoded, &key)?;
                 continue 'rows;
             }
             // The key looks free: lock it as the insert will, then read again. A writer of the key
@@ -297,6 +348,7 @@ pub(super) fn keep_non_conflicting(
                 nusadb_core::engine::RowLockMode::Exclusive,
             )?;
             if held(engine)? {
+                skip_held(index, &encoded, &key)?;
                 continue 'rows;
             }
             keys.push(Some(encoded));
@@ -309,6 +361,106 @@ pub(super) fn keep_non_conflicting(
         kept.push(row);
     }
     Ok(kept)
+}
+
+/// An upsert's rows to insert, whose `arbiter` key (unique index `id`) its snapshot holds for no
+/// row: when another transaction committed one of those keys after the snapshot was taken, the
+/// insert would fail with a duplicate key on the statement's own arbiter, and the row to update is
+/// one the statement cannot see. That is a serialization failure (`40001`), as for a key constraint.
+///
+/// Every key is first locked as the insert locks it, so a writer of the key that has not finished
+/// makes this statement fail with `40001` (locks do not wait), and once the lock is held no other
+/// transaction can commit the key; the index is then read for the latest committed rows.
+pub(super) fn refuse_keys_committed_since(
+    table: &TableSchema,
+    id: nusadb_core::IndexId,
+    arbiter: &ArbiterKey,
+    inserts: &[Row],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let mut keys = Vec::with_capacity(inserts.len());
+    for row in inserts {
+        let Some(key) = arbiter.key(row)? else {
+            continue;
+        };
+        let encoded = index_key::encode_index_key(&key)?;
+        engine.lock_key(
+            txn,
+            table.id,
+            lock_hash(id, &encoded),
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
+        keys.push((key, encoded));
+    }
+    let types = column_types(table);
+    for (key, encoded) in &keys {
+        if held_by_any(table, id, arbiter, encoded, key, &types, engine, txn)? {
+            return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a live row holds `key` (encoded `encoded`) in unique index `id`, reading the latest
+/// committed rows plus this transaction's own: [`held_by_a_row`], or its legacy form for an index
+/// that needs it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the probe's inputs, each already at hand at both call sites"
+)]
+fn held_by_any(
+    table: &TableSchema,
+    id: nusadb_core::IndexId,
+    index: &ArbiterKey,
+    encoded: &[u8],
+    key: &[ast::Value],
+    types: &[ColumnType],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<bool, Error> {
+    if index.index.is_some_and(|(_, legacy)| legacy) {
+        held_by_a_row_legacy(table, id, index, key, types, engine, txn)
+    } else {
+        held_by_a_row(id, index, encoded, key, types, engine, txn)
+    }
+}
+
+/// Whether the statement's snapshot shows a row holding `key` (encoded `encoded`) under `index`.
+/// The index is read through the snapshot; an index that needs the legacy probe may hold the key
+/// under another spelling, so the table is read instead.
+fn seen_by_snapshot(
+    table: &TableSchema,
+    index: &ArbiterKey,
+    encoded: &[u8],
+    key: &[ast::Value],
+    types: &[ColumnType],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<bool, Error> {
+    let holds = |row: &Row| -> Result<bool, Error> {
+        Ok(index.key(row)?.is_some_and(|k| dml::unique_key_eq(&k, key)))
+    };
+    if let Some((id, false)) = index.index {
+        let mut scan = engine.index_scan(
+            txn,
+            id,
+            std::ops::Bound::Included(encoded.to_vec()),
+            std::ops::Bound::Included(encoded.to_vec()),
+        )?;
+        while let Some((_, tuple)) = scan.try_next()? {
+            if holds(&row::decode(&tuple, types)?)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    for row in scan_rows(table, engine, txn)? {
+        if holds(&row)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`held_by_a_row`] for an index an earlier release built over a `CHAR(n)` column, whose entries
@@ -327,6 +479,16 @@ fn held_by_a_row_legacy(
     let holds = |row: &Row| -> Result<bool, Error> {
         Ok(index.key(row)?.is_some_and(|k| dml::unique_key_eq(&k, key)))
     };
+    // An index keyed by expressions: its entries may follow an expression over the padded value,
+    // so the table's rows are matched instead.
+    if !index.exprs.is_empty() {
+        for row in scan_rows_committed(table, engine, txn)? {
+            if holds(&row)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let predicate_reads_char = index
         .predicate
         .as_ref()

@@ -228,7 +228,8 @@ insert, also when the parent table has a `BEFORE UPDATE` trigger; a key the trig
 as changed.
 
 `INSERT ... ON CONFLICT` never fails with a duplicate key (`23505`) on its own conflict target
-because another session inserted the same new key at the same moment. Until that session commits,
+because another session inserted the same new key at the same moment, whether the target is a key
+constraint or a unique index (over columns, over an expression, or partial). Until that session commits,
 the statement fails with `40001`, as for any other key another transaction is writing. Once it has
 committed, a `DO NOTHING` under `READ COMMITTED` skips the row; a `DO UPDATE`, and any `ON
 CONFLICT` in a `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot does not show the

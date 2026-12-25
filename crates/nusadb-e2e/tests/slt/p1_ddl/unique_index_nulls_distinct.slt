@@ -443,3 +443,35 @@ SELECT a, s FROM conflict ORDER BY a, s
 1 y
 2 x
 2 z
+
+# A unique index keyed by an expression is an arbiter of ON CONFLICT DO NOTHING too: the row whose
+# key it already holds is skipped, the others are inserted.
+statement ok
+CREATE TABLE ex (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE UNIQUE INDEX ex_name ON ex (lower(name))
+
+statement ok
+INSERT INTO ex VALUES (1, 'Ann')
+
+statement ok
+INSERT INTO ex VALUES (2, 'ANN'), (3, 'Bo'), (4, 'bo') ON CONFLICT DO NOTHING
+
+query IT
+SELECT id, name FROM ex ORDER BY id
+----
+1 Ann
+3 Bo
+
+statement error duplicate key violates unique index ex_name
+INSERT INTO ex VALUES (5, 'ann')
+
+# A NULL key collides with nothing under the default NULLS DISTINCT.
+statement ok
+INSERT INTO ex VALUES (6, NULL), (7, NULL) ON CONFLICT DO NOTHING
+
+query I
+SELECT count(*) FROM ex WHERE name IS NULL
+----
+2
