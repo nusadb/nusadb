@@ -4482,6 +4482,8 @@ and `RESET` are for the view's owner or a superuser. `CREATE OR REPLACE VIEW` ta
 its own `WITH` clause, so a replacement written without one reads as its owner. A view that another
 view reads is checked as that view's owner: the owner needs `SELECT` on the inner view, which then
 reads its body as its own owner, or as the session when the inner view has `security_invoker`.
+That holds however deep views nest: a view with `security_invoker` reads its body as the session
+also inside a view that reads as its owner. `current_user` in a policy is always the session's role.
 
 A view made by an earlier release keeps reading its body with the reader's privileges and policies,
 as with `security_invoker = true`, but reading it needs `SELECT` on the view as well. `ALTER VIEW v

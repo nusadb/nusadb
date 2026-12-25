@@ -233,6 +233,129 @@ async fn a_view_read_by_a_view_is_checked_as_that_views_owner() {
     assert_eq!(list(root, "SELECT count(*) FROM v3").await, "3");
 }
 
+/// Views that run as their owner and views that run as their reader, nested both ways and three
+/// deep, read with row-level security. A view that runs as its reader reads its body as the session
+/// wherever it appears, also inside a view that runs as its owner; the view itself is checked as
+/// whoever reads it there. `current_user` in a policy is always the session's role.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+async fn a_reader_rights_view_reads_as_the_session_inside_an_owner_rights_view() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    setup(root).await;
+    for sql in [
+        "CREATE ROLE al",
+        "CREATE ROLE bo",
+        "INSERT INTO r VALUES (4, 'bo'), (5, 'al')",
+        "GRANT SELECT ON r TO al",
+        // ri runs as its reader; rd2 (al) runs as its owner and reads ri.
+        "CREATE VIEW ri WITH (security_invoker = true) AS SELECT id, owner FROM r",
+        "GRANT SELECT ON ri TO al",
+        "CREATE VIEW rd2 AS SELECT id, owner FROM ri",
+        "ALTER VIEW rd2 OWNER TO al",
+        "GRANT SELECT ON rd2 TO bo",
+        "CREATE TABLE tally (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO tally VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)",
+        "GRANT SELECT, UPDATE ON tally TO bo",
+    ] {
+        ok(root, sql).await;
+    }
+    // Owner's rights over reader's rights: ri reads r as bo, who holds nothing on r, not as al.
+    refused_as(root, "bo", "SELECT id FROM rd2", "42501").await;
+    refused_as(
+        root,
+        "bo",
+        "UPDATE tally SET n = n + 1 WHERE id IN (SELECT id FROM rd2)",
+        "42501",
+    )
+    .await;
+    assert_eq!(as_role(root, "al", "SELECT id FROM rd2").await, "5");
+    ok(root, "GRANT SELECT ON r TO bo").await;
+    // Now bo reads r under his own policies.
+    assert_eq!(
+        as_role(root, "bo", "SELECT id || owner FROM rd2 ORDER BY id").await,
+        "4bo"
+    );
+    ok(root, "SET ROLE bo").await;
+    ok(
+        root,
+        "UPDATE tally SET n = n + 1 WHERE id IN (SELECT id FROM rd2)",
+    )
+    .await;
+    ok(root, "RESET ROLE").await;
+    // A statement prepared by one role is checked as the role that runs it.
+    ok(root, "SET ROLE al").await;
+    ok(root, "PREPARE p AS SELECT id FROM rd2 ORDER BY id").await;
+    assert_eq!(list(root, "EXECUTE p").await, "5");
+    ok(root, "SET ROLE bo").await;
+    assert_eq!(list(root, "EXECUTE p").await, "4");
+    ok(root, "RESET ROLE").await;
+    ok(root, "REVOKE SELECT ON r FROM bo").await;
+    ok(root, "SET ROLE bo").await;
+    refused(root, "EXECUTE p", "42501").await;
+    ok(root, "RESET ROLE").await;
+    ok(root, "GRANT SELECT ON r TO bo").await;
+
+    // Reader's rights over owner's rights: bo needs SELECT on rc, whose body reads r as vo,
+    // under vo's policies with `current_user` bo.
+    for sql in [
+        "CREATE VIEW rc AS SELECT id, owner FROM r",
+        "ALTER VIEW rc OWNER TO vo",
+        "CREATE VIEW ric WITH (security_invoker = true) AS SELECT id, owner FROM rc",
+        "GRANT SELECT ON ric TO bo",
+    ] {
+        ok(root, sql).await;
+    }
+    refused_as(root, "bo", "SELECT id FROM ric", "42501").await;
+    ok(root, "GRANT SELECT ON rc TO bo").await;
+    assert_eq!(
+        as_role(root, "bo", "SELECT id FROM ric ORDER BY id").await,
+        "1,2,4"
+    );
+
+    // Three deep: rt (al, owner's rights) over rm (reader's rights) over rc (vo, owner's rights).
+    // rm is checked as al, rm's body as bo, rc's body as vo.
+    for sql in [
+        "CREATE VIEW rm WITH (security_invoker = true) AS SELECT id, owner FROM rc",
+        "GRANT SELECT ON rm, rc TO al",
+        "CREATE VIEW rt AS SELECT id, owner FROM rm",
+        "ALTER VIEW rt OWNER TO al",
+        "GRANT SELECT ON rt TO bo",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(
+        as_role(root, "bo", "SELECT id FROM rt ORDER BY id").await,
+        "1,2,4"
+    );
+    assert_eq!(
+        as_role(root, "al", "SELECT id FROM rt ORDER BY id").await,
+        "1,2,5"
+    );
+    ok(root, "SET ROLE bo").await;
+    ok(
+        root,
+        "UPDATE tally SET n = n + 10 WHERE id IN (SELECT id FROM rt)",
+    )
+    .await;
+    ok(root, "PREPARE q AS SELECT id FROM rt ORDER BY id").await;
+    assert_eq!(list(root, "EXECUTE q").await, "1,2,4");
+    ok(root, "RESET ROLE").await;
+    ok(root, "REVOKE SELECT ON rc FROM bo").await;
+    refused_as(root, "bo", "SELECT id FROM rt", "42501").await;
+    ok(root, "SET ROLE bo").await;
+    refused(root, "EXECUTE q", "42501").await;
+    ok(root, "RESET ROLE").await;
+    ok(root, "GRANT SELECT ON rc TO bo").await;
+    assert_eq!(as_role(root, "bo", "SELECT count(*) FROM rt").await, "3");
+    ok(root, "REVOKE SELECT ON rm FROM al").await;
+    refused_as(root, "bo", "SELECT id FROM rt", "42501").await;
+    assert_eq!(
+        list(root, "SELECT id || ':' || n FROM tally ORDER BY id").await,
+        "1:10,2:10,3:0,4:11,5:0"
+    );
+}
+
 #[tokio::test]
 async fn a_write_through_a_view_writes_with_its_owners_rights() {
     let mut db = Db::new().await;
