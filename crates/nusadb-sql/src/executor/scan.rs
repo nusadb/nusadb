@@ -274,6 +274,8 @@ impl super::stream::RowSource for IndexScanSource {
         }
         while let Some((tid, tuple)) = self.scan.try_next()? {
             crate::cancel::check()?;
+            #[cfg(test)]
+            INDEX_ROWS_READ.with(|n| n.set(n.get() + 1));
             // Under a `FOR UPDATE` / `FOR SHARE` guard: hidden or replaced (see `scan_table`).
             let tuple = match super::lock_skip::resolve(self.table, tid) {
                 super::lock_skip::Seen::Hide => continue,
@@ -351,6 +353,8 @@ pub(super) fn index_scan_rows(
     };
     let mut out = Vec::new();
     while let Some((tid, tuple)) = scan.try_next()? {
+        #[cfg(test)]
+        INDEX_ROWS_READ.with(|n| n.set(n.get() + 1));
         // Under a `FOR UPDATE` / `FOR SHARE` guard: hidden or replaced (see `scan_table`).
         let tuple = match super::lock_skip::resolve(table.id, tid) {
             super::lock_skip::Seen::Hide => continue,
@@ -618,6 +622,13 @@ impl Ord for Kept {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.order(other)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows [`index_scan_rows`] and [`IndexScanSource`] read on this thread, for the tests that
+    /// bound how far an index read goes.
+    pub(super) static INDEX_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

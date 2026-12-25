@@ -414,13 +414,11 @@ pub(super) fn stream_op<'a>(
             let predicate = resolved_expr(predicate, engine, txn)?.into_owned();
             let correlated = contains_subquery(&predicate);
             // A full scan whose `WHERE` compares a column with `now()` and the like may be read
-            // through an index now that the statement's clock gives the bound its value. Its rows
-            // are read here, as the scan built for them lives only in this call.
+            // through an index now that the statement's clock gives the bound its value. The scan
+            // built for it is owned by the stream, which reads the index as rows are pulled.
             let child: Box<dyn RowSource + 'a> =
                 match super::stable_bounds::narrowed_input(input, &predicate, engine, txn)? {
-                    Some(narrowed) => {
-                        Box::new(Materialized(narrowed.rows(engine, txn)?.into_iter()))
-                    },
+                    Some(narrowed) => narrowed.into_source(engine, txn)?,
                     None => stream_op(input, engine, txn)?,
                 };
             Ok(counted(

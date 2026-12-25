@@ -2303,9 +2303,7 @@ fn execute_op_inner(
             // a selective WHERE over a large table no longer materializes the whole table first.
             let mut rows: Box<dyn super::stream::RowSource + '_> =
                 match super::stable_bounds::narrowed_input(input, &predicate, engine, txn)? {
-                    Some(narrowed) => Box::new(super::stream::Materialized(
-                        narrowed.rows(engine, txn)?.into_iter(),
-                    )),
+                    Some(narrowed) => narrowed.into_source(engine, txn)?,
                     None => super::stream::stream_op(input, engine, txn)?,
                 };
             let mut out = Vec::new();

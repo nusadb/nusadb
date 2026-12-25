@@ -6867,3 +6867,63 @@ fn on_conflict_never_reports_a_duplicate_of_its_own_arbiter_key() {
         assert_eq!(row, vec![Value::Int(1), Value::Int(7)], "{stmt}");
     }
 }
+
+// --- Index reads whose bounds are known only when the statement runs ---------------------
+
+/// A `WHERE` comparing an indexed column with `now()` is read through the index once the statement
+/// runs, and the read is a stream: a `LIMIT` or `EXISTS` above stops it after the rows it takes,
+/// instead of the whole range being read first.
+#[test]
+fn a_now_bound_index_read_stops_at_the_limit() {
+    use nusadb_btree::BtreeEngine;
+
+    use super::scan::INDEX_ROWS_READ;
+
+    /// Answers table lookups from the engine as a superuser, with no index (the planner keeps the
+    /// full scan; the executor narrows it).
+    struct Cat<'a>(&'a dyn StorageEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.0.lookup_table(name).map_err(Into::into)
+        }
+    }
+    let engine = BtreeEngine::new();
+    let mut session = super::Session::new(&engine);
+    let mut run = |sql: &str| {
+        let logical = analyze(parse(sql)?, &Cat(&engine))?;
+        session.execute(plan(logical))
+    };
+    for sql in [
+        "CREATE TABLE ev (id INT PRIMARY KEY, at TIMESTAMPTZ NOT NULL, kind INT NOT NULL)",
+        "INSERT INTO ev SELECT g, now() - g * interval '1 minute', g % 7 \
+         FROM generate_series(1, 20000) g",
+        "CREATE INDEX ev_at ON ev (at)",
+        "ANALYZE ev",
+    ] {
+        run(sql).unwrap();
+    }
+    // The bound keeps 2000 rows: the index is taken, and the reads stop long before its end.
+    let window = "at > now() - interval '2000 minutes'";
+    for (sql, want) in [
+        (format!("SELECT id FROM ev WHERE {window} LIMIT 3"), 3),
+        (
+            format!("SELECT id FROM ev WHERE {window} AND kind = 1 LIMIT 2"),
+            2,
+        ),
+        (format!("SELECT 1 FROM ev WHERE {window} LIMIT 1"), 1),
+    ] {
+        INDEX_ROWS_READ.with(|n| n.set(0));
+        let (_, rows) = rows_of(run(&sql).unwrap());
+        let read = INDEX_ROWS_READ.with(std::cell::Cell::get);
+        assert_eq!(rows.len(), want, "{sql}");
+        assert!(read > 0, "{sql}: the index was not read");
+        assert!(read <= 50, "{sql}: {read} index rows read");
+    }
+    // Without a limit every row in the bound is read, and only those.
+    INDEX_ROWS_READ.with(|n| n.set(0));
+    let (_, rows) = rows_of(run(&format!("SELECT count(*) FROM ev WHERE {window}")).unwrap());
+    assert_eq!(rows, vec![vec![Value::Int(1999)]]);
+    let read = INDEX_ROWS_READ.with(std::cell::Cell::get);
+    assert!((1999..=2001).contains(&read), "{read} index rows read");
+}

@@ -18,6 +18,7 @@ use crate::error::Error;
 use crate::planner::{IndexMeta, PhysicalOperator, TypedExpr, TypedExprKind};
 
 use super::row::Row;
+use super::stream::RowSource;
 
 /// A full scan read through an index instead: the index scan, and the columns of each row the
 /// full scan kept (empty for whole rows).
@@ -33,6 +34,63 @@ impl Narrowed {
     /// row (empty for whole rows).
     pub(super) const fn new(scan: PhysicalOperator, keep: Vec<usize>) -> Self {
         Self { scan, keep }
+    }
+
+    /// The rows of the index scan as they are read, cut down to the columns the replaced scan
+    /// kept: a reader that stops early, under a `LIMIT`, reads no further through the index.
+    ///
+    /// # Errors
+    /// Storage errors opening the scan.
+    pub(super) fn into_source<'a>(
+        self,
+        engine: &'a dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Box<dyn RowSource + 'a>, Error> {
+        let Self { scan, keep } = self;
+        let rows: Box<dyn RowSource + 'a> = match scan {
+            PhysicalOperator::IndexScan {
+                table,
+                index,
+                lo,
+                hi,
+                key_columns,
+                direction,
+                limit,
+                ..
+            } => Box::new(super::scan::index_scan_source(
+                &table,
+                &index,
+                &lo,
+                &hi,
+                key_columns,
+                direction,
+                limit,
+                engine,
+                txn,
+            )?),
+            PhysicalOperator::IndexPoints {
+                table,
+                index,
+                points,
+                key_columns,
+                ..
+            } => Box::new(PointsSource {
+                table,
+                index,
+                points: points.into_iter(),
+                key_columns,
+                current: None,
+                engine,
+                txn,
+            }),
+            other => Box::new(super::stream::Materialized(
+                super::ops::execute_op(&other, engine, txn)?.into_iter(),
+            )),
+        };
+        if keep.is_empty() {
+            return Ok(rows);
+        }
+        Ok(Box::new(KeptColumns { rows, keep }))
     }
 
     /// The rows of the index scan, cut down to the columns the replaced scan kept.
@@ -53,6 +111,72 @@ impl Narrowed {
                     .collect()
             })
             .collect())
+    }
+}
+
+/// The rows of each key of an index in turn, read through one index cursor per key, opened when
+/// the one before is drained.
+struct PointsSource<'a> {
+    /// The table the index is on.
+    table: TableSchema,
+    /// The index.
+    index: String,
+    /// The keys not read yet.
+    points: std::vec::IntoIter<Vec<ast::Value>>,
+    /// How many leading index columns each key fixes.
+    key_columns: usize,
+    /// The cursor of the key being read.
+    current: Option<super::scan::IndexScanSource>,
+    /// The engine read through.
+    engine: &'a dyn StorageEngine,
+    /// The reading transaction.
+    txn: TxnId,
+}
+
+impl RowSource for PointsSource<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(current) = self.current.as_mut() {
+                if let Some(row) = current.try_next()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(point) = self.points.next() else {
+                return Ok(None);
+            };
+            let key = std::ops::Bound::Included(point);
+            self.current = Some(super::scan::index_scan_source(
+                &self.table,
+                &self.index,
+                &key,
+                &key,
+                self.key_columns,
+                nusadb_core::engine::ScanDirection::Forward,
+                None,
+                self.engine,
+                self.txn,
+            )?);
+        }
+    }
+}
+
+/// The rows of `rows`, each cut down to the table columns `keep`, in order.
+struct KeptColumns<'a> {
+    /// The whole rows.
+    rows: Box<dyn RowSource + 'a>,
+    /// The table columns kept.
+    keep: Vec<usize>,
+}
+
+impl RowSource for KeptColumns<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        Ok(self.rows.try_next()?.map(|row| {
+            self.keep
+                .iter()
+                .map(|&c| row.get(c).cloned().unwrap_or(ast::Value::Null))
+                .collect()
+        }))
     }
 }
 
