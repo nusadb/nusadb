@@ -903,7 +903,8 @@ EXPLAIN SELECT j.jid, u.id FROM pj j JOIN pi u ON u.k = j.k WHERE u.status = 'ac
 ----
 Project (2 column(s))
   HashJoin (Inner, 1 key(s))
-    SeqScan: pj
+    Filter
+      SeqScan: pj
     Filter
       IndexScan: pi using pi_k_active
 

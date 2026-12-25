@@ -4242,6 +4242,7 @@ fn collect_scan_tables_step<'a>(
     match op {
         PhysicalOperator::SeqScan { table, .. }
         | PhysicalOperator::IndexScan { table, .. }
+        | PhysicalOperator::IndexPoints { table, .. }
         | PhysicalOperator::VectorKnn { table, .. } => {
             *count += 1;
             if found.is_none() {
@@ -4598,6 +4599,35 @@ fn format_set_tree_step(
     }
 }
 
+/// The EXPLAIN text lines of the subqueries `exprs` hold, `depth` levels in: the plan of each, under
+/// a line that says whether it runs once or again for each row it is evaluated on. A subquery that
+/// reads an outer row is planned again for each outer row, with that row's values as index keys;
+/// it is shown as planned for a sample outer row.
+fn subplan_lines<'a>(
+    exprs: impl IntoIterator<Item = &'a TypedExpr>,
+    depth: usize,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<String> {
+    let indent = "  ".repeat(depth);
+    let mut lines = Vec::new();
+    for plan in exprs.into_iter().flat_map(TypedExpr::subquery_plans) {
+        let mut plan = plan.clone();
+        let correlated = ops::plan_has_outer_column(&plan);
+        if correlated {
+            if let Some(filter) = plan.filter.as_mut() {
+                ops::sample_outer_bounds(filter);
+            }
+            lines.push(format!("{indent}SubPlan (for each outer row)"));
+        } else {
+            lines.push(format!("{indent}SubPlan (once)"));
+        }
+        let op = crate::planner::plan_select(plan);
+        lines.extend(format_op(&op, depth + 1, None, None, engine, txn));
+    }
+    lines
+}
+
 /// The EXPLAIN text lines of `op` and the operators under it, `depth` levels in.
 fn format_op(
     op: &PhysicalOperator,
@@ -4674,6 +4704,18 @@ fn format_op_step(
         PhysicalOperator::IndexScan { table, index, .. } => {
             lines.push(format!("{indent}IndexScan: {} using {index}", table.name));
         },
+        PhysicalOperator::IndexPoints {
+            table,
+            index,
+            points,
+            ..
+        } => {
+            lines.push(format!(
+                "{indent}IndexScan: {} using {index} ({} keys)",
+                table.name,
+                points.len()
+            ));
+        },
         PhysicalOperator::OneRow => lines.push(format!("{indent}OneRow")),
         PhysicalOperator::Values { rows } => {
             lines.push(format!("{indent}Values ({} rows)", rows.len()));
@@ -4685,8 +4727,9 @@ fn format_op_step(
         PhysicalOperator::InfoSchemaScan { view, .. } => {
             lines.push(format!("{indent}InfoSchemaScan: {}", view.view_name()));
         },
-        PhysicalOperator::Filter { input, .. } => {
+        PhysicalOperator::Filter { input, predicate } => {
             lines.push(format!("{indent}Filter"));
+            lines.extend(subplan_lines([predicate], depth + 1, engine, txn));
             lines.extend(format_op(input, depth + 1, ctx, actuals, engine, txn));
         },
         PhysicalOperator::Sample { input, percent, .. } => {
@@ -4722,6 +4765,12 @@ fn format_op_step(
         },
         PhysicalOperator::Project { input, columns } => {
             lines.push(format!("{indent}Project ({} column(s))", columns.len()));
+            lines.extend(subplan_lines(
+                columns.iter().map(|c| &c.expr),
+                depth + 1,
+                engine,
+                txn,
+            ));
             lines.extend(format_op(input, depth + 1, ctx, actuals, engine, txn));
         },
         PhysicalOperator::ProjectSet { input, columns, .. } => {

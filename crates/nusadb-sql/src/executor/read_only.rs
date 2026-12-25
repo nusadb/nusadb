@@ -542,6 +542,7 @@ fn operator_inputs(op: &PhysicalOperator) -> Vec<&PhysicalOperator> {
         O::SetOperation(set) => set_tree_leaves(&set.tree),
         O::SeqScan { .. }
         | O::IndexScan { .. }
+        | O::IndexPoints { .. }
         | O::OneRow
         | O::Values { .. }
         | O::InfoSchemaScan { .. }

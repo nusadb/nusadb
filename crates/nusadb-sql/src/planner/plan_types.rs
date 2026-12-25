@@ -3015,6 +3015,98 @@ pub struct TypedExpr {
     pub ty: ColumnType,
 }
 
+impl TypedExpr {
+    /// The expressions this one is computed from in its own scope, and the subquery plans it holds
+    /// (whose expressions belong to the subquery's scope, so they are not among the operands).
+    #[must_use]
+    pub fn operands(&self) -> (Vec<&Self>, Vec<&SelectPlan>) {
+        use TypedExprKind as K;
+        let mut plans: Vec<&SelectPlan> = Vec::new();
+        let operands: Vec<&Self> = match &self.kind {
+            K::ScalarSubquery(plan) | K::Exists { plan, .. } => {
+                plans.push(plan);
+                Vec::new()
+            },
+            K::InSubquery { expr, plan, .. } | K::QuantifiedSubquery { expr, plan, .. } => {
+                plans.push(plan);
+                vec![expr]
+            },
+            K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
+                vec![left, right]
+            },
+            K::Unary { expr: inner, .. }
+            | K::IsNull { expr: inner, .. }
+            | K::IsJson { operand: inner, .. }
+            | K::IsBool { expr: inner, .. }
+            | K::Cast(inner, _) => vec![inner],
+            K::InList {
+                expr: inner, list, ..
+            } => std::iter::once(&**inner).chain(list).collect(),
+            K::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => vec![inner, low, high],
+            K::Overlaps { s1, e1, s2, e2 } => vec![s1, e1, s2, e2],
+            K::Like {
+                expr: inner,
+                pattern,
+                ..
+            }
+            | K::RegexMatch {
+                expr: inner,
+                pattern,
+                ..
+            }
+            | K::SimilarTo {
+                expr: inner,
+                pattern,
+                ..
+            } => vec![inner, pattern],
+            K::Case {
+                operand,
+                branches,
+                default,
+            } => operand
+                .as_deref()
+                .into_iter()
+                .chain(branches.iter().flat_map(|b| [&b.when, &b.then]))
+                .chain(default.as_deref())
+                .collect(),
+            K::Coalesce(args)
+            | K::ScalarFunction { args, .. }
+            | K::ScalarUdf { args, .. }
+            | K::NusaCall { args, .. }
+            | K::ArrayLiteral(args)
+            | K::SetReturning { args, .. } => args.iter().collect(),
+            K::Crypto { value, key, .. } => vec![value, key],
+            K::QuantifiedArray { expr, array, .. } => vec![expr, array],
+            K::Subscript { base, index } => vec![base, index],
+            K::ArraySlice { base, lower, upper } => std::iter::once(&**base)
+                .chain(lower.as_deref())
+                .chain(upper.as_deref())
+                .collect(),
+            K::Composite(op) => op.children(),
+            K::Literal(_) | K::Column(_) | K::OuterColumn { .. } | K::AggregateRef(_) => Vec::new(),
+        };
+        (operands, plans)
+    }
+
+    /// The subquery plans this expression holds in its own scope, outermost first.
+    #[must_use]
+    pub fn subquery_plans(&self) -> Vec<&SelectPlan> {
+        let mut out = Vec::new();
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            let (operands, plans) = expr.operands();
+            out.extend(plans);
+            pending.extend(operands.into_iter().rev());
+        }
+        out
+    }
+}
+
 /// The static definition of a function run per call rather than inlined.
 ///
 /// That is a NusaScript function, or a SQL function whose arguments must each be evaluated once. It
@@ -3915,6 +4007,23 @@ pub enum PhysicalOperator {
         /// index yields them in key order, so the first `limit` are exactly the answer). `None` for
         /// a predicate scan, which reads its whole key range.
         limit: Option<usize>,
+    },
+    /// The rows of a table whose index key starts with one of several values: each key of
+    /// `points` is looked up through the index in turn. Chosen for `col IN (...)` or a chain of
+    /// `col = a OR col = b`, alone or after equalities on the columns before it. The keys are
+    /// distinct and each holds the same number of values, so no row is read twice.
+    IndexPoints {
+        /// The scanned table.
+        table: TableSchema,
+        /// The index name, resolved to an `IndexId` at execution.
+        index: String,
+        /// The key prefixes to look up, in turn.
+        points: Vec<Vec<ast::Value>>,
+        /// How many columns the index key has.
+        key_columns: usize,
+        /// Whether each key covers every column of a unique index, so each matches at most one
+        /// row.
+        unique: bool,
     },
     /// `SELECT ... FOR UPDATE` / `FOR SHARE`: take a row lock on every base-table row that
     /// satisfies `predicate`, then yield `input`'s rows unchanged. Wraps the whole single-table

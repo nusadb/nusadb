@@ -780,7 +780,8 @@ mod tests {
     fn join_query_serves_a_pushed_base_predicate_from_an_index() {
         // `WHERE t.a = 5` references only the base table `t`, so predicate pushdown moves it
         // below the join onto `t`'s scan, and since `a` is indexed the scan under that pushed
-        // Filter is an IndexScan with the point bound; no Filter remains above the join.
+        // Filter is an IndexScan with the point bound; no Filter remains above the join. The join
+        // condition `t.a = s.a` carries the constant over, so `s.a = 5` filters `s` as well.
         let PhysicalOperator::Project { input, .. } =
             indexed_select_op("SELECT * FROM t JOIN s ON t.a = s.a WHERE t.a = 5")
         else {
@@ -800,9 +801,15 @@ mod tests {
         assert_eq!(index, "t_a_idx");
         assert_eq!(lo, Bound::Included(vec![crate::ast::Value::Int(5)]));
         assert_eq!(hi, Bound::Included(vec![crate::ast::Value::Int(5)]));
+        let PhysicalOperator::Filter {
+            input: right_scan, ..
+        } = *right
+        else {
+            panic!("expected the implied `s.a = 5` pushed onto the right input");
+        };
         assert!(
-            matches!(*right, PhysicalOperator::SeqScan { .. }),
-            "nothing is pushed onto the right input"
+            matches!(*right_scan, PhysicalOperator::SeqScan { .. }),
+            "`s` has no index to read it through"
         );
     }
 
@@ -810,6 +817,7 @@ mod tests {
     fn join_query_serves_a_pushed_right_predicate_from_the_right_tables_index() {
         // `t` is the joined-in table here and `t.a = 5` is a right-only conjunct: it is pushed
         // onto the right input and, in the right input's own column space, maps onto `t_a_idx`.
+        // The join condition carries the constant over to `s.a = 5`, pushed onto the base.
         let PhysicalOperator::Project { input, .. } =
             indexed_select_op("SELECT * FROM s JOIN t ON s.a = t.a WHERE t.a = 5")
         else {
@@ -818,9 +826,15 @@ mod tests {
         let PhysicalOperator::HashJoin { left, right, .. } = *input else {
             panic!("expected HashJoin directly under Project");
         };
+        let PhysicalOperator::Filter {
+            input: left_scan, ..
+        } = *left
+        else {
+            panic!("expected the implied `s.a = 5` pushed onto the base");
+        };
         assert!(
-            matches!(*left, PhysicalOperator::SeqScan { .. }),
-            "nothing is pushed onto the base"
+            matches!(*left_scan, PhysicalOperator::SeqScan { .. }),
+            "`s` has no index to read it through"
         );
         let PhysicalOperator::Filter { input: scan, .. } = *right else {
             panic!("expected the right-only conjunct pushed onto the right input");

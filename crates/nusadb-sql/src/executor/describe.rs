@@ -173,7 +173,9 @@ fn op_origins_step(op: &PhysicalOperator) -> Vec<Option<ColumnOrigin>> {
                 columns.iter().map(|&c| table_origin(table, c)).collect()
             }
         },
-        O::IndexScan { table, .. } | O::VectorKnn { table, .. } => whole_table(table),
+        O::IndexScan { table, .. } | O::IndexPoints { table, .. } | O::VectorKnn { table, .. } => {
+            whole_table(table)
+        },
         O::Sample { input, .. }
         | O::LockRows { input, .. }
         | O::Filter { input, .. }

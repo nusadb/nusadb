@@ -1309,9 +1309,9 @@ fn stream_safe_source_step(op: &PhysicalOperator, target: nusadb_core::TableId) 
     match op {
         // An index range streams from the engine's index cursor (drained before its own
         // transaction writes the scanned table, which here is never the target anyway).
-        PhysicalOperator::SeqScan { table, .. } | PhysicalOperator::IndexScan { table, .. } => {
-            table.id != target
-        },
+        PhysicalOperator::SeqScan { table, .. }
+        | PhysicalOperator::IndexScan { table, .. }
+        | PhysicalOperator::IndexPoints { table, .. } => table.id != target,
         // A literal integer `generate_series` source streams lazily (see
         // [`stream::lazy_int_series`]) — no table read at all.
         PhysicalOperator::ProjectSet { .. } => super::stream::lazy_int_series(op).is_some(),

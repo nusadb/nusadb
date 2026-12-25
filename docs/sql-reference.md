@@ -1502,6 +1502,19 @@ but never used to answer a query, because the session's `TimeZone` setting chang
 (`CAST(ts AS DATE)`, `extract(hour FROM ts)`), so the key stored when a row was written need not be
 the value a later query computes. Index such a value through a stored generated column instead.
 
+A list of values for an indexed column, `col IN (a, b, c)` or `col = a OR col = b`, is looked up
+through the index one value at a time, after equalities on the columns before it in a composite
+index as well (`a = 1 AND b IN (2, 3)` on an index over `(a, b)` reads two keys; `a IN (1, 2) AND
+b IN (3, 4)` reads four). `EXPLAIN` shows the scan with the number of keys (`IndexScan: orders using
+orders_customer (3 keys)`). Values bound as parameters of a prepared statement count as constants.
+At most 256 keys are looked up this way. A longer list, an `OR` over different columns, `NOT IN`
+and an `IN` list that holds a column are read with a range or a full scan.
+
+In a query whose joins are all inner or cross joins, a column the `WHERE` fixes to a constant also
+fixes every column a join condition or another equality makes equal to it, when the two columns
+have the same type: in `SELECT ... FROM orders o JOIN customers c ON c.id = o.customer WHERE c.id =
+5`, `orders` is read through `orders_customer` for `o.customer = 5` before the join.
+
 #### Partial indexes
 
 A partial index keeps only the rows its predicate is true for. The planner reads through it only
@@ -2386,6 +2399,25 @@ Execution: actual rows=2, total time=0.034 ms
 hand or by the background worker). Node names include `SeqScan`, `IndexScan`, `Filter`, `Sort`,
 `HashJoin`, `NestedLoopJoin`, `GroupAggregate`, `Limit`, `Window` and `VectorKnn`; a vector query
 that cannot use an HNSW index says so (`exact scan, no HNSW index for vector_l2_ops`).
+
+A subquery in the select list or the `WHERE` shows under the node that evaluates it, as `SubPlan
+(once)` when it reads nothing of the outer row and `SubPlan (for each outer row)` when it does. A
+subquery of the second kind is planned again for each outer row with that row's values in its own
+`WHERE`, so a comparison of an indexed column with an outer column (`=`, `<`, `<=`, `>`, `>=`,
+`BETWEEN`, `IN (...)`) reads the matching rows through the index instead of the whole table:
+
+```text
+Project (2 column(s))
+  SubPlan (for each outer row)
+    Project (1 column(s))
+      ScalarAggregate (1 aggregate(s))
+        Filter
+          IndexScan: orders using orders_customer
+  SeqScan: customers
+```
+
+The plan shown is the one for a typical outer row; statistics can choose a full read of the inner
+table for an outer value that matches most of it.
 
 ---
 

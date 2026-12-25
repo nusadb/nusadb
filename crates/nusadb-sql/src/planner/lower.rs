@@ -510,6 +510,7 @@ fn plan_select_step(select: SelectPlan) -> PhysicalOperator {
     if let Some(filter) = select.filter.take() {
         split_conjuncts(filter, &mut remaining);
     }
+    add_implied_constants(&mut remaining, &select.joins);
     // Base side: a conjunct over only the base columns is sound to push below every base-preserving
     // join (the base keeps ordinals `[0, base_width)` and is never NULL-extended).
     if !select.joins.is_empty() && all_base_preserving {
@@ -1009,7 +1010,276 @@ pub(super) fn try_index_scan(
         };
         best = Some((shape.rank, selectivity, partial, scan));
     }
+    // A list of keys (`col IN (...)`, `col = a OR col = b`) bounds more of a key than equalities and
+    // a range alone can: take it when it bounds more equality columns than the best single range,
+    // or when there is no such range, and it reads fewer rows.
+    if best.as_ref().is_none_or(|((unique, ..), ..)| !*unique)
+        && let Some((columns, selectivity, scan)) =
+            best_points_scan(table, indexes, &conjuncts, stats)
+        && best.as_ref().is_none_or(|((_, eq_columns, _), sel, ..)| {
+            columns > *eq_columns && selectivity <= *sel
+        })
+    {
+        return Some(scan);
+    }
     best.map(|(_, _, _, scan)| scan)
+}
+
+/// With only inner and cross joins, a column the `WHERE` fixes to a constant fixes every column an
+/// equality of the `WHERE` or of a join condition makes equal to it: `a.x = 5 AND b.x = a.x` also
+/// means `b.x = 5`. Add those conjuncts to `conjuncts`, so the table of each such column can be read
+/// through an index on it or filtered before the join. The added conjuncts follow from the others,
+/// so the rows are the same. Only columns of exactly one type are linked, so no comparison changes
+/// meaning.
+fn add_implied_constants(conjuncts: &mut Vec<TypedExpr>, joins: &[JoinPlan]) {
+    if joins.is_empty()
+        || joins
+            .iter()
+            .any(|j| j.lateral || !matches!(j.kind, ast::JoinKind::Inner | ast::JoinKind::Cross))
+    {
+        return;
+    }
+    let column = |e: &TypedExpr| match e.kind {
+        TypedExprKind::Column(c) => Some(c),
+        _ => None,
+    };
+    let mut links: Vec<(usize, usize)> = Vec::new();
+    let mut constants: Vec<(usize, TypedExpr)> = Vec::new();
+    let mut join_conjuncts: Vec<TypedExpr> = Vec::new();
+    for join in joins {
+        split_conjuncts(join.on.clone(), &mut join_conjuncts);
+    }
+    for (i, conjunct) in conjuncts.iter().chain(&join_conjuncts).enumerate() {
+        let TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::Eq,
+            right,
+        } = &conjunct.kind
+        else {
+            continue;
+        };
+        if left.ty != right.ty {
+            continue;
+        }
+        match (column(left), column(right)) {
+            (Some(a), Some(b)) if a != b => links.push((a, b)),
+            (Some(c), None) | (None, Some(c)) if i < conjuncts.len() => {
+                let value = if column(left).is_some() { right } else { left };
+                if matches!(&value.kind, TypedExprKind::Literal(v) if !matches!(v, ast::Value::Null))
+                {
+                    constants.push((c, (**value).clone()));
+                }
+            },
+            _ => {},
+        }
+    }
+    if links.is_empty() || constants.is_empty() {
+        return;
+    }
+    // Spread each constant along the links until nothing new is fixed.
+    let mut fixed: Vec<(usize, TypedExpr)> = constants.clone();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for &(a, b) in &links {
+            for (from, to) in [(a, b), (b, a)] {
+                if fixed.iter().any(|(c, _)| *c == to) {
+                    continue;
+                }
+                if let Some((_, value)) = fixed.iter().find(|(c, _)| *c == from) {
+                    let value = value.clone();
+                    fixed.push((to, value));
+                    grew = true;
+                }
+            }
+        }
+    }
+    for (col, value) in fixed.into_iter().skip(constants.len()) {
+        conjuncts.push(TypedExpr {
+            kind: TypedExprKind::Binary {
+                left: Box::new(TypedExpr {
+                    kind: TypedExprKind::Column(col),
+                    ty: value.ty,
+                }),
+                op: ast::BinaryOp::Eq,
+                right: Box::new(value),
+            },
+            ty: ColumnType::Bool,
+        });
+    }
+}
+
+/// The most keys [`best_points_scan`] looks up one by one: past it the list is read as a range or
+/// a full scan.
+const MAX_INDEX_POINTS: usize = 256;
+
+/// The best [`PhysicalOperator::IndexPoints`] the conjuncts allow over `indexes`, with the number
+/// of key columns it bounds and its estimated selectivity: each leading key column is fixed by an
+/// equality or by a list of values, at least one by a list. `None` when no index has such a
+/// prefix, or (with statistics) when reading the keys one by one is not cheaper than a full scan.
+fn best_points_scan(
+    table: &TableSchema,
+    indexes: &[IndexMeta],
+    conjuncts: &[&TypedExpr],
+    stats: Option<&crate::executor::cost::ScanStats>,
+) -> Option<(usize, f64, PhysicalOperator)> {
+    let mut best: Option<(usize, f64, usize, PhysicalOperator)> = None;
+    for index in indexes {
+        if !index.key_exprs.is_empty() {
+            continue;
+        }
+        if let Some(predicate) = &index.predicate
+            && !super::implication::implies(conjuncts, predicate)
+        {
+            continue;
+        }
+        let mut sets: Vec<Vec<ast::Value>> = Vec::new();
+        let mut selectivity = 1.0_f64;
+        let mut listed = false;
+        let mut keys = 1_usize;
+        for &col in &index.columns {
+            let Some(column) = table.columns.get(col) else {
+                break;
+            };
+            let part = KeyPart::Column(col);
+            let found = key_part_bounds(conjuncts, &part, stats);
+            let (values, share) =
+                if let Some(value) = found.eq.and_then(|v| coerce_index_bound(v, column.ty)) {
+                    (vec![value], found.eq_selectivity)
+                } else if let Some((values, conjunct)) = listed_values(conjuncts, col, column.ty) {
+                    let share =
+                        stats.map_or(1.0, |ctx| crate::executor::cost::selectivity(conjunct, ctx));
+                    (values, share)
+                } else {
+                    break;
+                };
+            let Some(more) = keys
+                .checked_mul(values.len())
+                .filter(|&n| n <= MAX_INDEX_POINTS)
+            else {
+                break;
+            };
+            listed |= values.len() != 1 || found.eq.is_none();
+            keys = more;
+            selectivity *= share;
+            sets.push(values);
+        }
+        if !listed || sets.is_empty() {
+            continue;
+        }
+        if let Some(ctx) = stats
+            && !crate::executor::cost::prefers_index_scan(ctx.row_count(), selectivity)
+        {
+            continue;
+        }
+        let columns = sets.len();
+        // The most columns bound, then the fewest rows, then the narrowest key (fewer pages).
+        if best.as_ref().is_some_and(|(c, s, width, _)| {
+            (*c, -*s, std::cmp::Reverse(*width))
+                >= (
+                    columns,
+                    -selectivity,
+                    std::cmp::Reverse(index.columns.len()),
+                )
+        }) {
+            continue;
+        }
+        let mut points: Vec<Vec<ast::Value>> = vec![Vec::new()];
+        for values in &sets {
+            points = points
+                .into_iter()
+                .flat_map(|prefix| {
+                    values.iter().map(move |v| {
+                        let mut key = prefix.clone();
+                        key.push(v.clone());
+                        key
+                    })
+                })
+                .collect();
+        }
+        let scan = PhysicalOperator::IndexPoints {
+            table: table.clone(),
+            index: index.name.clone(),
+            unique: index.unique && columns == index.columns.len(),
+            points,
+            key_columns: index.columns.len(),
+        };
+        best = Some((columns, selectivity, index.columns.len(), scan));
+    }
+    best.map(|(columns, selectivity, _, scan)| (columns, selectivity, scan))
+}
+
+/// The distinct values a conjunct lists for column `col` (`col IN (a, b)` or `col = a OR col = b`,
+/// either side of each `=`), coerced to the column's type `ty`, in the order written, with the conjunct. A
+/// `NULL` in the list matches nothing and is left out. `None` when no conjunct lists the column,
+/// or a value cannot be used as an index key.
+fn listed_values<'a>(
+    conjuncts: &[&'a TypedExpr],
+    col: usize,
+    ty: ColumnType,
+) -> Option<(Vec<ast::Value>, &'a TypedExpr)> {
+    let part = KeyPart::Column(col);
+    for conjunct in conjuncts {
+        let mut literals: Vec<&ast::Value> = Vec::new();
+        let listed = match &conjunct.kind {
+            TypedExprKind::InList {
+                expr,
+                list,
+                negated: false,
+            } if part.is(expr) => list.iter().all(|item| match &item.kind {
+                TypedExprKind::Literal(value) => {
+                    literals.push(value);
+                    true
+                },
+                _ => false,
+            }),
+            TypedExprKind::Binary {
+                op: ast::BinaryOp::Or,
+                ..
+            } => or_equalities(conjunct, &part, &mut literals),
+            _ => false,
+        };
+        if !listed || literals.is_empty() {
+            continue;
+        }
+        let mut values: Vec<ast::Value> = Vec::new();
+        for value in literals {
+            if matches!(value, ast::Value::Null) {
+                continue;
+            }
+            if !is_index_safe_value(value) {
+                return None;
+            }
+            let value = coerce_index_bound(value, ty)?;
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        return Some((values, conjunct));
+    }
+    None
+}
+
+/// Whether `expr` is a chain of `OR`s whose every operand is `part = literal`, pushing each literal.
+fn or_equalities<'a>(
+    expr: &'a TypedExpr,
+    part: &KeyPart<'_>,
+    out: &mut Vec<&'a ast::Value>,
+) -> bool {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            left,
+            op: ast::BinaryOp::Or,
+            right,
+        } => or_equalities(left, part, out) && or_equalities(right, part, out),
+        _ => match part.op_literal(expr) {
+            Some((ast::BinaryOp::Eq, value)) => {
+                out.push(value);
+                true
+            },
+            _ => false,
+        },
+    }
 }
 
 /// What [`try_index_scan`] ranks an index scan by: whether it is a unique point lookup, how many

@@ -30,6 +30,46 @@ pub(super) trait RowSource {
     fn try_next(&mut self) -> Result<Option<Row>, Error>;
 }
 
+/// Streams the rows of each key of an [`PhysicalOperator::IndexPoints`] in turn, through one index
+/// cursor per key, opened when the one before is drained.
+struct IndexPointsSource<'a> {
+    table: &'a TableSchema,
+    index: &'a str,
+    points: std::slice::Iter<'a, Vec<ast::Value>>,
+    key_columns: usize,
+    current: Option<super::scan::IndexScanSource>,
+    engine: &'a dyn StorageEngine,
+    txn: TxnId,
+}
+
+impl RowSource for IndexPointsSource<'_> {
+    fn try_next(&mut self) -> Result<Option<Row>, Error> {
+        loop {
+            if let Some(current) = self.current.as_mut() {
+                if let Some(row) = current.try_next()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(point) = self.points.next() else {
+                return Ok(None);
+            };
+            let key = std::ops::Bound::Included(point.clone());
+            self.current = Some(super::scan::index_scan_source(
+                self.table,
+                self.index,
+                &key,
+                &key,
+                self.key_columns,
+                nusadb_core::engine::ScanDirection::Forward,
+                None,
+                self.engine,
+                self.txn,
+            )?);
+        }
+    }
+}
+
 /// Adapts a fully-materialized `Vec<Row>` (a blocking operator's result) to a [`RowSource`].
 pub(super) struct Materialized(pub(super) std::vec::IntoIter<Row>);
 
@@ -349,6 +389,24 @@ pub(super) fn stream_op<'a>(
                 engine,
                 txn,
             )?),
+        )),
+        PhysicalOperator::IndexPoints {
+            table,
+            index,
+            points,
+            key_columns,
+            ..
+        } => Ok(counted(
+            op,
+            Box::new(IndexPointsSource {
+                table,
+                index,
+                points: points.iter(),
+                key_columns: *key_columns,
+                current: None,
+                engine,
+                txn,
+            }),
         )),
         PhysicalOperator::Filter { input, predicate } => {
             // Pre-resolve any uncorrelated subquery once; a correlated one stays for

@@ -173,7 +173,7 @@ fn invoke_sql_function(
 /// Read an `OuterColumn` from the bound outer-row stack: `level = 1` is the innermost enclosing
 /// row. Returns `NULL` defensively if the stack is shorter than `level` or the ordinal is out of
 /// range (an analyzer/executor bug rather than a user error).
-fn outer_column(level: usize, ordinal: usize) -> Result<ast::Value, Error> {
+pub(crate) fn outer_column(level: usize, ordinal: usize) -> Result<ast::Value, Error> {
     OUTER_ROWS.with(|stack| {
         let stack = stack.borrow();
         let Some(value) = level

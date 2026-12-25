@@ -425,11 +425,14 @@ pub(super) type RunSubquery<'r> =
 /// Run a subquery's plan, for no more than `limit` rows when there is one. A set that is kept whole
 /// must fit the work memory.
 pub(super) fn run_subquery(
-    plan: crate::planner::SelectPlan,
+    mut plan: crate::planner::SelectPlan,
     limit: Option<usize>,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
+    if let Some(filter) = plan.filter.as_mut() {
+        bind_outer_bounds(filter)?;
+    }
     let op = crate::planner::plan_select(plan);
     let Some(limit) = limit else {
         return collect_within_work_mem(&op, engine, txn);
@@ -442,6 +445,98 @@ pub(super) fn run_subquery(
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// Put the values of the bound outer rows in place of the outer references that `filter` (a
+/// subquery's own `WHERE`, outside any subquery nested in it) compares a column with, so the
+/// subquery planned for this outer row can look its rows up through an index on that column. Each
+/// value is the one evaluating the reference would read, so the rows the subquery returns are the
+/// same.
+fn bind_outer_bounds(filter: &mut TypedExpr) -> Result<(), Error> {
+    replace_outer_bounds(filter, &mut |level, ordinal, _| {
+        eval::outer_column(level, ordinal).map(Some)
+    })
+}
+
+/// For `EXPLAIN`, which has no outer row: put a sample value of each outer reference's type where
+/// [`bind_outer_bounds`] would put the outer row's, so the subquery is shown planned as it is for an
+/// outer row.
+pub(super) fn sample_outer_bounds(filter: &mut TypedExpr) {
+    // The closure never fails.
+    let _ = replace_outer_bounds(filter, &mut |_, _, ty| Ok(sample_value(ty)));
+}
+
+/// A value of type `ty` to plan with, or `None` for a type with no obvious one.
+pub(super) const fn sample_value(ty: ColumnType) -> Option<ast::Value> {
+    use ColumnType as T;
+    match ty.physical() {
+        T::Int => Some(ast::Value::Int(0)),
+        T::Float => Some(ast::Value::Float(0.0)),
+        T::Text => Some(ast::Value::Text(String::new())),
+        T::Bool => Some(ast::Value::Bool(false)),
+        T::Date => Some(ast::Value::Date(0)),
+        T::Timestamp => Some(ast::Value::Timestamp(0)),
+        T::TimestampTz => Some(ast::Value::TimestampTz(0)),
+        _ => None,
+    }
+}
+
+/// The value `value(level, ordinal, type)` gives in place of each outer reference `filter` compares
+/// a column with, in its top-level `AND` chain; a reference it gives no value for stays.
+fn replace_outer_bounds(
+    filter: &mut TypedExpr,
+    value: &mut dyn FnMut(usize, usize, ColumnType) -> Result<Option<ast::Value>, Error>,
+) -> Result<(), Error> {
+    use crate::planner::TypedExprKind as K;
+    use ast::BinaryOp as B;
+    crate::stack::check()?;
+    match &mut filter.kind {
+        K::Binary {
+            left,
+            op: B::And,
+            right,
+        } => {
+            replace_outer_bounds(left, value)?;
+            replace_outer_bounds(right, value)?;
+        },
+        K::Binary {
+            left,
+            op: B::Eq | B::Lt | B::LtEq | B::Gt | B::GtEq,
+            right,
+        } => {
+            replace_outer_operand(left, value)?;
+            replace_outer_operand(right, value)?;
+        },
+        K::Between { low, high, .. } => {
+            replace_outer_operand(low, value)?;
+            replace_outer_operand(high, value)?;
+        },
+        K::InList { list, .. } => {
+            for item in list {
+                replace_outer_operand(item, value)?;
+            }
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+/// [`replace_outer_bounds`] for one side of a comparison: an outer reference, or a cast of one.
+fn replace_outer_operand(
+    operand: &mut TypedExpr,
+    value: &mut dyn FnMut(usize, usize, ColumnType) -> Result<Option<ast::Value>, Error>,
+) -> Result<(), Error> {
+    use crate::planner::TypedExprKind as K;
+    match &mut operand.kind {
+        K::OuterColumn { level, ordinal } => {
+            if let Some(v) = value(*level, *ordinal, operand.ty)? {
+                operand.kind = K::Literal(v);
+            }
+        },
+        K::Cast(inner, _) => replace_outer_operand(inner, value)?,
+        _ => {},
+    }
+    Ok(())
 }
 
 /// [`resolve_subqueries`], with the rows of each subquery taken from `run`. The subqueries of one
@@ -1969,6 +2064,30 @@ fn execute_op_inner(
             engine,
             txn,
         ),
+        PhysicalOperator::IndexPoints {
+            table,
+            index,
+            points,
+            key_columns,
+            ..
+        } => {
+            let mut rows = Vec::new();
+            for point in points {
+                let key = std::ops::Bound::Included(point.clone());
+                rows.extend(index_scan_rows(
+                    table,
+                    index,
+                    &key,
+                    &key,
+                    *key_columns,
+                    nusadb_core::engine::ScanDirection::Forward,
+                    None,
+                    engine,
+                    txn,
+                )?);
+            }
+            Ok(rows)
+        },
         PhysicalOperator::OneRow => Ok(vec![Vec::new()]),
         PhysicalOperator::Values { rows } => {
             // A `(VALUES ...) AS x` source: each row's cells reference no columns, so they evaluate

@@ -99,6 +99,30 @@ pub(crate) fn estimate_rows(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f
     crate::stack::grow_if_short(move || estimate_rows_step(op, ctx))
 }
 
+/// The rows an [`PhysicalOperator::IndexPoints`] of `keys` keys over `table` reads.
+fn index_points_rows(
+    table: &nusadb_core::TableSchema,
+    keys: usize,
+    unique: bool,
+    ctx: Option<&ScanStats>,
+) -> f64 {
+    let full = ctx
+        .filter(|c| c.schema.id == table.id)
+        .map_or(0.0, ScanStats::row_count);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "key lists are capped far below 2^52"
+    )]
+    let keys = keys as f64;
+    // As for a bounded range of an index scan, the default selectivity stands for the keys together
+    // until per-key statistics drive the estimate.
+    if unique {
+        full.min(keys)
+    } else {
+        full * DEFAULT_SELECTIVITY
+    }
+}
+
 /// [`estimate_rows`], with the stack to go on with.
 fn estimate_rows_step(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
     match op {
@@ -138,6 +162,13 @@ fn estimate_rows_step(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
                 full * DEFAULT_SELECTIVITY
             }
         },
+        // Each key reads the rows a point lookup reads; a unique key at most one.
+        PhysicalOperator::IndexPoints {
+            table,
+            points,
+            unique,
+            ..
+        } => index_points_rows(table, points.len(), *unique, ctx),
         PhysicalOperator::Filter { input, predicate } => {
             let inrows = estimate_rows(input, ctx);
             let sel = ctx.map_or(DEFAULT_SELECTIVITY, |c| selectivity(predicate, c));
@@ -246,7 +277,9 @@ fn estimate_cost_step(op: &PhysicalOperator, ctx: Option<&ScanStats>) -> f64 {
         | PhysicalOperator::Values { .. }
         | PhysicalOperator::SetOperation(_) => estimate_rows(op, ctx) * SEQ_TUPLE_COST,
         // Random-fetch each matched row; `estimate_rows` upper-bounds the matched set.
-        PhysicalOperator::IndexScan { .. } => estimate_rows(op, ctx) * RANDOM_TUPLE_COST,
+        PhysicalOperator::IndexScan { .. } | PhysicalOperator::IndexPoints { .. } => {
+            estimate_rows(op, ctx) * RANDOM_TUPLE_COST
+        },
         PhysicalOperator::OneRow | PhysicalOperator::InfoSchemaScan { .. } => 0.0,
         // Every linear single-input operator costs its input plus cheap per-tuple CPU.
         PhysicalOperator::Filter { input, .. }
