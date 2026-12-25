@@ -506,23 +506,32 @@ fn statement_timestamp_equals_now_within_a_statement() {
 #[test]
 fn json_object_builds_object_from_text_arrays() {
     // json_object(pairs) / json_object(keys, values): build a JSON object; values are stored as JSON
-    // strings, a NULL value becomes JSON null, matching the reference engine. NusaDB renders compact.
+    // strings, a NULL value becomes JSON null, written in the reference's layout.
     let engine = BtreeEngine::new();
     assert_eq!(
         rows(run(&engine, "SELECT json_object(ARRAY['a','1','b','2'])")),
-        vec![vec![Value::Json("{\"a\":\"1\",\"b\":\"2\"}".to_owned())]]
+        vec![vec![Value::JsonText(
+            "{\"a\" : \"1\", \"b\" : \"2\"}".to_owned()
+        )]]
     );
     assert_eq!(
         rows(run(
             &engine,
             "SELECT json_object(ARRAY['a','b'], ARRAY['1','2'])"
         )),
-        vec![vec![Value::Json("{\"a\":\"1\",\"b\":\"2\"}".to_owned())]]
+        vec![vec![Value::JsonText(
+            "{\"a\" : \"1\", \"b\" : \"2\"}".to_owned()
+        )]]
     );
     // A NULL value becomes JSON null.
     assert_eq!(
         rows(run(&engine, "SELECT json_object(ARRAY['a', NULL])")),
-        vec![vec![Value::Json("{\"a\":null}".to_owned())]]
+        vec![vec![Value::JsonText("{\"a\" : null}".to_owned())]]
+    );
+    // jsonb_object gives the normalized value.
+    assert_eq!(
+        rows(run(&engine, "SELECT jsonb_object(ARRAY['b','1','a','2'])")),
+        vec![vec![Value::Json("{\"a\":\"2\",\"b\":\"1\"}".to_owned())]]
     );
 }
 
@@ -558,18 +567,18 @@ fn jsonb_path_query_array_collects_matches() {
 #[test]
 fn json_object_agg_builds_a_json_object() {
     // json_object_agg(key, value) / jsonb_object_agg aggregate key/value pairs into a JSON object.
-    // Binary JSON dedups keys (last value wins), matching the reference engine's jsonb_object_agg; a
+    // json_object_agg keeps every pair in order; jsonb_object_agg dedups keys (last value wins). A
     // NULL key errors; a NULL value becomes JSON null.
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE kv (k TEXT, v INT)");
     run(&engine, "INSERT INTO kv VALUES ('a',1),('b',2),('a',3)");
-    // Duplicate key 'a' keeps the last value (3); keys dedup + sort in the binary-JSON representation.
-    // NusaDB renders JSON compactly (no spaces) — the data matches the reference engine's object.
     assert_eq!(
         rows(run(&engine, "SELECT json_object_agg(k, v) FROM kv")),
-        vec![vec![Value::Json("{\"a\":3,\"b\":2}".to_owned())]]
+        vec![vec![Value::JsonText(
+            "{ \"a\" : 1, \"b\" : 2, \"a\" : 3 }".to_owned()
+        )]]
     );
-    // jsonb_object_agg is the same aggregate.
+    // jsonb_object_agg keeps the last value of key 'a' (3), keys in normalized order.
     assert_eq!(
         rows(run(&engine, "SELECT jsonb_object_agg(k, v) FROM kv")),
         vec![vec![Value::Json("{\"a\":3,\"b\":2}".to_owned())]]
@@ -580,7 +589,7 @@ fn json_object_agg_builds_a_json_object() {
             &engine,
             "SELECT json_object_agg(k, v) FROM (VALUES ('x', NULL::int)) t(k, v)"
         )),
-        vec![vec![Value::Json("{\"x\":null}".to_owned())]]
+        vec![vec![Value::JsonText("{ \"x\" : null }".to_owned())]]
     );
 }
 
@@ -2686,26 +2695,35 @@ fn json_build_array_constructs_a_json_array() {
     // (A bare untyped NULL is a separate, pre-existing limitation; a typed NULL flows through.)
     let engine = BtreeEngine::new();
     let jn = |s: &str| Value::Json(s.to_owned());
+    let jt = |s: &str| Value::JsonText(s.to_owned());
 
+    // json_build_array writes the reference's layout; jsonb_build_array the normalized value.
     assert_eq!(
         rows(run(
             &engine,
             "SELECT json_build_array(1, 'a', true, NULL::int)"
         )),
+        vec![vec![jt(r#"[1, "a", true, null]"#)]],
+    );
+    assert_eq!(
+        rows(run(
+            &engine,
+            "SELECT jsonb_build_array(1, 'a', true, NULL::int)"
+        )),
         vec![vec![jn(r#"[1,"a",true,null]"#)]],
     );
-    // The jsonb_ spelling is the same function; an empty call yields an empty array.
+    // An empty call yields an empty array.
     assert_eq!(
         rows(run(&engine, "SELECT jsonb_build_array()")),
         vec![vec![jn("[]")]],
     );
-    // Nested: an array element that is itself a built object.
+    // Nested: an array element that is itself a built object, embedded as written.
     assert_eq!(
         rows(run(
             &engine,
             "SELECT json_build_array(json_build_object('k', 2), 3)"
         )),
-        vec![vec![jn(r#"[{"k":2},3]"#)]],
+        vec![vec![jt(r#"[{"k" : 2}, 3]"#)]],
     );
 }
 
@@ -2720,14 +2738,15 @@ fn json_set_returning_functions_end_to_end() {
         r#"INSERT INTO j VALUES (2, '{"items":[{"n":1},{"n":2}]}')"#,
     );
     let jn = |s: &str| Value::Json(s.to_owned());
+    let jt = |s: &str| Value::JsonText(s.to_owned());
 
-    // json_array_elements expands a JSON array into one JSON value per row.
+    // json_array_elements expands a JSON array into one json value per row, as written.
     assert_eq!(
         rows(run(
             &engine,
             "SELECT json_array_elements(doc) FROM j WHERE id = 1"
         )),
-        vec![vec![jn("10")], vec![jn("20")], vec![jn("30")]]
+        vec![vec![jt("10")], vec![jt("20")], vec![jt("30")]]
     );
     // jsonb_path_query with a wildcard fans out, then a member step maps each match.
     assert_eq!(
@@ -10176,9 +10195,9 @@ fn json_path_operators_end_to_end() {
             assert_eq!(
                 rows,
                 vec![vec![
-                    Value::Json("42".to_owned()),
+                    Value::JsonText("42".to_owned()),
                     Value::Text("42".to_owned()),
-                    Value::Json("20".to_owned()),
+                    Value::JsonText("20".to_owned()),
                 ]]
             );
         },

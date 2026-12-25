@@ -18,10 +18,9 @@ SELECT json_array_elements(doc) FROM j WHERE id = 1
 20
 30
 
-# A non-array document yields no rows.
-query T
+# A non-array document is refused, as the reference refuses it.
+statement error cannot call json_array_elements on a non-array
 SELECT json_array_elements(doc) FROM j WHERE id = 2
-----
 
 # --- jsonb_path_query: one row per jsonpath match ---
 query T

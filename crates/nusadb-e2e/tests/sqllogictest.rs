@@ -1238,6 +1238,11 @@ fn slt_p13_json_set_returning() {
 }
 
 #[test]
+fn slt_p13_json_text_functions() {
+    run_slt("tests/slt/p13_functions/json_text_functions.slt");
+}
+
+#[test]
 fn slt_p14_tpch_subset() {
     run_slt("tests/slt/p14_tpch/tpch_subset.slt");
 }

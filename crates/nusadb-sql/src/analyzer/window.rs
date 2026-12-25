@@ -44,8 +44,10 @@ pub(super) fn window_default_name(func: &ast::WindowFunc) -> String {
         // ARRAY_AGG and the statistical aggregates are not wired as window functions; named
         // defensively (the parser's OVER path never produces them).
         W::Aggregate(A::ArrayAgg) => "array_agg",
-        W::Aggregate(A::JsonAgg) => "jsonb_agg",
+        W::Aggregate(A::JsonAgg) => "json_agg",
+        W::Aggregate(A::JsonbAgg) => "jsonb_agg",
         W::Aggregate(A::JsonObjectAgg) => "json_object_agg",
+        W::Aggregate(A::JsonbObjectAgg) => "jsonb_object_agg",
         W::Aggregate(A::BoolAnd) => "bool_and",
         W::Aggregate(A::BoolOr) => "bool_or",
         W::Aggregate(A::Stddev) => "stddev",

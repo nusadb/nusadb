@@ -1,0 +1,180 @@
+# p13_functions/json_text_functions: the json operators and functions read the text a json value
+# keeps, in the order written, and give the parts they return as written. The jsonb ones keep
+# reading the normalized value.
+
+statement ok
+CREATE TABLE jt (id INT PRIMARY KEY, j JSON)
+
+statement ok
+INSERT INTO jt VALUES (1, '{"b": 1,  "a": [1,  2, {"x" : "y"}], "s": "\u00e9x", "n": null, "e": 1e2, "k": 1, "k": "last"}')
+
+statement ok
+INSERT INTO jt VALUES (2, '[10,  "t" , [1, 2], {"a" :1}, null, 2.50]')
+
+# `->` gives a member as written; of a key written twice, the last one.
+query TTT
+SELECT j -> 'a', j -> 's', j -> 'k' FROM jt WHERE id = 1
+----
+[1,  2, {"x" : "y"}] "\u00e9x" "last"
+
+# `->>` gives a string's contents, a number as written, and SQL NULL for a JSON null.
+query TTTT
+SELECT j ->> 's', j ->> 'e', j ->> 'n', j ->> 'a' FROM jt WHERE id = 1
+----
+éx 1e2 NULL [1,  2, {"x" : "y"}]
+
+query TTTT
+SELECT j -> 2, j -> -1, j ->> 1, j -> 9 FROM jt WHERE id = 2
+----
+[1, 2] 2.50 t NULL
+
+query TT
+SELECT j #> '{a,2}', j #>> '{a,2,x}' FROM jt WHERE id = 1
+----
+{"x" : "y"} y
+
+query TT
+SELECT json_extract_path(j, 'a', '1'), json_extract_path_text(j, 's') FROM jt WHERE id = 1
+----
+2 éx
+
+# The set-returning functions list members in the order written, a key written twice twice.
+query TT
+SELECT * FROM json_each('{"b": 1, "a" : [1,2], "b": "x"}')
+----
+b 1
+a [1,2]
+b "x"
+
+query TT
+SELECT * FROM json_each_text('{"b": 1, "a" : [1,2], "c": null, "b": "x"}')
+----
+b 1
+a [1,2]
+c NULL
+b x
+
+query T
+SELECT json_object_keys('{"b": 1, "a" : [1,2], "b": "x"}')
+----
+b
+a
+b
+
+query T
+SELECT json_array_elements('[1, "two" ,null, [3,  4]]')
+----
+1
+"two"
+null
+[3,  4]
+
+query T
+SELECT json_array_elements_text('[1, "two" ,null, [3,  4]]')
+----
+1
+two
+NULL
+[3,  4]
+
+statement error cannot deconstruct an array as an object
+SELECT * FROM json_each('[1]')
+
+statement error cannot call json_object_keys on an array
+SELECT json_object_keys('[1]')
+
+statement error cannot call json_array_elements on a scalar
+SELECT json_array_elements('3')
+
+statement error cannot call json_array_elements_text on a non-array
+SELECT json_array_elements_text('{"a": 1}')
+
+statement error cannot deconstruct a scalar
+SELECT * FROM json_each_text('3')
+
+# The jsonb functions keep their normalized order and the last of duplicate keys.
+query T
+SELECT jsonb_object_keys('{"b": 1, "a" : [1,2], "b": "x"}')
+----
+a
+b
+
+query TT
+SELECT * FROM jsonb_each('{"b": 1, "a" : [1,  2]}')
+----
+a [1, 2]
+b 1
+
+# The builders write the reference's layouts and embed a json value as written.
+query T
+SELECT json_build_object('a', 1, 'b', 'x', 'c', 1.50, 'd', CAST('{"z": 1,  "y":2}' AS JSON), 'e', CAST('{"z": 1,  "y":2}' AS JSONB), 'f', NULL, 'a', true)
+----
+{"a" : 1, "b" : "x", "c" : 1.50, "d" : {"z": 1,  "y":2}, "e" : {"y": 2, "z": 1}, "f" : null, "a" : true}
+
+query T
+SELECT json_build_array(1, 'x', NULL, CAST('[1,  2]' AS JSON), ARRAY[1,2])
+----
+[1, "x", null, [1,  2], [1,2]]
+
+query TT
+SELECT json_build_object(), json_build_array()
+----
+{} []
+
+query T
+SELECT jsonb_build_object('b', 1, 'a', CAST('{"z": 1,  "y":2}' AS JSON), 'b', 2)
+----
+{"a": {"y": 2, "z": 1}, "b": 2}
+
+query TT
+SELECT json_object('{a,1,b,2,a,3}'), json_object('{a,b}', '{1,NULL}')
+----
+{"a" : "1", "b" : "2", "a" : "3"} {"a" : "1", "b" : null}
+
+query TTTT
+SELECT to_json(CAST('x' AS TEXT)), to_json(1.50), to_json(ARRAY[1,2]), to_json(CAST('{"z": 1,  "y":2}' AS JSON))
+----
+"x" 1.50 [1,2] {"z": 1,  "y":2}
+
+query T
+SELECT row_to_json(ROW(1, 'x', CAST('{"q": 1e2}' AS JSON), CAST('{"q": 1e2}' AS JSONB), ARRAY[1,2]))
+----
+{"f1":1,"f2":"x","f3":{"q": 1e2},"f4":{"q": 100},"f5":[1,2]}
+
+# json_agg writes `[a, b]`; an array element starts on a new line, as the reference writes it.
+query T
+SELECT json_agg(j ORDER BY id) FROM jt WHERE id = 2 OR id = 3
+----
+[[10,  "t" , [1, 2], {"a" :1}, null, 2.50]]
+
+query T
+SELECT json_agg(v ORDER BY v) FROM (VALUES (2), (1)) AS t(v)
+----
+[1, 2]
+
+query T
+SELECT CAST(json_agg(ARRAY[v, v] ORDER BY v) AS TEXT) = '[[1,1], ' || CHR(10) || ' [2,2]]' FROM (VALUES (2), (1)) AS t(v)
+----
+1
+
+query T
+SELECT json_object_agg(k, v) FROM (VALUES ('x', 1), ('y', 2), ('x', 3)) AS t(k, v)
+----
+{ "x" : 1, "y" : 2, "x" : 3 }
+
+query T
+SELECT jsonb_object_agg(k, v) FROM (VALUES ('x', 1), ('y', 2), ('x', 3)) AS t(k, v)
+----
+{"x": 3, "y": 2}
+
+# json_strip_nulls drops null members at any depth and writes the rest without white space.
+query T
+SELECT json_strip_nulls('{"a": null, "b" : [1, null],  "c": {"d":null}, "e": 1e2}')
+----
+{"b":[1,null],"c":{},"e":1e2}
+
+# json_typeof and json_array_length read the text, so values jsonb refuses still answer.
+query TT
+SELECT json_typeof('"\u0000"'), json_array_length('[ "\ud800", 1e400 ]')
+----
+string 2

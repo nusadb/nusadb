@@ -1249,10 +1249,10 @@ fn jsonb_agg_collects_values_into_a_json_array() {
         one("SELECT jsonb_agg(v) FROM t WHERE g = 99"),
         vec![vec![Value::Null]]
     );
-    // Per group, and the `json_agg` spelling is the same aggregate.
+    // Per group; `json_agg` gives a json value in the reference's layout.
     assert_eq!(
         one("SELECT json_agg(v) FROM t WHERE g = 2"),
-        vec![vec![Value::Json("[30]".to_owned())]]
+        vec![vec![Value::JsonText("[30]".to_owned())]]
     );
 }
 
@@ -2857,20 +2857,19 @@ fn json_array_elements_expands_a_json_array() {
     assert_eq!(
         rows,
         vec![
-            vec![Value::Json("10".to_owned())],
-            vec![Value::Json("20".to_owned())],
-            vec![Value::Json("30".to_owned())],
+            vec![Value::JsonText("10".to_owned())],
+            vec![Value::JsonText("20".to_owned())],
+            vec![Value::JsonText("30".to_owned())],
         ],
     );
-    // A non-array JSON document yields no rows.
-    let (_, rows) = rows_of(
-        run(
-            "SELECT json_array_elements(doc) FROM j WHERE id = 2",
-            &engine,
-        )
-        .unwrap(),
-    );
-    assert!(rows.is_empty());
+    // A non-array document is refused, as the reference refuses it.
+    let err = run(
+        "SELECT json_array_elements(doc) FROM j WHERE id = 2",
+        &engine,
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "22023", "got {err}");
+    assert!(err.to_string().contains("on a non-array"), "got {err}");
 }
 
 #[test]

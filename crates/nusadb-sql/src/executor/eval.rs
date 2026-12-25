@@ -639,7 +639,7 @@ pub(super) fn max_value_bytes() -> usize {
 /// Refuse a value of `bytes` bytes a statement is about to make when it would pass the size limit
 /// of one value (`54000`), or when the statement, beside the large values it already holds, has no
 /// room for it (`53200`); checked before the value is made.
-fn within_value_limit(bytes: usize) -> Result<(), Error> {
+pub(super) fn within_value_limit(bytes: usize) -> Result<(), Error> {
     let max = max_value_bytes();
     if bytes > max {
         return Err(Error::Coded {
@@ -1068,8 +1068,8 @@ fn documents_read(
         | F::JsonbExists
         | F::JsonbPathExists
         | F::JsonbPathMatch
-        | F::JsonExtractPath
-        | F::JsonExtractPathText
+        | F::JsonbExtractPath
+        | F::JsonbExtractPathText
         | F::JsonbPathQueryFirst
         | F::JsonbPathQueryArray
         | F::JsonArrayLength => hold_document(vals.first()),
@@ -1264,10 +1264,13 @@ fn eval_scalar_function(
         F::Least => return eval_greatest_least(args, row, false),
         // TO_JSON / JSON_BUILD_OBJECT serialize their arguments to JSON; a NULL argument becomes JSON
         // `null` rather than propagating NULL, so they skip the NULL-strict collection below.
-        F::ToJson => return eval_to_json(args, row),
+        F::ToJson => return eval_to_json_text(args, row),
+        F::ToJsonb => return eval_to_json(args, row),
         F::RowToJson => return eval_row_to_json(args, row),
-        F::JsonBuildObject => return eval_json_build_object(args, row),
-        F::JsonBuildArray => return eval_json_build_array(args, row),
+        F::JsonBuildObject => return eval_json_build_object_text(args, row),
+        F::JsonbBuildObject => return eval_json_build_object(args, row),
+        F::JsonBuildArray => return eval_json_build_array_text(args, row),
+        F::JsonbBuildArray => return eval_json_build_array(args, row),
         // ARRAY_APPEND/PREPEND/CAT/POSITION/POSITIONS/REMOVE do not propagate NULL (a NULL element is
         // stored / searched, a NULL array operand is empty / NULL), so they skip the NULL-strict
         // collection. ARRAY_REPLACE likewise treats a NULL `from`/`to` as a real element.
@@ -1528,8 +1531,12 @@ fn eval_scalar_function(
             regexp_split_to_array(s, pat, flags)?
         },
         // JSON inspection: a JSON value arrives as `Json`, or `Text` for a coerced literal.
+        (F::JsonTypeof, [ast::Value::JsonText(s)]) => Text(crate::json_text::kind(s).to_owned()),
         (F::JsonTypeof, [ast::Value::Json(s) | Text(s)]) => {
             crate::json::type_name(s).map_or(ast::Value::Null, |t| Text(t.to_owned()))
+        },
+        (F::JsonStripNulls, [doc]) => {
+            ast::Value::JsonText(crate::json_text::strip_nulls(&json_text_of(doc)))
         },
         (F::JsonbStripNulls, [ast::Value::Json(s) | Text(s)]) => {
             crate::json::strip_nulls(s).map_or(ast::Value::Null, ast::Value::Json)
@@ -1670,13 +1677,28 @@ fn eval_scalar_function(
         },
         // JSONB_EXTRACT_PATH(json, VARIADIC path) → the value at the key/index path as JSON (the
         // variadic form of `#>`), or NULL if a step is missing.
-        (F::JsonExtractPath, [ast::Value::Json(doc) | Text(doc), path @ ..]) => {
+        (F::JsonbExtractPath, [ast::Value::Json(doc) | Text(doc), path @ ..]) => {
             let parts = json_path_parts(path);
             crate::json::get_path(doc, &parts).map_or(ast::Value::Null, ast::Value::Json)
         },
+        // JSON_EXTRACT_PATH(json, VARIADIC path) → the value at the path as written in the text.
+        (F::JsonExtractPath, [doc, path @ ..]) => {
+            let text = json_text_of(doc);
+            crate::json_text::at_path(&text, &json_path_parts(path))
+                .map_or(ast::Value::Null, |found| {
+                    ast::Value::JsonText(found.to_owned())
+                })
+        },
+        (F::JsonExtractPathText, [doc, path @ ..]) => {
+            let text = json_text_of(doc);
+            match crate::json_text::at_path(&text, &json_path_parts(path)) {
+                Some(found) => crate::json_text::scalar_text(found)?.map_or(ast::Value::Null, Text),
+                None => ast::Value::Null,
+            }
+        },
         // JSONB_EXTRACT_PATH_TEXT(json, VARIADIC path) → the value at the path as TEXT (the variadic
         // form of `#>>`; a JSON null becomes SQL NULL).
-        (F::JsonExtractPathText, [ast::Value::Json(doc) | Text(doc), path @ ..]) => {
+        (F::JsonbExtractPathText, [ast::Value::Json(doc) | Text(doc), path @ ..]) => {
             let parts = json_path_parts(path);
             crate::json::get_path_text(doc, &parts).map_or(ast::Value::Null, Text)
         },
@@ -1690,9 +1712,32 @@ fn eval_scalar_function(
                 .next()
                 .map_or(ast::Value::Null, ast::Value::Json)
         },
-        (F::JsonObject, [ast::Value::Array(items)]) => json_object_from_pairs(items)?,
-        (F::JsonObject, [ast::Value::Array(keys), ast::Value::Array(vals)]) => {
+        (F::JsonbObject, [ast::Value::Array(items)]) => json_object_from_pairs(items)?,
+        (F::JsonbObject, [ast::Value::Array(keys), ast::Value::Array(vals)]) => {
             json_object_from_kv(keys, vals)?
+        },
+        (F::JsonObject, [ast::Value::Array(items)]) => {
+            if !items.len().is_multiple_of(2) {
+                return Err(Error::InvalidParameterValue(
+                    "array must have even number of elements".to_owned(),
+                ));
+            }
+            let (keys, vals): (Vec<_>, Vec<_>) = items
+                .chunks_exact(2)
+                .filter_map(|pair| pair.first().zip(pair.get(1)))
+                .unzip();
+            json_object_text_from(&keys, &vals)?
+        },
+        (F::JsonObject, [ast::Value::Array(keys), ast::Value::Array(vals)]) => {
+            if keys.len() != vals.len() {
+                return Err(Error::InvalidParameterValue(
+                    "mismatched array dimensions".to_owned(),
+                ));
+            }
+            json_object_text_from(
+                &keys.iter().collect::<Vec<_>>(),
+                &vals.iter().collect::<Vec<_>>(),
+            )?
         },
         (F::JsonbPathQueryArray, [ast::Value::Json(s) | Text(s), Text(path)]) => {
             let matches = crate::json::path_query(s, path)
@@ -1707,6 +1752,10 @@ fn eval_scalar_function(
             out.push(']');
             ast::Value::Json(out)
         },
+        (F::JsonArrayLength, [ast::Value::JsonText(s)]) => crate::json_text::elements(s)
+            .map_or(ast::Value::Null, |elements| {
+                Int(i64::try_from(elements.len()).unwrap_or(i64::MAX))
+            }),
         (F::JsonArrayLength, [ast::Value::Json(s) | Text(s)]) => {
             crate::json::array_length(s).map_or(ast::Value::Null, Int)
         },
@@ -4215,6 +4264,173 @@ fn eval_to_json(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     Ok(ast::Value::Json(json))
 }
 
+/// The `json` text of a value a `json` function reads: a `json` value's text, a `jsonb` value's
+/// display text (what casting it to `json` gives), or a text as it is.
+pub(super) fn json_text_of(value: &ast::Value) -> Cow<'_, str> {
+    match value {
+        ast::Value::JsonText(text) | ast::Value::Text(text) => Cow::Borrowed(text),
+        ast::Value::Json(canonical) => Cow::Owned(crate::json::display_form(canonical)),
+        other => Cow::Owned(crate::display::value_text(other)),
+    }
+}
+
+/// `->`, `->>`, `#>` and `#>>` on a `json` value: read the text, give a member or element as
+/// written (`->>` / `#>>`: a string's contents, SQL `NULL` for a JSON `null`), and of a key
+/// written twice the last one.
+fn json_text_op(op: ast::BinaryOp, doc: &str, right: &ast::Value) -> Result<ast::Value, Error> {
+    use ast::BinaryOp as Op;
+    let found = match (op, right) {
+        (Op::JsonGet | Op::JsonGetText, ast::Value::Text(key)) => {
+            crate::json_text::member(doc, key)
+        },
+        (Op::JsonGet | Op::JsonGetText, ast::Value::Int(index)) => {
+            crate::json_text::element(doc, *index)
+        },
+        (Op::JsonGetPath | Op::JsonGetPathText, ast::Value::Array(items)) => {
+            let Some(path) = items
+                .iter()
+                .map(|item| match item {
+                    ast::Value::Text(step) => Some(step.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(ast::Value::Null);
+            };
+            crate::json_text::at_path(doc, &path)
+        },
+        (Op::JsonGetPath | Op::JsonGetPathText, ast::Value::Text(path)) => {
+            let Some(items) = crate::executor::row::parse_array_text(path) else {
+                return Ok(ast::Value::Null);
+            };
+            return json_text_op(op, doc, &ast::Value::Array(items));
+        },
+        _ => None,
+    };
+    let Some(found) = found else {
+        return Ok(ast::Value::Null);
+    };
+    Ok(match op {
+        Op::JsonGet | Op::JsonGetPath => ast::Value::JsonText(found.to_owned()),
+        _ => crate::json_text::scalar_text(found)?.map_or(ast::Value::Null, ast::Value::Text),
+    })
+}
+
+/// Append `value` to `out` as an element of a `json` document the way the `json` builders write
+/// it: a `json` value's text as it is, a `jsonb` value's display text, an array as `[a,b]`, and
+/// any other value as [`append_json`] writes it.
+pub(super) fn append_json_kept(value: &ast::Value, out: &mut String) -> Result<(), Error> {
+    match value {
+        ast::Value::JsonText(text) => out.push_str(text),
+        ast::Value::Json(canonical) => out.push_str(&crate::json::display_form(canonical)),
+        ast::Value::Null => out.push_str("null"),
+        ast::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                append_json_kept(item, out)?;
+            }
+            out.push(']');
+        },
+        other => append_json(other, out)?,
+    }
+    Ok(())
+}
+
+/// `TO_JSON(value)`: the argument as `json` text (see [`append_json_kept`]).
+fn eval_to_json_text(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let [arg] = args else {
+        return Err(Error::FunctionArgs(
+            "to_json() expects 1 argument".to_owned(),
+        ));
+    };
+    let value = eval(arg, row)?;
+    within_value_limit(json_text_bound(&value))?;
+    let mut json = String::new();
+    append_json_kept(&value, &mut json)?;
+    Ok(ast::Value::JsonText(json))
+}
+
+/// `JSON_BUILD_OBJECT(k1, v1, ...)`: a `json` object with the members in argument order, a key
+/// given twice kept twice, written `{"k" : v, ...}`.
+fn eval_json_build_object_text(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let mut out = String::from("{");
+    let mut bound = 2usize;
+    for (i, pair) in args.chunks_exact(2).enumerate() {
+        let [key_expr, val_expr] = pair else {
+            continue;
+        };
+        let key = match eval(key_expr, row)? {
+            ast::Value::Null => {
+                return Err(Error::InvalidParameterValue(
+                    "json_build_object(): object key must not be NULL".to_owned(),
+                ));
+            },
+            other => crate::display::value_text(&other),
+        };
+        let value = eval(val_expr, row)?;
+        bound = bound
+            .saturating_add(json_string_len(&key))
+            .saturating_add(json_text_bound(&value))
+            .saturating_add(5);
+        within_value_limit(bound)?;
+        if i > 0 {
+            out.push_str(", ");
+        }
+        crate::json::append_string(&key, &mut out);
+        out.push_str(" : ");
+        append_json_kept(&value, &mut out)?;
+    }
+    out.push('}');
+    Ok(ast::Value::JsonText(out))
+}
+
+/// `JSON_BUILD_ARRAY(v1, v2, ...)`: a `json` array of the arguments in order, written `[a, b]`.
+fn eval_json_build_array_text(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let mut out = String::from("[");
+    let mut bound = 2usize;
+    for (i, arg) in args.iter().enumerate() {
+        let value = eval(arg, row)?;
+        bound = bound
+            .saturating_add(json_text_bound(&value))
+            .saturating_add(2);
+        within_value_limit(bound)?;
+        if i > 0 {
+            out.push_str(", ");
+        }
+        append_json_kept(&value, &mut out)?;
+    }
+    out.push(']');
+    Ok(ast::Value::JsonText(out))
+}
+
+/// `JSON_OBJECT(...)`: a `json` object of text keys and values in order, written
+/// `{"k" : "v", ...}`; a NULL value is `null` and a NULL key an error.
+fn json_object_text_from(keys: &[&ast::Value], vals: &[&ast::Value]) -> Result<ast::Value, Error> {
+    let mut out = String::from("{");
+    for (i, (key, value)) in keys.iter().zip(vals).enumerate() {
+        if matches!(key, ast::Value::Null) {
+            return Err(Error::InvalidParameterValue(
+                "null value not allowed for object key".to_owned(),
+            ));
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        crate::json::append_string(&text_output((*key).clone())?, &mut out);
+        out.push_str(" : ");
+        match value {
+            ast::Value::Null => out.push_str("null"),
+            other => crate::json::append_string(&text_output((*other).clone())?, &mut out),
+        }
+    }
+    out.push('}');
+    within_value_limit(out.len())?;
+    Ok(ast::Value::JsonText(out))
+}
+
 /// `ROW_TO_JSON(...)`: serialize a row to a JSON object. The analyzer lowers both forms —
 /// `row_to_json(row(a, b))` (positional field names `f1`, `f2`, …) and `row_to_json(t)` (a table /
 /// alias, keyed by real column names) — to the same interleaved `key, value, key, value, …`
@@ -4241,10 +4457,10 @@ fn eval_row_to_json(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> 
         let sep = if i == 0 { "" } else { "," };
         // Writing to a String is infallible.
         let _ = write!(out, "{sep}{}:", crate::json::string_literal(&key));
-        append_json(&value, &mut out)?;
+        append_json_kept(&value, &mut out)?;
     }
     out.push('}');
-    Ok(ast::Value::Json(out))
+    Ok(ast::Value::JsonText(out))
 }
 
 /// Report a failed `jsonb_path_*` call against the argument that actually caused it.
@@ -7038,6 +7254,14 @@ fn apply_binary(
     use ast::BinaryOp as Op;
     // An operator reads a `json` operand as the `jsonb` value it spells, so every operator answers
     // for a `json` value what it answers for that value cast to `jsonb`.
+    if let ast::Value::JsonText(doc) = left
+        && matches!(
+            op,
+            Op::JsonGet | Op::JsonGetText | Op::JsonGetPath | Op::JsonGetPathText
+        )
+    {
+        return json_text_op(op, doc, right);
+    }
     let read_as_jsonb;
     let (left, right) =
         if matches!(left, ast::Value::JsonText(_)) || matches!(right, ast::Value::JsonText(_)) {
@@ -8314,15 +8538,13 @@ const fn reads_json_as_jsonb(func: ast::ScalarFunc) -> bool {
     use ast::ScalarFunc as F;
     matches!(
         func,
-        F::JsonTypeof
-            | F::JsonArrayLength
-            | F::JsonbStripNulls
+        F::JsonbStripNulls
             | F::JsonbPretty
             | F::JsonbExists
             | F::JsonbPathExists
             | F::JsonbPathMatch
-            | F::JsonExtractPath
-            | F::JsonExtractPathText
+            | F::JsonbExtractPath
+            | F::JsonbExtractPathText
             | F::JsonbPathQueryFirst
             | F::JsonbPathQueryArray
             | F::JsonbSet

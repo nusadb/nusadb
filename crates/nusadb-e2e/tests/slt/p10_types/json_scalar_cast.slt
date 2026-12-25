@@ -47,7 +47,7 @@ SELECT id, CAST(n AS jsonb), CAST(b AS json) FROM js ORDER BY id
 query TTTT
 SELECT JSONB_BUILD_OBJECT('a', NULL), JSON_BUILD_OBJECT('a', NULL, 'b', 2), JSON_BUILD_ARRAY(NULL, 1), JSONB_BUILD_ARRAY(NULL)
 ----
-{"a": null} {"a": null, "b": 2} [null, 1] [null]
+{"a": null} {"a" : null, "b" : 2} [null, 1] [null]
 
 query T
 SELECT JSONB_BUILD_OBJECT('k', n, 'v', NULL) FROM js ORDER BY id

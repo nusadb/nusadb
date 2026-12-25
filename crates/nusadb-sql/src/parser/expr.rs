@@ -1382,8 +1382,12 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
             func: ast::SetReturningFunc::Unnest,
             args,
         }),
-        "json_array_elements" | "jsonb_array_elements" => Ok(ast::Expr::SetReturning {
+        "json_array_elements" => Ok(ast::Expr::SetReturning {
             func: ast::SetReturningFunc::JsonArrayElements,
+            args,
+        }),
+        "jsonb_array_elements" => Ok(ast::Expr::SetReturning {
+            func: ast::SetReturningFunc::JsonbArrayElements,
             args,
         }),
         "jsonb_path_query" | "json_path_query" => Ok(ast::Expr::SetReturning {
@@ -1394,8 +1398,12 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
             func: ast::SetReturningFunc::GenerateSeries,
             args,
         }),
-        "jsonb_object_keys" | "json_object_keys" => Ok(ast::Expr::SetReturning {
+        "json_object_keys" => Ok(ast::Expr::SetReturning {
             func: ast::SetReturningFunc::JsonObjectKeys,
+            args,
+        }),
+        "jsonb_object_keys" => Ok(ast::Expr::SetReturning {
+            func: ast::SetReturningFunc::JsonbObjectKeys,
             args,
         }),
         "regexp_split_to_table" => Ok(ast::Expr::SetReturning {
@@ -1412,16 +1420,28 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
             func: ast::SetReturningFunc::StringToTable,
             args,
         }),
-        "jsonb_each" | "json_each" => Ok(ast::Expr::SetReturning {
+        "json_each" => Ok(ast::Expr::SetReturning {
             func: ast::SetReturningFunc::JsonEach,
             args,
         }),
-        "jsonb_each_text" | "json_each_text" => Ok(ast::Expr::SetReturning {
+        "jsonb_each" => Ok(ast::Expr::SetReturning {
+            func: ast::SetReturningFunc::JsonbEach,
+            args,
+        }),
+        "json_each_text" => Ok(ast::Expr::SetReturning {
             func: ast::SetReturningFunc::JsonEachText,
             args,
         }),
-        "jsonb_array_elements_text" | "json_array_elements_text" => Ok(ast::Expr::SetReturning {
+        "jsonb_each_text" => Ok(ast::Expr::SetReturning {
+            func: ast::SetReturningFunc::JsonbEachText,
+            args,
+        }),
+        "json_array_elements_text" => Ok(ast::Expr::SetReturning {
             func: ast::SetReturningFunc::JsonArrayElementsText,
+            args,
+        }),
+        "jsonb_array_elements_text" => Ok(ast::Expr::SetReturning {
+            func: ast::SetReturningFunc::JsonbArrayElementsText,
             args,
         }),
         // Scalar string built-ins reachable through the ordinary call syntax. Arity and
@@ -1710,11 +1730,15 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         // JSON inspection + construction scalars.
         "json_typeof" | "jsonb_typeof" => F::JsonTypeof,
         "json_array_length" | "jsonb_array_length" => F::JsonArrayLength,
-        "to_json" | "to_jsonb" => F::ToJson,
+        "to_json" => F::ToJson,
+        "to_jsonb" => F::ToJsonb,
         "row_to_json" => F::RowToJson,
-        "json_build_object" | "jsonb_build_object" => F::JsonBuildObject,
-        "json_object" | "jsonb_object" => F::JsonObject,
-        "json_build_array" | "jsonb_build_array" => F::JsonBuildArray,
+        "json_build_object" => F::JsonBuildObject,
+        "jsonb_build_object" => F::JsonbBuildObject,
+        "json_object" => F::JsonObject,
+        "jsonb_object" => F::JsonbObject,
+        "json_build_array" => F::JsonBuildArray,
+        "jsonb_build_array" => F::JsonbBuildArray,
         "jsonb_set" | "json_set" => F::JsonbSet,
         "jsonb_set_lax" => F::JsonbSetLax,
         "xml_is_well_formed" => F::XmlIsWellFormed,
@@ -1722,12 +1746,15 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         "xml_is_well_formed_content" => F::XmlIsWellFormedContent,
         "xmlcomment" => F::XmlComment,
         "xmlconcat" => F::XmlConcat,
-        "jsonb_strip_nulls" | "json_strip_nulls" => F::JsonbStripNulls,
+        "jsonb_strip_nulls" => F::JsonbStripNulls,
+        "json_strip_nulls" => F::JsonStripNulls,
         "jsonb_pretty" | "json_pretty" => F::JsonbPretty,
         "jsonb_path_exists" | "json_path_exists" => F::JsonbPathExists,
         "jsonb_path_match" | "json_path_match" => F::JsonbPathMatch,
-        "jsonb_extract_path" | "json_extract_path" => F::JsonExtractPath,
-        "jsonb_extract_path_text" | "json_extract_path_text" => F::JsonExtractPathText,
+        "json_extract_path" => F::JsonExtractPath,
+        "jsonb_extract_path" => F::JsonbExtractPath,
+        "json_extract_path_text" => F::JsonExtractPathText,
+        "jsonb_extract_path_text" => F::JsonbExtractPathText,
         "jsonb_insert" | "json_insert" => F::JsonbInsert,
         "jsonb_path_query_first" | "json_path_query_first" => F::JsonbPathQueryFirst,
         "jsonb_path_query_array" | "json_path_query_array" => F::JsonbPathQueryArray,
@@ -1934,10 +1961,13 @@ pub(super) fn aggregate_func(name: &str) -> Option<ast::AggregateFunc> {
         "min" => Some(Min),
         "max" => Some(Max),
         "array_agg" => Some(ast::AggregateFunc::ArrayAgg),
-        // JSON_AGG and JSONB_AGG both collect into a JSON array (our JSON type is binary-backed).
-        "jsonb_agg" | "json_agg" => Some(ast::AggregateFunc::JsonAgg),
-        // JSON_OBJECT_AGG / JSONB_OBJECT_AGG aggregate (key, value) pairs into a JSON object.
-        "json_object_agg" | "jsonb_object_agg" => Some(ast::AggregateFunc::JsonObjectAgg),
+        // JSON_AGG collects into a json array written in the reference's layout, JSONB_AGG into a
+        // jsonb array.
+        "json_agg" => Some(ast::AggregateFunc::JsonAgg),
+        "jsonb_agg" => Some(ast::AggregateFunc::JsonbAgg),
+        // JSON_OBJECT_AGG / JSONB_OBJECT_AGG aggregate (key, value) pairs into a json / jsonb object.
+        "json_object_agg" => Some(ast::AggregateFunc::JsonObjectAgg),
+        "jsonb_object_agg" => Some(ast::AggregateFunc::JsonbObjectAgg),
         // EVERY is the SQL-standard alias for BOOL_AND.
         "bool_and" | "every" => Some(ast::AggregateFunc::BoolAnd),
         "bool_or" => Some(ast::AggregateFunc::BoolOr),
@@ -1993,6 +2023,18 @@ pub(super) fn convert_order_by_items(
         .collect()
 }
 
+/// Whether `ORDER BY` inside the aggregate `func` is accepted: it changes the result of the
+/// order-sensitive collectors only.
+const fn takes_order_by(func: ast::AggregateFunc) -> bool {
+    matches!(
+        func,
+        ast::AggregateFunc::ArrayAgg
+            | ast::AggregateFunc::JsonAgg
+            | ast::AggregateFunc::JsonbAgg
+            | ast::AggregateFunc::StringAgg
+    )
+}
+
 pub(super) fn convert_aggregate(
     func: ast::AggregateFunc,
     args: Vec<sql::FunctionArg>,
@@ -2000,15 +2042,7 @@ pub(super) fn convert_aggregate(
     filter: Option<Box<ast::Expr>>,
     order_by: Vec<ast::OrderByItem>,
 ) -> Result<ast::Expr, Error> {
-    // `ORDER BY` inside an aggregate only changes the result of the order-sensitive collectors.
-    if !order_by.is_empty()
-        && !matches!(
-            func,
-            ast::AggregateFunc::ArrayAgg
-                | ast::AggregateFunc::JsonAgg
-                | ast::AggregateFunc::StringAgg
-        )
-    {
+    if !order_by.is_empty() && !takes_order_by(func) {
         return unsupported(
             "ORDER BY inside an aggregate is only supported for ARRAY_AGG / JSONB_AGG / STRING_AGG",
         );
@@ -2037,7 +2071,10 @@ pub(super) fn convert_aggregate(
     // object key (text), the value any JSON value. Unlike the statistical two-arg aggregates the value
     // is not numeric-constrained, so it has its own block (like STRING_AGG). DISTINCT / ORDER BY are
     // not supported for the object form.
-    if matches!(func, ast::AggregateFunc::JsonObjectAgg) {
+    if matches!(
+        func,
+        ast::AggregateFunc::JsonObjectAgg | ast::AggregateFunc::JsonbObjectAgg
+    ) {
         if distinct {
             return unsupported("JSON_OBJECT_AGG does not support DISTINCT");
         }

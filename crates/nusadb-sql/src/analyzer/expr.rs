@@ -507,7 +507,10 @@ pub(super) fn analyze_expr_agg(
                 // JSON_OBJECT_AGG(key, value) also takes a second per-row argument, but the value may
                 // be any type (serialized to JSON), so it is not numeric-constrained like the
                 // statistical two-arg aggregates.
-                let json_obj = matches!(func, ast::AggregateFunc::JsonObjectAgg);
+                let json_obj = matches!(
+                    func,
+                    ast::AggregateFunc::JsonObjectAgg | ast::AggregateFunc::JsonbObjectAgg
+                );
                 let typed_arg2 = if json_obj {
                     match arg2 {
                         Some(a2) => Some(analyze_expr(a2, scope, catalog, None)?),
@@ -1666,7 +1669,10 @@ pub(super) fn analyze_scalar_function(
         return analyze_array_replace(func, args, scope, catalog, aggregates);
     }
     // JSONB_EXTRACT_PATH[_TEXT](json, VARIADIC path text) is variadic — not table-shaped.
-    if matches!(func, F::JsonExtractPath | F::JsonExtractPathText) {
+    if matches!(
+        func,
+        F::JsonExtractPath | F::JsonExtractPathText | F::JsonbExtractPath | F::JsonbExtractPathText
+    ) {
         return analyze_json_extract_path(func, args, scope, catalog, aggregates);
     }
     // XMLCONCAT(VARIADIC xml) is variadic — not table-shaped.
@@ -1985,7 +1991,15 @@ pub(super) fn analyze_scalar_function(
     }
     // TO_JSON / JSON_BUILD_OBJECT / JSON_BUILD_ARRAY take arguments of any type and return JSON — not
     // expressible with the fixed-type table.
-    if matches!(func, F::ToJson | F::JsonBuildObject | F::JsonBuildArray) {
+    if matches!(
+        func,
+        F::ToJson
+            | F::ToJsonb
+            | F::JsonBuildObject
+            | F::JsonbBuildObject
+            | F::JsonBuildArray
+            | F::JsonbBuildArray
+    ) {
         return analyze_json_construct(func, args, scope, catalog, aggregates);
     }
     // ROW_TO_JSON expands a ROW(...) constructor into a JSON object; its single argument is a row,
@@ -2130,7 +2144,9 @@ pub(super) fn analyze_scalar_function(
         F::JsonTypeof | F::JsonbPretty => ScalarSig::Fixed(&[ColumnType::Json], &[], Text),
         F::JsonArrayLength => ScalarSig::Fixed(&[ColumnType::Json], &[], Int),
         // JSONB_STRIP_NULLS(json) → JSON.
-        F::JsonbStripNulls => ScalarSig::Fixed(&[ColumnType::Json], &[], ColumnType::Json),
+        F::JsonbStripNulls | F::JsonStripNulls => {
+            ScalarSig::Fixed(&[ColumnType::Json], &[], ColumnType::Json)
+        },
         // JSONB_PATH_EXISTS(json, path) → BOOL.
         F::JsonbPathExists | F::JsonbExists => {
             ScalarSig::Fixed(&[ColumnType::Json, Text], &[], ColumnType::Bool)
@@ -2171,7 +2187,7 @@ pub(super) fn analyze_scalar_function(
             ScalarSig::Fixed(&[ColumnType::Json, Text], &[], ColumnType::Json)
         },
         // JSON_OBJECT(pairs text[]) or JSON_OBJECT(keys text[], values text[]) → JSON object.
-        F::JsonObject => ScalarSig::Fixed(
+        F::JsonObject | F::JsonbObject => ScalarSig::Fixed(
             &[ColumnType::Array(nusadb_core::engine::ArrayElem::Text)],
             &[ColumnType::Array(nusadb_core::engine::ArrayElem::Text)],
             ColumnType::Json,
@@ -2385,6 +2401,8 @@ pub(super) fn analyze_scalar_function(
         | F::TrimArray
         | F::JsonExtractPath
         | F::JsonExtractPathText
+        | F::JsonbExtractPath
+        | F::JsonbExtractPathText
         | F::XmlConcat
         | F::ArrayNdims
         | F::ArrayFits
@@ -2425,9 +2443,12 @@ pub(super) fn analyze_scalar_function(
         | F::TsTzRange
         | F::RangeMerge
         | F::ToJson
+        | F::ToJsonb
         | F::RowToJson
         | F::JsonBuildObject
+        | F::JsonbBuildObject
         | F::JsonBuildArray
+        | F::JsonbBuildArray
         | F::NumNonNulls
         | F::NumNulls
         | F::IsFinite
@@ -2586,7 +2607,7 @@ fn analyze_json_construct(
 ) -> Result<TypedExpr, Error> {
     use ast::ScalarFunc as F;
     let name = func.name();
-    if func == F::ToJson && args.len() != 1 {
+    if matches!(func, F::ToJson | F::ToJsonb) && args.len() != 1 {
         return Err(Error::FunctionArgs(format!(
             "{name}() expects 1 argument, got {}",
             args.len()
@@ -2595,7 +2616,7 @@ fn analyze_json_construct(
     // A row value is an object: `to_json(ROW(1, 'x'))` keys its fields `f1`, `f2`, and
     // `to_json(t)` of a table or alias in the FROM clause keys them by column name, as
     // `row_to_json` does. A column of that name is read as the column.
-    if func == F::ToJson
+    if matches!(func, F::ToJson | F::ToJsonb)
         && let [arg] = args
         && match arg {
             ast::Expr::Row(_) => true,
@@ -2608,9 +2629,18 @@ fn analyze_json_construct(
             _ => false,
         }
     {
-        return analyze_row_to_json(args, scope, catalog, aggregates);
+        let object = analyze_row_to_json(args, scope, catalog, aggregates)?;
+        // `to_jsonb` of a row is the `jsonb` value of the object `row_to_json` writes.
+        return Ok(if func == F::ToJsonb {
+            TypedExpr {
+                kind: TypedExprKind::Cast(Box::new(object), false, true),
+                ty: ColumnType::Json,
+            }
+        } else {
+            object
+        });
     }
-    if func == F::JsonBuildObject && !args.len().is_multiple_of(2) {
+    if matches!(func, F::JsonBuildObject | F::JsonbBuildObject) && !args.len().is_multiple_of(2) {
         return Err(Error::FunctionArgs(format!(
             "{name}() requires an even number of arguments (key, value pairs), got {}",
             args.len()
@@ -2621,8 +2651,8 @@ fn analyze_json_construct(
     // An object builder's *key* (every even position) must not be null, so a bare NULL there keeps
     // the ordinary typing that rejects it; its values (odd positions) accept one like the array form.
     let allow_bare_null = |i: usize| match func {
-        F::ToJson | F::JsonBuildArray => true,
-        F::JsonBuildObject => i % 2 == 1,
+        F::ToJson | F::ToJsonb | F::JsonBuildArray | F::JsonbBuildArray => true,
+        F::JsonBuildObject | F::JsonbBuildObject => i % 2 == 1,
         _ => false,
     };
     let mut typed = Vec::with_capacity(args.len());
@@ -3003,7 +3033,7 @@ fn analyze_json_extract_path(
         }
         analyzed.push(elem);
     }
-    let ty = if func == F::JsonExtractPathText {
+    let ty = if matches!(func, F::JsonExtractPathText | F::JsonbExtractPathText) {
         ColumnType::Text
     } else {
         ColumnType::Json

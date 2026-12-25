@@ -1097,9 +1097,9 @@ fn a_whole_row_through_a_parent_is_the_parents_columns() {
             .collect::<Vec<_>>()
     };
     let expected = json(vec![
-        r#"{"id": 1, "v": 0, "z": 7}"#,
-        r#"{"id": 2, "v": 0, "z": 7}"#,
-        r#"{"id": 3, "v": 0, "z": 7}"#,
+        r#"{"id":1,"v":0,"z":7}"#,
+        r#"{"id":2,"v":0,"z":7}"#,
+        r#"{"id":3,"v":0,"z":7}"#,
     ]);
     for role in ["whole", "narrow"] {
         for sql in [
@@ -1135,7 +1135,7 @@ fn a_whole_row_through_a_parent_is_the_parents_columns() {
             "narrow",
             "DELETE FROM ip WHERE id = 3 RETURNING row_to_json(ip)::text"
         )),
-        json(vec![r#"{"id": 3, "v": 0, "z": 7}"#])
+        json(vec![r#"{"id":3,"v":0,"z":7}"#])
     );
     // Named directly, a table's whole row is its own.
     assert_eq!(
@@ -1144,7 +1144,7 @@ fn a_whole_row_through_a_parent_is_the_parents_columns() {
             ROOT,
             "UPDATE ONLY ic SET v = 5 RETURNING row_to_json(ic)::text"
         )),
-        json(vec![r#"{"id": 2, "v": 5, "extra": "secret", "z": 7}"#])
+        json(vec![r#"{"id":2,"v":5,"extra":"secret","z":7}"#])
     );
 }
 

@@ -433,8 +433,8 @@ async fn a_wildcard_returning_through_a_parent_is_the_parents_columns_over_the_w
         ])
     );
     let rows = vec![
-        vec![field(r#"{"id": 1, "v": 13}"#)],
-        vec![field(r#"{"id": 2, "v": 23}"#)],
+        vec![field(r#"{"id":1,"v":13}"#)],
+        vec![field(r#"{"id":2,"v":23}"#)],
     ];
     let whole = "UPDATE ip SET v = v + 1 RETURNING row_to_json(ip)";
     assert_eq!(run_extended(&mut clerk, whole).await, Outcome::Rows(rows));
@@ -502,7 +502,7 @@ async fn a_write_reads_a_whole_row_with_select_on_every_column() {
 
     // Each column granted is as good as the table.
     ok(&mut root, "GRANT SELECT (secret) ON t TO clerk").await;
-    let row = r#"{"id": 1, "a": 3, "secret": "hunter2"}"#.to_owned();
+    let row = r#"{"id":1,"a":3,"secret":"hunter2"}"#.to_owned();
     assert_eq!(ok(&mut clerk, sql).await, vec![vec![Some(row.clone())]]);
     assert_eq!(
         run_extended(&mut clerk, sql).await,
@@ -520,7 +520,7 @@ async fn a_row_of_named_columns_needs_select_on_those_columns_only() {
     let mut clerk = open(&engine, "clerk").await;
     assert_eq!(
         ok(&mut clerk, "SELECT row_to_json(ROW(id, a)) FROM t").await,
-        vec![vec![Some(r#"{"f1": 1, "f2": 2}"#.to_owned())]]
+        vec![vec![Some(r#"{"f1":1,"f2":2}"#.to_owned())]]
     );
     assert_eq!(
         ok(
@@ -528,7 +528,7 @@ async fn a_row_of_named_columns_needs_select_on_those_columns_only() {
             "SELECT row_to_json(d) FROM (SELECT id, a FROM t) d"
         )
         .await,
-        vec![vec![Some(r#"{"id": 1, "a": 2}"#.to_owned())]]
+        vec![vec![Some(r#"{"id":1,"a":2}"#.to_owned())]]
     );
     denied_both(&mut clerk, "SELECT row_to_json(ROW(id, secret)) FROM t").await;
 }
@@ -580,7 +580,7 @@ async fn a_cached_whole_row_read_is_refused_after_a_revoke() {
     ok(&mut root, "GRANT SELECT (id, a, secret) ON t TO clerk").await;
     let mut clerk = open(&engine, "clerk").await;
     let sql = "SELECT row_to_json(t) FROM t";
-    let row = r#"{"id": 1, "a": 2, "secret": "hunter2"}"#.to_owned();
+    let row = r#"{"id":1,"a":2,"secret":"hunter2"}"#.to_owned();
     for _ in 0..2 {
         assert_eq!(ok(&mut clerk, sql).await, vec![vec![Some(row.clone())]]);
     }

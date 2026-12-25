@@ -252,7 +252,7 @@ pub(super) fn columnar_call_shape(call: &AggregateCall) -> Option<ColumnarShape>
     }
     if matches!(
         call.func,
-        F::Grouping | F::ArrayAgg | F::JsonAgg | F::JsonObjectAgg
+        F::Grouping | F::ArrayAgg | F::JsonAgg | F::JsonbAgg | F::JsonObjectAgg | F::JsonbObjectAgg
     ) || call.func.is_two_arg()
     {
         return None;

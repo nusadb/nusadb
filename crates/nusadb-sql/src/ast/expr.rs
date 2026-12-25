@@ -382,18 +382,21 @@ pub enum Expr {
 pub enum SetReturningFunc {
     /// `UNNEST(arr)` — expand an array into one row per element, in array order.
     Unnest,
-    /// `JSON_ARRAY_ELEMENTS(json)` / `JSONB_ARRAY_ELEMENTS(json)` — one row per element of a JSON
-    /// array, each as `JSON`.
+    /// `JSON_ARRAY_ELEMENTS(json)`: one row per element of a JSON array, each as written.
     JsonArrayElements,
+    /// `JSONB_ARRAY_ELEMENTS(jsonb)`: one row per element of a JSON array, each as `jsonb`.
+    JsonbArrayElements,
     /// `JSONB_PATH_QUERY(json, path)` / `JSON_PATH_QUERY(json, path)` — one row per `jsonpath` match
     /// in the document, each as `JSON`.
     JsonPathQuery,
     /// `GENERATE_SERIES(start, stop [, step])` — one `INT` row per value in the inclusive series from
     /// `start` to `stop` stepping by `step` (default `1`).
     GenerateSeries,
-    /// `JSONB_OBJECT_KEYS(json)` / `JSON_OBJECT_KEYS(json)` — one `TEXT` row per top-level field name
-    /// of a JSON object.
+    /// `JSON_OBJECT_KEYS(json)`: one `TEXT` row per top-level field name of a JSON object, in the
+    /// order written, a key written twice listed twice.
     JsonObjectKeys,
+    /// `JSONB_OBJECT_KEYS(jsonb)`: one `TEXT` row per top-level field name, in `jsonb` key order.
+    JsonbObjectKeys,
     /// `REGEXP_SPLIT_TO_TABLE(s, pattern [, flags])` — one `TEXT` row per piece of `s` split on each
     /// match of `pattern` (the set-returning form of `REGEXP_SPLIT_TO_ARRAY`).
     RegexpSplitToTable,
@@ -404,15 +407,21 @@ pub enum SetReturningFunc {
     /// `STRING_TO_TABLE(s, sep)` — one `TEXT` row per piece of `s` split on the literal separator
     /// `sep` (the set-returning form of `STRING_TO_ARRAY`).
     StringToTable,
-    /// `JSON_ARRAY_ELEMENTS_TEXT(json)` / `JSONB_ARRAY_ELEMENTS_TEXT(json)` — one `TEXT` row per
-    /// element of a JSON array (a string element's raw contents, a JSON `null` as SQL `NULL`).
+    /// `JSON_ARRAY_ELEMENTS_TEXT(json)`: one `TEXT` row per element of a JSON array (a string
+    /// element's contents, a JSON `null` as SQL `NULL`, any other element as written).
     JsonArrayElementsText,
-    /// `JSONB_EACH(json)` / `JSON_EACH(json)` — one row per top-level member of a JSON object, as
-    /// `(key TEXT, value JSON)`. A *pair* function: see [`SetReturningFunc::pair_value_type`].
+    /// `JSONB_ARRAY_ELEMENTS_TEXT(jsonb)`: [`Self::JsonArrayElementsText`] over a `jsonb` value.
+    JsonbArrayElementsText,
+    /// `JSON_EACH(json)`: one row per top-level member of a JSON object, as `(key TEXT, value
+    /// JSON)`, in the order written. A *pair* function: see [`SetReturningFunc::pair_value_type`].
     JsonEach,
-    /// `JSONB_EACH_TEXT(json)` / `JSON_EACH_TEXT(json)` — like [`Self::JsonEach`] but the value is
-    /// `TEXT` (a string member's raw contents, a JSON `null` as SQL `NULL`).
+    /// `JSONB_EACH(jsonb)`: [`Self::JsonEach`] over a `jsonb` value, in `jsonb` key order.
+    JsonbEach,
+    /// `JSON_EACH_TEXT(json)`: like [`Self::JsonEach`] but the value is `TEXT` (a string member's
+    /// contents, a JSON `null` as SQL `NULL`).
     JsonEachText,
+    /// `JSONB_EACH_TEXT(jsonb)`: [`Self::JsonEachText`] over a `jsonb` value.
+    JsonbEachText,
 }
 
 impl SetReturningFunc {
@@ -422,15 +431,20 @@ impl SetReturningFunc {
         match self {
             Self::Unnest => "unnest",
             Self::JsonArrayElements => "json_array_elements",
+            Self::JsonbArrayElements => "jsonb_array_elements",
             Self::JsonPathQuery => "jsonb_path_query",
             Self::GenerateSeries => "generate_series",
-            Self::JsonObjectKeys => "jsonb_object_keys",
+            Self::JsonObjectKeys => "json_object_keys",
+            Self::JsonbObjectKeys => "jsonb_object_keys",
             Self::RegexpSplitToTable => "regexp_split_to_table",
             Self::RegexpMatches => "regexp_matches",
             Self::StringToTable => "string_to_table",
-            Self::JsonArrayElementsText => "jsonb_array_elements_text",
-            Self::JsonEach => "jsonb_each",
-            Self::JsonEachText => "jsonb_each_text",
+            Self::JsonArrayElementsText => "json_array_elements_text",
+            Self::JsonbArrayElementsText => "jsonb_array_elements_text",
+            Self::JsonEach => "json_each",
+            Self::JsonbEach => "jsonb_each",
+            Self::JsonEachText => "json_each_text",
+            Self::JsonbEachText => "jsonb_each_text",
         }
     }
 
@@ -444,8 +458,8 @@ impl SetReturningFunc {
     #[must_use]
     pub const fn pair_value_type(self) -> Option<nusadb_core::ColumnType> {
         match self {
-            Self::JsonEach => Some(nusadb_core::ColumnType::Json),
-            Self::JsonEachText => Some(nusadb_core::ColumnType::Text),
+            Self::JsonEach | Self::JsonbEach => Some(nusadb_core::ColumnType::Json),
+            Self::JsonEachText | Self::JsonbEachText => Some(nusadb_core::ColumnType::Text),
             _ => None,
         }
     }
@@ -979,28 +993,41 @@ pub enum ScalarFunc {
     /// `JSON_ARRAY_LENGTH(json)` / `JSONB_ARRAY_LENGTH(json)` — the element count of a JSON array as
     /// `INT`; `NULL` if `json` is not an array.
     JsonArrayLength,
-    /// `TO_JSON(value)` / `TO_JSONB(value)` — convert any value to its JSON representation.
+    /// `TO_JSON(value)`: any value as `json` text.
     ToJson,
-    /// `JSON_BUILD_OBJECT(k1, v1, ...)` / `JSONB_BUILD_OBJECT(...)` — build a JSON object from
-    /// alternating key/value arguments (even arity; keys become text).
+    /// `TO_JSONB(value)`: any value as a `jsonb` value.
+    ToJsonb,
+    /// `JSON_BUILD_OBJECT(k1, v1, ...)`: a `json` object from alternating key/value arguments (even
+    /// arity; keys become text), members in argument order.
     JsonBuildObject,
+    /// `JSONB_BUILD_OBJECT(k1, v1, ...)`: [`Self::JsonBuildObject`] as a `jsonb` value.
+    JsonbBuildObject,
     /// `JSON_OBJECT(pairs)` / `JSON_OBJECT(keys, values)` — build a JSON object from a flat key/value
     /// text array (even length) or from parallel key/value text arrays. Values are stored as JSON
     /// strings; a NULL value becomes JSON `null`; a NULL key errors. Result `JSON`.
     JsonObject,
-    /// `JSON_BUILD_ARRAY(v1, v2, ...)` / `JSONB_BUILD_ARRAY(...)` — build a JSON array from the
-    /// arguments in order (any arity, including none; each value at its natural type).
+    /// `JSONB_OBJECT(pairs)` / `JSONB_OBJECT(keys, values)`: [`Self::JsonObject`] as `jsonb`.
+    JsonbObject,
+    /// `JSON_BUILD_ARRAY(v1, v2, ...)`: a `json` array of the arguments in order (any arity,
+    /// including none; each value at its natural type).
     JsonBuildArray,
+    /// `JSONB_BUILD_ARRAY(v1, v2, ...)`: [`Self::JsonBuildArray`] as a `jsonb` value.
+    JsonbBuildArray,
     /// `ROW_TO_JSON(row(...))` — serialize a row-value constructor to a JSON object, naming the
     /// fields `f1`, `f2`, … in order, as `JSON`. Only the `ROW(...)` / `(a, b, …)` form is
     /// supported; whole-table-row references (`row_to_json(t)` with real column names) are not yet.
     RowToJson,
-    /// `JSONB_EXTRACT_PATH(json, VARIADIC path text)` / `JSON_EXTRACT_PATH(...)` — the value at the
-    /// key/index path, as `JSON` (the variadic form of `#>`); `NULL` if any step is missing.
+    /// `JSON_EXTRACT_PATH(json, VARIADIC path text)`: the value at the key/index path as written
+    /// (the variadic form of `#>`); `NULL` if any step is missing.
     JsonExtractPath,
-    /// `JSONB_EXTRACT_PATH_TEXT(json, VARIADIC path text)` / `JSON_EXTRACT_PATH_TEXT(...)` — the value
-    /// at the path as `TEXT` (the variadic form of `#>>`; a JSON `null` becomes SQL `NULL`).
+    /// `JSONB_EXTRACT_PATH(jsonb, VARIADIC path text)`: [`Self::JsonExtractPath`] over `jsonb`.
+    JsonbExtractPath,
+    /// `JSON_EXTRACT_PATH_TEXT(json, VARIADIC path text)`: the value at the path as `TEXT` (the
+    /// variadic form of `#>>`; a JSON `null` becomes SQL `NULL`).
     JsonExtractPathText,
+    /// `JSONB_EXTRACT_PATH_TEXT(jsonb, VARIADIC path text)`: [`Self::JsonExtractPathText`] over
+    /// `jsonb`.
+    JsonbExtractPathText,
     /// `JSONB_SET(target, path, new_value [, create_missing])` — replace the value at `path` (a
     /// `TEXT[]` of object keys / array indices) with `new_value`.
     JsonbSet,
@@ -1023,9 +1050,11 @@ pub enum ScalarFunc {
     /// `XMLCONCAT(xml, ...)` — the concatenation of its `XML` arguments, as `XML`. `NULL` arguments
     /// are skipped; all-`NULL` yields `NULL`.
     XmlConcat,
-    /// `JSONB_STRIP_NULLS(json)` — recursively drop object members whose value is JSON `null`, as
-    /// `JSON`.
+    /// `JSONB_STRIP_NULLS(jsonb)`: recursively drop object members whose value is JSON `null`.
     JsonbStripNulls,
+    /// `JSON_STRIP_NULLS(json)`: [`Self::JsonbStripNulls`] over the text, keeping every other value
+    /// as written.
+    JsonStripNulls,
     /// `JSONB_PRETTY(json)` — the JSON re-serialized with indentation, as `TEXT`.
     JsonbPretty,
     /// `JSONB_PATH_EXISTS(json, path)` / `JSON_PATH_EXISTS(json, path)` — whether the `jsonpath`
@@ -1357,12 +1386,18 @@ impl ScalarFunc {
             Self::JsonTypeof => "json_typeof",
             Self::JsonArrayLength => "json_array_length",
             Self::ToJson => "to_json",
+            Self::ToJsonb => "to_jsonb",
             Self::RowToJson => "row_to_json",
             Self::JsonBuildObject => "json_build_object",
+            Self::JsonbBuildObject => "jsonb_build_object",
             Self::JsonObject => "json_object",
+            Self::JsonbObject => "jsonb_object",
             Self::JsonBuildArray => "json_build_array",
-            Self::JsonExtractPath => "jsonb_extract_path",
-            Self::JsonExtractPathText => "jsonb_extract_path_text",
+            Self::JsonbBuildArray => "jsonb_build_array",
+            Self::JsonExtractPath => "json_extract_path",
+            Self::JsonbExtractPath => "jsonb_extract_path",
+            Self::JsonExtractPathText => "json_extract_path_text",
+            Self::JsonbExtractPathText => "jsonb_extract_path_text",
             Self::JsonbSet => "jsonb_set",
             Self::JsonbSetLax => "jsonb_set_lax",
             Self::XmlIsWellFormed => "xml_is_well_formed",
@@ -1371,6 +1406,7 @@ impl ScalarFunc {
             Self::XmlComment => "xmlcomment",
             Self::XmlConcat => "xmlconcat",
             Self::JsonbStripNulls => "jsonb_strip_nulls",
+            Self::JsonStripNulls => "json_strip_nulls",
             Self::JsonbPretty => "jsonb_pretty",
             Self::JsonbPathExists => "jsonb_path_exists",
             Self::JsonbPathMatch => "jsonb_path_match",
@@ -1651,14 +1687,19 @@ pub enum AggregateFunc {
     /// `ARRAY_AGG(expr)` — collect every input value (including `NULL`s) of `expr` into an array, in
     /// input order; an empty group yields `NULL`. Result type is an array of `expr`'s type.
     ArrayAgg,
-    /// `JSONB_AGG(expr)` / `JSON_AGG(expr)` — collect every input value (a `NULL` becomes JSON `null`)
-    /// into a JSON array, in input order; an empty group yields `NULL`. The argument may be any type
-    /// (serialized to JSON per element). Result `JSON`.
+    /// `JSON_AGG(expr)`: collect every input value (a `NULL` becomes JSON `null`) into a `json`
+    /// array, in input order; an empty group yields `NULL`. The argument may be any type
+    /// (serialized to JSON per element).
     JsonAgg,
-    /// `JSON_OBJECT_AGG(key, value)` / `JSONB_OBJECT_AGG` — aggregate key/value pairs into a JSON
-    /// object. A NULL key errors; a NULL value becomes JSON `null`; duplicate keys keep the last value
-    /// (our JSON is binary-backed, so keys dedup). Result `JSON`; an empty group yields `NULL`.
+    /// `JSONB_AGG(expr)`: [`Self::JsonAgg`] as a `jsonb` value.
+    JsonbAgg,
+    /// `JSON_OBJECT_AGG(key, value)`: aggregate key/value pairs into a `json` object, in input
+    /// order, a key given twice kept twice. A NULL key errors; a NULL value becomes JSON `null`;
+    /// an empty group yields `NULL`.
     JsonObjectAgg,
+    /// `JSONB_OBJECT_AGG(key, value)`: [`Self::JsonObjectAgg`] as a `jsonb` value, of a key given
+    /// twice its last value.
+    JsonbObjectAgg,
     /// `BOOL_AND(expr)` — `TRUE` iff every non-`NULL` boolean input is `TRUE`; `NULL` for an empty
     /// group. Result `BOOL`.
     BoolAnd,
@@ -1753,7 +1794,9 @@ impl AggregateFunc {
             Self::CumeDist => "cume_dist",
             Self::ArrayAgg => "array_agg",
             Self::JsonAgg => "json_agg",
+            Self::JsonbAgg => "jsonb_agg",
             Self::JsonObjectAgg => "json_object_agg",
+            Self::JsonbObjectAgg => "jsonb_object_agg",
             Self::BoolAnd => "bool_and",
             Self::BoolOr => "bool_or",
             Self::Stddev => "stddev",

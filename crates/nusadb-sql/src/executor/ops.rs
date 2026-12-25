@@ -3873,6 +3873,103 @@ fn run_vector_knn(
     Ok(knn)
 }
 
+/// `json_each` / `json_each_text` (by `func`) of one document: its members in the order written,
+/// a key written twice listed twice, each value as written (`json_each_text`: a string's contents,
+/// SQL `NULL` for a JSON `null`). A NULL document yields no rows.
+///
+/// # Errors
+/// `22023` when the document is not an object.
+fn json_text_members(
+    func: ast::SetReturningFunc,
+    document: &ast::Value,
+) -> Result<Vec<(ast::Value, ast::Value)>, Error> {
+    if matches!(document, ast::Value::Null) {
+        return Ok(Vec::new());
+    }
+    let text = eval::json_text_of(document);
+    let members = crate::json_text::members(&text).ok_or_else(|| Error::Coded {
+        message: if crate::json_text::kind(&text) == "array" {
+            "cannot deconstruct an array as an object".to_owned()
+        } else {
+            "cannot deconstruct a scalar".to_owned()
+        },
+        sqlstate: "22023",
+    })?;
+    members
+        .into_iter()
+        .map(|(key, value)| {
+            let value = if func == ast::SetReturningFunc::JsonEachText {
+                crate::json_text::scalar_text(value)?.map_or(ast::Value::Null, ast::Value::Text)
+            } else {
+                ast::Value::JsonText(value.to_owned())
+            };
+            Ok((ast::Value::Text(key), value))
+        })
+        .collect()
+}
+
+/// `json_array_elements`, `json_array_elements_text` or `json_object_keys` (by `func`) of one
+/// document, read from its text in the order written.
+///
+/// # Errors
+/// `22023` when the document is not an array (an object for `json_object_keys`), as the
+/// reference refuses one.
+fn json_text_rows(
+    func: ast::SetReturningFunc,
+    document: &ast::Value,
+) -> Result<Vec<ast::Value>, Error> {
+    use ast::SetReturningFunc as Srf;
+    if matches!(document, ast::Value::Null) {
+        return Ok(Vec::new());
+    }
+    let text = eval::json_text_of(document);
+    let refuse = |what: &str| Error::Coded {
+        message: what.to_owned(),
+        sqlstate: "22023",
+    };
+    let kind = crate::json_text::kind(&text);
+    if func == Srf::JsonObjectKeys {
+        let members = crate::json_text::members(&text).ok_or_else(|| {
+            refuse(&format!(
+                "cannot call json_object_keys on {}",
+                article(kind)
+            ))
+        })?;
+        return Ok(members
+            .into_iter()
+            .map(|(key, _)| ast::Value::Text(key))
+            .collect());
+    }
+    let elements = crate::json_text::elements(&text).ok_or_else(|| {
+        let what = if kind == "object" {
+            "a non-array"
+        } else {
+            "a scalar"
+        };
+        refuse(&format!("cannot call {} on {what}", func.name()))
+    })?;
+    elements
+        .into_iter()
+        .map(|element| {
+            if func == Srf::JsonArrayElementsText {
+                Ok(crate::json_text::scalar_text(element)?
+                    .map_or(ast::Value::Null, ast::Value::Text))
+            } else {
+                Ok(ast::Value::JsonText(element.to_owned()))
+            }
+        })
+        .collect()
+}
+
+/// "an object", "an array" or "a scalar", for the kind `json_text::kind` names.
+fn article(kind: &str) -> &'static str {
+    match kind {
+        "object" => "an object",
+        "array" => "an array",
+        _ => "a scalar",
+    }
+}
+
 /// A set-returning function's first argument, a `json` value read as the `jsonb` value it spells.
 fn jsonb_argument(value: ast::Value) -> Result<ast::Value, Error> {
     match value {
@@ -3896,6 +3993,9 @@ fn eval_set_returning_pairs(
     let document = args
         .first()
         .map_or(Ok(ast::Value::Null), |a| eval::eval(a, row))?;
+    if matches!(func, Srf::JsonEach | Srf::JsonEachText) {
+        return json_text_members(func, &document);
+    }
     let document = jsonb_argument(document)?;
     // A NULL document yields no rows, like every other set-returning function here.
     let ast::Value::Json(doc) = document else {
@@ -3912,19 +4012,19 @@ fn eval_set_returning_pairs(
     let _tree = match eval::hold_tree(crate::json::tree_size(&doc)) {
         Ok(held) => held,
         Err(refused) => {
-            if !matches!(func, Srf::JsonEach | Srf::JsonEachText) {
+            if !matches!(func, Srf::JsonbEach | Srf::JsonbEachText) {
                 return Err(refused);
             }
-            return eval::members_by_items(&doc, func == Srf::JsonEachText)?.ok_or_else(refuse);
+            return eval::members_by_items(&doc, func == Srf::JsonbEachText)?.ok_or_else(refuse);
         },
     };
     match func {
-        Srf::JsonEach => Ok(crate::json::each(&doc)
+        Srf::JsonbEach => Ok(crate::json::each(&doc)
             .ok_or_else(refuse)?
             .into_iter()
             .map(|(key, value)| (ast::Value::Text(key), ast::Value::Json(value)))
             .collect()),
-        Srf::JsonEachText => Ok(crate::json::each_text(&doc)
+        Srf::JsonbEachText => Ok(crate::json::each_text(&doc)
             .ok_or_else(refuse)?
             .into_iter()
             .map(|(key, value)| {
@@ -3988,7 +4088,15 @@ fn eval_set_returning(
     let first = args
         .first()
         .map_or(Ok(ast::Value::Null), |a| eval::eval(a, row))?;
-    let first = jsonb_argument(first)?;
+    // The `json` functions read the text; every other one reads a `json` value as `jsonb`.
+    let first = if matches!(
+        func,
+        Srf::JsonArrayElements | Srf::JsonArrayElementsText | Srf::JsonObjectKeys
+    ) {
+        first
+    } else {
+        jsonb_argument(first)?
+    };
     match func {
         // UNNEST(arr) → each element as a row; a multidimensional array flattens to its leaf elements
         // in row-major order (`unnest(ARRAY[[1,2],[3,4]])` yields 1,2,3,4). A NULL /
@@ -4001,8 +4109,11 @@ fn eval_set_returning(
             },
             _ => Vec::new(),
         }),
-        // JSON_ARRAY_ELEMENTS(json) → each element as JSON; a NULL/non-array yields no rows.
-        Srf::JsonArrayElements => Ok(match first {
+        Srf::JsonArrayElements | Srf::JsonArrayElementsText | Srf::JsonObjectKeys => {
+            json_text_rows(func, &first)
+        },
+        // JSONB_ARRAY_ELEMENTS(jsonb) → each element as JSON; a NULL/non-array yields no rows.
+        Srf::JsonbArrayElements => Ok(match first {
             ast::Value::Json(doc) => {
                 let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
                     // One element at a time when the whole would pass the statement's share.
@@ -4017,7 +4128,7 @@ fn eval_set_returning(
             _ => Vec::new(),
         }),
         // JSONB_OBJECT_KEYS(json) → each top-level key as TEXT; a NULL/non-object yields no rows.
-        Srf::JsonObjectKeys => Ok(match first {
+        Srf::JsonbObjectKeys => Ok(match first {
             ast::Value::Json(doc) => {
                 let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
                     // One element at a time when the whole would pass the statement's share.
@@ -4033,7 +4144,7 @@ fn eval_set_returning(
         }),
         // JSONB_ARRAY_ELEMENTS_TEXT(json) → each element as TEXT (a JSON null becomes SQL NULL); a
         // NULL/non-array document yields no rows.
-        Srf::JsonArrayElementsText => Ok(match first {
+        Srf::JsonbArrayElementsText => Ok(match first {
             ast::Value::Json(doc) => {
                 let Ok(_tree) = eval::hold_tree(crate::json::tree_size(&doc)) else {
                     // One element at a time when the whole would pass the statement's share.
@@ -4086,10 +4197,12 @@ fn eval_set_returning(
         // The pair functions produce two columns per row, so the `ProjectSet` operator routes them
         // to `eval_set_returning_pairs` instead. Reaching here would mean the plan lost its `pair`
         // marker, which would silently drop the value column.
-        Srf::JsonEach | Srf::JsonEachText => Err(Error::FunctionArgs(format!(
-            "{}() produces (key, value) pairs and cannot be expanded as a single column",
-            func.name()
-        ))),
+        Srf::JsonEach | Srf::JsonEachText | Srf::JsonbEach | Srf::JsonbEachText => {
+            Err(Error::FunctionArgs(format!(
+                "{}() produces (key, value) pairs and cannot be expanded as a single column",
+                func.name()
+            )))
+        },
         // JSONB_PATH_QUERY(json, path) → each match as JSON. A NULL document/path yields no rows; an
         // unparseable path (outside the supported subset) is a runtime error.
         Srf::JsonPathQuery => {

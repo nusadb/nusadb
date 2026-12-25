@@ -887,7 +887,7 @@ pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<a
         },
         // JSONB_AGG: the collected values serialized into a JSON array (a NULL element becomes JSON
         // `null`); an empty group → NULL. `ORDER BY` reorders the elements before serialization.
-        F::JsonAgg => {
+        F::JsonbAgg => {
             if acc.any_seen {
                 let items = if call.order_by.is_empty() {
                     acc.array_items
@@ -900,9 +900,57 @@ pub(crate) fn finalize_aggregate(mut acc: Acc, call: &AggregateCall) -> Result<a
                 ast::Value::Null
             }
         },
-        // JSON_OBJECT_AGG: the collected (key, value) pairs assembled into a JSON object. Keys render
-        // to text; duplicate keys keep the last value (binary JSON dedups); an empty group → NULL.
+        // JSON_AGG: the collected values written as a `json` array, `[a, b]`, each as the `json`
+        // builders write it; an array or row element starts on a new line, as the reference writes
+        // one. An empty group → NULL.
+        F::JsonAgg => {
+            if acc.any_seen {
+                let items = if call.order_by.is_empty() {
+                    acc.array_items
+                } else {
+                    sort_agg_values(acc.array_items, acc.agg_sort_keys, &call.order_by)
+                };
+                let structured = call.arg.as_ref().is_some_and(json_agg_structured);
+                let mut out = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                        if structured && !matches!(item, ast::Value::Null) {
+                            out.push_str("\n ");
+                        }
+                    }
+                    eval::append_json_kept(item, &mut out)?;
+                    eval::within_value_limit(out.len())?;
+                }
+                out.push(']');
+                ast::Value::JsonText(out)
+            } else {
+                ast::Value::Null
+            }
+        },
+        // JSON_OBJECT_AGG: the collected (key, value) pairs written as a `json` object,
+        // `{ "k" : v, ... }`, in input order, a key given twice kept twice; an empty group → NULL.
         F::JsonObjectAgg => {
+            if acc.any_seen {
+                let mut out = String::from("{ ");
+                for (i, (key, value)) in acc.object_keys.iter().zip(&acc.array_items).enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    crate::json::append_string(&crate::display::value_text(key), &mut out);
+                    out.push_str(" : ");
+                    eval::append_json_kept(value, &mut out)?;
+                    eval::within_value_limit(out.len())?;
+                }
+                out.push_str(" }");
+                ast::Value::JsonText(out)
+            } else {
+                ast::Value::Null
+            }
+        },
+        // JSONB_OBJECT_AGG: the collected (key, value) pairs assembled into a JSON object. Keys render
+        // to text; duplicate keys keep the last value (binary JSON dedups); an empty group → NULL.
+        F::JsonbObjectAgg => {
             if acc.any_seen {
                 let pairs = acc
                     .object_keys
@@ -1674,6 +1722,12 @@ pub(super) fn group_key_hash(key: &[ast::Value]) -> u64 {
     hasher.finish()
 }
 
+/// Whether `json_agg` starts each element of `arg` on a new line, as the reference does for an
+/// array element.
+const fn json_agg_structured(arg: &TypedExpr) -> bool {
+    matches!(arg.ty, ColumnType::Array(_))
+}
+
 /// Evaluate an aggregate argument / group key, fast-pathing the ubiquitous plain column reference
 /// (`sum(col)`, `GROUP BY col`) past the expression interpreter. Mirrors
 /// [`eval::eval`]'s `Column` arm exactly, including the malformed-tuple error.
@@ -1988,7 +2042,7 @@ pub(super) fn accumulate_row(
                 // ARRAY_AGG / JSONB_AGG collect every value in input order, NULLs included — so they
                 // must run before the NULL-skip below (the finalize differs: an array vs a JSON array).
                 // DISTINCT drops duplicates ("not distinct" equality, so a single NULL is kept).
-                F::ArrayAgg | F::JsonAgg => {
+                F::ArrayAgg | F::JsonAgg | F::JsonbAgg => {
                     let arg = call.arg.as_ref().ok_or_else(|| {
                         Error::Internal("array_agg / jsonb_agg requires an argument".to_owned())
                     })?;
@@ -2023,7 +2077,7 @@ pub(super) fn accumulate_row(
                 // `array_items`, positionally paired). A NULL key is an error (matching the reference
                 // engine); a NULL value is kept and becomes JSON `null`. This explicit arm precedes the
                 // `is_two_arg` guard below so the value is NOT treated as a numeric statistical arg.
-                F::JsonObjectAgg => {
+                F::JsonObjectAgg | F::JsonbObjectAgg => {
                     let (Some(key_arg), Some(val_arg)) = (call.arg.as_ref(), call.arg2.as_ref())
                     else {
                         return Err(Error::Internal(
@@ -2319,7 +2373,7 @@ fn fold_distinct_value(
         // GROUPING folds no row values; handled in accumulate_row's outer match, never here.
         F::Grouping => unreachable!("GROUPING is folded in the outer match arm"),
         // JSON_OBJECT_AGG collects (key, value) pairs in accumulate_row's dedicated arm, never here.
-        F::JsonObjectAgg => {
+        F::JsonObjectAgg | F::JsonbObjectAgg => {
             unreachable!("JSON_OBJECT_AGG is folded in accumulate_row's dedicated arm")
         },
         F::Sum | F::Avg => {
@@ -2460,7 +2514,7 @@ fn fold_distinct_value(
         },
         // ARRAY_AGG / JSONB_AGG are handled in accumulate_row's outer match (they keep NULLs, so they
         // run before the NULL-skip above) and never reach this non-NULL value path.
-        F::ArrayAgg | F::JsonAgg => {
+        F::ArrayAgg | F::JsonAgg | F::JsonbAgg => {
             unreachable!("array_agg / jsonb_agg is folded in the outer match arm")
         },
         // The two-argument statistical aggregates (CORR/COVAR_*/REGR_*) fold over

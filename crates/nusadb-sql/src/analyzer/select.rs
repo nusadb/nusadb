@@ -5088,16 +5088,21 @@ fn analyze_set_returning(
             });
         },
         // JSON_ARRAY_ELEMENTS(json) → JSON per element.
-        Srf::JsonArrayElements => (&[ColumnType::Json], ColumnType::Json),
+        Srf::JsonArrayElements | Srf::JsonbArrayElements => (&[ColumnType::Json], ColumnType::Json),
         // JSONB_PATH_QUERY(json, path) → JSON per match.
         Srf::JsonPathQuery => (&[ColumnType::Json, ColumnType::Text], ColumnType::Json),
         // JSONB_OBJECT_KEYS(json) → TEXT per top-level key; JSONB_ARRAY_ELEMENTS_TEXT(json) →
         // TEXT per array element. JSONB_EACH(json) / JSONB_EACH_TEXT(json) → one row per object
         // member, this element type being the *key* column — their value column rides along as the
         // plan's pair column (see `SetReturningFunc::pair_value_type`).
-        Srf::JsonObjectKeys | Srf::JsonArrayElementsText | Srf::JsonEach | Srf::JsonEachText => {
-            (&[ColumnType::Json], ColumnType::Text)
-        },
+        Srf::JsonObjectKeys
+        | Srf::JsonbObjectKeys
+        | Srf::JsonArrayElementsText
+        | Srf::JsonbArrayElementsText
+        | Srf::JsonEach
+        | Srf::JsonbEach
+        | Srf::JsonEachText
+        | Srf::JsonbEachText => (&[ColumnType::Json], ColumnType::Text),
         // STRING_TO_TABLE(s, sep) → TEXT per split piece.
         Srf::StringToTable => (&[ColumnType::Text, ColumnType::Text], ColumnType::Text),
     };
@@ -5252,7 +5257,13 @@ pub(super) fn analyze_aggregate(
         // JSON_AGG(expr) collects any-typed values into a JSON array. JSON_OBJECT_AGG(key, value)'s
         // first argument is the key — any type, coerced to a text object key at execution; its value
         // is the second argument, resolved in the aggregate analysis arm. Both yield JSON.
-        (ast::AggregateFunc::JsonAgg | ast::AggregateFunc::JsonObjectAgg, Some(arg)) => {
+        (
+            ast::AggregateFunc::JsonAgg
+            | ast::AggregateFunc::JsonbAgg
+            | ast::AggregateFunc::JsonObjectAgg
+            | ast::AggregateFunc::JsonbObjectAgg,
+            Some(arg),
+        ) => {
             let typed = analyze_expr_agg(arg, scope, catalog, None, aggregates.as_deref_mut())?;
             Ok((Some(typed), ColumnType::Json))
         },

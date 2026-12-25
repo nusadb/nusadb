@@ -31,7 +31,7 @@ SELECT CAST(to_jsonb(r) AS TEXT) FROM r
 query T
 SELECT CAST(to_json(q) AS TEXT) FROM r AS q
 ----
-{"a": 1, "b": "x", "longer_name": 3}
+{"a":1,"b":"x","longer_name":3}
 
 query T
 SELECT CAST(to_jsonb(r) = CAST(row_to_json(r) AS JSONB) AS TEXT) FROM r

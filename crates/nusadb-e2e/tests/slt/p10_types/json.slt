@@ -22,7 +22,7 @@ SELECT id, body FROM docs ORDER BY id
 query T
 SELECT body -> 'tags' FROM docs WHERE id = 1
 ----
-["a", "b"]
+["a","b"]
 
 # `->>` fetches a field as text (a JSON string is unquoted).
 query T
@@ -127,11 +127,11 @@ SELECT TO_JSON(CAST(NULL AS INT))
 ----
 null
 
-# JSON_BUILD_OBJECT: keys sorted (JSONB canonical form), values typed.
+# JSON_BUILD_OBJECT: members in argument order, written `"k" : v`; values typed.
 query T
 SELECT JSON_BUILD_OBJECT('b', 2, 'a', 'x')
 ----
-{"a": "x", "b": 2}
+{"b" : 2, "a" : "x"}
 
 # A NULL value becomes JSON null; the embedded JSON is preserved.
 query T
@@ -158,19 +158,19 @@ object
 query T
 SELECT ROW_TO_JSON(ROW(1, 'a', true))
 ----
-{"f1": 1, "f2": "a", "f3": true}
+{"f1":1,"f2":"a","f3":true}
 
 # A NULL element becomes JSON null (it does not propagate NULL); nested JSON is preserved.
 query T
 SELECT ROW_TO_JSON(ROW(1, CAST(NULL AS INT), JSON '[1,2]'))
 ----
-{"f1": 1, "f2": null, "f3": [1, 2]}
+{"f1":1,"f2":null,"f3":[1,2]}
 
 # Field names stay in positional order past nine fields (f10 must not sort before f2).
 query T
 SELECT ROW_TO_JSON(ROW(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
 ----
-{"f1": 1, "f2": 2, "f3": 3, "f4": 4, "f5": 5, "f6": 6, "f7": 7, "f8": 8, "f9": 9, "f10": 10, "f11": 11}
+{"f1":1,"f2":2,"f3":3,"f4":4,"f5":5,"f6":6,"f7":7,"f8":8,"f9":9,"f10":10,"f11":11}
 
 # ROW_TO_JSON produces a JSON object.
 query T
@@ -193,15 +193,15 @@ INSERT INTO rj_demo VALUES (1, 'alice', true), (2, NULL, false)
 query T
 SELECT ROW_TO_JSON(rj_demo) FROM rj_demo ORDER BY id
 ----
-{"id": 1, "name": "alice", "active": true}
-{"id": 2, "name": null, "active": false}
+{"id":1,"name":"alice","active":true}
+{"id":2,"name":null,"active":false}
 
 # A table alias resolves the same way.
 query T
 SELECT ROW_TO_JSON(t) FROM rj_demo AS t ORDER BY t.id
 ----
-{"id": 1, "name": "alice", "active": true}
-{"id": 2, "name": null, "active": false}
+{"id":1,"name":"alice","active":true}
+{"id":2,"name":null,"active":false}
 
 # A name that is neither a ROW(...) nor a relation in scope is rejected.
 statement error

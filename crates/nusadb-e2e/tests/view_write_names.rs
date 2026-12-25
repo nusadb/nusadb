@@ -32,7 +32,7 @@ async fn returning_names_the_view_and_not_its_base_table() {
             "UPDATE v SET a = 'y' RETURNING row_to_json(v)"
         )
         .await,
-        r#"{"id": 1, "a": "y"}"#
+        r#"{"id":1,"a":"y"}"#
     );
     assert_eq!(
         one(&mut db.root, "UPDATE v SET a = 'y' RETURNING v.a").await,
@@ -44,7 +44,7 @@ async fn returning_names_the_view_and_not_its_base_table() {
             "DELETE FROM v WHERE id = 1 RETURNING row_to_json(v)"
         )
         .await,
-        r#"{"id": 1, "a": "y"}"#
+        r#"{"id":1,"a":"y"}"#
     );
     assert_eq!(
         one(
@@ -52,7 +52,7 @@ async fn returning_names_the_view_and_not_its_base_table() {
             "INSERT INTO v VALUES (2, 'n') RETURNING row_to_json(v)"
         )
         .await,
-        r#"{"id": 2, "a": "n"}"#
+        r#"{"id":2,"a":"n"}"#
     );
     refused(
         &mut db.root,
