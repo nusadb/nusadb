@@ -245,7 +245,8 @@ pub(super) fn infer_arbiter(
 /// `ON CONFLICT DO NOTHING`: drop the rows of `rows` that would collide on a unique index (with a
 /// row already in the table, or with an earlier kept row), keeping the first of a colliding set.
 /// Each key is probed through its index, reading the latest committed rows plus this transaction's
-/// own, the state the write's own check sees.
+/// own, the state the write's own check sees; a key found free is locked as the write locks it and
+/// probed again.
 pub(super) fn keep_non_conflicting(
     table: &TableSchema,
     rows: Vec<Row>,
@@ -272,12 +273,30 @@ pub(super) fn keep_non_conflicting(
                 continue;
             };
             let encoded = index_key::encode_index_key(&key)?;
-            let held = if legacy {
-                held_by_a_row_legacy(table, *id, index, &key, &types, engine, txn)?
-            } else {
-                held_by_a_row(*id, index, &encoded, &key, &types, engine, txn)?
+            if taken.contains(&encoded) {
+                continue 'rows;
+            }
+            let held = |engine: &dyn StorageEngine| -> Result<bool, Error> {
+                if legacy {
+                    held_by_a_row_legacy(table, *id, index, &key, &types, engine, txn)
+                } else {
+                    held_by_a_row(*id, index, &encoded, &key, &types, engine, txn)
+                }
             };
-            if taken.contains(&encoded) || held {
+            if held(engine)? {
+                continue 'rows;
+            }
+            // The key looks free: lock it as the insert will, then read again. A writer of the key
+            // that has not finished makes this statement fail with `40001` (locks do not wait), and
+            // one that committed since the first read is seen now, so the row is skipped here
+            // instead of failing on the index's duplicate check.
+            engine.lock_key(
+                txn,
+                table.id,
+                lock_hash(*id, &encoded),
+                nusadb_core::engine::RowLockMode::Exclusive,
+            )?;
+            if held(engine)? {
                 continue 'rows;
             }
             keys.push(Some(encoded));

@@ -220,6 +220,14 @@ COMMIT;
 `LOCK TABLE name IN ACCESS SHARE MODE` and `IN ACCESS EXCLUSIVE MODE` are available inside a
 transaction; the other modes are refused.
 
+`INSERT ... ON CONFLICT` never fails with a duplicate key (`23505`) on its own conflict target
+because another session inserted the same new key at the same moment. Until that session commits,
+the statement fails with `40001`, as for any other key another transaction is writing. Once it has
+committed, a `DO NOTHING` under `READ COMMITTED` skips the row; a `DO UPDATE`, and any `ON
+CONFLICT` in a `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot does not show the
+new row, fails with `40001`, and the retry then finds the row and takes the conflict action. With
+`DO UPDATE`, a duplicate on a key other than the conflict target is still reported with `23505`.
+
 ## Schema changes inside a transaction
 
 DDL is transactional, and until it commits only its own transaction sees it. Every other session

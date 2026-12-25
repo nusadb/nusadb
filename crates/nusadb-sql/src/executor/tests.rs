@@ -6633,3 +6633,198 @@ fn version_and_server_version_report_the_release_version() {
     let (_, rows) = rows_of(run("SELECT current_setting('server_version')", &engine).unwrap());
     assert_eq!(rows, vec![vec![Value::Text(crate::VERSION.to_owned())]]);
 }
+
+// --- ON CONFLICT against a key committed after the statement's snapshot ---------------
+
+/// `INSERT ... ON CONFLICT` whose key another transaction commits between the statement's
+/// snapshot read and its insert: the statement never fails with a duplicate key on its own
+/// arbiter. Under READ COMMITTED a `DO NOTHING` skips the row; `DO UPDATE`, and any `ON CONFLICT`
+/// in a transaction that reads one snapshot, fails with `40001`. The other transaction commits
+/// from a second thread while the statement is held at that point by the test hook.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table of interleavings, each run the same way"
+)]
+fn on_conflict_never_reports_a_duplicate_of_its_own_arbiter_key() {
+    use std::sync::mpsc;
+
+    use nusadb_btree::BtreeEngine;
+
+    /// Answers table lookups from the engine as of the session's transaction, as a superuser.
+    struct Cat<'a>(&'a dyn StorageEngine, Option<TxnId>);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.1
+                .map_or_else(
+                    || self.0.lookup_table(name),
+                    |txn| self.0.lookup_table_as_of(txn, name),
+                )
+                .map_err(Into::into)
+        }
+    }
+    fn run(
+        engine: &dyn StorageEngine,
+        session: &mut super::Session,
+        sql: &str,
+    ) -> Result<ExecutionResult, Error> {
+        let logical = analyze(parse(sql)?, &Cat(engine, session.current_txn()))?;
+        session.execute(plan(logical))
+    }
+    fn count(engine: &dyn StorageEngine, sql: &str) -> Row {
+        let mut s = super::Session::new(engine);
+        rows_of(run(engine, &mut s, sql).unwrap()).1.remove(0)
+    }
+
+    let tables = [
+        "CREATE TABLE p (k TEXT PRIMARY KEY, n INT NOT NULL)",
+        "CREATE TABLE q (id INT PRIMARY KEY, k TEXT UNIQUE, n INT NOT NULL)",
+        "CREATE TABLE c (k TEXT PRIMARY KEY REFERENCES p (k), n INT NOT NULL)",
+    ];
+    // (table, the statement's insert, the concurrent insert, isolation, expected SQLSTATE or
+    // None for success)
+    let cases: &[(&str, &str, &str, &str, Option<&str>)] = &[
+        (
+            "p",
+            "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO p VALUES ('{k}', 7)",
+            "READ COMMITTED",
+            None,
+        ),
+        (
+            "p",
+            "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT DO NOTHING",
+            "INSERT INTO p VALUES ('{k}', 7)",
+            "READ COMMITTED",
+            None,
+        ),
+        (
+            "q",
+            "INSERT INTO q VALUES ({i}, '{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO q VALUES ({j}, '{k}', 7)",
+            "READ COMMITTED",
+            None,
+        ),
+        (
+            "c",
+            "INSERT INTO c VALUES ('{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO c VALUES ('{k}', 7)",
+            "READ COMMITTED",
+            None,
+        ),
+        (
+            "p",
+            "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT (k) DO UPDATE SET n = p.n + 1",
+            "INSERT INTO p VALUES ('{k}', 7)",
+            "READ COMMITTED",
+            Some("40001"),
+        ),
+        (
+            "q",
+            "INSERT INTO q VALUES ({i}, '{k}', 1) ON CONFLICT (k) DO UPDATE SET n = q.n + 1",
+            "INSERT INTO q VALUES ({j}, '{k}', 7)",
+            "READ COMMITTED",
+            Some("40001"),
+        ),
+        (
+            "c",
+            "INSERT INTO c VALUES ('{k}', 1) ON CONFLICT (k) DO UPDATE SET n = c.n + 1",
+            "INSERT INTO c VALUES ('{k}', 7)",
+            "READ COMMITTED",
+            Some("40001"),
+        ),
+        (
+            "p",
+            "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO p VALUES ('{k}', 7)",
+            "REPEATABLE READ",
+            Some("40001"),
+        ),
+        (
+            "q",
+            "INSERT INTO q VALUES ({i}, '{k}', 1) ON CONFLICT (k) DO NOTHING",
+            "INSERT INTO q VALUES ({j}, '{k}', 7)",
+            "SERIALIZABLE",
+            Some("40001"),
+        ),
+        (
+            "p",
+            "INSERT INTO p VALUES ('{k}', 1) ON CONFLICT (k) DO UPDATE SET n = p.n + 1",
+            "INSERT INTO p VALUES ('{k}', 7)",
+            "REPEATABLE READ",
+            Some("40001"),
+        ),
+    ];
+
+    let engine = BtreeEngine::new();
+    let mut setup = super::Session::new(&engine);
+    for ddl in tables {
+        run(&engine, &mut setup, ddl).unwrap();
+    }
+    for (n, &(table, stmt, other, isolation, expected)) in cases.iter().enumerate() {
+        let key = format!("k{n}");
+        let fill = |sql: &str| {
+            sql.replace("{k}", &key)
+                .replace("{i}", &(2 * n).to_string())
+                .replace("{j}", &(2 * n + 1).to_string())
+        };
+        let (stmt, other) = (fill(stmt), fill(other));
+        if table == "c" {
+            run(
+                &engine,
+                &mut setup,
+                &format!("INSERT INTO p VALUES ('{key}', 0)"),
+            )
+            .unwrap();
+        }
+        let outcome = std::thread::scope(|scope| {
+            let (go, wait_go) = mpsc::channel::<()>();
+            let (done, wait_done) = mpsc::channel::<()>();
+            let engine_ref = &engine;
+            let other_sql = other.clone();
+            let concurrent = scope.spawn(move || {
+                wait_go.recv().unwrap();
+                let mut b = super::Session::new(engine_ref);
+                run(engine_ref, &mut b, &other_sql).unwrap();
+                done.send(()).unwrap();
+            });
+            super::dml::AFTER_CONFLICT_SNAPSHOT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    go.send(()).unwrap();
+                    wait_done.recv().unwrap();
+                }));
+            });
+            let mut a = super::Session::new(&engine);
+            run(
+                &engine,
+                &mut a,
+                &format!("BEGIN ISOLATION LEVEL {isolation}"),
+            )
+            .unwrap();
+            let result = run(&engine, &mut a, &stmt)
+                .and_then(|_| run(&engine, &mut a, "COMMIT"))
+                .map(|_| ());
+            if result.is_err() {
+                run(&engine, &mut a, "ROLLBACK").unwrap();
+            }
+            concurrent.join().unwrap();
+            result
+        });
+        let hook_left = super::dml::AFTER_CONFLICT_SNAPSHOT.with(|h| h.borrow_mut().take());
+        assert!(hook_left.is_none(), "{stmt}: the hook never ran");
+        match expected {
+            None => assert!(outcome.is_ok(), "{stmt} ({isolation}): {outcome:?}"),
+            Some(code) => {
+                let err = outcome.expect_err(&stmt);
+                assert_eq!(err.sqlstate(), code, "{stmt} ({isolation}): {err}");
+            },
+        }
+        // The concurrent row is the one kept, untouched.
+        let row = count(
+            &engine,
+            &format!("SELECT count(*), max(n) FROM {table} WHERE k = '{key}'"),
+        );
+        assert_eq!(row, vec![Value::Int(1), Value::Int(7)], "{stmt}");
+    }
+}

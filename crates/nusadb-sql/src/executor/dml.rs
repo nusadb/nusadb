@@ -2497,6 +2497,8 @@ fn upsert_rows(
             inserts.push(prow);
         }
     }
+    after_conflict_snapshot();
+    refuse_arbiter_keys_committed_since(table, &arbiter, &inserts, engine, txn)?;
 
     // Triggers: an upsert fires INSERT triggers for the inserted rows and UPDATE triggers for
     // the conflicting rows it updates (`OLD`→`NEW`), so audit/maintenance triggers are not bypassed.
@@ -3708,7 +3710,202 @@ fn keep_non_conflicting(
         return Ok(new_rows);
     }
     let kept = keep_locally_non_conflicting(table, new_rows, engine, txn)?;
-    keep_globally_non_conflicting(table, kept, engine, txn)
+    let kept = keep_globally_non_conflicting(table, kept, engine, txn)?;
+    after_conflict_snapshot();
+    keep_unless_committed_since(table, kept, engine, txn)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once between an `ON CONFLICT` statement's snapshot read of the existing keys and its
+    /// re-check of the keys it is about to insert, so a test can commit a concurrent insert of the
+    /// same key in that window.
+    pub(super) static AFTER_CONFLICT_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The test hook [`AFTER_CONFLICT_SNAPSHOT`], taken and run once.
+#[cfg(test)]
+fn after_conflict_snapshot() {
+    if let Some(hook) = AFTER_CONFLICT_SNAPSHOT.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Without tests there is no hook.
+#[cfg(not(test))]
+const fn after_conflict_snapshot() {}
+
+/// The `PRIMARY KEY`/`UNIQUE` constraints of `table` that can arbitrate an `ON CONFLICT`: every
+/// one that is not deferrable.
+fn arbiter_constraints(
+    table: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<nusadb_core::Constraint>, Error> {
+    let deferral = super::deferred::table_state(engine, txn, table.id)?;
+    Ok(engine
+        .list_constraints_as_of(txn, table.id)?
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.kind,
+                nusadb_core::ConstraintKind::PrimaryKey | nusadb_core::ConstraintKind::Unique
+            ) && !deferral.deferrable(&super::deferred::ConstraintRef::unique(table.id, &c.name))
+        })
+        .collect())
+}
+
+/// Whether `txn` reads one snapshot for its whole life (`REPEATABLE READ`, `SERIALIZABLE`): such a
+/// transaction cannot act on a row committed after that snapshot.
+fn reads_one_snapshot(engine: &dyn StorageEngine, txn: TxnId) -> bool {
+    matches!(
+        engine.txn_isolation(txn),
+        Some(
+            nusadb_core::IsolationLevel::RepeatableRead | nusadb_core::IsolationLevel::Serializable
+        )
+    )
+}
+
+/// For each of `rows` (none of whose keys the statement's snapshot holds), whether a row committed
+/// since that snapshot holds one of its keys under one of `constraints`.
+///
+/// Every key is first locked exclusively, the lock the insert itself takes, so a concurrent writer
+/// of the key that has not finished yet makes this statement fail with `40001` (locks do not wait),
+/// and once the lock is held no other transaction can commit the key. The committed rows are then
+/// read through each constraint's index, or once from the table when a key cannot be probed.
+fn keys_committed_since(
+    table: &TableSchema,
+    rows: &[Row],
+    constraints: &[nusadb_core::Constraint],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<bool>, Error> {
+    let mut prepared = Vec::with_capacity(constraints.len());
+    for c in constraints {
+        let ordinals = constraint_ordinals(table, &c.columns)?;
+        let key_types = ordinal_types(table, &ordinals);
+        prepared.push((c, ordinals, constraint_index(engine, c)?, key_types));
+    }
+    for row in rows {
+        for (c, ordinals, _, _) in &prepared {
+            if let Some(key) = unique_key(row, ordinals, c.nulls_not_distinct) {
+                engine.lock_key(
+                    txn,
+                    table.id,
+                    unique_key_hash(table, &c.columns, &key),
+                    nusadb_core::engine::RowLockMode::Exclusive,
+                )?;
+            }
+        }
+    }
+    let schema = column_types(table);
+    let mut committed: Option<Vec<Row>> = None;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut held = false;
+        for (c, ordinals, index, key_types) in &prepared {
+            let nnd = c.nulls_not_distinct;
+            let Some(key) = unique_key(row, ordinals, nnd) else {
+                continue;
+            };
+            let holds = |other: &Row| {
+                unique_key(other, ordinals, nnd).is_some_and(|k| unique_key_eq(&k, &key))
+            };
+            // An index does not hold NULL keys, and a float or NUMERIC key may be spelled in more
+            // than one byte form: those keys are compared with the table's rows instead.
+            let probe = index.filter(|_| !nnd && key.iter().all(super::ops::is_hash_safe_value));
+            held = if let Some(index) = probe {
+                let mut found = false;
+                for (_, tuple) in
+                    super::global_unique::key_entries(engine, txn, index, &key, key_types)?
+                {
+                    if holds(&row::decode(&tuple, &schema)?) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else {
+                if committed.is_none() {
+                    committed = Some(scan_rows_committed(table, engine, txn)?);
+                }
+                committed.iter().flatten().any(holds)
+            };
+            if held {
+                break;
+            }
+        }
+        out.push(held);
+    }
+    Ok(out)
+}
+
+/// The rows an upsert is about to insert because its snapshot holds none of their arbiter keys:
+/// when another transaction committed one of those keys after the snapshot was taken, the insert
+/// would fail with a duplicate key on the statement's own arbiter, and the row to update is one the
+/// statement cannot see. That is a serialization failure (`40001`), retried like any other, at
+/// every isolation level. An arbiter that is a unique index rather than a constraint is checked by
+/// the index's own write path.
+fn refuse_arbiter_keys_committed_since(
+    table: &TableSchema,
+    arbiter: &super::unique_index::ArbiterKey,
+    inserts: &[Row],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    if inserts.is_empty() || arbiter.predicate.is_some() {
+        return Ok(());
+    }
+    let mut wanted = arbiter.ordinals.clone();
+    wanted.sort_unstable();
+    let mut constraints = Vec::new();
+    for c in arbiter_constraints(table, engine, txn)? {
+        let mut got = constraint_ordinals(table, &c.columns)?;
+        got.sort_unstable();
+        if got == wanted && c.nulls_not_distinct == arbiter.nulls_not_distinct {
+            constraints.push(c);
+        }
+    }
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    if keys_committed_since(table, inserts, &constraints, engine, txn)?.contains(&true) {
+        return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+    }
+    Ok(())
+}
+
+/// The last step of [`keep_non_conflicting`]: the rows whose key another transaction committed
+/// after the statement's snapshot was taken. The snapshot did not show that row, so the steps
+/// before kept the new one, and inserting it would fail with a duplicate key. Under `READ
+/// COMMITTED` the row is skipped, as one the snapshot showed would be; a transaction that reads one
+/// snapshot for its whole life cannot act on a row it does not see, and fails with `40001`.
+fn keep_unless_committed_since(
+    table: &TableSchema,
+    rows: Vec<Row>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let constraints = arbiter_constraints(table, engine, txn)?;
+    if constraints.is_empty() {
+        return Ok(rows);
+    }
+    let held = keys_committed_since(table, &rows, &constraints, engine, txn)?;
+    if !held.contains(&true) {
+        return Ok(rows);
+    }
+    if reads_one_snapshot(engine, txn) {
+        return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+    }
+    Ok(rows
+        .into_iter()
+        .zip(held)
+        .filter_map(|(row, held)| (!held).then_some(row))
+        .collect())
 }
 
 /// The part of [`keep_non_conflicting`] for the keys enforced across the partitions of a
