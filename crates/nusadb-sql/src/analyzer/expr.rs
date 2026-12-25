@@ -2264,7 +2264,7 @@ pub(super) fn analyze_scalar_function(
             ScalarSig::Fixed(&[], &[], Text)
         },
         F::BackendPid => ScalarSig::Fixed(&[], &[], ColumnType::BigInt),
-        F::CancelSession => {
+        F::CancelSession | F::TerminateSession => {
             // What it returns is decided at each call: a plan that calls it is never kept.
             catalog.note_session_signal();
             // A process id of any integer width.

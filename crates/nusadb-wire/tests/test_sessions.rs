@@ -894,3 +894,176 @@ async fn each_call_cancels_the_session_it_names_when_it_runs() {
     assert_eq!(ok(&mut alice, "SELECT 8").await, one("8"));
     assert_eq!(ok(&mut bob, "SELECT 9").await, one("9"));
 }
+
+/// Read what a terminated session's connection sends until the server closes it: the rows of a
+/// statement it ran, then the error frames (code, message). Panics if a `ReadyForQuery` follows
+/// the termination or the connection stays open half a minute.
+async fn ends_terminated(target: &mut Client) -> Vec<(String, String)> {
+    let read = async {
+        let mut errors = Vec::new();
+        loop {
+            let Ok(Some(frame)) = target.read_frame().await else {
+                return errors;
+            };
+            match BackendMessage::decode(&frame).unwrap() {
+                BackendMessage::Error { code, message } => errors.push((code, message)),
+                BackendMessage::ReadyForQuery(_) if !errors.is_empty() => {
+                    panic!("the session went on after {errors:?}")
+                },
+                _ => {},
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), read)
+        .await
+        .expect("the terminated connection closes")
+}
+
+/// The one error a terminated session's client reads before its connection closes.
+fn terminated() -> Vec<(String, String)> {
+    vec![(
+        "57P01".to_owned(),
+        "terminating connection due to administrator command".to_owned(),
+    )]
+}
+
+#[tokio::test]
+async fn a_terminated_session_ends_with_57p01_and_its_block_rolls_back() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    let mut watch = connect(addr, "nusadb-root", "nusadb").await;
+    ok(&mut root, "CREATE TABLE kept (x INT)").await;
+    ok(&mut root, "GRANT INSERT, SELECT ON kept TO alice").await;
+
+    // An idle session: told why, then closed, and no longer listed.
+    let mut idle = connect(addr, "alice", "nusadb").await;
+    let idle_pid = pid(&mut idle).await;
+    let stop = |p: &str| format!("SELECT nusadb_terminate_session({p})");
+    assert_eq!(ok(&mut root, &stop(&idle_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut idle).await, terminated());
+    let listed_idle = format!("SELECT count(*) FROM nusadb_sessions WHERE pid = {idle_pid}");
+    let mut gone = Vec::new();
+    for _ in 0..100 {
+        gone = ok(&mut watch, &listed_idle).await;
+        if gone == one("0") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(gone, one("0"));
+
+    // A session waiting inside a block: the block rolls back.
+    let mut in_block = connect(addr, "alice", "nusadb").await;
+    let in_block_pid = pid(&mut in_block).await;
+    ok(&mut in_block, "BEGIN").await;
+    ok(&mut in_block, "INSERT INTO kept VALUES (1)").await;
+    assert_eq!(ok(&mut root, &stop(&in_block_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut in_block).await, terminated());
+    assert_eq!(ok(&mut root, "SELECT count(*) FROM kept").await, one("0"));
+    // Its row lock went with it: another session writes the same table at once.
+    ok(&mut root, "INSERT INTO kept VALUES (2)").await;
+
+    // A session running a statement inside a block: the statement stops, the block rolls back.
+    let mut busy = connect(addr, "alice", "nusadb").await;
+    let busy_pid = pid(&mut busy).await;
+    ok(&mut busy, "BEGIN").await;
+    ok(&mut busy, "INSERT INTO kept VALUES (3)").await;
+    start_long(&mut watch, &mut busy, &busy_pid).await;
+    assert_eq!(ok(&mut root, &stop(&busy_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut busy).await, terminated());
+    assert_eq!(ok(&mut root, "SELECT x FROM kept").await, one("2"));
+
+    // The caller's own session ends after the statement that asked it to.
+    let mut own = connect(addr, "bob", "nusadb").await;
+    send(
+        &mut own,
+        FrontendMessage::Query {
+            sql: "SELECT nusadb_terminate_session(nusadb_backend_pid())".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(ends_terminated(&mut own).await, terminated());
+
+    // Unknown and NULL pids answer as the cancel call does; the caller goes on.
+    let reply = call(&mut root, &stop("999999")).await;
+    assert_eq!(
+        reply,
+        (
+            Ok(one("false")),
+            vec![(
+                "WARNING".to_owned(),
+                "01000".to_owned(),
+                "PID 999999 is not a NusaDB server process".to_owned(),
+            )]
+        )
+    );
+    assert_eq!(
+        call(&mut root, &stop("NULL")).await,
+        (Ok(vec![vec![None]]), Vec::new())
+    );
+    assert_eq!(ok(&mut root, "SELECT 1").await, one("1"));
+}
+
+#[tokio::test]
+async fn a_role_terminates_only_the_sessions_it_may_cancel() {
+    let addr = start().await;
+    setup_roles(addr).await;
+    let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    for sql in ["CREATE ROLE carol LOGIN", "GRANT \"nusadb-root\" TO carol"] {
+        ok(&mut root, sql).await;
+    }
+    let mut alice = connect(addr, "alice", "nusadb").await;
+    let mut boss = connect(addr, "boss", "nusadb").await;
+    let mut ned = connect(addr, "ned", "nusadb").await;
+    let mut carol = connect(addr, "carol", "nusadb").await;
+    let mut bob = connect(addr, "bob", "nusadb").await;
+    let mut elsewhere = connect(addr, "alice", "other").await;
+    let stop = |p: &str| format!("SELECT nusadb_terminate_session({p})");
+
+    // Refused with 42501, and the target goes on: another role's session, a superuser's session
+    // even for a member of the superuser's role, a role held without inheriting it, a session
+    // of another database (not found there).
+    let (bob_pid, root_pid) = (pid(&mut bob).await, pid(&mut root).await);
+    let alice_pid = pid(&mut alice).await;
+    let refused = [
+        (
+            call(&mut alice, &stop(&bob_pid)).await,
+            "privileges of the session's role",
+        ),
+        (call(&mut alice, &stop(&root_pid)).await, "superuser"),
+        (call(&mut carol, &stop(&root_pid)).await, "superuser"),
+        (
+            call(&mut ned, &stop(&alice_pid)).await,
+            "privileges of the session's role",
+        ),
+    ];
+    for (reply, word) in refused {
+        let (code, message) = refusal(reply);
+        assert_eq!(code, "42501", "{message}");
+        assert!(message.contains(word), "{message}");
+    }
+    let elsewhere_pid = pid(&mut elsewhere).await;
+    assert_eq!(ok(&mut alice, &stop(&elsewhere_pid)).await, one("false"));
+    for client in [&mut bob, &mut root, &mut alice, &mut elsewhere] {
+        assert_eq!(ok(client, "SELECT 1").await, one("1"));
+    }
+
+    // A role that inherits the target's role ends it.
+    assert_eq!(ok(&mut boss, &stop(&alice_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut alice).await, terminated());
+    assert_eq!(ok(&mut boss, "SELECT 2").await, one("2"));
+
+    // A member that does not inherit a role ends its sessions once it switches to it.
+    let mut alice = connect(addr, "alice", "nusadb").await;
+    let alice_pid = pid(&mut alice).await;
+    ok(&mut ned, "SET ROLE alice").await;
+    assert_eq!(ok(&mut ned, &stop(&alice_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut alice).await, terminated());
+
+    // A superuser ends any session of the server, in either database.
+    assert_eq!(ok(&mut root, &stop(&elsewhere_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut elsewhere).await, terminated());
+    assert_eq!(ok(&mut root, &stop(&bob_pid)).await, one("true"));
+    assert_eq!(ends_terminated(&mut bob).await, terminated());
+}

@@ -4059,7 +4059,8 @@ SELECT encode(sha256('secret'), 'hex') AS digest,
 `version`, `current_user`, `current_role`, `session_user`, `user`, `current_database`,
 `current_catalog`, `current_schema`, `current_setting(name [, missing_ok])`,
 `set_config(name, value, is_local)` (see [Session settings](#session-settings)), `nusadb_typeof(expr)`,
-`nusadb_backend_pid()`, `nusadb_cancel_session(pid)`. `nusadb_backend_pid()` is the process id of
+`nusadb_backend_pid()`, `nusadb_cancel_session(pid)`, `nusadb_terminate_session(pid)`.
+`nusadb_backend_pid()` is the process id of
 the session's connection, a `BIGINT`: the `pid` it is listed under in `nusadb_sessions`.
 `current_user`,
 `current_role` and `user` name the role the statement acts as, which `SET ROLE` changes;
@@ -4086,6 +4087,20 @@ kept for reuse.
 SELECT pid, nusadb_cancel_session(pid) FROM nusadb_sessions
 WHERE state = 'active' AND query_start < now() - INTERVAL '5 minutes'
   AND pid <> nusadb_backend_pid();
+```
+
+`nusadb_terminate_session(pid)` ends the session with process id `pid` and returns `true`. The
+session's client is sent `57P01` (`terminating connection due to administrator command`) and the
+connection is closed; a statement it was running stops, and a transaction block it held open,
+running or waiting for its client, is rolled back, releasing its locks. Who may end which session,
+and what an unknown `pid` or `NULL` gives, are as for `nusadb_cancel_session`: refused with `42501`
+for a superuser's session or a session of a role the caller does not hold, `false` and a `WARNING`
+for a `pid` not found. Called with its own `pid`, the calling statement returns, and then its
+session ends.
+
+```sql
+SELECT pid, nusadb_terminate_session(pid) FROM nusadb_sessions
+WHERE state = 'idle in transaction' AND xact_start < now() - INTERVAL '1 hour';
 ```
 
 ### Sequences

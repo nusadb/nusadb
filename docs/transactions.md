@@ -374,6 +374,9 @@ prepared, and an operator can list the leftovers in `nusadb_prepared_xacts` and 
 
 - `SET statement_timeout = '30s'` bounds any single statement on this session; the server flag
   `--statement-timeout` sets a default for every session. A cancelled statement reports `57014`.
+- `SELECT nusadb_terminate_session(pid)` ends another session: its client gets `57P01` and the
+  connection closes, and a transaction it held open rolls back, releasing its locks. The privilege
+  rule is that of `nusadb_cancel_session(pid)`, which stops a statement and keeps the session.
 - A connection cap (`--max-connections`) queues excess connections by default;
   `--reject-excess-connections` refuses them immediately with `53300` so a pool can back off.
 - `CHECKPOINT` refuses while any transaction is open, including one on the connection issuing it;

@@ -1247,6 +1247,7 @@ fn eval_scalar_function(
         },
         // Cancelling a session's statement acts at every call, for the row it is called for.
         F::CancelSession => return eval_cancel_session(args, row),
+        F::TerminateSession => return eval_terminate_session(args, row),
         // CONCAT / CONCAT_WS skip NULL arguments instead of propagating NULL, so they cannot use
         // the NULL-strict collection below.
         F::Concat => return eval_concat(args, row),
@@ -3747,6 +3748,57 @@ fn eval_cancel_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Erro
         crate::sessions::CancelOutcome::Own => Err(Error::Cancelled),
         crate::sessions::CancelOutcome::Signalled => Ok(ast::Value::Bool(true)),
     }
+}
+
+/// `nusadb_terminate_session(pid)`: end the session `pid`, as the role the statement acts as, under
+/// the rule of `nusadb_cancel_session` (see [`crate::sessions::terminate_session`]). `NULL` for a
+/// `NULL` pid; `false` with a `WARNING` when no session the caller may reach has the pid; `true`
+/// once the session is told to end, the caller's own included. The session ends at its next check
+/// point, or at once when it waits for its client, with `57P01`, and its open transaction rolls
+/// back.
+fn eval_terminate_session(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
+    let [arg] = args else {
+        return Err(Error::ArityMismatch {
+            context: "function `nusadb_terminate_session`".to_owned(),
+            expected: 1,
+            found: args.len(),
+        });
+    };
+    let pid = match eval(arg, row)? {
+        ast::Value::Null => return Ok(ast::Value::Null),
+        ast::Value::Int(pid) => pid,
+        _ => {
+            return Err(Error::FunctionArgs(
+                "nusadb_terminate_session() takes a process id (BIGINT)".to_owned(),
+            ));
+        },
+    };
+    let caller = super::session_ctx::current_user();
+    // An ended session stays ended whatever happens to this statement's transaction.
+    crate::retry::note_lasting_effect();
+    let found = with_exec_context(|engine, txn| {
+        let session = crate::rbac::ResolvedSession::resolve(engine, txn, &caller)?;
+        crate::sessions::terminate_session(
+            super::session_ctx::connection_pid(),
+            pid,
+            &session,
+            |role| {
+                crate::rbac::ResolvedSession::resolve(engine, txn, role)
+                    .map(|role| role.is_superuser())
+            },
+        )
+    })
+    .ok_or_else(|| {
+        Error::Unsupported("nusadb_terminate_session() cannot be called in this context".to_owned())
+    })??;
+    if !found {
+        crate::notice::raise(
+            crate::notice::Severity::Warning,
+            "01000",
+            format!("PID {pid} is not a NusaDB server process"),
+        );
+    }
+    Ok(ast::Value::Bool(found))
 }
 
 fn eval_nullif(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {

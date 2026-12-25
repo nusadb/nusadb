@@ -970,6 +970,9 @@ pub enum ScalarFunc {
     /// `NUSADB_CANCEL_SESSION(pid)`: ask the session `pid` to stop its running statement, as
     /// `BOOLEAN`. Volatile and side-effecting: evaluated at every call, never folded or kept.
     CancelSession,
+    /// `NUSADB_TERMINATE_SESSION(pid)`: end the session `pid`, rolling back its open transaction,
+    /// as `BOOLEAN`. Volatile and side-effecting, like [`Self::CancelSession`].
+    TerminateSession,
     /// `JSON_TYPEOF(json)` / `JSONB_TYPEOF(json)` — the JSON type name as `TEXT`
     /// (`null`/`boolean`/`number`/`string`/`array`/`object`).
     JsonTypeof,
@@ -1350,6 +1353,7 @@ impl ScalarFunc {
             Self::CurrentSchema => "current_schema",
             Self::BackendPid => "nusadb_backend_pid",
             Self::CancelSession => "nusadb_cancel_session",
+            Self::TerminateSession => "nusadb_terminate_session",
             Self::JsonTypeof => "json_typeof",
             Self::JsonArrayLength => "json_array_length",
             Self::ToJson => "to_json",
@@ -1427,12 +1431,13 @@ impl ScalarFunc {
         )
     }
 
-    /// Whether this built-in acts on another session (`nusadb_cancel_session`): it is evaluated
-    /// on the statement's own thread at every call, so it never runs inline on a server's I/O
-    /// thread, never vectorizes and never lets a plan that calls it be kept.
+    /// Whether this built-in acts on another session (`nusadb_cancel_session`,
+    /// `nusadb_terminate_session`): it is evaluated on the statement's own thread at every call, so
+    /// it never runs inline on a server's I/O thread, never vectorizes and never lets a plan that
+    /// calls it be kept.
     #[must_use]
     pub const fn is_session_signal(self) -> bool {
-        matches!(self, Self::CancelSession)
+        matches!(self, Self::CancelSession | Self::TerminateSession)
     }
 
     /// Whether this is a niladic clock function (`NOW`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`,

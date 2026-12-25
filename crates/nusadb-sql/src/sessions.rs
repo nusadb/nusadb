@@ -17,6 +17,7 @@
 //! [`cancel_statement`] asks a session to stop the statement it runs (`nusadb_cancel_session`):
 //! a superuser may cancel any session of its server; any other role a session of its own
 //! database whose role it holds the privileges of, never a superuser's session.
+//! [`terminate_session`] ends a session (`nusadb_terminate_session`) under the same rule.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -88,6 +89,40 @@ pub struct SessionStart {
     pub client_addr: Option<String>,
     /// The flag that stops the statement the connection runs: the one its cancel key trips.
     pub cancel: crate::cancel::CancelToken,
+    /// What ends the connection: it stops the statement the connection runs, as
+    /// [`cancel`](Self::cancel) does, and makes the connection close with `57P01` at once if it
+    /// waits for its client, else as soon as its statement stops.
+    pub terminate: TerminateHook,
+}
+
+/// Ends one connection (see [`SessionStart::terminate`]); the server that owns the connection
+/// provides it. Calling it more than once is the same as calling it once.
+#[derive(Clone)]
+pub struct TerminateHook(Arc<dyn Fn() + Send + Sync>);
+
+impl TerminateHook {
+    /// A hook that runs `end`.
+    pub fn new(end: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(end))
+    }
+
+    /// End the connection.
+    pub fn terminate(&self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for TerminateHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TerminateHook")
+    }
+}
+
+impl Default for TerminateHook {
+    /// A hook that does nothing, for a session with no connection to end.
+    fn default() -> Self {
+        Self::new(|| {})
+    }
 }
 
 /// What a session last did, behind its own lock.
@@ -309,39 +344,16 @@ pub fn cancel_statement(
     caller: &crate::rbac::ResolvedSession,
     role_is_superuser: impl FnOnce(&str) -> Result<bool, Error>,
 ) -> Result<CancelOutcome, Error> {
-    let (Some(own_pid), Ok(pid)) = (own_pid, u32::try_from(pid)) else {
+    let Some((own_pid, pid, target)) = reachable(
+        own_pid,
+        pid,
+        caller,
+        role_is_superuser,
+        ("cancel the statement of", "cancel"),
+    )?
+    else {
         return Ok(CancelOutcome::NotFound);
     };
-    let (own, target) = with_registry(|map| (map.get(&own_pid).cloned(), map.get(&pid).cloned()));
-    let (Some(own), Some(target)) = (own, target) else {
-        return Ok(CancelOutcome::NotFound);
-    };
-    if target.start.server != own.start.server {
-        return Ok(CancelOutcome::NotFound);
-    }
-    if !caller.is_superuser() {
-        if target.start.database != own.start.database {
-            return Ok(CancelOutcome::NotFound);
-        }
-        if role_is_superuser(&target.start.user)? {
-            return Err(Error::Coded {
-                message: format!(
-                    "permission denied to cancel the statement of session {pid}: only a \
-                     superuser may cancel the statement of a superuser's session"
-                ),
-                sqlstate: "42501",
-            });
-        }
-        if !caller.owns(&target.start.user) {
-            return Err(Error::Coded {
-                message: format!(
-                    "permission denied to cancel the statement of session {pid}: only a role \
-                     with the privileges of the session's role may cancel it"
-                ),
-                sqlstate: "42501",
-            });
-        }
-    }
     if pid == own_pid {
         return Ok(CancelOutcome::Own);
     }
@@ -350,6 +362,84 @@ pub fn cancel_statement(
         .cancel
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(CancelOutcome::Signalled)
+}
+
+/// End the session `pid`, for the session `own_pid` acting as `caller`.
+///
+/// The rule is that of [`cancel_statement`]; the answer is whether the session was found and told
+/// to end. The caller's own session is ended too, once its statement stops.
+///
+/// # Errors
+/// `42501` when the caller may not end the session: its role is a superuser's, or the caller does
+/// not hold its privileges. A failure resolving the session's role.
+pub fn terminate_session(
+    own_pid: Option<u32>,
+    pid: i64,
+    caller: &crate::rbac::ResolvedSession,
+    role_is_superuser: impl FnOnce(&str) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let Some((_, _, target)) = reachable(
+        own_pid,
+        pid,
+        caller,
+        role_is_superuser,
+        ("terminate", "terminate"),
+    )?
+    else {
+        return Ok(false);
+    };
+    target.start.terminate.terminate();
+    Ok(true)
+}
+
+/// The session `pid` as the session `own_pid` acting as `caller` may signal it, with both pids:
+/// `None` when no session it may reach has the pid. `action` names what the caller asks, for a
+/// refusal: before a session (`cancel the statement of`) and before `it` (`cancel`).
+///
+/// # Errors
+/// `42501` when the caller is not a superuser and the session's role is a superuser's, or the
+/// caller does not hold its privileges. A failure resolving the session's role.
+fn reachable(
+    own_pid: Option<u32>,
+    pid: i64,
+    caller: &crate::rbac::ResolvedSession,
+    role_is_superuser: impl FnOnce(&str) -> Result<bool, Error>,
+    (action, verb): (&str, &str),
+) -> Result<Option<(u32, u32, Arc<Slot>)>, Error> {
+    let (Some(own_pid), Ok(pid)) = (own_pid, u32::try_from(pid)) else {
+        return Ok(None);
+    };
+    let (own, target) = with_registry(|map| (map.get(&own_pid).cloned(), map.get(&pid).cloned()));
+    let (Some(own), Some(target)) = (own, target) else {
+        return Ok(None);
+    };
+    if target.start.server != own.start.server {
+        return Ok(None);
+    }
+    if !caller.is_superuser() {
+        if target.start.database != own.start.database {
+            return Ok(None);
+        }
+        if role_is_superuser(&target.start.user)? {
+            return Err(Error::Coded {
+                message: format!(
+                    "permission denied to {action} session {pid}: only a superuser may {action} \
+                     a superuser's session"
+                ),
+                sqlstate: "42501",
+            });
+        }
+        if !caller.owns(&target.start.user) {
+            return Err(Error::Coded {
+                message: format!(
+                    "permission denied to {action} session {pid}: only a role with the \
+                     privileges of the session's role may {verb} it"
+                ),
+                sqlstate: "42501",
+            });
+        }
+    }
+    Ok(Some((own_pid, pid, target)))
 }
 
 /// A string literal for `text`.
@@ -435,6 +525,7 @@ mod tests {
             database: database.to_owned(),
             client_addr: Some("127.0.0.1:5000".to_owned()),
             cancel: Arc::default(),
+            terminate: TerminateHook::default(),
         }
     }
 

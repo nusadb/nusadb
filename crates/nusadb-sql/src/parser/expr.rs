@@ -1696,6 +1696,7 @@ fn scalar_func_by_name(name: &str) -> Option<ast::ScalarFunc> {
         "current_schema" => F::CurrentSchema,
         "nusadb_backend_pid" => F::BackendPid,
         "nusadb_cancel_session" => F::CancelSession,
+        "nusadb_terminate_session" => F::TerminateSession,
         // JSON inspection + construction scalars.
         "json_typeof" | "jsonb_typeof" => F::JsonTypeof,
         "json_array_length" | "jsonb_array_length" => F::JsonArrayLength,

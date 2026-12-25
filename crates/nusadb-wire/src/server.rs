@@ -70,7 +70,18 @@ pub struct Connection<S> {
     /// counted (see [`write_empty_query_error`](Self::write_empty_query_error)) unless
     /// [`count_error_reply`](Self::count_error_reply) counts it later.
     errors: u64,
+    /// Set once the session has been told to end (`nusadb_terminate_session`): the error reply of
+    /// the statement that stops then is sent as the session's end instead.
+    terminating: Option<Arc<AtomicBool>>,
+    /// Whether the session's end has been queued; nothing is queued after it.
+    ended: bool,
 }
+
+/// The error a session told to end closes with.
+const TERMINATED_MESSAGE: &str = "terminating connection due to administrator command";
+
+/// Its SQLSTATE (`admin_shutdown`).
+const TERMINATED_CODE: &str = "57P01";
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Wrap a stream.
@@ -81,7 +92,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             out: BytesMut::with_capacity(8 * 1024),
             sent: 0,
             errors: 0,
+            terminating: None,
+            ended: false,
         }
+    }
+
+    /// Whether the session has been told to end.
+    fn terminating(&self) -> bool {
+        self.terminating
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Queue the session's end (`57P01`) and transmit everything queued; nothing is queued after
+    /// it.
+    ///
+    /// # Errors
+    /// Propagates encode and write errors.
+    async fn end_terminated(&mut self) -> io::Result<()> {
+        if !self.ended {
+            error_response_coded(TERMINATED_MESSAGE, TERMINATED_CODE)
+                .encode()?
+                .encode(&mut self.out);
+            self.errors += 1;
+            self.ended = true;
+        }
+        self.flush_now().await
     }
 
     /// Read the next frame, or `Ok(None)` at a clean end-of-stream.
@@ -222,6 +258,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// # Errors
     /// Propagates write/flush errors from a threshold flush.
     pub async fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        if frame.message_type == crate::messages::T_ERROR && self.terminating() {
+            return self.end_terminated().await;
+        }
         if frame.message_type == crate::messages::T_ERROR {
             self.errors += 1;
         }
@@ -983,6 +1025,24 @@ where
     let (key, _registration) = cancel::register(Arc::clone(&cancel_token));
     // List the session in the server's session registry (`nusadb_sessions`) until it ends. Every
     // connection of one server shares its cluster, so the cluster's address names the server.
+    // `nusadb_terminate_session` ends the connection through this hook: it stops the running
+    // statement as a cancel does, marks the connection ending, and wakes the query loop if it waits
+    // for the client.
+    let terminating = Arc::new(AtomicBool::new(false));
+    let terminate_wake = Arc::new(tokio::sync::Notify::new());
+    let terminate = {
+        let (terminating, wake, cancel) = (
+            Arc::clone(&terminating),
+            Arc::clone(&terminate_wake),
+            Arc::clone(&cancel_token),
+        );
+        nusadb_sql::sessions::TerminateHook::new(move || {
+            terminating.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Relaxed);
+            wake.notify_one();
+        })
+    };
+    conn.terminating = Some(Arc::clone(&terminating));
     let session = nusadb_sql::sessions::register(nusadb_sql::sessions::SessionStart {
         pid: key.pid,
         server: Arc::as_ptr(&cluster).cast::<()>().addr(),
@@ -990,6 +1050,7 @@ where
         database: database.clone(),
         client_addr: peer.map(|addr| addr.to_string()),
         cancel: Arc::clone(&cancel_token),
+        terminate,
     });
     conn.write_frame(
         &BackendMessage::BackendKeyData {
@@ -1254,6 +1315,12 @@ where
     // Whether the session registry already shows the connection waiting at this boundary.
     let mut listed_waiting = true;
     loop {
+        // A session told to end closes before it reads another request; its block is rolled back
+        // below.
+        if conn.terminating() {
+            conn.end_terminated().await?;
+            break;
+        }
         if idle && !listed_waiting {
             let (state, block_start) = waiting_state(*txn_state);
             session.waiting(state, block_start);
@@ -1267,6 +1334,7 @@ where
             None
         };
         let frame = tokio::select! {
+            () = terminate_wake.notified() => continue,
             () = sleep_for(idle_in_txn), if idle_in_txn.is_some() => {
                 conn.write_frame(
                     &error_response_coded(
