@@ -3553,7 +3553,8 @@ fn recognize_alter_view_options(sql: &str) -> Option<Result<ast::Statement, Erro
     };
     let parsed = (|| {
         parser.expect_token(&Token::LParen).map_err(syntax)?;
-        // Written more than once, the last value holds.
+        // `SET` may name the option once; `RESET` it any number of times.
+        let mut named = false;
         let security_invoker = loop {
             let key = fold_ident(&parser.parse_identifier().map_err(syntax)?);
             let value = if !reset && parser.consume_token(&Token::Eq) {
@@ -3568,6 +3569,9 @@ fn recognize_alter_view_options(sql: &str) -> Option<Result<ast::Statement, Erro
                 ));
             }
             let on = !reset && boolean_option("security_invoker", value.as_ref())?;
+            if !reset && std::mem::replace(&mut named, true) {
+                return Err(ddl::repeated_option("security_invoker"));
+            }
             if !parser.consume_token(&Token::Comma) {
                 break on;
             }

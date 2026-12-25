@@ -1448,7 +1448,8 @@ pub(super) fn convert_create_view(
 /// `incremental` is the only option NusaDB models, and only on a *materialized* view: it asks for the
 /// view to be kept up to date as its base table changes rather than frozen until `REFRESH`. Every
 /// other option — and any option at all on a plain view — is refused by name rather than ignored,
-/// so a misspelled knob cannot look like it took effect.
+/// so a misspelled knob cannot look like it took effect. An option written twice is refused with
+/// `22023`, whatever the values.
 fn convert_view_options(
     options: &sql::CreateTableOptions,
     materialized: bool,
@@ -1459,7 +1460,7 @@ fn convert_view_options(
         _ => return unsupported("CREATE VIEW ... OPTIONS(...)"),
     };
     if !materialized {
-        let mut security_invoker = false;
+        let mut security_invoker = None;
         for opt in opts {
             let (key, value) = match opt {
                 sql::SqlOption::KeyValue { key, value } => (key, Some(value)),
@@ -1472,11 +1473,14 @@ fn convert_view_options(
                      `security_invoker`"
                 ));
             }
-            security_invoker = boolean_option("security_invoker", value)?;
+            let on = boolean_option("security_invoker", value)?;
+            if security_invoker.replace(on).is_some() {
+                return Err(repeated_option("security_invoker"));
+            }
         }
-        return Ok((false, security_invoker));
+        return Ok((false, security_invoker.unwrap_or(false)));
     }
-    let mut incremental = false;
+    let mut incremental = None;
     for opt in opts {
         let sql::SqlOption::KeyValue { key, value } = opt else {
             return unsupported("CREATE MATERIALIZED VIEW ... WITH (...) option without a value");
@@ -1486,7 +1490,7 @@ fn convert_view_options(
                 "CREATE MATERIALIZED VIEW ... WITH ({key} = ...); the only option is `incremental`"
             ));
         }
-        incremental = match value {
+        let on = match value {
             sql::Expr::Value(v) => match &v.value {
                 sql::Value::Boolean(b) => *b,
                 other => {
@@ -1503,8 +1507,19 @@ fn convert_view_options(
                 ));
             },
         };
+        if incremental.replace(on).is_some() {
+            return Err(repeated_option("incremental"));
+        }
     }
-    Ok((incremental, false))
+    Ok((incremental.unwrap_or(false), false))
+}
+
+/// The error for the option `name` written twice in one `WITH (...)` or `SET (...)` list.
+pub(super) fn repeated_option(name: &str) -> Error {
+    Error::Coded {
+        message: format!("parameter \"{name}\" specified more than once"),
+        sqlstate: "22023",
+    }
 }
 
 /// The value of the boolean option `name` written as `value`: `true` when no value is written, and

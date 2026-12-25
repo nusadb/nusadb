@@ -1245,6 +1245,23 @@ fn create_view_takes_security_invoker_only() {
         parse("CREATE VIEW v WITH (security_barrier = true) AS SELECT 1"),
         Err(Error::Unsupported(_))
     ));
+    // Written twice, the option is refused, whatever the values.
+    for sql in [
+        "CREATE VIEW v WITH (security_invoker = true, security_invoker = false) AS SELECT 1",
+        "CREATE VIEW v WITH (security_invoker = on, SECURITY_INVOKER = on) AS SELECT 1",
+        "CREATE MATERIALIZED VIEW m WITH (incremental = true, incremental = true) AS SELECT 1",
+    ] {
+        assert!(
+            matches!(
+                parse(sql),
+                Err(Error::Coded {
+                    sqlstate: "22023",
+                    ..
+                })
+            ),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -1266,9 +1283,14 @@ fn alter_view_sets_and_resets_security_invoker() {
     let a = alter("ALTER VIEW IF EXISTS v SET (security_invoker)");
     assert!(a.if_exists && a.security_invoker);
     assert!(!alter("ALTER VIEW v RESET (security_invoker)").security_invoker);
-    assert!(
-        !alter("ALTER VIEW v SET (security_invoker = true, security_invoker = 0)").security_invoker
-    );
+    assert!(!alter("ALTER VIEW v RESET (security_invoker, security_invoker)").security_invoker);
+    assert!(matches!(
+        parse("ALTER VIEW v SET (security_invoker = true, security_invoker = 0)"),
+        Err(Error::Coded {
+            sqlstate: "22023",
+            ..
+        })
+    ));
     assert!(matches!(
         parse("ALTER VIEW v SET (security_invoker = sometimes)"),
         Err(Error::Coded {

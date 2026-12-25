@@ -4477,7 +4477,8 @@ ALTER VIEW big_orders RESET (security_invoker);       -- back to the owner's pri
 ```
 
 The value may be written `true`/`false`, `on`/`off`, `yes`/`no` or `1`/`0`, and in `ALTER VIEW ...
-SET` also left out for `true`; any other value is refused with `22023`. It is the only option a view takes. `ALTER VIEW ... SET`
+SET` also left out for `true`; any other value is refused with `22023`, and so is the option
+written twice in one `WITH` or `SET` list. It is the only option a view takes. `ALTER VIEW ... SET`
 and `RESET` are for the view's owner or a superuser. `CREATE OR REPLACE VIEW` takes the option from
 its own `WITH` clause, so a replacement written without one reads as its owner. A view that another
 view reads is checked as that view's owner: the owner needs `SELECT` on the inner view, which then
@@ -5027,7 +5028,7 @@ characters are plain text.
 
 A materialized view holds the result from the last `REFRESH`. Incremental maintenance is opt-in with
 `WITH (incremental = true)`, and asking for it on a body that cannot be maintained incrementally is
-an error rather than a silent downgrade.
+an error rather than a silent downgrade. Writing the option twice is refused with `22023`.
 
 ### Serialization conflicts and the auto-commit retry
 
