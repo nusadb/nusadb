@@ -539,7 +539,7 @@ async fn views_and_functions_resolve_in_a_term() {
     setup(
         &mut root,
         &[
-            "CREATE VIEW tv AS SELECT id, secret FROM t",
+            "CREATE VIEW tv WITH (security_invoker = true) AS SELECT id, secret FROM t",
             "CREATE FUNCTION addone(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT $1 + 1'",
             "GRANT SELECT ON tv TO clerk",
         ],
@@ -559,6 +559,7 @@ async fn views_and_functions_resolve_in_a_term() {
         &[&[Some("3")]],
     )
     .await;
+    // `tv` reads with the reader's privileges, and `clerk` may not read `t`.
     let mut clerk = open(&engine, "clerk").await;
     refused_both(&mut clerk, "SELECT * FROM tv", "42501").await;
     refused_both(

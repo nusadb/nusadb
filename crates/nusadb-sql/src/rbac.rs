@@ -817,6 +817,31 @@ struct AccessReads {
     column_grants: Option<(TxnId, Arc<[ColumnGrantRecord]>)>,
 }
 
+/// The sessions of the view owners a statement's analysis reads relations as (see
+/// [`crate::analyzer::view_role`]), each resolved once per statement, as the statement's own is.
+#[derive(Debug, Default)]
+pub struct ViewRoleSessions(std::cell::RefCell<Vec<(String, ResolvedSession)>>);
+
+impl ViewRoleSessions {
+    /// The session of `role`, resolved on first use.
+    ///
+    /// # Errors
+    /// Propagates catalog storage errors.
+    pub fn session(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+        role: &str,
+    ) -> Result<ResolvedSession, Error> {
+        if let Some((_, session)) = self.0.borrow().iter().find(|(name, _)| name == role) {
+            return Ok(session.clone());
+        }
+        let session = ResolvedSession::resolve(engine, txn, role)?;
+        self.0.borrow_mut().push((role.to_owned(), session.clone()));
+        Ok(session)
+    }
+}
+
 /// A session resolved to the roles it effectively holds and whether it is a superuser — the two
 /// facts every privilege question turns on, computed once from the role and membership catalogs.
 ///

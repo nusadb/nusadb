@@ -143,6 +143,7 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
         LogicalPlan::Analyze(p) => PhysicalPlan::Analyze(p),
         LogicalPlan::AnalyzeAll => PhysicalPlan::AnalyzeAll,
         LogicalPlan::Comment(p) => PhysicalPlan::Comment(p),
+        LogicalPlan::AlterViewSecurity(p) => PhysicalPlan::AlterViewSecurity(p),
         LogicalPlan::DeclareCursor {
             name,
             scroll,

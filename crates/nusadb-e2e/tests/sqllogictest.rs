@@ -377,6 +377,7 @@ fn to_slt_output(result: ExecutionResult) -> DBOutput<DefaultColumnType> {
         | ExecutionResult::Analyzed { .. }
         | ExecutionResult::AnalyzedAll { .. }
         | ExecutionResult::Commented
+        | ExecutionResult::ViewAltered
         | ExecutionResult::SchemaCreated
         | ExecutionResult::SchemaDropped
         | ExecutionResult::DatabaseCreated

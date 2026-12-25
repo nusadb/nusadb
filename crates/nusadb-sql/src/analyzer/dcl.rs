@@ -94,12 +94,69 @@ pub(super) fn require_column_privilege(
     columns: &[&str],
     privilege: Privilege,
 ) -> Result<(), Error> {
+    require_relation_column_privilege(
+        catalog,
+        &format!("{}.{}", table.schema, table.name),
+        columns,
+        privilege,
+    )
+}
+
+/// The privilege-catalog key of the plain view filed under the catalog key `key` (bare in the
+/// default schema): `schema.name`, as a table's is.
+pub(super) fn view_object(key: &str) -> String {
+    let (schema, name) = super::split_qualified(key);
+    format!("{}.{name}", schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA))
+}
+
+/// Gate a plain view (privilege-catalog key `object`) into a read: as [`require_read_access`] does
+/// for a table, the session needs SELECT on the view, table-wide or on some column. Answers whether
+/// it holds it table-wide.
+pub(super) fn require_view_read_access(catalog: &dyn Catalog, object: &str) -> Result<bool, Error> {
+    if catalog.is_superuser()
+        || catalog.has_privilege(ObjectKind::Table, object, Privilege::Select)?
+    {
+        return Ok(true);
+    }
+    if catalog.has_any_column_privilege(object, Privilege::Select)? {
+        return Ok(false);
+    }
+    Err(crate::rbac::denied(
+        ObjectKind::Table,
+        object,
+        Privilege::Select,
+    ))
+}
+
+/// [`require_view_read_access`], answering the session's SELECT on each of `columns` of the view,
+/// so a reference to a column it may not read is refused.
+pub(super) fn view_read_grants(
+    catalog: &dyn Catalog,
+    object: &str,
+    columns: &[&str],
+) -> Result<Vec<bool>, Error> {
+    if require_view_read_access(catalog, object)? {
+        return Ok(vec![true; columns.len()]);
+    }
+    columns
+        .iter()
+        .map(|column| catalog.has_column_privilege(object, column, Privilege::Select))
+        .collect()
+}
+
+/// [`require_column_privilege`] for the relation filed in the privilege catalog as `object`: a
+/// table, or a plain view, which has no [`nusadb_core::TableSchema`] of its own.
+pub(super) fn require_relation_column_privilege(
+    catalog: &dyn Catalog,
+    object: &str,
+    columns: &[&str],
+    privilege: Privilege,
+) -> Result<(), Error> {
     if catalog.is_superuser() {
         return Ok(());
     }
-    let object = format!("{}.{}", table.schema, table.name);
     // A table-wide grant (or ownership, via `has_privilege`) covers every column.
-    if catalog.has_privilege(ObjectKind::Table, &object, privilege)? {
+    if catalog.has_privilege(ObjectKind::Table, object, privilege)? {
         return Ok(());
     }
     if columns.is_empty() {
@@ -109,7 +166,7 @@ pub(super) fn require_column_privilege(
         )));
     }
     for column in columns {
-        if !catalog.has_column_privilege(&object, column, privilege)? {
+        if !catalog.has_column_privilege(object, column, privilege)? {
             return Err(Error::PermissionDenied(format!(
                 "{} on column `{column}` of table `{object}`",
                 privilege.as_str()
@@ -243,6 +300,17 @@ pub(super) fn require_schema_create(catalog: &dyn Catalog, schema: &str) -> Resu
 /// # Errors
 /// [`Error::PermissionDenied`] when the session may not call it.
 pub(super) fn require_routine_execute(
+    catalog: &dyn Catalog,
+    kind: ObjectKind,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    // A call is checked for the session also in the body of a view that reads as its owner.
+    super::answering_to(None, || routine_execute(catalog, kind, schema, name))
+}
+
+/// [`require_routine_execute`] for whichever role the catalog answers for now.
+fn routine_execute(
     catalog: &dyn Catalog,
     kind: ObjectKind,
     schema: &str,

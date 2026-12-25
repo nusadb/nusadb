@@ -10,11 +10,11 @@ use super::*;
 // === INSERT ===============================================================
 
 pub(super) fn analyze_insert(ins: ast::Insert, catalog: &dyn Catalog) -> Result<InsertPlan, Error> {
-    analyze_insert_named(ins, None, catalog)
+    analyze_insert_named(ins, None, None, catalog)
 }
 
 /// [`analyze_insert`], with `RETURNING` naming the target `name` when the statement wrote a name
-/// other than the table's: a view it was rewritten from.
+/// other than the table's: a view it was rewritten from, whose `rights` the table is written with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat INSERT analysis: column resolution, per-cell typing, RETURNING, ON CONFLICT, RLS"
@@ -22,6 +22,7 @@ pub(super) fn analyze_insert(ins: ast::Insert, catalog: &dyn Catalog) -> Result<
 fn analyze_insert_named(
     ins: ast::Insert,
     name: Option<&str>,
+    rights: Option<&ViewRights>,
     catalog: &dyn Catalog,
 ) -> Result<InsertPlan, Error> {
     let overriding = ins.overriding;
@@ -52,7 +53,14 @@ fn analyze_insert_named(
         .iter()
         .filter_map(|&i| table.columns.get(i).map(|c| c.name.as_str()))
         .collect();
-    super::dcl::require_column_privilege(catalog, &table, &insert_columns, ast::Privilege::Insert)?;
+    on_base(rights, || {
+        super::dcl::require_column_privilege(
+            catalog,
+            &table,
+            &insert_columns,
+            ast::Privilege::Insert,
+        )
+    })?;
     // A column the statement reads back needs SELECT on it: RETURNING hands back stored values (a
     // default, a trigger's change, or the existing row an upsert updated), and `DO UPDATE` reads the
     // existing row. An arbiter reads the existing rows too, but it asks for the columns it compares
@@ -62,7 +70,12 @@ fn analyze_insert_named(
             .on_conflict
             .as_ref()
             .is_some_and(|c| matches!(c.action, ast::ConflictAction::DoUpdate { .. }));
-    let target_cols = target_columns(&table, None, reads_target, catalog)?;
+    let mut target_cols = on_base(rights, || {
+        target_columns(&table, None, reads_target, catalog)
+    })?;
+    if let Some(rights) = rights {
+        rights.limit(&table, &mut target_cols);
+    }
     // Under row-level security a statement that reads rows back sees them through the SELECT
     // policies: RETURNING reads each written row, and a conflict target reads the existing rows it
     // compares, so the rows it writes must be ones the role may read (refused, not skipped).
@@ -178,8 +191,11 @@ fn analyze_insert_named(
     // WITH CHECK (falling back to USING). Default-deny FALSE when no policy grants the insert, so an
     // RLS-enabled table with no INSERT policy rejects every non-superuser row. A statement that
     // reads rows back (`reads_rows`) also needs each proposed row to pass the SELECT/ALL policies'
-    // USING.
-    let rls_check = if !catalog.is_superuser() && catalog.rls_enabled(&table.schema, &table.name)? {
+    // USING. Through a view, the policies are those of the role the view runs as.
+    let rls_check = on_base(rights, || -> Result<Option<TypedExpr>, Error> {
+        if catalog.is_superuser() || !catalog.rls_enabled(&table.schema, &table.name)? {
+            return Ok(None);
+        }
         let scope = single_table_scope(&table);
         let check = build_rls_check_predicate(
             &table.schema,
@@ -188,7 +204,7 @@ fn analyze_insert_named(
             &scope,
             catalog,
         )?;
-        Some(if reads_rows {
+        Ok(Some(if reads_rows {
             let select = build_rls_predicate(
                 &table.schema,
                 &table.name,
@@ -199,10 +215,8 @@ fn analyze_insert_named(
             and_exprs(check, select)
         } else {
             check
-        })
-    } else {
-        None
-    };
+        }))
+    })?;
     Ok(InsertPlan {
         table,
         columns: targets,
@@ -959,7 +973,9 @@ fn update_with_descendants(
         ..
     } = &mut plan;
     let reads_target = update_reads_target(&upd) || view.is_some_and(ViewWrite::reads_target);
-    let via = Via::new(parent_table, reads_target, catalog)?;
+    let via = on_base(view.map(|v| &v.rights), || {
+        Via::new(parent_table, reads_target, catalog)
+    })?;
     for descendant in descendants {
         // The descendant is a schema-qualified edge key, bare for `public`; split it and name the
         // schema explicitly so the sub-plan targets exactly the recorded table. A bare name would
@@ -1007,7 +1023,9 @@ fn delete_with_descendants(
         ..
     } = &mut plan;
     let reads_target = delete_reads_target(&del) || view.is_some_and(ViewWrite::reads_target);
-    let via = Via::new(parent_table, reads_target, catalog)?;
+    let via = on_base(view.map(|v| &v.rights), || {
+        Via::new(parent_table, reads_target, catalog)
+    })?;
     for descendant in descendants {
         // As in `analyze_update_stmt`: split the qualified edge key into the sub-plan's target.
         let (sub_schema, sub_name) = super::split_qualified(&descendant);
@@ -1152,6 +1170,8 @@ pub(super) struct ViewWrite {
     qualifier: String,
     /// The view's row filter.
     filter: Option<ast::Expr>,
+    /// Whose rights the base table is written with.
+    rights: ViewRights,
 }
 
 impl ViewWrite {
@@ -1170,7 +1190,9 @@ impl ViewWrite {
         catalog: &dyn Catalog,
     ) -> Result<Option<TypedExpr>, Error> {
         let scope = super::target_named(scope, width, &self.qualifier);
-        let exposed = analyze_predicate(self.filter.clone(), &scope, catalog)?;
+        let exposed = self
+            .rights
+            .on_base(|| analyze_predicate(self.filter.clone(), &scope, catalog))?;
         Ok(match (filter, exposed) {
             (Some(filter), Some(exposed)) => Some(and_exprs(filter, exposed)),
             (filter, exposed) => filter.or(exposed),
@@ -1227,15 +1249,30 @@ pub(super) fn analyze_update(
     )?;
     // The table whose privileges and row-level security govern the target.
     let access = via.map_or(&table, |v| v.parent);
+    // Through a view, the table is written with the rights the view runs with.
+    let rights = view.map(|v| &v.rights);
     // UPDATE needs the privilege on the table, or a column-scoped UPDATE grant on each SET column.
     let update_columns: Vec<&str> = upd.assignments.iter().map(|a| a.column.as_str()).collect();
-    super::dcl::require_column_privilege(catalog, access, &update_columns, ast::Privilege::Update)?;
+    on_base(rights, || {
+        super::dcl::require_column_privilege(
+            catalog,
+            access,
+            &update_columns,
+            ast::Privilege::Update,
+        )
+    })?;
     // Every column of the target the statement reads, in a SET expression, the WHERE, RETURNING or a
     // correlated subquery, needs SELECT on it (table-wide or on the column). An unconditional
     // `UPDATE t SET c = 1` reads nothing and needs only UPDATE, which keeps a write-only role
-    // write-only.
+    // write-only. Through a view, the session needs SELECT on the view's column as well.
     let reads_target = update_reads_target(&upd) || view.is_some_and(ViewWrite::reads_target);
-    let target_cols = target_columns(&table, via, reads_target, catalog)?;
+    let base_cols = on_base(rights, || {
+        target_columns(&table, via, reads_target, catalog)
+    })?;
+    let mut target_cols = base_cols.clone();
+    if let Some(rights) = rights {
+        rights.limit(&table, &mut target_cols);
+    }
     // The statement names the target by its alias, else by the table it names: the parent, for a
     // sub-plan reached through it.
     let target_qual = upd.alias.clone().unwrap_or_else(|| access.name.clone());
@@ -1305,7 +1342,10 @@ pub(super) fn analyze_update(
     }
     let mut filter = analyze_predicate(upd.filter, &scope, catalog)?;
     if let Some(view) = view {
-        filter = view.narrow(filter, &scope, table.columns.len(), catalog)?;
+        // The view's filter is the view's, and reads the target on the view's rights.
+        let mut view_scope = scope.clone();
+        gate_target_scope(&mut view_scope, &base_cols);
+        filter = view.narrow(filter, &view_scope, table.columns.len(), catalog)?;
     }
     // Row-level security: a non-superuser may update only the rows the UPDATE/ALL policies'
     // USING grant (a security barrier over the filter, like DELETE), and only to values their WITH CHECK
@@ -1313,39 +1353,43 @@ pub(super) fn analyze_update(
     // FALSE on both sides when no policy applies. A statement that reads the target (its WHERE,
     // RETURNING or a SET value) reads rows, so the SELECT/ALL policies' USING applies too: to the
     // rows it may match and, as a check, to the rows it writes back, which it would return.
-    let rls_check =
-        if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
-            let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
-            let mut using = build_rls_predicate(
-                &access.schema,
-                &access.name,
-                ast::PolicyCommand::Update,
-                &policy_scope,
-                catalog,
-            )?;
-            let mut check = build_rls_check_predicate(
-                &access.schema,
-                &access.name,
-                ast::PolicyCommand::Update,
-                &policy_scope,
-                catalog,
-            )?;
-            if reads_target {
-                let select = build_rls_predicate(
+    // Through a view, the policies are those of the role the view runs as.
+    let rls_check = on_base(rights, || -> Result<Option<TypedExpr>, Error> {
+        Ok(
+            if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
+                let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
+                let mut using = build_rls_predicate(
                     &access.schema,
                     &access.name,
-                    ast::PolicyCommand::Select,
+                    ast::PolicyCommand::Update,
                     &policy_scope,
                     catalog,
                 )?;
-                using = and_exprs(select.clone(), using);
-                check = and_exprs(check, select);
-            }
-            filter = Some(security_barrier(using, filter)?);
-            Some(check)
-        } else {
-            None
-        };
+                let mut check = build_rls_check_predicate(
+                    &access.schema,
+                    &access.name,
+                    ast::PolicyCommand::Update,
+                    &policy_scope,
+                    catalog,
+                )?;
+                if reads_target {
+                    let select = build_rls_predicate(
+                        &access.schema,
+                        &access.name,
+                        ast::PolicyCommand::Select,
+                        &policy_scope,
+                        catalog,
+                    )?;
+                    using = and_exprs(select.clone(), using);
+                    check = and_exprs(check, select);
+                }
+                filter = Some(security_barrier(using, filter.take())?);
+                Some(check)
+            } else {
+                None
+            },
+        )
+    })?;
     Ok(UpdatePlan {
         table,
         from: from_table,
@@ -1437,10 +1481,20 @@ pub(super) fn analyze_delete(
     )?;
     // The table whose privileges and row-level security govern the target.
     let access = via.map_or(&table, |v| v.parent);
-    super::dcl::require_table_privilege(catalog, access, ast::Privilege::Delete)?;
+    // Through a view, the table is written with the rights the view runs with.
+    let rights = view.map(|v| &v.rights);
+    on_base(rights, || {
+        super::dcl::require_table_privilege(catalog, access, ast::Privilege::Delete)
+    })?;
     // As for UPDATE: every column of the target the statement reads needs SELECT on it.
     let reads_target = delete_reads_target(&del) || view.is_some_and(ViewWrite::reads_target);
-    let target_cols = target_columns(&table, via, reads_target, catalog)?;
+    let base_cols = on_base(rights, || {
+        target_columns(&table, via, reads_target, catalog)
+    })?;
+    let mut target_cols = base_cols.clone();
+    if let Some(rights) = rights {
+        rights.limit(&table, &mut target_cols);
+    }
     // As for UPDATE: the target goes by its alias, else by the table the statement names.
     let target_qual = del.alias.clone().unwrap_or_else(|| access.name.clone());
     // RETURNING projects the deleted rows, resolved against the table's columns.
@@ -1481,13 +1535,20 @@ pub(super) fn analyze_delete(
     }
     let mut filter = analyze_predicate(del.filter, &scope, catalog)?;
     if let Some(view) = view {
-        filter = view.narrow(filter, &scope, table.columns.len(), catalog)?;
+        // As for UPDATE: the view's filter reads the target on the view's rights.
+        let mut view_scope = scope.clone();
+        gate_target_scope(&mut view_scope, &base_cols);
+        filter = view.narrow(filter, &view_scope, table.columns.len(), catalog)?;
     }
     // Row-level security: a non-superuser may only delete rows the DELETE/ALL policies grant.
     // DELETE has no WITH CHECK, so injecting the USING predicate is complete (default-deny FALSE
     // when no policy applies, like SELECT). A statement that reads the target (its WHERE or
-    // RETURNING) may also match only the rows the SELECT/ALL policies let it read.
-    if !catalog.is_superuser() && catalog.rls_enabled(&access.schema, &access.name)? {
+    // RETURNING) may also match only the rows the SELECT/ALL policies let it read. Through a view,
+    // the policies are those of the role the view runs as.
+    let policy = on_base(rights, || -> Result<Option<TypedExpr>, Error> {
+        if catalog.is_superuser() || !catalog.rls_enabled(&access.schema, &access.name)? {
+            return Ok(None);
+        }
         let policy_scope = super::target_named(&scope, table.columns.len(), &access.name);
         let mut policy = build_rls_predicate(
             &access.schema,
@@ -1506,6 +1567,9 @@ pub(super) fn analyze_delete(
             )?;
             policy = and_exprs(select, policy);
         }
+        Ok(Some(policy))
+    })?;
+    if let Some(policy) = policy {
         filter = Some(security_barrier(policy, filter)?);
     }
     Ok(DeletePlan {
@@ -1739,6 +1803,58 @@ fn instead_of_view(
     Ok((schema, body))
 }
 
+/// The session's privileges for a write on the view `key` (with output columns `schema`) that its
+/// `INSTEAD OF` trigger carries out: `privilege` on the view's `columns` it writes (table-wide for
+/// `DELETE`, or when it names none), and, when the statement `reads` the view's rows, SELECT on
+/// every column of the view.
+fn require_instead_of_privileges(
+    key: &str,
+    schema: &TableSchema,
+    privilege: ast::Privilege,
+    columns: &[&str],
+    reads: bool,
+    catalog: &dyn Catalog,
+) -> Result<(), Error> {
+    let object = super::dcl::view_object(key);
+    if privilege == ast::Privilege::Delete {
+        if !catalog.is_superuser() {
+            super::dcl::require_privilege(catalog, ast::ObjectKind::Table, &object, privilege)?;
+        }
+    } else {
+        super::dcl::require_relation_column_privilege(catalog, &object, columns, privilege)?;
+    }
+    if reads {
+        let all: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        super::dcl::require_relation_column_privilege(
+            catalog,
+            &object,
+            &all,
+            ast::Privilege::Select,
+        )?;
+    }
+    Ok(())
+}
+
+/// The view ordinals an `INSERT` column list names; an empty list is every column in view order.
+fn view_ordinals(columns: &[String], schema: &TableSchema) -> Result<Vec<usize>, Error> {
+    if columns.is_empty() {
+        return Ok((0..schema.columns.len()).collect());
+    }
+    columns
+        .iter()
+        .map(|name| {
+            schema
+                .columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| Error::ColumnNotFound {
+                    column: name.clone(),
+                    table: schema.name.clone(),
+                })
+        })
+        .collect()
+}
+
 /// `INSERT` into a view with an `INSTEAD OF INSERT` trigger: normalize the rows to the full view
 /// width (a column the statement does not name is a typed NULL — views carry no defaults), or
 /// carry the SELECT source with its column mapping.
@@ -1753,24 +1869,20 @@ pub(super) fn analyze_instead_of_insert(
             "ON CONFLICT on a view with an INSTEAD OF trigger".to_owned(),
         ));
     }
-    // Explicit column list -> view ordinals; empty = all columns in view order.
-    let targets: Vec<usize> = if ins.columns.is_empty() {
-        (0..schema.columns.len()).collect()
-    } else {
-        ins.columns
-            .iter()
-            .map(|name| {
-                schema
-                    .columns
-                    .iter()
-                    .position(|c| &c.name == name)
-                    .ok_or_else(|| Error::ColumnNotFound {
-                        column: name.clone(),
-                        table: schema.name.clone(),
-                    })
-            })
-            .collect::<Result<_, _>>()?
+    let written: Vec<&str> = match &ins.source {
+        ast::InsertSource::DefaultValues => Vec::new(),
+        _ if ins.columns.is_empty() => schema.columns.iter().map(|c| c.name.as_str()).collect(),
+        _ => ins.columns.iter().map(String::as_str).collect(),
     };
+    require_instead_of_privileges(
+        key,
+        &schema,
+        ast::Privilege::Insert,
+        &written,
+        !ins.returning.is_empty(),
+        catalog,
+    )?;
+    let targets = view_ordinals(&ins.columns, &schema)?;
     let returning = analyze_returning(
         &ins.returning,
         &schema,
@@ -1856,6 +1968,15 @@ pub(super) fn analyze_instead_of_update(
         ));
     }
     let (schema, body) = instead_of_view(&upd.table, key, catalog)?;
+    let set: Vec<&str> = upd.assignments.iter().map(|a| a.column.as_str()).collect();
+    require_instead_of_privileges(
+        key,
+        &schema,
+        ast::Privilege::Update,
+        &set,
+        update_reads_target(upd),
+        catalog,
+    )?;
     let scope = super::scope_of_aliased(&schema, upd.alias.as_deref().unwrap_or(&upd.table));
     let filter = upd
         .filter
@@ -1921,6 +2042,14 @@ pub(super) fn analyze_instead_of_delete(
         ));
     }
     let (schema, body) = instead_of_view(&del.table, key, catalog)?;
+    require_instead_of_privileges(
+        key,
+        &schema,
+        ast::Privilege::Delete,
+        &[],
+        delete_reads_target(del),
+        catalog,
+    )?;
     let scope = super::scope_of_aliased(&schema, &del.table);
     let filter = del
         .filter
@@ -1976,6 +2105,71 @@ pub(super) struct UpdatableView {
     /// Whether the view was created `WITH CHECK OPTION` — a row written through it must still satisfy
     /// [`filter`](Self::filter), enforced by a `view_check` predicate on the rewritten INSERT/UPDATE.
     check_option: bool,
+    /// The view's catalog key.
+    key: String,
+}
+
+/// Whose rights a write through an auto-updatable view is checked with. The statement's own text
+/// (its values, `WHERE`, `RETURNING` and subqueries) is the session's and is checked as the session;
+/// the session needs the privilege it uses on the view itself. The view stands for its base table,
+/// whose privileges and row-level security are the view owner's for a view that runs with its
+/// owner's rights, and the session's otherwise; the view's own filter and check option are the
+/// view's text and are read as the same role.
+pub(super) struct ViewRights {
+    /// The owner of a view that runs with its owner's rights; `None` for one that runs with its
+    /// reader's.
+    owner: Option<String>,
+    /// For each base column the view shows, whether the session may `SELECT` the view column
+    /// showing it. Looked up only for a statement that reads its target.
+    reads: HashMap<String, bool>,
+}
+
+impl ViewRights {
+    /// The rights of a write through `view` by the session, which reads its target when
+    /// `reads_target`.
+    fn of(view: &UpdatableView, reads_target: bool, catalog: &dyn Catalog) -> Result<Self, Error> {
+        let reads = if reads_target {
+            let names: Vec<&str> = view.col_map.iter().map(|(out, _)| out.as_str()).collect();
+            let grants =
+                super::dcl::view_read_grants(catalog, &super::dcl::view_object(&view.key), &names)?;
+            view.col_map
+                .iter()
+                .zip(grants)
+                .map(|((_, base), granted)| (base.clone(), granted))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Ok(Self {
+            owner: catalog.view_definer(&view.key)?,
+            reads,
+        })
+    }
+
+    /// Run `work`, a question about the base table, as the role the base is written as.
+    fn on_base<R>(&self, work: impl FnOnce() -> R) -> R {
+        match &self.owner {
+            Some(owner) => super::answering_to(Some(owner.clone()), work),
+            None => work(),
+        }
+    }
+
+    /// Narrow what the statement may read of the target (`cols`, parallel to `table.columns`) to the
+    /// columns the session may read through the view.
+    fn limit(&self, table: &TableSchema, cols: &mut [TargetColumn]) {
+        for (column, target) in table.columns.iter().zip(cols) {
+            target.readable &= self.reads.get(&column.name).copied().unwrap_or(false);
+        }
+    }
+}
+
+/// Run `work` as the role `rights` check the base table of a write through a view with, or as the
+/// session for a write on a table.
+fn on_base<R>(rights: Option<&ViewRights>, work: impl FnOnce() -> R) -> R {
+    match rights {
+        Some(rights) => rights.on_base(work),
+        None => work(),
+    }
 }
 
 /// If `name` (optionally schema-qualified) names a non-materialized view, decide whether it is
@@ -2087,6 +2281,7 @@ pub(super) fn resolve_updatable_view(
         filter: select.filter.clone(),
         col_map: out_names.into_iter().zip(base_cols).collect(),
         check_option: catalog.lookup_view_check_option(&key)?,
+        key,
     }))
 }
 
@@ -2127,23 +2322,41 @@ fn insert_through_view(
         }
         mapped
     };
+    // The session needs INSERT on the view's columns it names (on the view, for `DEFAULT VALUES`
+    // or no column list, which name every column), and SELECT on the view to read rows back.
+    let view_columns: Vec<&str> = if ins.columns.is_empty() {
+        view.col_map.iter().map(|(out, _)| out.as_str()).collect()
+    } else {
+        ins.columns.iter().map(String::as_str).collect()
+    };
+    let view_columns = if matches!(ins.source, ast::InsertSource::DefaultValues) {
+        Vec::new()
+    } else {
+        view_columns
+    };
+    super::dcl::require_relation_column_privilege(
+        catalog,
+        &super::dcl::view_object(&view.key),
+        &view_columns,
+        ast::Privilege::Insert,
+    )?;
+    let rights = ViewRights::of(&view, !ins.returning.is_empty(), catalog)?;
     let check_option = view.check_option;
     let view_filter = view.filter.clone();
     let view_name = ins.table.clone();
     ins.schema = view.base_schema;
     ins.table = view.base_table;
     ins.columns = base_columns;
-    let mut plan = analyze_insert_named(ins, Some(&view_name), catalog)?;
+    let mut plan = analyze_insert_named(ins, Some(&view_name), Some(&rights), catalog)?;
     // WITH CHECK OPTION: every row inserted through the view must satisfy the view's `WHERE` (in base
     // columns), enforced against the fully-defaulted row at execution.
     if check_option {
         let scope = super::single_table_scope(&plan.table);
-        plan.view_check =
-            super::analyze_predicate(view_filter, &scope, catalog)?.map(|predicate| {
-                crate::planner::ViewCheck {
-                    predicate,
-                    view: view_name,
-                }
+        plan.view_check = rights
+            .on_base(|| super::analyze_predicate(view_filter, &scope, catalog))?
+            .map(|predicate| crate::planner::ViewCheck {
+                predicate,
+                view: view_name,
             });
     }
     Ok(plan)
@@ -2201,9 +2414,19 @@ fn update_through_view(
             assignment.value = Some(ast::Expr::Literal(ast::Value::Null));
         }
     }
+    // The session needs UPDATE on the view's columns it sets, and SELECT on those it reads.
+    let set_columns: Vec<&str> = upd.assignments.iter().map(|a| a.column.as_str()).collect();
+    super::dcl::require_relation_column_privilege(
+        catalog,
+        &super::dcl::view_object(&view.key),
+        &set_columns,
+        ast::Privilege::Update,
+    )?;
+    let rights = ViewRights::of(&view, update_reads_target(&upd), catalog)?;
     let write = ViewWrite {
         qualifier: view.base_qualifier,
         filter: view.filter,
+        rights,
     };
     upd.alias.get_or_insert_with(|| view_name.to_owned());
     upd.schema = view.base_schema;
@@ -2227,12 +2450,13 @@ fn attach_view_check(
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     let scope = super::scope_of_aliased(&plan.table, &write.qualifier);
-    plan.view_check = analyze_predicate(write.filter.clone(), &scope, catalog)?.map(|predicate| {
-        crate::planner::ViewCheck {
+    plan.view_check = write
+        .rights
+        .on_base(|| analyze_predicate(write.filter.clone(), &scope, catalog))?
+        .map(|predicate| crate::planner::ViewCheck {
             predicate,
             view: view_name.to_owned(),
-        }
-    });
+        });
     for sub_plan in &mut plan.propagate {
         attach_view_check(sub_plan, write, view_name, catalog)?;
     }
@@ -2250,9 +2474,20 @@ fn delete_through_view(
     // RETURNING flows through: the identity check guarantees every base column is exposed under its
     // own name, so RETURNING resolves against the retargeted base table.
     require_full_identity_view(&view, view_name, catalog)?;
+    // The session needs DELETE on the view, and SELECT on the columns it reads.
+    if !catalog.is_superuser() {
+        super::dcl::require_privilege(
+            catalog,
+            ast::ObjectKind::Table,
+            &super::dcl::view_object(&view.key),
+            ast::Privilege::Delete,
+        )?;
+    }
+    let rights = ViewRights::of(&view, delete_reads_target(&del), catalog)?;
     let write = ViewWrite {
         qualifier: view.base_qualifier,
         filter: view.filter,
+        rights,
     };
     del.alias.get_or_insert_with(|| view_name.to_owned());
     del.schema = view.base_schema;

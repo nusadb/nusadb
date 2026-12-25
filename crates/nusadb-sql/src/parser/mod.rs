@@ -709,6 +709,10 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     if let Some(result) = recognize_rename_relation(sql) {
         return result;
     }
+    // `ALTER VIEW ... SET (...) | RESET (...)`: the generic grammar has no view options.
+    if let Some(result) = recognize_alter_view_options(sql) {
+        return result;
+    }
     if let Some(result) = recognize_drop_matview(sql) {
         return result;
     }
@@ -3517,6 +3521,65 @@ fn recognize_rename_relation(sql: &str) -> Option<Result<ast::Statement, Error>>
                 name: new_name,
                 written,
             },
+        }))
+    })();
+    Some(parsed)
+}
+
+/// Recognize `ALTER VIEW [IF EXISTS] <name> SET (option [= value] [, ...])` and `ALTER VIEW [IF
+/// EXISTS] <name> RESET (option [, ...])`. The one option of a plain view is `security_invoker`;
+/// `RESET` sets it back to `false`. Claimed only when `SET` or `RESET` follows the name.
+fn recognize_alter_view_options(sql: &str) -> Option<Result<ast::Statement, Error>> {
+    let trimmed = sql.trim();
+    let mut words = trimmed.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("alter") || !words.next()?.eq_ignore_ascii_case("view") {
+        return None;
+    }
+    let syntax = |e: sqlparser::parser::ParserError| Error::Syntax(e.to_string());
+    let dialect = NusaParserDialect;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
+        .try_with_sql(trimmed)
+        .ok()?;
+    parser
+        .expect_keywords(&[Keyword::ALTER, Keyword::VIEW])
+        .ok()?;
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let object = parser.parse_object_name(false).ok()?;
+    let reset = match parser.parse_one_of_keywords(&[Keyword::SET, Keyword::RESET]) {
+        Some(Keyword::SET) => false,
+        Some(Keyword::RESET) => true,
+        _ => return None,
+    };
+    let parsed = (|| {
+        parser.expect_token(&Token::LParen).map_err(syntax)?;
+        // Written more than once, the last value holds.
+        let security_invoker = loop {
+            let key = fold_ident(&parser.parse_identifier().map_err(syntax)?);
+            let value = if !reset && parser.consume_token(&Token::Eq) {
+                Some(parser.parse_expr().map_err(syntax)?)
+            } else {
+                None
+            };
+            if !key.eq_ignore_ascii_case("security_invoker") {
+                return unsupported(&format!(
+                    "ALTER VIEW ... {} ({key}); the only option of a view is `security_invoker`",
+                    if reset { "RESET" } else { "SET" }
+                ));
+            }
+            let on = !reset && boolean_option("security_invoker", value.as_ref())?;
+            if !parser.consume_token(&Token::Comma) {
+                break on;
+            }
+        };
+        parser.expect_token(&Token::RParen).map_err(syntax)?;
+        expect_statement_end(&mut parser)?;
+        let (schema, name) = table_ref_name(&object)?;
+        Ok(ast::Statement::AlterViewSecurity(ast::AlterViewSecurity {
+            schema,
+            name,
+            if_exists,
+            security_invoker,
         }))
     })();
     Some(parsed)

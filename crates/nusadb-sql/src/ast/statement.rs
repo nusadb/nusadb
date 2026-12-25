@@ -503,6 +503,9 @@ pub enum Statement {
     /// human-readable description on a table, column, constraint, index, trigger, routine, view,
     /// schema, sequence or type.
     CommentOn(CommentOn),
+    /// `ALTER VIEW [IF EXISTS] name SET (security_invoker [= value])` or `... RESET
+    /// (security_invoker)`: switch whose rights a plain view reads its relations with.
+    AlterViewSecurity(AlterViewSecurity),
     /// `DECLARE name [SCROLL] CURSOR [WITH HOLD] FOR <query>` — open a cursor over a query.
     DeclareCursor(DeclareCursor),
     /// `FETCH <direction> [FROM | IN] name` reads rows from an open cursor; `MOVE` with the same
@@ -577,6 +580,20 @@ pub struct SetVariable {
     /// `SET LOCAL` — the assignment lasts only until the current transaction ends (outside a
     /// transaction block it has no effect, like the reference engine).
     pub local: bool,
+}
+
+/// `ALTER VIEW [IF EXISTS] name SET (security_invoker [= value]) | RESET (security_invoker)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterViewSecurity {
+    /// Schema qualifier, when the statement carried one.
+    pub schema: Option<String>,
+    /// The view's name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given: a missing view is then a notice, not an error.
+    pub if_exists: bool,
+    /// `true` reads the view's relations with its reader's rights, `false` (and `RESET`) with its
+    /// owner's.
+    pub security_invoker: bool,
 }
 
 /// `COMMENT ON <object> IS {'text' | NULL}`.

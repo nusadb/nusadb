@@ -28,6 +28,12 @@ macro_rules! catalog_answers_as_superuser {
         fn catalog_for_stored_sql(&self) -> &dyn $sql::Catalog {
             self
         }
+        fn view_definer(
+            &self,
+            _key: &str,
+        ) -> ::core::result::Result<::core::option::Option<::std::string::String>, $sql::Error> {
+            ::core::result::Result::Ok(::core::option::Option::None)
+        }
         fn is_superuser(&self) -> bool {
             true
         }

@@ -66,6 +66,9 @@ impl Catalog for RoleCatalog<'_> {
         }
     }
 
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn is_superuser(&self) -> bool {
         self.with_txn(|txn| nusadb_sql::rbac::principal(self.engine, txn, self.user))
             .is_ok_and(|p| p.superuser)

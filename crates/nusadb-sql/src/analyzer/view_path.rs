@@ -364,6 +364,9 @@ impl Catalog for Bound<'_> {
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_definer(key)
+    }
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
         self.inner.rls_enabled(schema, name)
     }

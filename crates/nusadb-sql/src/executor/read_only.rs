@@ -335,6 +335,17 @@ const fn create_policy_command(p: &crate::planner::CreatePolicyPlan) -> &'static
     }
 }
 
+/// The statement that renames a relation written as `written`.
+const fn rename_command(written: crate::ast::RenamedAs) -> &'static str {
+    match written {
+        crate::ast::RenamedAs::Table => "ALTER TABLE",
+        crate::ast::RenamedAs::View => "ALTER VIEW",
+        crate::ast::RenamedAs::MaterializedView => "ALTER MATERIALIZED VIEW",
+        crate::ast::RenamedAs::Sequence => "ALTER SEQUENCE",
+        crate::ast::RenamedAs::Index => "ALTER INDEX",
+    }
+}
+
 /// The statement a read-only transaction refuses a plan that defines or changes an object, a
 /// privilege or a role as, or `None` for any other plan.
 fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
@@ -375,16 +386,11 @@ fn definition_command(plan: &PhysicalPlan) -> Option<&'static str> {
         P::DropRole(_) => Some("DROP ROLE"),
         P::AlterRole(_) | P::RenameRole(_) => Some("ALTER ROLE"),
         P::AlterTable(crate::planner::AlterTablePlan::RenameRelation(rename)) => {
-            Some(match rename.written {
-            crate::ast::RenamedAs::Table => "ALTER TABLE",
-            crate::ast::RenamedAs::View => "ALTER VIEW",
-            crate::ast::RenamedAs::MaterializedView => "ALTER MATERIALIZED VIEW",
-            crate::ast::RenamedAs::Sequence => "ALTER SEQUENCE",
-            crate::ast::RenamedAs::Index => "ALTER INDEX",
-        })
+            Some(rename_command(rename.written))
         },
         P::AlterTable(_) => Some("ALTER TABLE"),
         P::Comment(_) => Some("COMMENT"),
+        P::AlterViewSecurity(_) => Some("ALTER VIEW"),
         P::CreateSchema(_) => Some("CREATE SCHEMA"),
         P::DropSchema(_) => Some("DROP SCHEMA"),
         P::CreateDatabase(_) => Some("CREATE DATABASE"),

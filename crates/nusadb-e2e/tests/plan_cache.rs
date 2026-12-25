@@ -429,6 +429,9 @@ impl Catalog for ToggleCatalog<'_> {
     fn is_superuser(&self) -> bool {
         self.superuser.get()
     }
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn current_user(&self) -> String {
         "u".to_owned()
     }

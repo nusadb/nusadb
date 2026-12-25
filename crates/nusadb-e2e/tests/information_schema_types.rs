@@ -104,7 +104,9 @@ async fn show_columns_lists_a_views_columns_to_a_role_that_may_read_it() {
             "lb|TEXT|true"
         ]
     );
-    // Reading a view reads its tables as the reader.
+    // A view reads its tables as its owner, so SELECT on the view is enough.
+    assert_eq!(lines(&mut db.alice, "SHOW COLUMNS FROM v").await.len(), 5);
+    ok(&mut db.owner, "ALTER VIEW v SET (security_invoker = true)").await;
     refused(&mut db.alice, "SHOW COLUMNS FROM v", "42501").await;
     refused(&mut db.owner, "SHOW COLUMNS FROM nosuch", "42P01").await;
 }

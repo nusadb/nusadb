@@ -367,6 +367,8 @@ pub enum ExecutionResult {
     },
     /// `COMMENT ON` — the target was resolved and the statement accepted.
     Commented,
+    /// `ALTER VIEW ... SET | RESET (...)` — the view's options were changed.
+    ViewAltered,
     /// `LOCK TABLE` — the requested table locks were acquired.
     TableLocked,
     /// `PREPARE` — a prepared statement was stored in the session.
@@ -3837,6 +3839,7 @@ fn dispatch_plan(
         PhysicalPlan::DropIndex(p) => run_drop_index(&p, engine, txn),
         PhysicalPlan::SetOperation(p) => run_set_operation(&p, engine, txn),
         PhysicalPlan::Comment(p) => comment::run_comment(&p, engine, txn),
+        PhysicalPlan::AlterViewSecurity(p) => run_alter_view_security(&p, engine, txn),
         PhysicalPlan::SetConstraints(s) => deferred::set_constraints(&s, engine, txn),
         PhysicalPlan::BeginTransaction(_)
         | PhysicalPlan::Commit { .. }
@@ -4525,6 +4528,9 @@ fn format_plan_step(
             crate::ast::CloseTarget::Name(name) => vec![format!("{indent}Close: {name}")],
         },
         PhysicalPlan::Comment(p) => vec![format!("{indent}Comment: {}", p.target.describe())],
+        PhysicalPlan::AlterViewSecurity(p) => {
+            vec![format!("{indent}Alter View: {}", p.written)]
+        },
         PhysicalPlan::CreateSchema(p) => vec![format!("{indent}CreateSchema: {}", p.name)],
         PhysicalPlan::DropSchema(p) => vec![format!("{indent}DropSchema: {}", p.name)],
         PhysicalPlan::CreateDatabase(p) => vec![format!("{indent}CreateDatabase: {}", p.name)],
@@ -4915,6 +4921,16 @@ const VIEW_COLUMNS_CATALOG: &str = "nusadb_view_columns";
 /// forward-compat. Same `(name, def)` shape as [`VIEW_CATALOG`]. A view without the option has no row
 /// here, so older catalogs (predating the option) read as "off" with no migration.
 const VIEW_CHECK_CATALOG: &str = "nusadb_view_check_options";
+
+/// Engine-scoped system catalog of the plain views that read their relations with their owner's
+/// privileges and row-level security, keyed by view; `def` is `owner`. A view made with
+/// `security_invoker = true` has no row, and neither has one made by a release before views ran as
+/// their owner, so both read with their reader's rights. Same `(name, def)` shape as
+/// [`VIEW_CATALOG`].
+pub(super) const VIEW_SECURITY_CATALOG: &str = "nusadb_view_security";
+
+/// The text [`VIEW_SECURITY_CATALOG`] records for a view that runs as its owner.
+pub(super) const RUNS_AS_OWNER: &str = "owner";
 
 /// Engine-scoped system catalog of the search path each plain view was made under, keyed by view:
 /// `(view key, schemas joined by commas, a NUL, the place of the view's definition row)`, in the
@@ -5576,6 +5592,30 @@ pub fn lookup_view_check_option(
     name: &str,
 ) -> Result<bool, Error> {
     Ok(load_view_def(engine, txn, VIEW_CHECK_CATALOG, name)?.is_some())
+}
+
+/// Production adapter: the role plain view `key` reads its relations as.
+///
+/// That is its owner for a view that runs with its owner's rights and `None` for one that runs
+/// with its reader's (see [`Catalog::view_definer`](crate::Catalog::view_definer)).
+///
+/// # Errors
+/// Propagates catalog storage errors.
+pub fn lookup_view_definer(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    if load_view_def(engine, txn, VIEW_SECURITY_CATALOG, key)?.is_none() {
+        return Ok(None);
+    }
+    // A view whose owner key is not its own reads as the bootstrap superuser's, as it does for
+    // every other question of ownership (see `ownership::relation_owner_key`).
+    let owner = match ownership::relation_owner_key(engine, txn, key, Relation::View)? {
+        Some(object) => crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &object)?,
+        None => crate::BOOTSTRAP_SUPERUSER.to_owned(),
+    };
+    Ok(Some(owner))
 }
 
 /// Production adapter: what the unqualified names of plain view `key` were bound to.
@@ -7142,6 +7182,9 @@ struct ExecCatalog<'a> {
     /// The session's search path, once [`session_search_path`](Self::session_search_path) has
     /// read it: one statement's analysis reads it once.
     session_path: OnceCell<Vec<String>>,
+    /// The sessions of the owners of the views the statement reads, for the relations their bodies
+    /// read (see [`crate::analyzer::view_role`]).
+    view_roles: crate::rbac::ViewRoleSessions,
 }
 
 impl<'a> ExecCatalog<'a> {
@@ -7159,6 +7202,7 @@ impl<'a> ExecCatalog<'a> {
             routine_body: false,
             body_path: None,
             session_path: OnceCell::new(),
+            view_roles: crate::rbac::ViewRoleSessions::default(),
         }
     }
 
@@ -7221,6 +7265,7 @@ impl<'a> ExecCatalog<'a> {
             routine_body: false,
             body_path: None,
             session_path: OnceCell::new(),
+            view_roles: crate::rbac::ViewRoleSessions::default(),
         }
     }
 
@@ -7275,9 +7320,49 @@ fn statement_session<'c>(
     Ok(cell.get_or_init(|| session))
 }
 
+impl ExecCatalog<'_> {
+    /// The role the relations analyzed now are read as: the statement's, or the owner of the view
+    /// whose body is being analyzed.
+    fn relation_role(&self) -> String {
+        crate::analyzer::view_role().unwrap_or_else(|| self.user.clone())
+    }
+
+    /// The resolved session of [`Self::relation_role`].
+    fn relation_session(
+        &self,
+    ) -> Result<std::borrow::Cow<'_, crate::rbac::ResolvedSession>, Error> {
+        match crate::analyzer::view_role() {
+            Some(role) if role != self.user => self
+                .view_roles
+                .session(self.engine, self.txn, &role)
+                .map(std::borrow::Cow::Owned),
+            _ => statement_session(&self.session, self.engine, self.txn, &self.user)
+                .map(std::borrow::Cow::Borrowed),
+        }
+    }
+
+    /// The resolved session that answers for an object of `kind`: a relation is read as
+    /// [`Self::relation_role`], anything else (a function, a sequence, a schema) as the statement's
+    /// role, as it is when the statement runs.
+    fn session_for(
+        &self,
+        kind: crate::ast::ObjectKind,
+    ) -> Result<std::borrow::Cow<'_, crate::rbac::ResolvedSession>, Error> {
+        if kind == crate::ast::ObjectKind::Table {
+            return self.relation_session();
+        }
+        statement_session(&self.session, self.engine, self.txn, &self.user)
+            .map(std::borrow::Cow::Borrowed)
+    }
+}
+
 impl crate::Catalog for ExecCatalog<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
+    }
+
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        lookup_view_definer(self.engine, self.txn, key)
     }
 
     fn bound_relation(&self, name: &str) -> Option<String> {
@@ -7559,7 +7644,7 @@ impl crate::Catalog for ExecCatalog<'_> {
     // Access control, answered for the role in the `user` field: see the note on it.
 
     fn is_superuser(&self) -> bool {
-        crate::rbac::principal(self.engine, self.txn, &self.user)
+        crate::rbac::principal(self.engine, self.txn, &self.relation_role())
             .is_ok_and(|principal| principal.superuser)
     }
 
@@ -7568,11 +7653,7 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn policy_roles(&self) -> Result<Vec<String>, Error> {
-        Ok(
-            statement_session(&self.session, self.engine, self.txn, &self.user)?
-                .privileged_roles()
-                .to_vec(),
-        )
+        Ok(self.relation_session()?.privileged_roles().to_vec())
     }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
@@ -7608,13 +7689,8 @@ impl crate::Catalog for ExecCatalog<'_> {
         object: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, &self.user)?.has_privilege(
-            self.engine,
-            self.txn,
-            kind,
-            object,
-            privilege,
-        )
+        self.session_for(kind)?
+            .has_privilege(self.engine, self.txn, kind, object, privilege)
     }
 
     fn has_column_privilege(
@@ -7623,7 +7699,7 @@ impl crate::Catalog for ExecCatalog<'_> {
         column: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, &self.user)?.has_column_privilege(
+        self.relation_session()?.has_column_privilege(
             self.engine,
             self.txn,
             object,
@@ -7637,7 +7713,7 @@ impl crate::Catalog for ExecCatalog<'_> {
         object: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, &self.user)?
+        self.relation_session()?
             .has_any_column_privilege(self.engine, self.txn, object, privilege)
     }
 
@@ -7678,12 +7754,8 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn owns_object(&self, kind: crate::ast::ObjectKind, object: &str) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, &self.user)?.owns_object(
-            self.engine,
-            self.txn,
-            kind,
-            object,
-        )
+        self.session_for(kind)?
+            .owns_object(self.engine, self.txn, kind, object)
     }
 }
 
@@ -7711,6 +7783,9 @@ struct SessionCatalog<'a> {
     pid: Option<u32>,
     /// The role resolved for this statement's column checks.
     session: OnceCell<crate::rbac::ResolvedSession>,
+    /// The sessions of the owners of the views the statement reads, for the relations their bodies
+    /// read (see [`crate::analyzer::view_role`]).
+    view_roles: crate::rbac::ViewRoleSessions,
 }
 
 impl<'a> SessionCatalog<'a> {
@@ -7733,13 +7808,50 @@ impl<'a> SessionCatalog<'a> {
                 .get(crate::CONNECTION_PID_SETTING)
                 .and_then(|pid| pid.parse().ok()),
             session: OnceCell::new(),
+            view_roles: crate::rbac::ViewRoleSessions::default(),
         }
+    }
+
+    /// The role the relations analyzed now are read as: the statement's, or the owner of the view
+    /// whose body is being analyzed.
+    fn relation_role(&self) -> String {
+        crate::analyzer::view_role().unwrap_or_else(|| self.user.to_owned())
+    }
+
+    /// The resolved session of [`Self::relation_role`].
+    fn relation_session(
+        &self,
+    ) -> Result<std::borrow::Cow<'_, crate::rbac::ResolvedSession>, Error> {
+        match crate::analyzer::view_role() {
+            Some(role) if role != self.user => self
+                .view_roles
+                .session(self.engine, self.txn, &role)
+                .map(std::borrow::Cow::Owned),
+            _ => statement_session(&self.session, self.engine, self.txn, self.user)
+                .map(std::borrow::Cow::Borrowed),
+        }
+    }
+
+    /// The resolved session that answers for an object of `kind` (see `ExecCatalog::session_for`).
+    fn session_for(
+        &self,
+        kind: crate::ast::ObjectKind,
+    ) -> Result<std::borrow::Cow<'_, crate::rbac::ResolvedSession>, Error> {
+        if kind == crate::ast::ObjectKind::Table {
+            return self.relation_session();
+        }
+        statement_session(&self.session, self.engine, self.txn, self.user)
+            .map(std::borrow::Cow::Borrowed)
     }
 }
 
 impl crate::Catalog for SessionCatalog<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
+    }
+
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        lookup_view_definer(self.engine, self.txn, key)
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
@@ -7945,7 +8057,7 @@ impl crate::Catalog for SessionCatalog<'_> {
         // The bootstrap user is a superuser unconditionally; any other role is one only if the
         // catalog says so, directly or through a membership. A catalog read that fails answers
         // `false`, which is the restrictive direction for every caller.
-        crate::rbac::principal(self.engine, self.txn, self.user)
+        crate::rbac::principal(self.engine, self.txn, &self.relation_role())
             .is_ok_and(|principal| principal.superuser)
     }
 
@@ -7954,11 +8066,7 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn policy_roles(&self) -> Result<Vec<String>, Error> {
-        Ok(
-            statement_session(&self.session, self.engine, self.txn, self.user)?
-                .privileged_roles()
-                .to_vec(),
-        )
+        Ok(self.relation_session()?.privileged_roles().to_vec())
     }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
@@ -7976,13 +8084,8 @@ impl crate::Catalog for SessionCatalog<'_> {
         object: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, self.user)?.has_privilege(
-            self.engine,
-            self.txn,
-            kind,
-            object,
-            privilege,
-        )
+        self.session_for(kind)?
+            .has_privilege(self.engine, self.txn, kind, object, privilege)
     }
 
     fn has_column_privilege(
@@ -7991,7 +8094,7 @@ impl crate::Catalog for SessionCatalog<'_> {
         column: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, self.user)?.has_column_privilege(
+        self.relation_session()?.has_column_privilege(
             self.engine,
             self.txn,
             object,
@@ -8005,7 +8108,7 @@ impl crate::Catalog for SessionCatalog<'_> {
         object: &str,
         privilege: crate::ast::Privilege,
     ) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, self.user)?
+        self.relation_session()?
             .has_any_column_privilege(self.engine, self.txn, object, privilege)
     }
 
@@ -8046,12 +8149,8 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn owns_object(&self, kind: crate::ast::ObjectKind, object: &str) -> Result<bool, Error> {
-        statement_session(&self.session, self.engine, self.txn, self.user)?.owns_object(
-            self.engine,
-            self.txn,
-            kind,
-            object,
-        )
+        self.session_for(kind)?
+            .owns_object(self.engine, self.txn, kind, object)
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
@@ -9066,10 +9165,49 @@ fn run_create_view(
     } else {
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
     }
+    // Record (or, under OR REPLACE, clear) whether the body reads as the view's owner: a
+    // replacement takes the options it is written with, as a new view does.
+    if p.security_invoker {
+        delete_view_def(engine, txn, VIEW_SECURITY_CATALOG, &p.name)?;
+    } else {
+        store_view_def(engine, txn, VIEW_SECURITY_CATALOG, &p.name, RUNS_AS_OWNER)?;
+    }
     // Record what the body's names were bound to, so it reads the same relations whoever reads it.
     store_view_bindings(engine, txn, &p.name, &p.bindings, definition_at)?;
     hold_what_a_view_reads(engine, txn, &p.name)?;
     Ok(ExecutionResult::ViewCreated)
+}
+
+/// `ALTER VIEW ... SET | RESET (security_invoker)`: switch whose rights the view reads its
+/// relations with. Only the view's owner (or a superuser) may.
+fn run_alter_view_security(
+    p: &crate::planner::AlterViewSecurityPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ExecutionResult, Error> {
+    let Some(key) = &p.key else {
+        crate::notice::skipped_missing(&format!("relation \"{}\"", p.written));
+        return Ok(ExecutionResult::ViewAltered);
+    };
+    lock_view(
+        engine,
+        txn,
+        key,
+        nusadb_core::engine::RowLockMode::Exclusive,
+    )?;
+    {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+        if load_view_def(engine, txn, VIEW_CATALOG, key)?.is_none() {
+            return Err(Error::TableNotFound { name: key.clone() });
+        }
+    }
+    ownership::require_view(engine, txn, key, Relation::View, "alter")?;
+    if p.security_invoker {
+        delete_view_def(engine, txn, VIEW_SECURITY_CATALOG, key)?;
+    } else {
+        store_view_def(engine, txn, VIEW_SECURITY_CATALOG, key, RUNS_AS_OWNER)?;
+    }
+    Ok(ExecutionResult::ViewAltered)
 }
 
 /// Hold the relations plain view `key`'s body reads until the creating transaction ends: each table
@@ -9723,6 +9861,8 @@ fn drop_view(
         delete_view_def(engine, txn, VIEW_COLUMNS_CATALOG, &p.name)?;
         // Forget any `WITH CHECK OPTION` flag (no-op if the view had none).
         delete_view_def(engine, txn, VIEW_CHECK_CATALOG, &p.name)?;
+        // Forget whether it ran as its owner (no-op for one that runs as its reader).
+        delete_view_def(engine, txn, VIEW_SECURITY_CATALOG, &p.name)?;
         // Forget the search path it was made under (no-op for one made without a record).
         delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
         comment::forget(engine, txn, &comment::view_key(&p.name))?;

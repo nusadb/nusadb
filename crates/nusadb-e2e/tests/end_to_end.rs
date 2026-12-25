@@ -155,6 +155,9 @@ impl Catalog for RlsCatalog<'_> {
         self.engine.lookup_table(name).map_err(Into::into)
     }
 
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn is_superuser(&self) -> bool {
         self.superuser
     }

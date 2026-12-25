@@ -209,7 +209,6 @@ async fn show_columns_lists_a_plain_views_columns_naming_the_view_alone() {
         "",
         "GRANT SELECT ON c TO alice",
         "REVOKE SELECT ON c FROM alice",
-        "GRANT SELECT ON v_c TO alice",
     ] {
         if !grant.is_empty() {
             ok(&mut db.root, grant).await;
@@ -219,8 +218,9 @@ async fn show_columns_lists_a_plain_views_columns_naming_the_view_alone() {
             check(&code, &message, sql);
         }
     }
-    // With SELECT on the view and on its table, the role reads the view and its columns.
-    ok(&mut db.root, "GRANT SELECT ON c TO alice").await;
+    // With SELECT on the view, the role reads the view and its columns: the view reads its table
+    // as its owner.
+    ok(&mut db.root, "GRANT SELECT ON v_c TO alice").await;
     assert_eq!(ok(&mut db.alice, "SHOW COLUMNS FROM v_c").await.len(), 4);
     // A materialized view answers as a table does, to a role with a privilege on it.
     assert_eq!(ok(&mut db.root, "SHOW COLUMNS FROM mv_c").await.len(), 3);

@@ -220,8 +220,12 @@ fn rename_view(
     };
     let moved_at = store_view_def_at(engine, txn, VIEW_CATALOG, &new_key, &definition)?;
     delete_view_def(engine, txn, VIEW_CATALOG, &old_key)?;
-    // Its column names and its check option.
-    for catalog in [VIEW_COLUMNS_CATALOG, VIEW_CHECK_CATALOG] {
+    // Its column names, its check option and whether it runs as its owner.
+    for catalog in [
+        VIEW_COLUMNS_CATALOG,
+        VIEW_CHECK_CATALOG,
+        VIEW_SECURITY_CATALOG,
+    ] {
         move_view_row(engine, txn, catalog, &old_key, &new_key, |row| row)?;
     }
     // A binding record made for the definition row follows it to its new place. A record of

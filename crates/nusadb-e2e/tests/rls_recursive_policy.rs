@@ -67,6 +67,10 @@ async fn a_cycle_through_a_view_or_another_tables_policy_is_refused_with_42p17()
     ] {
         ok(&mut db.root, sql).await;
     }
+    // A view a superuser owns reads `t` without its policies, so there is no cycle.
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM t").await, "2");
+    // Read with the reader's policies, the view expands `via_view` again.
+    ok(&mut db.root, "ALTER VIEW tv SET (security_invoker = true)").await;
     refused(&mut db.alice, "SELECT id FROM t", "42P17").await;
     ok(&mut db.root, "DROP POLICY via_view ON t").await;
     for sql in [

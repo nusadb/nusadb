@@ -340,6 +340,9 @@ pub struct CreateView {
     /// updatable views are single-table with a real base, `LOCAL` and `CASCADED` coincide, so only the
     /// presence of the option is tracked. Only meaningful on a plain, auto-updatable view.
     pub check_option: bool,
+    /// `WITH (security_invoker = true)` — the view reads its relations with the privileges and
+    /// row-level security of whoever reads it, not its owner's. Only meaningful on a plain view.
+    pub security_invoker: bool,
 }
 
 /// `DROP VIEW [IF EXISTS] name`.

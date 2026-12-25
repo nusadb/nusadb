@@ -802,10 +802,20 @@ fn resolve_join_input(
     }
     // An `information_schema` view or a system catalog joined in is read as `(SELECT * FROM x)`,
     // whose FROM base produces the view's rows; qualified by its alias, or by the view's own name.
+    // A plain view joined in is read the same way, so it is checked and inlined as it is as the
+    // FROM base: SELECT on the view, its body read as the role the view runs as.
+    let info_view =
+        crate::planner::InfoSchemaView::from_table_ref(table.schema.as_deref(), &table.name);
+    let plain_view = if info_view.is_none()
+        && lookup_table_ref(table.schema.as_deref(), &table.name, catalog)?.is_none()
+    {
+        view_lookup_key(table.schema.as_deref(), &table.name, catalog)?
+    } else {
+        None
+    };
     if table.subquery.is_none()
         && table.values.is_none()
-        && let Some(view) =
-            crate::planner::InfoSchemaView::from_table_ref(table.schema.as_deref(), &table.name)
+        && (info_view.is_some() || plain_view.is_some())
     {
         let mut base = table.clone();
         base.alias = None;
@@ -831,7 +841,8 @@ fn resolve_join_input(
             lock: None,
         };
         let plan = analyze_select(select, catalog)?;
-        let schema = cte_schema(view.view_name(), &table.column_aliases, &plan)?;
+        let name = info_view.map_or(table.name.as_str(), |view| view.view_name());
+        let schema = cte_schema(name, &table.column_aliases, &plan)?;
         return Ok((schema, Some(Box::new(plan))));
     }
     // The right side of a JOIN is read like any other source, so it needs SELECT in its own right —
@@ -1158,6 +1169,9 @@ pub(super) fn resolve_from(
             // view is keyed by name (the referenced schema qualifies the key, or the current schema
             // for a bare name), the same scheme `CREATE VIEW` stores it under. An explicit
             // `CREATE VIEW name (cols)` list renames the body's columns positionally.
+            // Reading a view needs SELECT on it, as reading a table does; what its body reads is
+            // checked as the role the view runs as (see `resolve_view`).
+            super::dcl::require_view_read_access(catalog, &super::dcl::view_object(&view_key))?;
             let plan = resolve_view(&view_key, catalog)?;
             let explicit = catalog.lookup_view_columns(&view_key)?;
             let schema = cte_schema(&from.base.name, &explicit, &plan)?;
@@ -1182,8 +1196,12 @@ pub(super) fn resolve_from(
     let mut scope: Vec<ScopedColumn> =
         super::base_scope(&base, &base_qualifier, catalog, base_gates)?;
     if let Some(key) = base_view {
-        for col in &mut scope {
+        // A column of the view the session holds no SELECT on is refused where it is read.
+        let names: Vec<&str> = base.columns.iter().map(|c| c.name.as_str()).collect();
+        let grants = super::dcl::view_read_grants(catalog, &super::dcl::view_object(&key), &names)?;
+        for (col, granted) in scope.iter_mut().zip(grants) {
             col.view = Some(key.clone());
+            col.select_granted = granted;
         }
     }
     let mut joins = Vec::with_capacity(from.joins.len());
@@ -2363,7 +2381,10 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
     // A view made with its names bound reads what they were bound to, whoever reads it; one made
     // without a record (by an earlier release) resolves through the reader's path, as it always did.
     let bindings = catalog.lookup_view_bindings(name, &sql)?;
-    let result = match crate::parse(&sql) {
+    // The body reads its relations as the view's owner, for a view that runs with its owner's
+    // rights, and otherwise as the session, also where a view that runs as its owner reads it.
+    let role = catalog.view_definer(name)?;
+    let result = super::answering_to(role, || match crate::parse(&sql) {
         // A view made without a record resolves its relation names through the reader's path, as
         // it always did, and calls the default schema's functions, the only ones there were when
         // it was made.
@@ -2380,7 +2401,7 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
             "view `{name}` definition is not a SELECT"
         ))),
         Err(e) => Err(e),
-    };
+    });
     drop(no_query_names);
     result
 }
@@ -3994,6 +4015,9 @@ impl Catalog for CteCatalog<'_> {
     // only reading it, only under its exact key.
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
+    }
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_definer(key)
     }
 
     fn current_user(&self) -> String {

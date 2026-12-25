@@ -7797,6 +7797,9 @@ struct EngineCatalog<'a> {
     /// catalog, not this one. Without it a statement touching several tables re-scanned the role
     /// catalogs once per table reference (and again for each `is_superuser` + `has_privilege` pair).
     resolved: std::cell::RefCell<Option<nusadb_sql::rbac::ResolvedSession>>,
+    /// The sessions of the owners of the views the statement reads, for the relations their bodies
+    /// read (see [`nusadb_sql::analyzer::view_role`]).
+    view_roles: nusadb_sql::rbac::ViewRoleSessions,
 }
 
 impl<'a> EngineCatalog<'a> {
@@ -7833,6 +7836,7 @@ impl<'a> EngineCatalog<'a> {
             timezone,
             pid,
             resolved: std::cell::RefCell::new(None),
+            view_roles: nusadb_sql::rbac::ViewRoleSessions::default(),
         }
     }
 
@@ -7848,11 +7852,39 @@ impl<'a> EngineCatalog<'a> {
         *self.resolved.borrow_mut() = Some(resolved.clone());
         Ok(resolved)
     }
+
+    /// The resolved session the relations analyzed now are read as: the statement's, or the owner
+    /// of the view whose body is being analyzed.
+    fn relation_session(&self) -> Result<nusadb_sql::rbac::ResolvedSession, nusadb_sql::Error> {
+        match nusadb_sql::analyzer::view_role() {
+            Some(role) if role != self.user => {
+                self.view_roles.session(self.engine, self.txn, &role)
+            },
+            _ => self.resolved(),
+        }
+    }
+
+    /// The resolved session that answers for an object of `kind`: a relation is read as
+    /// [`Self::relation_session`], anything else (a function, a sequence, a schema) as the
+    /// statement's role, as it is when the statement runs.
+    fn session_for(
+        &self,
+        kind: nusadb_sql::ast::ObjectKind,
+    ) -> Result<nusadb_sql::rbac::ResolvedSession, nusadb_sql::Error> {
+        if kind == nusadb_sql::ast::ObjectKind::Table {
+            return self.relation_session();
+        }
+        self.resolved()
+    }
 }
 
 impl Catalog for EngineCatalog<'_> {
     fn catalog_for_stored_sql(&self) -> &dyn Catalog {
         self
+    }
+
+    fn view_definer(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        nusadb_sql::lookup_view_definer(self.engine, self.txn, key)
     }
 
     fn search_path(&self) -> Vec<String> {
@@ -8109,7 +8141,7 @@ impl Catalog for EngineCatalog<'_> {
         // catalog says so, directly or through a membership. A failed catalog read answers
         // `false`, which is the restrictive direction for every caller (RLS applies, privileges
         // are checked).
-        self.resolved().is_ok_and(|r| r.is_superuser())
+        self.relation_session().is_ok_and(|r| r.is_superuser())
     }
 
     fn has_privilege(
@@ -8118,7 +8150,7 @@ impl Catalog for EngineCatalog<'_> {
         object: &str,
         privilege: nusadb_sql::ast::Privilege,
     ) -> Result<bool, nusadb_sql::Error> {
-        self.resolved()?
+        self.session_for(kind)?
             .has_privilege(self.engine, self.txn, kind, object, privilege)
     }
 
@@ -8128,8 +8160,13 @@ impl Catalog for EngineCatalog<'_> {
         column: &str,
         privilege: nusadb_sql::ast::Privilege,
     ) -> Result<bool, nusadb_sql::Error> {
-        self.resolved()?
-            .has_column_privilege(self.engine, self.txn, object, column, privilege)
+        self.relation_session()?.has_column_privilege(
+            self.engine,
+            self.txn,
+            object,
+            column,
+            privilege,
+        )
     }
 
     fn has_any_column_privilege(
@@ -8137,7 +8174,7 @@ impl Catalog for EngineCatalog<'_> {
         object: &str,
         privilege: nusadb_sql::ast::Privilege,
     ) -> Result<bool, nusadb_sql::Error> {
-        self.resolved()?
+        self.relation_session()?
             .has_any_column_privilege(self.engine, self.txn, object, privilege)
     }
 
@@ -8177,7 +8214,7 @@ impl Catalog for EngineCatalog<'_> {
         kind: nusadb_sql::ast::ObjectKind,
         object: &str,
     ) -> Result<bool, nusadb_sql::Error> {
-        self.resolved()?
+        self.session_for(kind)?
             .owns_object(self.engine, self.txn, kind, object)
     }
 
@@ -8186,7 +8223,7 @@ impl Catalog for EngineCatalog<'_> {
     }
 
     fn policy_roles(&self) -> Result<Vec<String>, nusadb_sql::Error> {
-        Ok(self.resolved()?.privileged_roles().to_vec())
+        Ok(self.relation_session()?.privileged_roles().to_vec())
     }
 
     fn prepared_transactions(
@@ -8840,6 +8877,7 @@ fn command_tag(result: &ExecutionResult) -> String {
             "ANALYZE".to_owned()
         },
         ExecutionResult::Commented => "COMMENT".to_owned(),
+        ExecutionResult::ViewAltered => "ALTER VIEW".to_owned(),
         ExecutionResult::TableLocked => "LOCK TABLE".to_owned(),
         ExecutionResult::Prepared => "PREPARE".to_owned(),
         ExecutionResult::Deallocated => "DEALLOCATE".to_owned(),

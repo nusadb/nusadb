@@ -462,6 +462,9 @@ impl Catalog for RecordingCatalog<'_> {
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_definer(key)
+    }
     fn has_privilege(
         &self,
         kind: crate::ast::ObjectKind,

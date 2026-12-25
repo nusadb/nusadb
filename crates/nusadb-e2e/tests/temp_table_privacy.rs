@@ -246,14 +246,21 @@ async fn a_view_over_a_temporary_table_does_not_reach_it_from_another_session() 
     assert_eq!(one(&mut db.owner, "SELECT count(*) FROM peek").await, "1");
     let mut second = open(&db.engine, "owner").await;
     let mut root = open(&db.engine, ROOT).await;
-    for (conn, code) in [
-        (&mut second, DENIED),
-        (&mut db.alice, DENIED),
-        (&mut root, OTHER_SESSION),
-    ] {
-        refused(conn, "SELECT a FROM peek", code).await;
-        refused(conn, "INSERT INTO peek VALUES (2)", code).await;
+    // The view reads as its owner, who reaches the table from its own session only.
+    for conn in [&mut second, &mut db.alice] {
+        refused(conn, "SELECT a FROM peek", DENIED).await;
+        refused(conn, "INSERT INTO peek VALUES (2)", DENIED).await;
     }
+    refused(&mut root, "SELECT a FROM peek", DENIED).await;
+    refused(&mut root, "INSERT INTO peek VALUES (2)", OTHER_SESSION).await;
+    // Read as the reader, the superuser is told the table is another session's.
+    ok(
+        &mut db.owner,
+        "ALTER VIEW peek SET (security_invoker = true)",
+    )
+    .await;
+    refused(&mut root, "SELECT a FROM peek", OTHER_SESSION).await;
+    refused(&mut root, "INSERT INTO peek VALUES (2)", OTHER_SESSION).await;
     assert_eq!(one(&mut db.owner, "SELECT count(*) FROM ta").await, "1");
 }
 

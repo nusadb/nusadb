@@ -37,6 +37,9 @@ impl Catalog for MockCatalog {
     fn is_superuser(&self) -> bool {
         self.superuser
     }
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
     }

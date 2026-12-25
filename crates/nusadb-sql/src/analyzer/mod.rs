@@ -27,14 +27,14 @@ use crate::ast;
 use crate::error::Error;
 use crate::planner::{
     AggregateCall, AlterColumnOp, AlterDatabasePlan, AlterSequencePlan, AlterTablePlan,
-    AlterTriggerPlan, AnalyzePlan, Assignment, CallPlan, CheckSpec, CommentObject, CommentPlan,
-    CompositeExpr, ConflictArbiter, CreateDatabasePlan, CreateFunctionPlan, CreateIndexPlan,
-    CreatePlainViewPlan, CreatePolicyPlan, CreateProcedurePlan, CreateSchemaPlan,
-    CreateSequencePlan, CreateTableAsPlan, CreateTablePlan, CreateTriggerPlan, CryptoOp,
-    DeletePlan, DropDatabasePlan, DropFunctionPlan, DropIndexPlan, DropPolicyPlan,
-    DropProcedurePlan, DropSchemaPlan, DropSequencePlan, DropTablePlan, DropTriggerPlan,
-    DropViewPlan, ForeignKeySpec, FrameBound, IndexMeta, InsertPlan, InsertSource, IvmBase,
-    JoinPlan, LogicalPlan, MaterializedViewPlan, MergeMatchedAction, MergePlan, MergeWhen,
+    AlterTriggerPlan, AlterViewSecurityPlan, AnalyzePlan, Assignment, CallPlan, CheckSpec,
+    CommentObject, CommentPlan, CompositeExpr, ConflictArbiter, CreateDatabasePlan,
+    CreateFunctionPlan, CreateIndexPlan, CreatePlainViewPlan, CreatePolicyPlan,
+    CreateProcedurePlan, CreateSchemaPlan, CreateSequencePlan, CreateTableAsPlan, CreateTablePlan,
+    CreateTriggerPlan, CryptoOp, DeletePlan, DropDatabasePlan, DropFunctionPlan, DropIndexPlan,
+    DropPolicyPlan, DropProcedurePlan, DropSchemaPlan, DropSequencePlan, DropTablePlan,
+    DropTriggerPlan, DropViewPlan, ForeignKeySpec, FrameBound, IndexMeta, InsertPlan, InsertSource,
+    IvmBase, JoinPlan, LogicalPlan, MaterializedViewPlan, MergeMatchedAction, MergePlan, MergeWhen,
     ModifyingCteDef, OnConflictPlan, OrderByKey, OrderedSetKey, Projection, RecursiveCteDef,
     RenamePolicyPlan, SelectPlan, SetOpPlan, SetOpTree, TruncateCascadePlan, TxnCharacteristics,
     TypedCaseBranch, TypedExpr, TypedExprKind, UniqueConstraintSpec, UpdatePlan, VectorIndexSpec,
@@ -446,6 +446,13 @@ pub trait Catalog {
     // be taken for the real one by whoever forgets. A test double with no roles writes
     // `nusadb_test_utils::catalog_answers_as_superuser!`, which only a dev-dependency can reach.
 
+    /// The role the body of the plain view `key` reads its relations as: the view's owner for a
+    /// view that runs with its owner's privileges and row-level security (made without
+    /// `security_invoker`, or switched with `ALTER VIEW ... SET (security_invoker = false)`), or
+    /// `None` for one that runs with its reader's (`security_invoker = true`, or made by a release
+    /// before views ran as their owner).
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error>;
+
     /// Whether the session running this statement is a superuser, which bypasses privilege checks
     /// and row-level security.
     fn is_superuser(&self) -> bool;
@@ -544,6 +551,9 @@ impl Catalog for EmptyCatalog {
     }
     fn catalog_for_stored_sql(&self) -> &dyn Catalog {
         self
+    }
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, Error> {
+        Ok(None)
     }
     fn is_superuser(&self) -> bool {
         false
@@ -1700,6 +1710,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         },
         ast::Statement::Deallocate(target) => Ok(LogicalPlan::Deallocate(target)),
         ast::Statement::CommentOn(c) => analyze_comment(c, catalog).map(LogicalPlan::Comment),
+        ast::Statement::AlterViewSecurity(a) => {
+            analyze_alter_view_security(&a, catalog).map(LogicalPlan::AlterViewSecurity)
+        },
         // A cursor's query is analyzed now (as the reference engine does at DECLARE); the executor
         // materializes it into a session cursor. FETCH/CLOSE only carry the cursor name.
         ast::Statement::DeclareCursor(declare) => {
@@ -1916,6 +1929,7 @@ fn analyze_create_materialized_view(
             columns: cv.columns,
             check_option: cv.check_option,
             bindings,
+            security_invoker: cv.security_invoker,
         }));
     }
     let mut columns: Vec<(String, ColumnType)> = body
@@ -2654,6 +2668,62 @@ fn txn_characteristics(settings: &ast::TransactionSettings) -> TxnCharacteristic
 /// keys those catalogs use (a view or sequence outside `public` is keyed `schema.name`, as its
 /// `DROP` keys it); whether such an object exists is checked by the executor, under the statement's
 /// transaction.
+/// The `(schema, key)` of the plain view a statement names that `DROP VIEW` would drop: an explicit
+/// schema names it, a bare name is the current schema's view when there is one there, else the
+/// `public` one.
+fn view_statement_key(
+    schema: Option<String>,
+    name: String,
+    catalog: &dyn Catalog,
+) -> Result<(String, String), Error> {
+    if let Some(schema) = schema {
+        let key = qualified_display(&schema, &name);
+        return Ok((schema, key));
+    }
+    let schema = catalog.current_schema();
+    let current = qualified_display(&schema, &name);
+    if current != name
+        && select::view_filed_here(catalog, &current, &schema)?
+        && catalog.lookup_view(&current)?.is_some()
+    {
+        return Ok((schema, current));
+    }
+    Ok((nusadb_core::PUBLIC_SCHEMA.to_owned(), name))
+}
+
+/// `ALTER VIEW [IF EXISTS] name SET | RESET (security_invoker)`: resolve the view. A table or
+/// materialized view of the name is not a view (`42809`); no relation of the name is `42P01`, or a
+/// notice under `IF EXISTS`.
+fn analyze_alter_view_security(
+    a: &ast::AlterViewSecurity,
+    catalog: &dyn Catalog,
+) -> Result<AlterViewSecurityPlan, Error> {
+    let written = qualified_display_opt(a.schema.as_deref(), &a.name);
+    let (schema, key) = view_statement_key(a.schema.clone(), a.name.clone(), catalog)?;
+    enforce_system_catalog(&key, catalog)?;
+    if select::view_filed_here(catalog, &key, &schema)? && catalog.lookup_view(&key)?.is_some() {
+        return Ok(AlterViewSecurityPlan {
+            key: Some(key),
+            written,
+            security_invoker: a.security_invoker,
+        });
+    }
+    if lookup_table_ref(a.schema.as_deref(), &a.name, catalog)?.is_some() {
+        return Err(Error::Coded {
+            message: format!("\"{written}\" is not a view"),
+            sqlstate: "42809",
+        });
+    }
+    if a.if_exists {
+        return Ok(AlterViewSecurityPlan {
+            key: None,
+            written,
+            security_invoker: a.security_invoker,
+        });
+    }
+    Err(Error::TableNotFound { name: written })
+}
+
 fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPlan, Error> {
     let target = match c.target {
         ast::CommentTarget::Table { schema, table } => {
@@ -2715,23 +2785,7 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
             routine,
         },
         ast::CommentTarget::View { schema, name } => {
-            // The key `DROP VIEW` would drop: an explicit schema names it, a bare name is the
-            // current schema's view when there is one there, else the `public` one.
-            let (schema, key) = if let Some(schema) = schema {
-                let key = qualified_display(&schema, &name);
-                (schema, key)
-            } else {
-                let schema = catalog.current_schema();
-                let current = qualified_display(&schema, &name);
-                if current != name
-                    && select::view_filed_here(catalog, &current, &schema)?
-                    && catalog.lookup_view(&current)?.is_some()
-                {
-                    (schema, current)
-                } else {
-                    (nusadb_core::PUBLIC_SCHEMA.to_owned(), name)
-                }
-            };
+            let (schema, key) = view_statement_key(schema, name, catalog)?;
             enforce_system_catalog(&key, catalog)?;
             // A key holding a dot may be another schema's view.
             if !select::view_filed_here(catalog, &key, &schema)? {
@@ -4039,6 +4093,45 @@ pub(crate) struct DefinitionReads {
     /// The output columns of those views it reads, by view catalog key and column name, read the
     /// same ways.
     pub view_columns: std::collections::HashSet<(String, String)>,
+}
+
+thread_local! {
+    /// The roles the relations analyzed now answer to, innermost last: an entry is pushed for each
+    /// plain view whose body is being analyzed, holding its owner for a view that runs with its
+    /// owner's rights and `None` (the session) for one that runs with its reader's.
+    static VIEW_ROLES: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The role the relations analyzed now are read or written as, when it is not the session's.
+///
+/// It is the owner of the view whose body is being analyzed (see [`Catalog::view_definer`]), whose
+/// privileges and row-level security then decide. `None` means the session's own. The body of a SQL
+/// function inlined into a view is the function's, run as whoever calls it, so it answers to the
+/// session; so does a definition analyzed only for what it reads.
+#[must_use]
+pub fn view_role() -> Option<String> {
+    if in_routine_body() || DEFINITION_READS.with(|r| r.borrow().is_some()) {
+        return None;
+    }
+    VIEW_ROLES.with(|roles| roles.borrow().last().cloned().flatten())
+}
+
+/// Run `work` with the relations it analyzes answering to `role` ([`view_role`]), and put back
+/// the role before, also when `work` unwinds.
+pub(crate) fn answering_to<R>(role: Option<String>, work: impl FnOnce() -> R) -> R {
+    /// Takes the entry off again.
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            VIEW_ROLES.with(|roles| {
+                roles.borrow_mut().pop();
+            });
+        }
+    }
+    VIEW_ROLES.with(|roles| roles.borrow_mut().push(role));
+    let _pop = Pop;
+    work()
 }
 
 thread_local! {

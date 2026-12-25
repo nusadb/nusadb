@@ -218,6 +218,9 @@ impl Catalog for ViaParent<'_> {
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.view_definer(key)
+    }
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
         // The parent's policies are added to every branch by the caller, under the plain catalog.
         if self

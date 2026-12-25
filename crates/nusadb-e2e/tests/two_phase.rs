@@ -43,6 +43,9 @@ impl Catalog for EngineCatalog<'_> {
     fn list_indexes(&self, _: &str) -> Result<Vec<IndexInfo>, nusadb_sql::Error> {
         Ok(Vec::new())
     }
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn is_superuser(&self) -> bool {
         self.superuser
     }

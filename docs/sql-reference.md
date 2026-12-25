@@ -1629,6 +1629,7 @@ ON CONFLICT (account) WHERE state = 'active' DO UPDATE SET state = 'replaced';
 ```sql
 CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 1000;
 CREATE OR REPLACE VIEW big_orders AS SELECT * FROM orders WHERE total > 500;
+CREATE VIEW my_orders WITH (security_invoker = true) AS SELECT * FROM orders;
 ALTER VIEW big_orders RENAME TO large_orders;
 DROP VIEW large_orders;
 
@@ -4362,6 +4363,46 @@ its name (`42P07`). Two sessions creating a relation and a type of one name at o
 creators of one relation do: the second is refused with `40001` until the first ends.
 A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
 its owner, and a dropped object takes its grants with it.
+
+#### Views and privileges
+
+Reading a view needs `SELECT` on the view, as reading a table does. Writing through a view (an
+auto-updatable one, or one with an `INSTEAD OF` trigger) needs `INSERT`, `UPDATE` or `DELETE` on the
+view, and `SELECT` on it as well when the statement reads rows (a `WHERE`, a `RETURNING`, or a `SET`
+value that reads a column). A view named in a `JOIN` is checked the same way.
+
+A view reads the tables and views of its body with the privileges and row-level security policies
+of the view's owner, not of the role reading it. A role may read a view over a table it holds no
+grant on, and sees the rows the policies grant to the owner. A view owned by a superuser, or by the
+table's owner while the table is not `FORCE ROW LEVEL SECURITY`, is not filtered by the table's
+policies. `CURRENT_USER` in the body is still the reading role, so a policy written as
+`owner = current_user` compares with the reader even when it is the owner's policy that applies.
+When the owner loses a privilege the view needs, reading the view is refused with `42501`. A write
+through an auto-updatable view writes the base table with the owner's privileges and policies too,
+while the statement's own values, `WHERE`, `RETURNING` and subqueries are the reader's and are
+checked as the reader. The functions the body calls, their bodies, and the sequences it draws from
+are checked as the reader.
+
+`security_invoker` makes a view read its body with the privileges and policies of the role reading
+it instead, who then needs privileges on what the view reads as well as on the view:
+
+```sql
+CREATE VIEW my_orders WITH (security_invoker = true) AS SELECT * FROM orders;
+ALTER VIEW big_orders SET (security_invoker = true);
+ALTER VIEW big_orders RESET (security_invoker);       -- back to the owner's privileges
+```
+
+The value may be written `true`/`false`, `on`/`off`, `yes`/`no` or `1`/`0`, and in `ALTER VIEW ...
+SET` also left out for `true`; any other value is refused with `22023`. It is the only option a view takes. `ALTER VIEW ... SET`
+and `RESET` are for the view's owner or a superuser. `CREATE OR REPLACE VIEW` takes the option from
+its own `WITH` clause, so a replacement written without one reads as its owner. A view that another
+view reads is checked as that view's owner: the owner needs `SELECT` on the inner view, which then
+reads its body as its own owner, or as the session when the inner view has `security_invoker`.
+
+A view made by an earlier release keeps reading its body with the reader's privileges and policies,
+as with `security_invoker = true`, but reading it needs `SELECT` on the view as well. `ALTER VIEW v
+RESET (security_invoker)` moves one to its owner's privileges. Privileges cannot be granted on single
+columns of a view: `GRANT SELECT (c) ON v` is refused with `42P01`.
 
 `ALTER ... OWNER TO role` gives an object a new owner:
 

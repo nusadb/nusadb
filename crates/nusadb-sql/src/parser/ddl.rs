@@ -1420,7 +1420,7 @@ pub(super) fn convert_create_view(
     if to.is_some() {
         return unsupported("CREATE VIEW ... TO <table>");
     }
-    let incremental = convert_view_options(options, materialized)?;
+    let (incremental, security_invoker) = convert_view_options(options, materialized)?;
     // Render the body back to canonical SQL before consuming it, so REFRESH can re-execute it.
     let definition_sql = query.to_string();
     let (schema, name) = table_ref_name(name)?;
@@ -1437,11 +1437,13 @@ pub(super) fn convert_create_view(
         // Set by `parse` when a trailing `WITH CHECK OPTION` was stripped before sqlparser ran
         // (sqlparser has no grammar for it); the default here is "no check option".
         check_option: false,
+        security_invoker,
     })
 }
 
 /// Read the `WITH (...)` clause of a `CREATE [MATERIALIZED] VIEW`, returning whether
-/// `incremental = true` was requested.
+/// `incremental = true` was requested (a materialized view's only option) and whether
+/// `security_invoker` was (a plain view's only option).
 ///
 /// `incremental` is the only option NusaDB models, and only on a *materialized* view: it asks for the
 /// view to be kept up to date as its base table changes rather than frozen until `REFRESH`. Every
@@ -1450,14 +1452,29 @@ pub(super) fn convert_create_view(
 fn convert_view_options(
     options: &sql::CreateTableOptions,
     materialized: bool,
-) -> Result<bool, Error> {
+) -> Result<(bool, bool), Error> {
     let opts = match options {
-        sql::CreateTableOptions::None => return Ok(false),
+        sql::CreateTableOptions::None => return Ok((false, false)),
         sql::CreateTableOptions::With(opts) => opts,
         _ => return unsupported("CREATE VIEW ... OPTIONS(...)"),
     };
     if !materialized {
-        return unsupported("CREATE VIEW ... WITH (...)");
+        let mut security_invoker = false;
+        for opt in opts {
+            let (key, value) = match opt {
+                sql::SqlOption::KeyValue { key, value } => (key, Some(value)),
+                sql::SqlOption::Ident(key) => (key, None),
+                _ => return unsupported("CREATE VIEW ... WITH (...) of this form"),
+            };
+            if !fold_ident(key).eq_ignore_ascii_case("security_invoker") {
+                return unsupported(&format!(
+                    "CREATE VIEW ... WITH ({key} ...); the only option of a view is \
+                     `security_invoker`"
+                ));
+            }
+            security_invoker = boolean_option("security_invoker", value)?;
+        }
+        return Ok((false, security_invoker));
     }
     let mut incremental = false;
     for opt in opts {
@@ -1487,7 +1504,36 @@ fn convert_view_options(
             },
         };
     }
-    Ok(incremental)
+    Ok((incremental, false))
+}
+
+/// The value of the boolean option `name` written as `value`: `true` when no value is written, and
+/// otherwise `TRUE`/`FALSE`, `ON`/`OFF`, `YES`/`NO` or `1`/`0`, bare or quoted.
+///
+/// # Errors
+/// `22023` for any other value.
+pub(super) fn boolean_option(name: &str, value: Option<&sql::Expr>) -> Result<bool, Error> {
+    let Some(value) = value else {
+        return Ok(true);
+    };
+    let text = match value {
+        sql::Expr::Value(v) => match &v.value {
+            sql::Value::Boolean(b) => return Ok(*b),
+            sql::Value::Number(n, _) => n.clone(),
+            sql::Value::SingleQuotedString(s) => s.clone(),
+            other => other.to_string(),
+        },
+        sql::Expr::Identifier(ident) => ident.value.clone(),
+        other => other.to_string(),
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(Error::Coded {
+            message: format!("invalid value for boolean option \"{name}\": {text}"),
+            sqlstate: "22023",
+        }),
+    }
 }
 
 /// Extract the optional explicit output column names. A typed or optioned view

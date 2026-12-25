@@ -995,6 +995,9 @@ impl crate::Catalog for StoredExprCatalog<'_> {
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
         crate::analyzer::EmptyCatalog.lookup_table(name)
     }
+    fn view_definer(&self, key: &str) -> Result<Option<String>, Error> {
+        crate::analyzer::EmptyCatalog.view_definer(key)
+    }
     fn catalog_for_stored_sql(&self) -> &dyn crate::Catalog {
         self
     }

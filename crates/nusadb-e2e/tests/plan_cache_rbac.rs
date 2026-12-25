@@ -43,6 +43,9 @@ impl Catalog for RbacCatalog<'_> {
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, nusadb_sql::Error> {
         self.engine.lookup_table(name).map_err(Into::into)
     }
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn is_superuser(&self) -> bool {
         self.with_txn(|txn| nusadb_sql::rbac::principal(self.engine, txn, self.user))
             .is_ok_and(|p| p.superuser)
@@ -146,6 +149,9 @@ fn root(engine: &BtreeEngine, sql: &str) {
     impl Catalog for Root<'_> {
         fn lookup_table(&self, n: &str) -> Result<Option<TableSchema>, nusadb_sql::Error> {
             self.0.lookup_table(n).map_err(Into::into)
+        }
+        fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+            Ok(None)
         }
         fn is_superuser(&self) -> bool {
             true

@@ -1064,6 +1064,14 @@ GRANT CREATE ON SCHEMA public TO app;  -- each role that creates tables there
 release registered but that no session ever opened holds nothing yet, and is set up as a new one
 when it is first opened.
 
+**Views made by an earlier release.** A view now reads its body with its owner's privileges and
+row-level security policies unless it is made `WITH (security_invoker = true)`, and reading any view
+needs `SELECT` on the view. A view an earlier release made keeps reading with the role that reads it,
+so an upgrade shows no reader more rows than before, but a role that read such a view only through
+its grants on the tables now needs `SELECT` on the view as well (`GRANT SELECT ON v TO role`). To
+move such a view to its owner's privileges, run `ALTER VIEW v RESET (security_invoker)` as its owner
+(see [Views and privileges](sql-reference.md#views-and-privileges)).
+
 **Embedding the engine crates.** Code that links the Rust crates directly (rather than talking to
 the server) should note two changes in the release that adds two-phase commit. The
 `nusadb_core::Error` enum gains the variant `ObjectInUse` (SQLSTATE `55006`); the enum is not

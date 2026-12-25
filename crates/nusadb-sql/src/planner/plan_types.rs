@@ -948,6 +948,8 @@ pub enum LogicalPlan {
     Deallocate(crate::ast::DeallocateTarget),
     /// `COMMENT ON` — target resolved against the catalog.
     Comment(CommentPlan),
+    /// `ALTER VIEW ... SET | RESET (security_invoker)`.
+    AlterViewSecurity(AlterViewSecurityPlan),
     /// `DECLARE ... CURSOR` — the analyzed inner query, kept so the executor can materialize it.
     DeclareCursor {
         /// The cursor's name.
@@ -2039,6 +2041,10 @@ pub struct SetRolePlan {
 /// Only its defining SQL is stored; querying it re-evaluates the body (inlined by the analyzer), so
 /// there is no backing table and no derived schema to carry here.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one field per independent CREATE VIEW modifier, as on the statement itself"
+)]
 pub struct CreatePlainViewPlan {
     /// View name: its catalog key, schema-qualified outside the default schema.
     pub name: String,
@@ -2058,6 +2064,20 @@ pub struct CreatePlainViewPlan {
     /// What the body's unqualified names resolved to, recorded so the view reads the same
     /// relations wherever it is read.
     pub bindings: crate::analyzer::NameBindings,
+    /// `WITH (security_invoker = true)`: the view reads its relations with its reader's rights;
+    /// otherwise with its owner's.
+    pub security_invoker: bool,
+}
+
+/// `ALTER VIEW [IF EXISTS] name SET | RESET (security_invoker)`, resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterViewSecurityPlan {
+    /// The view's catalog key; `None` when `IF EXISTS` found no view of the name.
+    pub key: Option<String>,
+    /// The name as the statement wrote it, for the notice of a missing view.
+    pub written: String,
+    /// Whether the view reads its relations with its reader's rights from now on.
+    pub security_invoker: bool,
 }
 
 /// A resolved `PRIMARY KEY` / `UNIQUE` constraint to declare at `CREATE TABLE`.
@@ -3777,6 +3797,9 @@ pub enum PhysicalPlan {
     Deallocate(crate::ast::DeallocateTarget),
     /// `COMMENT ON`: the comment is stored in (or, for `IS NULL`, removed from) the comment catalog.
     Comment(CommentPlan),
+    /// `ALTER VIEW ... SET | RESET (security_invoker)`: the view's entry in the view security
+    /// catalog is written or removed.
+    AlterViewSecurity(AlterViewSecurityPlan),
     /// `DECLARE ... CURSOR` — run the inner query and materialize it as a session cursor.
     DeclareCursor {
         /// The cursor's name.

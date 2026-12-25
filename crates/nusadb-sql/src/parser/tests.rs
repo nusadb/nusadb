@@ -1216,6 +1216,73 @@ fn create_view_plain() {
 }
 
 #[test]
+fn create_view_takes_security_invoker_only() {
+    let invoker = |sql: &str| match ok(sql) {
+        ast::Statement::CreateView(v) => v.security_invoker,
+        other => panic!("expected CreateView, got {other:?}"),
+    };
+    assert!(!invoker("CREATE VIEW v AS SELECT 1"));
+    assert!(invoker(
+        "CREATE VIEW v WITH (security_invoker = true) AS SELECT 1"
+    ));
+    assert!(invoker(
+        "CREATE VIEW v WITH (security_invoker = 'on') AS SELECT 1"
+    ));
+    assert!(invoker(
+        "CREATE VIEW v WITH (security_invoker = 1) AS SELECT 1"
+    ));
+    assert!(!invoker(
+        "CREATE VIEW v WITH (security_invoker = off) AS SELECT 1"
+    ));
+    assert!(matches!(
+        parse("CREATE VIEW v WITH (security_invoker = maybe) AS SELECT 1"),
+        Err(Error::Coded {
+            sqlstate: "22023",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("CREATE VIEW v WITH (security_barrier = true) AS SELECT 1"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn alter_view_sets_and_resets_security_invoker() {
+    let alter = |sql: &str| match ok(sql) {
+        ast::Statement::AlterViewSecurity(a) => a,
+        other => panic!("expected AlterViewSecurity, got {other:?}"),
+    };
+    let a = alter("ALTER VIEW app.v SET (security_invoker = yes)");
+    assert_eq!(
+        (
+            a.schema.as_deref(),
+            a.name.as_str(),
+            a.if_exists,
+            a.security_invoker
+        ),
+        (Some("app"), "v", false, true)
+    );
+    let a = alter("ALTER VIEW IF EXISTS v SET (security_invoker)");
+    assert!(a.if_exists && a.security_invoker);
+    assert!(!alter("ALTER VIEW v RESET (security_invoker)").security_invoker);
+    assert!(
+        !alter("ALTER VIEW v SET (security_invoker = true, security_invoker = 0)").security_invoker
+    );
+    assert!(matches!(
+        parse("ALTER VIEW v SET (security_invoker = sometimes)"),
+        Err(Error::Coded {
+            sqlstate: "22023",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("ALTER VIEW v SET (check_option = local)"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
 fn create_view_or_replace_with_explicit_columns() {
     let ast::Statement::CreateView(v) = ok("CREATE OR REPLACE VIEW v (a, b) AS SELECT x, y FROM t")
     else {

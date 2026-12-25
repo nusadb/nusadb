@@ -61,6 +61,9 @@ impl Catalog for RbacCatalog<'_> {
         self.with_txn(|txn| nusadb_sql::catalog_list_indexes_in(self.engine, txn, schema, name))
     }
 
+    fn view_definer(&self, _key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        Ok(None)
+    }
     fn is_superuser(&self) -> bool {
         self.with_txn(|txn| nusadb_sql::rbac::principal(self.engine, txn, self.user))
             .is_ok_and(|p| p.superuser)
@@ -452,13 +455,12 @@ fn a_view_is_not_a_way_around_the_check_on_its_base_table() {
     let engine = fixture();
     root(&engine, "CREATE VIEW order_ids AS SELECT id FROM orders");
 
-    // A view's body is re-analyzed as the querying role, so reading through it needs the same
-    // privilege reading the table directly would. This is the stricter of the two readings a SQL
-    // engine can take (the alternative runs the body as the view's owner), and it is the one that
-    // cannot turn a view into a privilege-laundering step.
+    // This catalog answers no view as its owner, so a view reads as the querying role, and
+    // reading through it needs the privilege on the table as well as SELECT on the view.
     denied_as(&engine, "app", "SELECT id FROM order_ids");
-
     root(&engine, "GRANT SELECT ON orders TO app");
+    denied_as(&engine, "app", "SELECT id FROM order_ids");
+    root(&engine, "GRANT SELECT ON order_ids TO app");
     assert_eq!(
         rows(ok_as(&engine, "app", "SELECT id FROM order_ids")).len(),
         2
