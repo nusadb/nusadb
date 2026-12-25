@@ -624,8 +624,9 @@ called now: `<table>_pkey`, `<table>_<columns>_key` for a unique constraint, `<t
 for an index and `<table>_<columns>_excl` for an exclusion constraint, where `<columns>` are the key's
 columns joined by `_` (an expression stands for the name of the function it calls, or `expr`). When
 an index or constraint holds the name already, a copied `CHECK` included, a number follows the label
-(`archive2_pkey1`). Outside the default schema the names start with the schema, as the ones
-`CREATE TABLE` gives its own keys do (`app.archive2_pkey`). Names are not shortened. A copied
+(`archive2_pkey1`). Outside the default schema the names start with the schema
+(`app.archive2_pkey`), where a key `CREATE TABLE` declares itself is named after the bare table
+name (see [Indexes](#indexes)). Names are not shortened. A copied
 `CHECK` with a name the engine gave it when it was made unnamed (`orders_check1`, or
 `orders_check` from `ALTER TABLE ... ADD CHECK`) is named after the new table (`archive2_check1`,
 `archive2_check`), with a number added when the name is taken, also by a check the copy keeps
@@ -1438,6 +1439,15 @@ an index of any other schema is not found (`42704`, `index "ix" does not exist`)
 INDEX` and `REINDEX INDEX` look an index up the same way. A `USING hnsw` vector index keeps a name no
 other index of the database holds, in any schema: either index of such a pair is refused with
 `42P07` (`relation "hv" already exists`), and `IF NOT EXISTS` passes over it with a notice.
+
+A `PRIMARY KEY` or `UNIQUE` constraint declared without a name, in `CREATE TABLE` or `ALTER TABLE
+... ADD`, is named after the bare table name, `<table>_pkey` and `<table>_<columns>_key`, and the
+name is its index's, so it is kept in the schema of the table like any index name: `app.orders`
+and `public.orders` each have an `orders_pkey`. Earlier releases put the schema in front of the
+name outside the default schema (`app.orders_pkey`); such a name stays as it was and keeps working
+under that spelling (`ALTER TABLE app.orders DROP CONSTRAINT "app.orders_pkey"`). The generated
+names of foreign key, `CHECK` and `EXCLUDE` constraints, and the names `LIKE ... INCLUDING` gives
+the keys it copies, still start with the schema outside the default schema.
 
 ```sql
 CREATE SCHEMA app;

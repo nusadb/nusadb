@@ -1,0 +1,74 @@
+# A primary key or unique constraint made without a name is named after the bare table name,
+# in the schema of its table, like any index name.
+
+statement ok
+CREATE SCHEMA cn
+
+statement ok
+CREATE TABLE cn.rp (id INT PRIMARY KEY, code TEXT UNIQUE, a INT, b INT, UNIQUE (a, b))
+
+statement ok
+CREATE TABLE rp (id INT PRIMARY KEY, code TEXT UNIQUE)
+
+query TTT
+SELECT "schema", name, "constraint" FROM nusadb_indexes WHERE "table" = 'rp' ORDER BY 1, 2
+----
+cn rp_a_b_key rp_a_b_key
+cn rp_code_key rp_code_key
+cn rp_pkey rp_pkey
+public rp_code_key rp_code_key
+public rp_pkey rp_pkey
+
+query TTT
+SELECT constraint_schema, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'rp' AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY 1, 2
+----
+cn rp_a_b_key UNIQUE
+cn rp_code_key UNIQUE
+cn rp_pkey PRIMARY KEY
+public rp_code_key UNIQUE
+public rp_pkey PRIMARY KEY
+
+# Added later, by ALTER TABLE, the same way.
+statement ok
+CREATE TABLE cn.late (id INT NOT NULL, v INT)
+
+statement ok
+ALTER TABLE cn.late ADD PRIMARY KEY (id)
+
+statement ok
+ALTER TABLE cn.late ADD COLUMN w INT UNIQUE
+
+query T
+SELECT name FROM nusadb_indexes WHERE "schema" = 'cn' AND "table" = 'late' ORDER BY 1
+----
+late_pkey
+late_w_key
+
+# The name is the constraint's, in its schema: dropped by it, and taken in that schema only.
+statement error relation "(cn\.)?rp_pkey" already exists
+CREATE INDEX rp_pkey ON cn.late (v)
+
+statement ok
+ALTER TABLE cn.rp DROP CONSTRAINT rp_code_key
+
+statement ok
+ALTER TABLE rp DROP CONSTRAINT rp_code_key
+
+query T
+SELECT "schema" || '.' || name FROM nusadb_indexes WHERE "table" = 'rp' ORDER BY 1
+----
+cn.rp_a_b_key
+cn.rp_pkey
+public.rp_pkey
+
+statement ok
+INSERT INTO cn.rp VALUES (1, 'x', 1, 1)
+
+statement error duplicate key violates primary key constraint "rp_pkey"
+INSERT INTO cn.rp VALUES (1, 'y', 2, 2)
+
+statement ok
+DROP SCHEMA cn CASCADE
+
+statement ok
+DROP TABLE rp

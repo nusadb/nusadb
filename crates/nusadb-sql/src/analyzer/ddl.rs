@@ -125,13 +125,14 @@ pub(super) fn analyze_create_table(
             name: super::qualified_display(&target_schema, &ct.name),
         });
     }
-    // The base for auto-generated constraint / index / sequence names. The engine's
-    // constraint/index/sequence namespace is keyed by name, so for a non-public schema the base is
-    // schema-qualified (`app.users`) — otherwise `app.users` and `public.users` would both want
-    // `users_pkey`. A `public` table keeps the bare name, so existing names are byte-for-byte
-    // unchanged. Names a user supplies (e.g. `CONSTRAINT pk PRIMARY KEY`) are honoured as-is.
+    // The base for auto-generated constraint / index / sequence names. A primary key or unique
+    // constraint is named after the bare table name (`users_pkey` in schema `app`): its name is an
+    // index name, which is kept per schema. The other generated names stay schema-qualified for a
+    // non-public schema (`app.users`), as a foreign key's name is one name in the whole database.
+    // A `public` table keeps the bare name throughout. Names a user supplies (e.g. `CONSTRAINT pk
+    // PRIMARY KEY`) are honoured as-is.
     let name_base = super::qualified_display(&target_schema, &ct.name);
-    let unique_constraints = resolve_unique_constraints(&ct, &name_base)?;
+    let unique_constraints = resolve_unique_constraints(&ct, &ct.name)?;
     let foreign_keys = resolve_foreign_keys(&ct, &name_base)?;
     let mut check_constraints = resolve_check_constraints(&ct, &name_base, catalog)?;
     let exclusions = resolve_exclusion_constraints(&ct, &name_base, catalog)?;
@@ -1528,7 +1529,8 @@ fn analyze_add_column_with_constraints(
     let base = format!("{name_base}_{}", column.name);
     if column.unique {
         constraints.push(ast::TableConstraint::Unique {
-            name: Some(format!("{base}_key")),
+            // An index name, kept per schema: the bare table name.
+            name: Some(format!("{}_{}_key", table.name, column.name)),
             columns: vec![column.name.clone()],
             nulls_not_distinct: false,
             deferral: ast::Deferral::IMMEDIATE,
@@ -1605,9 +1607,9 @@ fn analyze_add_constraint(
     constraint: ast::TableConstraint,
     catalog: &dyn Catalog,
 ) -> Result<AlterTablePlan, Error> {
-    // Auto-generated constraint names are keyed by the schema-qualified table name (bare for the
-    // public schema, `schema.name` otherwise) so two same-named tables in different schemas do not
-    // collide on `t_pkey`/`t_<col>_key`/… — exactly as `CREATE TABLE` qualifies its auto-names.
+    // Generated names of a foreign key, check or exclusion constraint are keyed by the
+    // schema-qualified table name (bare for the public schema, `schema.name` otherwise), as
+    // `CREATE TABLE` names them; a primary key or unique constraint by the bare table name.
     let name_base = super::qualified_display(&table.schema, &table.name);
     let (name, columns, primary, nulls_not_distinct, deferral) = match constraint {
         ast::TableConstraint::PrimaryKey {
@@ -1686,13 +1688,14 @@ fn analyze_add_constraint(
     for column in &columns {
         find_column(&table.columns, column, &name_base)?;
     }
+    // An index name, kept per schema: named after the bare table name.
     let name = name.unwrap_or_else(|| {
         let suffix = if primary {
             "pkey".to_owned()
         } else {
             columns.join("_")
         };
-        format!("{name_base}_{suffix}")
+        format!("{}_{suffix}", table.name)
     });
     Ok(AlterTablePlan::AddUniqueConstraint {
         table,

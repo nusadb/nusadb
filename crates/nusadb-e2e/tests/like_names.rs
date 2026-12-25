@@ -170,14 +170,15 @@ async fn long_names_and_other_schemas_are_named_whole() {
         indexes(root, &format!("{long}g")).await,
         format!("{long}g_{column}_key,{long}g_pkey")
     );
-    // Outside the default schema the names carry the schema, as a CREATE TABLE's own do.
+    // Outside the default schema the copied names carry the schema; a key CREATE TABLE declares
+    // itself is named after the bare table name, in the table's schema.
     source(root).await;
     ok(root, "CREATE SCHEMA app").await;
     ok(root, "CREATE TABLE app.zz_s (LIKE zz_a INCLUDING ALL)").await;
     ok(root, "CREATE TABLE app.plain (id INT PRIMARY KEY)").await;
     assert_eq!(
         indexes(root, "plain").await,
-        "app.plain_pkey",
+        "plain_pkey",
         "the names a CREATE TABLE in a schema gives"
     );
     assert_eq!(

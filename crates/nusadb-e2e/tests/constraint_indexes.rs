@@ -105,7 +105,7 @@ async fn an_index_a_constraint_holds_is_dropped_only_with_the_constraint() {
         ok(&mut db.root, "CREATE SCHEMA app").await;
         ok(&mut db.root, "CREATE TABLE app.t (id INT PRIMARY KEY)").await;
         assert_eq!(
-            run_as(&mut db.root, "DROP INDEX \"app.t_pkey\"", extended).await,
+            run_as(&mut db.root, "DROP INDEX app.t_pkey", extended).await,
             Err(REQUIRED.to_owned())
         );
         ok(&mut db.root, "DROP SCHEMA app CASCADE").await;

@@ -667,6 +667,11 @@ fn slt_p1_index_names_per_schema() {
 }
 
 #[test]
+fn slt_p1_constraint_names_per_schema() {
+    run_slt("tests/slt/p1_ddl/constraint_names_per_schema.slt");
+}
+
+#[test]
 fn slt_p1_rename_column_guard() {
     run_slt("tests/slt/p1_ddl/rename_column_guard.slt");
 }

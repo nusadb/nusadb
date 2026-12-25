@@ -66,7 +66,6 @@ async fn every_index_is_listed_with_its_definition() {
         [
             "items|ix_hnsw|false|hnsw|CREATE INDEX ix_hnsw ON public.items USING hnsw (emb vector_l2_ops)|-",
             "orders|Ix Quoted|false|btree|CREATE INDEX \"Ix Quoted\" ON app.orders USING btree (\"Mixed Case\")|-",
-            "orders|app.orders_pkey|true|btree|CREATE UNIQUE INDEX \"app.orders_pkey\" ON app.orders USING btree (id)|app.orders_pkey",
             "orders|ix_brin|false|brin|CREATE INDEX ix_brin ON app.orders USING brin (ts)|-",
             "orders|ix_desc|false|btree|CREATE INDEX ix_desc ON app.orders USING btree (amount DESC NULLS LAST, note NULLS FIRST)|-",
             "orders|ix_expr|false|btree|CREATE INDEX ix_expr ON app.orders USING btree ((id + 1), lower(note) DESC)|-",
@@ -75,6 +74,7 @@ async fn every_index_is_listed_with_its_definition() {
             "orders|ix_incl|false|btree|CREATE INDEX ix_incl ON app.orders USING btree (ts) INCLUDE (note, email)|-",
             "orders|ix_nnd|true|btree|CREATE UNIQUE INDEX ix_nnd ON app.orders USING btree (email) NULLS NOT DISTINCT|-",
             "orders|ix_part|false|btree|CREATE INDEX ix_part ON app.orders USING btree (note, amount) WHERE (note IS NOT NULL)|-",
+            "orders|orders_pkey|true|btree|CREATE UNIQUE INDEX orders_pkey ON app.orders USING btree (id)|orders_pkey",
             "pt|ix_pt|false|btree|CREATE INDEX ix_pt ON public.pt USING btree (k DESC)|-",
             "pt1|pt1_k_idx|false|btree|CREATE INDEX pt1_k_idx ON public.pt1 USING btree (k DESC)|-",
             "pt2|pt2_k_idx|false|btree|CREATE INDEX pt2_k_idx ON public.pt2 USING btree (k DESC)|-",

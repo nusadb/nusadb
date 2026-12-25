@@ -1661,6 +1661,15 @@ use (`UTF8`, `ISO, MDY`, `on`) are accepted in any spelling. `SHOW IntervalStyle
 and `max_identifier_length` answer instead of `42704`. `nusadb_terminate_session(pid)` is new. No
 data format changes.
 
+**Constraint names from 0.1.0-beta.28.** A `PRIMARY KEY` or `UNIQUE` constraint made without a name
+in a schema other than `public` is now named after the bare table name (`orders_pkey` in schema
+`app`, where earlier releases named it `app.orders_pkey`). Constraints made by earlier releases keep
+their names and keep working under them; nothing is renamed. Because the name is an index name, a
+table in another schema with the same name as a table in `public` now gives its key the same index
+name, and the first time that happens the data format is raised from 2 to 4 (3 to 5 when encrypted)
+as described in **Index names per schema** above. 0.1.0-beta.25 and later read those formats;
+releases before it refuse the directory.
+
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
 a fresh `--data-dir`.
