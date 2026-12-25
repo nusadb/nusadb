@@ -502,7 +502,13 @@ async fn a_term_sees_the_rows_a_policy_gives_the_session() {
         &[&[Some("1"), Some("")], &[Some("2"), Some("named")]],
     )
     .await;
-    refused_both(&mut clerk, &term("x.secret", "r, rt x"), "0A000").await;
+    // Joined in a term, the table is filtered by its policy before the join.
+    rows_both(
+        &mut clerk,
+        &term("x.secret", "r, rt x"),
+        &[&[Some("1"), Some("")], &[Some("2"), Some("mine")]],
+    )
+    .await;
     // A superuser is not filtered in a term.
     rows_both(
         &mut root,

@@ -5592,9 +5592,9 @@ async fn a_trigger_on_a_temp_table_does_not_fire_on_the_durable_one() {
 /// plain catalog, so a query naming it there never reaches the overlay and passes whether the
 /// guard is right or wrong — the shape my first attempt at this test had.
 ///
-/// The expected outcome is a refusal, not an empty result: the guard delegating means `apply_rls`
-/// proceeds and then refuses the join it cannot filter. Under the old guard it returned `false` and
-/// `apply_rls` left the scan unfiltered, with no refusal at all — so the error *is* the evidence.
+/// The expected outcome is the anchor row alone: the guard delegating means the join reads the
+/// table through its (default-deny) policies. Under the old guard it returned `false` and the scan
+/// was left unfiltered, so the table's two rows came back as well.
 ///
 /// Written against a connection because the in-process test catalog resolves only the default
 /// namespace, so a qualified reference cannot be expressed there at all.
@@ -5682,16 +5682,17 @@ async fn a_cte_cannot_disarm_row_security_on_a_qualified_table() {
         0,
         "the table must be unreadable plainly, or the CTE proves nothing"
     );
-    // The qualified table sits in the recursive term, where the overlay is installed.
-    let refusal = outcome(
-        &mut mallory,
-        "WITH RECURSIVE ledger(id) AS (SELECT 0 UNION ALL SELECT v.id FROM vault.ledger v JOIN ledger c ON c.id = 0) SELECT id FROM ledger",
-    )
-    .await
-    .expect("row-level security must be consulted for `vault.ledger` and refuse the join");
-    assert!(
-        refusal.contains("row-level security"),
-        "refused for some other reason, so the guard was not what stopped it: {refusal}"
+    // The qualified table sits in the recursive term, where the overlay is installed: joined
+    // there, it is still filtered by its (default-deny) row-level security, so only the anchor
+    // row comes back.
+    assert_eq!(
+        rows_returned(
+            &mut mallory,
+            "WITH RECURSIVE ledger(id) AS (SELECT 0 UNION ALL SELECT v.id FROM vault.ledger v JOIN ledger c ON c.id = 0) SELECT id FROM ledger",
+        )
+        .await,
+        1,
+        "row-level security must be consulted for `vault.ledger` in the recursive term"
     );
 
     terminate_conn(mallory, mallory_handle).await;

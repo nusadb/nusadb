@@ -895,6 +895,11 @@ pub(super) fn resolve_aux_relation(
     base: &ast::TableRef,
     catalog: &dyn Catalog,
 ) -> Result<AuxRelation, Error> {
+    // A source table whose row-level security applies to the session is read as a derived table
+    // over it, which applies its policies before the statement sees a row of it.
+    if is_rls_protected_ref(base, catalog, &[])? {
+        return resolve_aux_relation(&rls_isolated(base), catalog);
+    }
     if base.lateral {
         return Err(Error::Unsupported(
             "a LATERAL source in UPDATE ... FROM / DELETE ... USING is not supported".to_owned(),
@@ -994,6 +999,17 @@ pub(super) fn resolve_from(
     ctes: &[ResolvedCte],
 ) -> Result<ResolvedFrom, Error> {
     crate::stack::check()?;
+    // In a join, each table whose row-level security applies to the session is read as a derived
+    // table over it (see `rls_isolated`): its policies filter its own rows before the join, the
+    // join condition or the WHERE see any of them. A single table keeps the direct path, where the
+    // policies and the WHERE are combined into one security barrier (`apply_rls`).
+    let isolated = match from {
+        Some(clause) if !clause.joins.is_empty() => {
+            isolate_rls_tables(clause, locks, catalog, ctes)?
+        },
+        _ => None,
+    };
+    let from = isolated.as_ref().or(from);
     // The joins of one FROM clause are planned and run one inside the other, as deep as the list
     // is long, so the list is bounded like any other nesting: a longer one is refused up front,
     // whatever it joins, rather than overflowing the stack as it runs.
@@ -1294,6 +1310,121 @@ pub(super) fn resolve_from(
     })
 }
 
+/// Whether `table_ref` names a table (not a CTE, view, derived table or catalog view) whose
+/// row-level security applies to the session.
+fn is_rls_protected_ref(
+    table_ref: &ast::TableRef,
+    catalog: &dyn Catalog,
+    ctes: &[ResolvedCte],
+) -> Result<bool, Error> {
+    if catalog.is_superuser()
+        || table_ref.subquery.is_some()
+        || table_ref.values.is_some()
+        || table_ref.set_op.is_some()
+        || table_ref.lateral
+        || table_ref.with_ordinality
+        || (table_ref.schema.is_none() && ctes.iter().any(|c| c.name == table_ref.name))
+        || crate::planner::InfoSchemaView::from_table_ref(
+            table_ref.schema.as_deref(),
+            &table_ref.name,
+        )
+        .is_some()
+    {
+        return Ok(false);
+    }
+    match lookup_table_ref(table_ref.schema.as_deref(), &table_ref.name, catalog)? {
+        Some(table) => catalog.rls_enabled(&table.schema, &table.name),
+        None => Ok(false),
+    }
+}
+
+/// `(SELECT * FROM [ONLY] <table> [TABLESAMPLE ...]) AS <qualifier>`: the FROM item `table_ref`
+/// read as a derived table. The derived body is a single-table read, so the table's policies are
+/// applied there as a security barrier, and everything outside it (a join condition, the WHERE, a
+/// predicate the planner pushes onto this input) runs only on the rows they accept. The table is
+/// named as it was written, so it resolves to the same table; the qualifier and any column
+/// aliases are kept, so the rest of the statement reads it unchanged.
+fn rls_isolated(table_ref: &ast::TableRef) -> ast::TableRef {
+    let qualifier = table_ref
+        .alias
+        .clone()
+        .unwrap_or_else(|| table_ref.name.clone());
+    let inner = ast::TableRef {
+        schema: table_ref.schema.clone(),
+        name: table_ref.name.clone(),
+        alias: None,
+        subquery: None,
+        values: None,
+        set_op: None,
+        lateral: false,
+        column_aliases: Vec::new(),
+        with_ordinality: false,
+        only: table_ref.only,
+        sample: table_ref.sample.clone(),
+    };
+    let body = ast::Select {
+        with: Vec::new(),
+        distinct: None,
+        projection: vec![ast::SelectItem::Wildcard],
+        from: Some(ast::FromClause {
+            base: inner,
+            joins: Vec::new(),
+        }),
+        filter: None,
+        group_by: ast::GroupBy::Expressions(Vec::new()),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        limit_with_ties: false,
+        offset: None,
+        limit_param: None,
+        offset_param: None,
+        lock: None,
+    };
+    ast::TableRef {
+        schema: None,
+        name: qualifier.clone(),
+        alias: Some(qualifier),
+        subquery: Some(Box::new(body)),
+        values: None,
+        set_op: None,
+        lateral: false,
+        column_aliases: table_ref.column_aliases.clone(),
+        with_ordinality: false,
+        only: false,
+        sample: None,
+    }
+}
+
+/// `from` with each item [`is_rls_protected_ref`] read through [`rls_isolated`], or `None` when
+/// no item needs it. A locking read (`FOR UPDATE` / `FOR SHARE`) over such a join is refused:
+/// the rows of a derived table cannot be locked.
+fn isolate_rls_tables(
+    from: &ast::FromClause,
+    locks: bool,
+    catalog: &dyn Catalog,
+    ctes: &[ResolvedCte],
+) -> Result<Option<ast::FromClause>, Error> {
+    let mut rewritten = from.clone();
+    let mut any = false;
+    let items = std::iter::once(&mut rewritten.base)
+        .chain(rewritten.joins.iter_mut().map(|j| &mut j.table));
+    for item in items {
+        if is_rls_protected_ref(item, catalog, ctes)? {
+            if locks {
+                return Err(Error::Unsupported(format!(
+                    "FOR UPDATE / FOR SHARE is not supported over a join with `{}`, whose \
+                     row-level security applies to this role",
+                    item.name
+                )));
+            }
+            *item = rls_isolated(item);
+            any = true;
+        }
+    }
+    Ok(any.then_some(rewritten))
+}
+
 /// A `BOOL` literal typed expression (the predicate of a `CROSS JOIN`).
 const fn bool_literal(value: bool) -> TypedExpr {
     TypedExpr {
@@ -1343,8 +1474,8 @@ pub(super) fn and_exprs(left: TypedExpr, right: TypedExpr) -> TypedExpr {
 /// filter is returned unchanged. For a non-superuser reading a single RLS-enabled base table, the
 /// applicable permissive policies are folded into one predicate (default-deny `FALSE` when none
 /// apply) and combined with the existing filter as a security barrier ([`security_barrier`]): the
-/// statement's own predicate runs on no row the policies hide. A `JOIN` over an RLS table is refused: the
-/// per-relation predicate placement that joins need is a follow-up; refusing fails closed.
+/// statement's own predicate runs on no row the policies hide. In a join, `resolve_from` has already
+/// put each such table behind a derived table, so a joined base never reaches here.
 fn apply_rls(
     filter: Option<TypedExpr>,
     base_table: Option<&TableSchema>,
@@ -1360,8 +1491,9 @@ fn apply_rls(
         return Ok(filter);
     }
     if has_joins {
-        return Err(Error::Unsupported(format!(
-            "row-level security on `{}` combined with a JOIN is not yet supported",
+        // `resolve_from` reads every such table of a join through a derived table.
+        return Err(Error::Internal(format!(
+            "row-level security on `{}` reached a join unisolated",
             base.name
         )));
     }

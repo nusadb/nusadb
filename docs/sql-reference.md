@@ -4463,6 +4463,17 @@ table that does not exist with `42P01`.
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
 
+A table under row-level security can be joined like any other: `JOIN`, `LEFT`, `RIGHT` and `FULL
+JOIN`, `CROSS` and `NATURAL JOIN`, a join of two protected tables or of a table with itself, in a
+subquery, a CTE or a view. Each protected table is filtered by its own policies before the join, so
+the join condition, the `WHERE`, the select list and any error they raise see only the rows those
+policies grant; a `LEFT JOIN` to a protected table gives `NULL`s where its rows are hidden. The same
+holds for the source of `UPDATE ... FROM`, `DELETE ... USING` and `MERGE ... USING`, while the
+target of the `UPDATE` or `DELETE` keeps its own policies and `WITH CHECK`. Two limits remain: `FOR
+UPDATE` / `FOR SHARE` over a join with such a table is refused with `0A000`, and in a join the table
+is read as a whole, all its columns, so a role that holds `SELECT` on only some of them is refused
+with `42501` there (alone, the table reads with column grants as usual).
+
 A policy whose predicate reads its own table, directly, through a view, or through the policies of
 another table that read it back, is refused with `42P17` (`infinite recursion detected in policy`)
 when a role it applies to reads the table; the session goes on. A cycle through a function body is

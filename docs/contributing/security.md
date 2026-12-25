@@ -99,6 +99,10 @@ Checks for changes here:
   without the optimisation on a protected table shows it.
 - Upserts, `UPDATE ... FROM`, `MERGE`, `RETURNING` and views over protected tables are covered, and
   so are both protocols.
+- In a join, and as the source of `UPDATE ... FROM`, `DELETE ... USING` and `MERGE ... USING`, a
+  table whose policies apply is read through a derived table over it (`rls_isolated` in
+  `analyzer/select.rs`), so its policies form the security barrier of that single-table read. A new
+  join or source path goes through `resolve_from` or `resolve_aux_relation` to keep this.
 
 ## Encryption at rest
 

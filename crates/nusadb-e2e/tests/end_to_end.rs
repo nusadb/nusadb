@@ -9094,9 +9094,9 @@ fn clock_functions_end_to_end() {
 #[test]
 fn row_level_security_enable_disable_end_to_end() {
     // ENABLE ROW LEVEL SECURITY makes a table default-deny for a non-superuser: reads with no
-    // applicable policy return zero rows (filtered, never errored, never silently exposed), while
-    // writes and not-yet-supported read shapes (JOINs over the RLS table) are refused. A superuser
-    // bypasses RLS; DISABLE restores access. (Policy-granted reads are covered by
+    // applicable policy return zero rows (filtered, never errored, never silently exposed), in a
+    // join as well as alone, and a write reading it as a source finds none of its rows. A
+    // superuser bypasses RLS; DISABLE restores access. (Policy-granted reads are covered by
     // `create_policy_filters_rows_end_to_end`.)
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE t (id INT NOT NULL, owner TEXT)");
@@ -9118,18 +9118,6 @@ fn row_level_security_enable_disable_end_to_end() {
         session.set_current_user("alice");
         rows(session.execute(plan(logical)).expect("execute"))
     };
-    let alice_err = |sql: &str| {
-        analyze(
-            parse(sql).unwrap(),
-            &RlsCatalog {
-                engine: &engine,
-                superuser: false,
-                user: "alice",
-            },
-        )
-        .unwrap_err()
-    };
-
     // Before RLS, a non-superuser reads normally.
     assert_eq!(alice_rows("SELECT id FROM t ORDER BY id").len(), 2);
 
@@ -9149,27 +9137,40 @@ fn row_level_security_enable_disable_end_to_end() {
         assert_eq!(alice_rows(sql).len(), 0, "default-deny for `{sql}`");
     }
 
-    // Read shapes whose correct per-relation policy placement is not yet implemented — a JOIN over
-    // the RLS table, including a recursive CTE's recursive term — are refused at analysis: fail
-    // closed rather than risk an incorrect filter. (SELECT/DELETE/UPDATE/INSERT are now enforced by
-    // filtering / WITH CHECK — see the p12_*_policy / p12_*_with_check tests.)
+    // A JOIN over the RLS table, a recursive CTE's recursive term included, reads it through its
+    // policies: default-deny, so no row of it reaches the join.
     for sql in [
         "SELECT t.id FROM t JOIN t AS u ON t.id = u.id",
+        "SELECT t.id FROM dst LEFT JOIN t ON t.id = dst.k WHERE t.id IS NOT NULL",
         "WITH RECURSIVE c(id) AS (SELECT 1 UNION SELECT t.id FROM t JOIN c ON t.id = c.id) \
-         SELECT id FROM c",
-        // UPDATE ... FROM and DELETE ... USING are de-facto joins over the RLS source `t`: a
-        // non-superuser must not read its rows through the SET/WHERE, so they are refused too
-        // (previously the source was scanned unfiltered).
-        "UPDATE dst SET k = t.id FROM t WHERE dst.k = t.id",
-        "DELETE FROM dst USING t WHERE dst.k = t.id",
-        // MERGE USING the RLS table `t` as source is the same leak: the source is scanned
-        // unfiltered, so a matched action's SET would expose its rows. Refused (the target-only RLS
-        // check once let the source through).
-        "MERGE INTO dst USING t ON dst.k = t.id WHEN MATCHED THEN UPDATE SET k = t.id",
+         SELECT id FROM c WHERE id > 1",
     ] {
-        assert!(
-            matches!(alice_err(sql), nusadb_sql::Error::Unsupported(msg) if msg.contains("row-level security")),
-            "expected an RLS refusal for `{sql}`",
+        assert_eq!(alice_rows(sql).len(), 0, "default-deny for `{sql}`");
+    }
+    // UPDATE ... FROM, DELETE ... USING and MERGE ... USING read the RLS source `t` through its
+    // policies too: none of its rows matches, so `dst` is left as it was.
+    run(&engine, "INSERT INTO dst VALUES (1), (2)");
+    for sql in [
+        "UPDATE dst SET k = t.id + 10 FROM t WHERE dst.k = t.id",
+        "DELETE FROM dst USING t WHERE dst.k = t.id",
+        "MERGE INTO dst USING t ON dst.k = t.id WHEN MATCHED THEN UPDATE SET k = t.id + 10",
+    ] {
+        let logical = analyze(
+            parse(sql).unwrap(),
+            &RlsCatalog {
+                engine: &engine,
+                superuser: false,
+                user: "alice",
+            },
+        )
+        .expect("analyze");
+        let mut session = Session::new(&engine);
+        session.set_current_user("alice");
+        session.execute(plan(logical)).expect("execute");
+        assert_eq!(
+            rows(run(&engine, "SELECT k FROM dst ORDER BY k")),
+            vec![vec![Value::Int(1)], vec![Value::Int(2)]],
+            "`{sql}` touched a row through a hidden source row"
         );
     }
 

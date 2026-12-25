@@ -1257,12 +1257,14 @@ pub(super) fn analyze_update(
     let mut from_table: Option<TableSchema> = None;
     let mut from_plan: Option<Box<SelectPlan>> = None;
     if let Some((qualifier, (schema, plan, readable))) = from {
-        // A FROM source is a de-facto join: like SELECT's RLS+JOIN refusal, a non-superuser must not
-        // read an RLS-protected source table (its rows would otherwise leak through the SET values or
-        // WHERE predicate). Fail closed. A derived source's schema name is
-        // its alias; in the unlikely case that alias collides with an RLS-protected table name the
-        // guard merely over-rejects (fail closed) — never a leak.
-        if !catalog.is_superuser() && catalog.rls_enabled(&schema.schema, &schema.name)? {
+        // A FROM source is a de-facto join: a source table whose row-level security applies to the
+        // session comes back as a derived table over it (`resolve_aux_relation`), its policies
+        // applied before the SET values or the WHERE see a row. A named source without a plan
+        // that the policies still bind would leak; refuse it (fail closed).
+        if plan.is_none()
+            && !catalog.is_superuser()
+            && catalog.rls_enabled(&schema.schema, &schema.name)?
+        {
             return Err(Error::Unsupported(format!(
                 "row-level security on `{}` combined with UPDATE ... FROM is not yet supported",
                 schema.name
@@ -1459,12 +1461,14 @@ pub(super) fn analyze_delete(
     let mut using_table: Option<TableSchema> = None;
     let mut using_plan: Option<Box<SelectPlan>> = None;
     if let Some((qualifier, (schema, plan, readable))) = using {
-        // A USING source is a de-facto join: like SELECT's RLS+JOIN refusal, a non-superuser must not
-        // read an RLS-protected source table (its rows would otherwise leak through the WHERE
-        // predicate). Fail closed. A derived source's schema name is its
-        // alias; in the unlikely case that alias collides with an RLS-protected table name the guard
-        // merely over-rejects (fail closed) — never a leak.
-        if !catalog.is_superuser() && catalog.rls_enabled(&schema.schema, &schema.name)? {
+        // A USING source is a de-facto join: a source table whose row-level security applies to
+        // the session comes back as a derived table over it (`resolve_aux_relation`), its policies
+        // applied before the WHERE sees a row. A named source without a plan that the policies
+        // still bind would leak; refuse it (fail closed).
+        if plan.is_none()
+            && !catalog.is_superuser()
+            && catalog.rls_enabled(&schema.schema, &schema.name)?
+        {
             return Err(Error::Unsupported(format!(
                 "row-level security on `{}` combined with DELETE ... USING is not yet supported",
                 schema.name
@@ -1570,11 +1574,13 @@ pub(super) fn analyze_merge(m: ast::Merge, catalog: &dyn Catalog) -> Result<Merg
             "MERGE on a row-level-security protected table is not yet supported".to_owned(),
         ));
     }
-    // The USING source is scanned in full to drive the match — it is not filtered by RLS, so a
-    // non-superuser could read every row of a row-level-security protected source through a matched
-    // action's SET / search condition (the same leak class as UPDATE ... FROM / DELETE ... USING).
-    // Reject rather than silently leak; a superuser bypasses RLS anyway.
-    if !catalog.is_superuser() && catalog.rls_enabled(&source.schema, &source.name)? {
+    // A source table whose row-level security applies to the session comes back as a derived
+    // table over it (`resolve_aux_relation`), its policies applied before the match reads a row. A
+    // named source without a plan that the policies still bind would leak; refuse it.
+    if source_plan.is_none()
+        && !catalog.is_superuser()
+        && catalog.rls_enabled(&source.schema, &source.name)?
+    {
         return Err(Error::Unsupported(
             "MERGE USING a row-level security protected source table is not yet supported"
                 .to_owned(),
