@@ -636,7 +636,7 @@ fn resolve_navigation_offset(
         } else if super::assignable(result_ty, default.ty) {
             TypedExpr {
                 // The cast's target type is carried in `ty`; `false` = a plain (non-try) cast.
-                kind: TypedExprKind::Cast(Box::new(default), false),
+                kind: TypedExprKind::Cast(Box::new(default), false, false),
                 ty: result_ty,
             }
         } else {

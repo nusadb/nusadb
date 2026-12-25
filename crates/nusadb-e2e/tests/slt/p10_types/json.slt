@@ -1,6 +1,6 @@
 # p10_types/json — JSON / JSONB.
-# Covers: JSON catalog type, canonical (sorted-key) storage, spaced display/text form, the `->`,
-# `->>`, `@>` operators, CAST text<->json, and rejection of invalid JSON.
+# Covers: JSON catalog type, a json column keeping the text it was given, the `->`, `->>`, `@>`
+# operators, CAST text<->json, and rejection of invalid JSON.
 
 statement ok
 CREATE TABLE docs (id INT NOT NULL, body JSON)
@@ -8,16 +8,15 @@ CREATE TABLE docs (id INT NOT NULL, body JSON)
 statement ok
 INSERT INTO docs VALUES (1, '{"name": "alice", "age": 30, "tags": ["a","b"]}')
 
-# Unordered keys + extra whitespace normalize to the canonical (sorted) form; stored compact, the
-# displayed/cast-to-text form is spaced after each colon and comma (standard jsonb output).
+# A json column keeps the text as given: key order and white space stay as written.
 statement ok
 INSERT INTO docs VALUES (2, '{ "b": 2, "a": 1 }')
 
 query IT
 SELECT id, body FROM docs ORDER BY id
 ----
-1  {"age": 30, "name": "alice", "tags": ["a", "b"]}
-2  {"a": 1, "b": 2}
+1 {"name": "alice", "age": 30, "tags": ["a","b"]}
+2 { "b": 2, "a": 1 }
 
 # `->` fetches a field as JSON.
 query T
@@ -49,7 +48,7 @@ SELECT id FROM docs WHERE body @> '{"a":1}'
 ----
 2
 
-# CAST text -> JSON canonicalizes; JSON typed literal.
+# CAST text -> JSON keeps the text; so does the JSON typed literal.
 query T
 SELECT CAST('[3, 1, 2]' AS JSON)
 ----
@@ -58,7 +57,7 @@ SELECT CAST('[3, 1, 2]' AS JSON)
 query T
 SELECT JSON '{"z":1,"a":2}'
 ----
-{"a": 2, "z": 1}
+{"z":1,"a":2}
 
 # Invalid JSON is rejected on store.
 statement error
@@ -603,7 +602,7 @@ SELECT '{"a":1,"b":2}'::JSONB - 'a'
 # --- JSONB key ORDER: shorter keys first, then bytewise (reference-engine jsonb order) ---
 # Captured from the reference engine: b,c (length 1) precede aa,bb (length 2) precede zzz (length 3).
 query T
-SELECT CAST(JSON '{"b":1,"aa":2,"zzz":3,"c":4,"bb":5}' AS TEXT)
+SELECT CAST(JSONB '{"b":1,"aa":2,"zzz":3,"c":4,"bb":5}' AS TEXT)
 ----
 {"b": 1, "c": 4, "aa": 2, "bb": 5, "zzz": 3}
 

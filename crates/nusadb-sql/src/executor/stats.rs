@@ -193,7 +193,7 @@ const fn type_rank(v: &ast::Value) -> u8 {
         ast::Value::TimestampTz(_) => 8,
         ast::Value::Uuid(_) => 9,
         ast::Value::Numeric(_) => 10,
-        ast::Value::Json(_) => 11,
+        ast::Value::Json(_) | ast::Value::JsonText(_) => 11,
         ast::Value::Interval(_) => 12,
         ast::Value::Array(_) => 13,
         ast::Value::TimeTz(_) => 14,

@@ -59,6 +59,7 @@ const TAG_TSVECTOR: u8 = 23;
 const TAG_TSQUERY: u8 = 24;
 const TAG_XML: u8 = 25;
 const TAG_ENUM: u8 = 26;
+const TAG_JSON_TEXT: u8 = 27;
 
 /// Encode `row` into the self-describing byte form.
 ///
@@ -150,6 +151,7 @@ fn write_value(out: &mut Vec<u8>, v: &ast::Value) -> Result<(), Error> {
             out.push(d.scale);
         },
         ast::Value::Json(s) => write_tagged_bytes(out, TAG_JSON, s.as_bytes())?,
+        ast::Value::JsonText(s) => write_tagged_bytes(out, TAG_JSON_TEXT, s.as_bytes())?,
         ast::Value::Tsvector(s) => write_tagged_bytes(out, TAG_TSVECTOR, s.as_bytes())?,
         ast::Value::Tsquery(s) => write_tagged_bytes(out, TAG_TSQUERY, s.as_bytes())?,
         ast::Value::Xml(s) => write_tagged_bytes(out, TAG_XML, s.as_bytes())?,
@@ -246,6 +248,7 @@ fn read_value(c: &mut Cursor<'_>) -> Result<ast::Value, Error> {
             scale: c.u8()?,
         }),
         TAG_JSON => ast::Value::Json(c.string()?),
+        TAG_JSON_TEXT => ast::Value::JsonText(c.string()?),
         TAG_TSVECTOR => ast::Value::Tsvector(c.string()?),
         TAG_TSQUERY => ast::Value::Tsquery(c.string()?),
         TAG_XML => ast::Value::Xml(c.string()?),
@@ -381,6 +384,7 @@ mod tests {
                 scale: 12,
             }),
             ast::Value::Json("{\"a\":1}".to_owned()),
+            ast::Value::JsonText("{ \"b\":1,  \"a\":1e2 }".to_owned()),
             ast::Value::Interval(Interval {
                 months: -13,
                 days: 40,

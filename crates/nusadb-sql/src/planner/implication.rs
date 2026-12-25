@@ -277,7 +277,7 @@ fn is_constant(expr: &TypedExpr) -> bool {
 fn is_constant_step(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Literal(_) => true,
-        TypedExprKind::Cast(inner, _) | TypedExprKind::Unary { expr: inner, .. } => {
+        TypedExprKind::Cast(inner, ..) | TypedExprKind::Unary { expr: inner, .. } => {
             is_constant(inner)
         },
         _ => false,

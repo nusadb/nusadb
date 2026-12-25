@@ -281,7 +281,7 @@ fn fold_children(kind: TypedExprKind) -> TypedExprKind {
             lower: lower.map(fold_box),
             upper: upper.map(fold_box),
         },
-        K::Cast(inner, try_cast) => K::Cast(fold_box(inner), try_cast),
+        K::Cast(inner, try_cast, jsonb) => K::Cast(fold_box(inner), try_cast, jsonb),
         // Function/crypto calls: fold their arguments, but never fold the call itself — a built-in
         // may be volatile (`random()`, `now()`) or key-dependent (`encrypt()`).
         K::Crypto { op, value, key } => K::Crypto {
@@ -387,7 +387,7 @@ fn is_foldable_constant_step(expr: &TypedExpr) -> bool {
         | K::IsNull { expr, .. }
         | K::IsJson { operand: expr, .. }
         | K::IsBool { expr, .. }
-        | K::Cast(expr, _) => is_foldable_constant(expr),
+        | K::Cast(expr, ..) => is_foldable_constant(expr),
         K::InList { expr, list, .. } => {
             is_foldable_constant(expr) && list.iter().all(is_foldable_constant)
         },

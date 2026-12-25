@@ -398,7 +398,7 @@ fn collect_expr_step(expr: &TypedExpr, cols: &mut BTreeSet<usize>, has_sq: &mut 
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => collect_expr(inner, cols, has_sq),
+        | K::Cast(inner, ..) => collect_expr(inner, cols, has_sq),
         K::InList {
             expr: inner, list, ..
         } => {
@@ -565,7 +565,7 @@ fn remap_expr_step(expr: &mut TypedExpr, map: &HashMap<usize, usize>) {
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => remap_expr(inner, map),
+        | K::Cast(inner, ..) => remap_expr(inner, map),
         K::InList {
             expr: inner, list, ..
         } => {

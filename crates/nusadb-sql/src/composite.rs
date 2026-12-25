@@ -312,7 +312,11 @@ fn parse_field(s: &str, ty: &FieldType) -> Option<ast::Value> {
         ColumnType::Geometry(kind) => ast::Value::Geometry(crate::geometry::parse(s, kind)?),
         ColumnType::Inet => ast::Value::Inet(crate::inet::parse_inet(s)?),
         ColumnType::Cidr => ast::Value::Inet(crate::inet::parse_cidr(s)?),
-        ColumnType::Json | ColumnType::Jsonb => ast::Value::Json(crate::json::canonicalize(s)?),
+        // A `json` field keeps its text, a `jsonb` field the canonical form.
+        ColumnType::Json => {
+            crate::json_text::validate(s).then(|| ast::Value::JsonText(s.to_owned()))?
+        },
+        ColumnType::Jsonb => ast::Value::Json(crate::json::canonicalize(s)?),
         ColumnType::Tsvector => ast::Value::Tsvector(crate::fts::parse_tsvector(s).ok()?),
         ColumnType::Tsquery => ast::Value::Tsquery(crate::fts::parse_tsquery(s).ok()?),
         ColumnType::Range(kind) => ast::Value::Range(Box::new(crate::range::parse(s, kind)?)),

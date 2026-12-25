@@ -533,7 +533,7 @@ fn replace_outer_operand(
                 operand.kind = K::Literal(v);
             }
         },
-        K::Cast(inner, _) => replace_outer_operand(inner, value)?,
+        K::Cast(inner, ..) => replace_outer_operand(inner, value)?,
         _ => {},
     }
     Ok(())
@@ -561,7 +561,7 @@ pub(super) fn resolve_subqueries_with(
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => resolve_subqueries_with(inner, run)?,
+        | K::Cast(inner, ..) => resolve_subqueries_with(inner, run)?,
         K::InList {
             expr: inner, list, ..
         } => {
@@ -802,7 +802,7 @@ fn contains_subquery_step(expr: &TypedExpr) -> bool {
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => contains_subquery(inner),
+        | K::Cast(inner, ..) => contains_subquery(inner),
         K::InList {
             expr: inner, list, ..
         } => contains_subquery(inner) || list.iter().any(contains_subquery),
@@ -948,7 +948,7 @@ fn any_scalar_call_step(
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => any_scalar_call(inner, found),
+        | K::Cast(inner, ..) => any_scalar_call(inner, found),
         K::InList {
             expr: inner, list, ..
         } => any_scalar_call(inner, found) || list.iter().any(|e| any_scalar_call(e, found)),
@@ -1106,7 +1106,7 @@ fn visit_scalar_calls_step(
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => visit_scalar_calls(inner, visit)?,
+        | K::Cast(inner, ..) => visit_scalar_calls(inner, visit)?,
         K::InList {
             expr: inner, list, ..
         } => {
@@ -1535,7 +1535,7 @@ fn expr_has_outer_column_step(expr: &TypedExpr) -> bool {
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => expr_has_outer_column(inner),
+        | K::Cast(inner, ..) => expr_has_outer_column(inner),
         K::InList {
             expr: inner, list, ..
         } => expr_has_outer_column(inner) || list.iter().any(expr_has_outer_column),
@@ -1924,6 +1924,7 @@ fn value_heap_bytes(v: &ast::Value) -> usize {
     match v {
         ast::Value::Text(s)
         | ast::Value::Json(s)
+        | ast::Value::JsonText(s)
         | ast::Value::Tsvector(s)
         | ast::Value::Tsquery(s)
         | ast::Value::Xml(s)
@@ -3872,6 +3873,14 @@ fn run_vector_knn(
     Ok(knn)
 }
 
+/// A set-returning function's first argument, a `json` value read as the `jsonb` value it spells.
+fn jsonb_argument(value: ast::Value) -> Result<ast::Value, Error> {
+    match value {
+        ast::Value::JsonText(_) => Ok(eval::as_jsonb(&value)?.into_owned()),
+        other => Ok(other),
+    }
+}
+
 /// Evaluate a *pair* set-returning function (`jsonb_each` / `jsonb_each_text`) for one input row
 /// into its `(key, value)` list, in the document's canonical key order.
 ///
@@ -3887,6 +3896,7 @@ fn eval_set_returning_pairs(
     let document = args
         .first()
         .map_or(Ok(ast::Value::Null), |a| eval::eval(a, row))?;
+    let document = jsonb_argument(document)?;
     // A NULL document yields no rows, like every other set-returning function here.
     let ast::Value::Json(doc) = document else {
         return Ok(Vec::new());
@@ -3978,6 +3988,7 @@ fn eval_set_returning(
     let first = args
         .first()
         .map_or(Ok(ast::Value::Null), |a| eval::eval(a, row))?;
+    let first = jsonb_argument(first)?;
     match func {
         // UNNEST(arr) → each element as a row; a multidimensional array flattens to its leaf elements
         // in row-major order (`unnest(ARRAY[[1,2],[3,4]])` yields 1,2,3,4). A NULL /

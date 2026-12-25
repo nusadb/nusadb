@@ -233,7 +233,7 @@ pub(super) fn room_for_copy(value: &ast::Value) -> Result<(), Error> {
 /// be counted as a large value; `0` otherwise.
 fn large_heap_bytes(value: &ast::Value) -> usize {
     let bytes = match value {
-        ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
+        ast::Value::Text(s) | ast::Value::Json(s) | ast::Value::JsonText(s) => s.len(),
         ast::Value::Bytes(b) => b.len(),
         ast::Value::Array(items) => items
             .len()
@@ -307,7 +307,7 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
                 return Ok(ast::Value::Null);
             }
             let text = match &v {
-                ast::Value::Text(s) | ast::Value::Json(s) => s.clone(),
+                ast::Value::Text(s) | ast::Value::Json(s) | ast::Value::JsonText(s) => s.clone(),
                 // The analyzer restricts the operand to TEXT/JSON, so this is unreachable in
                 // practice; fall back to the value's text form rather than mis-report.
                 other => crate::display::value_text(other),
@@ -390,7 +390,10 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
         TypedExprKind::ArraySlice { base, lower, upper } => {
             eval_array_slice(base, lower.as_deref(), upper.as_deref(), row)
         },
-        TypedExprKind::Cast(inner, try_cast) => eval_cast(inner, expr.ty, row, *try_cast),
+        TypedExprKind::Cast(inner, try_cast, jsonb) => {
+            let target = if *jsonb { ColumnType::Jsonb } else { expr.ty };
+            eval_cast(inner, target, row, *try_cast)
+        },
         TypedExprKind::Crypto { op, value, key } => eval_crypto(*op, value, key, row),
         // NULLIF/GREATEST/LEAST return one argument's value verbatim, but their declared type is
         // the *unified* numeric type of all arguments — coerce like CASE/COALESCE so the value
@@ -681,7 +684,9 @@ fn hold_tree_beside(
 /// for any other value.
 fn document_tree(value: Option<&ast::Value>) -> crate::json::TreeSize {
     match value {
-        Some(ast::Value::Json(doc) | ast::Value::Text(doc)) => crate::json::tree_size(doc),
+        Some(ast::Value::Json(doc) | ast::Value::JsonText(doc) | ast::Value::Text(doc)) => {
+            crate::json::tree_size(doc)
+        },
         _ => crate::json::TreeSize::default(),
     }
 }
@@ -988,7 +993,7 @@ pub(super) fn json_object_text(pairs: Vec<(String, &ast::Value)>) -> Result<Stri
 /// a byte string, and what the elements of an array take (other operands are small).
 fn concat_operand_len(value: &ast::Value) -> usize {
     match value {
-        ast::Value::Text(s) | ast::Value::Json(s) => s.len(),
+        ast::Value::Text(s) | ast::Value::Json(s) | ast::Value::JsonText(s) => s.len(),
         ast::Value::Bytes(b) => b.len(),
         ast::Value::Array(_) => super::ops::value_bytes(value),
         _ => 0,
@@ -1313,6 +1318,13 @@ fn eval_scalar_function(
             return Ok(ast::Value::Null);
         }
         vals.push(v);
+    }
+    if reads_json_as_jsonb(func) {
+        for value in &mut vals {
+            if let ast::Value::JsonText(_) = value {
+                *value = as_jsonb(value)?.into_owned();
+            }
+        }
     }
     let _trees = match documents_read(func, &vals) {
         Ok(held) => held,
@@ -3849,7 +3861,9 @@ fn json_set(
     new: &ast::Value,
     create_missing: bool,
 ) -> ast::Value {
-    let (ast::Value::Json(target) | ast::Value::Text(target)) = target else {
+    let (ast::Value::Json(target) | ast::Value::JsonText(target) | ast::Value::Text(target)) =
+        target
+    else {
         return ast::Value::Null;
     };
     let keys: Vec<String> = path
@@ -3881,6 +3895,7 @@ fn eval_jsonb_set_lax(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error
         ));
     };
     let target = eval(target_expr, row)?;
+    let target = as_jsonb(&target)?.into_owned();
     let path = eval(path_expr, row)?;
     let new = eval(new_expr, row)?;
     let create = match args.get(3) {
@@ -3888,7 +3903,7 @@ fn eval_jsonb_set_lax(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error
         None => Value::Bool(true),
     };
     // A NULL target / path / create-missing flag propagates NULL.
-    let (Value::Json(_) | Value::Text(_)) = target else {
+    let (Value::Json(_) | Value::JsonText(_) | Value::Text(_)) = target else {
         return Ok(Value::Null);
     };
     let Value::Array(path_items) = &path else {
@@ -3915,7 +3930,7 @@ fn eval_jsonb_set_lax(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error
         "use_json_null" => Ok(json_set(&target, path_items, &Value::Null, create_missing)),
         "delete_key" => json_delete_path_op(&target, &path),
         "return_target" => {
-            let (Value::Json(s) | Value::Text(s)) = &target else {
+            let (Value::Json(s) | Value::JsonText(s) | Value::Text(s)) = &target else {
                 return Ok(Value::Null);
             };
             Ok(crate::json::canonicalize(s).map_or(Value::Null, Value::Json))
@@ -3965,7 +3980,9 @@ fn json_insert(
     new: &ast::Value,
     insert_after: bool,
 ) -> ast::Value {
-    let (ast::Value::Json(target) | ast::Value::Text(target)) = target else {
+    let (ast::Value::Json(target) | ast::Value::JsonText(target) | ast::Value::Text(target)) =
+        target
+    else {
         return ast::Value::Null;
     };
     let keys: Vec<String> = path
@@ -4357,7 +4374,9 @@ fn eval_json_build_object(args: &[TypedExpr], row: &Row) -> Result<ast::Value, E
 fn json_text_bound(value: &ast::Value) -> usize {
     match value {
         ast::Value::Text(s) => json_string_len(s),
-        ast::Value::Json(s) => s.len().saturating_mul(2).saturating_add(4),
+        ast::Value::Json(s) | ast::Value::JsonText(s) => {
+            s.len().saturating_mul(2).saturating_add(4)
+        },
         other => 64 + super::ops::value_heap_bytes_of(other).saturating_mul(2),
     }
 }
@@ -5591,6 +5610,39 @@ pub(crate) fn cast_value(value: ast::Value, target: ColumnType) -> Result<ast::V
     // collapsing VarChar/Char → Text is harmless). The *declared* width is kept so a narrowing integer
     // cast can enforce its range below.
     let declared = target;
+    // `json` keeps the text it is given, `jsonb` the canonical form. A `json` value is its text
+    // for a text target and itself for a `json` one; for any other target it is first the `jsonb`
+    // value it spells. A text becomes `json` once it validates; anything else becomes `json` as
+    // the text of the `jsonb` value it casts to, as the reference's `jsonb` to `json` cast gives.
+    let value = match value {
+        ast::Value::JsonText(text) => match declared {
+            ColumnType::Json => return Ok(ast::Value::JsonText(text)),
+            _ if declared.physical() == ColumnType::Text => return Ok(ast::Value::Text(text)),
+            _ => {
+                let _tree = hold_tree(crate::json::tree_size(&text))?;
+                ast::Value::Json(
+                    crate::json::canonicalize(&text)
+                        .ok_or_else(|| invalid_cast(&text, ColumnType::Jsonb))?,
+                )
+            },
+        },
+        ast::Value::Text(text) if declared == ColumnType::Json => {
+            return if crate::json_text::validate(&text) {
+                Ok(ast::Value::JsonText(text))
+            } else {
+                Err(invalid_cast(&text, ColumnType::Json))
+            };
+        },
+        other if declared == ColumnType::Json => {
+            return Ok(match cast_value(other, ColumnType::Jsonb)? {
+                ast::Value::Json(canonical) => {
+                    ast::Value::JsonText(crate::json::display_form(&canonical))
+                },
+                other => other,
+            });
+        },
+        other => other,
+    };
     let target = target.physical();
     let value = match (value, target) {
         (ast::Value::Array(items), ColumnType::Array(elem)) => {
@@ -6374,7 +6426,7 @@ fn runtime_type(v: &ast::Value) -> ColumnType {
             precision: 0,
             scale: 0,
         },
-        ast::Value::Json(_) => ColumnType::Json,
+        ast::Value::Json(_) | ast::Value::JsonText(_) => ColumnType::Json,
         ast::Value::Interval(_) => ColumnType::Interval,
         ast::Value::Array(items) => ColumnType::Array(crate::executor::row::array_elem_of(items)),
         #[allow(
@@ -6823,6 +6875,19 @@ pub(crate) fn compare(left: &ast::Value, right: &ast::Value) -> Ordering {
         (Float(a), Int(b)) => float_total_cmp(*a, *b as f64),
         // Text, JSON, and TSVECTOR/TSQUERY all compare by their (canonical) string, so equality,
         // DISTINCT, and ORDER BY are stable for the text-backed types.
+        // A `json` value compares by the canonical form of its value, the form a `jsonb` value
+        // already holds, so `json` and `jsonb` order and group alike and the text a `json` value
+        // keeps never decides equality.
+        (ast::Value::JsonText(a), ast::Value::JsonText(b)) if a == b => Ordering::Equal,
+        (ast::Value::JsonText(a), ast::Value::JsonText(b)) => {
+            crate::json_text::canonical(a).cmp(&crate::json_text::canonical(b))
+        },
+        (ast::Value::JsonText(a), Json(b)) => {
+            crate::json_text::canonical(a).as_ref().cmp(b.as_str())
+        },
+        (Json(a), ast::Value::JsonText(b)) => {
+            a.as_str().cmp(crate::json_text::canonical(b).as_ref())
+        },
         (Text(a), Text(b))
         | (Json(a), Json(b))
         | (ast::Value::Tsvector(a), ast::Value::Tsvector(b))
@@ -6936,7 +7001,7 @@ const fn type_rank(v: &ast::Value) -> u8 {
         Float(_) => 3,
         Numeric(_) => 4,
         Text(_) => 5,
-        Json(_) => 6,
+        Json(_) | ast::Value::JsonText(_) => 6,
         Date(_) => 7,
         Time(_) => 8,
         Timestamp(_) => 9,
@@ -6971,6 +7036,16 @@ fn apply_binary(
     result_ty: ColumnType,
 ) -> Result<ast::Value, Error> {
     use ast::BinaryOp as Op;
+    // An operator reads a `json` operand as the `jsonb` value it spells, so every operator answers
+    // for a `json` value what it answers for that value cast to `jsonb`.
+    let read_as_jsonb;
+    let (left, right) =
+        if matches!(left, ast::Value::JsonText(_)) || matches!(right, ast::Value::JsonText(_)) {
+            read_as_jsonb = (as_jsonb(left)?, as_jsonb(right)?);
+            (read_as_jsonb.0.as_ref(), read_as_jsonb.1.as_ref())
+        } else {
+            (left, right)
+        };
     match op {
         Op::And => Ok(apply_and(left, right)),
         Op::Or => Ok(apply_or(left, right)),
@@ -8216,6 +8291,43 @@ fn containment_op(op: ast::BinaryOp, left: &ast::Value, right: &ast::Value) -> a
     }
     // JSON containment: reuse the `@>` path with the container as the left document.
     json_op(ast::BinaryOp::JsonContains, container, contained)
+}
+
+/// The `jsonb` value a `json` value spells (its canonical form, the last of duplicate keys kept);
+/// any other value as it is.
+///
+/// # Errors
+/// The canonical form does not fit the statement's memory share, or `jsonb` cannot hold the
+/// document (nesting deeper than it reads, or an escape it refuses): `22P02`, as the cast gives.
+pub(crate) fn as_jsonb(value: &ast::Value) -> Result<Cow<'_, ast::Value>, Error> {
+    let ast::Value::JsonText(text) = value else {
+        return Ok(Cow::Borrowed(value));
+    };
+    let _tree = hold_tree(crate::json::tree_size(text))?;
+    crate::json::canonicalize(text)
+        .map(|canonical| Cow::Owned(ast::Value::Json(canonical)))
+        .ok_or_else(|| invalid_cast(text, ColumnType::Jsonb))
+}
+
+/// Whether `func` reads a `json` argument as the `jsonb` value it spells ([`as_jsonb`]).
+const fn reads_json_as_jsonb(func: ast::ScalarFunc) -> bool {
+    use ast::ScalarFunc as F;
+    matches!(
+        func,
+        F::JsonTypeof
+            | F::JsonArrayLength
+            | F::JsonbStripNulls
+            | F::JsonbPretty
+            | F::JsonbExists
+            | F::JsonbPathExists
+            | F::JsonbPathMatch
+            | F::JsonExtractPath
+            | F::JsonExtractPathText
+            | F::JsonbPathQueryFirst
+            | F::JsonbPathQueryArray
+            | F::JsonbSet
+            | F::JsonbInsert
+    )
 }
 
 /// Parse a text operand as a JSON document, so `j || '{"b":2}'` works without an explicit cast (the

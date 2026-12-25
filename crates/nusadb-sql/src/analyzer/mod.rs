@@ -2121,7 +2121,7 @@ fn expr_leaks_row_step(expr: &TypedExpr) -> bool {
                 || default.as_deref().is_some_and(expr_leaks_row)
         },
         K::Coalesce(args) => args.iter().any(expr_leaks_row),
-        K::Cast(inner, _) => !cast_cannot_fail(inner.ty, expr.ty) || expr_leaks_row(inner),
+        K::Cast(inner, ..) => !cast_cannot_fail(inner.ty, expr.ty) || expr_leaks_row(inner),
         _ => true,
     }
 }
@@ -2342,7 +2342,7 @@ fn expr_all_step(expr: &TypedExpr, ok: &dyn Fn(&TypedExpr) -> bool) -> bool {
         | K::IsNull { expr, .. }
         | K::IsJson { operand: expr, .. }
         | K::IsBool { expr, .. }
-        | K::Cast(expr, _) => all(expr),
+        | K::Cast(expr, ..) => all(expr),
         K::InList { expr, list, .. } => all(expr) && list.iter().all(all),
         K::Between {
             expr, low, high, ..
@@ -2470,7 +2470,7 @@ fn push_children<'e>(node: &'e TypedExpr, stack: &mut Vec<&'e TypedExpr>) {
         | K::IsNull { expr, .. }
         | K::IsJson { operand: expr, .. }
         | K::IsBool { expr, .. }
-        | K::Cast(expr, _)
+        | K::Cast(expr, ..)
         | K::InSubquery { expr, .. }
         | K::QuantifiedSubquery { expr, .. } => stack.push(expr),
         K::InList { expr, list, .. } => {

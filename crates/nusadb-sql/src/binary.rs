@@ -100,6 +100,8 @@ pub fn encode_value(value: &Value) -> Option<Vec<u8>> {
         Value::Enum { label, .. } => label.clone().into_bytes(),
         // JSON is sent in the spaced display form (`{"a": 1}`).
         Value::Json(s) => crate::json::display_form(s).into_bytes(),
+        // A `json` value is sent as the text it was given.
+        Value::JsonText(s) => s.clone().into_bytes(),
         Value::Array(items) => crate::display::array_text(items).into_bytes(),
         // VECTOR is sent as its canonical `[..]` text, like JSON/ARRAY (arbitrary length).
         Value::Vector(v) => crate::vector::format(v).into_bytes(),

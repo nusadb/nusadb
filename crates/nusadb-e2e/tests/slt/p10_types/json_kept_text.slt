@@ -1,0 +1,165 @@
+# p10_types/json_kept_text: a json value keeps the text it was given, a jsonb value is normalized.
+# Key order, white space, the spelling of numbers, duplicate keys and escapes stay as written in a
+# json column, a json cast and a json literal; comparing still goes by the value.
+
+statement ok
+CREATE TABLE kt (id INT PRIMARY KEY, j JSON, b JSONB)
+
+statement ok
+INSERT INTO kt VALUES (1, '{"b": 1,  "a": 2}', '{"b": 1,  "a": 2}')
+
+statement ok
+INSERT INTO kt VALUES (2, '{"k":1,"k":2}', '{"k":1,"k":2}')
+
+statement ok
+INSERT INTO kt VALUES (3, '{"n": 1.50, "e": 1e2, "z": -0}', '{"n": 1.50, "e": 1e2, "z": -0}')
+
+statement ok
+INSERT INTO kt VALUES (4, '["\u00e9", "\n"]', '["\u00e9", "\n"]')
+
+query TT
+SELECT j, b FROM kt ORDER BY id
+----
+{"b": 1,  "a": 2} {"a": 2, "b": 1}
+{"k":1,"k":2} {"k": 2}
+{"n": 1.50, "e": 1e2, "z": -0} {"e": 100, "n": 1.50, "z": 0}
+["\u00e9", "\n"] ["é", "\n"]
+
+# The text form of a json value is its text; leading and trailing white space stay too.
+query T
+SELECT CAST(j AS TEXT) || '|' FROM kt WHERE id = 1
+----
+{"b": 1,  "a": 2}|
+
+query T
+SELECT CAST(CAST('  [1,  2]  ' AS JSON) AS TEXT) || '|'
+----
+  [1,  2]  |
+
+# Numbers the jsonb type rewrites or refuses stay as written in json.
+query TT
+SELECT CAST('1e400' AS JSON), CAST('-0' AS JSON)
+----
+1e400 -0
+
+query TT
+SELECT CAST('"\ud800"' AS JSON), CAST('"\u0000"' AS JSON)
+----
+"\ud800" "\u0000"
+
+# The typed literals: JSON keeps the text, JSONB normalizes it.
+query TT
+SELECT JSON '{"z":1, "a":2}', JSONB '{"z":1, "a":2}'
+----
+{"z":1, "a":2} {"a": 2, "z": 1}
+
+# Casting between the two: json to jsonb normalizes, jsonb to json is the text jsonb shows.
+query TT
+SELECT CAST(CAST('{"z":1, "a":2}' AS JSON) AS JSONB), CAST(CAST('{"z":1, "a":2}' AS JSONB) AS JSON)
+----
+{"a": 2, "z": 1} {"a": 2, "z": 1}
+
+query T
+SELECT CAST(j AS JSONB) FROM kt WHERE id = 2
+----
+{"k": 2}
+
+# Invalid text is refused by both types.
+statement error invalid Json value
+INSERT INTO kt VALUES (9, '{"a"', NULL)
+
+statement error invalid Json value
+SELECT CAST('[1,]' AS JSON)
+
+# Equality goes by the value, as for jsonb: spellings of one document are equal.
+query TT
+SELECT CAST('{"a":1}' AS JSON) = CAST('{ "a" : 1 }' AS JSON), CAST('{"a":1}' AS JSON) = CAST('{"a":2}' AS JSON)
+----
+1 0
+
+query I
+SELECT id FROM kt WHERE j = '{"a":2,"b":1}'
+----
+1
+
+query I
+SELECT count(DISTINCT j) FROM (VALUES (CAST('{"a":1}' AS JSON)), (CAST('{ "a":1 }' AS JSON)), (CAST('[1]' AS JSON))) AS v(j)
+----
+2
+
+# An index on a json column keys on the value too, and reads back the text.
+statement ok
+CREATE INDEX kt_j ON kt (j)
+
+query IT
+SELECT id, j FROM kt WHERE j = '{"a":2,  "b":1}'
+----
+1 {"b": 1,  "a": 2}
+
+# A unique json column refuses a second spelling of a stored document.
+statement ok
+CREATE TABLE ku (j JSON UNIQUE)
+
+statement ok
+INSERT INTO ku VALUES ('{"a": 1}')
+
+statement error duplicate key
+INSERT INTO ku VALUES ('{ "a":1 }')
+
+# UPDATE and RETURNING give the value as stored: the text in a json column, the normalized
+# form in a jsonb one.
+query TT
+UPDATE kt SET j = '[ 3,2 ]', b = '[ 3,2 ]' WHERE id = 1 RETURNING j, b
+----
+[ 3,2 ] [3, 2]
+
+# A jsonb value written to a json column becomes the text it shows; a json value written to a
+# jsonb column becomes its normalized form.
+query TT
+UPDATE kt SET j = b, b = j WHERE id = 2 RETURNING j, b
+----
+{"k": 2} {"k": 2}
+
+statement ok
+UPDATE kt SET b = '{"y": 1,  "x": 2}', j = '{"y": 1,  "x": 2}' WHERE id = 2
+
+query TT
+UPDATE kt SET j = b, b = j WHERE id = 2 RETURNING j, b
+----
+{"x": 2, "y": 1} {"x": 2, "y": 1}
+
+# Retyping a column rewrites its values: to jsonb normalizes, back to json keeps the jsonb text.
+statement ok
+CREATE TABLE kr (id INT, j JSON)
+
+statement ok
+INSERT INTO kr VALUES (1, '{"b": 1,  "a": [1,  2]}')
+
+statement ok
+ALTER TABLE kr ALTER COLUMN j TYPE JSONB
+
+query T
+SELECT j FROM kr
+----
+{"a": [1, 2], "b": 1}
+
+statement ok
+ALTER TABLE kr ALTER COLUMN j TYPE JSON
+
+statement ok
+INSERT INTO kr VALUES (2, '{"b": 1,  "a": [1,  2]}')
+
+query IT
+SELECT id, j FROM kr ORDER BY id
+----
+1 {"a": [1, 2], "b": 1}
+2 {"b": 1,  "a": [1,  2]}
+
+# A composite field of type json keeps its text.
+statement ok
+CREATE TYPE kpair AS (n INT, j JSON)
+
+query T
+SELECT CAST(CAST('(1,"{""b"":1, ""a"":2}")' AS kpair) AS TEXT)
+----
+(1,"{""b"":1, ""a"":2}")

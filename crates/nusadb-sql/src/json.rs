@@ -1132,7 +1132,7 @@ pub fn value_to_json(v: &crate::ast::Value) -> J {
         V::Int(i) => J::Number((*i).into()),
         V::Float(f) => float_to_json(*f),
         V::Text(s) => J::String(s.clone()),
-        V::Json(s) => parse(s).unwrap_or_else(|| J::String(s.clone())),
+        V::Json(s) | V::JsonText(s) => parse(s).unwrap_or_else(|| J::String(s.clone())),
         V::Numeric(d) => {
             serde_json::from_str(&d.format()).unwrap_or_else(|_| J::String(d.format()))
         },
@@ -1172,7 +1172,7 @@ pub fn value_tree_size(v: &crate::ast::Value) -> TreeSize {
         },
         V::Text(s) => one(s.len()),
         // A document the parser does not read falls back to a string of its text.
-        V::Json(s) => {
+        V::Json(s) | V::JsonText(s) => {
             let tree = tree_size(s);
             if tree.bytes >= block(s.len()) {
                 tree

@@ -1938,7 +1938,7 @@ fn update_assigns_a_quoted_literal_as_the_column_type() {
     assert_eq!(p.assignments[0].value.ty, ColumnType::Int);
     assert!(matches!(
         &p.assignments[0].value.kind,
-        TypedExprKind::Cast(inner, false)
+        TypedExprKind::Cast(inner, false, false)
             if matches!(inner.kind, TypedExprKind::Literal(crate::ast::Value::Text(_)))
     ));
 }

@@ -196,10 +196,11 @@ pub enum ColumnType {
         /// Fractional digits.
         scale: u8,
     },
-    /// `JSON` document, stored as canonical (sorted-key) text.
+    /// `JSON` document, stored as the text it was given (key order, white space, number spelling
+    /// and duplicate keys kept); it compares by its value, as [`ColumnType::Jsonb`] does.
     Json,
-    /// `JSONB` document. Stored identically to [`ColumnType::Json`] (canonical text); the declared
-    /// type is kept only so it round-trips in DDL / `information_schema`, mirroring [`ColumnType::VarChar`].
+    /// `JSONB` document, stored as canonical (sorted-key) text. It shares the expression type of
+    /// [`ColumnType::Json`] ([`ColumnType::physical`]); the declared type decides what is stored.
     Jsonb,
     /// Calendar duration `INTERVAL` — months + days + microseconds.
     Interval,

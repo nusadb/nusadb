@@ -1,10 +1,11 @@
 //! JSON column array: [`JsonArray`] ([`ColumnType::Json`]).
 //!
-//! A JSON value is stored as canonical (sorted-key) text, exactly like
-//! [`ast::Value::Json`](crate::ast::Value::Json). [`JsonArray`] therefore reuses the
+//! A `jsonb` value is stored as its canonical (sorted-key) text, exactly like
+//! [`ast::Value::Json`](crate::ast::Value::Json), and a `json` value
+//! ([`ast::Value::JsonText`](crate::ast::Value::JsonText)) as its text behind
+//! [`crate::json_text::TEXT_TAG`], as in a row. [`JsonArray`] therefore reuses the
 //! variable-length [`StringArray`](super::StringArray) storage and only overrides the
-//! reported [`ColumnType`]. Canonicalization is the caller's responsibility (see the
-//! [`json`](crate::json) module); this array stores the text as given.
+//! reported [`ColumnType`]; this array stores the text as given.
 
 use std::any::Any;
 
@@ -13,7 +14,7 @@ use nusadb_core::ColumnType;
 use crate::batch::array::Array;
 use crate::batch::bytes::StringArray;
 
-/// A contiguous, null-aware column of canonical JSON text ([`ColumnType::Json`]).
+/// A contiguous, null-aware column of JSON text ([`ColumnType::Json`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonArray(StringArray);
 

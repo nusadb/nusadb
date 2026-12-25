@@ -1316,7 +1316,7 @@ fn constant_array(expr: &TypedExpr) -> bool {
         TypedExprKind::ArrayLiteral(items) => items
             .iter()
             .all(|item| matches!(item.kind, TypedExprKind::Literal(_))),
-        TypedExprKind::Cast(inner, false) => {
+        TypedExprKind::Cast(inner, false, false) => {
             matches!(inner.kind, TypedExprKind::Literal(ast::Value::Text(_)))
         },
         TypedExprKind::ScalarFunction {
@@ -2428,7 +2428,7 @@ fn is_constant_expr(expr: &TypedExpr) -> bool {
 fn is_constant_expr_step(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Literal(_) => true,
-        TypedExprKind::Cast(inner, _) => is_constant_expr(inner),
+        TypedExprKind::Cast(inner, ..) => is_constant_expr(inner),
         TypedExprKind::Unary { expr, .. } => is_constant_expr(expr),
         TypedExprKind::Binary { left, right, .. } => {
             is_constant_expr(left) && is_constant_expr(right)

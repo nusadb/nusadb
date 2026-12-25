@@ -197,7 +197,7 @@ pub(super) fn promote_temporal(expr: TypedExpr, target: ColumnType) -> TypedExpr
         return TypedExpr { ty: target, ..expr };
     }
     TypedExpr {
-        kind: TypedExprKind::Cast(Box::new(expr), false),
+        kind: TypedExprKind::Cast(Box::new(expr), false, false),
         ty: target,
     }
 }

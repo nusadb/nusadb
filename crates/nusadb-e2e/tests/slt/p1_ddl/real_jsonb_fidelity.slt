@@ -28,8 +28,8 @@ d double precision
 j json
 jb jsonb
 
-# Values round-trip correctly: REAL stores a full double; JSONB normalizes to canonical (sorted) text
-# exactly like JSON.
+# Values round-trip correctly: REAL stores a full double; JSONB normalizes to canonical (sorted)
+# text, while JSON keeps the text as given.
 statement ok
 INSERT INTO t VALUES (1, 1.5, 2.25, '{"b": 2, "a": 1}', '{ "y": 9, "x": 8 }')
 
@@ -41,4 +41,4 @@ SELECT r, d FROM t WHERE id = 1
 query TT
 SELECT j, jb FROM t WHERE id = 1
 ----
-{"a": 1, "b": 2} {"x": 8, "y": 9}
+{"b": 2, "a": 1} {"x": 8, "y": 9}

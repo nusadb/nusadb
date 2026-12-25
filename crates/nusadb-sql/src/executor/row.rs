@@ -112,6 +112,14 @@ pub(crate) fn adopt_column_type(value: &mut ast::Value, ty: ColumnType) -> Resul
         // time of day, a time with or without its zone, a time to an interval and back, an address
         // to a network and back. An integer is range-checked against a `SMALLINT` or `INTEGER`
         // column (`22003`), as the cast does.
+        // A `json` value written to a `jsonb` column becomes its canonical form, and a `jsonb` value
+        // written to a `json` column the text it shows, as the stored value will read back.
+        (V::JsonText(_), T::Json) if ty == T::Jsonb => {
+            *value = super::eval::cast_value(value.clone(), ty)?;
+        },
+        (V::Json(_), T::Json) if ty == T::Json => {
+            *value = super::eval::cast_value(value.clone(), ty)?;
+        },
         (V::Int(_) | V::Numeric(_) | V::Float(_), T::Int) if ty == T::SmallInt => {
             *value = super::eval::cast_value(value.clone(), ty).map_err(|e| match e {
                 Error::IntegerOutOfRange => Error::Coded {
@@ -489,6 +497,10 @@ fn encode_value(value: &ast::Value, ty: ColumnType, out: &mut Vec<u8>) -> Result
     // and equality on a CHAR column follow the blank-padded semantics; `VARCHAR(n)` keeps its blanks.
     let trimmed_char = bpchar_canonical(value, ty);
     let value = trimmed_char.as_ref().unwrap_or(value);
+    // JSON and JSONB share one slot layout; what goes in it depends on the declared type.
+    if matches!(ty, ColumnType::Json | ColumnType::Jsonb) && encode_json(value, ty, out)? {
+        return Ok(());
+    }
     // Encode against the physical type: `VARCHAR(n)`/`CHAR(n)` values are written exactly like
     // `TEXT` (the declared length is enforced by the desugared `CHECK`, not the encoding).
     let ty = ty.physical();
@@ -629,16 +641,6 @@ fn encode_value(value: &ast::Value, ty: ColumnType, out: &mut Vec<u8>) -> Result
             let d = crate::numeric::parse_input(s)
                 .map_err(|e| Error::numeric_input(e, precision, scale, s))?;
             encode_numeric(d, precision, scale, out)?;
-        },
-        // JSON: length-prefixed canonical text. A `Value::Json` is already canonical; a text
-        // value is parsed + canonicalized (and rejected if it is not valid JSON).
-        (ast::Value::Json(s), ColumnType::Json) => put_json_text(s, out)?,
-        (ast::Value::Text(s), ColumnType::Json) => {
-            let canon = {
-                let _tree = super::eval::hold_tree(crate::json::tree_size(s))?;
-                crate::json::canonicalize(s).ok_or_else(|| invalid(ty, s))?
-            };
-            put_json_text(&canon, out)?;
         },
         // FULL-TEXT / XML: length-prefixed text. A native value is already canonical (full-text) or
         // validated (xml), so it is written as-is; the text-value arms below parse or validate first.
@@ -935,6 +937,50 @@ fn put_json_text(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Write a `json` value kept as its input text: [`crate::json_text::TEXT_TAG`], then the text, in
+/// the length-prefixed slot (the length counts the tag).
+fn put_json_kept_text(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
+    let len = s
+        .len()
+        .checked_add(1)
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| Error::LimitExceeded("JSON value larger than 4 GiB".to_owned()))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.push(crate::json_text::TEXT_TAG);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+/// Encode a value into a `json` or `jsonb` column of declared type `ty`, returning `false` for a
+/// value of another type (left to the general mismatch handling).
+///
+/// A `jsonb` column stores the canonical compact text, as it always has: a `jsonb` value as is, a
+/// `json` value or a text parsed and canonicalized. A `json` column stores the text as given (see
+/// [`crate::json_text`]): a `json` value's text, a text once it validates, or a `jsonb` value's
+/// display text, which is what assigning a `jsonb` value to a `json` column gives.
+fn encode_json(value: &ast::Value, ty: ColumnType, out: &mut Vec<u8>) -> Result<bool, Error> {
+    match (value, ty) {
+        (ast::Value::Json(s), ColumnType::Jsonb) => put_json_text(s, out)?,
+        (ast::Value::JsonText(s) | ast::Value::Text(s), ColumnType::Jsonb) => {
+            let canon = {
+                let _tree = super::eval::hold_tree(crate::json::tree_size(s))?;
+                crate::json::canonicalize(s).ok_or_else(|| invalid(ty, s))?
+            };
+            put_json_text(&canon, out)?;
+        },
+        (ast::Value::JsonText(s), _) => put_json_kept_text(s, out)?,
+        (ast::Value::Text(s), _) => {
+            if !crate::json_text::validate(s) {
+                return Err(invalid(ty, s));
+            }
+            put_json_kept_text(s, out)?;
+        },
+        (ast::Value::Json(s), _) => put_json_kept_text(&crate::json::display_form(s), out)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Write a `tsvector`/`tsquery` canonical text form as length-prefixed text.
 fn put_fulltext_text(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
     let len = u32::try_from(s.len())
@@ -1169,8 +1215,9 @@ fn decode_value(bytes: &[u8], pos: usize, ty: ColumnType) -> Result<(ast::Value,
                 .ok_or(Error::MalformedTuple { offset: pos })?;
             Ok((ast::Value::Range(Box::new(r)), new_pos))
         },
-        // JSON: length-prefixed canonical text.
-        // JSONB decodes identically to JSON (stored as the same canonical text).
+        // JSON / JSONB: length-prefixed text. A `json` column reads a value kept as its input
+        // text, or an earlier release's canonical text as the display text it was shown as; a
+        // `jsonb` column reads the canonical text (see `crate::json_text`).
         ColumnType::Json | ColumnType::Jsonb => {
             let arr = read_array::<4>(bytes, pos)?;
             let len = u32::from_le_bytes(arr) as usize;
@@ -1181,10 +1228,14 @@ fn decode_value(bytes: &[u8], pos: usize, ty: ColumnType) -> Result<(ast::Value,
             let slice = bytes
                 .get(start..end)
                 .ok_or(Error::MalformedTuple { offset: start })?;
-            let text = std::str::from_utf8(slice)
-                .map_err(|_| Error::MalformedTuple { offset: start })?
-                .to_owned();
-            Ok((ast::Value::Json(text), end))
+            let text =
+                std::str::from_utf8(slice).map_err(|_| Error::MalformedTuple { offset: start })?;
+            let value = if ty == ColumnType::Json {
+                ast::Value::JsonText(crate::json_text::from_stored(text))
+            } else {
+                ast::Value::Json(crate::json_text::stored_as_jsonb(text))
+            };
+            Ok((value, end))
         },
         // FULL-TEXT: length-prefixed canonical text, wrapped back into its native value.
         ColumnType::Tsvector | ColumnType::Tsquery => {
@@ -1325,7 +1376,7 @@ pub(crate) fn runtime_type_of(value: &ast::Value) -> ColumnType {
             precision: 0,
             scale: 0,
         },
-        ast::Value::Json(_) => ColumnType::Json,
+        ast::Value::Json(_) | ast::Value::JsonText(_) => ColumnType::Json,
         ast::Value::Interval(_) => ColumnType::Interval,
         ast::Value::Array(items) => ColumnType::Array(array_elem_of(items)),
         #[allow(
@@ -1697,13 +1748,80 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_json_canonicalizes() {
-        let schema = vec![ColumnType::Json];
+    fn roundtrip_jsonb_canonicalizes() {
+        let schema = vec![ColumnType::Jsonb];
         // Unordered keys + whitespace normalize to canonical form on store.
         let bytes = encode(&[Value::Text(r#"{ "b":2, "a":1 }"#.to_owned())], &schema).unwrap();
         assert_eq!(
             decode(&bytes, &schema).unwrap(),
             vec![Value::Json(r#"{"a":1,"b":2}"#.to_owned())]
+        );
+        // A `json` value written to a `jsonb` column is stored as its canonical form.
+        let bytes = encode(&[Value::JsonText(r#"{"k":1, "k":2}"#.to_owned())], &schema).unwrap();
+        assert_eq!(
+            decode(&bytes, &schema).unwrap(),
+            vec![Value::Json(r#"{"k":2}"#.to_owned())]
+        );
+    }
+
+    #[test]
+    fn roundtrip_json_keeps_its_text() {
+        let schema = vec![ColumnType::Json];
+        for text in [
+            r#" { "b":2, "a":1 } "#,
+            r#"{"k":1,"k":2}"#,
+            "1e400",
+            "-0",
+            r#""\u0000""#,
+        ] {
+            for value in [
+                Value::Text(text.to_owned()),
+                Value::JsonText(text.to_owned()),
+            ] {
+                let bytes = encode(&[value], &schema).unwrap();
+                // The slot ends the row: its length counts the tag, then the text as given.
+                let text_at = bytes.len() - text.len();
+                assert_eq!(&bytes[text_at..], text.as_bytes());
+                assert_eq!(bytes[text_at - 1], crate::json_text::TEXT_TAG);
+                assert_eq!(
+                    bytes[text_at - 5..text_at - 1],
+                    u32::try_from(text.len() + 1).unwrap().to_le_bytes()
+                );
+                assert_eq!(
+                    decode(&bytes, &schema).unwrap(),
+                    vec![Value::JsonText(text.to_owned())]
+                );
+            }
+        }
+        // A `jsonb` value written to a `json` column keeps the text it shows.
+        let bytes = encode(&[Value::Json(r#"{"a":1,"b":[1,2]}"#.to_owned())], &schema).unwrap();
+        assert_eq!(
+            decode(&bytes, &schema).unwrap(),
+            vec![Value::JsonText(r#"{"a": 1, "b": [1, 2]}"#.to_owned())]
+        );
+    }
+
+    #[test]
+    fn json_stored_by_an_earlier_release_reads_as_it_did() {
+        // An earlier release stored the canonical compact text, untagged, in both column types.
+        let earlier = encode(
+            &[Value::Json(r#"{"a":1,"b":[1,2]}"#.to_owned())],
+            &[ColumnType::Jsonb],
+        )
+        .unwrap();
+        assert_eq!(
+            decode(&earlier, &[ColumnType::Json]).unwrap(),
+            vec![Value::JsonText(r#"{"a": 1, "b": [1, 2]}"#.to_owned())]
+        );
+        // A `json` column retyped to `jsonb` without a rewrite reads its kept text as `jsonb`.
+        let kept = encode(
+            &[Value::Text(r#"{"b":1, "a":2}"#.to_owned())],
+            &[ColumnType::Json],
+        )
+        .unwrap();
+        assert_eq!(
+            decode(&kept, &[ColumnType::Jsonb]).unwrap(),
+            vec![Value::Json(r#"{"a":2,"b":1}"#.to_owned())]
         );
     }
 

@@ -514,7 +514,7 @@ fn expr_is_vectorizable_step(expr: &TypedExpr) -> bool {
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => expr_is_vectorizable(inner),
+        | K::Cast(inner, ..) => expr_is_vectorizable(inner),
         K::InList { expr, list, .. } => {
             expr_is_vectorizable(expr) && list.iter().all(expr_is_vectorizable)
         },

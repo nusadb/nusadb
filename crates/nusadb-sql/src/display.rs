@@ -15,8 +15,13 @@ pub fn value_text(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) => format_float(*f),
-        // Full-text values render as their stored canonical text, like plain text.
-        Value::Text(s) | Value::Tsvector(s) | Value::Tsquery(s) | Value::Xml(s) => s.clone(),
+        // Full-text values render as their stored canonical text, like plain text; a `json` value
+        // as the text it was given.
+        Value::Text(s)
+        | Value::Tsvector(s)
+        | Value::Tsquery(s)
+        | Value::Xml(s)
+        | Value::JsonText(s) => s.clone(),
         // An enum renders as its label; the ordinal is an ordering detail, never shown.
         Value::Enum { label, .. } => label.clone(),
         // JSON renders in the spaced display form (`{"a": 1}`); the stored form stays compact.

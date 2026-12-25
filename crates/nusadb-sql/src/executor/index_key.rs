@@ -171,6 +171,11 @@ fn encode_non_null(value: &ast::Value, out: &mut Vec<u8>) -> Result<(), Error> {
         // Text / BYTEA: byte-stuffed and 0x00-terminated so a prefix sorts before its extensions.
         // JSON / JSONB is keyed by its canonical text: the same bytes and order `compare` uses for it.
         ast::Value::Text(s) | ast::Value::Json(s) => encode_ordered_bytes(s.as_bytes(), out),
+        // A `json` value is keyed by its canonical form too, so an index on a `json` column holds
+        // the key its entries always had, whatever text a value keeps.
+        ast::Value::JsonText(s) => {
+            encode_ordered_bytes(crate::json_text::canonical(s).as_bytes(), out);
+        },
         ast::Value::Bytes(b) => encode_ordered_bytes(b, out),
         // NUMERIC: a fixed-width canonical decimal layout (see `encode_numeric`).
         ast::Value::Numeric(d) => encode_numeric(d, out)?,

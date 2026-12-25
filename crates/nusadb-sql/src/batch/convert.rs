@@ -147,11 +147,17 @@ pub(crate) fn value_at(array: &dyn Array, index: usize) -> ast::Value {
             .downcast_ref::<StringArray>()
             .and_then(|a| a.get(index))
             .map_or(ast::Value::Null, |s| ast::Value::Text(s.to_owned())),
-        // JSONB is materialized identically to JSON (canonical text).
+        // JSONB is materialized identically to JSON; the array marks a `json` value's kept text.
         ColumnType::Json | ColumnType::Jsonb => any
             .downcast_ref::<JsonArray>()
             .and_then(|a| a.get(index))
-            .map_or(ast::Value::Null, |s| ast::Value::Json(s.to_owned())),
+            .map_or(ast::Value::Null, |s| {
+                s.strip_prefix(char::from(crate::json_text::TEXT_TAG))
+                    .map_or_else(
+                        || ast::Value::Json(s.to_owned()),
+                        |text| ast::Value::JsonText(text.to_owned()),
+                    )
+            }),
         ColumnType::Date => any
             .downcast_ref::<DateArray>()
             .and_then(|a| a.get(index))
@@ -270,6 +276,11 @@ pub(crate) fn build_column(ty: ColumnType, values: Vec<ast::Value>) -> Result<Ar
         ColumnType::Json | ColumnType::Jsonb => {
             Arc::new(JsonArray::from_options(collect(values, ty, |v| match v {
                 ast::Value::Json(s) => Ok(s),
+                // A `json` value's text goes in behind the tag its stored form has, so it is read
+                // back as `json`: no `jsonb` text starts with that byte.
+                ast::Value::JsonText(s) => {
+                    Ok(format!("{}{s}", char::from(crate::json_text::TEXT_TAG)))
+                },
                 other => Err(other),
             })?))
         },

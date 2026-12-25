@@ -3057,7 +3057,7 @@ impl TypedExpr {
             | K::IsNull { expr: inner, .. }
             | K::IsJson { operand: inner, .. }
             | K::IsBool { expr: inner, .. }
-            | K::Cast(inner, _) => vec![inner],
+            | K::Cast(inner, ..) => vec![inner],
             K::InList {
                 expr: inner, list, ..
             } => std::iter::once(&**inner).chain(list).collect(),
@@ -3335,9 +3335,11 @@ pub enum TypedExprKind {
         upper: Option<Box<TypedExpr>>,
     },
     /// `CAST(expr AS T)` — runtime type conversion. The target type `T` is
-    /// the enclosing [`TypedExpr::ty`]; the executor handles the conversion. The `bool` is
+    /// the enclosing [`TypedExpr::ty`]; the executor handles the conversion. The first `bool` is
     /// `try_cast`: `true` for `TRY_CAST`/`SAFE_CAST`, where a failed conversion yields `NULL`.
-    Cast(Box<TypedExpr>, bool),
+    /// The second is `true` for a cast to `JSONB`, whose expression type is `JSON`: the value
+    /// tells the two apart, so the cast still has to make the canonical `jsonb` value.
+    Cast(Box<TypedExpr>, bool, bool),
     /// Reference to the *Nth* aggregate slot computed by an upstream
     /// [`PhysicalOperator::ScalarAggregate`]. The analyzer extracts each
     /// aggregate call out of the projection list and replaces it here with

@@ -146,8 +146,11 @@ pub(super) fn convert_typed_literal(
         ColumnType::Numeric { .. } => {
             crate::numeric::Decimal::parse(&value).map(ast::Value::Numeric)
         },
-        // `JSON '…'` parses + canonicalizes.
-        ColumnType::Json => crate::json::canonicalize(&value).map(ast::Value::Json),
+        // `JSON '…'` keeps the text once it validates; `JSONB '…'` is the canonical form.
+        ColumnType::Json => {
+            crate::json_text::validate(&value).then(|| ast::Value::JsonText(value.clone()))
+        },
+        ColumnType::Jsonb => crate::json::canonicalize(&value).map(ast::Value::Json),
         // Other typed strings (e.g. `TEXT '…'`) carry no special parsing — treat as text.
         _ => return Ok(ast::Expr::Literal(ast::Value::Text(value))),
     };

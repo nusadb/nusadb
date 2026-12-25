@@ -460,6 +460,7 @@ const fn infer_column_type(v: &Value) -> DefaultColumnType {
         | Value::Range(_)
         | Value::Numeric(_)
         | Value::Json(_)
+        | Value::JsonText(_)
         | Value::Interval(_)
         | Value::Array(_)
         | Value::Vector(_)
@@ -482,8 +483,13 @@ fn format_value(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => format!("{f:.3}"),
         Value::Text(s) if s.is_empty() => "(empty)".to_owned(),
-        // Full-text values render as their stored canonical text, like plain text.
-        Value::Text(s) | Value::Tsvector(s) | Value::Tsquery(s) | Value::Xml(s) => s.clone(),
+        // Full-text values render as their stored canonical text, like plain text; a `json` value
+        // as the text it was given.
+        Value::Text(s)
+        | Value::Tsvector(s)
+        | Value::Tsquery(s)
+        | Value::Xml(s)
+        | Value::JsonText(s) => s.clone(),
         // An enum renders as its label.
         Value::Enum { label, .. } => label.clone(),
         // JSON renders in the spaced display form (`{"a": 1}`), matching standard jsonb output.
@@ -1154,6 +1160,11 @@ fn slt_p10_dollar_quoted() {
 #[test]
 fn slt_p10_json() {
     run_slt("tests/slt/p10_types/json.slt");
+}
+
+#[test]
+fn slt_p10_json_kept_text() {
+    run_slt("tests/slt/p10_types/json_kept_text.slt");
 }
 
 #[test]

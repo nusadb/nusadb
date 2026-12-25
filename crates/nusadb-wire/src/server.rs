@@ -9166,6 +9166,8 @@ fn value_to_field(value: Value) -> Option<Vec<u8>> {
         Value::Enum { label, .. } => Some(label.into_bytes()),
         // JSON is sent in the spaced display form (`{"a": 1}`), matching standard jsonb text output.
         Value::Json(s) => Some(nusadb_sql::json::display_form(&s).into_bytes()),
+        // A `json` value is sent as the text it was given.
+        Value::JsonText(s) => Some(s.into_bytes()),
         // Temporal + UUID render in their canonical text form.
         Value::Date(d) => Some(nusadb_sql::temporal::format_date(d).into_bytes()),
         Value::Time(t) => Some(nusadb_sql::temporal::format_time(t).into_bytes()),

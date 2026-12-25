@@ -318,7 +318,7 @@ fn remap_columns_step(expr: &mut TypedExpr, shift: usize) {
         | TypedExprKind::IsNull { expr: inner, .. }
         | TypedExprKind::IsJson { operand: inner, .. }
         | TypedExprKind::IsBool { expr: inner, .. }
-        | TypedExprKind::Cast(inner, _)
+        | TypedExprKind::Cast(inner, ..)
         | TypedExprKind::InSubquery { expr: inner, .. }
         | TypedExprKind::QuantifiedSubquery { expr: inner, .. } => remap_columns(inner, shift),
         TypedExprKind::QuantifiedArray { expr, array, .. } => {
@@ -447,7 +447,7 @@ fn collect_columns_step(expr: &TypedExpr, out: &mut Vec<usize>) {
         | TypedExprKind::IsNull { expr: inner, .. }
         | TypedExprKind::IsJson { operand: inner, .. }
         | TypedExprKind::IsBool { expr: inner, .. }
-        | TypedExprKind::Cast(inner, _)
+        | TypedExprKind::Cast(inner, ..)
         // Only the probe of an IN / quantified subquery can reference an outer (join-input) column.
         | TypedExprKind::InSubquery { expr: inner, .. }
         | TypedExprKind::QuantifiedSubquery { expr: inner, .. } => collect_columns(inner, out),

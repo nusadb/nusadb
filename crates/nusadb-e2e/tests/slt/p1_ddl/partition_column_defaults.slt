@@ -555,7 +555,7 @@ INSERT INTO pt1 (d, u) VALUES (1, 'bad-uuid')
 query ITTRTTT
 SELECT i, dt, u, n, vc, iv, j FROM pt ORDER BY i
 ----
-1 2026-01-02 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 1.23 abc 1 day {"a": 1}
+1 2026-01-02 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 1.23 abc 1 day {"a":1}
 2 2026-01-03 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 2.35 xy  2 days [1]
 
 query I

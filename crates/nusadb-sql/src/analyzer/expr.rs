@@ -100,7 +100,7 @@ pub(super) fn analyze_expr_agg(
                     precision: 0,
                     scale: 0,
                 },
-                ast::Value::Json(_) => ColumnType::Json,
+                ast::Value::Json(_) | ast::Value::JsonText(_) => ColumnType::Json,
                 ast::Value::Interval(_) => ColumnType::Interval,
                 ast::Value::Array(items) => {
                     // Reject a heterogeneous array literal (`{1,'a'}`) here rather than
@@ -381,7 +381,7 @@ pub(super) fn analyze_expr_agg(
                     ) =>
                 {
                     TypedExpr {
-                        kind: TypedExprKind::Cast(Box::new(array_typed), false),
+                        kind: TypedExprKind::Cast(Box::new(array_typed), false, false),
                         ty: ColumnType::Array(elem),
                     }
                 },
@@ -3132,7 +3132,7 @@ fn integer_log_as_float(args: &mut [TypedExpr]) -> bool {
     };
     let arg = std::mem::replace(only, placeholder);
     *only = TypedExpr {
-        kind: TypedExprKind::Cast(Box::new(arg), false),
+        kind: TypedExprKind::Cast(Box::new(arg), false, false),
         ty: ColumnType::Float,
     };
     true
@@ -4335,7 +4335,7 @@ fn analyze_temporal_function(
             // a DATE column reads as the previous month west of UTC.
             let source = if func == F::DateTrunc && source.ty == Date {
                 TypedExpr {
-                    kind: TypedExprKind::Cast(Box::new(source), false),
+                    kind: TypedExprKind::Cast(Box::new(source), false, false),
                     ty: TimestampTz,
                 }
             } else {
@@ -4618,7 +4618,7 @@ pub(super) fn analyze_cast(
         _ => target,
     };
     Ok(TypedExpr {
-        kind: TypedExprKind::Cast(Box::new(inner), try_cast),
+        kind: TypedExprKind::Cast(Box::new(inner), try_cast, target == ColumnType::Jsonb),
         // The integer width is kept (`SMALLINT`/`INT`/`BIGINT`) so a narrowing cast enforces its
         // range at evaluation, matching the reference engine (`9999999999::int` errors) and the storage-side int range
         // check. Every other declared width collapses to its physical type.
@@ -4658,7 +4658,7 @@ fn vector_literal(operand: TypedExpr, anchor: Option<ColumnType>) -> Result<Type
         _ => ColumnType::Vector(spelled),
     };
     Ok(TypedExpr {
-        kind: TypedExprKind::Cast(Box::new(operand), false),
+        kind: TypedExprKind::Cast(Box::new(operand), false, false),
         ty,
     })
 }
@@ -5837,8 +5837,8 @@ pub(super) fn coerce_unknown_literal(operand: TypedExpr, anchor: ColumnType) -> 
     };
     match target {
         Some(ty) => TypedExpr {
-            kind: TypedExprKind::Cast(Box::new(operand), false),
-            ty,
+            kind: TypedExprKind::Cast(Box::new(operand), false, ty == ColumnType::Jsonb),
+            ty: super::expr_type(ty),
         },
         None => operand,
     }
@@ -5881,7 +5881,7 @@ pub(super) fn coerce_assigned_literal(
     let ty = super::expr_type(column);
     crate::executor::eval::cast_value(ast::Value::Text(text.clone()), ty)?;
     Ok(TypedExpr {
-        kind: TypedExprKind::Cast(Box::new(typed), false),
+        kind: TypedExprKind::Cast(Box::new(typed), false, false),
         ty,
     })
 }
@@ -5913,7 +5913,7 @@ pub(super) fn coerce_text_literal_to(typed: TypedExpr, expected: ColumnType) -> 
         && assignable(want, ColumnType::Text)
     {
         TypedExpr {
-            kind: TypedExprKind::Cast(Box::new(typed), false),
+            kind: TypedExprKind::Cast(Box::new(typed), false, false),
             ty: super::expr_type(expected),
         }
     } else {

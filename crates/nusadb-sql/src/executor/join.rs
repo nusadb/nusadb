@@ -1129,6 +1129,7 @@ pub(super) fn key_atoms(
             ast::Value::Null
             | ast::Value::Float(_)
             | ast::Value::Json(_)
+            | ast::Value::JsonText(_)
             | ast::Value::Interval(_)
             | ast::Value::Array(_)
             | ast::Value::Vector(_)

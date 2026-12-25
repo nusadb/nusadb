@@ -2566,6 +2566,8 @@ fn distinct_hash(v: &ast::Value) -> u64 {
         V::Bool(b) => (4u8, b).hash(&mut h),
         V::Text(s) => (5u8, s).hash(&mut h),
         V::Json(s) => (6u8, s).hash(&mut h),
+        // A `json` value hashes by its canonical form, as `compare` orders it.
+        V::JsonText(s) => (6u8, crate::json_text::canonical(s).as_ref()).hash(&mut h),
         V::Date(d) => (7u8, d).hash(&mut h),
         V::Time(t) => (8u8, t).hash(&mut h),
         V::TimeTz(t) => (9u8, t).hash(&mut h),

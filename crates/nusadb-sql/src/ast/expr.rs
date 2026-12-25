@@ -1856,8 +1856,14 @@ pub enum Value {
     Range(Box<crate::range::RangeVal>),
     /// Exact decimal (`NUMERIC` / `DECIMAL`) value.
     Numeric(crate::numeric::Decimal),
-    /// JSON / JSONB document as canonical text.
+    /// A `jsonb` document as its canonical compact text: object keys in `jsonb` order, no
+    /// duplicate keys, numbers normalized, no insignificant white space. Shown in its spaced
+    /// display form ([`crate::json::display_form`]).
     Json(String),
+    /// A `json` document as the text it was given: validated JSON, kept byte for byte (key order,
+    /// white space, number spelling, duplicate keys and escapes as written) and shown as is. It
+    /// compares, sorts, groups and indexes by the canonical form of its value, as `jsonb` does.
+    JsonText(String),
     /// Calendar duration `INTERVAL`.
     Interval(crate::interval::Interval),
     /// One-dimensional array; elements share the column's declared element type.

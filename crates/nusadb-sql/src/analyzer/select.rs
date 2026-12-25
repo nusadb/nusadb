@@ -3493,7 +3493,7 @@ fn fit_recursive_columns(
             };
             let value = std::mem::replace(&mut rec_col.expr, placeholder);
             rec_col.expr = TypedExpr {
-                kind: TypedExprKind::Cast(Box::new(value), false),
+                kind: TypedExprKind::Cast(Box::new(value), false, false),
                 ty: base_ty,
             };
         }
@@ -4399,7 +4399,7 @@ fn remap_grouped_outer_refs_step(expr: &mut TypedExpr, depth: usize, group_keys:
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => remap_grouped_outer_refs(inner, depth, group_keys),
+        | K::Cast(inner, ..) => remap_grouped_outer_refs(inner, depth, group_keys),
         K::InList {
             expr: inner, list, ..
         } => {
@@ -4632,7 +4632,7 @@ fn rebase_onto_aggregation_step(
         | TypedExprKind::IsNull { expr, .. }
         | TypedExprKind::IsJson { operand: expr, .. }
         | TypedExprKind::IsBool { expr, .. }
-        | TypedExprKind::Cast(expr, _) => {
+        | TypedExprKind::Cast(expr, ..) => {
             rebase_onto_aggregation(expr, ctx)?;
         },
         TypedExprKind::QuantifiedArray { expr, array, .. } => {
