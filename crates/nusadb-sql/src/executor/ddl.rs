@@ -3620,6 +3620,20 @@ pub(super) fn run_create_index(
         plan.method.as_deref(),
         &plan.key_orders,
     )?;
+    // These methods are recorded but built as the B-tree, which serves equality, ranges and order
+    // on the whole key value: say so, rather than let the index look like it serves containment.
+    if let Some(method) = plan
+        .method
+        .as_deref()
+        .filter(|m| matches!(*m, "gin" | "gist" | "spgist"))
+    {
+        crate::notice::notice(format!(
+            "index \"{}\" is built as a btree index: USING {method} is recorded, but the index \
+             serves only equality, range and order comparisons on the whole key, not @>, <@, ?, \
+             &&, @@ or other operators of that method",
+            plan.def.name
+        ));
+    }
     // An index on a partitioned table is built on each of its partitions too.
     if let Some(table) = dml::schema_by_id(engine, txn, plan.def.table)? {
         super::partition_index::created_on(&table, &plan.def, engine, txn)?;

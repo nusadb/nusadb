@@ -1468,8 +1468,13 @@ earlier release may hold a constraint whose index is gone; see
 
 Index methods: the scalar structure is always the B-tree. `USING btree` names it explicitly;
 `USING hash` and `USING brin` record the declared method with the same tree answering the scans
-(it covers at least what those methods promise); `USING gin`, `gist` and `spgist` back onto the
-default tree; `USING hnsw` selects the vector index. An unknown method is an error (`42704`). A per-key `DESC`, `NULLS FIRST` or `NULLS LAST` is accepted and kept in the index's definition
+(it covers at least what those methods promise); `USING gin`, `gist` and `spgist` are recorded
+but build the same tree, which can serve only equality, range and order comparisons on the whole
+key value, never `@>`, `<@`, `?`, `&&` or `@@`, and `CREATE INDEX` says so in a notice. An index on
+a `json` or `jsonb` column, whatever its method, is not used by queries: `body @> '{"a": 1}'` and
+`body = '{"a": 1}'` read the table. `USING hnsw` selects the vector index. An unknown method is an
+error (`42704`). A per-key `DESC`, `NULLS FIRST` or `NULLS LAST` is accepted and kept in the
+index's definition
 (see `nusadb_indexes` under [Introspection](#introspection)); it does not change results, because
 a query whose ordering column is nullable is served by an explicit sort that follows the query's
 own `NULLS` clause. The planner picks an index from
