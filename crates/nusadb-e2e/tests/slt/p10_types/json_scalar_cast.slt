@@ -28,7 +28,7 @@ SELECT CAST('"x"' AS jsonb), CAST('{"a": [1, true]}' AS jsonb)
 ----
 "x" {"a": [1, true]}
 
-statement error invalid Json value
+statement error invalid input syntax for type json
 SELECT CAST('x' AS jsonb)
 
 statement ok

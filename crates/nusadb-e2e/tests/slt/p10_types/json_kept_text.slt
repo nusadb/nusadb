@@ -65,10 +65,10 @@ SELECT CAST(j AS JSONB) FROM kt WHERE id = 2
 {"k": 2}
 
 # Invalid text is refused by both types.
-statement error invalid Json value
+statement error invalid input syntax for type json
 INSERT INTO kt VALUES (9, '{"a"', NULL)
 
-statement error invalid Json value
+statement error invalid input syntax for type json
 SELECT CAST('[1,]' AS JSON)
 
 # Equality goes by the value, as for jsonb: spellings of one document are equal.

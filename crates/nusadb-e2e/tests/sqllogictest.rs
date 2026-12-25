@@ -1168,6 +1168,11 @@ fn slt_p10_json_kept_text() {
 }
 
 #[test]
+fn slt_p10_json_read_as_jsonb() {
+    run_slt("tests/slt/p10_types/json_read_as_jsonb.slt");
+}
+
+#[test]
 fn slt_p10_xml() {
     run_slt("tests/slt/p10_types/xml.slt");
 }

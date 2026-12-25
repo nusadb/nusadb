@@ -772,10 +772,14 @@ impl Error {
 }
 
 /// The message of [`Error::InvalidValue`]. A `NUMERIC` target is named by its SQL name, without
-/// its declared precision and scale, which play no part in whether the text parses.
+/// its declared precision and scale, which play no part in whether the text parses. Text that is
+/// not JSON is named the same for `json` and `jsonb`, as both read the same syntax.
 fn invalid_value_message(ty: ColumnType, value: &str) -> String {
     match ty {
         ColumnType::Numeric { .. } => format!("invalid input syntax for type numeric: {value:?}"),
+        ColumnType::Json | ColumnType::Jsonb => {
+            format!("invalid input syntax for type json: {value:?}")
+        },
         ColumnType::Vector(_) => format!("invalid input syntax for type vector: {value:?}"),
         _ => format!("invalid {ty:?} value: {value:?}"),
     }

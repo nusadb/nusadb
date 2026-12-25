@@ -1,0 +1,203 @@
+# p10_types/json_read_as_jsonb: an operator or function that only jsonb has reads a json value as
+# the jsonb value it spells (the last of a key given twice, numbers normalized), so its result is
+# what the reference gives for the value cast to jsonb. The json value itself keeps its text.
+# Comparing, grouping, ordering and keying json values compare those jsonb values too.
+
+statement ok
+CREATE TABLE d1 (id INT PRIMARY KEY, j JSON)
+
+statement ok
+INSERT INTO d1 VALUES (1, '{"b": [1,  2], "a" : {"x": 1e2}, "n": null, "k": 1, "k": 2}'), (2, '[1e2,  3]')
+
+query T
+SELECT j @> '{"k": 2}' FROM d1 WHERE id = 1
+----
+1
+
+query T
+SELECT j @> '{"k": 1}' FROM d1 WHERE id = 1
+----
+0
+
+query T
+SELECT j ? 'b' FROM d1 WHERE id = 1
+----
+1
+
+query T
+SELECT j ?| ARRAY['zz', 'a'] FROM d1 WHERE id = 1
+----
+1
+
+query T
+SELECT j ?& ARRAY['b', 'zz'] FROM d1 WHERE id = 1
+----
+0
+
+query T
+SELECT j || '{"c": 3}' FROM d1 WHERE id = 1
+----
+{"a": {"x": 100}, "b": [1, 2], "c": 3, "k": 2, "n": null}
+
+query T
+SELECT j - 'b' FROM d1 WHERE id = 1
+----
+{"a": {"x": 100}, "k": 2, "n": null}
+
+query T
+SELECT j #- '{a,x}' FROM d1 WHERE id = 1
+----
+{"a": {}, "b": [1, 2], "k": 2, "n": null}
+
+query T
+SELECT jsonb_set(j, '{b,0}', '9') FROM d1 WHERE id = 1
+----
+{"a": {"x": 100}, "b": [9, 2], "k": 2, "n": null}
+
+query T
+SELECT jsonb_insert(j, '{b,0}', '9') FROM d1 WHERE id = 1
+----
+{"a": {"x": 100}, "b": [9, 1, 2], "k": 2, "n": null}
+
+query T
+SELECT jsonb_typeof(j) FROM d1 WHERE id = 1
+----
+object
+
+query T
+SELECT jsonb_strip_nulls(j) FROM d1 WHERE id = 1
+----
+{"a": {"x": 100}, "b": [1, 2], "k": 2}
+
+query T
+SELECT jsonb_extract_path(j, 'a', 'x') FROM d1 WHERE id = 1
+----
+100
+
+query T
+SELECT jsonb_extract_path_text(j, 'k') FROM d1 WHERE id = 1
+----
+2
+
+query T
+SELECT jsonb_path_exists(j, '$.b[*] ? (@ > 1)') FROM d1 WHERE id = 1
+----
+1
+
+query T
+SELECT jsonb_path_query_first(j, '$.a.x') FROM d1 WHERE id = 1
+----
+100
+
+query I
+SELECT jsonb_array_length(j -> 'b') FROM d1 WHERE id = 1
+----
+2
+
+query T
+SELECT jsonb_object_keys(j) FROM d1 WHERE id = 1
+----
+a
+b
+k
+n
+
+query TT rowsort
+SELECT key, value FROM d1, jsonb_each(d1.j) WHERE id = 1
+----
+a {"x": 100}
+b [1, 2]
+k 2
+n null
+
+
+query T
+SELECT jsonb_agg(j ORDER BY id) FROM d1
+----
+[{"a": {"x": 100}, "b": [1, 2], "k": 2, "n": null}, [100, 3]]
+
+# The column still gives back what was stored.
+query T
+SELECT j FROM d1 ORDER BY id
+----
+{"b": [1,  2], "a" : {"x": 1e2}, "n": null, "k": 1, "k": 2}
+[1e2,  3]
+
+# Value equality: two spellings of one document are the same json value.
+statement ok
+CREATE TABLE d2p (j JSON PRIMARY KEY)
+
+statement ok
+INSERT INTO d2p VALUES ('{"a": 1,  "b": 2}')
+
+statement error duplicate key
+INSERT INTO d2p VALUES ('{"b":2,"a":1}')
+
+statement ok
+CREATE TABLE d2c (id INT, j JSON REFERENCES d2p (j))
+
+statement ok
+INSERT INTO d2c VALUES (1, '{ "b" : 2 , "a" : 1 }')
+
+statement error foreign key
+INSERT INTO d2c VALUES (2, '{"a": 9}')
+
+query TT
+SELECT p.j, c.j FROM d2p AS p JOIN d2c AS c ON p.j = c.j
+----
+{"a": 1,  "b": 2} { "b" : 2 , "a" : 1 }
+
+query T
+SELECT j FROM d2p WHERE j IN ('{"b":2, "a":1}', '[]')
+----
+{"a": 1,  "b": 2}
+
+query I
+SELECT count(*) FROM (SELECT j FROM d2p UNION SELECT j FROM d2c) AS u
+----
+1
+
+query II
+SELECT count(DISTINCT j), count(*) FROM (VALUES (CAST('[1e2]' AS JSON)), (CAST('[100]' AS JSON)), (CAST('[ 100 ]' AS JSON)), (CAST('[1]' AS JSON))) AS t(j)
+----
+2 4
+
+query IT
+SELECT count(*), min(j) FROM (VALUES (CAST('[1e2]' AS JSON)), (CAST('[100]' AS JSON)), (CAST('[1]' AS JSON))) AS t(j) GROUP BY j ORDER BY 1
+----
+1 [1]
+2 [1e2]
+
+query T
+SELECT j FROM (VALUES (CAST('{"b": 1, "a": 2}' AS JSON)), (CAST('{"a": 2, "b": 1}' AS JSON))) AS t(j) WHERE j = CAST('{ "a":2,"b":1 }' AS JSON) ORDER BY CAST(j AS TEXT)
+----
+{"a": 2, "b": 1}
+{"b": 1, "a": 2}
+
+# A CHECK and a view over json keep working and keep the text.
+statement ok
+CREATE TABLE d2k (j JSON CHECK (j <> CAST('{}' AS JSON)) CHECK (j ? 'id'))
+
+statement ok
+INSERT INTO d2k VALUES ('{"id": 1,  "x": [ ]}')
+
+statement error check
+INSERT INTO d2k VALUES ('{ }')
+
+statement error check
+INSERT INTO d2k VALUES ('{"x": 1}')
+
+statement ok
+CREATE VIEW d2v AS SELECT j, j -> 'x' AS x, j @> '{"id": 1}' AS has FROM d2k
+
+query TTT
+SELECT * FROM d2v
+----
+{"id": 1,  "x": [ ]} [ ] 1
+
+# Text that is not JSON is refused with the same wording for json and jsonb.
+statement error invalid input syntax for type json: "\{a"
+SELECT CAST('{a' AS JSON)
+
+statement error invalid input syntax for type json: "\[1,\]"
+SELECT CAST('[1,]' AS JSONB)

@@ -74,10 +74,10 @@ SELECT '{"a":1}'::jsonb <@ NULL
 ----
 NULL
 
-statement error invalid Json value: "notjson"
+statement error invalid input syntax for type json: "notjson"
 SELECT '{"a":1}'::jsonb <@ 'notjson'
 
-statement error invalid Json value: "notjson"
+statement error invalid input syntax for type json: "notjson"
 SELECT '{"a":1}'::jsonb @> 'notjson'
 
 # Two bare literals name no type, so there is nothing to read them as.
