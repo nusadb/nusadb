@@ -4762,7 +4762,14 @@ such as a signed payload.
 A `REAL` / `DOUBLE PRECISION` value renders in the shortest form that reads back to the same
 number, switching to exponent notation outside `0.0001 .. 10^15` (`1e+20`, `2.5e-07`), and the
 non-finite values render `Infinity`, `-Infinity` and `NaN`. The same rendering is used in query
-results, casts to text and array elements, so the three always agree.
+results, casts to text, array elements and `COPY ... TO`, so they always agree.
+
+A `REAL` is held and computed in double precision, like `DOUBLE PRECISION`: it keeps every digit a
+double keeps and renders them (`123456789::real` is `123456789`, `0.1::real + 0.2::real` is
+`0.30000000000000004`) where a single-precision type would round to about seven significant digits
+(`1.2345679e+08`, `0.3`). A float placed in a JSON value by `to_json`, `to_jsonb` or `json_build_object`
+becomes a JSON number written out in full, without an exponent (`to_json(1e20::float8)` is
+`100000000000000000000`).
 
 ### Assigning between `TIMESTAMP` and `TIMESTAMPTZ`
 
