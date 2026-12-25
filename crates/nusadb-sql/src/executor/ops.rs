@@ -4604,11 +4604,11 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     Ok(rows)
 }
 
-/// `information_schema.tables`: one row per user table, `table_type` `BASE TABLE`, and per
-/// materialized view, `table_type` `MATERIALIZED VIEW`, that the session may see (see
-/// `info_access`). A materialized view's rows are held in a table of its name in the default
-/// schema, which the materialized-view catalog names; a plain view holds no rows and is listed in
-/// `information_schema.views`.
+/// `information_schema.tables`: one row per user table, `table_type` `BASE TABLE`, per
+/// materialized view, `table_type` `MATERIALIZED VIEW`, and per plain view, `table_type` `VIEW`,
+/// that the session may see (see `info_access`). A materialized view's rows are held in a table of
+/// its name in the default schema, which the materialized-view catalog names; a plain view is
+/// listed as `information_schema.views` lists it.
 fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let tables = engine.list_tables_qualified_as_of(txn)?;
     let book = super::info_access::book(engine, txn)?;
@@ -4636,6 +4636,17 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
             ast::Value::Text(schema),
             ast::Value::Text(name),
             ast::Value::Text(kind.to_owned()),
+        ]);
+    }
+    // Plain views, `table_type` `VIEW`, by the visibility rule of `information_schema.views`.
+    for view in info_schema_views(engine, txn)? {
+        let [catalog, view_schema, name, _definition] = <[ast::Value; 4]>::try_from(view)
+            .map_err(|_| Error::Internal("information_schema.views row shape".to_owned()))?;
+        rows.push(vec![
+            catalog,
+            view_schema,
+            name,
+            ast::Value::Text("VIEW".to_owned()),
         ]);
     }
     Ok(rows)

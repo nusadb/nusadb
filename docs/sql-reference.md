@@ -3387,7 +3387,7 @@ SHOW TABLES;                          -- table names, without other sessions' te
 SHOW COLUMNS FROM customers;          -- column, type
 DESCRIBE customers;                   -- same as SHOW COLUMNS
 
-SELECT table_schema, table_name FROM information_schema.tables ORDER BY 1, 2;
+SELECT table_schema, table_name, table_type FROM information_schema.tables ORDER BY 1, 2;
 SELECT column_name, data_type, is_nullable
 FROM   information_schema.columns WHERE table_name = 'orders';
 SELECT * FROM information_schema.table_constraints WHERE table_name = 'orders';
@@ -3431,6 +3431,10 @@ SELECT * FROM nusadb_triggers;        -- likewise nusadb_roles, nusadb_policies,
 SELECT version(), current_user, current_database(), current_schema();
 SELECT nusadb_typeof(1.5), nusadb_typeof(now());
 ```
+
+`information_schema.tables` has one row per table (`table_type` `BASE TABLE`), per materialized
+view (`MATERIALIZED VIEW`) and per view (`VIEW`) the session may see; a view is listed to the same
+roles `information_schema.views` lists it to.
 
 `version()` returns `NusaDB` and the release version, `NusaDB 0.1.0-beta.22` for this release, and
 `SHOW server_version` the release version alone; `nusadb-server --version` and `nusadb-cli --version`

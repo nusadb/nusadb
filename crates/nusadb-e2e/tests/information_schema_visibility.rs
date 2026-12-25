@@ -29,7 +29,11 @@ async fn lines(conn: &mut Conn, sql: &str) -> Vec<String> {
 }
 
 const TABLES: &str = "SELECT table_name FROM information_schema.tables \
-                      WHERE table_schema = 'public' ORDER BY 1";
+                      WHERE table_schema = 'public' AND table_type <> 'VIEW' ORDER BY 1";
+/// The views `information_schema.tables` lists, as `information_schema.views` rows read.
+const VIEW_TABLES: &str = "SELECT table_name, table_type FROM information_schema.tables \
+                           WHERE table_type = 'VIEW' ORDER BY 1";
+const VIEW_NAMES: &str = "SELECT table_name, 'VIEW' FROM information_schema.views ORDER BY 1";
 const COLUMNS: &str = "SELECT table_name, column_name FROM information_schema.columns \
                        WHERE table_schema = 'public' ORDER BY 1, 2";
 const VIEWS: &str = "SELECT table_name, view_definition IS NOT NULL FROM information_schema.views \
@@ -120,6 +124,34 @@ async fn tables_columns_and_indexes_are_listed_to_roles_with_a_privilege() {
     assert_eq!(lines(&mut db.alice, INDEXES).await, ["t"]);
     assert_eq!(lines(&mut bob, INDEXES).await, Vec::<String>::new());
     assert_eq!(lines(&mut mem, INDEXES).await, ["hid", "p", "t"]);
+}
+
+/// `information_schema.tables` lists every view, `table_type` `VIEW`, to the roles
+/// `information_schema.views` lists it to, and no view to any other role.
+#[tokio::test]
+async fn views_are_listed_in_tables_to_the_roles_that_see_them() {
+    let mut db = Db::new().await;
+    let (mut bob, mut carol, mut dave, mut mem) = setup(&mut db).await;
+    assert_eq!(
+        lines(&mut db.owner, VIEW_TABLES).await,
+        ["v|VIEW", "vh|VIEW"]
+    );
+    assert_eq!(lines(&mut db.alice, VIEW_TABLES).await, ["v|VIEW"]);
+    assert!(lines(&mut bob, VIEW_TABLES).await.is_empty());
+    for conn in [
+        &mut db.root,
+        &mut db.owner,
+        &mut db.alice,
+        &mut bob,
+        &mut carol,
+        &mut dave,
+        &mut mem,
+    ] {
+        assert_eq!(
+            lines(conn, VIEW_TABLES).await,
+            lines(conn, VIEW_NAMES).await
+        );
+    }
 }
 
 #[tokio::test]
@@ -270,7 +302,7 @@ async fn a_view_over_information_schema_lists_the_objects_of_its_reader() {
     ok(
         &mut db.root,
         "CREATE VIEW listed AS SELECT table_name FROM information_schema.tables \
-         WHERE table_schema = 'public'",
+         WHERE table_schema = 'public' AND table_type <> 'VIEW'",
     )
     .await;
     ok(&mut db.root, "GRANT SELECT ON listed TO alice, bob").await;

@@ -43,8 +43,9 @@ async fn a_materialized_view_is_listed_as_one() {
     let listed = "SELECT coalesce(string_agg(table_schema || '.' || table_name || ':' || \
                   table_type, ',' ORDER BY table_schema, table_name), '') \
                   FROM information_schema.tables";
-    // A table of the same name in another schema is a table.
-    let want = "app.mv_c:BASE TABLE,public.c:BASE TABLE,public.mv_c:MATERIALIZED VIEW";
+    // A table of the same name in another schema is a table; a plain view is a view.
+    let want = "app.mv_c:BASE TABLE,public.c:BASE TABLE,public.mv_c:MATERIALIZED VIEW,\
+                public.v_c:VIEW";
     assert_eq!(one(&mut db.root, listed).await, want);
     // A role is listed the tables and materialized views it holds a privilege on, and no other.
     assert_eq!(one(&mut db.alice, listed).await, "");
