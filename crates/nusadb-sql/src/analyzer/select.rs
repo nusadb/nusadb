@@ -1453,6 +1453,10 @@ fn combine_rls_policies(
     catalog: &dyn Catalog,
     pick: impl Fn(&PolicyDef) -> Option<String>,
 ) -> Result<TypedExpr, Error> {
+    // A policy that reads its own table, directly or through a view, a function or the policies of
+    // another table, would be expanded inside itself without end: refused once the table comes
+    // round again.
+    let _expanding = ExpandingPolicies::enter(schema, table)?;
     // A policy names catalog objects. The query it filters can name its own relations whatever it
     // likes, and none of them is in the policy's scope.
     let _no_query_names = push_visible_ctes(&[]);
@@ -1509,6 +1513,43 @@ fn combine_rls_policies(
         None => granted,
         Some(restr) => and_exprs(granted, restr),
     })
+}
+
+thread_local! {
+    /// The tables whose policies are being expanded on this thread, outermost first.
+    static EXPANDING_POLICIES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A table's place on [`EXPANDING_POLICIES`] while its policies are expanded; taken off on drop.
+struct ExpandingPolicies;
+
+impl ExpandingPolicies {
+    /// Put `schema.table` on the stack, or refuse with `42P17` when its policies are already being
+    /// expanded further out: they read the table they guard.
+    fn enter(schema: &str, table: &str) -> Result<Self, Error> {
+        EXPANDING_POLICIES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.iter().any(|(s, t)| s == schema && t == table) {
+                return Err(Error::Coded {
+                    message: format!(
+                        "infinite recursion detected in policy for relation \"{table}\""
+                    ),
+                    sqlstate: "42P17",
+                });
+            }
+            stack.push((schema.to_owned(), table.to_owned()));
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for ExpandingPolicies {
+    fn drop(&mut self) {
+        EXPANDING_POLICIES.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
 }
 
 /// Whether the row-level security policy `policy` applies to a session holding the privileges of

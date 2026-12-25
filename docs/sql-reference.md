@@ -4463,6 +4463,11 @@ table that does not exist with `42P01`.
 `USING` filters rows read; `WITH CHECK` validates rows written (a write that fails it is `42501`).
 A policy may name its table in its predicates, whatever alias a statement gives the table.
 
+A policy whose predicate reads its own table, directly, through a view, or through the policies of
+another table that read it back, is refused with `42P17` (`infinite recursion detected in policy`)
+when a role it applies to reads the table; the session goes on. A cycle through a function body is
+found only as the function runs and ends at the stack depth limit (`54001`).
+
 An `UPDATE` or `DELETE` that reads its table, in a `WHERE`, a `RETURNING`, or (for `UPDATE`) a `SET`
 value that is not a constant, reads rows, so the `SELECT` policies apply to it as well as its own
 command's: it matches, changes, deletes and returns only rows the role may also read, and its row
