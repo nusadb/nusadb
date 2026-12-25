@@ -1663,7 +1663,8 @@ releases stored the word, which matched no role. `SET client_encoding`,
 (`LATIN1`, `German`, `off`) are now refused with `0A000` where earlier releases stored and echoed
 the value while behaving as before; the values the engine does use (`UTF8`, `ISO, MDY`, `on`) are
 accepted in any spelling. `SHOW IntervalStyle`, `bytea_output` and `max_identifier_length` answer
-instead of `42704`. `nusadb_terminate_session(pid)` is new. No data format changes.
+instead of `42704`. `nusadb_terminate_session(pid)` is new. None of the changes in this paragraph
+changes the data format.
 
 **Constraint names from 0.1.0-beta.28.** A `PRIMARY KEY` or `UNIQUE` constraint made without a name
 in a schema other than `public` is now named after the bare table name (`orders_pkey` in schema

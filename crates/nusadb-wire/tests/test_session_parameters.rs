@@ -377,6 +377,22 @@ async fn connection_parameters_are_accepted_and_shown() {
         .await,
         ["T", "D:nusadb", "D:63", "C:SELECT 2", "Z:I"]
     );
+    // Its description shows the text form an interval really has.
+    assert_eq!(
+        q(
+            &mut c,
+            "SELECT INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds', \
+             position('as in 1 year 2 mons 3 days 04:05:06' IN description) > 0 \
+             FROM nusadb_settings WHERE name = 'IntervalStyle'"
+        )
+        .await,
+        [
+            "T",
+            "D:1 year 2 mons 3 days 04:05:06,true",
+            "C:SELECT 1",
+            "Z:I"
+        ]
+    );
     assert_eq!(
         q(&mut c, "SHOW no_such_parameter").await,
         ["E:42704", "Z:I"]

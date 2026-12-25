@@ -209,9 +209,18 @@ impl DecodedFunction {
         {
             return false;
         }
+        // A body can only return `NEW` or `OLD` if it holds one of the words, so most bodies are
+        // passed over without the parse a catalog read would otherwise pay for each of them.
+        let mentions_row = |word: &[u8]| {
+            self.body
+                .as_bytes()
+                .windows(word.len())
+                .any(|w| w.eq_ignore_ascii_case(word))
+        };
         run_by_triggers.contains(&(self.schema.clone(), self.name.clone()))
-            || crate::parser::parse_script(&self.body)
-                .is_ok_and(|block| crate::parser::returns_trigger_row(&block))
+            || ((mentions_row(b"new") || mentions_row(b"old"))
+                && crate::parser::parse_script(&self.body)
+                    .is_ok_and(|block| crate::parser::returns_trigger_row(&block)))
     }
 }
 
@@ -1073,6 +1082,10 @@ mod tests {
         let d = decode_function_row(&nine("TEXT", "nusascript", "BEGIN RETURN NEW; END"))
             .expect("decode");
         assert!(!d.returns_trigger);
+        assert!(d.is_trigger_function(&HashSet::new()));
+        // The row word in any case, inside a branch.
+        let body = "BEGIN IF TG_OP = 'DELETE' THEN return old; END IF; RETURN NULL; END";
+        let d = decode_function_row(&nine("TEXT", "nusascript", body)).expect("decode");
         assert!(d.is_trigger_function(&HashSet::new()));
         // A body run by a trigger.
         let d = decode_function_row(&nine("TEXT", "nusascript", "BEGIN RETURN 'x'; END"))

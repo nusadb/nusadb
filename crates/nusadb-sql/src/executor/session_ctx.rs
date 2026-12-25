@@ -586,7 +586,8 @@ pub fn canonical_setting_value(name: &str, value: &str) -> Result<String, Error>
             value,
             "nusadb",
             &["sql_standard", "iso_8601"],
-            "an interval is always written as days and a clock time, as in 1 day 02:00:00",
+            "an interval is always written as years, months and days in words, then a clock \
+             time, as in 1 year 2 mons 3 days 04:05:06",
         )?,
         "bytea_output" => fixed_setting_value(
             name,
@@ -791,7 +792,8 @@ pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
     ),
     (
         "IntervalStyle",
-        "How an interval value is written; always nusadb: days and a clock time, as in 1 day 02:00:00.",
+        "How an interval value is written; always nusadb: years, months and days in words, then a \
+         clock time, as in 1 year 2 mons 3 days 04:05:06.",
     ),
     (
         "lock_timeout",

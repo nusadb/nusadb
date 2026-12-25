@@ -4821,7 +4821,7 @@ RESET ALL;
 | `client_encoding` | always `UTF8`: any spelling of UTF-8 (`utf8`, `UTF-8`, `unicode`) is accepted and shown as `UTF8`; another encoding is refused with `0A000`, a name that is no encoding with `22023` |
 | `DateStyle` | always `ISO, MDY`: a list of `ISO` and `MDY` (or `US`) is accepted and shown as `ISO, MDY`; another style or field order (`German`, `SQL`, `DMY`, ...) is refused with `0A000`, any other word with `22023` |
 | `standard_conforming_strings` | always `on`: a backslash in an ordinary string literal is kept as written; `off` is refused with `0A000` |
-| `IntervalStyle` | always `nusadb`: an interval is written as years, months and days in words followed by a clock time, as in `1 year 2 mons 3 days 04:05:06`; `sql_standard` and `iso_8601` are refused with `0A000`, another word with `22023` |
+| `IntervalStyle` | always `nusadb`: an interval is written as years, months and days in words, then a clock time, as in `1 year 2 mons 3 days 04:05:06`; `sql_standard` and `iso_8601` are refused with `0A000`, another word with `22023` |
 | `bytea_output` | always `hex` (`\x0aff`); `escape` is refused with `0A000` |
 | `application_name` | the name a client gives itself; stored and shown, the engine does not read it (empty until set) |
 | `idle_in_transaction_session_timeout` | ends a session that waits inside a transaction block longer than this (`25P03`), rolling the block back; same units as `statement_timeout`, `0` (the default) for no limit |
