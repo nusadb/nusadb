@@ -2442,6 +2442,21 @@ Project (2 column(s))
 The plan shown is the one for a typical outer row; statistics can choose a full read of the inner
 table for an outer value that matches most of it.
 
+A plain `UPDATE` or `DELETE` (with no `FROM` or `USING`) shows under its node how it finds the rows
+it changes. When its `WHERE` gives whole keys of a unique index, the rows are looked up in that
+index: one key (`id = 5`), a list of up to 256 keys (`id IN (5, 7, 9)`, `id = ANY (ARRAY[5, 7])`,
+shown as `(3 keys)`), or the keys an uncorrelated subquery returns (`id IN (SELECT ...)`, shown as
+`(keys from a subquery)`; the subquery runs once, before the rows are found, and more than 256
+keys are read with a full scan). Otherwise the table is read in full (`SeqScan`):
+
+```text
+Update big (1 assignment(s), filtered)
+  IndexScan: big using big_pkey (keys from a subquery)
+  SubPlan (once)
+    Project (1 column(s))
+      SeqScan: small (project 1/3 cols)
+```
+
 ---
 
 ## Full-text search

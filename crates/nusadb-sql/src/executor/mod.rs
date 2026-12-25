@@ -4431,27 +4431,51 @@ fn format_plan_step(
             };
             vec![format!("{indent}Insert into {} ({source})", p.table.name)]
         },
-        PhysicalPlan::Update(p) => vec![format!(
-            "{indent}Update {} ({} assignment(s){})",
-            p.table.name,
-            p.assignments.len(),
-            if p.filter.is_some() { ", filtered" } else { "" },
-        )],
+        PhysicalPlan::Update(p) => {
+            let mut lines = vec![format!(
+                "{indent}Update {} ({} assignment(s){})",
+                p.table.name,
+                p.assignments.len(),
+                if p.filter.is_some() { ", filtered" } else { "" },
+            )];
+            if p.from.is_none() {
+                lines.extend(target_rows_lines(
+                    &p.table,
+                    p.filter.as_ref(),
+                    depth + 1,
+                    engine,
+                    txn,
+                ));
+            }
+            lines
+        },
         PhysicalPlan::Merge(p) => vec![format!(
             "{indent}Merge into {} using {} ({} when-clause(s))",
             p.table.name,
             p.source.name,
             p.whens.len(),
         )],
-        PhysicalPlan::Delete(p) => vec![format!(
-            "{indent}Delete from {}{}",
-            p.table.name,
-            if p.filter.is_some() {
-                " (filtered)"
-            } else {
-                ""
-            },
-        )],
+        PhysicalPlan::Delete(p) => {
+            let mut lines = vec![format!(
+                "{indent}Delete from {}{}",
+                p.table.name,
+                if p.filter.is_some() {
+                    " (filtered)"
+                } else {
+                    ""
+                },
+            )];
+            if p.using.is_none() {
+                lines.extend(target_rows_lines(
+                    &p.table,
+                    p.filter.as_ref(),
+                    depth + 1,
+                    engine,
+                    txn,
+                ));
+            }
+            lines
+        },
         PhysicalPlan::TruncateCascade(p) => {
             let cascade = if p.cascade { " cascade" } else { "" };
             vec![format!("{indent}Truncate{cascade} from {}", p.table)]
@@ -4626,6 +4650,23 @@ fn subplan_lines<'a>(
         let op = crate::planner::plan_select(plan);
         lines.extend(format_op(&op, depth + 1, None, None, engine, txn));
     }
+    lines
+}
+
+/// The EXPLAIN lines under a plain `UPDATE` or `DELETE` of `table`: how its target rows are found,
+/// then the plans of the subqueries of its `WHERE`.
+fn target_rows_lines(
+    table: &TableSchema,
+    filter: Option<&TypedExpr>,
+    depth: usize,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Vec<String> {
+    let indent = "  ".repeat(depth);
+    let access = dml::describe_target_rows(table, filter, engine, txn)
+        .unwrap_or_else(|_| format!("SeqScan: {}", table.name));
+    let mut lines = vec![format!("{indent}{access}")];
+    lines.extend(subplan_lines(filter, depth, engine, txn));
     lines
 }
 

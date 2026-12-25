@@ -6400,6 +6400,64 @@ pub(super) fn try_point_get_rows(
     let Some(filter) = filter else {
         return Ok(None);
     };
+    let (metas, partial) = point_metas(table, engine, txn)?;
+    // Reuse the SELECT index-selection (single source of truth for matching a predicate to an
+    // index), but take only a *unique point lookup* — a `SeqScan`-superset guarantee plus the ≤1-row
+    // bound. No stats are passed: an equality on a unique whole key is always cheaper than a full
+    // scan, so the cost gate is unnecessary here.
+    let mut found = unique_point_scan(table, &metas, filter);
+    if found.is_none() && !partial.is_empty() {
+        let predicates = super::partial_index_predicates(table);
+        let metas: Vec<crate::planner::IndexMeta> = partial
+            .into_iter()
+            .filter_map(|(info, columns)| {
+                let (predicate, _) = predicates.get(info.predicate.as_deref()?)?;
+                Some(crate::planner::IndexMeta {
+                    name: info.name,
+                    columns,
+                    key_exprs: Vec::new(),
+                    unique: true,
+                    predicate: Some(predicate),
+                })
+            })
+            .collect();
+        found = unique_point_scan(table, &metas, filter);
+    }
+    let Some((index, ranges, key_columns)) = found else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    for (lo, hi) in &ranges {
+        rows.extend(index_scan_table(
+            table,
+            &index,
+            lo,
+            hi,
+            key_columns,
+            engine,
+            txn,
+        )?);
+    }
+    Ok(Some(rows))
+}
+
+/// The indexes of `table` a target row can be found through by key: the complete plain-column
+/// indexes over every row, and apart from them the unique partial ones with their key columns.
+#[allow(
+    clippy::type_complexity,
+    reason = "two lists the one caller takes apart at once"
+)]
+fn point_metas(
+    table: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<
+    (
+        Vec<crate::planner::IndexMeta>,
+        Vec<(crate::IndexInfo, Vec<usize>)>,
+    ),
+    Error,
+> {
     // Resolve the table's scannable indexes to planner metadata with key-column ordinals (mirrors
     // the analyzer's `resolve_table_indexes`, but from the executor's live catalog view).
     let mut metas: Vec<crate::planner::IndexMeta> = Vec::new();
@@ -6434,51 +6492,112 @@ pub(super) fn try_point_get_rows(
             predicate: None,
         });
     }
-    // Reuse the SELECT index-selection (single source of truth for matching a predicate to an
-    // index), but take only a *unique point lookup* — a `SeqScan`-superset guarantee plus the ≤1-row
-    // bound. No stats are passed: an equality on a unique whole key is always cheaper than a full
-    // scan, so the cost gate is unnecessary here.
-    let mut found = unique_point_scan(table, &metas, filter);
-    if found.is_none() && !partial.is_empty() {
-        let predicates = super::partial_index_predicates(table);
-        let metas: Vec<crate::planner::IndexMeta> = partial
-            .into_iter()
-            .filter_map(|(info, columns)| {
-                let (predicate, _) = predicates.get(info.predicate.as_deref()?)?;
-                Some(crate::planner::IndexMeta {
-                    name: info.name,
-                    columns,
-                    key_exprs: Vec::new(),
-                    unique: true,
-                    predicate: Some(predicate),
+    Ok((metas, partial))
+}
+
+/// How `EXPLAIN` says the rows a plain `UPDATE` or `DELETE` of `table` changes are found: through
+/// the key index it looks them up in, by one key, a list of keys, or the keys an uncorrelated
+/// subquery returns, or by a full read.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn describe_target_rows(
+    table: &TableSchema,
+    filter: Option<&TypedExpr>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<String, Error> {
+    let full = format!("SeqScan: {}", table.name);
+    let Some(filter) = filter else {
+        return Ok(full);
+    };
+    let (metas, _) = point_metas(table, engine, txn)?;
+    let mut sampled = filter.clone();
+    let from_subquery = sample_subquery_lists(&mut sampled);
+    Ok(match unique_point_scan(table, &metas, &sampled) {
+        Some((index, _, _)) if from_subquery => {
+            format!(
+                "IndexScan: {} using {index} (keys from a subquery)",
+                table.name
+            )
+        },
+        Some((index, ranges, _)) if ranges.len() > 1 => {
+            format!(
+                "IndexScan: {} using {index} ({} keys)",
+                table.name,
+                ranges.len()
+            )
+        },
+        Some((index, _, _)) => format!("IndexScan: {} using {index}", table.name),
+        None => full,
+    })
+}
+
+/// Put a list of two sample values in place of each uncorrelated `col IN (SELECT ...)` of the
+/// top-level `AND` chain of `filter`, as it becomes a list of values before the rows are found.
+/// Whether any was replaced.
+fn sample_subquery_lists(filter: &mut TypedExpr) -> bool {
+    use crate::planner::TypedExprKind as K;
+    match &mut filter.kind {
+        K::Binary {
+            left,
+            op: ast::BinaryOp::And,
+            right,
+        } => {
+            let left = sample_subquery_lists(left);
+            sample_subquery_lists(right) || left
+        },
+        K::InSubquery {
+            expr,
+            plan,
+            negated: false,
+        } if !super::ops::plan_has_outer_column(plan) => {
+            let ty = expr.ty;
+            let Some(first) = super::ops::sample_value(ty) else {
+                return false;
+            };
+            let second = match &first {
+                ast::Value::Int(_) => ast::Value::Int(1),
+                ast::Value::Text(_) => ast::Value::Text("a".to_owned()),
+                other => other.clone(),
+            };
+            let list = [first, second]
+                .into_iter()
+                .map(|v| TypedExpr {
+                    kind: K::Literal(v),
+                    ty,
                 })
-            })
-            .collect();
-        found = unique_point_scan(table, &metas, filter);
-    }
-    match found {
-        Some((index, lo, hi, key_columns)) => Ok(Some(index_scan_table(
-            table,
-            &index,
-            &lo,
-            &hi,
-            key_columns,
-            engine,
-            txn,
-        )?)),
-        None => Ok(None),
+                .collect();
+            let probe = std::mem::replace(
+                expr,
+                Box::new(TypedExpr {
+                    kind: K::Literal(ast::Value::Null),
+                    ty,
+                }),
+            );
+            filter.kind = K::InList {
+                expr: probe,
+                list,
+                negated: false,
+            };
+            true
+        },
+        _ => false,
     }
 }
 
-/// A unique point lookup: the index name, its key range, and how many key columns the range bounds.
-type PointRange = (
-    String,
+/// Unique point lookups: the index name, the key range of each, and how many key columns a range
+/// bounds.
+type PointRange = (String, Vec<KeyRange>, usize);
+
+/// The bounds of one index key range.
+type KeyRange = (
     std::ops::Bound<Vec<ast::Value>>,
     std::ops::Bound<Vec<ast::Value>>,
-    usize,
 );
 
-/// The index range of a unique point lookup `filter` maps onto among `metas`, if any.
+/// The index ranges of the unique point lookups `filter` maps onto among `metas`, if any: one
+/// whole-key equality, or a list of whole keys (`pk IN (...)`), each matching at most one row.
 fn unique_point_scan(
     table: &TableSchema,
     metas: &[crate::planner::IndexMeta],
@@ -6492,7 +6611,26 @@ fn unique_point_scan(
             key_columns,
             unique_point: true,
             ..
-        }) => Some((index, lo, hi, key_columns)),
+        }) => Some((index, vec![(lo, hi)], key_columns)),
+        Some(crate::planner::PhysicalOperator::IndexPoints {
+            index,
+            points,
+            key_columns,
+            unique: true,
+            ..
+        }) => Some((
+            index,
+            points
+                .into_iter()
+                .map(|key| {
+                    (
+                        std::ops::Bound::Included(key.clone()),
+                        std::ops::Bound::Included(key),
+                    )
+                })
+                .collect(),
+            key_columns,
+        )),
         _ => None,
     }
 }
@@ -6636,10 +6774,19 @@ fn run_update_single(
     // below is re-applied unchanged, so the index path only narrows the candidate set to a superset.
     // `via_index` records that the whole-table image (`result_rows`) was NOT materialized, so the
     // uniqueness fallback rebuilds it on demand (see `enforce_unique_over_rows` call below).
+    // Resolve any *uncorrelated* subquery in the SET values / WHERE to a literal once, before the
+    // target rows are found and the per-row loop runs — e.g. `SET x = (SELECT max(v) FROM other)`, or
+    // `WHERE id IN (SELECT ...)`, whose list of keys can then find the rows through the key's index.
+    // A correlated subquery (one referencing the target row) is left in place for `per_row`, which
+    // runs it for each row.
+    let mut assignments = plan.assignments.clone();
+    let mut filter = plan.filter.clone();
+    let values = assignments.iter_mut().map(|a| &mut a.value);
+    resolve_uncorrelated(values.chain(filter.as_mut()), reads, engine, txn)?;
     let (mut rows, via_index) = match plan
         .from
         .is_none()
-        .then(|| try_point_get_rows(&plan.table, plan.filter.as_ref(), engine, txn))
+        .then(|| try_point_get_rows(&plan.table, filter.as_ref(), engine, txn))
         .transpose()?
         .flatten()
     {
@@ -6721,13 +6868,6 @@ fn run_update_single(
         Some(reads) => reads.parent.source.clone(),
         None => join_source(plan.from_plan.as_deref(), plan.from.as_ref(), engine, txn)?,
     };
-    // Resolve any *uncorrelated* subquery in the SET values / WHERE to a literal once, before the
-    // per-row loop (for UPDATE) — e.g. `SET x = (SELECT max(v) FROM other)`. A correlated subquery
-    // (one referencing the target row) is left in place for `per_row`, which runs it for each row.
-    let mut assignments = plan.assignments.clone();
-    let mut filter = plan.filter.clone();
-    let values = assignments.iter_mut().map(|a| &mut a.value);
-    resolve_uncorrelated(values.chain(filter.as_mut()), reads, engine, txn)?;
     let per_row = PerRow {
         enabled: reads.is_none(),
         engine,
@@ -7386,10 +7526,16 @@ fn run_delete_single(
     // (`DELETE FROM t WHERE pk = const`) — `O(log n)` instead of a full-table `scan_table`. Only for
     // a plain `DELETE` (a `USING` join needs the whole target relation); the per-row `WHERE` below is
     // re-applied unchanged, so the index path only narrows the candidate set to a correct superset.
+    // Resolve any uncorrelated subquery in the WHERE to a literal once, before the target rows are
+    // found — e.g. `DELETE FROM t WHERE id IN (SELECT id FROM stale)`, whose list of keys can then
+    // find them through the key's index. A correlated subquery is left in place for `per_row`, which
+    // runs it for each row.
+    let mut filter = plan.filter.clone();
+    resolve_uncorrelated(filter.as_mut(), reads, engine, txn)?;
     let mut rows = match plan
         .using
         .is_none()
-        .then(|| try_point_get_rows(&plan.table, plan.filter.as_ref(), engine, txn))
+        .then(|| try_point_get_rows(&plan.table, filter.as_ref(), engine, txn))
         .transpose()?
         .flatten()
     {
@@ -7402,11 +7548,6 @@ fn run_delete_single(
         Some(reads) => reads.parent.source.clone(),
         None => join_source(plan.using_plan.as_deref(), plan.using.as_ref(), engine, txn)?,
     };
-    // Resolve any uncorrelated subquery in the WHERE to a literal once, before the per-row loop —
-    // e.g. `DELETE FROM t WHERE id IN (SELECT id FROM stale)`. A correlated subquery is left in
-    // place for `per_row`, which runs it for each row.
-    let mut filter = plan.filter.clone();
-    resolve_uncorrelated(filter.as_mut(), reads, engine, txn)?;
     let per_row = PerRow {
         enabled: reads.is_none(),
         engine,
