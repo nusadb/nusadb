@@ -328,8 +328,59 @@ async fn connection_parameters_are_accepted_and_shown() {
         q(&mut c, "SET extra_float_digits = -16").await,
         ["E:22023", "Z:I"]
     );
-    // The interval output style is not a parameter here: intervals have one text form.
-    assert_eq!(q(&mut c, "SHOW IntervalStyle").await, ["E:42704", "Z:I"]);
+    // Parameters whose behaviour is fixed: shown, set to their one value in any spelling, and
+    // refused for another value the reference knows (0A000) or a word that is no value (22023).
+    for (sql, reply) in [
+        ("SHOW IntervalStyle", "D:nusadb"),
+        ("SHOW max_identifier_length", "D:63"),
+        ("SHOW bytea_output", "D:hex"),
+        ("SHOW DateStyle", "D:ISO, MDY"),
+        ("SHOW client_encoding", "D:UTF8"),
+        ("SHOW standard_conforming_strings", "D:on"),
+    ] {
+        assert_eq!(q(&mut c, sql).await, ["T", reply, "C:SHOW", "Z:I"], "{sql}");
+    }
+    for (sql, code) in [
+        ("SET IntervalStyle = 'NUSADB'", "C:SET"),
+        ("SET IntervalStyle = sql_standard", "E:0A000"),
+        ("SET IntervalStyle = iso_8601", "E:0A000"),
+        ("SET IntervalStyle = 'nope'", "E:22023"),
+        ("SET bytea_output = escape", "E:0A000"),
+        ("SET max_identifier_length = 100", "E:55P02"),
+        ("SET DateStyle = 'iso'", "C:SET"),
+        ("SET DateStyle = 'German'", "E:0A000"),
+        ("SET DateStyle = 'ISO, DMY'", "E:0A000"),
+        ("SET DateStyle = 'nope'", "E:22023"),
+        ("SET client_encoding = 'utf-8'", "C:SET"),
+        ("SET client_encoding = 'LATIN1'", "E:0A000"),
+        ("SET client_encoding = 'nope'", "E:22023"),
+        ("SET standard_conforming_strings = off", "E:0A000"),
+        ("SET standard_conforming_strings = 'maybe'", "E:22023"),
+    ] {
+        assert_eq!(q(&mut c, sql).await, [code, "Z:I"], "{sql}");
+    }
+    assert_eq!(
+        q(&mut c, "SHOW DateStyle").await,
+        ["T", "D:ISO, MDY", "C:SHOW", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SHOW client_encoding").await,
+        ["T", "D:UTF8", "C:SHOW", "Z:I"]
+    );
+    // nusadb_settings lists every built-in parameter, to any role.
+    assert_eq!(
+        q(
+            &mut c,
+            "SELECT setting FROM nusadb_settings WHERE name IN ('IntervalStyle', \
+             'max_identifier_length') ORDER BY name"
+        )
+        .await,
+        ["T", "D:nusadb", "D:63", "C:SELECT 2", "Z:I"]
+    );
+    assert_eq!(
+        q(&mut c, "SHOW no_such_parameter").await,
+        ["E:42704", "Z:I"]
+    );
 }
 
 #[tokio::test]

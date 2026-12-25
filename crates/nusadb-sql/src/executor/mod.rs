@@ -1004,6 +1004,24 @@ fn show_all_rows<'a>(
     }
 }
 
+/// The rows of `nusadb_settings`: what `SHOW ALL` lists, as the running statement's session reads
+/// each parameter.
+fn settings_rows() -> Vec<Row> {
+    let set = session_ctx::set_parameter_names();
+    match show_all_rows(
+        |name| {
+            session_ctx::current_setting_value(name, true)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        },
+        set.iter(),
+    ) {
+        ExecutionResult::Rows { rows, .. } => rows,
+        _ => Vec::new(),
+    }
+}
+
 /// Render `SHOW ALL` against an explicit per-connection `SET` store, as
 /// [`show_session_variable`] renders one parameter.
 #[must_use]

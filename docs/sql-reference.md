@@ -3610,7 +3610,8 @@ table_name, view_definition)` has one row per materialized view, with its query.
 schema no role was made owner of, and for `public` unless the database was created with another
 owner of it, see [Access control](#access-control)). The privilege views, `view_table_usage`,
 `view_column_usage`, `applicable_roles` and `enabled_roles` follow the rules given with each below.
-The `nusadb_*` catalogs are read by superusers only.
+The `nusadb_*` catalogs are read by superusers only, except `nusadb_sessions` (see below) and
+`nusadb_settings`, which any role reads (see [Session settings](#session-settings)).
 
 `information_schema.column_privileges (grantor, grantee, table_catalog, table_schema, table_name,
 column_name, privilege_type, is_grantable)` lists each privilege on a column: one granted on the
@@ -4801,16 +4802,20 @@ RESET ALL;
 | `transaction_read_only` | the open transaction's access mode; `SET` inside a transaction is `SET TRANSACTION READ ONLY` / `READ WRITE`, it does nothing outside one and cannot be `RESET` |
 | `timezone` (also `SET TIME ZONE`) | the session time zone: `UTC`, `GMT`, or a fixed offset; see [Dates, times and intervals](#dates-times-and-intervals) |
 | `client_min_messages` | client message threshold (`debug5`..`error`); the engine sends no sub-error messages, so any level is honoured |
-| `client_encoding`, `datestyle`, `standard_conforming_strings` | accepted and echoed back; the engine is UTF-8, ISO dates |
+| `client_encoding` | always `UTF8`: any spelling of UTF-8 (`utf8`, `UTF-8`, `unicode`) is accepted and shown as `UTF8`; another encoding is refused with `0A000`, a name that is no encoding with `22023` |
+| `DateStyle` | always `ISO, MDY`: a list of `ISO` and `MDY` (or `US`) is accepted and shown as `ISO, MDY`; another style or field order (`German`, `SQL`, `DMY`, ...) is refused with `0A000`, any other word with `22023` |
+| `standard_conforming_strings` | always `on`: a backslash in an ordinary string literal is kept as written; `off` is refused with `0A000` |
+| `IntervalStyle` | always `nusadb`: an interval is written as years, months and days in words followed by a clock time, as in `1 year 2 mons 3 days 04:05:06`; `sql_standard` and `iso_8601` are refused with `0A000`, another word with `22023` |
+| `bytea_output` | always `hex` (`\x0aff`); `escape` is refused with `0A000` |
 | `application_name` | the name a client gives itself; stored and shown, the engine does not read it (empty until set) |
 | `idle_in_transaction_session_timeout` | ends a session that waits inside a transaction block longer than this (`25P03`), rolling the block back; same units as `statement_timeout`, `0` (the default) for no limit |
 | `lock_timeout` | accepted and shown, with no effect: a lock is never waited for, a conflicting write fails at once (`40001`); same units as `statement_timeout` |
 | `extra_float_digits` | `1` to `3` (default `1`), all giving the shortest text that reads back as the same double precision value, which is how such a value is always written; a lower value is refused (`0A000`) and one outside `-15` to `3` is `22023` |
-| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`), and it is the same for every 0.1.0 pre-release, so `version()` is the way to tell them apart |
+| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes`, `max_identifier_length` | read-only (`55P02` on `SET`); `server_version_num` is the version as one number (`0.1.0` is `100`), and it is the same for every 0.1.0 pre-release, so `version()` is the way to tell them apart; `integer_datetimes` is `on`; `max_identifier_length` is `63`, the longest name in bytes the engine makes up for an object such as an index, while a name a statement gives may be longer and is kept whole |
 | `<class>.<name>` | application-defined; any dotted name |
 
-An interval has one text form (`INTERVAL '1 day 2 hours'` reads back as `1 day 02:00:00`), and no
-parameter chooses another: `SET IntervalStyle` and `SHOW IntervalStyle` are `42704`.
+An interval has one text form (`INTERVAL '1 day 2 hours'` reads back as `1 day 02:00:00`), which
+`SHOW IntervalStyle` reports as `nusadb`.
 
 `search_path` is `"$user", public` until a session sets it. `"$user"` names the schema named after
 the current role (`CURRENT_USER`, which `SET ROLE` changes) when such a schema exists, and is
@@ -4826,7 +4831,9 @@ They are not parameters: `SET` and `set_config` refuse such a name (`55P02`), an
 
 `SHOW ALL` lists every parameter in the table above with its current value and a description,
 as `name`, `setting` and `description`, followed in name order by the application parameters the
-session has set. `SHOW TRANSACTION ISOLATION LEVEL` is `SHOW transaction_isolation`, and
+session has set. The catalog `nusadb_settings (name, setting, description)` holds the same rows and
+can be queried like a table by any role (`SELECT setting FROM nusadb_settings WHERE name =
+'DateStyle'`). `SHOW TRANSACTION ISOLATION LEVEL` is `SHOW transaction_isolation`, and
 `SHOW TIME ZONE` is `SHOW timezone`. `hnsw_ef_search` reads `64` until set: the least candidate
 list a vector index search keeps, which a query widens to its `LIMIT`.
 

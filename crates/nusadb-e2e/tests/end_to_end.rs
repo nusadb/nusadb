@@ -5195,28 +5195,35 @@ fn show_reports_builtin_defaults_for_well_known_gucs() {
         vec![vec![Value::Text("UTF8".to_owned())]],
     );
 
-    // An explicit SET still overrides the built-in default — for both SHOW and current_setting.
+    // An explicit SET still overrides the built-in default, for both SHOW and current_setting.
     session
-        .execute(build_plan(&engine, "SET client_encoding = 'LATIN1'"))
+        .execute(build_plan(&engine, "SET client_min_messages = 'warning'"))
         .unwrap();
+    for sql in [
+        "SHOW client_min_messages",
+        "SELECT current_setting('client_min_messages')",
+    ] {
+        assert_eq!(
+            rows(session.execute(build_plan(&engine, sql)).unwrap()),
+            vec![vec![Value::Text("warning".to_owned())]],
+        );
+    }
+    // A parameter whose behaviour is fixed takes its one value in any spelling, and refuses another.
+    session
+        .execute(build_plan(&engine, "SET client_encoding = 'utf-8'"))
+        .unwrap();
+    assert!(
+        session
+            .execute(build_plan(&engine, "SET client_encoding = 'LATIN1'"))
+            .is_err()
+    );
     assert_eq!(
         rows(
             session
                 .execute(build_plan(&engine, "SHOW client_encoding"))
                 .unwrap()
         ),
-        vec![vec![Value::Text("LATIN1".to_owned())]],
-    );
-    assert_eq!(
-        rows(
-            session
-                .execute(build_plan(
-                    &engine,
-                    "SELECT current_setting('client_encoding')"
-                ))
-                .unwrap()
-        ),
-        vec![vec![Value::Text("LATIN1".to_owned())]],
+        vec![vec![Value::Text("UTF8".to_owned())]],
     );
 
     // An unknown parameter is refused, as SET and RESET refuse it; so is an application's own

@@ -92,6 +92,9 @@ pub enum InfoSchemaView {
     NusadbPolicies,
     /// `information_schema.nusadb_matviews`: one row per materialized view, with its query.
     NusadbMatviews,
+    /// `nusadb_settings`: every configuration parameter with the value the session reads, which
+    /// every role may read.
+    Settings,
     /// A `nusadb_*` system catalog, read through its typed view (superusers only).
     System(SystemCatalog),
 }
@@ -372,6 +375,7 @@ impl InfoSchemaView {
             Self::Triggers => "triggers",
             Self::NusadbPolicies => "nusadb_policies",
             Self::NusadbMatviews => "nusadb_matviews",
+            Self::Settings => "nusadb_settings",
             Self::System(catalog) => catalog.name(),
         }
     }
@@ -381,6 +385,7 @@ impl InfoSchemaView {
     pub fn full_name(self) -> String {
         match self {
             Self::System(catalog) => catalog.name().to_owned(),
+            Self::Settings => self.view_name().to_owned(),
             _ => format!("information_schema.{}", self.view_name()),
         }
     }
@@ -459,6 +464,7 @@ impl InfoSchemaView {
                 text("schema_owner"),
             ],
             // A materialized view is listed with the same columns as a plain view.
+            Self::Settings => vec![text("name"), text("setting"), text("description")],
             Self::Views | Self::NusadbMatviews => vec![
                 text("table_catalog"),
                 text("table_schema"),
@@ -741,6 +747,7 @@ impl InfoSchemaView {
             "information_schema.triggers" => Some(Self::Triggers),
             "information_schema.nusadb_policies" => Some(Self::NusadbPolicies),
             "information_schema.nusadb_matviews" => Some(Self::NusadbMatviews),
+            "nusadb_settings" => Some(Self::Settings),
             _ => SystemCatalog::from_name(name).map(Self::System),
         }
     }

@@ -732,7 +732,8 @@ stops while the session stays connected: a statement that ran on its own ends wi
 transaction, while one stopped inside a transaction block fails the block, and the transaction
 stays open until the client rolls it back. A session listed `idle in transaction` has no statement
 to stop: its transaction ends when its client commits, rolls back or closes the connection (which
-rolls it back), and `--idle-timeout` closes any connection that waits on its client longer than
+rolls it back), when `SELECT nusadb_terminate_session(pid)` ends the session (its client gets
+`57P01` and the transaction rolls back, whether it was running or waiting), and `--idle-timeout` closes any connection that waits on its client longer than
 that, inside a transaction block too, while a session's own
 `SET idle_in_transaction_session_timeout` ends it with `25P03` (rolling the block back) once it
 waits inside a block longer than that. The pause is capped at 60 seconds. A prepared transaction (two-phase commit, see
@@ -1643,6 +1644,22 @@ earlier release made is listed as `TRIGGER` when a trigger runs it or its body r
 name; rows an earlier release wrote are shown that way without being rewritten, and the release
 before this one reads the new rows (it records a view outside `public` again as the database
 opens).
+
+**Privileges, policies, sessions and settings from 0.1.0-beta.28.**
+`information_schema.table_privileges` and `column_privileges` now list the privileges an owner
+holds on its tables and views without a grant (grantor and grantee the owner, `is_grantable`
+`YES`), to the owner, a role that inherits its privileges and a superuser; a tool that read an
+empty list for an owner as "no privileges" sees them now. `CREATE POLICY` and `ALTER POLICY ... TO`
+refuse a role that does not exist with `42704`, as `GRANT` does; earlier releases stored the name,
+and such a policy keeps opening and working as before (the name matches no session), so nothing
+needs doing before the upgrade, though `ALTER POLICY ... TO` with existing roles tidies it. A script
+that ran `CREATE POLICY ... TO current_user` is refused now: earlier releases stored the word, which
+matched no role. `SET client_encoding`, `SET DateStyle` and `SET standard_conforming_strings` to a
+value the engine does not carry out (`LATIN1`, `German`, `off`) are now refused with `0A000` where
+earlier releases stored and echoed the value while behaving as before; the values the engine does
+use (`UTF8`, `ISO, MDY`, `on`) are accepted in any spelling. `SHOW IntervalStyle`, `bytea_output`
+and `max_identifier_length` answer instead of `42704`. `nusadb_terminate_session(pid)` is new. No
+data format changes.
 
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into

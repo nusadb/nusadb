@@ -336,6 +336,22 @@ pub(super) fn current_temp_schema() -> Option<String> {
     })
 }
 
+/// The names of the parameters the running statement's session has set, folded to lower case.
+pub(super) fn set_parameter_names() -> Vec<String> {
+    SESSION_CONTEXT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ctx| {
+                ctx.settings
+                    .keys()
+                    .filter(|name| !crate::is_reserved_setting(name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// The value of session setting `name`, or `None` if it is unset (or nothing has been pinned on
 /// this thread). An explicit `SET` wins; otherwise a well-known read-only GUC falls back to its
 /// honest built-in default (kept consistent with `SHOW name`). `current_setting(name)` maps `None`
@@ -559,8 +575,157 @@ pub fn canonical_setting_value(name: &str, value: &str) -> Result<String, Error>
             }
             digits.to_string()
         },
+        "intervalstyle" => fixed_setting_value(
+            name,
+            value,
+            "nusadb",
+            &["sql_standard", "iso_8601"],
+            "an interval is always written as days and a clock time, as in 1 day 02:00:00",
+        )?,
+        "bytea_output" => fixed_setting_value(
+            name,
+            value,
+            "hex",
+            &["escape"],
+            "a bytea value is always written in hex, as in \\x0aff",
+        )?,
+        "standard_conforming_strings" => {
+            if canonicalize_bool_setting(name, value)? == "off" {
+                return Err(Error::Unsupported(
+                    "standard_conforming_strings off: a backslash in an ordinary string literal \
+                     is always kept as written; on is the only value"
+                        .to_owned(),
+                ));
+            }
+            "on".to_owned()
+        },
+        "client_encoding" => client_encoding_value(value)?,
+        "datestyle" => date_style_value(value)?,
         _ => value.to_owned(),
     })
+}
+
+/// The value to store for a parameter whose behaviour is fixed at `fixed`: that value, in any
+/// case. One of the parameter's `other` values, which this engine does not carry out, is `0A000`
+/// saying `why`; anything else is `22023`.
+fn fixed_setting_value(
+    name: &str,
+    value: &str,
+    fixed: &str,
+    other: &[&str],
+    why: &str,
+) -> Result<String, Error> {
+    let folded = value.trim().to_ascii_lowercase();
+    if folded == fixed {
+        return Ok(fixed.to_owned());
+    }
+    if other.contains(&folded.as_str()) {
+        return Err(Error::Unsupported(format!(
+            "{name} {folded}: {why}; {fixed} is the only value"
+        )));
+    }
+    Err(Error::Coded {
+        message: format!(
+            "invalid value for parameter \"{name}\": {value:?} ({fixed} is the only value: {why})"
+        ),
+        sqlstate: "22023", // invalid_parameter_value
+    })
+}
+
+/// The encodings the reference names that this engine does not carry out: a client is sent and
+/// must send UTF-8.
+const OTHER_ENCODINGS: &[&str] = &[
+    "sql_ascii",
+    "latin1",
+    "latin2",
+    "latin3",
+    "latin4",
+    "latin5",
+    "latin6",
+    "latin7",
+    "latin8",
+    "latin9",
+    "latin10",
+    "iso_8859_5",
+    "iso_8859_6",
+    "iso_8859_7",
+    "iso_8859_8",
+    "win866",
+    "win874",
+    "win1250",
+    "win1251",
+    "win1252",
+    "win1253",
+    "win1254",
+    "win1255",
+    "win1256",
+    "win1257",
+    "win1258",
+    "koi8r",
+    "koi8u",
+    "euc_jp",
+    "euc_cn",
+    "euc_kr",
+    "euc_tw",
+    "euc_jis_2004",
+    "sjis",
+    "shift_jis_2004",
+    "big5",
+    "gbk",
+    "gb18030",
+    "uhc",
+    "johab",
+    "mule_internal",
+];
+
+/// The value to store for `client_encoding`: `UTF8` for any spelling of UTF-8. Another encoding
+/// is `0A000`, as the engine sends and reads UTF-8 only; a name that is no encoding is `22023`.
+fn client_encoding_value(value: &str) -> Result<String, Error> {
+    let folded = value.trim().to_ascii_lowercase().replace('-', "");
+    if matches!(folded.as_str(), "utf8" | "unicode") {
+        return Ok("UTF8".to_owned());
+    }
+    let why = "a client is always sent and must send UTF-8; UTF8 is the only value";
+    if OTHER_ENCODINGS.contains(&folded.as_str()) {
+        return Err(Error::Unsupported(format!(
+            "client_encoding {}: {why}",
+            value.trim()
+        )));
+    }
+    Err(Error::Coded {
+        message: format!("invalid value for parameter \"client_encoding\": {value:?} ({why})"),
+        sqlstate: "22023", // invalid_parameter_value
+    })
+}
+
+/// The value to store for `DateStyle`: `ISO, MDY` for any list of `ISO` and `MDY` (or its other
+/// names `US` and `NonEuropean`). Another output style or field order is `0A000`, as a date is
+/// always written as ISO and read month first; a word that is neither is `22023`.
+fn date_style_value(value: &str) -> Result<String, Error> {
+    let why = "a date is always written in ISO form and an ambiguous one read month first; \
+               ISO, MDY is the only value";
+    let mut other = None;
+    for part in value.split(',') {
+        let folded = part.trim().to_ascii_lowercase();
+        match folded.as_str() {
+            "iso" | "mdy" | "us" | "noneuropean" => {},
+            "sql" | "german" | "dmy" | "ymd" | "euro" | "european" => {
+                other.get_or_insert_with(|| part.trim().to_owned());
+            },
+            _ => {
+                return Err(Error::Coded {
+                    message: format!(
+                        "invalid value for parameter \"datestyle\": {value:?} ({why})"
+                    ),
+                    sqlstate: "22023", // invalid_parameter_value
+                });
+            },
+        }
+    }
+    other.map_or_else(
+        || Ok("ISO, MDY".to_owned()),
+        |word| Err(Error::Unsupported(format!("DateStyle {word}: {why}"))),
+    )
 }
 
 /// The server version as one number: major times 10000, plus minor times 100, plus patch, so
@@ -582,6 +747,7 @@ pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
         "application_name",
         "The name the application gives itself; stored and shown, not read by the engine.",
     ),
+    ("bytea_output", "How a bytea value is written; always hex."),
     (
         "client_encoding",
         "The client's character set; always UTF8.",
@@ -618,12 +784,21 @@ pub(super) const BUILT_IN_PARAMETERS: &[(&str, &str)] = &[
         "Whether date and time values are kept as integers.",
     ),
     (
+        "IntervalStyle",
+        "How an interval value is written; always nusadb: days and a clock time, as in 1 day 02:00:00.",
+    ),
+    (
         "lock_timeout",
         "Accepted for compatibility: a lock is never waited for, a conflicting write fails at once.",
     ),
     (
         "max_autocommit_retries",
         "How many times a statement outside a transaction is run again after a write conflict.",
+    ),
+    (
+        "max_identifier_length",
+        "The longest name the engine makes up for an object, in bytes; a name a statement gives \
+         may be longer and is kept whole.",
     ),
     (
         "search_path",
@@ -682,6 +857,9 @@ pub(super) fn builtin_guc_static_default(name: &str) -> Option<&'static str> {
         // Locks never wait (a conflicting write fails at once), so no lock wait is ever bounded.
         "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
         "extra_float_digits" => "1",
+        "intervalstyle" => "nusadb",
+        "bytea_output" => "hex",
+        "max_identifier_length" => "63",
         _ => return None,
     })
 }
@@ -749,7 +927,11 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
     let folded = name.to_ascii_lowercase();
     if matches!(
         folded.as_str(),
-        "server_version" | "server_version_num" | "server_encoding" | "integer_datetimes"
+        "server_version"
+            | "server_version_num"
+            | "server_encoding"
+            | "integer_datetimes"
+            | "max_identifier_length"
     ) {
         return Err(Error::Coded {
             message: format!("parameter \"{name}\" cannot be changed"),
@@ -779,6 +961,8 @@ pub fn check_settable_parameter(name: &str) -> Result<(), Error> {
                 | "lock_timeout"
                 | "idle_in_transaction_session_timeout"
                 | "extra_float_digits"
+                | "intervalstyle"
+                | "bytea_output"
         );
     if recognized {
         return Ok(());
