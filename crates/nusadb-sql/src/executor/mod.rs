@@ -6182,6 +6182,7 @@ pub fn purge_schema_catalogs(
             engine.delete(txn, cat.id, tid)?;
         }
     }
+    forget_rls_force_in_schema(engine, txn, schema)?;
     // The timing of the constraints of the tables it held.
     deferred::prune_missing_tables(engine, txn)?;
     // The schema's own comment, and those on the tables it held.
@@ -6405,6 +6406,145 @@ pub fn rls_table_enabled(
         }
     }
     Ok(false)
+}
+
+/// Engine-scoped catalog of the tables whose owner is subject to their row-level security policies
+/// (`ALTER TABLE ... FORCE ROW LEVEL SECURITY`). Two text columns `(schema, table)`, created
+/// lazily; a row's presence means forced. Kept apart from the enabled markers in [`RLS_CATALOG`]
+/// so the shape of those is unchanged.
+const RLS_FORCE_CATALOG: &str = "nusadb_rls_force";
+
+/// `(schema, table)` text schema of the force catalog.
+const RLS_FORCE_SCHEMA: [ColumnType; 2] = [ColumnType::Text; 2];
+
+/// The force rows of `schema.table` (every table of `schema` when `table` is `None`).
+fn rls_force_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: Option<&str>,
+) -> Result<Vec<Tid>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, RLS_FORCE_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(s), ast::Value::Text(t)] =
+            row::decode(&bytes, &RLS_FORCE_SCHEMA)?.as_slice()
+            && s == schema
+            && table.is_none_or(|table| table == t)
+        {
+            found.push(tid);
+        }
+    }
+    Ok(found)
+}
+
+/// Record whether `schema.table`'s owner is subject to its policies (`FORCE` / `NO FORCE ROW
+/// LEVEL SECURITY`). Idempotent. `NO FORCE` on a table never forced writes nothing.
+pub(super) fn set_table_rls_force(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    force: bool,
+) -> Result<(), Error> {
+    let rows = rls_force_rows(engine, txn, schema, Some(table))?;
+    if !rows.is_empty() {
+        let Some(cat) = engine.lookup_table_as_of(txn, RLS_FORCE_CATALOG)? else {
+            return Ok(());
+        };
+        for tid in rows {
+            engine.delete(txn, cat.id, tid)?;
+        }
+    }
+    if force {
+        let cat = match engine.lookup_table_as_of(txn, RLS_FORCE_CATALOG)? {
+            Some(cat) => cat.id,
+            None => create_catalog_table(
+                engine,
+                txn,
+                &TableDef {
+                    schema: nusadb_core::engine::PUBLIC_SCHEMA.to_owned(),
+                    name: RLS_FORCE_CATALOG.to_owned(),
+                    columns: ["schema", "table"]
+                        .into_iter()
+                        .map(|name| ColumnDef {
+                            name: name.to_owned(),
+                            ty: ColumnType::Text,
+                            nullable: false,
+                        })
+                        .collect(),
+                },
+            )?,
+        };
+        let bytes = row::encode(
+            &[
+                ast::Value::Text(schema.to_owned()),
+                ast::Value::Text(table.to_owned()),
+            ],
+            &RLS_FORCE_SCHEMA,
+        )?;
+        engine.insert(txn, cat, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Forget the force rows of every table of `schema`, which is being dropped.
+fn forget_rls_force_in_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+) -> Result<(), Error> {
+    let rows = rls_force_rows(engine, txn, schema, None)?;
+    if let Some(cat) = engine.lookup_table_as_of(txn, RLS_FORCE_CATALOG)? {
+        for tid in rows {
+            engine.delete(txn, cat.id, tid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `schema.table`'s owner is subject to its row-level security policies (`FORCE ROW LEVEL
+/// SECURITY`), read under `txn`'s snapshot.
+///
+/// # Errors
+/// Propagates storage/decode errors.
+pub fn rls_table_forced(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+) -> Result<bool, Error> {
+    Ok(!rls_force_rows(engine, txn, schema, Some(table))?.is_empty())
+}
+
+/// Whether row-level security filters a non-superuser session's statements on `schema.table`.
+///
+/// It does when it is enabled on the table and the session is not its owner (itself or through a
+/// role whose privileges it inherits), or the table is forced. `owns` answers the ownership
+/// question and is asked only when it decides.
+///
+/// This is what the analyzer's [`Catalog::rls_enabled`](crate::Catalog::rls_enabled) adapters
+/// answer.
+///
+/// # Errors
+/// Propagates storage/decode errors and those of `owns`.
+pub fn rls_filters_session(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    owns: impl FnOnce(&str) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    if !rls_table_enabled(engine, txn, schema, table)? {
+        return Ok(false);
+    }
+    if rls_table_forced(engine, txn, schema, table)? {
+        return Ok(true);
+    }
+    Ok(!owns(&format!("{schema}.{table}"))?)
 }
 
 /// Engine-scoped system catalog of row-level-security policies. Seven text columns:
@@ -7449,7 +7589,9 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
-        rls_table_enabled(self.engine, self.txn, schema, name)
+        rls_filters_session(self.engine, self.txn, schema, name, |object| {
+            self.owns_object(crate::ast::ObjectKind::Table, object)
+        })
     }
 
     fn lookup_policies(
@@ -7913,7 +8055,9 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {
-        rls_table_enabled(self.engine, self.txn, schema, name)
+        rls_filters_session(self.engine, self.txn, schema, name, |object| {
+            self.owns_object(crate::ast::ObjectKind::Table, object)
+        })
     }
 
     fn lookup_policies(&self, schema: &str, name: &str) -> Result<Vec<crate::PolicyDef>, Error> {

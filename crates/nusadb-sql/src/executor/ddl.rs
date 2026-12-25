@@ -2616,6 +2616,7 @@ fn drop_table_with(
             // re-create a policy of the same name ("policy already exists").
             super::delete_policies_for_table(engine, txn, &plan.schema, &plan.table)?;
             super::set_table_rls(engine, txn, &plan.schema, &plan.table, false)?;
+            super::set_table_rls_force(engine, txn, &plan.schema, &plan.table, false)?;
             // Triggers were not cascaded at all, so their rows outlived the table and a later
             // same-named one inherited them.
             super::trigger::delete_triggers_for_table(engine, txn, &plan.schema, &plan.table)?;
@@ -3892,6 +3893,14 @@ pub(super) fn run_alter_table(
             }
             return Ok(ExecutionResult::Altered);
         },
+        AlterTablePlan::SetRlsForce {
+            schema,
+            table,
+            force,
+        } => {
+            super::set_table_rls_force(engine, txn, &schema, &table, force)?;
+            return Ok(ExecutionResult::Altered);
+        },
         // Trigger toggle: a SQL-layer trigger-catalog change, not a row rewrite.
         AlterTablePlan::SetTriggerEnabled {
             schema,
@@ -4080,6 +4089,10 @@ pub(super) fn run_alter_table(
             if super::rls_table_enabled(engine, txn, &schema, &old)? {
                 super::set_table_rls(engine, txn, &schema, &old, false)?;
                 super::set_table_rls(engine, txn, &schema, &name, true)?;
+            }
+            if super::rls_table_forced(engine, txn, &schema, &old)? {
+                super::set_table_rls_force(engine, txn, &schema, &old, false)?;
+                super::set_table_rls_force(engine, txn, &schema, &name, true)?;
             }
             super::trigger::rename_triggers_for_table(engine, txn, &schema, &old, &name)?;
             // What its definitions call is recorded under its new name, as it was resolved.

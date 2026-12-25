@@ -140,21 +140,22 @@ async fn a_rename_is_refused_for_a_taken_name_a_missing_policy_or_table_and_a_no
     ] {
         refused(&mut db.root, sql, "42P01").await;
     }
-    // Like the other policy statements, a rename is a superuser's, also for the table's owner.
+    // Like the other policy statements, a rename is the table owner's or a superuser's.
     ok(&mut db.root, "GRANT CREATE ON SCHEMA public TO owner").await;
     ok(&mut db.owner, "CREATE TABLE mine (id INT)").await;
     ok(&mut db.root, "CREATE POLICY m ON mine USING (true)").await;
-    refused(&mut db.owner, "ALTER POLICY m ON mine RENAME TO n", DENIED).await;
+    ok(&mut db.owner, "ALTER POLICY m ON mine RENAME TO n").await;
+    refused(&mut db.alice, "ALTER POLICY n ON mine RENAME TO x", DENIED).await;
     refused(&mut db.alice, "ALTER POLICY p ON a.t RENAME TO x", DENIED).await;
     refused(
         &mut db.alice,
         "ALTER POLICY p ON nosuch RENAME TO x",
-        DENIED,
+        "42P01",
     )
     .await;
     assert_eq!(
         policies(&mut db.root).await,
-        "a.t.other,a.t.p,b.t.other,public.mine.m,public.t.q"
+        "a.t.other,a.t.p,b.t.other,public.mine.n,public.t.q"
     );
     // A read-only transaction refuses it.
     ok(&mut db.root, "BEGIN READ ONLY").await;

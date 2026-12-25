@@ -1242,11 +1242,13 @@ ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_customer_fk;
 
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+ALTER TABLE orders NO FORCE ROW LEVEL SECURITY;
 ```
 
-Enabling or disabling row-level security is reserved to a superuser, even for the table's owner:
-the toggle governs whose rows every role can see, so it is administered centrally rather than left
-to whoever happens to own the table. A non-superuser owner is refused with `42501`.
+Enabling, disabling and forcing row-level security belong to the table's owner, like the rest of
+`ALTER TABLE`: the owner, a member of the owning role, or a superuser; any other role is refused
+with `42501`. See [Access control](#access-control) for whom the policies apply to.
 
 A column added with inline constraints (`CHECK`, `REFERENCES`, `UNIQUE`) gets them
 as if each had been added with `ADD CONSTRAINT` right after the column: the existing rows, with the
@@ -3494,8 +3496,8 @@ permissive, roles, command, using_clause, check_clause)` has one row per row-lev
 policy: `permissive` is `PERMISSIVE` or `RESTRICTIVE`, `roles` the roles it applies to as a text
 array (`{public}` for every role), `command` `ALL`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and
 `using_clause` and `check_clause` its `USING` and `WITH CHECK` expressions, `NULL` when it has none.
-Only a superuser may create a policy; this view lets the roles that work with a table read the
-policies on it. `information_schema.nusadb_matviews (table_catalog, table_schema,
+Only the table's owner or a superuser may create a policy; this view lets the roles that work
+with a table read the policies on it. `information_schema.nusadb_matviews (table_catalog, table_schema,
 table_name, view_definition)` has one row per materialized view, with its query.
 
 `schemata.schema_owner` names each schema's owner (`nusadb-root` for `information_schema`, for a
@@ -3687,7 +3689,9 @@ A database an earlier release wrote
 has its definitions recorded as it opens. `nusadb_rls` holds one row for each table whose row-level security is
 enabled (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`), and none once it is disabled or the table is
 dropped; a row an earlier release wrote names no schema (`NULL`) and covers the tables of that name
-in every schema. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`
+in every schema. `nusadb_rls_force (schema, table)` holds one row for each table whose owner is
+subject to its policies (`ALTER TABLE ... FORCE ROW LEVEL SECURITY`), and none once it is
+`NO FORCE` again or the table is dropped. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`
 made: `member` is a member of `role`, and `admin` is true when it was granted `WITH ADMIN OPTION`,
 else false. The `nusadb_` prefix is reserved for any other role in the names of tables,
 views, sequences and indexes too, including the index of a primary key, unique or exclusion
@@ -4438,8 +4442,17 @@ RESET ROLE;
 `CREATE POLICY`, `ALTER POLICY` and `DROP POLICY` take the table as `ON [schema.]table`, resolved
 as a trigger's table is: a qualified name in that schema only, a bare one through the temporary
 schema and the `search_path`. A policy belongs to the one table it was made on, so tables of one
-name in two schemas each keep their own policies, under the same names if wanted. Only a superuser
-may create, alter, rename or drop a policy, the table's owner included (`42501`).
+name in two schemas each keep their own policies, under the same names if wanted. The table's owner
+(or a member of the owning role) and a superuser may create, alter, rename or drop a policy; any
+other role is refused with `42501`.
+
+The policies of a table with row-level security enabled apply to every role but these: a
+superuser, and the table's owner, which is itself or a role whose privileges it inherits through
+membership. After `ALTER TABLE ... FORCE ROW LEVEL SECURITY` they apply to the owner too, and
+`NO FORCE ROW LEVEL SECURITY` lifts that again; a superuser is never subject to them. `FORCE` can be
+set while row-level security is disabled and takes effect once it is enabled. `nusadb_rls_force`
+lists the forced tables. There is no `BYPASSRLS` role attribute (`CREATE ROLE ... BYPASSRLS` is
+refused with `0A000`).
 
 `ALTER POLICY p ON t RENAME TO q` gives the policy a new name and keeps everything else: its
 command, roles and expressions, what the names in them were bound to (below), and the functions

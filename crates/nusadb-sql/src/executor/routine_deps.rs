@@ -1520,6 +1520,7 @@ fn alter_touches(
         A::Noop { .. }
         | A::RenameMissingMaterializedView { .. }
         | A::SetRls { .. }
+        | A::SetRlsForce { .. }
         | A::SetTriggerEnabled { .. } => Vec::new(),
     }
 }

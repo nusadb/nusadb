@@ -238,7 +238,8 @@ impl Catalog for RlsCatalog<'_> {
         _kind: nusadb_sql::ast::ObjectKind,
         _object: &str,
     ) -> Result<bool, nusadb_sql::Error> {
-        Ok(true)
+        // The tables of these tests are made by the bootstrap superuser: no other role owns them.
+        Ok(self.superuser)
     }
 }
 
@@ -9473,10 +9474,10 @@ fn alter_policy_preserves_kind_end_to_end() {
 }
 
 #[test]
-fn rls_admin_requires_superuser_end_to_end() {
-    // Row-level-security administration (CREATE/ALTER/DROP POLICY and ENABLE/DISABLE RLS) is
-    // reserved to superusers. Otherwise a non-superuser — the very session RLS constrains — could
-    // lift its own restrictions (disable RLS, loosen a policy, or self-grant) and read everything.
+fn rls_admin_requires_ownership_end_to_end() {
+    // Row-level-security administration (CREATE/ALTER/DROP POLICY and ENABLE/DISABLE/FORCE RLS) is
+    // the table owner's or a superuser's. Otherwise a role the policies constrain could lift its
+    // own restrictions (disable RLS, loosen a policy, or self-grant) and read everything.
     let engine = BtreeEngine::new();
     run(&engine, "CREATE TABLE doc (id INT NOT NULL, owner TEXT)");
     run(&engine, "INSERT INTO doc VALUES (1, 'alice'), (2, 'bob')");
@@ -9497,13 +9498,16 @@ fn rls_admin_requires_superuser_end_to_end() {
         )
     };
 
-    // Every RLS-administration statement run by a non-superuser is permission-denied.
+    // Every RLS-administration statement run by a role that does not own the table is
+    // permission-denied.
     for sql in [
         "CREATE POLICY hack ON doc FOR SELECT TO alice USING (TRUE)",
         "ALTER POLICY own ON doc USING (TRUE)",
+        "ALTER POLICY own ON doc RENAME TO mine",
         "DROP POLICY own ON doc",
         "ALTER TABLE doc DISABLE ROW LEVEL SECURITY",
         "ALTER TABLE doc ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE doc NO FORCE ROW LEVEL SECURITY",
     ] {
         assert!(
             matches!(

@@ -1358,7 +1358,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         ast::Statement::SetRole(s) => dcl::analyze_set_role(s, catalog).map(LogicalPlan::SetRole),
         ast::Statement::CreatePolicy(cp) => analyze_create_policy(cp, catalog),
         ast::Statement::DropPolicy(dp) => {
-            require_rls_admin(catalog, "drop a row-level-security policy")?;
+            if let Some(table) = lookup_table_ref(dp.schema.as_deref(), &dp.table, catalog)? {
+                require_policy_admin(catalog, &table, "drop a row-level-security policy on")?;
+            }
             // Resolved rather than assumed. `CREATE POLICY` files the row under the namespace its
             // own lookup returns, and naming a constant here was correct only for as long as that
             // lookup could reach nothing but `public` — a coupling held by a comment, which is
@@ -1376,13 +1378,13 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // ALTER POLICY: merge the changed clauses onto the existing policy, then re-persist.
         ast::Statement::AlterPolicy(ap) => analyze_alter_policy(ap, catalog),
         ast::Statement::RenamePolicy(rp) => {
-            require_rls_admin(catalog, "rename a row-level-security policy")?;
             let table =
                 lookup_table_ref(rp.schema.as_deref(), &rp.table, catalog)?.ok_or_else(|| {
                     Error::TableNotFound {
                         name: qualified_display_opt(rp.schema.as_deref(), &rp.table),
                     }
                 })?;
+            require_policy_admin(catalog, &table, "rename a row-level-security policy on")?;
             // Whether the policy exists and the new name is free is checked by the executor
             // against the policy catalog, as for `DROP POLICY`.
             Ok(LogicalPlan::RenamePolicy(RenamePolicyPlan {
@@ -3813,17 +3815,17 @@ fn analyze_create_policy(
     cp: ast::CreatePolicy,
     catalog: &dyn Catalog,
 ) -> Result<LogicalPlan, Error> {
-    require_rls_admin(catalog, "create a row-level-security policy")?;
     // The list is stored joined by commas: a name holding one would read as two.
     for role in &cp.roles {
         crate::rbac::refuse_comma_in_role_name(role)?;
     }
-    let roles = policy_role_list(cp.roles);
     let table = lookup_table_ref(cp.schema.as_deref(), &cp.table, catalog)?.ok_or_else(|| {
         Error::TableNotFound {
             name: qualified_display_opt(cp.schema.as_deref(), &cp.table),
         }
     })?;
+    require_policy_admin(catalog, &table, "create a row-level-security policy on")?;
+    let roles = policy_role_list(cp.roles);
     let scope = single_table_scope(&table);
     // The names the predicates read are bound to what they resolve to now.
     let (analyzed, bindings) = recording_bindings(|| {
@@ -3878,7 +3880,6 @@ fn policy_role_list(roles: Vec<String>) -> Vec<String> {
 /// preserved (they cannot be altered). Any new `USING` / `WITH CHECK` must type-check as a boolean
 /// over the table's columns. Lowered to a row replacement so it reuses the `CreatePolicy` path.
 fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<LogicalPlan, Error> {
-    require_rls_admin(catalog, "alter a row-level-security policy")?;
     for role in ap.roles.iter().flatten() {
         crate::rbac::refuse_comma_in_role_name(role)?;
     }
@@ -3887,6 +3888,7 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
             name: qualified_display_opt(ap.schema.as_deref(), &ap.table),
         }
     })?;
+    require_policy_admin(catalog, &table, "alter a row-level-security policy on")?;
     let existing = catalog
         .lookup_policies(&table.schema, &table.name)?
         .into_iter()
@@ -3942,20 +3944,26 @@ fn analyze_alter_policy(ap: ast::AlterPolicy, catalog: &dyn Catalog) -> Result<L
     }))
 }
 
-/// Reserve a row-level-security administration statement to superusers.
+/// Reserve a policy statement on `table` to its owner (a member of the owning role) or a
+/// superuser, like the rest of the table's DDL.
 ///
-/// Creating/altering/dropping a policy and toggling a table's RLS are security administration: a
-/// non-superuser must not run them, or the very session RLS is meant to constrain could lift its own
-/// restrictions (e.g. `ALTER TABLE t DISABLE ROW LEVEL SECURITY`, or `ALTER POLICY ... USING (TRUE)`).
-/// Full role-based access control is deferred; this guards the security-critical RLS cases.
-pub(super) fn require_rls_admin(catalog: &dyn Catalog, action: &str) -> Result<(), Error> {
+/// A role the policies bind is never the owner of a table that is not forced (the owner reads
+/// past them), and only the owner can force it, so no role the policies hold can lift them.
+fn require_policy_admin(
+    catalog: &dyn Catalog,
+    table: &nusadb_core::TableSchema,
+    action: &str,
+) -> Result<(), Error> {
     if catalog.is_superuser() {
-        Ok(())
-    } else {
-        Err(Error::PermissionDenied(format!(
-            "only a superuser may {action}"
-        )))
+        return Ok(());
     }
+    let object = format!("{}.{}", table.schema, table.name);
+    if catalog.owns_object(ast::ObjectKind::Table, &object)? {
+        return Ok(());
+    }
+    Err(Error::PermissionDenied(format!(
+        "must be the owner of table `{object}` to {action} it"
+    )))
 }
 
 fn find_column<'a>(

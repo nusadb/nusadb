@@ -807,7 +807,7 @@ two little-endian exceptions to this section.
 Triggered when a simple `Query` is `COPY … FROM STDIN` or `COPY … TO STDOUT`. The stream is in
 the statement's format: text or CSV (`overall_format` `0`), or binary (`overall_format` `1`, §12.4)
 for `WITH (FORMAT binary)` or the keyword form `... STDIN BINARY`. (`COPY` over an RLS-enabled
-table by a non-superuser is refused with an `Error`: fail-closed, no policy bypass.)
+table by a role its policies apply to is refused with an `Error`: fail-closed, no policy bypass.)
 
 Inside a transaction block, `COPY` runs in the block's transaction like any other statement: it
 sees tables the block created, its rows are undone by the block's `ROLLBACK`, and a failed `COPY`

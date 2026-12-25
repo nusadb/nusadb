@@ -1101,22 +1101,23 @@ pub(super) fn analyze_alter_table(
     super::dcl::require_table_ownership(catalog, &table, "alter")?;
     let op = match at.action {
         // Row-level-security toggles are SQL-layer catalog changes, not column rewrites — they
-        // produce a `SetRls` plan rather than an `AlterColumnOp`. Reserved to superusers, so a
-        // non-superuser cannot lift its own RLS (e.g. `... DISABLE ROW LEVEL SECURITY`).
-        ast::AlterTableAction::EnableRowLevelSecurity => {
-            require_rls_admin(catalog, "enable row-level security on a table")?;
+        // produce a `SetRls` / `SetRlsForce` plan rather than an `AlterColumnOp`. Like the rest of
+        // ALTER TABLE they are the owner's (checked above): the policies never bind the owner of a
+        // table that is not forced, so the owner lifts nothing it was held to.
+        ast::AlterTableAction::EnableRowLevelSecurity
+        | ast::AlterTableAction::DisableRowLevelSecurity => {
             return Ok(AlterTablePlan::SetRls {
                 schema: table.schema,
                 table: table.name,
-                enabled: true,
+                enabled: matches!(at.action, ast::AlterTableAction::EnableRowLevelSecurity),
             });
         },
-        ast::AlterTableAction::DisableRowLevelSecurity => {
-            require_rls_admin(catalog, "disable row-level security on a table")?;
-            return Ok(AlterTablePlan::SetRls {
+        ast::AlterTableAction::ForceRowLevelSecurity
+        | ast::AlterTableAction::NoForceRowLevelSecurity => {
+            return Ok(AlterTablePlan::SetRlsForce {
                 schema: table.schema,
                 table: table.name,
-                enabled: false,
+                force: matches!(at.action, ast::AlterTableAction::ForceRowLevelSecurity),
             });
         },
         // Trigger toggles are SQL-layer trigger-catalog changes, not column rewrites. The named

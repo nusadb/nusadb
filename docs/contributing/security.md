@@ -76,9 +76,12 @@ Checks for changes here:
 
 ## Row-level security
 
-Policies are created, altered and dropped only by a superuser. `USING` decides which rows a role can
-see; `WITH CHECK` decides which rows it may write, and a write that fails it is `42501`. Permissive
-policies combine with OR and restrictive ones with AND. A superuser bypasses them.
+Policies are created, altered and dropped by the table's owner or a superuser. `USING` decides which
+rows a role can see; `WITH CHECK` decides which rows it may write, and a write that fails it is
+`42501`. Permissive policies combine with OR and restrictive ones with AND. A superuser bypasses
+them, and so does the table's owner unless the table is `FORCE ROW LEVEL SECURITY`. Every
+`Catalog::rls_enabled` adapter answers whether the policies apply to the session, owner and force
+included (`rls_filters_session`), so the analyzer asks one question everywhere.
 
 The important property for code is ordering. Policies decide on a row before anything the statement
 itself evaluates on it. A function in the statement's `WHERE`, a cast, arithmetic, the select list

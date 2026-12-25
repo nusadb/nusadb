@@ -1094,6 +1094,10 @@ pub enum AlterTableAction {
     EnableRowLevelSecurity,
     /// `DISABLE ROW LEVEL SECURITY` — turn off row-level security for the table.
     DisableRowLevelSecurity,
+    /// `FORCE ROW LEVEL SECURITY`: the table's owner is subject to its policies too.
+    ForceRowLevelSecurity,
+    /// `NO FORCE ROW LEVEL SECURITY`: the table's owner reads and writes past its policies again.
+    NoForceRowLevelSecurity,
     /// `ENABLE TRIGGER {name | ALL}` — re-enable a disabled trigger (`None` = every trigger on
     /// the table).
     EnableTrigger {

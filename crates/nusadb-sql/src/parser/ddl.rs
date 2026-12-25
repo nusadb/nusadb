@@ -1635,10 +1635,11 @@ pub(super) fn convert_alter_op(
             let change = convert_column_change(&column, op)?;
             Ok(ast::AlterTableAction::AlterColumn { column, change })
         },
-        // Row-level security toggles. `FORCE`/`NO FORCE ROW LEVEL SECURITY` are not modelled by
-        // sqlparser 0.51 and are a follow-up.
+        // Row-level security toggles, and whether the table's owner is subject to its policies.
         Op::EnableRowLevelSecurity => Ok(ast::AlterTableAction::EnableRowLevelSecurity),
         Op::DisableRowLevelSecurity => Ok(ast::AlterTableAction::DisableRowLevelSecurity),
+        Op::ForceRowLevelSecurity => Ok(ast::AlterTableAction::ForceRowLevelSecurity),
+        Op::NoForceRowLevelSecurity => Ok(ast::AlterTableAction::NoForceRowLevelSecurity),
         // Trigger toggles: `{ENABLE|DISABLE} TRIGGER {name|ALL}` — sqlparser parses `ALL` as a
         // plain identifier, so it is folded into the `None` (= every trigger) form here. `USER`
         // (all non-system triggers) is rejected: NusaDB has no system triggers to exclude, so

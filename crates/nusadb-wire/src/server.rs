@@ -8203,9 +8203,12 @@ impl Catalog for EngineCatalog<'_> {
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, nusadb_sql::Error> {
-        // Row-level security: read the table's RLS flag under `txn`'s snapshot. Consulted only
-        // for a non-superuser (`is_superuser` short-circuits first).
-        nusadb_sql::rls_table_enabled(self.engine, self.txn, schema, name)
+        // Row-level security: whether the table's policies filter this session, under `txn`'s
+        // snapshot: enabled, and the session is not the table's owner unless the table is forced.
+        // Consulted only for a non-superuser (`is_superuser` short-circuits first).
+        nusadb_sql::rls_filters_session(self.engine, self.txn, schema, name, |object| {
+            self.owns_object(nusadb_sql::ast::ObjectKind::Table, object)
+        })
     }
 
     fn lookup_policies(

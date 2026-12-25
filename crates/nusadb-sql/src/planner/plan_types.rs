@@ -2187,6 +2187,16 @@ pub enum AlterTablePlan {
         /// `true` to enable row-level security, `false` to disable it.
         enabled: bool,
     },
+    /// `FORCE`/`NO FORCE ROW LEVEL SECURITY`: whether the table's owner is subject to its
+    /// policies, kept in the SQL-layer catalog beside the enabled flag.
+    SetRlsForce {
+        /// The namespace the target table lives in.
+        schema: String,
+        /// The target table's name (already resolved to exist at analysis time).
+        table: String,
+        /// `true` for `FORCE`, `false` for `NO FORCE`.
+        force: bool,
+    },
     /// `{ENABLE|DISABLE} TRIGGER {name|ALL}` — flip a trigger's enabled flag in the SQL-layer
     /// trigger catalog. Not a storage-engine schema change.
     SetTriggerEnabled {
