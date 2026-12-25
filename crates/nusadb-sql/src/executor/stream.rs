@@ -656,6 +656,40 @@ pub(super) fn stream_op<'a>(
             // pushed-down selective filter on the left of a self-join: a thousand-row build
             // replaces a millions-row one, and the big side streams as the probe. Everything
             // outside the gates keeps today's build-right path.
+            // A few left rows joined to a large table on a key it indexes: the left input is read
+            // first and the right rows with its keys are looked up in the index, so the large
+            // table is not read in full. The hash table is then built on the left rows.
+            if let Some(keyed) = super::keyed_join::keyed_right(
+                left,
+                right,
+                keys,
+                *kind,
+                coalesce_pairs,
+                *left_width,
+                engine,
+                txn,
+            )? {
+                let left_rows = execute_op(left, engine, txn)?;
+                let right: Box<dyn RowSource + 'a> = match keyed.rows(&left_rows, engine, txn)? {
+                    Some(rows) => Box::new(Materialized(rows.into_iter())),
+                    None => stream_op(right, engine, txn)?,
+                };
+                let table = super::join::JoinIndex::build_left(&left_rows, keys, *left_width)?;
+                return Ok(counted(
+                    op,
+                    Box::new(HashJoinLeftBuildSource {
+                        right,
+                        left_rows,
+                        table,
+                        keys,
+                        residual: resolved,
+                        left_width: *left_width,
+                        pending: std::collections::VecDeque::new(),
+                        padded: vec![ast::Value::Null; *left_width],
+                        pulled: 0,
+                    }),
+                ));
+            }
             if let Some(left_rows) =
                 left_build_rows(left, right, *kind, coalesce_pairs, engine, txn)?
             {
@@ -1128,7 +1162,7 @@ fn left_build_rows(
 }
 
 /// The lone table an operator subtree scans, or `None` for zero or several.
-fn single_subtree_table(op: &PhysicalOperator) -> Option<&TableSchema> {
+pub(super) fn single_subtree_table(op: &PhysicalOperator) -> Option<&TableSchema> {
     let mut found = None;
     let mut count = 0usize;
     super::collect_scan_tables(op, &mut found, &mut count);

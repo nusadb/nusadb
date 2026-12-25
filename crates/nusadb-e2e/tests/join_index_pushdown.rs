@@ -174,14 +174,20 @@ fn an_outer_joins_null_extended_side_is_never_narrowed() {
 fn with_statistics_a_bound_that_keeps_most_rows_stays_a_full_scan_on_the_join_side() {
     let engine = fixture();
     // `b.k >= 0` keeps every row. Without statistics the heuristic takes the index; once the
-    // table is analyzed the cost gate sees a bound that keeps the whole table and leaves the
-    // sequential scan in place, since a random walk through the index would cost more.
+    // table is analyzed the cost gate sees a bound that keeps the whole table and does not read
+    // the index for it, since a random walk through the index would cost more. The one row of
+    // `a` then has its join key looked up in the index instead.
     let wide = "SELECT count(*) FROM t a JOIN t b ON a.k = b.k WHERE a.id = 57 AND b.k >= 0";
     let plan = text(&engine, &format!("EXPLAIN {wide}"));
     assert!(plan.contains("IndexScan: t using t_k"), "{plan}");
     run(&engine, "ANALYZE t");
     let plan = text(&engine, &format!("EXPLAIN {wide}"));
-    assert!(!plan.contains("IndexScan"), "{plan}");
+    let index_lines: Vec<&str> = plan.lines().filter(|l| l.contains("IndexScan")).collect();
+    assert_eq!(
+        index_lines,
+        vec!["        IndexScan: t using t_k (keys from the other side)"],
+        "{plan}"
+    );
     // Row 57 has k = 7 and meets every b row with k = 7.
     let with_k7 = i64::try_from(rows().iter().filter(|(_, k)| *k == 7).count()).unwrap();
     assert_eq!(ints(&engine, wide), vec![with_k7]);

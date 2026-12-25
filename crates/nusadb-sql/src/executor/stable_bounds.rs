@@ -29,6 +29,12 @@ pub(super) struct Narrowed {
 }
 
 impl Narrowed {
+    /// The index scan `scan` standing for a full scan that kept the table columns `keep` of each
+    /// row (empty for whole rows).
+    pub(super) const fn new(scan: PhysicalOperator, keep: Vec<usize>) -> Self {
+        Self { scan, keep }
+    }
+
     /// The rows of the index scan, cut down to the columns the replaced scan kept.
     ///
     /// # Errors
@@ -251,7 +257,7 @@ fn self_contained(expr: &TypedExpr) -> bool {
 }
 
 /// The committed indexes of `table` keyed on plain columns over every row, as planner metadata.
-fn column_index_metas(
+pub(super) fn column_index_metas(
     table: &TableSchema,
     engine: &dyn StorageEngine,
     txn: TxnId,

@@ -2678,7 +2678,39 @@ fn execute_op_inner(
             // With spill-to-disk enabled, an equi-join (any of Inner/Left/Right/Full — the only kinds
             // a HashJoin carries; Cross lowers to a nested loop) bounds its build side via a grace
             // hash join. The no-spill case keeps the materializing in-memory path.
-            let rows = if let Some(cfg) = super::spill::spill_config() {
+            // A few left rows joined to a large table on a key it indexes: the right rows with
+            // the left input's keys are looked up in the index (see `keyed_join`).
+            let keyed = super::keyed_join::keyed_right(
+                left,
+                right,
+                keys,
+                *kind,
+                coalesce_pairs,
+                *left_width,
+                engine,
+                txn,
+            )?;
+            // The left input is read once: with too many keys the right input is read in full.
+            let looked_up = match keyed {
+                Some(keyed) => {
+                    let left_rows = execute_op(left, engine, txn)?;
+                    let right_rows = match keyed.rows(&left_rows, engine, txn)? {
+                        Some(rows) => rows,
+                        None => execute_op(right, engine, txn)?,
+                    };
+                    Some((left_rows, right_rows))
+                },
+                None => None,
+            };
+            let rows = if let Some((left_rows, right_rows)) = looked_up {
+                super::join::run_hash_join_left_build(
+                    &left_rows,
+                    &right_rows,
+                    keys,
+                    residual.as_deref(),
+                    *left_width,
+                )?
+            } else if let Some(cfg) = super::spill::spill_config() {
                 grace_join(
                     left,
                     right,

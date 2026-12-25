@@ -212,6 +212,7 @@ mod info_access;
 mod info_columns;
 mod info_privileges;
 mod info_rules;
+mod keyed_join;
 mod stable_bounds;
 mod stream;
 mod system_catalogs;
@@ -4670,6 +4671,30 @@ fn target_rows_lines(
     lines
 }
 
+/// The EXPLAIN lines of the right input of a hash join whose rows are looked up in `index` by the
+/// left input's keys: the filter over the scan, if any, then the index lookup.
+fn keyed_right_lines(right: &PhysicalOperator, index: &str, depth: usize) -> Vec<String> {
+    let (scan, filtered) = match right {
+        PhysicalOperator::Filter { input, .. } => (input.as_ref(), true),
+        other => (other, false),
+    };
+    let PhysicalOperator::SeqScan { table, .. } = scan else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut depth = depth;
+    if filtered {
+        lines.push(format!("{}Filter", "  ".repeat(depth)));
+        depth += 1;
+    }
+    lines.push(format!(
+        "{}IndexScan: {} using {index} (keys from the other side)",
+        "  ".repeat(depth),
+        table.name
+    ));
+    lines
+}
+
 /// The EXPLAIN text lines of `op` and the operators under it, `depth` levels in.
 fn format_op(
     op: &PhysicalOperator,
@@ -4909,6 +4934,8 @@ fn format_op_step(
             right,
             keys,
             kind,
+            left_width,
+            coalesce_pairs,
             ..
         } => {
             let kind_label = match kind {
@@ -4923,7 +4950,23 @@ fn format_op_step(
                 keys.len()
             ));
             lines.extend(format_op(left, depth + 1, ctx, actuals, engine, txn));
-            lines.extend(format_op(right, depth + 1, ctx, actuals, engine, txn));
+            // The right rows looked up by the left input's keys, as the join will read them.
+            let keyed = keyed_join::keyed_right(
+                left,
+                right,
+                keys,
+                *kind,
+                coalesce_pairs,
+                *left_width,
+                engine,
+                txn,
+            )
+            .ok()
+            .flatten();
+            match keyed {
+                Some(keyed) => lines.extend(keyed_right_lines(right, &keyed.index, depth + 1)),
+                None => lines.extend(format_op(right, depth + 1, ctx, actuals, engine, txn)),
+            }
         },
         PhysicalOperator::LateralJoin {
             left, right, kind, ..

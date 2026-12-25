@@ -1521,6 +1521,13 @@ fixes every column a join condition or another equality makes equal to it, when 
 have the same type: in `SELECT ... FROM orders o JOIN customers c ON c.id = o.customer WHERE c.id =
 5`, `orders` is read through `orders_customer` for `o.customer = 5` before the join.
 
+An inner join on one key column of a large table that an index leads with, whose other input
+statistics estimate at no more than 256 rows, reads that other input first and then looks up its
+distinct keys in the index, one at a time, instead of reading the large table in full: `EXPLAIN`
+shows the large table as `IndexScan: big using big_pkey (keys from the other side)`. Both key
+columns must have the same type, and both tables must have been analyzed. When the other input
+turns out to hold more than 256 distinct keys, the large table is read in full after all.
+
 A query whose `WHERE` fixes the leading columns of a composite index to one constant each, and
 orders by the columns that follow them with a `LIMIT`, reads that part of the index in order and
 stops once the `LIMIT` is filled, in either direction: `WHERE tenant = 1 ORDER BY id DESC LIMIT 10`
