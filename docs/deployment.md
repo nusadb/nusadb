@@ -1163,10 +1163,18 @@ release that reads one list of index names per database from opening it.
 
 Formats 6 and 7 are formats 4 and 5 in a database that holds a table with a `json` column. Such a
 column may hold a value as the text it was given, in a form a release that reads only formats up to
-5 would misread, so that release refuses the database by its number instead. A database is raised to format 6 or 7 when a table with a `json` column is
-created in it or given one, and **the first time this release opens a database that already holds
-such a table, before anything is written to it**. A database without a `json` column keeps its
-format, and older releases keep opening it.
+5 would misread, so that release refuses the database by its number instead. A database is raised
+to format 6 or 7 when a table with a `json` column is created in it or given one, and **the first
+time this release opens a database that already holds such a table, before anything is written to
+it**. A database without a `json` column keeps its format, and older releases keep opening it.
+
+Nothing is rewritten in that upgrade. A `json` value written by an earlier release was stored
+parsed, and reads back as it did before (keys sorted, white space normalized); a value written from
+this release on reads back as the text it was given. `jsonb` columns do not change. To move a
+database raised to format 6 or 7 back to an earlier release, export its tables with this release
+(`COPY table TO STDOUT`) and load them into a fresh `--data-dir` started with the earlier release;
+the `json` values then take that release's parsed form. An earlier release started on the raised
+directory refuses it, naming the format, and changes nothing.
 
 **When the format changes.** A release that changes how anything on disk is written, in a way an
 older release cannot read, raises the format number, and its release notes say so. Patch releases

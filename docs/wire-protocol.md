@@ -753,7 +753,7 @@ A human-readable UTF-8 rendering:
 | `INTERVAL`  | canonical interval text                         |
 | `UUID`      | canonical `8-4-4-4-12` hex text                 |
 | `TEXT`      | the string verbatim                             |
-| `JSON`      | canonical JSON text                             |
+| `JSON`      | a `json` value's text as stored, a `jsonb` value's canonical text |
 | `ARRAY`     | canonical `{...}` braced array text             |
 | `VECTOR`    | canonical `[..]` text                           |
 
@@ -774,7 +774,7 @@ A compact fixed layout, big-endian throughout. `NULL` carries no bytes (only its
 | `INTERVAL`     | `months:i32` ‖ `days:i32` ‖ `micros:i64` (16 bytes, each big-endian)                                      |
 | `UUID`         | the 16 bytes verbatim                                                                                     |
 | `TEXT`         | UTF-8 bytes verbatim (text and binary coincide)                                                           |
-| `JSON`         | canonical JSON text, UTF-8                                                                                |
+| `JSON`         | a `json` value's text as stored, a `jsonb` value's canonical text, UTF-8                                  |
 | `ARRAY`        | canonical `{...}` array text, UTF-8                                                                       |
 | `VECTOR`       | canonical `[..]` text, UTF-8                                                                              |
 | `BYTES`        | the raw bytes                                                                                             |
@@ -789,7 +789,7 @@ A compact fixed layout, big-endian throughout. `NULL` carries no bytes (only its
 | `XML`          | canonical text, UTF-8                                                                                     |
 | enum           | the label text, UTF-8                                                                                     |
 
-`NUMERIC`, `JSON`, `ARRAY`, and `VECTOR` use their canonical text even in binary mode because they
+`NUMERIC`, `JSON`, `ARRAY`, and `VECTOR` use their text even in binary mode because they
 are arbitrary-precision / arbitrary-length: text is the lossless representation and avoids a
 precision- or shape-dependent layout. Because `RowDescription` + schema disambiguate the column
 type, the shared 8-byte layout of `TIME`/`TIMESTAMP`/`TIMESTAMPTZ` is unambiguous.

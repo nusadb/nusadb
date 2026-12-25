@@ -321,7 +321,15 @@ RESET timezone;
 
 ### JSON
 
-`JSON` and `JSONB` both store a parsed value. See [How JSON is stored](#how-json-is-stored).
+`JSON` keeps the text it is given, checked to be JSON: key order, white space, the spelling of
+numbers, escapes and a key given twice all come back as written. `JSONB` stores the parsed value:
+keys sorted, the last of a key given twice, numbers normalized. See
+[How JSON is stored](#how-json-is-stored).
+
+```sql
+SELECT '{"b": 1,  "a": 1e2, "b": 2}'::json;    -- {"b": 1,  "a": 1e2, "b": 2}
+SELECT '{"b": 1,  "a": 1e2, "b": 2}'::jsonb;   -- {"a": 100, "b": 2}
+```
 
 ```sql
 CREATE TABLE docs (id INT PRIMARY KEY, body JSONB);
@@ -4059,6 +4067,27 @@ forms without parentheses, everything else as `random()`.
 `{"f1": 1, "f2": "x"}`, and `to_jsonb(t)` of a table or alias in the `FROM` clause keys the
 columns by name (a column named `t` is read as that column).
 
+The `json_*` functions and the `->`, `->>`, `#>` and `#>>` operators on a `json` value read its
+text in the order written. `json_each`, `json_each_text` and `json_object_keys` list a key given
+twice twice; `->`, `->>` and `json_extract_path` take its last value. The parts they return are
+`json` values as written (`'{"a": [1,  2]}'::json -> 'a'` is `[1,  2]`). The builders and
+aggregates write `json` in this layout, and keep a `json` argument as written:
+
+| Call | Result |
+|---|---|
+| `json_build_object('a', 1, 'b', 'x')` | `{"a" : 1, "b" : "x"}` |
+| `json_build_array(1, 'x')` | `[1, "x"]` |
+| `json_object('{a,1}')` | `{"a" : "1"}` |
+| `row_to_json(ROW(1, 'x'))` | `{"f1":1,"f2":"x"}` |
+| `json_agg(v)` | `[1, 2]` |
+| `json_object_agg(k, v)` | `{ "x" : 1, "y" : 2 }` |
+| `json_strip_nulls('{"a": null, "b" : 1}')` | `{"b":1}` |
+
+The `jsonb_*` functions read and write the parsed value (`jsonb_build_object('b', 1, 'a', 2)` is
+`{"a": 2, "b": 1}`). An operator or function that only `jsonb` has (`@>`, `<@`, `?|`, `?&`, `||`,
+`-`, `#-`, `jsonb_set`, `jsonb_each`, `jsonb_path_query` and the others) also takes a `json` value
+and reads it as the `jsonb` value it spells, so `'{"k": 1, "k": 2}'::json @> '{"k": 1}'` is false.
+
 Scalar: `json_typeof`, `json_array_length`, `to_json`, `to_jsonb`, `row_to_json`,
 `json_build_object`, `json_build_array`, `json_object`, `json_set`, `jsonb_set`, `jsonb_set_lax`,
 `json_insert`, `json_strip_nulls`, `json_pretty`, `json_extract_path`, `json_extract_path_text`,
@@ -5050,9 +5079,14 @@ only the number of digits kept differs. Round explicitly when a specific scale m
 
 ### How `JSON` is stored
 
-`JSON` and `JSONB` both store a parsed value, so key order and insignificant whitespace from the
-input text are not preserved. Keep the original text in a `TEXT` column when byte fidelity matters,
-such as a signed payload.
+A `JSON` value is stored as the text it was given, so it reads back byte for byte, and a `JSONB`
+value as its parsed form. A `JSON` value written by a release before 0.1.0-beta.29 was stored
+parsed and keeps reading back as it did then.
+
+`JSON` values compare by the `JSONB` value they spell: `'{"a":1, "b":2}'::json =
+'{ "b" : 2, "a" : 1 }'::json` is true, and so `DISTINCT`, `GROUP BY`, `ORDER BY`, `UNION`, `IN`,
+indexes, unique and primary keys and foreign keys on a `JSON` column treat two spellings of one
+document as one value. The text each row keeps is not changed by that.
 
 ### Floating-point text output is canonical
 
