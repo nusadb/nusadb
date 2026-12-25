@@ -6267,6 +6267,33 @@ pub(super) fn analyze_binary(
             }
         },
     };
+    // Array `||` is the function of the same meaning: two arrays concatenate, an element beside an
+    // array is appended or prepended. Only the static operand types tell `arr || NULL::elem` (append
+    // a NULL element) from `arr || NULL::elem[]` (nothing to add), so the choice is made here, and
+    // the functions' NULL handling applies: a NULL array reads as an empty one.
+    if op == ast::BinaryOp::Concat
+        && let ColumnType::Array(elem) = ty
+    {
+        let func = match (left_typed.ty, right_typed.ty) {
+            (ColumnType::Array(_), ColumnType::Array(_)) => Some(ast::ScalarFunc::ArrayCat),
+            (ColumnType::Array(_), other) if is_array_element(other, elem) => {
+                Some(ast::ScalarFunc::ArrayAppend)
+            },
+            (other, ColumnType::Array(_)) if is_array_element(other, elem) => {
+                Some(ast::ScalarFunc::ArrayPrepend)
+            },
+            _ => None,
+        };
+        if let Some(func) = func {
+            return Ok(TypedExpr {
+                kind: TypedExprKind::ScalarFunction {
+                    func,
+                    args: vec![left_typed, right_typed],
+                },
+                ty,
+            });
+        }
+    }
     Ok(TypedExpr {
         kind: TypedExprKind::Binary {
             left: Box::new(left_typed),

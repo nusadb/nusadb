@@ -1,0 +1,87 @@
+# p10_types/array_concat_null: `||` on arrays when one side is NULL. A NULL element is appended
+# or prepended like any other element, a NULL array reads as an empty one, and only two NULL
+# arrays give NULL. The functions array_cat, array_append and array_prepend agree with `||`.
+
+query T
+SELECT ARRAY['x'] || NULL::text
+----
+{x,NULL}
+
+query T
+SELECT NULL::text[] || 'x'::text
+----
+{x}
+
+query T
+SELECT 'x'::text || NULL::text[]
+----
+{x}
+
+query T
+SELECT NULL::text || ARRAY['x']
+----
+{NULL,x}
+
+query T
+SELECT ARRAY[1, 2] || NULL::int[]
+----
+{1,2}
+
+query T
+SELECT NULL::int[] || ARRAY[3]
+----
+{3}
+
+query T
+SELECT ((NULL::int[] || NULL::int[]) IS NULL)::text
+----
+true
+
+query T
+SELECT NULL::int[] || NULL::int
+----
+{NULL}
+
+# An untyped NULL beside an array is an array: nothing is added.
+query T
+SELECT ARRAY[1] || NULL
+----
+{1}
+
+query TTT
+SELECT array_cat(ARRAY[1], NULL::int[]), array_cat(NULL::int[], ARRAY[2]), (array_cat(NULL::int[], NULL::int[]) IS NULL)::text
+----
+{1} {2} true
+
+query TTTT
+SELECT array_append(NULL::int[], 1), array_append(ARRAY[1], NULL), array_prepend(NULL::int, ARRAY[1]), array_prepend(1, NULL::int[])
+----
+{1} {1,NULL} {NULL,1} {1}
+
+statement ok
+CREATE TABLE ac (id INT PRIMARY KEY, tags TEXT[], tag TEXT)
+
+statement ok
+INSERT INTO ac VALUES (1, ARRAY['a'], NULL), (2, NULL, 'b'), (3, NULL, NULL)
+
+query IT
+SELECT id, tags || tag FROM ac ORDER BY id
+----
+1 {a,NULL}
+2 {b}
+3 {NULL}
+
+query IT
+SELECT id, tag || tags FROM ac ORDER BY id
+----
+1 {NULL,a}
+2 {b}
+3 {NULL}
+
+statement ok
+UPDATE ac SET tags = tags || 'z' WHERE id = 2
+
+query T
+SELECT tags FROM ac WHERE id = 2
+----
+{z}

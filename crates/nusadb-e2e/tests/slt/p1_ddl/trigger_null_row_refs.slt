@@ -189,7 +189,7 @@ UPDATE ty SET tt = 'z'
 query ITT
 SELECT id, what, v FROM tylog ORDER BY id, what
 ----
-1 arr NULL
+1 arr {1}
 1 bo NULL
 1 c NULL
 1 d NULL

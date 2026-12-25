@@ -320,6 +320,11 @@ FROM   boards;                       -- {{1,2},{3,4}}  3  2  [1:2][1:2]  2
 SELECT ARRAY[['1','2']]::INT[][];    -- a cast converts every leaf
 ```
 
+`||` with an array on one side is `array_cat` (two arrays), `array_append` (array, element) or
+`array_prepend` (element, array). A NULL element is added like any other, a NULL array counts as
+an empty one, and only two NULL arrays give NULL: `ARRAY['x'] || NULL::text` is `{x,NULL}`,
+`NULL::text[] || 'x'` is `{x}`, and `ARRAY[1] || NULL` (an untyped NULL, read as an array) is `{1}`.
+
 Element search, append, overlap, containment and `= ANY` are defined over one dimension
 and are refused on a multidimensional operand.
 

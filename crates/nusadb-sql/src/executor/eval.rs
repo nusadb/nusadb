@@ -3955,7 +3955,11 @@ fn eval_array_mutate(
     }
     if func == F::ArrayCat {
         within_value_limit(concat_operand_len(&a).saturating_add(concat_operand_len(&b)))?;
-        // Made once at its size from the operands read in place; a NULL operand adds nothing.
+        // Made once at its size from the operands read in place; a NULL operand adds nothing, and
+        // two NULL operands give NULL.
+        if matches!(*a, ast::Value::Null) && matches!(*b, ast::Value::Null) {
+            return Ok(ast::Value::Null);
+        }
         let items = |v: &ast::Value| match v {
             ast::Value::Array(items) => Some(items.len()),
             ast::Value::Null => Some(0),
@@ -9831,6 +9835,7 @@ mod tests {
             cat(array(&[4]), array(&[5])),
             Value::Array(vec![Value::Int(4), Value::Int(5)])
         );
+        assert_eq!(cat(lit(Value::Null, ty), lit(Value::Null, ty)), Value::Null);
     }
 
     #[test]

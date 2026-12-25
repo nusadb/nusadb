@@ -1524,3 +1524,8 @@ fn slt_p3_partial_index_ddl() {
 fn slt_p13_raise_using() {
     run_slt("tests/slt/p13_functions/raise_using.slt");
 }
+
+#[test]
+fn slt_p10_array_concat_null() {
+    run_slt("tests/slt/p10_types/array_concat_null.slt");
+}
