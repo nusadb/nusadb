@@ -5217,6 +5217,10 @@ message rather than half-implemented:
   `ALTER SEQUENCE ... RENAME TO`, `ALTER INDEX ... RENAME TO`), and renaming a view's columns
   (`ALTER VIEW ... RENAME COLUMN`).
 
+Renaming a schema or a sequence, and materialized views, types and domains outside the default
+schema, are planned for a later release. Until then those statements are refused with `0A000` as
+described above, and nothing is changed.
+
 A statement runs on a stack of its own size (16 MiB unless the server is started with
 `--statement-stack-size`). Everything a statement nests or recurses through counts against it
 together: its expressions and subqueries, the views, CTEs and SQL functions folded into it, the
