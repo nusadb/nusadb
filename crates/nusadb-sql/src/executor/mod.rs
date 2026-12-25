@@ -9068,7 +9068,48 @@ fn run_create_view(
     }
     // Record what the body's names were bound to, so it reads the same relations whoever reads it.
     store_view_bindings(engine, txn, &p.name, &p.bindings, definition_at)?;
+    hold_what_a_view_reads(engine, txn, &p.name)?;
     Ok(ExecutionResult::ViewCreated)
+}
+
+/// Hold the relations plain view `key`'s body reads until the creating transaction ends: each table
+/// shared, each view by its shared view lock. A `DROP` of one of them holds it exclusively before
+/// it looks for the views that read it, so of the two, the one that comes second fails with `40001`
+/// and a view is never left reading a relation dropped beside its creation. A relation dropped by a
+/// transaction that committed before the lock was taken is gone when read again, which is `40001`
+/// too.
+///
+/// # Errors
+/// `40001` as above; storage errors.
+fn hold_what_a_view_reads(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<(), Error> {
+    let Some(reads) = column_deps::reads_of_view(engine, txn, key)? else {
+        return Ok(());
+    };
+    // The catalog views of `information_schema` and the like have no table of their own to hold.
+    let mut tables = Vec::with_capacity(reads.tables.len());
+    for id in &reads.tables {
+        if engine.lookup_table_by_id_as_of(txn, *id)?.is_some() {
+            tables.push(*id);
+        }
+    }
+    for id in &tables {
+        engine.lock_table(txn, *id, nusadb_core::engine::TableLockMode::AccessShare)?;
+    }
+    for view in &reads.views {
+        lock_view(engine, txn, view, nusadb_core::engine::RowLockMode::Shared)?;
+    }
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    for id in &tables {
+        if engine.lookup_table_by_id_as_of(txn, *id)?.is_none() {
+            return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+        }
+    }
+    for view in &reads.views {
+        if load_view_def(engine, txn, VIEW_CATALOG, view)?.is_none() {
+            return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+        }
+    }
+    Ok(())
 }
 
 /// Record what the unqualified names of plain view `name` were bound to, with the place of the
@@ -9399,6 +9440,90 @@ fn drop_dependent_materialized_views(
     Ok(())
 }
 
+/// Refuse to drop `what` while a plain view, or a materialized view through one, reads `dropped`
+/// (see [`column_deps::relation_dependents`]); with `cascade`, drop every such view, and every view
+/// that reads one of them in turn. A view left behind would fail on every read, and would read
+/// another relation made under the name later.
+///
+/// The dependents are read as last committed, after the caller has taken the relation
+/// exclusively. Each one found is then held exclusively too: a view being created over it holds
+/// it shared until it commits (as a view being created over the dropped relation holds that), so
+/// the two never both commit.
+///
+/// # Errors
+/// `2BP01` naming the views without `cascade`; `40001` when another transaction holds one of them;
+/// what dropping them fails with.
+fn drop_dependent_views(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dropped: column_deps::Dropped<'_>,
+    what: &str,
+    cascade: bool,
+) -> Result<(), Error> {
+    let dependents = {
+        let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+        column_deps::relation_dependents(engine, txn, dropped)?
+    };
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    if !cascade {
+        let names = dependents
+            .iter()
+            .map(|d| format!("{} \"{}\"", d.kind, d.key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let verb = if dependents.len() == 1 {
+            "reads"
+        } else {
+            "read"
+        };
+        return Err(Error::DependentObjects(format!(
+            "cannot drop {what} because other objects depend on it: {names} {verb} it; use \
+             DROP ... CASCADE to drop them too"
+        )));
+    }
+    for dependent in &dependents {
+        if dependent.kind == "view" {
+            lock_view(
+                engine,
+                txn,
+                &dependent.key,
+                nusadb_core::engine::RowLockMode::Exclusive,
+            )?;
+        } else if let Some(table) = engine.lookup_table_as_of(txn, &dependent.key)? {
+            engine.lock_table(
+                txn,
+                table.id,
+                nusadb_core::engine::TableLockMode::AccessExclusive,
+            )?;
+        }
+    }
+    for dependent in &dependents {
+        crate::notice::notice(format!(
+            "drop cascades to {} \"{}\"",
+            dependent.kind, dependent.key
+        ));
+    }
+    // The views that read others come last in the list and go first.
+    for dependent in dependents.into_iter().rev() {
+        drop_view(
+            &DropViewPlan {
+                materialized: Some(dependent.kind != "view"),
+                name: dependent.key,
+                schema: None,
+                if_exists: true,
+                cascade: true,
+            },
+            engine,
+            txn,
+            Readers::Dropped,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 /// Refuse with a serialization failure (`40001`) when table `schema.name`, which this statement read
 /// at its snapshot as table `id` and has just been granted its lock on, is no longer that table: a
 /// transaction that committed before the lock was granted dropped it (and maybe made another of
@@ -9470,6 +9595,13 @@ fn drop_materialized_view(
                 engine,
                 txn,
                 matview_tables::Read::Table(schema.id),
+                &format!("materialized view \"{}\"", p.name),
+                p.cascade,
+            )?;
+            drop_dependent_views(
+                engine,
+                txn,
+                column_deps::Dropped::Table(schema.id, &schema.schema, &schema.name),
                 &format!("materialized view \"{}\"", p.name),
                 p.cascade,
             )?;
@@ -9569,6 +9701,16 @@ fn drop_view(
             engine,
             txn,
             matview_tables::Read::View(&p.name),
+            &format!("view \"{}\"", p.name),
+            p.cascade,
+        )?;
+        let (written, bare) = crate::analyzer::split_qualified(&p.name);
+        let schema = object_schema::filed_in(engine, txn, object_schema::VIEW, &p.name)?
+            .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+        drop_dependent_views(
+            engine,
+            txn,
+            column_deps::Dropped::View(&p.name, &schema, bare),
             &format!("view \"{}\"", p.name),
             p.cascade,
         )?;

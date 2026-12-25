@@ -1,0 +1,114 @@
+# p11_views/dependencies: a view depends on what it reads. DROP TABLE, DROP VIEW and DROP
+# MATERIALIZED VIEW refuse while a view reads the relation, and CASCADE drops the readers too,
+# views over views included. A view that only spells the name, or reads a same-named table of
+# another schema, does not count.
+
+statement ok
+CREATE TABLE dep_t (a int, b text)
+
+statement ok
+INSERT INTO dep_t VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE VIEW dep_v AS SELECT a, b FROM dep_t
+
+statement ok
+CREATE VIEW dep_vv AS SELECT a FROM dep_v WHERE a > 1
+
+statement ok
+CREATE VIEW dep_name_only AS SELECT 'dep_t' AS dep_t
+
+statement error cannot drop table "dep_t" because other objects depend on it
+DROP TABLE dep_t
+
+statement error cannot drop table "dep_t" because other objects depend on it
+DROP TABLE dep_t RESTRICT
+
+statement error cannot drop view "dep_v" because other objects depend on it: view "dep_vv" reads it
+DROP VIEW dep_v
+
+query I
+SELECT a FROM dep_vv
+----
+2
+
+# A column a view reads may change type: the view reads it as the new type.
+statement ok
+ALTER TABLE dep_t ALTER COLUMN a TYPE bigint
+
+query I
+SELECT a FROM dep_vv
+----
+2
+
+# The reader of a reader is dropped too, the unrelated view is kept.
+statement ok
+DROP TABLE dep_t CASCADE
+
+statement error
+SELECT * FROM dep_v
+
+statement error
+SELECT * FROM dep_vv
+
+query T
+SELECT dep_t FROM dep_name_only
+----
+dep_t
+
+# A materialized view over a view, and a view over a materialized view.
+statement ok
+CREATE TABLE dep_m (k int)
+
+statement ok
+CREATE VIEW dep_mv_src AS SELECT k FROM dep_m
+
+statement ok
+CREATE MATERIALIZED VIEW dep_mat AS SELECT k FROM dep_mv_src
+
+statement ok
+CREATE VIEW dep_over_mat AS SELECT k FROM dep_mat
+
+statement error cannot drop materialized view "dep_mat" because other objects depend on it: view "dep_over_mat" reads it
+DROP MATERIALIZED VIEW dep_mat
+
+statement error cannot drop view "dep_mv_src" because other objects depend on it
+DROP VIEW dep_mv_src
+
+statement ok
+DROP VIEW dep_mv_src CASCADE
+
+statement error
+SELECT * FROM dep_over_mat
+
+statement ok
+DROP TABLE dep_m
+
+# A same-named table of another schema is another relation.
+statement ok
+CREATE SCHEMA dep_s
+
+statement ok
+CREATE TABLE dep_s.t (a int)
+
+statement ok
+CREATE TABLE t (a int)
+
+statement ok
+CREATE VIEW dep_sv AS SELECT a FROM dep_s.t
+
+statement ok
+DROP TABLE t
+
+statement error cannot drop table "t" because other objects depend on it: view "dep_sv" reads it
+DROP TABLE dep_s.t
+
+# DROP SCHEMA ... CASCADE takes the views of other schemas that read its tables.
+statement ok
+DROP SCHEMA dep_s CASCADE
+
+statement error
+SELECT * FROM dep_sv
+
+statement ok
+DROP VIEW dep_name_only

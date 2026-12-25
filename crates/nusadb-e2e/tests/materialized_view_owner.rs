@@ -153,9 +153,11 @@ async fn a_relation_a_materialized_view_reads_is_dropped_only_with_it() {
     for gone in ["m", "mm"] {
         refused(root, &format!("SELECT * FROM {gone}"), "42P01").await;
     }
-    // Nothing reads them now but a plain view.
+    // Nothing reads them now but plain views, which a drop of the table refuses for, and which
+    // CASCADE drops with it.
     ok(root, "DROP VIEW v").await;
-    ok(root, "DROP TABLE t").await;
+    refused(root, "DROP TABLE t", "2BP01").await;
+    ok(root, "DROP TABLE t CASCADE").await;
     refused(root, "SELECT * FROM pv", "42P01").await;
     ok(root, "DROP SCHEMA app CASCADE").await;
     refused(root, "SELECT * FROM ms", "42P01").await;

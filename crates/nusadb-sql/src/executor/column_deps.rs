@@ -1040,3 +1040,145 @@ pub(super) fn view_reads(
     }
     Ok(out)
 }
+
+/// A relation a `DROP` takes away, for [`relation_dependents`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Dropped<'a> {
+    /// A table, or the backing table of a materialized view: by id, schema and name.
+    Table(nusadb_core::TableId, &'a str, &'a str),
+    /// A plain view: by catalog key, schema and bare name.
+    View(&'a str, &'a str, &'a str),
+}
+
+/// A view or materialized view that reads a dropped relation, directly or through other views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ViewDependent {
+    /// `view` or `materialized view`.
+    pub(super) kind: &'static str,
+    /// Its catalog key.
+    pub(super) key: String,
+}
+
+/// Every view and materialized view that reads `dropped`, directly or through views that do, in
+/// the order found: a definition comes after one it was found through.
+///
+/// What a definition reads is told by analyzing its text the way the engine reads it (see the
+/// module documentation), so a view that merely spells the name, as a column or a string, or reads
+/// a same-named relation of another schema, is not counted. A definition whose text no longer
+/// analyzes (it reads something an earlier release let be dropped) is judged by its text, and a
+/// materialized view by the relations recorded for it. Nothing is stored for this: a view made by
+/// any release is found the same way.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn relation_dependents(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    dropped: Dropped<'_>,
+) -> Result<Vec<ViewDependent>, Error> {
+    let (target, schema, name) = match dropped {
+        Dropped::Table(id, schema, name) => (Relation::Table(id), schema, name),
+        Dropped::View(key, schema, name) => (Relation::View(key.to_owned()), schema, name),
+    };
+    // A materialized view an earlier release made without a record of its relations is left to
+    // the materialized view's own check, which reads that record (made as the database opens).
+    let definitions: Vec<Definition> = definitions(engine, txn, name)?
+        .into_iter()
+        .filter(|d| d.identity.as_ref() != Some(&target))
+        .filter(|d| d.kind == "view" || d.bound.is_some())
+        .collect();
+    let mut resolver = Resolver {
+        engine,
+        txn,
+        resolved: std::collections::HashMap::new(),
+    };
+    let mut analyzed: Vec<Option<Option<crate::analyzer::DefinitionReads>>> =
+        definitions.iter().map(|_| None).collect();
+    // What is gone so far: the dropped relation, then each definition found to read it.
+    let mut gone: Vec<(Relation, String, String)> =
+        vec![(target, schema.to_owned(), name.to_owned())];
+    let mut found: Vec<usize> = Vec::new();
+    loop {
+        let mut grew = false;
+        for (i, definition) in definitions.iter().enumerate() {
+            if found.contains(&i) {
+                continue;
+            }
+            let Some(slot) = analyzed.get_mut(i) else {
+                break;
+            };
+            let reads = slot.get_or_insert_with(|| {
+                // A materialized view reads what was recorded for it.
+                definition
+                    .bound
+                    .is_none()
+                    .then(|| analyzed_reads(definition, engine, txn))
+                    .flatten()
+            });
+            let mut hit = false;
+            for (relation, schema, name) in &gone {
+                hit = match (reads.as_ref(), relation) {
+                    (Some(reads), Relation::Table(id)) => reads.tables.contains(id),
+                    (Some(reads), Relation::View(key)) => reads.views.contains(key),
+                    (None, _) => resolver.reads(definition, relation, schema, name)?,
+                };
+                if hit {
+                    break;
+                }
+            }
+            if hit {
+                found.push(i);
+                if let Some(identity) = &definition.identity {
+                    gone.push((
+                        identity.clone(),
+                        definition.schema.clone(),
+                        definition.name.clone(),
+                    ));
+                }
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    Ok(found
+        .into_iter()
+        .filter_map(|i| definitions.get(i))
+        .map(|d| ViewDependent {
+            kind: d.kind,
+            key: d.key.clone(),
+        })
+        .collect())
+}
+
+/// What the plain view `key` reads, as the engine resolves its stored text, or `None` when it has
+/// no definition or its text does not analyze.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn reads_of_view(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<crate::analyzer::DefinitionReads>, Error> {
+    let Some(def) = super::load_view_def(engine, txn, VIEW_CATALOG, key)? else {
+        return Ok(None);
+    };
+    let (written, name) = crate::analyzer::split_qualified(key);
+    let schema = super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, key)?
+        .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+    let names = super::view_bindings(engine, txn)?.remove(key);
+    let definition = Definition {
+        kind: "view",
+        identity: Some(Relation::View(key.to_owned())),
+        schema,
+        name: name.to_owned(),
+        key: key.to_owned(),
+        def,
+        path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+        names,
+        bound: None,
+    };
+    Ok(analyzed_reads(&definition, engine, txn))
+}

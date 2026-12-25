@@ -2498,6 +2498,31 @@ fn drop_table_with(
                 &format!("table \"{}\"", plan.table),
                 plan.cascade,
             )?;
+            // So does a plain view that reads one of them; CASCADE drops it.
+            if !plan.cascade {
+                for table in &below {
+                    let (table_schema, table_name) = crate::analyzer::split_qualified(table);
+                    let table_schema = table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+                    if let Some(found) =
+                        engine.lookup_table_as_of_in(txn, table_schema, table_name)?
+                    {
+                        super::drop_dependent_views(
+                            engine,
+                            txn,
+                            super::column_deps::Dropped::Table(found.id, table_schema, table_name),
+                            &format!("table \"{}\" with its table \"{table_name}\"", plan.table),
+                            false,
+                        )?;
+                    }
+                }
+            }
+            super::drop_dependent_views(
+                engine,
+                txn,
+                super::column_deps::Dropped::Table(schema.id, &plan.schema, &plan.table),
+                &format!("table \"{}\"", plan.table),
+                plan.cascade,
+            )?;
             if !children.is_empty() {
                 let is_partitioned_parent =
                     super::partition::parent_key_columns(engine, txn, &table_key)?.is_some();
@@ -3185,6 +3210,10 @@ fn drop_members(
         )?;
     }
     for view in &members.views {
+        // A view that read a member table went with it.
+        if super::load_view_def(engine, txn, super::VIEW_CATALOG, view)?.is_none() {
+            continue;
+        }
         crate::notice::notice(format!("drop cascades to view \"{view}\""));
         super::run_drop_view(
             &DropViewPlan {

@@ -93,21 +93,23 @@ async fn a_relation_dropped_since_is_not_found_elsewhere() {
     }
     assert_eq!(one(root, "SELECT a FROM vt").await, "99");
     assert_eq!(one(root, "SELECT a FROM vo").await, "99");
+    // A column of the table of the same name elsewhere is not the views': dropping it leaves
+    // them in place.
+    ok(root, "ALTER TABLE public.t DROP COLUMN a CASCADE").await;
+    assert_eq!(one(root, "SELECT a FROM vt").await, "99");
+    // The schema's drop takes the views that read its relations, wherever they are, so none is
+    // left reading a namesake made later.
     ok(root, "DROP SCHEMA app CASCADE").await;
     ok(root, "CREATE VIEW public.vi AS SELECT 7 AS a").await;
     refused(root, "SELECT a FROM vt", "42P01").await;
     refused(root, "SELECT a FROM vo", "42P01").await;
-    // A column of the table of the same name elsewhere is not the view's: dropping it leaves the
-    // view in place, still reading nothing.
-    ok(root, "ALTER TABLE public.t DROP COLUMN a CASCADE").await;
-    refused(root, "SELECT a FROM vt", "42P01").await;
     assert_eq!(
         one(
             root,
-            "SELECT count(*) FROM information_schema.views WHERE table_name = 'vt'"
+            "SELECT count(*) FROM information_schema.views WHERE table_name IN ('vt', 'vo')"
         )
         .await,
-        "1"
+        "0"
     );
 }
 

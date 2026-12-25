@@ -1658,6 +1658,27 @@ ALTER DATABASE app OWNER TO alice;      -- a superuser gives it to another role
 DROP DATABASE app;
 ```
 
+#### View dependencies
+
+A view depends on the tables, views and materialized views its body reads, and so does a materialized
+view:
+
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` without `CASCADE` (or with `RESTRICT`)
+  refuse with `2BP01` while a view or materialized view reads the relation, and the message names
+  them. `CASCADE` drops them first, and every view that reads one of them in turn, with a notice for
+  each.
+- `ALTER TABLE ... DROP COLUMN` refuses with `2BP01` for a column a view reads, and `DROP COLUMN
+  ... CASCADE` drops the views. `ALTER TABLE ... ALTER COLUMN ... TYPE` is allowed under a view:
+  a view is read again on each use, so it reads the column as its new type.
+- What a view reads is found by reading its body the way a query does, so a view that only spells
+  the name (as a column alias or in a string), or reads a same-named relation of another schema,
+  does not depend on it. Nothing is stored for this: views made by earlier releases are covered the
+  same way, with no step after upgrading. A view an earlier release let outlive its table still
+  fails with "table not found" when read until it is dropped or redefined.
+- A transaction that creates a view holds what the view reads (each table shared) until it ends, and
+  a drop holds the relation exclusively before it looks for readers: of a view creation and a drop of
+  what it reads, whichever comes second fails with `40001`.
+
 `CREATE DATABASE` needs the `CREATEDB` attribute, or a superuser, and the role that runs it owns the
 new database; `nusadb_databases` lists each database with its `owner`. `DROP DATABASE` and
 `ALTER DATABASE` are for the database's owner or a superuser. `ALTER DATABASE ... RENAME TO` also
@@ -1718,8 +1739,8 @@ the way its own `DROP ... CASCADE` would:
   default schema whose own name holds a dot (`CREATE VIEW public."z.v"`) is never treated as a
   member of schema `z`.
 
-A view or materialized view outside the schema that reads a dropped table is not dropped, the same
-as for `DROP TABLE`: it fails with "table not found" when read until it is dropped or redefined.
+A view or materialized view outside the schema that reads a dropped table is dropped with it, the
+same as for `DROP TABLE ... CASCADE` (see [View dependencies](#view-dependencies)).
 
 The whole statement is one transaction step: inside `BEGIN`, a `ROLLBACK` restores the schema and
 everything in it. Dropping a foreign key takes the referenced table's lock without waiting, so a
@@ -1841,7 +1862,7 @@ that reach the same materialized view, and a creation over a materialized view b
 in a `NOTICE` each view, materialized view, policy and trigger it drops with the column.
 `CREATE OR REPLACE MATERIALIZED VIEW` refuses a body that reads the view itself, directly, through a
 plain view or through materialized views that read it (`42P17`), and leaves the view as it was. A
-plain view reads its relations by name and does not hold up their drop. A relation an earlier
+plain view holds up the drop of what it reads in the same way (see [View dependencies](#view-dependencies)). A relation an earlier
 release dropped is not refreshed from (`42P01`), and the view keeps its rows; drop the view and
 create it again. For a view an
 earlier release created, the relations are recorded as the database opens (see the deployment
