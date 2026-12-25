@@ -733,8 +733,9 @@ transaction, while one stopped inside a transaction block fails the block, and t
 stays open until the client rolls it back. A session listed `idle in transaction` has no statement
 to stop: its transaction ends when its client commits, rolls back or closes the connection (which
 rolls it back), when `SELECT nusadb_terminate_session(pid)` ends the session (its client gets
-`57P01` and the transaction rolls back, whether it was running or waiting), and `--idle-timeout` closes any connection that waits on its client longer than
-that, inside a transaction block too, while a session's own
+`57P01` and the transaction rolls back, whether it was running or waiting), and `--idle-timeout`
+closes any connection that waits on its client longer than that, inside a transaction block too,
+while a session's own
 `SET idle_in_transaction_session_timeout` ends it with `25P03` (rolling the block back) once it
 waits inside a block longer than that. The pause is capped at 60 seconds. A prepared transaction (two-phase commit, see
 [transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
@@ -1652,14 +1653,17 @@ holds on its tables and views without a grant (grantor and grantee the owner, `i
 empty list for an owner as "no privileges" sees them now. `CREATE POLICY` and `ALTER POLICY ... TO`
 refuse a role that does not exist with `42704`, as `GRANT` does; earlier releases stored the name,
 and such a policy keeps opening and working as before (the name matches no session), so nothing
-needs doing before the upgrade, though `ALTER POLICY ... TO` with existing roles tidies it. A script
-that ran `CREATE POLICY ... TO current_user` is refused now: earlier releases stored the word, which
-matched no role. `SET client_encoding`, `SET DateStyle` and `SET standard_conforming_strings` to a
-value the engine does not carry out (`LATIN1`, `German`, `off`) are now refused with `0A000` where
-earlier releases stored and echoed the value while behaving as before; the values the engine does
-use (`UTF8`, `ISO, MDY`, `on`) are accepted in any spelling. `SHOW IntervalStyle`, `bytea_output`
-and `max_identifier_length` answer instead of `42704`. `nusadb_terminate_session(pid)` is new. No
-data format changes.
+needs doing before the upgrade, though `ALTER POLICY ... TO` with existing roles tidies it. A
+schema script that recreates such a policy, for example one a tool wrote out from
+`nusadb_policies` before the upgrade, still names the missing role, and its `CREATE POLICY` now
+fails with `42704` when the script is run: create the role first, or change the script to name
+roles that exist. A script that ran `CREATE POLICY ... TO current_user` is refused now: earlier
+releases stored the word, which matched no role. `SET client_encoding`,
+`SET DateStyle` and `SET standard_conforming_strings` to a value the engine does not carry out
+(`LATIN1`, `German`, `off`) are now refused with `0A000` where earlier releases stored and echoed
+the value while behaving as before; the values the engine does use (`UTF8`, `ISO, MDY`, `on`) are
+accepted in any spelling. `SHOW IntervalStyle`, `bytea_output` and `max_identifier_length` answer
+instead of `42704`. `nusadb_terminate_session(pid)` is new. No data format changes.
 
 **Constraint names from 0.1.0-beta.28.** A `PRIMARY KEY` or `UNIQUE` constraint made without a name
 in a schema other than `public` is now named after the bare table name (`orders_pkey` in schema
