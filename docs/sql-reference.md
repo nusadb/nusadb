@@ -143,6 +143,49 @@ INSERT INTO tickets (note) VALUES ('first'), ('second') RETURNING id;
 --   2
 ```
 
+### Column defaults that draw from a sequence
+
+A column may also take its values from a sequence you create yourself, by naming it in the
+default. Schemas written by other systems and common dump forms declare columns this way, often
+with the name cast to `regclass`, which means the same:
+
+```sql
+CREATE SEQUENCE order_no START 1000;
+CREATE TABLE orders2 (
+  id   BIGINT NOT NULL DEFAULT nextval('order_no'::regclass),
+  ref  TEXT DEFAULT 'ORD-' || nextval('order_no'),
+  note TEXT
+);
+INSERT INTO orders2 (note) VALUES ('a'), ('b') RETURNING id, ref;
+--   id  |   ref
+-- ------+----------
+--  1000 | ORD-1001
+--  1002 | ORD-1003
+```
+
+Every row that takes the default draws a value of its own, the way a `SERIAL` column does: each
+row of a multi-row `INSERT`, an explicit `DEFAULT` cell, `INSERT ... DEFAULT VALUES`, `INSERT ...
+SELECT`, `COPY ... FROM`, the insert arm of `ON CONFLICT` and of `MERGE`, `UPDATE ... SET id =
+DEFAULT`, and every existing row when `ALTER TABLE ... ADD COLUMN` adds such a column. A default
+that does more than call `nextval`, like `ref` above, is evaluated for each row too. Values are
+never handed out twice, also to sessions inserting at the same time or to two tables sharing the
+sequence, and a rolled-back insert keeps the values it drew, so the next row leaves a gap.
+
+The sequence stays yours. An explicit value for the column is stored as given and does not move
+the sequence (a `SERIAL` or identity column moves its own sequence past it), and dropping the
+default or the table leaves the sequence in place. The name may be qualified (`'app.ids'`) or
+quoted (`'"OrderNo"'`); an unqualified name is looked up when a row takes the default, through the
+temporary sequences and the `search_path` of the session writing the row, as the same call written
+in its `INSERT` would be, so qualify it when sessions with other paths write the table. A default
+naming a sequence that does not exist is refused when it is declared, by `CREATE TABLE`, `ALTER
+TABLE ... ADD COLUMN` or `ALTER COLUMN ... SET DEFAULT` (`42704`: `sequence "order_no" does not
+exist`). Taking the default needs `USAGE` or `UPDATE` on the sequence, as calling `nextval` does
+(see [Access control](#access-control)); `DROP SEQUENCE` refuses a sequence a default draws from
+unless given `CASCADE` (see [Sequences](#views-sequences-domains-schemas-databases)).
+`information_schema.columns.column_default` shows the default as it was written, with the cast
+spelled `::REGCLASS` when it had one. The value is held to the column's type like any value written
+to it; the sequence's own `MAXVALUE` is the only bound a draw is judged by.
+
 ### Text and binary
 
 | Type | Notes |
@@ -1284,7 +1327,8 @@ would go with it, is refused (`42P16`).
 
 `ALTER COLUMN ... DROP DEFAULT` on a `SERIAL` or identity column also drops the sequence it drew
 from, unless another column's default still uses it (a table made with `LIKE ... INCLUDING
-DEFAULTS` shares its source's sequence, and a `DEFAULT nextval('...')` names it).
+DEFAULTS` shares its source's sequence, and a `DEFAULT nextval('...')` names it). Dropping a
+`DEFAULT nextval('...')` leaves its sequence alone, since the column never owned it.
 
 Dropping a sequence (directly or with its column or table) is transactional. Until the dropping
 transaction ends, another transaction creating a sequence of the same name is refused with
@@ -1956,15 +2000,25 @@ other sessions.
 no-op. The change takes effect at once and a rollback of its transaction does not undo it, although
 `information_schema.sequences` goes back to showing the old definition. `information_schema.sequences` lists each sequence a role owns or holds a privilege on with its bounds, under the schema
 it was created in and its name there (a sequence created on an older release appears there after
-its first `ALTER SEQUENCE`). The sequence of a `SERIAL` or identity column is dropped with its table;
-`DROP SEQUENCE` on it alone is refused with `2BP01`. Sequence functions take the sequence name as a text literal and may only appear where they
-are evaluated exactly once: a `SELECT` without `FROM` or a `VALUES` row. A column `DEFAULT
-nextval('s')` is accepted when the table is created, but a row that takes that default is refused
-with `0A000`; use a `SERIAL` or identity column instead.
+its first `ALTER SEQUENCE`). The sequence of a `SERIAL` or identity column is dropped with its table.
+`DROP SEQUENCE` on a sequence a column default draws from, a `SERIAL` or identity column's or a
+`DEFAULT nextval('s')`, is refused with `2BP01` (`cannot drop sequence "s" because column default
+of table "t" depends on it`). `DROP SEQUENCE s CASCADE` drops those defaults instead, with a notice
+for each, and keeps the columns and their values; a `SERIAL` column stays `NOT NULL` and takes only
+a value given for it from then on. `DROP SCHEMA ... CASCADE` drops a default of a table outside the
+schema that draws from one of its sequences the same way. A default whose name is unqualified
+counts as drawing from the sequence the name finds through the dropping session's `search_path`,
+and from a sequence of that name in its own table's schema. Sequence functions take the sequence
+name as a text literal, which may be cast to `regclass` (`nextval('s'::regclass)`, `CAST('s' AS
+regclass)`); `regclass` is accepted nowhere else (`0A000`). In a query they may only appear where
+they are evaluated exactly once: a `SELECT` without `FROM` or a `VALUES` row. A column default is
+evaluated for each row that takes it (see
+[Column defaults that draw from a sequence](#column-defaults-that-draw-from-a-sequence)).
 
 A sequence without `CYCLE` that has handed out its last value refuses the next `nextval` with
 `2200H`, and so does every write that draws from it (an `INSERT`, `COPY`, `UPDATE ... SET col =
-DEFAULT`, `MERGE` or `ON CONFLICT` filling a `SERIAL` or identity column). The message names the
+DEFAULT`, `MERGE` or `ON CONFLICT` filling a `SERIAL` or identity column, or a column whose default
+calls `nextval`). The message names the
 sequence and the bound: `nextval: reached maximum value of sequence "invoice_no" (100000)`, or
 `minimum` for a descending one. Whether the sequence has run out is decided by the sequence
 itself; when its recorded definition does not match where it stopped, the message names the
@@ -2182,7 +2236,8 @@ privileges and row policies, under its `SET` variables and time zone, and resolv
 names through its `search_path`. Load takes a table only. An unqualified table name, in either
 direction, resolves like any other in the session: a temporary table first, then the `search_path`
 in order, and the privilege check is on the table it reaches. A load larger than `--copy-max-bytes`
-is refused rather than buffered without bound. Columns a load leaves out take their defaults, and a
+is refused rather than buffered without bound. Columns a load leaves out take their defaults (a
+default that calls `nextval` draws one value per row, a `SERIAL` or identity column likewise), and a
 load runs as an `INSERT` of the session would: a default or a trigger sees the role it acts as, its
 `SET` variables, `search_path`, time zone and block start time. Loading
 into a partitioned table sends each row
@@ -4589,7 +4644,9 @@ GRANT USAGE ON SEQUENCE orders_id_seq TO app;    -- without it an INSERT leaving
 ```
 
 A `SERIAL` column draws with the privileges of the role inserting, so a role other than the owner
-that leaves the column out needs `USAGE` or `UPDATE` on the column's sequence. An explicit value
+that leaves the column out needs `USAGE` or `UPDATE` on the column's sequence. A column whose
+default calls `nextval('s')` is checked the same way, on every path that takes the default
+(`INSERT`, `COPY`, `UPDATE ... SET col = DEFAULT`, upserts, `MERGE`). An explicit value
 draws nothing. An identity column (`GENERATED ... AS IDENTITY`) needs no privilege on its sequence:
 `INSERT` on the table is enough, and a direct call on that sequence is checked as above.
 `ALTER SEQUENCE`, `DROP SEQUENCE` and `TRUNCATE ... RESTART IDENTITY` need the sequence's owner, the

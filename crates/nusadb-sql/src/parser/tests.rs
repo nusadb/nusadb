@@ -1562,11 +1562,56 @@ fn drop_schema_cascade_and_restrict() {
     assert!(d.if_exists);
     assert!(!d.cascade);
 
-    // CASCADE remains unsupported for object kinds that track no dependencies (tables now
-    // support itso the pin uses a sequence).
+    // CASCADE remains unsupported for object kinds that track no dependencies (tables and
+    // sequences now support it, so the pin uses an index).
     assert!(matches!(
-        parse("DROP SEQUENCE s CASCADE").expect_err("sequence cascade"),
+        parse("DROP INDEX i CASCADE").expect_err("index cascade"),
         Error::Unsupported(_)
+    ));
+}
+
+#[test]
+fn drop_sequence_cascade_and_restrict() {
+    // CASCADE takes the column defaults that draw from the sequence with it; RESTRICT, the
+    // default, refuses the drop while one does.
+    let ast::Statement::DropSequence(d) = ok("DROP SEQUENCE s CASCADE") else {
+        panic!("expected DropSequence");
+    };
+    assert!(d.cascade);
+    let ast::Statement::DropSequence(d) = ok("DROP SEQUENCE IF EXISTS s RESTRICT") else {
+        panic!("expected DropSequence");
+    };
+    assert!(d.if_exists);
+    assert!(!d.cascade);
+}
+
+#[test]
+fn a_regclass_cast_names_the_sequence_of_a_sequence_function() {
+    // `nextval('s'::regclass)`, the form a common dump writes, is `nextval('s')`; so is the
+    // CAST spelling, in parentheses or not.
+    for (sql, plain) in [
+        ("SELECT nextval('s'::regclass)", "SELECT nextval('s')"),
+        (
+            "SELECT nextval(CAST('s' AS regclass))",
+            "SELECT nextval('s')",
+        ),
+        ("SELECT nextval(('s'::regclass))", "SELECT nextval('s')"),
+        (
+            "SELECT currval('app.s'::REGCLASS)",
+            "SELECT currval('app.s')",
+        ),
+        ("SELECT setval('s'::regclass, 5)", "SELECT setval('s', 5)"),
+    ] {
+        assert_eq!(ok(sql), ok(plain), "{sql}");
+    }
+    // Anywhere else a regclass cast stays refused.
+    assert!(matches!(
+        parse("SELECT 's'::regclass"),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        parse("SELECT length('s'::regclass)"),
+        Err(Error::Unsupported(_))
     ));
 }
 

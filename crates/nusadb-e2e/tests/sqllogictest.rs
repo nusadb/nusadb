@@ -972,6 +972,11 @@ fn slt_p5_sequences() {
 }
 
 #[test]
+fn slt_p5_sequence_column_defaults() {
+    run_slt("tests/slt/p5_advanced/sequence_column_defaults.slt");
+}
+
+#[test]
 fn slt_p5_hot_update() {
     run_slt("tests/slt/p5_advanced/hot_update.slt");
 }

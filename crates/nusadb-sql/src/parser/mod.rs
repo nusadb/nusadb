@@ -7436,17 +7436,21 @@ fn convert_statement_step(stmt: sql::Statement) -> Result<ast::Statement, Error>
             // plain DROP. RESTRICT is the default no-cascade behavior, accepted as-is.
             // CASCADE drops a schema's member tables or, on a table, the FOREIGN KEYs on
             // other tables that reference it; on a table or a view, the materialized views that
-            // read it. Other object kinds track no dependencies, so CASCADE stays rejected there.
+            // read it; on a sequence, the column defaults that draw from it. Other object kinds
+            // track no dependencies, so CASCADE stays rejected there.
             if cascade
                 && !matches!(
                     object_type,
-                    sql::ObjectType::Schema | sql::ObjectType::Table | sql::ObjectType::View
+                    sql::ObjectType::Schema
+                        | sql::ObjectType::Table
+                        | sql::ObjectType::View
+                        | sql::ObjectType::Sequence
                 )
             {
                 return unsupported(
                     "DROP ... CASCADE is not supported for this object kind (NusaDB tracks no \
-                     object dependencies; CASCADE applies to DROP SCHEMA, DROP TABLE and DROP \
-                     VIEW)",
+                     object dependencies; CASCADE applies to DROP SCHEMA, DROP TABLE, DROP VIEW \
+                     and DROP SEQUENCE)",
                 );
             }
             if purge {

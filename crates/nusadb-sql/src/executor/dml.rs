@@ -746,7 +746,6 @@ fn apply_column_fills(
     types: &[ColumnType],
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
-    let empty_row: Row = Vec::new();
     // Pass 1: fill omitted DEFAULT / SERIAL columns. GENERATED columns are deferred to pass 2 — their
     // expression references the row's other columns, which must all be populated first.
     for (index, fill) in fills.iter().enumerate() {
@@ -754,7 +753,9 @@ fn apply_column_fills(
             continue;
         }
         let value = match fill {
-            Some(super::coldefault::ColumnFill::Expr(expr)) => eval::eval(expr, &empty_row)?,
+            Some(super::coldefault::ColumnFill::Expr(expr)) => {
+                super::coldefault::eval_default(expr, engine)?
+            },
             Some(super::coldefault::ColumnFill::Serial {
                 id, name, limits, ..
             }) => ast::Value::Int(super::seqcatalog::next_value_within(
@@ -844,6 +845,7 @@ fn apply_overriding_user_value(
             fills.get(table_ordinal),
             Some(Some(super::coldefault::ColumnFill::Serial {
                 always: false,
+                owned: true,
                 ..
             }))
         ) {
@@ -979,7 +981,14 @@ fn advance_serials_past_explicit(
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
     for (index, fill) in fills.iter().enumerate() {
-        let Some(super::coldefault::ColumnFill::Serial { id: seq, .. }) = fill else {
+        // A sequence the column does not own (a `nextval('<sequence>')` default) is the user's:
+        // an explicit value leaves it where it is.
+        let Some(super::coldefault::ColumnFill::Serial {
+            id: seq,
+            owned: true,
+            ..
+        }) = fill
+        else {
             continue;
         };
         // A column filled from the sequence (not in the target list) already advanced it.
@@ -8624,7 +8633,9 @@ fn apply_default_assignments(
 ) -> Result<(), Error> {
     for assignment in assignments.iter().filter(|a| a.default) {
         let value = match defaults.get(assignment.column).and_then(Option::as_ref) {
-            Some(super::coldefault::ColumnFill::Expr(expr)) => eval::eval(expr, &Vec::new())?,
+            Some(super::coldefault::ColumnFill::Expr(expr)) => {
+                super::coldefault::eval_default(expr, engine)?
+            },
             Some(super::coldefault::ColumnFill::Serial {
                 id, name, limits, ..
             }) => ast::Value::Int(super::seqcatalog::next_value_within(

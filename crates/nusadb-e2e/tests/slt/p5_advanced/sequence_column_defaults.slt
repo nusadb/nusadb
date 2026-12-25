@@ -1,0 +1,401 @@
+# p5_advanced/sequence_column_defaults: a column DEFAULT that calls nextval on a sequence the
+# user created.
+#
+# Such a column takes one fresh value per row on every write path that applies defaults, as a
+# SERIAL column does: INSERT ... VALUES (one row and many), an explicit DEFAULT cell, DEFAULT
+# VALUES, INSERT ... SELECT, the insert arm of an upsert and of MERGE, UPDATE ... SET col =
+# DEFAULT and ALTER TABLE ... ADD COLUMN on a table with rows. A rolled-back insert keeps the
+# values it drew, values never repeat, and the name may be qualified, quoted, or cast to regclass
+# (the form common dumps write).
+
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+CREATE TABLE t (id BIGINT DEFAULT nextval('s'), v TEXT)
+
+query I
+INSERT INTO t (v) VALUES ('a') RETURNING id
+----
+1
+
+query I rowsort
+INSERT INTO t (v) VALUES ('b'), ('c'), ('d') RETURNING id
+----
+2
+3
+4
+
+# An explicit DEFAULT cell and DEFAULT VALUES draw too.
+query I
+INSERT INTO t VALUES (DEFAULT, 'e') RETURNING id
+----
+5
+
+query IT
+INSERT INTO t DEFAULT VALUES RETURNING id, v
+----
+6 NULL
+
+# INSERT ... SELECT draws once per selected row.
+query I rowsort
+INSERT INTO t (v) SELECT 'sel' || x FROM generate_series(1, 3) AS g(x) RETURNING id
+----
+7
+8
+9
+
+# An explicit value is taken as given and leaves the sequence alone: it is the user's sequence,
+# not one the column owns.
+statement ok
+INSERT INTO t (id, v) VALUES (100, 'explicit')
+
+query I
+INSERT INTO t (v) VALUES ('after') RETURNING id
+----
+10
+
+# A rolled-back insert keeps the value it drew, so the next row leaves a gap.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t (v) VALUES ('gone')
+
+statement ok
+ROLLBACK
+
+query I
+INSERT INTO t (v) VALUES ('gap') RETURNING id
+----
+12
+
+# The values the column took are the sequence's: nextval called directly continues after them.
+query I
+SELECT nextval('s')
+----
+13
+
+query I
+SELECT count(*) FROM t WHERE v IS DISTINCT FROM 'explicit' GROUP BY id HAVING count(*) > 1
+----
+
+# UPDATE ... SET col = DEFAULT takes a fresh value for every row it changes.
+statement ok
+CREATE TABLE u (id BIGINT DEFAULT nextval('s'), k INT)
+
+statement ok
+INSERT INTO u (id, k) VALUES (0, 1), (0, 2), (0, 3)
+
+statement ok
+UPDATE u SET id = DEFAULT
+
+query I
+SELECT count(DISTINCT id) FROM u WHERE id > 13
+----
+3
+
+# --- Upsert: the insert arm draws, as it does for a SERIAL column ---
+statement ok
+CREATE TABLE up (id BIGINT DEFAULT nextval('s'), k INT UNIQUE, v INT)
+
+query I
+INSERT INTO up (k, v) VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET v = 99 RETURNING id
+----
+17
+
+query II
+INSERT INTO up (k, v) VALUES (1, 20) ON CONFLICT (k) DO UPDATE SET v = 99 RETURNING id, v
+----
+17 99
+
+statement ok
+INSERT INTO up (k, v) VALUES (2, 30) ON CONFLICT DO NOTHING
+
+query I
+SELECT count(DISTINCT id) FROM up
+----
+2
+
+# --- MERGE: the NOT MATCHED insert draws ---
+statement ok
+MERGE INTO up USING (SELECT 3 AS k) AS src ON up.k = src.k
+WHEN NOT MATCHED THEN INSERT (k, v) VALUES (src.k, 40)
+
+query I
+SELECT count(DISTINCT id) FROM up WHERE id IS NOT NULL
+----
+3
+
+# --- Two tables sharing one sequence never take the same value ---
+statement ok
+CREATE TABLE other (id BIGINT DEFAULT nextval('s'), v TEXT)
+
+statement ok
+INSERT INTO other (v) VALUES ('x'), ('y')
+
+query I
+SELECT count(*) FROM (SELECT id FROM t UNION ALL SELECT id FROM u UNION ALL SELECT id FROM up
+UNION ALL SELECT id FROM other) AS everything GROUP BY id HAVING count(*) > 1
+----
+
+# --- A default that does more than call nextval is evaluated per row too ---
+statement ok
+CREATE SEQUENCE inv START 7
+
+statement ok
+CREATE TABLE invoices (code TEXT DEFAULT 'INV-' || nextval('inv'), n INT)
+
+query T rowsort
+INSERT INTO invoices (n) VALUES (1), (2) RETURNING code
+----
+INV-7
+INV-8
+
+# --- A schema-qualified and a quoted sequence name ---
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE SEQUENCE app.ids START 50
+
+statement ok
+CREATE TABLE app.items (id BIGINT DEFAULT nextval('app.ids'), v TEXT)
+
+query I rowsort
+INSERT INTO app.items (v) VALUES ('p'), ('q') RETURNING id
+----
+50
+51
+
+statement ok
+CREATE SEQUENCE "MixedCase"
+
+statement ok
+CREATE TABLE quoted (id BIGINT DEFAULT nextval('"MixedCase"'), v TEXT)
+
+query I
+INSERT INTO quoted (v) VALUES ('r') RETURNING id
+----
+1
+
+# --- nextval('name'::regclass), as a common dump form writes it ---
+statement ok
+CREATE SEQUENCE dumped START 1000
+
+statement ok
+CREATE TABLE dump_t (id BIGINT NOT NULL DEFAULT nextval('dumped'::regclass), v TEXT)
+
+query I rowsort
+INSERT INTO dump_t (v) VALUES ('d1'), ('d2') RETURNING id
+----
+1000
+1001
+
+query I
+SELECT nextval('dumped'::regclass)
+----
+1002
+
+query I
+SELECT nextval(CAST('dumped' AS regclass))
+----
+1003
+
+query I
+SELECT currval('dumped'::regclass)
+----
+1003
+
+statement ok
+CREATE TABLE app.dump_q (id BIGINT DEFAULT nextval('app.ids'::regclass))
+
+query I
+INSERT INTO app.dump_q DEFAULT VALUES RETURNING id
+----
+52
+
+# regclass is accepted only as the sequence argument of a sequence function.
+statement error unsupported SQL construct
+SELECT 'dumped'::regclass
+
+statement error unsupported SQL construct
+CREATE TABLE reg_col (r REGCLASS)
+
+# --- The default is shown as written ---
+query TT
+SELECT table_name, column_default FROM information_schema.columns
+WHERE table_name IN ('t', 'invoices', 'quoted', 'dump_t') AND ordinal_position = 1
+ORDER BY table_name
+----
+dump_t nextval('dumped'::REGCLASS)
+invoices 'INV-' || nextval('inv')
+quoted nextval('"MixedCase"')
+t nextval('s')
+
+# --- A sequence that does not exist is refused when the default is declared ---
+statement error sequence "nosuch" does not exist
+CREATE TABLE missing (id BIGINT DEFAULT nextval('nosuch'))
+
+statement error sequence "app.nosuch" does not exist
+CREATE TABLE missing (id BIGINT DEFAULT nextval('app.nosuch'::regclass))
+
+statement error sequence "nosuch" does not exist
+ALTER TABLE t ALTER COLUMN v SET DEFAULT nextval('nosuch')
+
+# --- ALTER COLUMN ... SET DEFAULT nextval(...) and DROP DEFAULT ---
+statement ok
+CREATE SEQUENCE later START 500
+
+statement ok
+CREATE TABLE plain (id BIGINT, v TEXT)
+
+statement ok
+ALTER TABLE plain ALTER COLUMN id SET DEFAULT nextval('later')
+
+query I
+INSERT INTO plain (v) VALUES ('one') RETURNING id
+----
+500
+
+statement ok
+ALTER TABLE plain ALTER COLUMN id DROP DEFAULT
+
+query I
+INSERT INTO plain (v) VALUES ('two') RETURNING id
+----
+NULL
+
+# Dropping the default leaves the sequence: the column never owned it.
+query I
+SELECT nextval('later')
+----
+501
+
+# --- ADD COLUMN with a nextval default gives every existing row a value of its own ---
+statement ok
+CREATE SEQUENCE added
+
+statement ok
+CREATE TABLE grow (k INT)
+
+statement ok
+INSERT INTO grow VALUES (1), (2), (3)
+
+statement ok
+ALTER TABLE grow ADD COLUMN id BIGINT DEFAULT nextval('added')
+
+query I
+SELECT count(DISTINCT id) FROM grow
+----
+3
+
+query I
+INSERT INTO grow (k) VALUES (4) RETURNING id
+----
+4
+
+# --- DROP SEQUENCE while a column default uses it ---
+statement ok
+ALTER TABLE plain ALTER COLUMN id SET DEFAULT nextval('later')
+
+statement error cannot drop sequence "later" because column default of table "plain" depends on it
+DROP SEQUENCE later
+
+statement error cannot drop sequence "app.ids" because column default of table "app.items" depends on it
+DROP SEQUENCE app.ids
+
+# CASCADE drops the defaults that use it and keeps the columns and their rows.
+statement ok
+DROP SEQUENCE later CASCADE
+
+query I
+INSERT INTO plain (v) VALUES ('three') RETURNING id
+----
+NULL
+
+query I
+SELECT count(*) FROM plain
+----
+3
+
+query T
+SELECT column_default FROM information_schema.columns WHERE table_name = 'plain'
+AND column_name = 'id'
+----
+NULL
+
+# CASCADE on a SERIAL column's sequence drops that column's default too.
+statement ok
+CREATE TABLE ser (id SERIAL, v TEXT)
+
+statement error cannot drop sequence "ser_id_seq" because column default of table "ser" depends on it
+DROP SEQUENCE ser_id_seq
+
+statement ok
+DROP SEQUENCE ser_id_seq CASCADE
+
+# The column stays NOT NULL, as SERIAL made it, and now takes only a value given for it.
+statement error NULL assigned to NOT NULL column
+INSERT INTO ser (v) VALUES ('no default')
+
+query I
+INSERT INTO ser (id, v) VALUES (7, 'given') RETURNING id
+----
+7
+
+# Dropping a table leaves the sequence its default named.
+statement ok
+DROP TABLE other
+
+query I
+SELECT CASE WHEN nextval('s') > 0 THEN 1 ELSE 0 END
+----
+1
+
+# A sequence named by nothing drops as before.
+statement ok
+CREATE SEQUENCE unused
+
+statement ok
+DROP SEQUENCE unused
+
+# --- A partitioned table: a row inserted through the parent or into a partition draws ---
+statement ok
+CREATE SEQUENCE part_ids
+
+statement ok
+CREATE TABLE m (id BIGINT DEFAULT nextval('part_ids'), k INT) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE m_low PARTITION OF m FOR VALUES FROM (0) TO (100)
+
+statement ok
+CREATE TABLE m_high PARTITION OF m FOR VALUES FROM (100) TO (200)
+
+query I rowsort
+INSERT INTO m (k) VALUES (1), (150), (2) RETURNING id
+----
+1
+2
+3
+
+query I
+SELECT count(DISTINCT id) FROM m
+----
+3
+
+# --- DROP SCHEMA ... CASCADE takes a default of a table elsewhere that drew from its sequence ---
+statement ok
+CREATE TABLE outside (id BIGINT DEFAULT nextval('app.ids'), v TEXT)
+
+statement error cannot drop sequence "app.ids" because column default of table "app.items" depends on it
+DROP SEQUENCE app.ids
+
+statement ok
+DROP SCHEMA app CASCADE
+
+query I
+INSERT INTO outside (v) VALUES ('after') RETURNING id
+----
+NULL

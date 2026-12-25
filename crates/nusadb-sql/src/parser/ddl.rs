@@ -2011,6 +2011,7 @@ pub(super) fn convert_drop(
                     schema,
                     name,
                     if_exists,
+                    cascade,
                 }))
             },
             _ => unsupported("DROP of an unsupported object kind"),

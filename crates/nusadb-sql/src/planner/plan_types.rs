@@ -1153,6 +1153,8 @@ pub struct DropSequencePlan {
     pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
+    /// Whether `CASCADE` was given: the column defaults that use the sequence go with it.
+    pub cascade: bool,
 }
 
 /// `ALTER SEQUENCE [IF EXISTS] name <options>` — options folded into a partial [`SequenceChange`].

@@ -1330,6 +1330,13 @@ pub(super) fn convert_function_call(function: sql::Function) -> Result<ast::Expr
         if name == "octet_length" {
             char_pad = char_cast_width(&expr);
         }
+        // `nextval('s'::regclass)`, as a common dump form writes a column default: the cast names
+        // the same sequence as the text does.
+        let expr = if args.is_empty() && is_sequence_function(&name) {
+            without_regclass_cast(expr)
+        } else {
+            expr
+        };
         args.push(convert_expr(expr)?);
     }
     if let (Some(n), [arg]) = (char_pad, args.as_slice()) {
@@ -1778,6 +1785,56 @@ pub(super) fn char_cast_limit(ty: &sql::DataType) -> Option<(u32, bool)> {
             Some((u32::try_from(*length).ok()?, blank_padded))
         },
         sql::CharacterLength::Max => None,
+    }
+}
+
+/// Whether `name` (folded) is a sequence function, whose first argument names a sequence.
+fn is_sequence_function(name: &str) -> bool {
+    matches!(name, "nextval" | "currval" | "setval")
+}
+
+/// `expr` without a cast to `regclass` around it (`'s'::regclass`, `CAST('s' AS regclass)`, in
+/// parentheses or not), which is accepted only as the sequence argument of a sequence function and
+/// names the sequence its operand names. Any other expression is returned as it is, so a
+/// `regclass` cast anywhere else stays refused.
+fn without_regclass_cast(expr: sql::Expr) -> sql::Expr {
+    match expr {
+        sql::Expr::Nested(inner) if is_regclass_cast(&inner) => without_regclass_cast(*inner),
+        sql::Expr::Cast {
+            kind: sql::CastKind::Cast | sql::CastKind::DoubleColon,
+            expr,
+            data_type,
+            ..
+        } if is_regclass(&data_type) => *expr,
+        other => other,
+    }
+}
+
+/// Whether `expr` is a cast to `regclass`, in parentheses or not.
+fn is_regclass_cast(expr: &sql::Expr) -> bool {
+    match expr {
+        sql::Expr::Nested(inner) => is_regclass_cast(inner),
+        sql::Expr::Cast {
+            kind: sql::CastKind::Cast | sql::CastKind::DoubleColon,
+            data_type,
+            ..
+        } => is_regclass(data_type),
+        _ => false,
+    }
+}
+
+/// Whether `data_type` is `regclass`, as the keyword or as a name.
+fn is_regclass(data_type: &sql::DataType) -> bool {
+    match data_type {
+        sql::DataType::Regclass => true,
+        sql::DataType::Custom(name, modifiers) => {
+            modifiers.is_empty()
+                && matches!(
+                    name.0.as_slice(),
+                    [part] if part.as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case("regclass"))
+                )
+        },
+        _ => false,
     }
 }
 

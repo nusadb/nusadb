@@ -1524,6 +1524,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 name: qualified_display(&schema, &ds.name),
                 schema: Some(schema),
                 if_exists: ds.if_exists,
+                cascade: ds.cascade,
             }))
         },
         // TRUNCATE gets its own plan for both forms: which tables it touches and whether the

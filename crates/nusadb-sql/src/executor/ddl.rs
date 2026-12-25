@@ -364,6 +364,15 @@ pub(super) fn run_create_table(
             )?;
         }
     }
+    // A default naming a sequence that does not exist could never fill a row.
+    for (column, sql) in &plan.defaults {
+        let ty = def
+            .columns
+            .iter()
+            .find(|c| c.name == *column)
+            .map_or(ColumnType::BigInt, |c| c.ty);
+        super::coldefault::check_default_sequences(sql, ty, engine, txn)?;
+    }
     // Persist column DEFAULTs / SERIAL sentinels in the SQL-layer catalog so INSERT can fill
     // an omitted column.
     super::coldefault::store_defaults(
@@ -3147,6 +3156,31 @@ pub(super) fn schema_sequences(
 const MEMBER_RELISTS: usize = 8;
 
 /// Drop `members` of `schema`, each the way its own `DROP ... CASCADE` would.
+/// Drop the sequence `sequence` of a schema `DROP SCHEMA ... CASCADE` removes, with the column
+/// defaults elsewhere that draw from it. A SERIAL or identity column's sequence went with its
+/// table already.
+fn drop_member_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    sequence: &str,
+) -> Result<(), Error> {
+    if engine.lookup_sequence(sequence)?.is_none() {
+        return Ok(());
+    }
+    crate::notice::notice(format!("drop cascades to sequence \"{sequence}\""));
+    run_drop_sequence(
+        &DropSequencePlan {
+            name: sequence.to_owned(),
+            schema: None,
+            if_exists: true,
+            cascade: true,
+        },
+        engine,
+        txn,
+    )?;
+    Ok(())
+}
+
 fn drop_members(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -3228,19 +3262,7 @@ fn drop_members(
         )?;
     }
     for sequence in &members.sequences {
-        // A SERIAL or identity column's sequence went with its table above.
-        if engine.lookup_sequence(sequence)?.is_some() {
-            crate::notice::notice(format!("drop cascades to sequence \"{sequence}\""));
-            run_drop_sequence(
-                &DropSequencePlan {
-                    name: sequence.clone(),
-                    schema: None,
-                    if_exists: true,
-                },
-                engine,
-                txn,
-            )?;
-        }
+        drop_member_sequence(engine, txn, sequence)?;
     }
     for function in &members.functions {
         let param_types =
@@ -3460,21 +3482,17 @@ pub(super) fn run_drop_sequence(
 ) -> Result<ExecutionResult, Error> {
     match sequence_named(engine, txn, &plan.name, plan.schema.as_deref())? {
         Some(id) => {
-            // A `SERIAL` or identity column draws from it: dropping it would leave the column
-            // nothing to draw from. (A drop that follows a dependency, with no schema, comes after
-            // that column is gone.)
-            if plan.schema.is_some()
-                && let Some(table) =
-                    super::coldefault::tables_drawing_from(&plan.name, engine, txn)?
-                        .into_iter()
-                        .next()
-            {
-                return Err(Error::DependentObjects(format!(
-                    "cannot drop sequence \"{}\" because column default of table \"{table}\" \
-                     depends on it",
-                    plan.name
-                )));
-            }
+            // A column default draws from it: a `SERIAL` or identity column's, or one that calls
+            // `nextval` on it. Dropping it would leave the column nothing to draw from, so the
+            // drop is refused, or with CASCADE takes those defaults with it. (A drop that follows
+            // a dependency, with no schema, is a `DROP SCHEMA ... CASCADE`: the tables of the
+            // schema are gone by now, and a default of a table elsewhere goes as with CASCADE.)
+            let schema = plan.schema.as_deref().unwrap_or_else(|| {
+                crate::analyzer::split_qualified(&plan.name)
+                    .0
+                    .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+            });
+            drop_sequence_dependents(&plan.name, schema, plan.cascade, engine, txn)?;
             engine.drop_sequence(txn, id)?;
             super::seqcatalog::remove(engine, txn, &plan.name)?;
             super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;
@@ -3490,6 +3508,44 @@ pub(super) fn run_drop_sequence(
         )?,
     }
     Ok(ExecutionResult::SequenceDropped)
+}
+
+/// The column defaults that draw from the sequence `key` of `schema`: refused (`2BP01`) unless
+/// `cascade`, which drops each of them, with a notice, and leaves the columns and their values.
+fn drop_sequence_dependents(
+    key: &str,
+    schema: &str,
+    cascade: bool,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let mut dependents: Vec<(String, String)> = Vec::new();
+    for table in super::coldefault::tables_drawing_from(key, engine, txn)? {
+        for (column, sql) in super::coldefault::load_defaults(&table, engine, txn)? {
+            if super::coldefault::serial_sequence(&sql) == Some(key) {
+                dependents.push((table.clone(), column));
+            }
+        }
+    }
+    dependents.extend(super::coldefault::columns_naming_sequence(
+        key, schema, engine, txn,
+    )?);
+    let Some((table, _)) = dependents.first() else {
+        return Ok(());
+    };
+    if !cascade {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop sequence \"{key}\" because column default of table \"{table}\" depends \
+             on it"
+        )));
+    }
+    for (table, column) in &dependents {
+        crate::notice::notice(format!(
+            "drop cascades to default value for column \"{column}\" of table \"{table}\""
+        ));
+        super::coldefault::drop_default(table, column, engine, txn)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run_alter_sequence(
@@ -4500,6 +4556,12 @@ fn apply_column_op(
             column,
             default_sql,
         } => {
+            let ty = table
+                .columns
+                .iter()
+                .find(|c| c.name == *column)
+                .map_or(ColumnType::BigInt, |c| c.ty);
+            super::coldefault::check_default_sequences(default_sql, ty, engine, txn)?;
             let key = super::coldefault::catalog_key(&table.schema, &table.name);
             super::coldefault::set_default(&key, column, default_sql, engine, txn)?;
             return Ok(());
@@ -5238,11 +5300,24 @@ pub(super) fn rewrite_add_column(
     };
     let backfill = match &column.default_sql {
         Some(sql) => {
+            super::coldefault::check_default_sequences(sql, column.ty, engine, txn)?;
             let typed = crate::analyzer::analyze_default_expr(
                 sql,
                 column.ty,
                 &super::coldefault::StoredExprCatalog { engine, txn },
             )?;
+            if super::ops::contains_sequence_call(&typed) {
+                return backfill_drawing_default(
+                    table,
+                    column,
+                    &typed,
+                    sql,
+                    &new_types,
+                    array_element,
+                    engine,
+                    txn,
+                );
+            }
             let mut value = eval::eval(&typed, &Vec::new())?;
             // Stored as the column's type, as an `INSERT` taking the default stores it (an array
             // into a TEXT column is its text form, a label into an enum column its value).
@@ -5286,6 +5361,45 @@ pub(super) fn rewrite_add_column(
     for (tid, mut row) in scan_table(table, engine, txn)? {
         row.push(backfill.clone());
         let bytes = row::encode(&row, &new_types)?;
+        let new_tid = engine.update(txn, table.id, tid, &bytes)?;
+        dml::insert_into_indexes(&index_targets, &row, new_tid, engine, txn)?;
+    }
+    Ok(())
+}
+
+/// Fill the column `ADD COLUMN` adds to `table` from a default that calls a sequence function
+/// (`nextval('s')`), evaluated once for each existing row so that every row takes a value of its
+/// own, as a row inserted later does, and persist the default.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pieces of the running ADD COLUMN that the caller has already worked out"
+)]
+fn backfill_drawing_default(
+    table: &TableSchema,
+    column: &ast::ColumnDef,
+    typed: &crate::planner::TypedExpr,
+    sql: &str,
+    new_types: &[ColumnType],
+    array_element: Option<ColumnType>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let key = super::coldefault::catalog_key(&table.schema, &table.name);
+    super::coldefault::set_default(&key, &column.name, sql, engine, txn)?;
+    let labels = enum_labels_of(column, engine, txn)?;
+    let index_targets = dml::secondary_index_targets(table, engine)?;
+    for (tid, mut row) in scan_table(table, engine, txn)? {
+        crate::cancel::check()?;
+        let mut value = super::coldefault::eval_default(typed, engine)?;
+        row::adopt_column_type(&mut value, column.ty)?;
+        fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
+        if !column.nullable && matches!(value, ast::Value::Null) {
+            return Err(Error::NotNullViolation {
+                column: column.name.clone(),
+            });
+        }
+        row.push(value);
+        let bytes = row::encode(&row, new_types)?;
         let new_tid = engine.update(txn, table.id, tid, &bytes)?;
         dml::insert_into_indexes(&index_targets, &row, new_tid, engine, txn)?;
     }

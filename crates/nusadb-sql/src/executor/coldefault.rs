@@ -12,6 +12,12 @@
 //! its backing sequence name, which the insert path resolves to a `nextval` ([`ColumnFill::Serial`])
 //! rather than a pure expression — the sequence advance needs the engine, which a `DEFAULT`
 //! expression's row-only evaluation does not have.
+//!
+//! A default written as `nextval('<sequence>')` names a sequence the user made. It is stored as
+//! written, and the insert path draws from that sequence the way it draws for a `SERIAL` column
+//! (a [`ColumnFill::Serial`] that does not own its sequence). Any other default that calls a
+//! sequence function has its calls resolved against the engine for each row it fills
+//! ([`eval_default`]).
 #![allow(clippy::wildcard_imports)]
 #![allow(
     clippy::redundant_pub_crate,
@@ -194,6 +200,10 @@ pub(super) enum ColumnFill {
         /// range and the sequence's recorded definition.
         limits: super::seqcatalog::DrawLimits,
         always: bool,
+        /// Whether the column owns the sequence, as a `SERIAL` or identity column does. A column
+        /// whose default is `nextval('<sequence>')` draws from a sequence the user made: an
+        /// explicit value does not move it, and `OVERRIDING USER VALUE` does not apply.
+        owned: bool,
     },
     /// Evaluate this `GENERATED ALWAYS AS (<expr>) STORED` expression against the fully-populated row
     /// (it references the row's other columns), in a second pass after every other column is filled.
@@ -795,19 +805,183 @@ pub(super) fn column_fills(
                         && !super::seqcatalog::is_identity(engine, txn, seq)?,
                 ),
                 always: sql.starts_with(IDENTITY_ALWAYS_PREFIX),
+                owned: true,
             }
         } else {
-            ColumnFill::Expr(crate::analyzer::analyze_default_expr(
+            let typed = crate::analyzer::analyze_default_expr(
                 &sql,
                 col.ty,
                 &StoredExprCatalog { engine, txn },
-            )?)
+            )?;
+            named_sequence_draw(&typed, col.ty, engine, txn)?
+                .unwrap_or_else(|| ColumnFill::Expr(typed))
         };
         if let Some(slot) = fills.get_mut(index) {
             *slot = Some(fill);
         }
     }
     Ok(fills)
+}
+
+/// The draw for a default that is exactly `nextval('<sequence>')` on an integer column, with the
+/// sequence resolved once for the statement as a `SERIAL` column's is: the inserting role needs
+/// the privilege a `nextval` call needs, and each draw is the sequence's next value. `None` for
+/// any other default, and for a sequence the name does not find now, which is then reported by
+/// the row that takes the default ([`eval_default`]).
+fn named_sequence_draw(
+    typed: &crate::planner::TypedExpr,
+    ty: ColumnType,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<ColumnFill>, Error> {
+    use crate::planner::TypedExprKind as K;
+    if !matches!(
+        ty.physical(),
+        ColumnType::Int | ColumnType::BigInt | ColumnType::SmallInt
+    ) {
+        return Ok(None);
+    }
+    let K::ScalarFunction {
+        func: ast::ScalarFunc::SequenceNext,
+        args,
+    } = &typed.kind
+    else {
+        return Ok(None);
+    };
+    let [
+        crate::planner::TypedExpr {
+            kind: K::Literal(ast::Value::Text(text)),
+            ..
+        },
+    ] = args.as_slice()
+    else {
+        return Ok(None);
+    };
+    let Ok(key) = super::ops::sequence_key(engine, text) else {
+        return Ok(None);
+    };
+    let Some(id) = engine.lookup_sequence(&key)? else {
+        return Ok(None);
+    };
+    Ok(Some(ColumnFill::Serial {
+        id,
+        name: key,
+        // The column's type bounds the value as it bounds any value written to it; the sequence
+        // is not the column's, so its own bounds are the only ones a draw is judged by.
+        limits: super::seqcatalog::DrawLimits::resolve(None, txn, true),
+        always: false,
+        owned: false,
+    }))
+}
+
+/// The value of the `DEFAULT` expression `expr` for one row. A sequence function in it
+/// (`'INV-' || nextval('s')`) is called against the engine for this row alone, as one in a
+/// `VALUES` row is, so each row takes a value of its own.
+pub(super) fn eval_default(
+    expr: &crate::planner::TypedExpr,
+    engine: &dyn StorageEngine,
+) -> Result<ast::Value, Error> {
+    let empty_row: Row = Vec::new();
+    if !super::ops::contains_sequence_call(expr) {
+        return super::eval::eval(expr, &empty_row);
+    }
+    let mut resolved = expr.clone();
+    super::ops::resolve_sequence_calls(&mut resolved, engine)?;
+    super::eval::eval(&resolved, &empty_row)
+}
+
+/// Refuse a default `sql` for a column of type `ty` that names a sequence that does not exist,
+/// as a `nextval` call naming it would be refused: a table whose default can never be evaluated
+/// takes no row that omits the column. The name is resolved as the row that takes the default
+/// resolves it (a qualified name in its schema, an unqualified one through the session's
+/// temporary schema and search path).
+///
+/// # Errors
+/// `42704` for a sequence that does not exist; storage errors.
+pub(super) fn check_default_sequences(
+    sql: &str,
+    ty: ColumnType,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    if draws_from_sequence(sql) || generated_expr(sql).is_some() || !mentions_sequence_call(sql) {
+        return Ok(());
+    }
+    // The statement checked the default already; one this reading cannot analyze is left to the
+    // row that takes it.
+    let Ok(typed) =
+        crate::analyzer::analyze_default_expr(sql, ty, &StoredExprCatalog { engine, txn })
+    else {
+        return Ok(());
+    };
+    for text in super::ops::sequence_literals(&typed) {
+        let key = super::ops::sequence_key(engine, &text)?;
+        if engine.lookup_sequence(&key)?.is_none() {
+            return Err(Error::ObjectNotFound(format!(
+                "sequence \"{text}\" does not exist"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the default text `sql` may call a sequence function: a cheap filter before parsing it.
+fn mentions_sequence_call(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    ["nextval", "currval", "setval"]
+        .iter()
+        .any(|name| lower.contains(name))
+}
+
+/// The columns, as `(table catalog key, column)`, whose default calls a sequence function naming
+/// the sequence `key` of schema `schema` (a `SERIAL` or identity column's sentinel is not among
+/// them; see [`tables_drawing_from`]). A qualified name in the default means that schema's
+/// sequence. An unqualified one means the sequence it finds now through the session's search
+/// path, and also a sequence of that name in the schema of the default's own table, since a row
+/// written there by a session whose search path starts with that schema finds it.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn columns_naming_sequence(
+    key: &str,
+    schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(String, String)>, Error> {
+    let bare = key.rsplit_once('.').map_or(key, |(_, name)| name);
+    let bare_lower = bare.to_lowercase();
+    let mut out = Vec::new();
+    for (table, column, sql) in all_defaults(engine, txn)? {
+        if draws_from_sequence(&sql)
+            || generated_expr(&sql).is_some()
+            || !mentions_sequence_call(&sql)
+            || !sql.to_lowercase().contains(&bare_lower)
+        {
+            continue;
+        }
+        let (table_schema, table_name) = crate::analyzer::split_qualified(&table);
+        let table_schema = table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+        let ty = engine
+            .lookup_table_as_of_in(txn, table_schema, table_name)?
+            .and_then(|t| t.columns.into_iter().find(|c| c.name == column))
+            .map_or(ColumnType::BigInt, |c| c.ty);
+        // A default that no longer analyzes names nothing a drop could break further.
+        let Ok(typed) =
+            crate::analyzer::analyze_default_expr(&sql, ty, &StoredExprCatalog { engine, txn })
+        else {
+            continue;
+        };
+        let names_it = super::ops::sequence_literals(&typed).iter().any(|text| {
+            super::ops::sequence_key(engine, text).is_ok_and(|found| found == key)
+                || (table_schema == schema
+                    && crate::analyzer::sequence_name_parts(text)
+                        .is_some_and(|parts| matches!(parts.as_slice(), [only] if only == bare)))
+        });
+        if names_it {
+            out.push((table, column));
+        }
+    }
+    Ok(out)
 }
 
 /// What [`repair_misfiled_column_defaults`] found and did.

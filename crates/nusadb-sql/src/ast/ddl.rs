@@ -993,7 +993,7 @@ pub struct AlterSequence {
     pub options: Vec<SequenceOption>,
 }
 
-/// `DROP SEQUENCE [IF EXISTS] name`.
+/// `DROP SEQUENCE [IF EXISTS] name [CASCADE | RESTRICT]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropSequence {
     /// Explicit schema qualifier: `Some(schema)` for `DROP SEQUENCE schema.s`, `None` when
@@ -1003,6 +1003,9 @@ pub struct DropSequence {
     pub name: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// Whether `CASCADE` was specified: the column defaults that use the sequence are dropped
+    /// with it instead of refusing the drop.
+    pub cascade: bool,
 }
 
 /// `TRUNCATE [TABLE] [ONLY] name [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.

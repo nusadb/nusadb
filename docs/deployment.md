@@ -1074,6 +1074,20 @@ its grants on the tables now needs `SELECT` on the view as well (`GRANT SELECT O
 move such a view to its owner's privileges, run `ALTER VIEW v RESET (security_invoker)` as its owner
 (see [Views and privileges](sql-reference.md#views-and-privileges)).
 
+**Column defaults that call `nextval`.** A column default that calls `nextval('s')`, also written
+`nextval('s'::regclass)`, now gives each row that takes it a value of its own (see
+[Column defaults that draw from a sequence](sql-reference.md#column-defaults-that-draw-from-a-sequence)).
+Before, such a table was created, but every row that left the column out was refused with `0A000`.
+A table an earlier release created with such a default takes rows after the upgrade with nothing to
+change: the default is stored as the same text and read the same way, so nothing on disk changes
+and the data format stays as it was. A role that leaves the column out needs `USAGE` or `UPDATE` on
+the sequence, as for a `SERIAL` column. Two statements that were accepted are now refused:
+declaring such a default when the sequence does not exist (`42704`), and `DROP SEQUENCE` on a
+sequence such a default draws from (`2BP01`; `DROP SEQUENCE ... CASCADE` drops the default
+instead, and is now accepted). `DROP SCHEMA ... CASCADE` now also drops a default of a table outside
+the schema that draws from one of the schema's sequences, instead of leaving a default no row can
+take.
+
 **Embedding the engine crates.** Code that links the Rust crates directly (rather than talking to
 the server) should note two changes in the release that adds two-phase commit. The
 `nusadb_core::Error` enum gains the variant `ObjectInUse` (SQLSTATE `55006`); the enum is not

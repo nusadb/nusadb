@@ -871,42 +871,76 @@ fn contains_subquery_step(expr: &TypedExpr) -> bool {
 /// with neither. Such a call inside a *subquery* is that subquery's own concern, so descent stops at
 /// subquery boundaries (mirroring [`contains_subquery`]).
 pub(crate) fn contains_sequence_call(expr: &TypedExpr) -> bool {
-    crate::stack::grow_if_short(move || contains_sequence_call_step(expr))
+    any_scalar_call(expr, &mut |func, _| {
+        func.is_sequence() || func.is_advisory()
+    })
 }
 
-/// [`contains_sequence_call`], with the stack to go on with.
-fn contains_sequence_call_step(expr: &TypedExpr) -> bool {
+/// The sequence names that the `nextval` / `currval` / `setval` calls in `expr` give as a text
+/// literal, as written, in the order they appear. A name computed at run time is not among them,
+/// and neither is a call inside a subquery.
+pub(crate) fn sequence_literals(expr: &TypedExpr) -> Vec<String> {
+    let mut names = Vec::new();
+    any_scalar_call(expr, &mut |func, args| {
+        if func.is_sequence()
+            && let Some(TypedExpr {
+                kind: crate::planner::TypedExprKind::Literal(ast::Value::Text(name)),
+                ..
+            }) = args.first()
+        {
+            names.push(name.clone());
+        }
+        false
+    });
+    names
+}
+
+/// Whether `found` answers `true` for a built-in scalar call in `expr`, given the call and its
+/// arguments, outside any subquery. Calls are visited parent first, left to right, until one
+/// answers `true`.
+fn any_scalar_call(
+    expr: &TypedExpr,
+    found: &mut dyn FnMut(ast::ScalarFunc, &[TypedExpr]) -> bool,
+) -> bool {
+    crate::stack::grow_if_short(move || any_scalar_call_step(expr, found))
+}
+
+/// [`any_scalar_call`], with the stack to go on with.
+fn any_scalar_call_step(
+    expr: &TypedExpr,
+    found: &mut dyn FnMut(ast::ScalarFunc, &[TypedExpr]) -> bool,
+) -> bool {
     use crate::planner::TypedExprKind as K;
     match &expr.kind {
         K::ScalarFunction { func, args } => {
-            func.is_sequence() || func.is_advisory() || args.iter().any(contains_sequence_call)
+            found(*func, args) || args.iter().any(|arg| any_scalar_call(arg, found))
         },
         K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
-            contains_sequence_call(left) || contains_sequence_call(right)
+            any_scalar_call(left, found) || any_scalar_call(right, found)
         },
         K::Unary { expr: inner, .. }
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => contains_sequence_call(inner),
+        | K::Cast(inner, _) => any_scalar_call(inner, found),
         K::InList {
             expr: inner, list, ..
-        } => contains_sequence_call(inner) || list.iter().any(contains_sequence_call),
+        } => any_scalar_call(inner, found) || list.iter().any(|e| any_scalar_call(e, found)),
         K::Between {
             expr: inner,
             low,
             high,
             ..
         } => {
-            contains_sequence_call(inner)
-                || contains_sequence_call(low)
-                || contains_sequence_call(high)
+            any_scalar_call(inner, found)
+                || any_scalar_call(low, found)
+                || any_scalar_call(high, found)
         },
         K::Overlaps { s1, e1, s2, e2 } => {
-            contains_sequence_call(s1)
-                || contains_sequence_call(e1)
-                || contains_sequence_call(s2)
-                || contains_sequence_call(e2)
+            any_scalar_call(s1, found)
+                || any_scalar_call(e1, found)
+                || any_scalar_call(s2, found)
+                || any_scalar_call(e2, found)
         },
         K::Like {
             expr: inner,
@@ -922,38 +956,42 @@ fn contains_sequence_call_step(expr: &TypedExpr) -> bool {
             expr: inner,
             pattern,
             ..
-        } => contains_sequence_call(inner) || contains_sequence_call(pattern),
+        } => any_scalar_call(inner, found) || any_scalar_call(pattern, found),
         K::Case {
             operand,
             branches,
             default,
         } => {
-            operand.as_deref().is_some_and(contains_sequence_call)
+            operand
+                .as_deref()
+                .is_some_and(|e| any_scalar_call(e, found))
                 || branches
                     .iter()
-                    .any(|b| contains_sequence_call(&b.when) || contains_sequence_call(&b.then))
-                || default.as_deref().is_some_and(contains_sequence_call)
+                    .any(|b| any_scalar_call(&b.when, found) || any_scalar_call(&b.then, found))
+                || default
+                    .as_deref()
+                    .is_some_and(|e| any_scalar_call(e, found))
         },
         K::Coalesce(args)
         | K::ScalarUdf { args, .. }
         | K::NusaCall { args, .. }
         | K::ArrayLiteral(args)
-        | K::SetReturning { args, .. } => args.iter().any(contains_sequence_call),
+        | K::SetReturning { args, .. } => args.iter().any(|e| any_scalar_call(e, found)),
         K::Crypto { value, key, .. } => {
-            contains_sequence_call(value) || contains_sequence_call(key)
+            any_scalar_call(value, found) || any_scalar_call(key, found)
         },
         K::QuantifiedArray { expr, array, .. } => {
-            contains_sequence_call(expr) || contains_sequence_call(array)
+            any_scalar_call(expr, found) || any_scalar_call(array, found)
         },
         K::Subscript { base, index } => {
-            contains_sequence_call(base) || contains_sequence_call(index)
+            any_scalar_call(base, found) || any_scalar_call(index, found)
         },
         K::ArraySlice { base, lower, upper } => {
-            contains_sequence_call(base)
-                || lower.as_deref().is_some_and(contains_sequence_call)
-                || upper.as_deref().is_some_and(contains_sequence_call)
+            any_scalar_call(base, found)
+                || lower.as_deref().is_some_and(|e| any_scalar_call(e, found))
+                || upper.as_deref().is_some_and(|e| any_scalar_call(e, found))
         },
-        K::Composite(op) => op.children().into_iter().any(contains_sequence_call),
+        K::Composite(op) => op.children().into_iter().any(|e| any_scalar_call(e, found)),
         // A sequence call inside a subquery is resolved when that subquery runs, not here; leaf
         // nodes carry no function call.
         K::ScalarSubquery(_)
@@ -1186,7 +1224,7 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
 /// sequence `Sq` of schema `app`). An unqualified name, quoted or not, finds the session's own
 /// temporary sequence first, then the sequence of the first schema of the session's search path
 /// that has one.
-fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
+pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<String, Error> {
     // The session's own temporary sequence of `name` (a temporary `SERIAL` column's), as a bare
     // table name finds its temporary table.
     let own_temporary = |name: &str| -> Result<Option<String>, Error> {
