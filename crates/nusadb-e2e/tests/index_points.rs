@@ -53,6 +53,10 @@ async fn a_list_of_values_is_looked_up_through_the_index() {
             "IndexScan: items using items_k (2 keys)",
         ),
         (
+            "k = ANY ('{5,7,5}'::int[])",
+            "IndexScan: items using items_k (2 keys)",
+        ),
+        (
             "k = 5 OR k = 7 OR 9 = k",
             "IndexScan: items using items_k (3 keys)",
         ),
@@ -109,6 +113,9 @@ async fn the_lookups_return_what_a_full_read_returns() {
         "k = 5 OR k = 7 OR 9 = k",
         "k = ANY (ARRAY[5, 7, NULL])",
         "id = ANY (ARRAY[1, 2, 2])",
+        "k = ANY ('{5,7}'::int[])",
+        "k = ANY ('{}'::int[])",
+        "name = ANY ('{n1,n2}'::text[]) AND v = 3",
         "k IN (5, 6) AND v IN (1, 2, 3)",
         "k = 5 AND v IN (0, 5)",
         "(k = 5 OR k = 6) AND v = 5 AND id > 100",
@@ -139,6 +146,14 @@ async fn the_lookups_return_what_a_full_read_returns() {
         (
             "SELECT id FROM T WHERE id = $1 OR id = $2 ORDER BY id",
             vec!["3", "4"],
+        ),
+        (
+            "SELECT id FROM T WHERE k = ANY ($1) ORDER BY id",
+            vec!["{5,7,7,NULL}"],
+        ),
+        (
+            "SELECT id FROM T WHERE name = ANY ($1) AND v = $2 ORDER BY id",
+            vec!["{n1,n2,n3}", "3"],
         ),
     ] {
         let indexed = bound(root, &sql.replace(" T ", " items "), &params).await;

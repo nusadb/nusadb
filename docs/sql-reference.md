@@ -1507,14 +1507,15 @@ but never used to answer a query, because the session's `TimeZone` setting chang
 (`CAST(ts AS DATE)`, `extract(hour FROM ts)`), so the key stored when a row was written need not be
 the value a later query computes. Index such a value through a stored generated column instead.
 
-A list of values for an indexed column, `col IN (a, b, c)`, `col = ANY (ARRAY[a, b])` or
-`col = a OR col = b`, is looked up through the index one value at a time, after equalities on the
-columns before it in a composite index as well (`a = 1 AND b IN (2, 3)` on an index over `(a, b)`
-reads two keys; `a IN (1, 2) AND b IN (3, 4)` reads four). `EXPLAIN` shows the scan with the number
-of keys (`IndexScan: orders using orders_customer (3 keys)`). Values bound as parameters of a
-prepared statement count as constants. At most 256 keys are looked up this way. A longer list, an
-`OR` over different columns, `NOT IN` and an `IN` list that holds a column are read with a range or
-a full scan.
+A list of values for an indexed column, `col IN (a, b, c)`, `col = ANY (ARRAY[a, b])`,
+`col = ANY ('{a,b}'::int[])` or `col = a OR col = b`, is looked up through the index one value at a
+time, after equalities on the columns before it in a composite index as well
+(`a = 1 AND b IN (2, 3)` on an index over `(a, b)` reads two keys; `a IN (1, 2) AND b IN (3, 4)`
+reads four). `EXPLAIN` shows the scan with the number of keys
+(`IndexScan: orders using orders_customer (3 keys)`). Values bound as parameters of a prepared
+statement count as constants, including an array bound to `col = ANY ($1)`. At most 256 keys are
+looked up this way. A longer list, an `OR` over different columns, `NOT IN` and an `IN` list that
+holds a column are read with a range or a full scan.
 
 In a query whose joins are all inner or cross joins, a column the `WHERE` fixes to a constant also
 fixes every column a join condition or another equality makes equal to it, when the two columns

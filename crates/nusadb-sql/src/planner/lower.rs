@@ -1199,8 +1199,17 @@ fn best_points_scan(
                 if let Some(value) = found.eq.and_then(|v| coerce_index_bound(v, column.ty)) {
                     (vec![value], found.eq_selectivity)
                 } else if let Some((values, conjunct)) = listed_values(conjuncts, col, column.ty) {
-                    let share =
-                        stats.map_or(1.0, |ctx| crate::executor::cost::selectivity(conjunct, ctx));
+                    // `= ANY (array)` is estimated as the list of its values, as `IN` is.
+                    let share = stats.map_or(1.0, |ctx| {
+                        if matches!(conjunct.kind, TypedExprKind::QuantifiedArray { .. }) {
+                            crate::executor::cost::selectivity(
+                                &values_list(col, column.ty, &values),
+                                ctx,
+                            )
+                        } else {
+                            crate::executor::cost::selectivity(conjunct, ctx)
+                        }
+                    });
                     (values, share)
                 } else {
                     break;
@@ -1261,6 +1270,66 @@ fn best_points_scan(
     best.map(|(columns, selectivity, _, scan)| (columns, selectivity, scan))
 }
 
+/// `col IN (values)` over the table's own row, for estimating the rows a list of keys reads.
+fn values_list(col: usize, ty: ColumnType, values: &[ast::Value]) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::InList {
+            expr: Box::new(TypedExpr {
+                kind: TypedExprKind::Column(col),
+                ty,
+            }),
+            list: values
+                .iter()
+                .map(|value| TypedExpr {
+                    kind: TypedExprKind::Literal(value.clone()),
+                    ty,
+                })
+                .collect(),
+            negated: false,
+        },
+        ty: ColumnType::Bool,
+    }
+}
+
+/// Pushes the elements of the array operand of `col = ANY (array)` onto `out` when it is a constant:
+/// an `ARRAY[...]` of literals, an array literal, the `{...}` text of an array cast to an array type
+/// (how a bound array parameter, `= ANY ($1)`, arrives), or such an array narrowed to a smaller
+/// element type (`'{5,7}'::int[]`). The array is computed as the scan would compute it; `false` for
+/// anything else, and when computing it fails (the scan then reports the error as before).
+fn array_values(array: &TypedExpr, out: &mut Vec<ast::Value>) -> bool {
+    if !constant_array(array) {
+        return false;
+    }
+    match crate::executor::eval::eval(array, &Vec::new()) {
+        Ok(ast::Value::Array(items)) => {
+            out.extend(items);
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether `expr` is one of the constant array shapes [`array_values`] computes.
+fn constant_array(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Literal(_) => true,
+        TypedExprKind::ArrayLiteral(items) => items
+            .iter()
+            .all(|item| matches!(item.kind, TypedExprKind::Literal(_))),
+        TypedExprKind::Cast(inner, false) => {
+            matches!(inner.kind, TypedExprKind::Literal(ast::Value::Text(_)))
+        },
+        TypedExprKind::ScalarFunction {
+            func: ast::ScalarFunc::ArrayNarrow,
+            args,
+        } => match args.as_slice() {
+            [array, ty] => constant_array(array) && matches!(ty.kind, TypedExprKind::Literal(_)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// The distinct values a conjunct lists for column `col` (`col IN (a, b)`, `col = ANY (ARRAY[a, b])`
 /// or `col = a OR col = b`, either side of each `=`), coerced to the column's type `ty`, in the order written, with the conjunct. A
 /// `NULL` in the list matches nothing and is left out. `None` when no conjunct lists the column,
@@ -1272,7 +1341,7 @@ fn listed_values<'a>(
 ) -> Option<(Vec<ast::Value>, &'a TypedExpr)> {
     let part = KeyPart::Column(col);
     for conjunct in conjuncts {
-        let mut literals: Vec<&ast::Value> = Vec::new();
+        let mut literals: Vec<ast::Value> = Vec::new();
         let listed = match &conjunct.kind {
             TypedExprKind::InList {
                 expr,
@@ -1280,7 +1349,7 @@ fn listed_values<'a>(
                 negated: false,
             } if part.is(expr) => list.iter().all(|item| match &item.kind {
                 TypedExprKind::Literal(value) => {
-                    literals.push(value);
+                    literals.push(value.clone());
                     true
                 },
                 _ => false,
@@ -1288,33 +1357,25 @@ fn listed_values<'a>(
             TypedExprKind::Binary {
                 op: ast::BinaryOp::Or,
                 ..
-            } => or_equalities(conjunct, &part, &mut literals),
+            } => {
+                let mut found: Vec<&ast::Value> = Vec::new();
+                let all = or_equalities(conjunct, &part, &mut found);
+                literals.extend(found.into_iter().cloned());
+                all
+            },
             TypedExprKind::QuantifiedArray {
                 expr,
                 op: ast::BinaryOp::Eq,
                 all: false,
                 array,
-            } if part.is(expr) => match &array.kind {
-                TypedExprKind::ArrayLiteral(items) => items.iter().all(|item| match &item.kind {
-                    TypedExprKind::Literal(value) => {
-                        literals.push(value);
-                        true
-                    },
-                    _ => false,
-                }),
-                TypedExprKind::Literal(ast::Value::Array(items)) => {
-                    literals.extend(items);
-                    true
-                },
-                _ => false,
-            },
+            } if part.is(expr) => array_values(array, &mut literals),
             _ => false,
         };
         if !listed || literals.is_empty() {
             continue;
         }
         let mut values: Vec<ast::Value> = Vec::new();
-        for value in literals {
+        for value in &literals {
             if matches!(value, ast::Value::Null) {
                 continue;
             }
