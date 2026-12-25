@@ -220,6 +220,13 @@ COMMIT;
 `LOCK TABLE name IN ACCESS SHARE MODE` and `IN ACCESS EXCLUSIVE MODE` are available inside a
 transaction; the other modes are refused.
 
+A foreign key locks the parent key, not the parent row. A transaction that inserts or updates a
+child row holds its parent's key shared until it ends, so a concurrent `DELETE` of that parent, or
+an `UPDATE` that changes its referenced key, fails with `40001`. An `UPDATE` of the parent that
+leaves its `PRIMARY KEY` and `UNIQUE` columns at the values they had commits beside the child
+insert, also when the parent table has a `BEFORE UPDATE` trigger; a key the trigger changes counts
+as changed.
+
 `INSERT ... ON CONFLICT` never fails with a duplicate key (`23505`) on its own conflict target
 because another session inserted the same new key at the same moment. Until that session commits,
 the statement fails with `40001`, as for any other key another transaction is writing. Once it has

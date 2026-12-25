@@ -4323,6 +4323,50 @@ fn update_touches_unique_columns(
     Ok(false)
 }
 
+/// The rows of `new_rows` that hold, under some `PRIMARY KEY` or `UNIQUE` constraint of `table`, a
+/// key other than the one their old image (`old_rows`, same order) held. Every row is kept when the
+/// old images are not there to compare with.
+fn rows_changing_a_unique_key(
+    table: &TableSchema,
+    old_rows: &[Row],
+    new_rows: &[Row],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<Row>, Error> {
+    if old_rows.len() != new_rows.len() {
+        return Ok(new_rows.to_vec());
+    }
+    let mut keys = Vec::new();
+    for c in engine.list_constraints_as_of(txn, table.id)? {
+        if matches!(
+            c.kind,
+            nusadb_core::ConstraintKind::PrimaryKey | nusadb_core::ConstraintKind::Unique
+        ) {
+            keys.push((
+                constraint_ordinals(table, &c.columns)?,
+                c.nulls_not_distinct,
+            ));
+        }
+    }
+    Ok(old_rows
+        .iter()
+        .zip(new_rows)
+        .filter(|(old, new)| {
+            keys.iter().any(|(ordinals, nnd)| {
+                match (
+                    unique_key(old, ordinals, *nnd),
+                    unique_key(new, ordinals, *nnd),
+                ) {
+                    (Some(a), Some(b)) => !unique_key_eq(&a, &b),
+                    (None, None) => false,
+                    _ => true,
+                }
+            })
+        })
+        .map(|(_, new)| new.clone())
+        .collect())
+}
+
 /// The key tuple of `row` for a constraint's columns. With the standard `NULLS DISTINCT` semantics
 /// (`nulls_not_distinct = false`), a `NULL` key column yields `None` — such a row does not participate
 /// in `UNIQUE`, since `NULL` is distinct from everything, including `NULL`. With `NULLS NOT DISTINCT`,
@@ -6849,8 +6893,12 @@ fn run_update_single(
         // snapshot blind to the other and would both commit a duplicate. The no-wait key lock over
         // the rows actually written makes the second writer abort here, exactly as the INSERT path
         // (`enforce_unique_on_insert`) does. (The deeper frozen-snapshot case under RR/SER is
-        // handled by the engine.)
-        lock_unique_keys(&plan.table, &updated_rows, engine, txn)?;
+        // handled by the engine.) A row that keeps every key it had writes no new key and takes no
+        // lock: a BEFORE trigger makes every column count as assigned, and locking a key the row
+        // already held would conflict with a concurrent child row that references it.
+        let changing =
+            rows_changing_a_unique_key(&plan.table, &old_for_unique, &updated_rows, engine, txn)?;
+        lock_unique_keys(&plan.table, &changing, engine, txn)?;
         let rewritten: HashSet<Tid> = to_update.iter().map(|(tid, _, _)| *tid).collect();
         // Fast path: probe each constraint's backing index for the new keys in O(log n) under the
         // latest-committed view, instead of the two whole-table scan+sort checks. Falls back to those
@@ -8294,7 +8342,10 @@ fn commit_merge_updates(
         // two MERGE statements that update different rows to the *same* new key each scan a
         // snapshot blind to the other and would both commit a duplicate. The no-wait key lock over
         // the rows actually written makes the second writer abort, exactly as the INSERT path does.
-        lock_unique_keys(table, &new_rows, engine, txn)?;
+        // A row that keeps its keys takes no lock, as in UPDATE.
+        let old_rows: Vec<Row> = updates.iter().map(|(_, o, _)| o.clone()).collect();
+        let changing = rows_changing_a_unique_key(table, &old_rows, &new_rows, engine, txn)?;
+        lock_unique_keys(table, &changing, engine, txn)?;
         let deleted_tids: HashSet<Tid> = deletes.iter().map(|(t, _)| *t).collect();
         let updated: HashMap<Tid, &Row> = updates.iter().map(|(t, _, n)| (*t, n)).collect();
         // The deletes are already applied, so a fresh scan no longer sees those rows; the updates
