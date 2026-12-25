@@ -1118,7 +1118,7 @@ directory records which one:
 | File | Holds |
 | --- | --- |
 | `global/format` | the cluster format: the `global/` and `base/<db>/` layout and the database catalog |
-| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database; 4, or 5 when encrypted, once index names repeat across schemas) |
+| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database; 4, or 5 when encrypted, once index names repeat across schemas; 6, or 7 when encrypted, once the database holds a table with a `json` column) |
 | `<archive>/<db>/format` | the data format of a `--wal-archive-dir` archive |
 
 Each file also names the release that last wrote it, for example:
@@ -1160,6 +1160,13 @@ encrypted database by its format number, with nothing changed.
 Formats 4 and 5 are formats 2 and 3 in a database where two schemas have held indexes of one name
 (see **Index names per schema** below). Nothing in the files changes; the number keeps a
 release that reads one list of index names per database from opening it.
+
+Formats 6 and 7 are formats 4 and 5 in a database that holds a table with a `json` column. Such a
+column may hold a value as the text it was given, in a form a release that reads only formats up to
+5 would misread, so that release refuses the database by its number instead. A database is raised to format 6 or 7 when a table with a `json` column is
+created in it or given one, and **the first time this release opens a database that already holds
+such a table, before anything is written to it**. A database without a `json` column keeps its
+format, and older releases keep opening it.
 
 **When the format changes.** A release that changes how anything on disk is written, in a way an
 older release cannot read, raises the format number, and its release notes say so. Patch releases

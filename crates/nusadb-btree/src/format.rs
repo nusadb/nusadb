@@ -27,7 +27,7 @@ use nusadb_core::{Error, Result};
 use crate::crypt::{io_at, io_from_to};
 
 /// The newest data format this release reads and writes.
-pub const FORMAT_VERSION: u32 = ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION;
+pub const FORMAT_VERSION: u32 = ENCRYPTED_JSON_TEXT_FORMAT_VERSION;
 
 /// The data format of an unencrypted directory.
 ///
@@ -58,12 +58,30 @@ pub const PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION: u32 = 4;
 /// Format 5 is to the encrypted format 3 what format 4 is to format 2.
 pub const ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION: u32 = 5;
 
+/// The data format of an unencrypted directory that holds a table with a `json` column.
+///
+/// Format 6 is format 4 whose `json` columns may hold a document as the text it was given rather
+/// than in the normalized form earlier releases store for `json` and `jsonb` alike. The row slot
+/// of such a value starts with a byte an earlier release would take for part of the document, so
+/// a release that reads only formats up to 5 must refuse the directory instead of reading it. A
+/// directory is raised to format 6 before a table with a `json` column is created or given one,
+/// and when it opens while it holds such a table; it stays there. A directory that never held a
+/// `json` column keeps its format, which older releases keep opening. Format 6 also allows index
+/// names that repeat across schemas, as format 4 does: no release that reads format 6 needs the
+/// two told apart.
+pub const PLAIN_JSON_TEXT_FORMAT_VERSION: u32 = 6;
+
+/// Format 7 is to the encrypted formats 3 and 5 what format 6 is to formats 2 and 4.
+pub const ENCRYPTED_JSON_TEXT_FORMAT_VERSION: u32 = 7;
+
 /// Whether data format `version` is one of an encrypted directory.
 #[must_use]
 pub const fn is_encrypted_format(version: u32) -> bool {
     matches!(
         version,
-        ENCRYPTED_FORMAT_VERSION | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+        ENCRYPTED_FORMAT_VERSION
+            | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+            | ENCRYPTED_JSON_TEXT_FORMAT_VERSION
     )
 }
 
@@ -72,8 +90,30 @@ pub const fn is_encrypted_format(version: u32) -> bool {
 pub const fn has_schema_index_names(version: u32) -> bool {
     matches!(
         version,
-        PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+        PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+            | ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
+            | PLAIN_JSON_TEXT_FORMAT_VERSION
+            | ENCRYPTED_JSON_TEXT_FORMAT_VERSION
     )
+}
+
+/// Whether data format `version` allows `json` values kept as their input text.
+#[must_use]
+pub const fn has_json_text(version: u32) -> bool {
+    matches!(
+        version,
+        PLAIN_JSON_TEXT_FORMAT_VERSION | ENCRYPTED_JSON_TEXT_FORMAT_VERSION
+    )
+}
+
+/// Data format `version` with `json` values kept as their input text allowed.
+#[must_use]
+pub const fn with_json_text(version: u32) -> u32 {
+    if is_encrypted_format(version) {
+        ENCRYPTED_JSON_TEXT_FORMAT_VERSION
+    } else {
+        PLAIN_JSON_TEXT_FORMAT_VERSION
+    }
 }
 
 /// Data format `version` with index names that repeat across schemas allowed.
@@ -201,8 +241,11 @@ pub(crate) fn check_format(wal: &Path, encrypted: bool) -> Result<()> {
         )));
     }
     // Index names that repeat across schemas keep the directory in format 4.
-    if found == Some(PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION) {
-        return record(wal, PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION);
+    if let Some(
+        version @ (PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION | PLAIN_JSON_TEXT_FORMAT_VERSION),
+    ) = found
+    {
+        return record(wal, version);
     }
     check_with(wal, PLAIN_FORMAT_VERSION, UPGRADES)
 }
@@ -216,8 +259,12 @@ fn check_encrypted(wal: &Path) -> Result<()> {
         // Let the general check word the refusal.
         return check_with(wal, FORMAT_VERSION, UPGRADES);
     }
-    if found == Some(ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION) {
-        return record(wal, ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION);
+    if let Some(
+        version
+        @ (ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION | ENCRYPTED_JSON_TEXT_FORMAT_VERSION),
+    ) = found
+    {
+        return record(wal, version);
     }
     // Only a directory that holds nothing yet becomes format 3: data written in an older format
     // is unencrypted, and recording it as encrypted would make it unreadable.
@@ -442,6 +489,54 @@ mod tests {
             with_schema_index_names(ENCRYPTED_FORMAT_VERSION),
             ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
         );
+    }
+
+    #[test]
+    fn json_text_formats_keep_their_number_and_cover_repeated_index_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("btree.wal");
+        std::fs::write(&wal, b"records").unwrap();
+        write_format(&wal, PLAIN_JSON_TEXT_FORMAT_VERSION).unwrap();
+        check_format(&wal, false).unwrap();
+        assert_eq!(
+            read_format(&wal).unwrap(),
+            Some(PLAIN_JSON_TEXT_FORMAT_VERSION)
+        );
+        // Format 7 is encrypted: without its key envelope it is refused, not read as plain.
+        write_format(&wal, ENCRYPTED_JSON_TEXT_FORMAT_VERSION).unwrap();
+        let err = check_format(&wal, false).unwrap_err().to_string();
+        assert!(err.contains("key envelope"), "{err}");
+        for (from, to) in [
+            (PLAIN_FORMAT_VERSION, PLAIN_JSON_TEXT_FORMAT_VERSION),
+            (
+                PLAIN_SCHEMA_INDEX_NAMES_FORMAT_VERSION,
+                PLAIN_JSON_TEXT_FORMAT_VERSION,
+            ),
+            (ENCRYPTED_FORMAT_VERSION, ENCRYPTED_JSON_TEXT_FORMAT_VERSION),
+            (
+                ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION,
+                ENCRYPTED_JSON_TEXT_FORMAT_VERSION,
+            ),
+            (
+                PLAIN_JSON_TEXT_FORMAT_VERSION,
+                PLAIN_JSON_TEXT_FORMAT_VERSION,
+            ),
+        ] {
+            assert_eq!(with_json_text(from), to, "{from}");
+            assert!(has_json_text(to) && has_schema_index_names(to));
+            assert!(!has_json_text(from) || from == to);
+        }
+        assert_eq!(
+            with_schema_index_names(PLAIN_JSON_TEXT_FORMAT_VERSION),
+            PLAIN_JSON_TEXT_FORMAT_VERSION
+        );
+        assert!(is_encrypted_format(ENCRYPTED_JSON_TEXT_FORMAT_VERSION));
+        assert!(!is_encrypted_format(PLAIN_JSON_TEXT_FORMAT_VERSION));
+        // A format past the newest this release reads is refused untouched.
+        write_format(&wal, FORMAT_VERSION + 1).unwrap();
+        let err = check_format(&wal, false).unwrap_err().to_string();
+        assert!(err.contains("reads data format 7 and older"), "{err}");
+        assert_eq!(read_format(&wal).unwrap(), Some(FORMAT_VERSION + 1));
     }
 
     #[test]
