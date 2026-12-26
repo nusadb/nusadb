@@ -1558,6 +1558,11 @@ fn slt_p3_partial_index_ddl() {
 }
 
 #[test]
+fn slt_p3_ordered_range_bounds() {
+    run_slt("tests/slt/p3_filter/ordered_range_bounds.slt");
+}
+
+#[test]
 fn slt_p3_bytea_keys() {
     run_slt("tests/slt/p3_filter/bytea_keys.slt");
 }

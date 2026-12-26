@@ -1,0 +1,333 @@
+# `WHERE a = x AND b <op> y ORDER BY b LIMIT n` over an index on `(a, b)`: the bound on `b`
+# becomes part of the index range and the ordered read still stops after the LIMIT, in either
+# direction, with a bound on one side or both. The same holds for the read of the next value after
+# a bound over a longer index, and for an `ORDER BY` that repeats a column the WHERE fixes. An
+# integer literal against a BIGINT key is a value of that key's type. Every query also runs against
+# a copy of the table with no index (`ev_plain`), and the two must return the same rows.
+
+statement ok
+CREATE TABLE ev (id BIGINT NOT NULL, tenant INT NOT NULL, ts BIGINT NOT NULL, service TEXT NOT NULL, note TEXT)
+
+statement ok
+INSERT INTO ev SELECT g, g % 4, g, 'svc-' || lpad((g % 7)::text, 2, '0'), CASE WHEN g % 5 = 0 THEN NULL ELSE 'n' || g END FROM generate_series(1, 2000) g
+
+statement ok
+CREATE TABLE ev_plain AS SELECT * FROM ev
+
+statement ok
+CREATE INDEX ev_tenant_ts ON ev (tenant, ts)
+
+statement ok
+CREATE INDEX ev_tenant_service_ts ON ev (tenant, service, ts)
+
+statement ok
+CREATE TABLE big (project_id BIGINT NOT NULL, ts BIGINT NOT NULL, payload TEXT)
+
+statement ok
+INSERT INTO big SELECT g % 4, g, 'p' || g FROM generate_series(1, 2000) g
+
+statement ok
+CREATE TABLE big_plain AS SELECT * FROM big
+
+statement ok
+CREATE INDEX big_p_ts ON big (project_id, ts)
+
+# a lower bound, descending: no sort, the read is capped
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 1 AND ts >= 1000 ORDER BY ts DESC LIMIT 5
+----
+Limit 5
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_ts
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts >= 1000 ORDER BY ts DESC LIMIT 5
+----
+1997
+1993
+1989
+1985
+1981
+
+query I
+SELECT ts FROM ev_plain WHERE tenant = 1 AND ts >= 1000 ORDER BY ts DESC LIMIT 5
+----
+1997
+1993
+1989
+1985
+1981
+
+# a lower bound, ascending
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 1 AND ts > 1000 ORDER BY ts LIMIT 3
+----
+Limit 3
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_ts
+
+query IT
+SELECT ts, note FROM ev WHERE tenant = 1 AND ts > 1000 ORDER BY ts LIMIT 3
+----
+1001 n1001
+1005 NULL
+1009 n1009
+
+query IT
+SELECT ts, note FROM ev_plain WHERE tenant = 1 AND ts > 1000 ORDER BY ts LIMIT 3
+----
+1001 n1001
+1005 NULL
+1009 n1009
+
+# bounds on both sides, either direction, written either way round or as BETWEEN
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 2 AND ts >= 100 AND 300 > ts ORDER BY ts DESC LIMIT 4
+----
+Limit 4
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_ts
+
+query I
+SELECT ts FROM ev WHERE tenant = 2 AND ts >= 100 AND 300 > ts ORDER BY ts DESC LIMIT 4
+----
+298
+294
+290
+286
+
+query I
+SELECT ts FROM ev_plain WHERE tenant = 2 AND ts >= 100 AND 300 > ts ORDER BY ts DESC LIMIT 4
+----
+298
+294
+290
+286
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 2 AND ts BETWEEN 101 AND 299 ORDER BY ts LIMIT 4
+----
+Limit 4
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_ts
+
+query I
+SELECT ts FROM ev WHERE tenant = 2 AND ts BETWEEN 101 AND 299 ORDER BY ts LIMIT 4
+----
+102
+106
+110
+114
+
+query I
+SELECT ts FROM ev_plain WHERE tenant = 2 AND ts BETWEEN 101 AND 299 ORDER BY ts LIMIT 4
+----
+102
+106
+110
+114
+
+# an upper bound only, with an offset
+
+query I
+SELECT ts FROM ev WHERE tenant = 3 AND ts < 40 ORDER BY ts DESC LIMIT 3 OFFSET 2
+----
+31
+27
+23
+
+query I
+SELECT ts FROM ev_plain WHERE tenant = 3 AND ts < 40 ORDER BY ts DESC LIMIT 3 OFFSET 2
+----
+31
+27
+23
+
+# an empty range, and a range that holds fewer rows than the LIMIT
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts > 5000 ORDER BY ts DESC LIMIT 5
+----
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts >= 300 AND ts < 300 ORDER BY ts LIMIT 5
+----
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts > 1990 ORDER BY ts DESC LIMIT 50
+----
+1997
+1993
+
+query I
+SELECT ts FROM ev_plain WHERE tenant = 1 AND ts > 1990 ORDER BY ts DESC LIMIT 50
+----
+1997
+1993
+
+# a second bound on one side is not part of the range, so the read is not capped; the rows are
+# still the right ones
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 1 AND ts > 100 AND ts > 1900 ORDER BY ts LIMIT 2
+----
+Limit 2
+  Project (1 column(s))
+    Sort (1 key(s)) top-2
+      Filter
+        IndexScan: ev using ev_tenant_ts
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts > 100 AND ts > 1900 ORDER BY ts LIMIT 2
+----
+1901
+1905
+
+# a NULL bound matches no row
+
+query I
+SELECT ts FROM ev WHERE tenant = 1 AND ts > NULL ORDER BY ts LIMIT 2
+----
+
+# the next value after a bound over (tenant, service, ts), with or without the fixed column in the
+# ORDER BY
+
+query T
+EXPLAIN SELECT service FROM ev WHERE tenant = 1 AND service > 'svc-01' ORDER BY service LIMIT 1
+----
+Limit 1
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_service_ts
+
+query T
+SELECT service FROM ev WHERE tenant = 1 AND service > 'svc-01' ORDER BY service LIMIT 1
+----
+svc-02
+
+query T
+EXPLAIN SELECT service FROM ev WHERE tenant = 1 AND service > 'svc-01' ORDER BY tenant, service LIMIT 1
+----
+Limit 1
+  Project (1 column(s))
+    Filter
+      IndexScan: ev using ev_tenant_service_ts
+
+query T
+SELECT service FROM ev WHERE tenant = 1 AND service > 'svc-01' ORDER BY tenant, service LIMIT 1
+----
+svc-02
+
+query T
+SELECT service FROM ev WHERE tenant = 1 AND service < 'svc-03' ORDER BY tenant DESC, service DESC LIMIT 1
+----
+svc-02
+
+query T
+SELECT service FROM ev_plain WHERE tenant = 1 AND service < 'svc-03' ORDER BY tenant DESC, service DESC LIMIT 1
+----
+svc-02
+
+query T
+SELECT service FROM ev WHERE tenant = 1 AND service > 'svc-06' ORDER BY service LIMIT 1
+----
+
+# the ordering columns after the fixed one, the first of them bounded
+
+query IT
+SELECT ts, service FROM ev WHERE tenant = 0 AND service >= 'svc-05' ORDER BY service, ts LIMIT 3
+----
+12 svc-05
+40 svc-05
+68 svc-05
+
+query IT
+SELECT ts, service FROM ev_plain WHERE tenant = 0 AND service >= 'svc-05' ORDER BY service, ts LIMIT 3
+----
+12 svc-05
+40 svc-05
+68 svc-05
+
+# a mix of directions keeps the sort
+
+query T
+EXPLAIN SELECT ts FROM ev WHERE tenant = 0 AND service >= 'svc-05' ORDER BY service, ts DESC LIMIT 3
+----
+Limit 3
+  Project (1 column(s))
+    Sort (2 key(s)) top-3
+      Filter
+        IndexScan: ev using ev_tenant_service_ts
+
+# an integer literal against a BIGINT key: the ordered read, without statistics and with them
+
+query T
+EXPLAIN SELECT ts FROM big WHERE project_id = 1 ORDER BY ts DESC LIMIT 3
+----
+Limit 3
+  Project (1 column(s))
+    Filter
+      IndexScan: big using big_p_ts
+
+query I
+SELECT ts FROM big WHERE project_id = 1 ORDER BY ts DESC LIMIT 3
+----
+1997
+1993
+1989
+
+query I
+SELECT ts FROM big_plain WHERE project_id = 1 ORDER BY ts DESC LIMIT 3
+----
+1997
+1993
+1989
+
+query I
+SELECT ts FROM big WHERE project_id = 1 AND ts <= 1000 ORDER BY ts DESC LIMIT 3
+----
+997
+993
+989
+
+statement ok
+ANALYZE big
+
+query T
+EXPLAIN SELECT ts FROM big WHERE project_id = 1 ORDER BY ts DESC LIMIT 3
+----
+Limit 3 (est. rows=1 cost=12.4)
+  Project (1 column(s)) (est. rows=1 cost=12.4)
+    Filter (est. rows=1 cost=12.3)
+      IndexScan: big using big_p_ts (est. rows=3 cost=12.0)
+
+query I
+SELECT ts FROM big WHERE project_id = 1 ORDER BY ts DESC LIMIT 3
+----
+1997
+1993
+1989
+
+# an integer literal that does not fit the key's values matches nothing, as on the full scan
+
+query I
+SELECT ts FROM big WHERE project_id = 9223372036854775807 ORDER BY ts LIMIT 3
+----
+
+# a value the key cannot hold exactly keeps the sort
+
+query T
+EXPLAIN SELECT ts FROM big WHERE project_id = 1.5 ORDER BY ts DESC LIMIT 3
+----
+Limit 3 (est. rows=0 cost=2200.0)
+  Project (1 column(s)) (est. rows=0 cost=2200.0)
+    Sort (1 key(s)) top-3 (est. rows=0 cost=2200.0)
+      Filter (est. rows=0 cost=2200.0)
+        SeqScan: big (project 2/3 cols) (est. rows=2000 cost=2000.0)

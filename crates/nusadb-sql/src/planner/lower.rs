@@ -1785,13 +1785,20 @@ fn try_ordered_index_scan(
         .or_else(|| try_partial_ordered_scan(op, order_by, indexes))
 }
 
-/// The capped ordered read of a multi-column index whose leading columns the `WHERE` fixes to one
-/// value each, and whose next columns are the `ORDER BY` keys: `WHERE tenant = 1 ORDER BY id LIMIT
-/// 10` over an index on `(tenant, id)`. The rows of one prefix lie in the index in key order, so the
-/// read stops after `cap` of them instead of reading the whole prefix and sorting it. The `WHERE`
-/// must be exactly those equalities, each a literal of its column's own type, so the index range
-/// keeps every row the retained `Filter` keeps; the ordering columns must be `NOT NULL`, as for any
-/// sort served by an index.
+/// The capped ordered read of an index whose leading columns the `WHERE` fixes to one value each,
+/// and whose next columns are the `ORDER BY` keys: `WHERE tenant = 1 ORDER BY id LIMIT 10` over an
+/// index on `(tenant, id)`. The rows of one prefix lie in the index in key order, so the read stops
+/// after `cap` of them instead of reading the whole prefix and sorting it. The first ordering column
+/// may also be bounded, on one side or both (`AND id >= 1000`): the bound becomes part of the index
+/// range, and the rows in it are still in order, so the read of the next value after a bound
+/// (`WHERE tenant = 1 AND service > 'a' ORDER BY service LIMIT 1` over `(tenant, service, at)`) reads
+/// one row. An `ORDER BY` key the `WHERE` fixes orders nothing and is left out
+/// (`ORDER BY tenant, id`).
+///
+/// The `WHERE` must be exactly those equalities and at most one lower and one upper bound, each a
+/// literal the key part takes as its value ([`key_value`]), so the index range holds exactly the
+/// rows the retained `Filter` keeps and stopping at `cap` rows loses none; the ordering columns must
+/// be `NOT NULL`, as for any sort served by an index.
 fn prefix_fixed_capped_scan(
     op: &PhysicalOperator,
     order_by: &[OrderByKey],
@@ -1806,38 +1813,39 @@ fn prefix_fixed_capped_scan(
     else {
         return None;
     };
-    let (direction, order_cols) = ordered_scan_keys(table, order_by)?;
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(predicate, &mut conjuncts);
+    // The equalities first: each fixes one column to a value its key takes.
     let mut fixed: Vec<usize> = Vec::with_capacity(conjuncts.len());
-    for conjunct in &conjuncts {
-        let TypedExprKind::Binary {
-            left,
-            op: ast::BinaryOp::Eq,
-            right,
-        } = &conjunct.kind
-        else {
-            return None;
-        };
-        let (column, value) = match (&left.kind, &right.kind) {
-            (TypedExprKind::Column(c), TypedExprKind::Literal(v))
-            | (TypedExprKind::Literal(v), TypedExprKind::Column(c)) => (*c, v),
-            _ => return None,
-        };
-        if left.ty != right.ty
-            || !is_index_safe_value(value)
-            || matches!(value, ast::Value::Null)
-            || fixed.contains(&column)
-            || order_cols.contains(&column)
-        {
-            return None;
+    let mut ranges: Vec<&TypedExpr> = Vec::new();
+    for &conjunct in &conjuncts {
+        match col_op_literal(conjunct) {
+            Some((column, ast::BinaryOp::Eq, value)) => {
+                let ty = table.columns.get(column)?.ty;
+                if key_value(value, ty).is_none() || fixed.contains(&column) {
+                    return None;
+                }
+                fixed.push(column);
+            },
+            _ => ranges.push(conjunct),
         }
-        fixed.push(column);
     }
+    // The ordering keys the equalities leave free: one direction, bare `NOT NULL` columns.
+    let free: Vec<OrderByKey> = order_by
+        .iter()
+        .filter(|key| !matches!(key.expr.kind, TypedExprKind::Column(c) if fixed.contains(&c)))
+        .cloned()
+        .collect();
+    let (direction, order_cols) = ordered_scan_keys(table, &free)?;
+    // The rest bound the first free ordering column: at most one lower and one upper bound.
+    let first = *order_cols.first()?;
+    let (lower, upper) = bounds_on(&ranges, first, table.columns.get(first)?.ty)?;
     let k = fixed.len();
+    if lower > 1 || upper > 1 || (k == 0 && lower + upper == 0) {
+        return None;
+    }
     let meta = indexes.iter().find(|meta| {
         meta.predicate.is_none()
-            && k > 0
             && meta
                 .columns
                 .get(..k)
@@ -1856,8 +1864,12 @@ fn prefix_fixed_capped_scan(
     else {
         return None;
     };
-    // The range must be exactly the fixed prefix: every key starting with those values.
-    if !matches!((&lo, &hi), (Bound::Included(l), Bound::Included(h)) if l == h && l.len() == k) {
+    // The range must be the fixed prefix, extended on each side by that side's bound if any.
+    let side_fits = |side: &Bound<Vec<ast::Value>>, bounded: bool| match side {
+        Bound::Included(key) | Bound::Excluded(key) => key.len() == k + usize::from(bounded),
+        Bound::Unbounded => k == 0 && !bounded,
+    };
+    if !side_fits(&lo, lower == 1) || !side_fits(&hi, upper == 1) {
         return None;
     }
     Some(PhysicalOperator::Filter {
@@ -1873,6 +1885,46 @@ fn prefix_fixed_capped_scan(
         }),
         predicate: predicate.clone(),
     })
+}
+
+/// How many lower and upper bounds `conjuncts` put on column `col` of type `ty`, when every one of
+/// them is a comparison of `col` with a literal its key takes ([`key_value`]) or a plain
+/// `BETWEEN` of two such literals; `None` for any other conjunct.
+fn bounds_on(conjuncts: &[&TypedExpr], col: usize, ty: ColumnType) -> Option<(usize, usize)> {
+    let (mut lower, mut upper) = (0_usize, 0_usize);
+    for conjunct in conjuncts {
+        if let TypedExprKind::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+            symmetric: false,
+        } = &conjunct.kind
+            && matches!(expr.kind, TypedExprKind::Column(c) if c == col)
+        {
+            let (TypedExprKind::Literal(low), TypedExprKind::Literal(high)) =
+                (&low.kind, &high.kind)
+            else {
+                return None;
+            };
+            key_value(low, ty)?;
+            key_value(high, ty)?;
+            lower += 1;
+            upper += 1;
+            continue;
+        }
+        let (column, op, value) = col_op_literal(conjunct)?;
+        if column != col {
+            return None;
+        }
+        key_value(value, ty)?;
+        match op {
+            ast::BinaryOp::Gt | ast::BinaryOp::GtEq => lower += 1,
+            ast::BinaryOp::Lt | ast::BinaryOp::LtEq => upper += 1,
+            _ => return None,
+        }
+    }
+    Some((lower, upper))
 }
 
 /// The capped ordered scans of [`try_ordered_index_scan`]: those whose rows the retained `Filter`
