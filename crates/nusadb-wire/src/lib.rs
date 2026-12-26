@@ -33,7 +33,7 @@ pub use frame::Frame;
 pub use messages::{BackendMessage, ColumnMeta, DescribeTarget, FrontendMessage, TxnStatus};
 pub use metrics::Metrics;
 pub use server::{
-    Connection, ServerConfig, handle_client, handle_client_with, serve,
+    Connection, EngineCatalog, ServerConfig, handle_client, handle_client_with, serve,
     serve_cluster_with_shutdown, serve_with_shutdown,
 };
 pub use value::encode_binary;

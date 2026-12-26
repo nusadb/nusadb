@@ -63,6 +63,15 @@ randomness. `PageStore` has four implementations that matter: `MemPageStore` and
 
 `nusadb-core` itself is `#![forbid(unsafe_code)]` and depends on nothing internal.
 
+The analyzer asks its questions about names, privileges and metadata through the `Catalog` trait
+(`nusadb-sql/src/analyzer/mod.rs`). The full implementation over an engine is
+`nusadb_wire::EngineCatalog`, the one every connection uses; an application that analyzes
+statements itself builds one per statement with `EngineCatalog::new(engine, txn, user, settings)`.
+A smaller catalog keeps the trait's defaults for what it does not answer, and the defaults for
+inheritance and partitions answer that there are none: through such a catalog a query on a
+partitioned or inherited parent reads the parent's own storage only, which for a partitioned table
+is empty. Analyze with `EngineCatalog` wherever the database may hold either.
+
 ## Changing the treaty
 
 A change to `StorageEngine` touches both halves of the engine, so treat it as an API change:

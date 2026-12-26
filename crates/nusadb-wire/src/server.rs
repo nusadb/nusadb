@@ -7949,7 +7949,13 @@ fn run_stmt_in_state(
 /// connections: a non-superuser's policy selection and superuser bypass here agree with the
 /// `CURRENT_USER` the predicate evaluates against at execution (the wire runs the statement with the
 /// same user via [`execute_in_txn_as`](nusadb_sql::execute_in_txn_as)).
-struct EngineCatalog<'a> {
+///
+/// It answers every question the analyzer asks: privileges, row-level security, views, routines,
+/// types, sequences, indexes and statistics, inheritance and partitions. An application that runs
+/// statements on an engine without the server analyzes them with it, so a query on a partitioned
+/// table reads its partitions and is checked as a connection's would be. Build one per statement,
+/// over the transaction the statement runs in.
+pub struct EngineCatalog<'a> {
     engine: &'a dyn StorageEngine,
     txn: TxnId,
     user: &'a str,
@@ -7980,9 +7986,25 @@ struct EngineCatalog<'a> {
     view_roles: nusadb_sql::rbac::ViewRoleSessions,
 }
 
+impl std::fmt::Debug for EngineCatalog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineCatalog")
+            .field("txn", &self.txn)
+            .field("user", &self.user)
+            .field("search_path", &self.search_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> EngineCatalog<'a> {
-    /// Build a catalog whose search path reflects the connection's `search_path` setting.
-    fn new(
+    /// The catalog for one statement of `user` run under `txn`, with the session settings
+    /// `settings` (`search_path` and `timezone` among them; an empty map for the defaults).
+    ///
+    /// Building it marks the start of a statement in `txn` (see
+    /// [`StorageEngine::begin_statement`]), so build it once per statement, before the statement
+    /// is analyzed.
+    #[must_use]
+    pub fn new(
         engine: &'a dyn StorageEngine,
         txn: TxnId,
         user: &'a str,
