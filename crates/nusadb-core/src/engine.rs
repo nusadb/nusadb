@@ -519,9 +519,10 @@ pub const PUBLIC_SCHEMA: &str = "public";
 /// The marker table of SQL catalogs that file types by schema, in [`PUBLIC_SCHEMA`].
 ///
 /// The SQL layer creates it before its catalogs first file a type, a domain or a materialized view
-/// in another schema, or record the schema a type name of a view or policy was bound to. A release that predates these catalogs would misread them, so an
-/// engine that keeps a data format version raises it before such a table is created and keeps it
-/// raised while the table exists. The table holds no rows; only its presence counts.
+/// in another schema, or record the schema a type name of a view or policy was bound to. A release
+/// that predates these catalogs would misread them, so an engine that keeps a data format version
+/// raises it before such a table is created and keeps it raised while the table exists. The table
+/// holds no rows; only its presence counts.
 pub const SCHEMA_TYPE_NAMES_CATALOG: &str = "nusadb_schema_type_names";
 
 /// A table's persisted schema, as returned by the catalog.

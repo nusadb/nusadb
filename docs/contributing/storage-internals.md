@@ -129,19 +129,18 @@ a scan of a table larger than memory stays within the cache.
 
 ## Data format
 
-Each database directory records its format in `btree.wal.format`. An unencrypted directory is
-format 2 and an encrypted one format 3. The first time an index takes a name that an index of
-another schema already holds, the directory is raised to format 4 (5 when encrypted), before the
-index is made, and stays there; a release that reads only format 2 or 3 refuses it. A directory
-that holds a durable table with a `json` column is raised to format 6 (7 when encrypted), before
-such a table is created or given such a column and at the first open of a directory an earlier
-release wrote with one, because a `json` value may then be kept as its input text in a row slot an
-earlier release would misread; formats 6 and 7 also cover what 4 and 5 allow. A directory that
-holds the table `nusadb_schema_type_names` is raised to format 8 (9 when encrypted), before that
-table is created and at the first open of a directory that holds it. The SQL layer creates the
-table, empty, before its catalogs first file a type, a domain or a materialized view outside
-`public`, which an earlier release would read as a `public` object; formats 8 and 9 also cover what
-6 and 7 allow. The sealed
+Each database directory records its format in `btree.wal.format`. An unencrypted directory is format
+2 and an encrypted one format 3. The first time an index takes a name that an index of another
+schema already holds, the directory is raised to format 4 (5 when encrypted), before the index is
+made, and stays there; a release that reads only format 2 or 3 refuses it. A directory that holds a
+durable table with a `json` column is raised to format 6 (7 when encrypted), before such a table is
+created or given such a column and at the first open of a directory an earlier release wrote with
+one, because a `json` value may then be kept as its input text in a row slot an earlier release
+would misread; formats 6 and 7 also cover what 4 and 5 allow. A directory that holds the table
+`nusadb_schema_type_names` is raised to format 8 (9 when encrypted), before that table is created
+and at the first open of a directory that holds it. The SQL layer creates the table, empty, before
+its catalogs first file a type, a domain or a materialized view outside `public`, which an earlier
+release would read as a `public` object; formats 8 and 9 also cover what 6 and 7 allow. The sealed
 checkpoint image is image version 4. An engine reads the format file before anything else and
 refuses a directory written in a newer format untouched, so a newer record kind is never mistaken
 for a torn tail. An older format is brought up to date by the release's upgrade steps before it
