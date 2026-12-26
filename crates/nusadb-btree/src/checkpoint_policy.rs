@@ -123,10 +123,10 @@ pub enum CheckpointTick {
 
 /// One evaluation of the policy.
 ///
-/// It reads the log length and checkpoints when it is past `threshold_bytes`, when the pages changed since the last checkpoint fill half the page cache,
-/// or when a full rewrite was asked for. With `pause`, hold new transactions for at most that
-/// long so the running ones drain; without it, try only the plain checkpoint, which running
-/// transactions refuse.
+/// It reads the log length and checkpoints when it is past `threshold_bytes`, when the pages
+/// changed since the last checkpoint fill half the page cache, or when a full rewrite was asked
+/// for. With `pause`, hold new transactions for at most that long so the running ones drain;
+/// without it, try only the plain checkpoint, which running transactions refuse.
 pub fn checkpoint_tick(
     engine: &BtreeEngine,
     threshold_bytes: u64,

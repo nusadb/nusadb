@@ -6633,12 +6633,12 @@ impl BtreeEngine {
         Ok(names)
     }
 
-    /// Decide what the next image reads from: every live page the current image holds
-    /// unchanged keeps its segment and slot, and the rest go to one new segment. All pages are
-    /// written afresh (a `-full` segment) when `rewrite_all` asks for it, when the current image
-    /// has no segments, or when the segments still named would hold more than twice the live
-    /// pages, so dead pages stay bounded. When there would be more than [`MAX_IMAGE_SEGMENTS`] segments, the live pages of
-    /// the smallest ones go to the new segment as well, until the image names
+    /// Decide what the next image reads from: every live page the current image holds unchanged
+    /// keeps its segment and slot, and the rest go to one new segment. All pages are written afresh
+    /// (a `-full` segment) when `rewrite_all` asks for it, when the current image has no segments,
+    /// or when the segments still named would hold more than twice the live pages, so dead pages
+    /// stay bounded. When there would be more than [`MAX_IMAGE_SEGMENTS`] segments, the live pages
+    /// of the smallest ones go to the new segment as well, until the image names
     /// [`MERGED_IMAGE_SEGMENTS`], so open files stay bounded at a cost of what is merged rather
     /// than the whole database.
     fn plan_segments(

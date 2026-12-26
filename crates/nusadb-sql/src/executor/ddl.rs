@@ -5853,9 +5853,9 @@ struct AnalyzedRows {
     bytes: u64,
 }
 
-/// The decoded rows of `table` as `txn` sees them, and the bytes they take as stored. With `gives_way` the read stops and returns `None` as soon as the
-/// engine holds new transactions back for a checkpoint
-/// ([`StorageEngine::admission_paused`]), so the checkpoint need not wait for it.
+/// The decoded rows of `table` as `txn` sees them, and the bytes they take as stored. With
+/// `gives_way` the read stops and returns `None` as soon as the engine holds new transactions back
+/// for a checkpoint ([`StorageEngine::admission_paused`]), so the checkpoint need not wait for it.
 fn analyze_read(
     table: &TableSchema,
     engine: &dyn StorageEngine,

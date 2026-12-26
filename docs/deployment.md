@@ -226,21 +226,27 @@ disk for that much only.
 Deleting rows frees pages for reuse and lowers the count the next image carries; page memory
 within a running process is recycled through the cache rather than returned to the OS.
 
-Disk space comes back on its own only in two ways: a segment none of whose pages are live any
-more is removed, and the rule above rewrites everything once dead pages pass the live ones plus
-1024 pages. Until then a large `DROP TABLE`, `TRUNCATE` or `DELETE` leaves its pages in segments
-that still hold live pages of other tables, up to the size of the live data plus 8 MiB. To get
-that space back sooner, a superuser runs `VACUUM FULL`. It reclaims row versions as `VACUUM`
-does and asks the next checkpoint to write every live page into one new segment. The segments
-that checkpoint replaces stay on disk one more checkpoint, as every replaced segment does, so the
-space returns at the second checkpoint after `VACUUM FULL`: run `CHECKPOINT` twice, or let the
-background worker take both (it checkpoints for this at its next two checks, whatever the length
-of the log). The rewrite needs free disk for the live data once more while it runs, and it holds
-transactions for as long as writing the live data takes, as a full rewrite always has. The
-request is kept in memory: a restart before the checkpoint forgets it, and `VACUUM FULL` is run
-again. To see which tables and indexes hold the space, a superuser reads
-`nusadb_relation_sizes` (see [catalogs](sql-reference.md#introspection)): after a full rewrite the
-segments hold the pages it counts and no others. A `VACUUM FULL` by any other role reclaims row versions only and says so in a warning.
+Disk space comes back on its own only in two ways: a segment none of whose pages are live any more
+is removed, and the rule above rewrites everything once dead pages pass the live ones plus 1024
+pages. Until then a large `DROP TABLE`, `TRUNCATE` or `DELETE` leaves its pages in segments that
+still hold live pages of other tables, up to the size of the live data plus 8 MiB. To get that space
+back sooner, a superuser runs `VACUUM FULL`. It reclaims row versions as `VACUUM` does and asks the
+next checkpoint to write every live page into one new segment. The segments that checkpoint replaces
+stay on disk one more checkpoint, as every replaced segment does, so the space returns at the second
+checkpoint after `VACUUM FULL`: run `CHECKPOINT` twice, or let the background worker take both. The
+worker takes them whatever the length of the log, but each one needs a moment with no transaction
+running, as every checkpoint does (see [Checkpoints](#checkpoints-backup-and-restore)): on an idle
+database that is the next two checks, while under a steady load each needs three busy checks and a
+pause first, so the space can take several `--checkpoint-interval` periods to come back.
+`CHECKPOINT` is refused while any transaction runs, so under several writers it can be refused again
+and again (for more than ten seconds with four writers in a test); retry it, or leave the work to
+the worker. The rewrite needs free disk for the live data once more while it runs, and it holds
+transactions for as long as writing the live data takes, as a full rewrite always has. The request
+is kept in memory: a restart before the checkpoint forgets it, and `VACUUM FULL` is run again. To
+see which tables and indexes hold the space, a superuser reads `nusadb_relation_sizes` (see
+[catalogs](sql-reference.md#introspection)): after a full rewrite the segments hold the pages it
+counts and no others. A `VACUUM FULL` by any other role reclaims row versions only and says so in a
+warning.
 
 ### Memory above the cache bound
 
@@ -282,10 +288,11 @@ server loading 1,600,000 rows of about 200 bytes into a table with one index, in
 | 512 MiB | 553 MiB | 570 MB |
 
 As a rule of thumb, give the process the bound plus about 64 MiB, plus 64 bytes per row and per
-index entry of the largest transactions that run at the same time (and the previous versions of
-the rows they update or delete), plus the executor memory derived from the memory budget, plus
-the decoded rows of the largest table `ANALYZE` reads, plus any vector indexes. Other allocators (the one of a Linux distribution, for instance) round and
-retain differently, so measure under your own load before setting a tight container limit.
+index entry of the largest transactions that run at the same time (and the previous versions of the
+rows they update or delete), plus the executor memory derived from the memory budget, plus the
+decoded rows of the largest table `ANALYZE` reads, plus any vector indexes. Other allocators (the
+one of a Linux distribution, for instance) round and retain differently, so measure under your own
+load before setting a tight container limit.
 
 ### Row size
 
@@ -794,69 +801,78 @@ image file beside the log and truncates the log, so the data directory holds liv
 write history since the last checkpoint, and recovery replays only that tail. A checkpoint is taken
 automatically when a database is opened with a log past a few megabytes.
 
-While the server runs, a background worker per database checks the log every
-`--checkpoint-interval` seconds and, once it is longer than `--checkpoint-threshold-bytes`
-(64 MiB by default), takes the same checkpoint `CHECKPOINT` would. That checkpoint needs a
-moment with no transaction active. With a single writer or a bursty load such moments are
-frequent and the worker simply waits for one. Under continuously overlapping transactions from
-many connections they can be rare, so after three consecutive refusals the worker makes one: it
-holds new transactions for at most `--checkpoint-max-pause` seconds (2 by default), lets the
-running ones end, checkpoints, and resumes. Clients never get an error from this, but they do
-wait: every checkpoint, the worker's, `CHECKPOINT`'s or one with a pause, holds every new
-transaction and autocommit statement of the database until it has written the changed pages and
-the new image, and a pause adds the time the running transactions take to end. The checkpoint
-cannot let transactions run while it writes, since the image must hold exactly the state the
-truncated log described. How long the wait is depends on how much changed since the last
-checkpoint, not on the size of the database, except for the full rewrite described under
-[Memory limits](#table-data-a-page-cache-over-the-checkpoint-image). Measured on an Apple M5 Pro
-(15 cores, 24 GB, internal SSD, on AC power) with one client appending 1000-row batches (rows of
-about 200 bytes) every 20 ms, `--checkpoint-threshold-bytes 16777216` and
-`--checkpoint-interval 1`, and the background `ANALYZE` at its defaults:
+While the server runs, a background worker per database checks the log every `--checkpoint-interval`
+seconds and, once it is longer than `--checkpoint-threshold-bytes` (64 MiB by default), takes the
+same checkpoint `CHECKPOINT` would. That checkpoint needs a moment with no transaction active. With
+a single writer or a bursty load such moments are frequent and the worker simply waits for one.
+Under continuously overlapping transactions from many connections they can be rare, so after three
+consecutive refusals the worker makes one: it holds new transactions for at most
+`--checkpoint-max-pause` seconds (2 by default), lets the running ones end, checkpoints, and
+resumes. Clients never get an error from this, but they do wait: every checkpoint, the worker's,
+`CHECKPOINT`'s or one with a pause, holds every new transaction and autocommit statement of the
+database until it has written the changed pages and the new image, and a pause adds the time the
+running transactions take to end. The checkpoint cannot let transactions run while it writes, since
+the image must hold exactly the state the truncated log described. How long the wait is grows with
+how much changed since the last checkpoint, and with the size of the database too: every checkpoint
+writes the image's page directory, which has an entry for every page, and now and then a merge of
+small segments or the full rewrite described under [Memory
+limits](#table-data-a-page-cache-over-the-checkpoint-image). Measured on an Apple M5 Pro (15 cores,
+24 GB, internal SSD, on AC power) with one client appending 1000-row batches (rows of about 200
+bytes) every 20 ms, `--checkpoint-threshold-bytes 16777216` and `--checkpoint-interval 1`, the
+background `ANALYZE` at its defaults unless noted, each line run two to seven times (the ranges
+are over the runs, not the best of them):
 
-| database | what the checkpoint did | longest statement |
-| --- | --- | --- |
-| 1.8 GB, 24 segments | 16 to 29 MB of log each | 96 ms (median 12 ms, 99th percentile 23 ms) |
-| 3.6 GB, about 30 segments | 16 to 29 MB of log each | 270 to 740 ms when a statement met one (99th percentile 41 ms) |
-| 3.6 GB, at 32 segments | merge of the smallest segments | 420 ms |
-| 3.6 GB, at 32 segments, release 0.1.0-beta.28 | full rewrite of every page | 2420 ms |
+| database and release | longest statement | 99th percentile | statements over 1 s |
+| --- | --- | --- | --- |
+| 1.8 GB, this release | 78 to 830 ms | 17 to 42 ms | none |
+| 1.8 GB, this release, `--autoanalyze-interval 0` | 83 to 171 ms | 16 to 21 ms | none |
+| 1.8 GB, release 0.1.0-beta.28 | 1993 to 2014 ms | 17 to 19 ms | 1 to 3 per run |
+| 3.6 GB, this release | about 0.4 to 1.4 s | 17 to 45 ms | one, in one of five runs |
+| 3.6 GB, release 0.1.0-beta.28 | 2028 to 10232 ms | 19 to 37 ms | 9 per run |
 
-With the default 64 MiB threshold each checkpoint has about four times as much to write and the
-wait grows with it; a lower threshold trades more frequent, shorter waits for a longer one. A
-transaction held open longer than the pause budget makes the clients wait the whole budget for
-nothing. The background `ANALYZE` keeps out of the way: it reads a table in one short
-transaction, computes the statistics with none open and stores them in a second, and a read
-under way when a checkpoint starts holding transactions stops and is retried at the next sweep
-(after three sweeps in a row that stopped on one table, its next read runs to its end, so a
-table too large to read between two checkpoints still gets statistics). Up to release
-0.1.0-beta.28 it held one transaction for the whole of its work, about 5 seconds for a table of
-1.5 million rows, and in the same test that defeated the pause about once a minute, each time
-making the statements that arrived meanwhile take 2 seconds. An idle client inside `BEGIN` still
-does it. Such a transaction defeats the pause: the worker logs a warning with the active
-count, doubles the number of busy checks it waits before pausing again (up to about sixteen
-minutes between attempts), and the log keeps growing until that transaction ends. A superuser
-finds the sessions holding a transaction open the longest with
-`SELECT pid, user_name, database, client_addr, xact_start, state, query FROM nusadb_sessions
-WHERE xact_start IS NOT NULL ORDER BY xact_start`: `client_addr` and `query` point at the client
-to fix. A session listed `active` is running a statement, which `SELECT nusadb_cancel_session(pid)`
-stops while the session stays connected: a statement that ran on its own ends with its
-transaction, while one stopped inside a transaction block fails the block, and the transaction
-stays open until the client rolls it back. A session listed `idle in transaction` has no statement
-to stop: its transaction ends when its client commits, rolls back or closes the connection (which
-rolls it back), when `SELECT nusadb_terminate_session(pid)` ends the session (its client gets
+Up to release 0.1.0-beta.28 the 3.6 GB database also rewrote every page once it reached 32
+segments, which held statements for 1.9 to 2.4 seconds in most runs (one run measured 18.8
+seconds); this release merges the smallest segments instead (377 to 479 ms per merge). With the
+default 64 MiB threshold each checkpoint has about four times as much to write and the wait grows
+with it; a lower threshold trades more frequent, shorter waits for a longer one.
+
+A transaction held open longer than the pause budget makes the clients wait the whole budget for
+nothing. The background `ANALYZE` keeps out of the way: it reads a table in one short transaction,
+computes the statistics with none open and stores them in a second, and a read under way when a
+checkpoint starts holding transactions stops and is retried at the next sweep. After three sweeps in
+a row that stopped on one table, its next read runs to its end, so a table too large to read between
+two checkpoints still gets statistics; that read can still outlive one pause, so such a table can
+make clients wait the whole budget at most once every four sweeps. Up to release 0.1.0-beta.28 it
+held one transaction for the whole of its work, about 5 seconds for a table of 1.5 million rows, and
+in the test above it defeated the pause about once a minute, each time making the statements that
+arrived meanwhile take 2 seconds. Since the statistics are now computed while statements and
+checkpoints run, the 99th percentile and the longest statement can be higher than with the
+background `ANALYZE` off, as in one of the three 1.8 GB runs above (830 ms with no pause involved);
+the 2 second waits are gone. An idle client inside `BEGIN` still defeats the pause. When a
+transaction defeats it, the worker logs a warning with the active count, doubles the number of busy
+checks it waits before pausing again (up to about sixteen minutes between attempts), and the log
+keeps growing until that transaction ends. A superuser finds the sessions holding a transaction open
+the longest with `SELECT pid, user_name, database, client_addr, xact_start, state, query FROM
+nusadb_sessions WHERE xact_start IS NOT NULL ORDER BY xact_start`: `client_addr` and `query` point
+at the client to fix. A session listed `active` is running a statement, which `SELECT
+nusadb_cancel_session(pid)` stops while the session stays connected: a statement that ran on its own
+ends with its transaction, while one stopped inside a transaction block fails the block, and the
+transaction stays open until the client rolls it back. A session listed `idle in transaction` has no
+statement to stop: its transaction ends when its client commits, rolls back or closes the connection
+(which rolls it back), when `SELECT nusadb_terminate_session(pid)` ends the session (its client gets
 `57P01` and the transaction rolls back, whether it was running or waiting), and `--idle-timeout`
 closes any connection that waits on its client longer than that, inside a transaction block too,
-while a session's own
-`SET idle_in_transaction_session_timeout` ends it with `25P03` (rolling the block back) once it
-waits inside a block longer than that. The pause is capped at 60 seconds. A prepared transaction (two-phase commit, see
-[transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
-on its coordinator indefinitely, so the checkpoint carries it into the new image instead of
-waiting for it, and the log is truncated as usual. An application that embeds the engine instead of running the server
-gets the same worker from `nusadb_btree::spawn_checkpoint_worker` with a `CheckpointPolicy`
-(`CheckpointPolicy::from_flags` takes the three flag values), or calls
-`CheckpointScheduler::tick` from its own scheduler.
-Each checkpoint writes the pages changed since the last one and the image's
-page directory while the engine is paused, and now and then every page (see the page cache
-section above); on a large database, raise the threshold so the pause is paid less often. Watch the server log at `info` for
+while a session's own `SET idle_in_transaction_session_timeout` ends it with `25P03` (rolling the
+block back) once it waits inside a block longer than that. The pause is capped at 60 seconds. A
+prepared transaction (two-phase commit, see [transactions](transactions.md#two-phase-commit)) does
+not count as running here: it may wait on its coordinator indefinitely, so the checkpoint carries it
+into the new image instead of waiting for it, and the log is truncated as usual. An application that
+embeds the engine instead of running the server gets the same worker from
+`nusadb_btree::spawn_checkpoint_worker` with a `CheckpointPolicy` (`CheckpointPolicy::from_flags`
+takes the three flag values), or calls `CheckpointScheduler::tick` from its own scheduler. Each
+checkpoint writes the pages changed since the last one and the image's page directory while the
+engine is paused, and now and then every page (see the page cache section above); on a large
+database, raise the threshold so the pause is paid less often. Watch the server log at `info` for
 `runtime checkpoint folded the log` and at `debug` for the busy retries. Set either flag to `0` to
 turn the worker off and instead issue `CHECKPOINT` from a cron job over an otherwise idle
 connection, as a superuser (any other role is refused with `42501`):
