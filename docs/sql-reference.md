@@ -708,6 +708,11 @@ user keeps its name, whatever it starts with
 orders_positive` drops the copy's. `LIKE` must be the only element of the column list: beside a
 column, a constraint or a second `LIKE` it is refused with `0A000`.
 
+A column may be named `key`, `index`, `fulltext` or `spatial` without quotes, in `CREATE TABLE` and
+in `ALTER TABLE ... ADD [COLUMN]`: `CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)`. An inline
+index clause in the column list, such as `KEY k (id)` or `INDEX (id)`, is still refused with
+`0A000`; create the index with `CREATE INDEX`.
+
 `CREATE UNLOGGED TABLE` is accepted; the table is stored like any other. The keyword elsewhere
 trades crash durability for write speed, and this engine's write-ahead log is its only durable
 copy, so the table simply keeps full durability — queries behave identically.
@@ -1618,9 +1623,51 @@ turns out to hold more than 256 distinct keys, the large table is read in full a
 A query whose `WHERE` fixes the leading columns of a composite index to one constant each, and
 orders by the columns that follow them with a `LIMIT`, reads that part of the index in order and
 stops once the `LIMIT` is filled, in either direction: `WHERE tenant = 1 ORDER BY id DESC LIMIT 10`
-over an index on `(tenant, id)` reads 10 rows, with no sort. The `WHERE` must hold nothing but
-those equalities, each constant of its column's own type, and the ordering columns must be
-`NOT NULL`; otherwise the rows are read and sorted.
+over an index on `(tenant, id)` reads 10 rows, with no sort. The `WHERE` may also bound the first
+ordering column, from below, from above or both (`id >= 1000`, `id < 5000`,
+`id BETWEEN 10 AND 90`, a constant on either side of the comparison); the bound becomes the start
+or the end of the part of the index that is read, and the read still stops at the `LIMIT`. So
+`WHERE tenant = 1 AND service > 'billing' ORDER BY service LIMIT 1` over an index on
+`(tenant, service, ts)` reads one entry to find the next service. An `ORDER BY` may repeat a column
+the `WHERE` fixes (`ORDER BY tenant, service`), which changes nothing. The ordering columns must be
+`NOT NULL` and all sort in one direction. A second bound on the same side of a column
+(`id > 5 AND id > 9`), a bound on a later ordering column, or any other condition in the `WHERE`
+makes the rows be read and sorted instead, with the same result.
+
+A constant compared with an index key counts as a value of the key's type when it converts to that
+type exactly, the same way for every index read: an integer literal against a `BIGINT` or
+`SMALLINT` key, a quoted string against a `UUID`, a date or a numeric key, and a cast such as
+`5::bigint` or `CAST('...' AS uuid)`. A value the key cannot hold exactly, such as `1.5` against an
+integer key, is compared row by row instead. Equality with `NULL` matches no row and reads none.
+
+`BYTEA` keys, a `BYTEA` primary key included, answer equality, lists of values and range bounds
+through their index like `TEXT` keys: `id = '\x8f14e4'::bytea`, `id >= '\x8f' AND id < '\x90'`.
+Keys compare byte by byte, a shorter value that is a prefix of a longer one sorting first.
+
+Before an index is chosen, a call to a built-in function whose result depends on its arguments
+alone, over constants, is computed once and taken as the constant it returns: `trace_id =
+lower('TR5')`, `id = md5('7')::uuid`, `h = decode('8f14e4', 'hex')` read through an index on the
+column. These functions are the string functions (`lower`, `upper`, `initcap`, `substring`,
+`replace`, `position`, `strpos`, `overlay`, `trim` and its variants, `left`, `right`,
+`split_part`, `reverse`, `starts_with`, `translate`, `ascii`, `chr`, `length`, `octet_length`,
+`bit_length`), `encode`, `decode`, `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `to_hex`, `abs`,
+`mod`, `div`, `gcd` and `lcm`, and casts between plain types. A volatile function such as
+`random()` is never computed ahead, and neither is a function call over its result. A call that
+fails (`decode('zz', 'hex')`) is left as written, so the error is raised where it was before: for
+the first row that needs the value, and not at all when no row does. A parameter of a prepared
+statement is a constant here too, so the call is computed again for each set of parameters.
+
+Without statistics, the index a query uses is chosen the same way every time: an index whose
+whole key the `WHERE` fixes by equality comes before one that fixes only a leading part of a
+longer key, and between two indexes that serve the query equally well the one created first is
+used. After `ANALYZE` the choice follows the statistics.
+
+A list of constants in `IN` or `NOT IN` with eight or more members is held as a set and tested
+with one lookup per row, so its cost does not grow with its length. The answer is the one the
+comparisons with each member give: `NULL IN (...)` is `NULL`, a value found in no member is `NULL`
+when the list has a `NULL` member, and `NOT IN` negates that. A value of another type than the
+members (an integer tested against `numeric` members, for example) is compared with each member as
+before.
 
 A comparison of an indexed column with an expression that reads no column and calls stable
 functions such as `now()` or `current_date` (`due_at < now() - interval '6 days'`,
@@ -2560,7 +2607,16 @@ it changes. When its `WHERE` gives whole keys of a unique index, the rows are lo
 index: one key (`id = 5`), a list of up to 256 keys (`id IN (5, 7, 9)`, `id = ANY (ARRAY[5, 7])`,
 shown as `(3 keys)`), or the keys an uncorrelated subquery returns (`id IN (SELECT ...)`, shown as
 `(keys from a subquery)`; the subquery runs once, before the rows are found, and more than 256
-keys are read with a full scan). Otherwise the table is read in full (`SeqScan`):
+keys are read with a full scan). Otherwise it reads through the index a `SELECT` with the same
+`WHERE` would use, over the plain columns of the table: a range (`ts >= 500 AND ts < 600`), the
+leading columns of a composite key (`tenant = 1 AND ts < 600` over `(tenant, ts)`), or a list of
+keys of an index that is not unique. Constants are taken as described under [Indexes](#indexes):
+`id = 5::bigint`, a quoted `uuid` and `lower('A')` find the key as in a `SELECT`. The whole `WHERE`
+is still tested on each row found, and the rows are changed in the order a full scan would meet
+them, so row triggers and `RETURNING` see them in the same order either way. Under `SERIALIZABLE`
+only the unique-key lookups above are used, and any other `WHERE` reads the table in full, which
+is what lets a concurrent insert into the range be caught. When no index serves the `WHERE`, the
+table is read in full (`SeqScan`):
 
 ```text
 Update big (1 assignment(s), filtered)
@@ -2568,6 +2624,11 @@ Update big (1 assignment(s), filtered)
   SubPlan (once)
     Project (1 column(s))
       SeqScan: small (project 1/3 cols)
+```
+
+```text
+Delete from events (filtered)
+  IndexScan: events using events_tenant_ts
 ```
 
 ---
