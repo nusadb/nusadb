@@ -4062,9 +4062,16 @@ SELECT "table", sum(size_bytes) FROM nusadb_relation_sizes WHERE schema = 'publi
 GROUP BY "table" ORDER BY 2 DESC;
 ```
 
-The numbers are counted when the catalog is read, not estimated: every page of every table is
-visited, so reading it costs about what reading each table once does, and pages read may push
-others out of the page cache. An index counts only its upper levels and is cheap. A dropped table
+The numbers are counted when the catalog is read: every page of every table is visited, so
+reading it costs about what reading each table once does (about half a second for a table of
+1.4 GB read from disk), and pages read may push others out of the page cache. A table is walked
+a few hundred pages at a time, and writers and scans of the database get in between, so they
+wait a few milliseconds at most; a table written while it is counted gets a count from somewhere
+in between, so the numbers are approximate on a busy database. The read is one statement, so
+for its length it is a running transaction: a `CHECKPOINT` issued meanwhile is refused, and when
+the background worker holds new transactions back for a checkpoint, the tables not yet counted
+show `pages` and `size_bytes` as NULL so the statement ends and lets the checkpoint run (read the
+catalog again for them). An index counts only its upper levels and is cheap. A dropped table
 or index leaves the list once its drop commits, and `TRUNCATE` starts a table's count again, while
 the data directory keeps their space until a checkpoint gives it back (see
 [deployment](deployment.md#table-data-a-page-cache-over-the-checkpoint-image)). Index entries too

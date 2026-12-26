@@ -37,7 +37,7 @@ use std::fs::File;
 use std::io::Seek;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -57,7 +57,7 @@ use crate::idhash::{IdMap, IdSet};
 use crate::keytree::{self, KeyTree};
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
 use crate::store::{PageFile, PagedStore};
-use crate::tree::ClusteredTree;
+use crate::tree::{ClusteredTree, PageWalk};
 use crate::wal::{self, LoggedOp};
 
 mod prepared;
@@ -198,6 +198,10 @@ pub struct BtreeEngine {
     /// Rank 8: the undo arena behind the reclamation gate (see the struct docs). Shared with every
     /// open streaming scan, which takes the gate for each batch it reads.
     reclaim: Arc<RwLock<UndoDomain>>,
+    /// Threads waiting for the write side of `reclaim` (see [`BtreeEngine::reclaim_write`]): a
+    /// reader that takes the gate again and again, such as a page count's walk, lets them in
+    /// first, since the lock itself does not stop a returning reader from overtaking a writer.
+    reclaim_writers: AtomicUsize,
     /// The read views of the streaming scans open right now. Purge treats each as pinned, so a
     /// version, an overflow chain or a dropped tree a scan may still reach is never freed under it,
     /// even after its transaction moved on to a fresh statement view. Taken after `txns`.
@@ -5109,6 +5113,21 @@ struct ImagePages {
 /// Page ids per `FreeAtOpen` record of an image.
 const FREE_AT_OPEN_CHUNK: usize = 8192;
 
+/// Pages [`BtreeEngine::table_page_count`] reads per hold of the reclamation gate: a few
+/// milliseconds of reads from disk at most, which is what a writer may wait for.
+const PAGE_COUNT_BATCH: u64 = 256;
+
+/// How many times a piecewise walk yields its thread, at most, between two pieces while a writer
+/// waits for the reclamation gate: long enough for a woken writer to take it, short enough that
+/// a stream of writers cannot hold the walk up for long.
+const GATE_HANDOFF_YIELDS: u32 = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// The gate holds [`BtreeEngine::table_page_count`] took on this thread, for tests.
+    static PAGE_COUNT_PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The most segments one image may name. A checkpoint that would name more merges the smallest
 /// ones into its new segment until the image names [`MERGED_IMAGE_SEGMENTS`].
 const MAX_IMAGE_SEGMENTS: usize = 32;
@@ -6819,30 +6838,85 @@ impl BtreeEngine {
         self.store.spilled_bytes()
     }
 
-    /// How many pages `table`'s rows take right now: its tree, overflow chains included, without
-    /// its indexes. `None` for a table that does not exist.
+    /// How many pages `table`'s rows take: its tree, overflow chains included, without its
+    /// indexes. `None` for a table that does not exist, and for one whose count a checkpoint cut
+    /// short (see below).
     ///
     /// Every page of the tree is read, so the cost is that of reading the table's pages once
-    /// (without decoding its rows), and pages it loads may evict others from the cache. Neither
-    /// the catalog nor any row is held meanwhile; a table written while it is counted gives a
-    /// count from somewhere in between.
+    /// (without decoding its rows), and pages it loads may evict others from the cache. The walk
+    /// goes in pieces of 256 pages, each under the reclamation gate and none
+    /// under the catalog, so writers and scans wait at most for one piece, not for the table. The
+    /// count is approximate: a table written while it is counted gives a count from somewhere in
+    /// between, and a table truncated meanwhile is counted again from its new tree. Between pieces
+    /// the walk gives way to a checkpoint: once the engine holds new transactions back for one
+    /// ([`admission_paused`](nusadb_core::StorageEngine::admission_paused)) it stops and returns
+    /// `None`, so the caller's transaction can end and let the checkpoint run.
     ///
     /// # Errors
     /// Page-store errors; a malformed page.
     pub fn table_page_count(&self, table: nusadb_core::TableId) -> Result<Option<u64>> {
         self.ensure_healthy()?;
-        let cat = self.catalog.read().map_err(|_| poisoned())?;
-        let Some(t) = cat.tables.get(&table.0) else {
-            return Ok(None);
-        };
-        let root = t.root_id();
-        // Taken before the catalog is let go: purge frees a dropped table's pages only under the
-        // gate's write side, so none of the pages walked here is freed under the walk.
-        let gate = self.reclaim.read().map_err(|_| poisoned())?;
-        drop(cat);
-        let pages = ClusteredTree::open(&*self.store, root).pages()?;
-        drop(gate);
-        Ok(Some(pages.len() as u64))
+        let mut walked: Option<(nusadb_core::PageId, PageWalk)> = None;
+        let mut total = 0_u64;
+        loop {
+            if self.admission_paused_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let cat = self.catalog.read().map_err(|_| poisoned())?;
+            let Some(t) = cat.tables.get(&table.0) else {
+                return Ok(None);
+            };
+            let root = t.root_id();
+            // A tree's own pages are freed only with the whole tree, after it stopped being the
+            // table's: a walk on the table's current root resumes safely, one on an older root
+            // (the table was truncated) starts again.
+            let mut walk = match walked {
+                Some((walked_root, walk)) if walked_root == root => walk,
+                _ => {
+                    total = 0;
+                    PageWalk::new(root)
+                },
+            };
+            // Taken before the catalog is let go: purge frees a dropped tree's pages and retired
+            // overflow chains only under the gate's write side, so nothing this piece reads is
+            // freed under it.
+            let gate = self.reclaim.read().map_err(|_| poisoned())?;
+            drop(cat);
+            total +=
+                ClusteredTree::open(&*self.store, root).count_pages(&mut walk, PAGE_COUNT_BATCH)?;
+            drop(gate);
+            #[cfg(test)]
+            PAGE_COUNT_PIECES.with(|n| n.set(n.get() + 1));
+            self.let_gate_writers_in();
+            if walk.is_done() {
+                return Ok(Some(total));
+            }
+            walked = Some((root, walk));
+        }
+    }
+
+    /// The reclamation gate's write side, taken after announcing the wait in `reclaim_writers` so a
+    /// reader walking in pieces lets this writer in between them (see
+    /// [`let_gate_writers_in`](Self::let_gate_writers_in)).
+    fn reclaim_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, UndoDomain>> {
+        self.reclaim_writers.fetch_add(1, Ordering::AcqRel);
+        let gate = self.reclaim.write();
+        self.reclaim_writers.fetch_sub(1, Ordering::AcqRel);
+        gate.map_err(|_| poisoned())
+    }
+
+    /// Between two pieces of a walk that takes the reclamation gate's read side again and again:
+    /// while a writer waits for the gate, yield (a bounded number of times) instead of taking it
+    /// back at once. The lock lets a returning reader overtake a waiting writer, so without this a
+    /// walk of a large table would hold every writer, and the scans queued behind it, for its
+    /// whole length.
+    fn let_gate_writers_in(&self) {
+        for _ in 0..GATE_HANDOFF_YIELDS {
+            if self.reclaim_writers.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// How many pages `index`'s entries take right now: its entry tree and its row-to-key tree.
@@ -10210,7 +10284,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             tuple: old_tuple.to_vec(),
         };
         let undo_idx = {
-            let mut undo = self.reclaim.write().map_err(|_| poisoned())?;
+            let mut undo = self.reclaim_write()?;
             if let Some(i) = undo.free.pop() {
                 if let Some(slot) = undo.arena.get_mut(usize::try_from(i).unwrap_or(usize::MAX)) {
                     *slot = Some(parked);
@@ -13007,7 +13081,7 @@ impl BtreeEngine {
                 let mut last_key = None;
                 {
                     let _w = t.write.lock().map_err(|_| poisoned())?;
-                    let mut undo = self.reclaim.write().map_err(|_| poisoned())?;
+                    let mut undo = self.reclaim_write()?;
                     // The root cannot move within a batch: `delete` never merges/shrinks (underfull
                     // leaves stay chained here) and the `undo=NO_UNDO` rewrite is byte-identical in
                     // size (never splits). Read the batch's rows first, then reclaim under the same
@@ -13091,7 +13165,7 @@ impl BtreeEngine {
         // the aborting transaction is settled — no view concurrent with it remains, so no reader
         // can still be walking a chain through the pre-rollback leaf into the slot.
         {
-            let mut undo = self.reclaim.write().map_err(|_| poisoned())?;
+            let mut undo = self.reclaim_write()?;
             let orphans = std::mem::take(&mut undo.orphans);
             for (slot, txn) in orphans {
                 if settled(txn) {
@@ -13126,7 +13200,7 @@ impl BtreeEngine {
         // (so no in-flight scan of a just-dropped table can touch a deallocated page).
         {
             let mut dropped = self.dropped.lock().map_err(|_| poisoned())?;
-            let _gate = self.reclaim.write().map_err(|_| poisoned())?;
+            let _gate = self.reclaim_write()?;
             // An entry leaves the queue only once its pages are known: a tree that cannot be
             // walked stays queued for a later pass, rather than being forgotten and its pages
             // leaked. After any failure every later entry stays queued untouched. An entry whose
@@ -13160,7 +13234,7 @@ impl BtreeEngine {
         // Retired overflow chains: same gate, same settlement rule as a dropped tree.
         {
             let mut retired = self.retired.lock().map_err(|_| poisoned())?;
-            let _gate = self.reclaim.write().map_err(|_| poisoned())?;
+            let _gate = self.reclaim_write()?;
             let mut keep: Vec<RetiredPages> = Vec::with_capacity(retired.len());
             let mut failure = None;
             for entry in std::mem::take(&mut *retired) {
@@ -13320,6 +13394,97 @@ mod tests {
             std::mem::size_of::<UndoOp>() <= 64,
             "UndoOp is {} bytes",
             std::mem::size_of::<UndoOp>()
+        );
+    }
+
+    /// A table of `rows` rows of about 110 bytes and `chained` rows long enough for overflow
+    /// chains, committed.
+    fn table_with_pages(engine: &BtreeEngine, rows: u32, chained: u32) -> TableId {
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        let table = engine.create_table(txn, &t_def()).unwrap();
+        for i in 0..rows {
+            let row = format!("row-{i:05}-{}", "z".repeat(100));
+            engine.insert(txn, table, row.as_bytes()).unwrap();
+        }
+        for i in 0..chained {
+            engine
+                .insert(txn, table, &vec![u8::try_from(i % 251).unwrap(); 20_000])
+                .unwrap();
+        }
+        engine.commit(txn).unwrap();
+        table
+    }
+
+    /// Counting a table's pages walks it in pieces, letting go of the reclamation gate between
+    /// them, and still reaches every page of the tree and of its overflow chains.
+    #[test]
+    fn a_table_is_counted_in_pieces_and_completely() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = BtreeEngine::open(dir.path().join("btree.wal")).unwrap();
+        let table = table_with_pages(&engine, 30_000, 40);
+        let root = engine.catalog.read().unwrap().tables[&table.0].root_id();
+        let all = ClusteredTree::open(&*engine.store, root)
+            .pages()
+            .unwrap()
+            .len() as u64;
+        assert!(all > 2 * PAGE_COUNT_BATCH, "{all} pages");
+        PAGE_COUNT_PIECES.with(|n| n.set(0));
+        assert_eq!(engine.table_page_count(table).unwrap(), Some(all));
+        let pieces = PAGE_COUNT_PIECES.with(std::cell::Cell::get) as u64;
+        assert!(
+            pieces >= all / PAGE_COUNT_BATCH,
+            "{pieces} pieces for {all} pages"
+        );
+        assert_eq!(
+            engine.table_page_count(TableId(table.0 + 1000)).unwrap(),
+            None
+        );
+    }
+
+    /// While the engine holds new transactions back for a checkpoint, counting a table's pages
+    /// stops and reports no count, so the reader's transaction can end.
+    #[test]
+    fn counting_a_table_gives_way_to_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = BtreeEngine::open(dir.path().join("btree.wal")).unwrap();
+        let table = table_with_pages(&engine, 3_000, 0);
+        engine.admission_paused_flag.store(true, Ordering::Release);
+        assert_eq!(engine.table_page_count(table).unwrap(), None);
+        engine.admission_paused_flag.store(false, Ordering::Release);
+        assert!(
+            engine
+                .table_page_count(table)
+                .unwrap()
+                .is_some_and(|n| n > 0)
+        );
+    }
+
+    /// A writer waiting for the reclamation gate gets it between the pieces of a page count,
+    /// instead of waiting for the whole walk while the walk takes the gate back again and again.
+    #[test]
+    fn writers_get_the_gate_between_the_pieces_of_a_page_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
+        let table = table_with_pages(&engine, 400_000, 0);
+        let counter = Arc::clone(&engine);
+        let started = std::time::Instant::now();
+        let walks = std::thread::spawn(move || {
+            for _ in 0..100 {
+                assert!(counter.table_page_count(table).unwrap().is_some());
+            }
+            started.elapsed()
+        });
+        let mut longest = std::time::Duration::ZERO;
+        while !walks.is_finished() {
+            let asked = std::time::Instant::now();
+            drop(engine.reclaim_write().unwrap());
+            longest = longest.max(asked.elapsed());
+        }
+        let walked = walks.join().unwrap();
+        // Without the handoff one write waits for most of the walks.
+        assert!(
+            longest * 10 < walked,
+            "a write waited {longest:?} during {walked:?} of walks"
         );
     }
 

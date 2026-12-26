@@ -1798,7 +1798,9 @@ pub trait StorageEngine: Send + Sync {
     }
 
     /// How many pages `table`'s rows take right now, without its indexes, or `None` when the
-    /// table does not exist or the engine does not keep pages (the default).
+    /// table does not exist, when the engine does not keep pages (the default), or when the
+    /// engine gave up counting to let a checkpoint run. The count may be approximate for a table
+    /// written while it is counted.
     fn table_page_count(&self, table: TableId) -> Result<Option<u64>> {
         let _ = table;
         Ok(None)

@@ -838,7 +838,7 @@ impl BtreeEngine {
                     tuple: old_tuple.to_vec(),
                 };
                 let undo_idx = {
-                    let mut undo = self.reclaim.write().map_err(|_| poisoned())?;
+                    let mut undo = self.reclaim_write()?;
                     if let Some(i) = undo.free.pop() {
                         if let Some(slot) =
                             undo.arena.get_mut(usize::try_from(i).unwrap_or(usize::MAX))

@@ -30,6 +30,31 @@ use crate::node;
 /// The interior path (root first) plus the target leaf a descent produced.
 type Descent = (Vec<(PageId, Page)>, PageId, Page);
 
+/// Where a piecewise walk over a tree's pages stands (see [`ClusteredTree::count_pages`]): the
+/// next page to read, and the head of the level below the one being walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageWalk {
+    at: Option<PageId>,
+    next_level: Option<PageId>,
+}
+
+impl PageWalk {
+    /// A walk from `root`, the tree's whole height.
+    #[must_use]
+    pub const fn new(root: PageId) -> Self {
+        Self {
+            at: Some(root),
+            next_level: None,
+        }
+    }
+
+    /// Whether every page has been reached.
+    #[must_use]
+    pub const fn is_done(&self) -> bool {
+        self.at.is_none()
+    }
+}
+
 /// One table's clustered tree: rows in leaves, keyed by row-id.
 pub struct ClusteredTree<'s> {
     store: &'s dyn PageStore,
@@ -624,6 +649,53 @@ impl<'s> ClusteredTree<'s> {
             level_head = next_level;
         }
         Ok(out)
+    }
+
+    /// Count the pages of the walk `walk` (started by [`PageWalk::new`] on this tree's root)
+    /// reaches next, about `max_pages` of them, and advance it: the same pages, in the same order,
+    /// as [`pages`](Self::pages), but in pieces, so a caller can let go of its latches between
+    /// them. A leaf's overflow chains are counted with it, so a piece can pass `max_pages` by one
+    /// leaf's chains.
+    ///
+    /// The walk holds a page id between pieces, so it may only resume while those pages cannot
+    /// have been freed: the tree's own pages are freed only with the whole tree, which the
+    /// caller rules out by checking the tree is still the table's.
+    ///
+    /// # Errors
+    /// Page-store read errors; a malformed overflow stub or chain.
+    pub fn count_pages(&self, walk: &mut PageWalk, max_pages: u64) -> Result<u64> {
+        let mut counted = 0_u64;
+        while counted < max_pages {
+            let Some(at) = walk.at else {
+                break;
+            };
+            let page = self.store.read_page(at)?;
+            counted += 1;
+            let leaf = node::is_leaf(&page);
+            if leaf {
+                let mut stubs = Vec::new();
+                node::for_each_leaf_entry(&page, |_, stored, overflow| {
+                    if overflow {
+                        stubs.push(stored.to_vec());
+                    }
+                });
+                for stub in stubs {
+                    let Some((_, total, first)) = node::decode_stub(&stub) else {
+                        return Err(corrupt("malformed overflow stub"));
+                    };
+                    counted += self.chain_pages(first, total)?.len() as u64;
+                }
+            }
+            if walk.next_level.is_none() && !leaf {
+                walk.next_level = Some(
+                    node::interior_entries(&page)
+                        .first()
+                        .map_or_else(|| node::rightmost_child(&page), |(_, child)| *child),
+                );
+            }
+            walk.at = node::right_link(&page).or_else(|| walk.next_level.take());
+        }
+        Ok(counted)
     }
 
     /// Write a leaf back, splitting (possibly cascading up the recorded `path`) when the entries
