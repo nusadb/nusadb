@@ -3037,10 +3037,18 @@ fn the_barrier_runs_what_may_leak_only_under_the_policy() {
         super::and_exprs(policy.clone(), users_filter("id = 5")),
         "{beside_only:?}"
     );
+    // A built-in call over constants that depends on its arguments alone folds the same way.
+    let folded =
+        super::security_barrier(policy.clone(), Some(users_filter("id = abs(-4)"))).unwrap();
+    assert_eq!(
+        folded,
+        super::and_exprs(policy.clone(), users_filter("id = 4")),
+        "{folded:?}"
+    );
     // The guard: the policy, then each leakproof conjunct.
     for (gated, guard) in [
         ("1 / 0 = 1", policy.clone()),
-        ("id = abs(-4)", policy.clone()),
+        ("id = abs(id - 4)", policy.clone()),
         (
             "1 / id > 0 AND id = 7",
             super::and_exprs(policy.clone(), users_filter("id = 7")),

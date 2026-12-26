@@ -582,7 +582,7 @@ SELECT id FROM cq_plain WHERE status = 'pending' AND due <= 150 ORDER BY due LIM
 # a bound that is not a constant: the ordered scan is not capped, the LIMIT stops it
 
 query T
-EXPLAIN SELECT id FROM cq WHERE status = 'pending' AND due <= abs(-150) ORDER BY due LIMIT 3
+EXPLAIN SELECT id FROM cq WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due LIMIT 3
 ----
 Limit 3
   Project (1 column(s))
@@ -590,14 +590,14 @@ Limit 3
       IndexScan: cq using cq_due_pending
 
 query I
-SELECT id FROM cq WHERE status = 'pending' AND due <= abs(-150) ORDER BY due LIMIT 3
+SELECT id FROM cq WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due LIMIT 3
 ----
 290
 280
 260
 
 query I
-SELECT id FROM cq_plain WHERE status = 'pending' AND due <= abs(-150) ORDER BY due LIMIT 3
+SELECT id FROM cq_plain WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due LIMIT 3
 ----
 290
 280
@@ -845,7 +845,7 @@ SELECT id FROM cqn_plain WHERE status = 'pending' AND due <= 150 ORDER BY due DE
 # descending with a bound that is not a constant keeps the sort
 
 query T
-EXPLAIN SELECT id FROM cqn WHERE status = 'pending' AND due <= abs(-150) ORDER BY due DESC LIMIT 3
+EXPLAIN SELECT id FROM cqn WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due DESC LIMIT 3
 ----
 Limit 3
   Project (1 column(s))
@@ -854,14 +854,14 @@ Limit 3
         IndexScan: cqn using cqn_due_pending
 
 query I
-SELECT id FROM cqn WHERE status = 'pending' AND due <= abs(-150) ORDER BY due DESC LIMIT 3
+SELECT id FROM cqn WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due DESC LIMIT 3
 ----
 150
 160
 170
 
 query I
-SELECT id FROM cqn_plain WHERE status = 'pending' AND due <= abs(-150) ORDER BY due DESC LIMIT 3
+SELECT id FROM cqn_plain WHERE status = 'pending' AND due <= 150 + floor(random() * 0)::int ORDER BY due DESC LIMIT 3
 ----
 150
 160

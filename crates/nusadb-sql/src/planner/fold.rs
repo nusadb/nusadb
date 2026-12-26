@@ -2,11 +2,14 @@
 //! boolean operators that have a literal operand, so the executor does not redo the work per row.
 //!
 //! Behavior-preserving by construction. A node folds to a literal only when it is built entirely
-//! from literals via pure, deterministic operators — never a column/subquery/aggregate reference and
-//! never a function call (which may be volatile, e.g. `random()`/`now()`, or key-dependent like
-//! `encrypt()`) — AND its evaluation succeeds. An expression that would error (e.g. `1/0`) is left
-//! intact so the error still surfaces at runtime in its original context (a dead `CASE` branch's
-//! error never fires, because the whole `CASE` folds via short-circuit evaluation instead).
+//! from literals via pure, deterministic operators, and its evaluation succeeds. It never folds a
+//! column, subquery or aggregate reference, nor a user function, and of the built-in functions only
+//! those whose result depends on nothing but their arguments (`lower`, `md5`, `decode`, ...; see
+//! [`folds_at_plan_time`]), never one that is volatile (`random()`), reads the clock or the session
+//! (`now()`, `current_user`), or reads a key (`encrypt()`). An expression that would error (e.g.
+//! `1/0`) is left intact so the error still surfaces at runtime in its original context (a dead
+//! `CASE` branch's error never fires, because the whole `CASE` folds via short-circuit evaluation
+//! instead).
 
 use super::plan_types::{
     AggregateCall, SelectPlan, TypedCaseBranch, TypedExpr, TypedExprKind, WindowExpr,
@@ -282,8 +285,9 @@ fn fold_children(kind: TypedExprKind) -> TypedExprKind {
             upper: upper.map(fold_box),
         },
         K::Cast(inner, try_cast, jsonb) => K::Cast(fold_box(inner), try_cast, jsonb),
-        // Function/crypto calls: fold their arguments, but never fold the call itself — a built-in
-        // may be volatile (`random()`, `now()`) or key-dependent (`encrypt()`).
+        // Function/crypto calls: fold their arguments. The call itself folds only for a built-in
+        // whose result depends on its arguments alone (see `is_foldable_constant`): a built-in may
+        // be volatile (`random()`, `now()`) or key-dependent (`encrypt()`).
         K::Crypto { op, value, key } => K::Crypto {
             op,
             value: fold_box(value),
@@ -433,9 +437,65 @@ fn is_foldable_constant_step(expr: &TypedExpr) -> bool {
                     .all(|b| is_foldable_constant(&b.when) && is_foldable_constant(&b.then))
                 && default.as_deref().is_none_or(is_foldable_constant)
         },
-        // Column / OuterColumn / AggregateRef / Crypto / ScalarFunction / SetReturning / subqueries.
+        // A built-in whose result depends on its arguments alone, over constants: evaluated once
+        // here rather than once per row, and usable as an index bound (`WHERE k = lower('A')`).
+        K::ScalarFunction { func, args } => {
+            folds_at_plan_time(*func) && args.iter().all(is_foldable_constant)
+        },
+        // Column / OuterColumn / AggregateRef / Crypto / other functions / SetReturning /
+        // subqueries.
         _ => false,
     }
+}
+
+/// Whether a call of built-in `func` over constant arguments may be evaluated at plan time: its
+/// result depends on nothing but the arguments, in every session and on every day, and computing
+/// it costs about what reading the arguments does. That is the string, byte and hash functions and
+/// exact integer arithmetic listed here. Left out on purpose: everything that is volatile or stable
+/// (`random()`, `nextval`, `now()`, `current_setting`), anything that formats or parses a date or
+/// number (its result may follow a session setting), and the functions whose result can be far
+/// larger than their arguments (`repeat`, `lpad`), which are computed only for the rows that need
+/// them. User functions are never folded, whatever volatility they declare.
+const fn folds_at_plan_time(func: ast::ScalarFunc) -> bool {
+    use ast::ScalarFunc as F;
+    matches!(
+        func,
+        F::Length
+            | F::OctetLength
+            | F::BitLength
+            | F::Upper
+            | F::Lower
+            | F::Initcap
+            | F::Substring
+            | F::Replace
+            | F::Position
+            | F::Strpos
+            | F::Overlay
+            | F::LTrim
+            | F::RTrim
+            | F::BTrim
+            | F::Left
+            | F::Right
+            | F::SplitPart
+            | F::Reverse
+            | F::StartsWith
+            | F::Translate
+            | F::Ascii
+            | F::Chr
+            | F::Encode
+            | F::Decode
+            | F::Md5
+            | F::Sha224
+            | F::Sha256
+            | F::Sha384
+            | F::Sha512
+            | F::ToHex
+            | F::Abs
+            | F::Mod
+            | F::Div
+            | F::Gcd
+            | F::Lcm
+    )
 }
 
 /// Short-circuit `AND`/`OR` when one operand is a literal boolean. Valid in SQL three-valued logic:

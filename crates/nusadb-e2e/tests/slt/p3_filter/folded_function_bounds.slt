@@ -1,0 +1,161 @@
+# A built-in whose result depends on its arguments alone (lower, md5, decode, ...) is computed
+# once when the statement is planned when its arguments are constants, so it bounds an index like
+# a literal. A volatile function such as random() is never computed ahead, nor a built-in over
+# one. A call that fails is left as written and fails where it did before.
+
+statement ok
+CREATE TABLE tr (id INT NOT NULL, trace_id TEXT NOT NULL, h BYTEA NOT NULL, u UUID NOT NULL)
+
+statement ok
+INSERT INTO tr SELECT g, 'tr' || g, decode(md5(g::text), 'hex'), md5(g::text)::uuid FROM generate_series(1, 300) g
+
+statement ok
+CREATE TABLE tr_plain AS SELECT * FROM tr
+
+statement ok
+CREATE INDEX tr_trace ON tr (trace_id)
+
+statement ok
+CREATE INDEX tr_h ON tr (h)
+
+statement ok
+CREATE INDEX tr_u ON tr (u)
+
+statement ok
+CREATE INDEX tr_id ON tr (id)
+
+query T
+EXPLAIN SELECT id FROM tr WHERE trace_id = lower('TR5')
+----
+Project (1 column(s))
+  Filter
+    IndexScan: tr using tr_trace
+
+query I
+SELECT id FROM tr WHERE trace_id = lower('TR5')
+----
+5
+
+query T
+EXPLAIN SELECT id FROM tr WHERE u = md5('7')::uuid
+----
+Project (1 column(s))
+  Filter
+    IndexScan: tr using tr_u
+
+query I
+SELECT id FROM tr WHERE u = md5('7')::uuid
+----
+7
+
+query T
+EXPLAIN SELECT id FROM tr WHERE h = decode('8f14e45fceea167a5a36dedd4bea2543', 'hex')
+----
+Project (1 column(s))
+  Filter
+    IndexScan: tr using tr_h
+
+query I
+SELECT id FROM tr WHERE h = decode('8f14e45fceea167a5a36dedd4bea2543', 'hex')
+----
+7
+
+query I rowsort
+SELECT id FROM tr WHERE trace_id IN (lower('TR1'), upper('tr2'), 'tr' || substring('x3x', 2, 1), 'tr4', 'tr5', 'tr6', 'tr7', 'tr8')
+----
+1
+3
+4
+5
+6
+7
+8
+
+query I rowsort
+SELECT id FROM tr_plain WHERE trace_id IN (lower('TR1'), upper('tr2'), 'tr' || substring('x3x', 2, 1), 'tr4', 'tr5', 'tr6', 'tr7', 'tr8')
+----
+1
+3
+4
+5
+6
+7
+8
+
+query I
+SELECT id FROM tr WHERE id = abs(-9) + length('ab')
+----
+11
+
+# a volatile function is not computed ahead, nor a call over it
+
+query T
+EXPLAIN SELECT id FROM tr WHERE id = (random() * 0)::int + 1
+----
+Project (1 column(s))
+  Filter
+    SeqScan: tr (project 1/4 cols)
+
+query I
+SELECT count(*) FROM tr WHERE id = (random() * 0)::int + 1
+----
+1
+
+query T
+EXPLAIN SELECT id FROM tr WHERE trace_id = lower(random()::text)
+----
+Project (1 column(s))
+  Filter
+    SeqScan: tr (project 2/4 cols)
+
+query I
+SELECT count(*) FROM tr WHERE trace_id = lower(random()::text)
+----
+0
+
+# a call that fails still fails where it did: for the rows it is computed for, and not at all when
+# no row needs it
+
+statement error
+SELECT id FROM tr WHERE h = decode('zz', 'hex')
+
+statement ok
+CREATE TABLE tr_empty (h BYTEA)
+
+query I
+SELECT count(*) FROM tr_empty WHERE h = decode('zz', 'hex')
+----
+0
+
+query I
+SELECT count(*) FROM tr WHERE false AND h = decode('zz', 'hex')
+----
+0
+
+# a prepared statement with a parameter in the call
+
+statement ok
+PREPARE q(text) AS SELECT id FROM tr WHERE trace_id = lower($1)
+
+query I
+EXECUTE q('TR12')
+----
+12
+
+query I
+EXECUTE q('TR13')
+----
+13
+
+# UPDATE and DELETE are bounded by the computed value too
+
+query T
+EXPLAIN DELETE FROM tr WHERE trace_id = lower('TR9')
+----
+Delete from tr (filtered)
+  IndexScan: tr using tr_trace
+
+query I
+DELETE FROM tr WHERE trace_id = lower('TR9') RETURNING id
+----
+9

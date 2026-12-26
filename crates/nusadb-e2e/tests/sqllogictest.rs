@@ -1568,6 +1568,11 @@ fn slt_p3_bytea_keys() {
 }
 
 #[test]
+fn slt_p3_folded_function_bounds() {
+    run_slt("tests/slt/p3_filter/folded_function_bounds.slt");
+}
+
+#[test]
 fn slt_p2_dml_index_ranges() {
     run_slt("tests/slt/p2_dml/dml_index_ranges.slt");
 }
