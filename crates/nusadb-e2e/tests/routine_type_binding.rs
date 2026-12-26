@@ -14,28 +14,7 @@
 
 mod wire_session;
 
-use nusadb_wire::{BackendMessage, FrontendMessage};
-use wire_session::{Conn, Db, next, ok, one, refused, send, session};
-
-/// The message of the error `sql` fails with.
-async fn error_message(conn: &mut Conn, sql: &str) -> String {
-    send(
-        conn,
-        FrontendMessage::Query {
-            sql: sql.to_owned(),
-        },
-    )
-    .await;
-    let mut refused = None;
-    loop {
-        match next(conn).await {
-            BackendMessage::Error { message, .. } => refused = Some(message),
-            BackendMessage::ReadyForQuery(_) => break,
-            _ => {},
-        }
-    }
-    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
-}
+use wire_session::{Conn, Db, ok, one, refusal, session};
 
 /// The role `bob`, with a schema of his own name that he owns and so finds first on his default
 /// path, a schema `app` he may create in, and the default schema's `lvl`, whose `low` sorts before
@@ -181,11 +160,11 @@ async fn a_trigger_action_and_a_procedure_read_the_type_they_were_made_over() {
     );
 }
 
-/// A type a body was bound to and that is dropped since fails the call and says what bound it,
-/// though the caller's path and the routine's own path hold a type of the name; made again, the
-/// body binds the type its path finds then.
+/// A type a body, a trigger action or a procedure was bound to cannot be dropped under it, though
+/// the caller's path and the routine's own path hold a type of the name; once the routine is
+/// dropped the type drops, and made again, the body binds the type its path finds then.
 #[tokio::test]
-async fn a_dropped_type_fails_the_body_bound_to_it() {
+async fn a_type_a_body_is_bound_to_is_held_by_it() {
     let mut db = Db::new().await;
     let mut bob = setup(&mut db).await;
     for sql in [
@@ -210,25 +189,23 @@ async fn a_dropped_type_fails_the_body_bound_to_it() {
     }
     shadow_lvl(&mut bob).await;
     assert_eq!(one(&mut db.root, "SELECT slow_first()").await, "true");
-    ok(&mut db.root, "DROP TYPE app.pace").await;
-    refused(&mut db.root, "SELECT slow_first()", "42704").await;
-    assert_eq!(
-        error_message(&mut db.root, "SELECT slow_first()").await,
-        "type app.pace bound by function slow_first() when it was created no longer exists"
+    let message = refusal(&mut db.root, "DROP TYPE app.pace", "2BP01").await;
+    assert!(message.contains("slow_first()"), "{message}");
+    let message = refusal(&mut db.root, "DROP TYPE public.lvl", "2BP01").await;
+    assert!(
+        message.contains("function low_first() reads it"),
+        "{message}"
     );
-    ok(&mut db.root, "DROP TYPE public.lvl").await;
     for sql in [
         "SELECT low_first()",
         "INSERT INTO events VALUES (1)",
         "CALL mark_order()",
     ] {
-        refused(&mut bob, sql, "42704").await;
+        ok(&mut bob, sql).await;
     }
-    assert_eq!(
-        error_message(&mut bob, "SELECT low_first()").await,
-        "type lvl bound by function low_first() when it was created no longer exists"
-    );
-    assert_eq!(one(&mut db.root, "SELECT count(*) FROM marks").await, "0");
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM marks").await, "2");
+    ok(&mut db.root, "DROP FUNCTION slow_first").await;
+    ok(&mut db.root, "DROP TYPE app.pace").await;
     ok(
         &mut db.root,
         "CREATE OR REPLACE FUNCTION public.slow_first() RETURNS BOOLEAN LANGUAGE sql AS \

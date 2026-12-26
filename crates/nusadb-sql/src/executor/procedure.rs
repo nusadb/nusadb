@@ -190,6 +190,15 @@ pub(super) fn run_drop_procedure(
         };
         let key = super::function::routine_key(&found.schema, &found.name);
         super::ownership::require(engine, txn, ast::ObjectKind::Procedure, &key, "drop")?;
+        // A routine or a trigger action that calls it by its qualified name refuses the drop.
+        super::drop_deps::refuse_if_named(
+            engine,
+            txn,
+            super::drop_deps::Kind::Function,
+            &found.schema,
+            &found.name,
+            &format!("procedure {key}()"),
+        )?;
         delete_procedure_row(engine, txn, &found.schema, &found.name)?;
         super::comment::forget(engine, txn, &super::comment::procedure_key(&key))?;
         super::ownership::forget(engine, txn, ast::ObjectKind::Procedure, &key)?;
@@ -481,6 +490,11 @@ impl DecodedProc {
             },
             |names| Ok(names.clone()),
         )
+    }
+
+    /// The record the procedure keeps of what its body's names resolve through, if it keeps one.
+    pub(super) const fn record(&self) -> Option<&crate::analyzer::RoutineNames> {
+        self.record.as_ref()
     }
 
     /// The recorded types of the input parameters, in order (`None` where none was recorded).

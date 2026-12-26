@@ -20,27 +20,7 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
 use nusadb_wire::{BackendMessage, Connection, FrontendMessage, handle_client};
 use tokio::task::JoinHandle;
-use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, send};
-
-/// The message of the error `sql` is refused with (the test fails when it is not refused).
-async fn error_message(conn: &mut Conn, sql: &str) -> String {
-    send(
-        conn,
-        FrontendMessage::Query {
-            sql: sql.to_owned(),
-        },
-    )
-    .await;
-    let mut refused = None;
-    loop {
-        match next(conn).await {
-            BackendMessage::Error { message, .. } => refused = Some(message),
-            BackendMessage::ReadyForQuery(_) => break,
-            _ => {},
-        }
-    }
-    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
-}
+use wire_session::{Conn, Db, ROOT, next, ok, one, open, refusal, refused, send};
 
 /// A schema `alice` that `alice` may create in, first on her default path, and an audit table
 /// `alice` may write to.
@@ -105,10 +85,10 @@ async fn a_trigger_action_writes_the_table_it_was_made_over() {
 
 /// The action's names are bound when the trigger is made: a table of the name made later in a
 /// schema ahead on the path the trigger keeps is not written, a sequence of the name the writer
-/// makes is not drawn from, and once the bound table is dropped the write that fires the trigger
-/// fails rather than writing a namesake. `CREATE OR REPLACE TRIGGER` binds the names again.
+/// makes is not drawn from, and the bound table cannot be dropped or renamed under the trigger, so
+/// no namesake is ever written. `CREATE OR REPLACE TRIGGER` binds the names again.
 #[tokio::test]
-async fn a_trigger_action_binds_its_names_and_fails_when_one_is_dropped() {
+async fn a_trigger_action_binds_its_names_and_holds_them() {
     let mut db = Db::new().await;
     setup(&mut db).await;
     for sql in [
@@ -142,9 +122,19 @@ async fn a_trigger_action_binds_its_names_and_fails_when_one_is_dropped() {
         one(&mut db.root, "SELECT count(*) FROM alice.audit").await,
         "0"
     );
-    // The bound table is gone: the write fails, and neither namesake is written.
-    ok(&mut db.root, "DROP TABLE public.audit").await;
-    refused(&mut db.alice, "INSERT INTO app.orders VALUES (8)", "42P01").await;
+    // The bound table holds up its drop and its rename, and neither namesake is written.
+    refused(&mut db.root, "DROP TABLE public.audit", "2BP01").await;
+    refused(
+        &mut db.root,
+        "ALTER TABLE public.audit RENAME TO audit_old",
+        "2BP01",
+    )
+    .await;
+    ok(&mut db.alice, "INSERT INTO app.orders VALUES (8)").await;
+    assert_eq!(
+        one(&mut db.root, "SELECT count(*) FROM public.audit").await,
+        "2"
+    );
     assert_eq!(
         one(&mut db.root, "SELECT count(*) FROM app.audit").await,
         "0"
@@ -170,11 +160,11 @@ async fn a_trigger_action_binds_its_names_and_fails_when_one_is_dropped() {
     );
 }
 
-/// An `INSTEAD OF` trigger's action binds its names as a table's trigger does: once the table it
-/// was made over is dropped, a write on the view fails and names the trigger, and a table of the
-/// name another role makes in `public` is never written.
+/// An `INSTEAD OF` trigger's action binds its names as a table's trigger does: the table it was
+/// made over cannot be dropped under it, and the trigger goes with it under `CASCADE`, so a table
+/// of the name another role makes in `public` is never written.
 #[tokio::test]
-async fn an_instead_of_trigger_action_fails_when_its_table_is_dropped() {
+async fn an_instead_of_trigger_action_holds_its_table() {
     let mut db = Db::new().await;
     setup(&mut db).await;
     for sql in [
@@ -194,14 +184,26 @@ async fn an_instead_of_trigger_action_fails_when_its_table_is_dropped() {
     }
     ok(&mut db.alice, "INSERT INTO v12 VALUES (1)").await;
     assert_eq!(one(&mut db.root, "SELECT v FROM io.aud12").await, "1");
-    ok(&mut db.root, "DROP TABLE io.aud12").await;
+    let message = refusal(&mut db.root, "DROP TABLE io.aud12", "2BP01").await;
+    assert!(message.contains("trigger t12 on table v12"), "{message}");
     ok(&mut db.alice, "CREATE TABLE public.aud12 (v INT)").await;
-    refused(&mut db.alice, "INSERT INTO v12 VALUES (2)", "42P01").await;
-    refused(&mut db.root, "INSERT INTO v12 VALUES (3)", "42P01").await;
+    ok(&mut db.alice, "INSERT INTO v12 VALUES (2)").await;
     assert_eq!(
-        error_message(&mut db.root, "INSERT INTO v12 VALUES (3)").await,
-        "table io.aud12 bound by trigger t12 on v12 when it was created no longer exists"
+        one(&mut db.root, "SELECT count(*) FROM io.aud12").await,
+        "2"
     );
+    ok(&mut db.root, "DROP TABLE io.aud12 CASCADE").await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT count(*) FROM information_schema.triggers WHERE trigger_name = 't12'"
+        )
+        .await,
+        "0"
+    );
+    // With no trigger left, an insert goes through the view to its table, and the namesake stays
+    // empty.
+    ok(&mut db.alice, "INSERT INTO v12 VALUES (3)").await;
     assert_eq!(
         one(&mut db.alice, "SELECT count(*) FROM public.aud12").await,
         "0"

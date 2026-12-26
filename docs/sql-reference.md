@@ -1914,6 +1914,37 @@ view:
   a drop holds the relation exclusively before it looks for readers: of a view creation and a drop of
   what it reads, whichever comes second fails with `40001`.
 
+#### Policies, triggers and routines that read what is dropped
+
+A row-level security policy, a trigger or a routine reads the objects it was made over, never an
+object made later under the same name. A `DROP` therefore never leaves one of them reading a name
+whose object is gone:
+
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` without `CASCADE` refuse with `2BP01`
+  while a policy of another table, or a trigger's `WHEN` or action statement on another table,
+  reads the relation or a view or materialized view that goes with it. The message names
+  them. `CASCADE` drops those policies and triggers too, with a notice for each. A policy or
+  trigger of the dropped table itself goes with the table, as before.
+- A function or procedure whose body reads the relation refuses the drop with `2BP01`, and
+  `CASCADE` does not change that: a routine is never dropped by `CASCADE`, since a call to it may
+  come from anywhere. Drop the routine first, or replace its body.
+- `DROP SEQUENCE`, `DROP TYPE` and `DROP DOMAIN` refuse with `2BP01` while a view, a materialized
+  view, a policy, a trigger or a routine names the sequence (a `nextval`, `currval` or `setval`
+  literal) or the type (a cast to it), for `CASCADE` too.
+  `DROP FUNCTION` and `DROP PROCEDURE` refuse the same way while a routine body or a trigger action
+  calls the routine, and `DROP FUNCTION` still refuses for the views, policies, trigger conditions
+  and defaults that call it. Functions dropped in one statement (`DROP FUNCTION f, g`) do not hold
+  each other up.
+- `DROP SCHEMA ... CASCADE` drops the policies and triggers outside the schema that read one of
+  its relations, and refuses while a routine outside the schema reads one of its objects. A routine
+  inside the schema goes with it, so it holds nothing up.
+
+A definition reads a name when it spells it qualified (`app.flags`), or spells it unqualified and
+was bound to that schema when it was made; a policy, view or materialized view is also read the way
+a query reads it. A name that only appears in a string or a comment of a routine body may still hold
+up a drop, since a body is matched by its text as well; replace the body to let it go. Objects of a
+session's temporary schema are left out: they go with the session.
+
 `CREATE DATABASE` needs the `CREATEDB` attribute, or a superuser, and the role that runs it owns the
 new database; `nusadb_databases` lists each database with its `owner`. `DROP DATABASE` and
 `ALTER DATABASE` are for the database's owner or a superuser. `ALTER DATABASE ... RENAME TO` also

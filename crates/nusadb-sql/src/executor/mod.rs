@@ -170,6 +170,7 @@ pub mod deferred;
 mod describe;
 mod dml;
 mod dml_join;
+mod drop_deps;
 mod exclusion;
 mod fk_set_columns;
 mod function;
@@ -10164,6 +10165,14 @@ fn drop_materialized_view(
                 nusadb_core::engine::TableLockMode::AccessExclusive,
             )?;
             refuse_if_dropped_since_read(engine, txn, &schema.schema, &schema.name, schema.id)?;
+            drop_deps::drop_definitions_over(
+                engine,
+                txn,
+                column_deps::Dropped::Table(schema.id, &schema.schema, &schema.name),
+                &[],
+                &format!("materialized view \"{}\"", p.name),
+                p.cascade,
+            )?;
             drop_dependent_materialized_views(
                 engine,
                 txn,
@@ -10272,6 +10281,17 @@ fn drop_view(
             &p.name,
             nusadb_core::engine::RowLockMode::Exclusive,
         )?;
+        let (written, bare) = crate::analyzer::split_qualified(&p.name);
+        let schema = object_schema::filed_in(engine, txn, object_schema::VIEW, &p.name)?
+            .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+        drop_deps::drop_definitions_over(
+            engine,
+            txn,
+            column_deps::Dropped::View(&p.name, &schema, bare),
+            &[],
+            &format!("view \"{}\"", p.name),
+            p.cascade,
+        )?;
         drop_dependent_materialized_views(
             engine,
             txn,
@@ -10279,9 +10299,6 @@ fn drop_view(
             &format!("view \"{}\"", p.name),
             p.cascade,
         )?;
-        let (written, bare) = crate::analyzer::split_qualified(&p.name);
-        let schema = object_schema::filed_in(engine, txn, object_schema::VIEW, &p.name)?
-            .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
         drop_dependent_views(
             engine,
             txn,
@@ -10531,6 +10548,8 @@ fn drop_type_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bo
     // The dependents are read as committed now, so one made after this statement read the
     // catalogs is found too.
     let latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    // A view, a policy, a trigger or a routine naming it.
+    refuse_type_named(engine, txn, key)?;
     // A composite type still used by a column cannot be dropped — report the first dependent column.
     // Read the stored definition only: resolving the whole nested type is not needed to drop it.
     if composite_defined(engine, txn, key)?
@@ -10562,6 +10581,24 @@ fn drop_type_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bo
     }
     Ok(delete_view_def(engine, txn, ENUM_CATALOG, key)?
         | delete_view_def(engine, txn, COMPOSITE_CATALOG, key)?)
+}
+
+/// Refuse (`2BP01`) to drop the type or domain filed under `key` while a view, a materialized view,
+/// a policy, a trigger or a routine names it (see [`drop_deps::refuse_if_named`]).
+///
+/// # Errors
+/// `2BP01` naming the dependent; storage errors.
+fn refuse_type_named(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<(), Error> {
+    let (schema, name) =
+        object_schema::default_schema_parts(engine, txn, object_schema::TYPE, key)?;
+    drop_deps::refuse_if_named(
+        engine,
+        txn,
+        drop_deps::Kind::Type,
+        &schema,
+        &name,
+        &format!("type \"{key}\""),
+    )
 }
 
 /// The ordered labels of a user-defined enum type, or `None` if no such type exists.
@@ -11157,6 +11194,7 @@ fn run_drop_domain(
 /// Storage errors.
 fn drop_domain_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bool, Error> {
     if lookup_domain(engine, txn, key)?.is_some() {
+        refuse_type_named(engine, txn, key)?;
         forget_type(engine, txn, key, true)?;
     }
     delete_view_def(engine, txn, DOMAIN_CATALOG, key)

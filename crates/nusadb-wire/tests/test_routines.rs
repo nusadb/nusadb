@@ -807,7 +807,8 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
             ],
         ),
     ];
-    // A routine body is looked up when it runs, wherever it is called from: it holds nothing.
+    // A routine body holds the function too: a function of the name made after it is dropped
+    // would otherwise be what the body calls.
     let bodies: [(&str, &[&str]); 3] = [
         (
             "sql function",
@@ -832,7 +833,7 @@ async fn a_function_is_held_however_a_definition_spells_its_name() {
     let cases = held
         .iter()
         .map(|kind| (kind, true))
-        .chain(bodies.iter().map(|kind| (kind, false)));
+        .chain(bodies.iter().map(|kind| (kind, true)));
     for (k, ((kind, stmts), holds)) in cases.enumerate() {
         for (i, (created, call)) in spellings.iter().enumerate() {
             let n = format!("qf{k}_{i}");

@@ -1935,6 +1935,22 @@ earlier one. A server that stops during that first open, before the format is ra
 nothing an earlier release would misread, and the next open raises it. Nothing is rewritten:
 values written before the upgrade keep reading back as they did.
 
+**Dropping what policies, triggers and routines read.** Earlier releases let a table, view,
+sequence, type, function or schema be dropped while a row-level security policy of another table,
+a trigger or a routine still read it by name, and an object made later under that name, by any role
+allowed to make it, was then what the definition read. This release refuses such a drop (`2BP01`)
+or, for policies and triggers under `CASCADE`, drops them with it (see [Policies, triggers and
+routines that read what is dropped](sql-reference.md#policies-triggers-and-routines-that-read-what-is-dropped)).
+A routine is never dropped by `CASCADE`, so a migration script that drops and re-creates a table a
+function reads now fails at the drop: drop the function first and create it again after the table,
+or use `CREATE OR REPLACE FUNCTION` with a body that no longer reads the table. A script that
+creates objects in the order they depend on each other (tables first, then the routines, views and
+policies over them) and drops them in the reverse order is not affected. The refusal names what
+holds up a drop. To look ahead, run as a superuser (the columns are `NULL` for an object another
+role owns) and search `routine_definition` of `information_schema.routines`, `action_statement` and
+`action_condition` of `information_schema.triggers`, and the expressions of
+`information_schema.nusadb_policies` for the name.
+
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
 `CREATE MATERIALIZED VIEW` makes it in the current schema, which for a role with a schema of its

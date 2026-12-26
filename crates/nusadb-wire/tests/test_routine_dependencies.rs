@@ -581,19 +581,20 @@ async fn a_call_in_another_calls_arguments_is_the_definitions_own_and_a_body_is_
     for held in ["view v1 ", "view v2 ", "view v3 ", "policy p on table t "] {
         assert!(message.contains(held), "{held}: {message}");
     }
-    // What a function's body calls is the function's own, looked up where it runs.
+    // What a function's body calls is not a call of the view's own: the body holds it, as the
+    // routine reading it rather than as the view.
     all(
         &mut su,
         &[
             "CREATE FUNCTION k(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT a'",
             "CREATE FUNCTION via_k(a INT) RETURNS INT LANGUAGE SQL AS 'SELECT k(a)'",
             "CREATE VIEW v4 AS SELECT via_k(1) AS x",
-            "BEGIN",
-            "DROP FUNCTION k",
-            "ROLLBACK",
         ],
     )
     .await;
+    let message = refused(&mut su, "DROP FUNCTION k", "2BP01").await;
+    assert!(message.contains("function via_k() reads it"), "{message}");
+    assert!(!message.contains("view v4"), "{message}");
     refused(&mut su, "DROP FUNCTION via_k", "2BP01").await;
 }
 
@@ -967,11 +968,13 @@ async fn a_function_a_definition_calls_resolves_its_body_through_its_own_record(
     for held in ["view vc", "materialized view mc", "policy pp", "trigger tg"] {
         assert!(message.contains(held), "{held}: {message}");
     }
-    all(
-        &mut su,
-        &["DROP FUNCTION app.helper", "DROP FUNCTION public.helper"],
-    )
-    .await;
+    // The body of `calc` holds the function it was bound to, and only that one.
+    let message = refused(&mut su, "DROP FUNCTION app.helper", "2BP01").await;
+    assert!(
+        message.contains("function app.calc() reads it"),
+        "{message}"
+    );
+    all(&mut su, &["DROP FUNCTION public.helper"]).await;
 }
 
 /// A body reached through several functions, SQL and NusaScript, resolves each body's names as

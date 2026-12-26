@@ -2479,6 +2479,28 @@ fn drop_table_with(
                     )?;
                 }
             }
+            // A routine, or a policy or a trigger of another table, reading the table or one of
+            // the tables or views that go with it refuses the drop; CASCADE drops the policies and
+            // triggers.
+            let mut below_ids = Vec::with_capacity(below.len());
+            for table in &below {
+                let (table_schema, table_name) = crate::analyzer::split_qualified(table);
+                if let Some(found) = engine.lookup_table_as_of_in(
+                    txn,
+                    table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+                    table_name,
+                )? {
+                    below_ids.push(found.id);
+                }
+            }
+            super::drop_deps::drop_definitions_over(
+                engine,
+                txn,
+                super::column_deps::Dropped::Table(schema.id, &plan.schema, &plan.table),
+                &below_ids,
+                &format!("table \"{}\"", plan.table),
+                plan.cascade,
+            )?;
             // A materialized view reading the table, or without CASCADE one of the tables the
             // drop takes with it, refuses the drop; CASCADE drops the view first.
             if !plan.cascade {
@@ -3314,6 +3336,7 @@ fn drop_members(
                 .map(|def| def.param_types)
                 .unwrap_or_default();
         super::routine_deps::refuse_if_called(engine, txn, schema, function, &param_types)?;
+        super::drop_deps::refuse_member_routine(engine, txn, "function", schema, function)?;
         crate::notice::notice(format!("drop cascades to function {schema}.{function}()"));
         super::function::delete_function_row(engine, txn, schema, function)?;
         let key = super::function::routine_key(schema, function);
@@ -3321,6 +3344,7 @@ fn drop_members(
         super::ownership::forget(engine, txn, crate::ast::ObjectKind::Function, &key)?;
     }
     for procedure in &members.procedures {
+        super::drop_deps::refuse_member_routine(engine, txn, "procedure", schema, procedure)?;
         crate::notice::notice(format!("drop cascades to procedure {schema}.{procedure}()"));
         super::procedure::delete_procedure_row(engine, txn, schema, procedure)?;
         let key = super::function::routine_key(schema, procedure);
@@ -3415,6 +3439,8 @@ fn drop_schema_with(
             members.describe()
         )));
     }
+    // What is in the schema goes with it, so it holds up the drop of none of its other members.
+    let _dropping = super::drop_deps::DroppingSchema::enter(name);
     if cascade {
         drop_members(engine, txn, name, &members)?;
         // Another session may have committed a table into the schema since it was listed. Drop
@@ -3594,6 +3620,21 @@ pub(super) fn run_drop_sequence(
             // a dependency, with no schema, is a `DROP SCHEMA ... CASCADE`: the tables of the
             // schema are gone by now, and a default of a table elsewhere goes as with CASCADE.)
             drop_sequence_dependents(&plan.name, plan.cascade, engine, txn)?;
+            // A view, a policy, a trigger or a routine naming it refuses the drop, CASCADE or not.
+            let (home, bare) = super::object_schema::default_schema_parts(
+                engine,
+                txn,
+                super::object_schema::SEQUENCE,
+                &plan.name,
+            )?;
+            super::drop_deps::refuse_if_named(
+                engine,
+                txn,
+                super::drop_deps::Kind::Sequence,
+                &home,
+                &bare,
+                &format!("sequence \"{}\"", plan.name),
+            )?;
             engine.drop_sequence(txn, id)?;
             super::seqcatalog::remove(engine, txn, &plan.name)?;
             super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;

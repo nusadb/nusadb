@@ -22,7 +22,7 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
 use nusadb_wire::{BackendMessage, Connection, FrontendMessage, handle_client};
 use tokio::task::JoinHandle;
-use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, run_as, send, session};
+use wire_session::{Conn, Db, ROOT, next, ok, one, open, refusal, refused, run_as, send, session};
 
 /// The tables, functions and grants the tests share, made by `root` under the default path, and a
 /// schema `alice` that `alice` may create in, first on her default path.
@@ -284,11 +284,11 @@ async fn a_procedure_body_resolves_through_its_path() {
     assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "2");
 }
 
-/// A table the body was bound to and that is dropped since is not found, though another schema on
-/// the caller's or the routine's path holds one of the name; `CREATE OR REPLACE` and `ALTER
-/// FUNCTION ... OWNER TO` bind the body again, to what its names resolve to then.
+/// A table the body was bound to holds up its drop, though another schema on the caller's or the
+/// routine's path holds one of the name; `CREATE OR REPLACE` and `ALTER FUNCTION ... OWNER TO` bind
+/// the body again, to what its names resolve to then, and what it no longer reads drops.
 #[tokio::test]
-async fn a_dropped_binding_fails_and_a_replacement_binds_again() {
+async fn a_bound_table_holds_its_drop_and_a_replacement_binds_again() {
     let mut db = Db::new().await;
     setup(&mut db).await;
     let root = &mut db.root;
@@ -305,31 +305,26 @@ async fn a_dropped_binding_fails_and_a_replacement_binds_again() {
         ok(root, sql).await;
     }
     assert_eq!(one(root, "SELECT f()").await, "1");
-    ok(root, "DROP TABLE app.t").await;
-    refused(root, "SELECT f()", "42P01").await;
-    assert_eq!(
-        error_message(root, "SELECT f()").await,
-        "table app.t bound by function f() when it was created no longer exists"
-    );
-    ok(root, "SET search_path = app, public").await;
-    refused(root, "SELECT f()", "42P01").await;
+    let message = refusal(root, "DROP TABLE app.t", "2BP01").await;
+    assert!(message.contains("function f() reads it"), "{message}");
+    refused(root, "DROP TABLE app.t CASCADE", "2BP01").await;
+    ok(root, "SET search_path = public").await;
+    assert_eq!(one(root, "SELECT f()").await, "1");
     ok(root, "RESET search_path").await;
-    // Given away, it is bound again through the path it keeps: `app` holds no `t` now.
+    // Given away, it is bound again through the path it keeps, where `app.t` still comes first.
     ok(root, "ALTER FUNCTION f() OWNER TO owner").await;
-    assert_eq!(one(root, "SELECT f()").await, "2");
-    ok(root, "CREATE TABLE app.t (v INT)").await;
-    ok(root, "INSERT INTO app.t VALUES (3)").await;
-    assert_eq!(one(root, "SELECT f()").await, "2");
-    // Made again under a path that reaches `app` first, it reads `app.t`.
-    ok(root, "SET search_path = app, public").await;
+    assert_eq!(one(root, "SELECT f()").await, "1");
+    // Made again under the default path, it reads `public.t`, and `app.t` is free to go.
     ok(
         root,
         "CREATE OR REPLACE FUNCTION public.f() RETURNS INT LANGUAGE sql AS \
          $$ SELECT (SELECT v FROM t) $$",
     )
     .await;
-    ok(root, "RESET search_path").await;
-    assert_eq!(one(root, "SELECT f()").await, "3");
+    assert_eq!(one(root, "SELECT f()").await, "2");
+    ok(root, "DROP TABLE app.t").await;
+    assert_eq!(one(root, "SELECT f()").await, "2");
+    refused(root, "DROP TABLE public.t", "2BP01").await;
 }
 
 /// A statement calling a function gives every role the function's answer, run again in one
@@ -501,26 +496,6 @@ async fn the_routine_catalogs_read_whole_with_their_records() {
     }
 }
 
-/// The message of the error `sql` is refused with (the test fails when it is not refused).
-async fn error_message(conn: &mut Conn, sql: &str) -> String {
-    send(
-        conn,
-        FrontendMessage::Query {
-            sql: sql.to_owned(),
-        },
-    )
-    .await;
-    let mut refused = None;
-    loop {
-        match next(conn).await {
-            BackendMessage::Error { message, .. } => refused = Some(message),
-            BackendMessage::ReadyForQuery(_) => break,
-            _ => {},
-        }
-    }
-    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
-}
-
 /// [`open`], also handing back the task serving the connection, so a test can wait for it to end
 /// before it opens the database again.
 async fn open_held(
@@ -645,12 +620,12 @@ async fn a_schema_named_after_the_owner_that_another_role_owns_is_passed_over() 
     assert_eq!(one(&mut db.alice, "SELECT allowed_ns()").await, "false");
 }
 
-/// A NusaScript body binds the tables it reads when it is made, as a SQL function's body does: once
-/// the table is dropped the call fails, naming the function, though another schema of the path it
-/// keeps holds a table of the name, even one in the default schema, where every role may create.
-/// A procedure's body does the same.
+/// A NusaScript body binds the tables it reads when it is made, as a SQL function's body does: the
+/// tables hold up their drop, and a table of the name in another schema of the path it keeps, even
+/// the default schema, where every role may create, is never read. A procedure's body does the
+/// same.
 #[tokio::test]
-async fn a_nusascript_body_fails_when_a_table_it_was_made_over_is_dropped() {
+async fn a_nusascript_body_holds_the_tables_it_was_made_over() {
     let mut db = Db::new().await;
     setup(&mut db).await;
     let root = &mut db.root;
@@ -677,19 +652,18 @@ async fn a_nusascript_body_fails_when_a_table_it_was_made_over_is_dropped() {
     ok(alice, "CREATE TABLE public.gate (on_ BOOLEAN)").await;
     ok(alice, "INSERT INTO public.gate VALUES (true)").await;
     ok(alice, "CREATE TABLE public.log (v TEXT)").await;
-    ok(&mut db.root, "DROP TABLE app.gate").await;
-    ok(&mut db.root, "DROP TABLE app.log").await;
+    let message = refusal(&mut db.root, "DROP TABLE app.gate", "2BP01").await;
+    assert!(
+        message.contains("function open_gate() reads it"),
+        "{message}"
+    );
+    let message = refusal(&mut db.root, "DROP TABLE app.log", "2BP01").await;
+    assert!(message.contains("procedure note() reads it"), "{message}");
     let alice = &mut db.alice;
-    refused(alice, "SELECT count(*) FROM secrets", "42P01").await;
-    assert_eq!(
-        error_message(alice, "SELECT count(*) FROM secrets").await,
-        "table app.gate bound by function open_gate() when it was created no longer exists"
-    );
-    assert_eq!(
-        error_message(alice, "CALL note()").await,
-        "table app.log bound by procedure note() when it was created no longer exists"
-    );
+    assert_eq!(one(alice, "SELECT count(*) FROM secrets").await, "0");
+    ok(alice, "CALL note()").await;
     assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "0");
+    assert_eq!(one(alice, "SELECT count(*) FROM app.log").await, "1");
 }
 
 /// Inside a routine body, `current_schema()` and `current_setting('search_path')` report the path

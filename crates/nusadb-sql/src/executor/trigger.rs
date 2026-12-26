@@ -612,6 +612,52 @@ pub(super) fn all_triggers(
         .collect())
 }
 
+/// A trigger's stored texts with the record its action resolves its names by.
+pub(super) struct RecordedTrigger {
+    pub(super) schema: String,
+    pub(super) table: String,
+    pub(super) name: String,
+    pub(super) when: Option<String>,
+    pub(super) action: String,
+    /// What the action's names resolve through, as kept with it; `None` for a trigger kept without
+    /// it (see [`default_action_names`]).
+    pub(super) record: Option<crate::analyzer::RoutineNames>,
+}
+
+/// Every trigger, with the record its action keeps.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn triggers_with_records(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<RecordedTrigger>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let row = decode_catalog_row(&bytes)?;
+        let (Some(ast::Value::Text(schema)), Some(ast::Value::Text(table))) =
+            (row.get(8), row.get(1))
+        else {
+            continue;
+        };
+        if let Some(trig) = decode_trigger(&row, schema, table)? {
+            out.push(RecordedTrigger {
+                schema: schema.clone(),
+                table: table.clone(),
+                name: trig.name,
+                when: trig.when,
+                action: trig.action,
+                record: trig.action_record.map(|names| (*names).clone()),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// A trigger as `information_schema.triggers` lists it.
 pub(super) struct ListedTrigger {
     pub(super) schema: String,

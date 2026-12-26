@@ -491,7 +491,9 @@ async fn an_unqualified_sequence_name_resolves_through_the_search_path() {
         &["401", "402"],
     )
     .await;
-    all(&mut su, &["DROP SEQUENCE app.sq"]).await;
+    // The procedure's body holds the sequence it was bound to.
+    assert_eq!(run(&mut su, "DROP SEQUENCE app.sq").await, err("2BP01"));
+    all(&mut su, &["DROP PROCEDURE app.ps", "DROP SEQUENCE app.sq"]).await;
     rows(&mut su, "SELECT nextval('sq')", &["901"]).await;
     all(&mut su, &["DROP SEQUENCE public.sq"]).await;
     assert_eq!(run(&mut su, "SELECT nextval('sq')").await, err("42704"));

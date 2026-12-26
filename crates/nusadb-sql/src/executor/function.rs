@@ -1042,9 +1042,23 @@ pub(super) fn run_drop_function(
         }
     }
     // A function a stored definition calls is held; the definitions are recorded when they are
-    // made.
+    // made. The functions of the list go together, so one calling another holds nothing up.
+    let _dropping = super::drop_deps::DroppingFunctions::enter(
+        dropping
+            .iter()
+            .map(|(schema, name, _)| (schema.as_str(), name.as_str())),
+    );
     for (schema, name, param_types) in &dropping {
         super::routine_deps::refuse_if_called(engine, txn, schema, name, param_types)?;
+        // So is one a routine's body or a trigger's action calls.
+        super::drop_deps::refuse_if_named(
+            engine,
+            txn,
+            super::drop_deps::Kind::Function,
+            schema,
+            name,
+            &format!("function {}()", routine_key(schema, name)),
+        )?;
     }
     for (schema, name, _) in &dropping {
         let key = routine_key(schema, name);

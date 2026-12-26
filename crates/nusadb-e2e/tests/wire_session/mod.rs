@@ -181,3 +181,28 @@ pub async fn run_as(conn: &mut Conn, sql: &str, extended: bool) -> Result<Rows, 
 pub async fn session(db: &Db, user: &str) -> Conn {
     open(&db.engine, user).await
 }
+
+/// Run `sql`, expect exactly the SQLSTATE `code`, and return the error's message.
+pub async fn refusal(conn: &mut Conn, sql: &str, code: &str) -> String {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::Error { code, message } => refused = Some((code, message)),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    let (got, message) = refused.unwrap_or_else(|| panic!("`{sql}` should be refused with {code}"));
+    assert_eq!(
+        got, code,
+        "`{sql}` was refused with the wrong code: {message}"
+    );
+    message
+}
