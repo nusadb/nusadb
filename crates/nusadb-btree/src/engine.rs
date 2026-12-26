@@ -4645,6 +4645,38 @@ fn corrupt_row(row_id: u64) -> Error {
     ))
 }
 
+/// Whether inserts into `index` (defined by `def`) run the byte-level uniqueness check. A
+/// **constraint-backing** index is exempted (a deliberate layering choice): PRIMARY KEY / UNIQUE
+/// semantics are owned by the SQL layer's scan-based checks + key locks (NULL keys never
+/// conflict; a statement may pass through a transient duplicate), so backing entries are
+/// maintained purely as a lookup structure.
+fn checks_uniqueness(cat: &Catalog, index: u64, def: &IndexDef) -> bool {
+    let table = def.table.0;
+    let backing = cat.constraints.get(&table).is_some_and(|cs| {
+        cs.iter()
+            .any(|c| c.index == index && key_index(cat, table, c).is_some())
+    });
+    def.unique && !backing
+}
+
+/// The rows other than `row_id` that a unique index still maps `key` to with an alive range: the
+/// rows a new entry for `key` may conflict with. A dead-stamped range belongs to a superseded
+/// version of its row (the row has since moved to another key), so it never conflicts. Called
+/// under the index write latch.
+fn unique_candidates(
+    store: &PagedStore,
+    data: &IndexData,
+    key: &[u8],
+    row_id: u64,
+) -> Result<Vec<u64>> {
+    Ok(data
+        .rows_for(store, key)?
+        .into_iter()
+        .filter(|(r, metas)| *r != row_id && metas.iter().any(|m| m.xmax == mvcc::NO_XMAX))
+        .map(|(r, _)| r)
+        .collect())
+}
+
 fn poisoned() -> Error {
     Error::Io(std::io::Error::other(
         "nusadb-btree: engine state lock poisoned by a previous panic",
@@ -11369,54 +11401,94 @@ impl BtreeEngine {
     /// record of each, in order. `index_insert` is a run of one and `index_insert_batch` a run of
     /// the whole sorted batch.
     ///
-    /// The catalog guard, the transaction check and the draining of this transaction's open index
-    /// scans happen once per call. The entries then go in runs of [`INDEX_INSERT_RUN`]: each run
-    /// holds the index write latch from its first check to its last log record (so the uniqueness
-    /// decision and the mutation stay one atomic step, and same-index log order equals apply
-    /// order), and pushes its undo entries under one transaction lock and appends its log records
-    /// under one log lock, where the per-entry path took the transaction lock twice and the log
-    /// lock once per entry. The latch is released between runs, so a large batch stays
-    /// cooperative with concurrent readers. An entry that fails ends the call after the entries
-    /// before it are recorded with their undo entries and log records, exactly the state the loop
-    /// of single inserts left, and rollback removes them with the transaction.
+    /// The entries go in runs of [`INDEX_INSERT_RUN`]. Each run looks the index up under the
+    /// catalog read guard, takes the index write latch, and lets the catalog go before it applies
+    /// anything, so a catalog writer (DDL, `ANALYZE`, a schema change) waits for at most the
+    /// lookup, never for the run, and a large batch cannot hold DDL or other sessions off. The
+    /// latch is held from the run's first check to its last log record (so the uniqueness decision
+    /// and the mutation stay one atomic step, and same-index log order equals apply order), and
+    /// the run pushes its undo entries under one transaction lock and appends its log records under
+    /// one log lock, where the per-entry path took the transaction lock twice and the log lock
+    /// once per entry.
+    ///
+    /// Without the catalog, a concurrent `DROP INDEX` (or the rollback that removes a new index)
+    /// still cannot slip into a run: it takes the index latch before it queues the trees for
+    /// reclamation and logs the drop, so it waits for the run, and its record follows the run's
+    /// records. The next run then finds the index gone, or a different instance under the same id,
+    /// and fails as the next single insert would have. A uniqueness check that has to read the
+    /// table (the key already has an alive entry for another row) is the one step that needs the
+    /// catalog while the latch is held, so the run ends before such an entry and that entry goes
+    /// alone with both held, as the per-entry path did.
+    ///
+    /// An entry that fails ends the call after the entries before it are recorded with their undo
+    /// entries and log records, exactly the state the loop of single inserts left, and rollback
+    /// removes them with the transaction.
     fn index_insert_run(&self, txn: TxnId, index: IndexId, entries: &[(&[u8], Tid)]) -> Result<()> {
         self.ensure_healthy()?;
-        let cat = self.catalog.read().map_err(|_| poisoned())?;
-        if !self.txn_exists(txn.0)? {
-            return Err(unknown_txn(txn));
-        }
-        let idx = cat
-            .indexes
-            .get(&index.0)
-            .ok_or_else(|| index_not_found(index))?;
-        let (unique, table, name) = (idx.def.unique, idx.def.table, idx.def.name.as_str());
-        self.drain_open_index_scans(txn, table)?;
-        // A **constraint-backing** index is exempted from the byte-level uniqueness check (a
-        // deliberate layering choice): PRIMARY KEY / UNIQUE semantics are owned by the SQL layer's
-        // scan-based checks + key locks (NULL keys never conflict; a statement may pass through
-        // a transient duplicate), so backing entries are maintained purely as a lookup structure.
-        let backing = cat.constraints.get(&table.0).is_some_and(|cs| {
-            cs.iter()
-                .any(|c| c.index == index.0 && key_index(&cat, table.0, c).is_some())
-        });
-        let check_unique = unique && !backing;
-        let durable = cat.index_is_durable(index.0);
-        for run in entries.chunks(INDEX_INSERT_RUN) {
-            let mut undo = Vec::with_capacity(run.len());
-            let mut records = Vec::with_capacity(if durable { run.len() } else { 0 });
-            let mut data = idx.data.write().map_err(|_| poisoned())?;
+        let mut instance: Option<Arc<RwLock<IndexData>>> = None;
+        let mut rest = entries;
+        let mut needs_catalog = false;
+        while !rest.is_empty() {
+            let cat = self.catalog.read().map_err(|_| poisoned())?;
+            if !self.txn_exists(txn.0)? {
+                return Err(unknown_txn(txn));
+            }
+            let idx = cat
+                .indexes
+                .get(&index.0)
+                .filter(|i| instance.as_ref().is_none_or(|d| Arc::ptr_eq(d, &i.data)))
+                .ok_or_else(|| index_not_found(index))?;
+            let table = idx.def.table;
+            if instance.is_none() {
+                self.drain_open_index_scans(txn, table)?;
+                instance = Some(Arc::clone(&idx.data));
+            }
+            let check_unique = checks_uniqueness(&cat, index.0, &idx.def);
+            let name = if check_unique {
+                idx.def.name.clone()
+            } else {
+                String::new()
+            };
+            let durable = cat.index_is_durable(index.0);
+            let latch = Arc::clone(&idx.data);
+            // Taken under the catalog guard (catalog before index latch, the rank order), so the
+            // instance just checked is the one the run writes.
+            let mut data = latch.write().map_err(|_| poisoned())?;
+            let (held, limit) = if needs_catalog {
+                (Some(cat), 1)
+            } else {
+                drop(cat);
+                (None, INDEX_INSERT_RUN.min(rest.len()))
+            };
+            needs_catalog = false;
+            let mut undo = Vec::with_capacity(limit);
+            let mut records = Vec::with_capacity(if durable { limit } else { 0 });
             let mut applied = Ok(());
-            for &(key, tid) in run {
+            let mut done = 0;
+            for &(key, tid) in rest.iter().take(limit) {
                 let row_id = row_id_of(tid);
                 // Uniqueness: reject if `key` already maps to a *live* (newest version not
                 // deleted) row other than `tid`. Stale entries (rolled-back / deleted / superseded
                 // rows) don't count, so an UPDATE that re-inserts the same key after deleting the
                 // old entry is fine.
-                if check_unique
-                    && let Err(e) = self.check_index_unique(&cat, &data, table, name, key, row_id)
-                {
-                    applied = Err(e);
-                    break;
+                if check_unique {
+                    match unique_candidates(&self.store, &data, key, row_id) {
+                        Ok(others) if others.is_empty() => {},
+                        Ok(others) => {
+                            let Some(cat) = held.as_ref() else {
+                                needs_catalog = true;
+                                break;
+                            };
+                            if let Err(e) = self.check_rows_alive(cat, table, &name, &others) {
+                                applied = Err(e);
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            applied = Err(e);
+                            break;
+                        },
+                    }
                 }
                 let owned = key.to_vec();
                 match self.guarded(data.apply_insert(&self.store, &owned, row_id, txn.0)) {
@@ -11445,6 +11517,7 @@ impl BtreeEngine {
                         .to_record(),
                     );
                 }
+                done += 1;
             }
             // What was applied is recorded before the latch goes, failure or not: undo first, so
             // a failed log append leaves the transaction able to roll the entries back.
@@ -11452,39 +11525,28 @@ impl BtreeEngine {
                 .push_undo_run(txn.0, undo)
                 .and_then(|()| self.log_records(&records));
             drop(data);
+            drop(held);
             applied?;
             recorded?;
+            rest = rest.get(done..).unwrap_or_default();
         }
         Ok(())
     }
 
-    /// Fail if `key` already maps, in a unique index, to a live row other than `row_id`: one whose
-    /// newest version is not deleted. Called under the index write latch.
-    fn check_index_unique(
+    /// Fail if one of `others` (rows a unique index maps the new key to) is alive: its newest
+    /// version is not deleted. Called with the catalog guard and the index write latch held.
+    fn check_rows_alive(
         &self,
         cat: &Catalog,
-        data: &IndexData,
         table: TableId,
         name: &str,
-        key: &[u8],
-        row_id: u64,
+        others: &[u64],
     ) -> Result<()> {
-        let others: Vec<u64> = data
-            .rows_for(&self.store, key)?
-            .into_iter()
-            // Only an alive range can conflict: a dead-stamped one belongs to a superseded
-            // version of its row (the row has since moved to another key).
-            .filter(|(r, metas)| *r != row_id && metas.iter().any(|m| m.xmax == mvcc::NO_XMAX))
-            .map(|(r, _)| r)
-            .collect();
-        if others.is_empty() {
-            return Ok(());
-        }
         let Some(t) = cat.tables.get(&table.0) else {
             return Ok(());
         };
         let tree = ClusteredTree::open(&*self.store, t.root_id());
-        for other in others {
+        for &other in others {
             if let Some((stored, _)) = tree.get_stored(other)? {
                 let (meta, _) = mvcc::decode_row(&stored).ok_or_else(|| corrupt_row(other))?;
                 if meta.xmax == mvcc::NO_XMAX {

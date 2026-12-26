@@ -347,3 +347,179 @@ fn concurrent_batches_into_one_index() {
         assert_eq!(index_rows(&engine, index).len(), 6 * 10 * 300);
     }
 }
+
+/// Entries for an index build over `rows` committed rows: the shape of a large backfill chunk.
+fn committed_rows(engine: &BtreeEngine, table: TableId, rows: u32) -> Vec<(Vec<u8>, Tid)> {
+    let txn = engine.begin(RC).unwrap();
+    let mut entries = Vec::with_capacity(rows as usize);
+    for from in (0..rows).step_by(50_000) {
+        let to = (from + 50_000).min(rows);
+        let tids = insert_rows(engine, txn, table, from, to);
+        entries.extend((from..to).map(key).zip(tids));
+    }
+    engine.commit(txn).unwrap();
+    entries
+}
+
+/// The slowest wait `probe` reports while `busy` is set, and how many probes ran then.
+fn slowest_while(
+    busy: &AtomicBool,
+    mut probe: impl FnMut(u32) -> std::time::Duration,
+) -> (std::time::Duration, u32) {
+    let mut slowest = std::time::Duration::ZERO;
+    let mut runs = 0;
+    while busy.load(Ordering::SeqCst) {
+        let waited = probe(runs);
+        if busy.load(Ordering::SeqCst) {
+            slowest = slowest.max(waited);
+            runs += 1;
+        }
+    }
+    (slowest, runs)
+}
+
+/// A large index batch (the size of an index build's chunk) must not hold catalog writers off:
+/// DDL in other sessions, and the other sessions' writes queued behind a waiting DDL, get in
+/// between the batch's runs instead of waiting for the whole batch. The DDL's wait is measured
+/// up to its commit, and the insert's whole transaction, commit and log flush included.
+#[test]
+fn a_large_batch_lets_ddl_and_other_writers_in() {
+    // Large enough that the whole batch takes far longer than the bound below in any build.
+    const ENTRIES: u32 = 400_000;
+    const BOUND: std::time::Duration = std::time::Duration::from_millis(150);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
+    let txn = engine.begin(RC).unwrap();
+    let table = engine.create_table(txn, &table_def("big")).unwrap();
+    let other = engine.create_table(txn, &table_def("other")).unwrap();
+    engine.commit(txn).unwrap();
+    let entries = committed_rows(&engine, table, ENTRIES);
+    let txn = engine.begin(RC).unwrap();
+    let index = engine
+        .create_index(txn, &index_def("big_v", table, false))
+        .unwrap();
+    engine.commit(txn).unwrap();
+
+    let busy = Arc::new(AtomicBool::new(true));
+    let ddl = {
+        let (engine, busy) = (Arc::clone(&engine), Arc::clone(&busy));
+        std::thread::spawn(move || {
+            slowest_while(&busy, |n| {
+                let started = std::time::Instant::now();
+                let txn = engine.begin(RC).unwrap();
+                engine.create_schema(txn, &format!("s{n}")).unwrap();
+                engine
+                    .create_table(
+                        txn,
+                        &TableDef {
+                            schema: format!("s{n}"),
+                            ..table_def("t")
+                        },
+                    )
+                    .unwrap();
+                let waited = started.elapsed();
+                engine.commit(txn).unwrap();
+                waited
+            })
+        })
+    };
+    let writer = {
+        let (engine, busy) = (Arc::clone(&engine), Arc::clone(&busy));
+        std::thread::spawn(move || {
+            slowest_while(&busy, |n| {
+                let started = std::time::Instant::now();
+                let txn = engine.begin(RC).unwrap();
+                engine.insert(txn, other, &n.to_be_bytes()).unwrap();
+                engine.commit(txn).unwrap();
+                started.elapsed()
+            })
+        })
+    };
+    let started = std::time::Instant::now();
+    let txn = engine.begin(RC).unwrap();
+    engine.index_insert_batch(txn, index, entries).unwrap();
+    engine.commit(txn).unwrap();
+    let batch = started.elapsed();
+    busy.store(false, Ordering::SeqCst);
+    let (ddl_slowest, ddl_runs) = ddl.join().unwrap();
+    let (insert_slowest, insert_runs) = writer.join().unwrap();
+    assert!(
+        batch > BOUND * 3,
+        "the batch took {batch:?}, too short to show a wait"
+    );
+    assert!(
+        ddl_runs > 0 && insert_runs > 0,
+        "no probe ran during the batch"
+    );
+    assert!(
+        ddl_slowest < BOUND,
+        "DDL waited {ddl_slowest:?} during a batch of {batch:?} ({ddl_runs} runs)"
+    );
+    assert!(
+        insert_slowest < BOUND,
+        "an unrelated insert waited {insert_slowest:?} during a batch of {batch:?} \
+         ({insert_runs} runs)"
+    );
+    assert_eq!(index_rows(&engine, index).len(), ENTRIES as usize);
+}
+
+/// The batch lets the catalog go between runs, so another session may drop the index part way
+/// through. The drop waits for the run in flight, the batch then fails as a single insert into a
+/// dropped index would, and the log replays: no entry is logged after the drop. A drop that rolls
+/// back puts the same index back whole: the batch either finished or stopped while the index was
+/// gone, and its entries are all there or rolled back.
+#[test]
+fn an_index_dropped_during_a_batch() {
+    const ENTRIES: u32 = 200_000;
+    for drop_commits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
+        let s = setup(&engine);
+        let entries = committed_rows(&engine, s.table, ENTRIES);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropper = {
+            let (engine, started) = (Arc::clone(&engine), Arc::clone(&started));
+            std::thread::spawn(move || {
+                while !started.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let txn = engine.begin(RC).unwrap();
+                engine.drop_index(txn, s.batched).unwrap();
+                if drop_commits {
+                    engine.commit(txn).unwrap();
+                } else {
+                    engine.rollback(txn).unwrap();
+                }
+            })
+        };
+        let txn = engine.begin(RC).unwrap();
+        started.store(true, Ordering::SeqCst);
+        let outcome = engine.index_insert_batch(txn, s.batched, entries);
+        dropper.join().unwrap();
+        // Either the batch finished before the drop got in, or it stopped at the drop.
+        let kept = match outcome {
+            Ok(()) => {
+                engine.commit(txn).unwrap();
+                ENTRIES as usize
+            },
+            Err(e) => {
+                assert!(e.to_string().contains("no index"), "{e}");
+                engine.rollback(txn).unwrap();
+                0
+            },
+        };
+        if drop_commits {
+            assert_eq!(engine.lookup_index("batched").unwrap(), None);
+        } else {
+            assert_eq!(index_rows(&engine, s.batched).len(), kept);
+        }
+        drop(engine);
+        let engine = BtreeEngine::open(dir.path().join("btree.wal")).unwrap();
+        if drop_commits {
+            assert_eq!(engine.lookup_index("batched").unwrap(), None);
+        } else {
+            assert_eq!(index_rows(&engine, s.batched).len(), kept);
+        }
+    }
+}
