@@ -428,3 +428,40 @@ async fn a_routine_an_earlier_release_made_resolves_through_the_default_path() {
     ok(&mut root, "SET search_path = alice, public").await;
     assert_eq!(one(&mut root, "SELECT whose_marks()").await, "owner");
 }
+
+/// The record a routine keeps follows the declared columns of its catalog row, so a query of the
+/// catalog reads every row, on a new database and on one an earlier release wrote alike.
+#[tokio::test]
+async fn the_routine_catalogs_read_whole_with_their_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Db::new().await;
+    let legacy = legacy_engine(dir.path());
+    let mut old = open(&legacy, ROOT).await;
+    for conn in [&mut db.root, &mut old] {
+        for sql in [
+            "CREATE FUNCTION fresh() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE TABLE IF NOT EXISTS log (v TEXT)",
+            "CREATE PROCEDURE fresh_p() AS $$ INSERT INTO log VALUES ('x') $$",
+        ] {
+            ok(conn, sql).await;
+        }
+        assert_eq!(
+            one(
+                conn,
+                "SELECT count(*) FROM nusadb_functions WHERE name = 'fresh'"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            one(
+                conn,
+                "SELECT count(*) FROM nusadb_procedures WHERE name = 'fresh_p'"
+            )
+            .await,
+            "1"
+        );
+        ok(conn, "SELECT * FROM nusadb_functions").await;
+        ok(conn, "SELECT * FROM nusadb_procedures").await;
+    }
+}

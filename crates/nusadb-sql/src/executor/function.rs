@@ -38,12 +38,15 @@ use crate::FunctionDef;
 use crate::planner::{CreateFunctionPlan, DropFunctionPlan};
 
 /// Engine-scoped system catalog of functions: `(name, param_count, param_names, body, language,
-/// return_type, schema, param_types, attributes, names)` text columns.
+/// return_type, schema, param_types, attributes)` text columns, each row followed by the record of
+/// [`FUNCTION_CATALOG_SCHEMA`].
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const FUNCTION_CATALOG: &str = "nusadb_functions";
 
-/// The current ten-text-column schema of [`FUNCTION_CATALOG`]: `(name, param_count, param_names,
-/// body, language, return_type, schema, param_types, attributes, names)`.
+/// The ten-text-column shape a [`FUNCTION_CATALOG`] row is written in: `(name, param_count,
+/// param_names, body, language, return_type, schema, param_types, attributes, names)`. The last,
+/// the record of what the body's names resolve through, is not a declared column of the catalog,
+/// so a reader of the nine (an earlier release, a `SELECT` of the catalog) passes over it.
 const FUNCTION_CATALOG_SCHEMA: [ColumnType; 10] = [ColumnType::Text; 10];
 
 /// The nine-column schema (`…, param_types, attributes`) of rows written before `names` was kept:
@@ -1118,7 +1121,6 @@ fn ensure_function_catalog(
         "schema",
         "param_types",
         "attributes",
-        "names",
     ]
     .into_iter()
     .map(|name| ColumnDef {

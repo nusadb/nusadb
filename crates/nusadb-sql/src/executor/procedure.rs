@@ -19,8 +19,8 @@ use super::*;
 use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutineParam};
 
 /// Engine-scoped system catalog of procedure definitions:
-/// `(name, in_param_count, out_params, param_names, body, schema, params, names)` text columns.
-/// `names` keeps the schemas of the search path in force when the procedure was made, which its
+/// `(name, in_param_count, out_params, param_names, body, schema, params)` text columns, each row
+/// followed by `names` (see [`PROCEDURE_CATALOG_SCHEMA`]). `names` keeps the schemas of the search path in force when the procedure was made, which its
 /// body's names are looked up in wherever it is called ([`crate::analyzer::RoutineNames`]); a row
 /// without it (an earlier release wrote it) is read as if made under the default path, with the
 /// procedure's owner as `$user`.
@@ -32,7 +32,10 @@ use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutinePa
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const PROCEDURE_CATALOG: &str = "nusadb_procedures";
 
-/// The current eight-text-column schema of [`PROCEDURE_CATALOG`].
+/// The eight-text-column shape a [`PROCEDURE_CATALOG`] row is written in: the seven declared
+/// columns, then the record of what the body's names resolve through. The record is not a
+/// declared column of the catalog, so a reader of the seven (an earlier release, a `SELECT` of the
+/// catalog) passes over it.
 const PROCEDURE_CATALOG_SCHEMA: [ColumnType; 8] = [ColumnType::Text; 8];
 
 /// The seven-column schema of rows written before `names` was kept.
@@ -407,7 +410,6 @@ fn ensure_procedure_catalog(
         "body",
         "schema",
         "params",
-        "names",
     ]
     .into_iter()
     .map(|name| ColumnDef {
