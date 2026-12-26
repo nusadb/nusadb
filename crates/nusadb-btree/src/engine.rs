@@ -5098,8 +5098,34 @@ struct ImagePages {
 /// Page ids per `FreeAtOpen` record of an image.
 const FREE_AT_OPEN_CHUNK: usize = 8192;
 
-/// The most segments one image may name before the next checkpoint writes every page afresh.
+/// The most segments one image may name. A checkpoint that would name more merges the smallest
+/// ones into its new segment until the image names [`MERGED_IMAGE_SEGMENTS`].
 const MAX_IMAGE_SEGMENTS: usize = 32;
+
+/// How many segments an image names after a checkpoint merged some (see
+/// [`MAX_IMAGE_SEGMENTS`]): below the limit, so the next merges come several checkpoints later.
+const MERGED_IMAGE_SEGMENTS: usize = 24;
+
+/// Merge the segments of `kept` holding the fewest live pages (the oldest first among equals)
+/// into a checkpoint's new segment, until the image names [`MERGED_IMAGE_SEGMENTS`] with the new
+/// one: their live pages in `carried` are written again (set to `None`), their dead ones are
+/// dropped, and they leave `kept`.
+fn merge_smallest_segments(carried: &mut [Option<crate::store::Carried>], kept: &mut Vec<u32>) {
+    let mut live_in: HashMap<u32, u64> = HashMap::new();
+    for c in carried.iter().flatten() {
+        *live_in.entry(c.segment).or_default() += 1;
+    }
+    let mut by_size = kept.clone();
+    by_size.sort_by_key(|i| (live_in.get(i).copied().unwrap_or(0), *i));
+    let merge_count = (kept.len() + 1).saturating_sub(MERGED_IMAGE_SEGMENTS);
+    let merged: HashSet<u32> = by_size.into_iter().take(merge_count).collect();
+    for c in carried.iter_mut() {
+        if c.as_ref().is_some_and(|c| merged.contains(&c.segment)) {
+            *c = None;
+        }
+    }
+    kept.retain(|i| !merged.contains(i));
+}
 
 /// What the next image reads from, as decided by `plan_segments`.
 struct SegmentPlan {
@@ -6579,24 +6605,30 @@ impl BtreeEngine {
 
     /// Decide what the next image reads from: every live page the current image holds
     /// unchanged keeps its segment and slot, and the rest go to one new segment. All pages are
-    /// written afresh (a `-full` segment) when the current image has no segments, when the
-    /// segments still named would hold more than twice the live pages, or when there would be
-    /// more than [`MAX_IMAGE_SEGMENTS`] of them, so dead pages and open files stay bounded.
+    /// written afresh (a `-full` segment) when the current image has no segments, or when the
+    /// segments still named would hold more than twice the live pages, so dead pages stay
+    /// bounded. When there would be more than [`MAX_IMAGE_SEGMENTS`] segments, the live pages of
+    /// the smallest ones go to the new segment as well, until the image names
+    /// [`MERGED_IMAGE_SEGMENTS`], so open files stay bounded at a cost of what is merged rather
+    /// than the whole database.
     fn plan_segments(&self, live: &[u64], covered_lsn: u64, dir: &Path) -> Result<SegmentPlan> {
         let mut carried = self.store.carried_locations(live)?;
         let current = self.store.image_segments()?;
         // The current image's segments still named, by their index in its list.
-        let kept_indexes: Vec<u32> = carried
+        let mut kept_indexes: Vec<u32> = carried
             .iter()
             .flatten()
             .map(|c| c.segment)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut kept: Vec<String> = kept_indexes
-            .iter()
-            .filter_map(|&i| current.get(i as usize).and_then(|(name, _)| name.clone()))
-            .collect();
+        let names_of = |indexes: &[u32]| -> Vec<String> {
+            indexes
+                .iter()
+                .filter_map(|&i| current.get(i as usize).and_then(|(name, _)| name.clone()))
+                .collect()
+        };
+        let mut kept = names_of(&kept_indexes);
         let changed = carried.iter().filter(|c| c.is_none()).count() as u64;
         let kept_slots: u64 = kept_indexes
             .iter()
@@ -6605,12 +6637,14 @@ impl BtreeEngine {
         let live_count = live.len() as u64;
         let full = kept.is_empty()
             || kept.len() != kept_indexes.len()
-            || kept.len() + usize::from(changed > 0) > MAX_IMAGE_SEGMENTS
             || kept_slots.saturating_add(changed)
                 > live_count.saturating_mul(2).saturating_add(1024);
         if full {
             carried.fill(None);
             kept.clear();
+        } else if kept.len() + usize::from(changed > 0) > MAX_IMAGE_SEGMENTS {
+            merge_smallest_segments(&mut carried, &mut kept_indexes);
+            kept = names_of(&kept_indexes);
         }
         let to_write: Vec<usize> = carried
             .iter()

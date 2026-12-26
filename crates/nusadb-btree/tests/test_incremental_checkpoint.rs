@@ -1,7 +1,8 @@
 //! A checkpoint writes only the pages that changed since the image before it, into a new
 //! immutable segment, and names the older segments for every other page. Segments stay bounded:
 //! once the segments still named would hold more than twice the live pages, every page is
-//! written afresh. Segments of the image a checkpoint replaces stay one checkpoint longer, so a
+//! written afresh, and once an image would name more than 32 segments, the smallest are merged
+//! into the new one. Segments of the image a checkpoint replaces stay one checkpoint longer, so a
 //! copy of that image still finds them; anything older is removed.
 
 #![allow(
@@ -268,34 +269,184 @@ fn segments_stay_bounded_under_churn() {
     assert_eq!(rows(&reopened, table).len(), 100_000);
 }
 
-/// Each checkpoint that changes a little adds a segment; past the most one image may name,
-/// the next checkpoint writes every page afresh, so open files stay bounded.
+/// Each checkpoint that changes a little adds a segment. Past the most one image may name, the
+/// checkpoint merges the smallest segments into its new one instead of writing every page
+/// afresh: the image never names more than 32, the large segment of the first checkpoint stays
+/// named throughout, and each merge writes about as many pages as the segments it merged hold.
 #[test]
 fn the_number_of_segments_an_image_names_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("btree.wal");
     let image = dir.path().join("btree.wal.ckpt");
     let (engine, table) = loaded(&wal, 3000);
+    let first = image_segments(&image);
+    assert_eq!(first.len(), 1);
+    let first_pages = named_pages(&wal, &first);
     let all = tids(&engine, table);
     let mut most = 0;
-    let mut rewrote = false;
-    for round in 0..40_usize {
+    let mut merges = 0;
+    let mut previous = first.len();
+    for round in 0..80_usize {
         let txn = engine.begin(RC).unwrap();
         let i = (round * 71) % all.len();
         engine
             .update(txn, table, all[i], &row(i as u64, 7))
             .unwrap();
         engine.commit(txn).unwrap();
+        let before = image_segments(&image);
         engine.checkpoint().unwrap();
         let named = image_segments(&image);
         most = most.max(named.len());
-        rewrote |= round > 0 && named.len() == 1 && named[0].ends_with("-full");
+        assert!(
+            named.contains(&first[0]),
+            "round {round}: the first segment was rewritten"
+        );
+        assert!(
+            named
+                .iter()
+                .all(|n| !n.ends_with("-full") || first.contains(n)),
+            "round {round}: a checkpoint wrote every page afresh: {named:?}"
+        );
+        if named.len() < previous {
+            merges += 1;
+            let added: Vec<String> = named
+                .iter()
+                .filter(|n| !before.contains(n))
+                .cloned()
+                .collect();
+            let merged: Vec<String> = before
+                .iter()
+                .filter(|n| !named.contains(n))
+                .cloned()
+                .collect();
+            assert_eq!(named.len(), 24, "round {round}: {named:?}");
+            assert_eq!(added.len(), 1);
+            let written = named_pages(&wal, &added);
+            assert!(
+                written <= named_pages(&wal, &merged) + 8 && written < first_pages / 4,
+                "round {round}: the merge wrote {written} pages (the first segment holds \
+                 {first_pages})"
+            );
+        }
+        previous = named.len();
     }
     assert!(most <= 32, "an image named {most} segments");
-    assert!(rewrote, "the segment count rule wrote every page afresh");
+    assert!(
+        merges >= 2,
+        "the segment count rule merged segments ({merges} times)"
+    );
     drop(engine);
     let reopened = BtreeEngine::open(&wal).unwrap();
     assert_eq!(rows(&reopened, table).len(), 3000);
+}
+
+/// Every file of the database directory beside `wal` (the log, the image, the pages directory),
+/// copied into `to`.
+fn copy_database(wal: &Path, to: &Path) {
+    let from = wal.parent().unwrap();
+    std::fs::create_dir_all(to.join("btree.wal.pages")).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    for entry in std::fs::read_dir(from.join("btree.wal.pages")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(
+            &path,
+            to.join("btree.wal.pages").join(path.file_name().unwrap()),
+        )
+        .unwrap();
+    }
+}
+
+/// A checkpoint that merges segments is as crash safe as any other: the new segment is complete
+/// before an image names it, the image is complete before the log is cut, and the merged
+/// segments go only after both. Each state a crash can leave on disk opens with every committed
+/// row, built from the files before and after a merge: the new segment written but not named,
+/// the new image named with the log not yet cut, and the merged segments not yet removed.
+#[test]
+fn a_merge_is_crash_safe_at_every_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let image = dir.path().join("btree.wal.ckpt");
+    let (engine, table) = loaded(&wal, 3000);
+    let all = tids(&engine, table);
+    let mut round = 0;
+    // Up to the limit, one segment per checkpoint.
+    while image_segments(&image).len() < 32 {
+        let txn = engine.begin(RC).unwrap();
+        engine
+            .update(txn, table, all[round * 37], &row(round as u64, 3))
+            .unwrap();
+        engine.commit(txn).unwrap();
+        engine.checkpoint().unwrap();
+        round += 1;
+    }
+    // One more committed change, in the log only: the next checkpoint merges.
+    let txn = engine.begin(RC).unwrap();
+    engine.update(txn, table, all[2999], &row(2999, 5)).unwrap();
+    engine.commit(txn).unwrap();
+    let expected = rows(&engine, table);
+    drop(engine);
+    let before = dir.path().join("before");
+    copy_database(&wal, &before);
+    let engine = BtreeEngine::open(&wal).unwrap();
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let after = dir.path().join("after");
+    copy_database(&wal, &after);
+    let old_names = image_segments(&before.join("btree.wal.ckpt"));
+    let new_names = image_segments(&after.join("btree.wal.ckpt"));
+    assert_eq!(old_names.len(), 32);
+    assert_eq!(new_names.len(), 24, "the checkpoint merged: {new_names:?}");
+    let added: Vec<&String> = new_names
+        .iter()
+        .filter(|n| !old_names.contains(n))
+        .collect();
+    assert_eq!(added.len(), 1);
+    let seg = |root: &Path, name: &str| root.join("btree.wal.pages").join(format!("{name}.seg"));
+    let open_and_check = |root: &Path, state: &str| {
+        let engine = BtreeEngine::open(root.join("btree.wal")).unwrap();
+        let t = engine.lookup_table("t").unwrap().unwrap().id;
+        assert_eq!(rows(&engine, t), expected, "{state}");
+        let image = root.join("btree.wal.ckpt");
+        assert_eq!(
+            segment_names(&root.join("btree.wal")),
+            image_segments(&image),
+            "{state}: the pages directory holds what the image names"
+        );
+        drop(engine);
+    };
+
+    // 1. The new segment is written and synced, no image names it yet.
+    let s1 = dir.path().join("s1");
+    copy_database(&before.join("btree.wal"), &s1);
+    std::fs::copy(seg(&after, added[0]), seg(&s1, added[0])).unwrap();
+    open_and_check(&s1, "a crash before the new image was named");
+    assert!(
+        !seg(&s1, added[0]).exists(),
+        "the unnamed segment is removed at open"
+    );
+
+    // 2. The new image is named, the log not cut yet, the merged segments still there.
+    let s2 = dir.path().join("s2");
+    copy_database(&before.join("btree.wal"), &s2);
+    std::fs::copy(seg(&after, added[0]), seg(&s2, added[0])).unwrap();
+    std::fs::copy(after.join("btree.wal.ckpt"), s2.join("btree.wal.ckpt")).unwrap();
+    open_and_check(&s2, "a crash before the log was cut");
+
+    // 3. The log is cut, the merged segments not removed yet.
+    let s3 = dir.path().join("s3");
+    copy_database(&before.join("btree.wal"), &s3);
+    std::fs::copy(seg(&after, added[0]), seg(&s3, added[0])).unwrap();
+    std::fs::copy(after.join("btree.wal.ckpt"), s3.join("btree.wal.ckpt")).unwrap();
+    std::fs::copy(after.join("btree.wal"), s3.join("btree.wal")).unwrap();
+    open_and_check(&s3, "a crash before the merged segments were removed");
+
+    // 4. The checkpoint completed.
+    open_and_check(&after, "a completed merge");
 }
 
 /// An image whose segment is missing is refused at open, naming the segment, instead of

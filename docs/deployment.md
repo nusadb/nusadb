@@ -216,8 +216,12 @@ A checkpoint writes only the pages changed since the one before it, into a new s
 new image that names the older segments for every other page. Its cost grows with the changes,
 plus the image's directory of pages (20 bytes per page). Once the segments
 an image still names would hold more than twice the live pages (plus a fixed slack of 1024
-pages), or more than 32 segments, the
-checkpoint writes every page afresh into one segment instead, so dead pages on disk stay bounded.
+pages), the checkpoint writes every page afresh into one segment instead, so dead pages on disk
+stay bounded. An image names at most 32 segments: a checkpoint that would name more also writes
+the live pages of the segments holding the fewest live pages into its new segment, until the
+image names 24. Such a merge costs what the merged segments hold, which on a table that only
+grows is a few checkpoints' worth of changes rather than the whole database, and it needs free
+disk for that much only.
 
 Deleting rows frees pages for reuse and lowers the count the next image carries; page memory
 within a running process is recycled through the cache rather than returned to the OS.
