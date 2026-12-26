@@ -22,6 +22,26 @@ use nusadb_wire::{BackendMessage, Connection, FrontendMessage, handle_client};
 use tokio::task::JoinHandle;
 use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, send};
 
+/// The message of the error `sql` is refused with (the test fails when it is not refused).
+async fn error_message(conn: &mut Conn, sql: &str) -> String {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::Error { message, .. } => refused = Some(message),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
+}
+
 /// A schema `alice` that `alice` may create in, first on her default path, and an audit table
 /// `alice` may write to.
 async fn setup(db: &mut Db) {
@@ -146,6 +166,44 @@ async fn a_trigger_action_binds_its_names_and_fails_when_one_is_dropped() {
     assert_eq!(one(&mut db.root, "SELECT v FROM app.audit").await, "9");
     assert_eq!(
         one(&mut db.root, "SELECT count(*) FROM alice.audit").await,
+        "0"
+    );
+}
+
+/// An `INSTEAD OF` trigger's action binds its names as a table's trigger does: once the table it
+/// was made over is dropped, a write on the view fails and names the trigger, and a table of the
+/// name another role makes in `public` is never written.
+#[tokio::test]
+async fn an_instead_of_trigger_action_fails_when_its_table_is_dropped() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE SCHEMA io",
+        "CREATE TABLE io.aud12 (v INT)",
+        "GRANT USAGE ON SCHEMA io TO alice",
+        "GRANT INSERT ON io.aud12 TO alice",
+        "CREATE TABLE base12 (id INT)",
+        "SET search_path = io, public",
+        "CREATE VIEW public.v12 AS SELECT id FROM base12",
+        "CREATE TRIGGER t12 INSTEAD OF INSERT ON public.v12 FOR EACH ROW \
+         INSERT INTO aud12 VALUES (NEW.id)",
+        "RESET search_path",
+        "GRANT INSERT ON v12 TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "INSERT INTO v12 VALUES (1)").await;
+    assert_eq!(one(&mut db.root, "SELECT v FROM io.aud12").await, "1");
+    ok(&mut db.root, "DROP TABLE io.aud12").await;
+    ok(&mut db.alice, "CREATE TABLE public.aud12 (v INT)").await;
+    refused(&mut db.alice, "INSERT INTO v12 VALUES (2)", "42P01").await;
+    refused(&mut db.root, "INSERT INTO v12 VALUES (3)", "42P01").await;
+    assert_eq!(
+        error_message(&mut db.root, "INSERT INTO v12 VALUES (3)").await,
+        "table io.aud12 bound by trigger t12 on v12 when it was created no longer exists"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) FROM public.aud12").await,
         "0"
     );
 }

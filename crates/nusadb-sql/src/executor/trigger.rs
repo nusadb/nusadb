@@ -238,9 +238,10 @@ pub(super) fn run_create_trigger(
 /// What the names of the action statement `action` of a trigger made now on `schema.table` resolve
 /// through when it fires: the schemas of the search path in force (with `$user` read for the role
 /// making it, temporary and missing schemas left out), and the schema each unqualified table, view,
-/// sequence and function the statement names was found in now, with `NEW` and `OLD` standing for
-/// rows of nulls. What the analysis does not reach binds nothing and is looked up in the path when
-/// the trigger fires.
+/// sequence, function and type the statement names was found in now, with `NEW` and `OLD` standing
+/// for rows of nulls: rows of the table's columns, or of a view's output columns for an
+/// `INSTEAD OF` trigger. What the analysis does not reach binds nothing and is looked up in the
+/// path when the trigger fires.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -255,10 +256,15 @@ fn action_names(
         bindings: crate::analyzer::NameBindings::default(),
         path: super::function::session_routine_path(),
     };
-    if let (Some(on), Ok(mut stmt)) = (
-        engine.lookup_table_as_of_in(txn, schema, table)?,
-        crate::parse(action),
-    ) {
+    let catalog = ExecCatalog::for_routine_body(engine, txn);
+    // A view an `INSTEAD OF` trigger is made on: its output columns are the rows' shape.
+    let on = engine
+        .lookup_table_as_of_in(txn, schema, table)?
+        .or_else(|| {
+            let key = crate::analyzer::qualified_display(schema, table);
+            crate::analyzer::view_output_schema(table, &key, &catalog).ok()
+        });
+    if let (Some(on), Ok(mut stmt)) = (on, crate::parse(action)) {
         let nulls: Vec<ast::Value> = on.columns.iter().map(|_| ast::Value::Null).collect();
         let refs = RowRefs {
             schema: &on,
@@ -267,7 +273,6 @@ fn action_names(
             function_body: false,
         };
         if substitute_row_refs(&mut stmt, &refs).is_ok() {
-            let catalog = ExecCatalog::for_routine_body(engine, txn);
             let ((), bindings) = crate::analyzer::recording_bindings(|| {
                 let path = std::sync::Arc::new(names.clone());
                 crate::analyzer::in_routine_body_of(&catalog, &path, false, |body| {

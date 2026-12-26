@@ -3098,6 +3098,19 @@ pub(super) fn enforce_system_constraint_index(
     }
 }
 
+/// The output columns of the view `key` (named `view_name`), the row shape its `INSTEAD OF`
+/// triggers see as `NEW` and `OLD`.
+///
+/// # Errors
+/// The view does not resolve; propagates catalog errors.
+pub(crate) fn view_output_schema(
+    view_name: &str,
+    key: &str,
+    catalog: &dyn Catalog,
+) -> Result<TableSchema, Error> {
+    dml::view_output_schema(view_name, key, catalog)
+}
+
 /// The type key a type reference names, or `None` when it names no type. A reference is what the
 /// parser keeps for a type name: `schema.name` names the type of that schema alone. A bare name in
 /// a stored definition read under its record means the type of the schema it was bound to (the

@@ -1804,6 +1804,19 @@ fn instead_of_view(
     Ok((schema, body))
 }
 
+/// The output columns of the view `key` (named `view_name`), the row shape its `INSTEAD OF`
+/// triggers see as `NEW` and `OLD`.
+///
+/// # Errors
+/// The view does not resolve; propagates catalog errors.
+pub(super) fn view_output_schema(
+    view_name: &str,
+    key: &str,
+    catalog: &dyn Catalog,
+) -> Result<TableSchema, Error> {
+    instead_of_view(view_name, key, catalog).map(|(schema, _)| schema)
+}
+
 /// The session's privileges for a write on the view `key` (with output columns `schema`) that its
 /// `INSTEAD OF` trigger carries out: `privilege` on the view's `columns` it writes (table-wide for
 /// `DELETE`, or when it names none), and, when the statement `reads` the view's rows, SELECT on
