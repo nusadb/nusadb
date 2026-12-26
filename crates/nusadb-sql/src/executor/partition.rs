@@ -747,7 +747,19 @@ fn leading_range_excludes(
 /// A deterministic 64-bit hash of a key tuple at its column types, for HASH partition routing. Uses
 /// FNV-1a over the tuple's canonical row encoding — self-contained and stable within an engine build
 /// (the exact partition a key lands in is engine-specific, as it is in the reference engine).
+///
+/// A `json` key element is hashed by its canonical form, written as an earlier release stored every
+/// `json` value: the hash then depends on the value and not on the text a `json` value keeps, so
+/// every spelling of one document routes to one partition, a lookup by any spelling prunes to it,
+/// and rows an earlier release routed are still found where it put them.
 pub(super) fn value_hash(key: &[ast::Value], key_tys: &[ColumnType]) -> u64 {
+    let canonical_key;
+    let (key, key_tys) = if key_tys.contains(&ColumnType::Json) {
+        canonical_key = canonical_json_key(key, key_tys);
+        (canonical_key.0.as_slice(), canonical_key.1.as_slice())
+    } else {
+        (key, key_tys)
+    };
     let bytes = row::encode(key, key_tys).unwrap_or_default();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
@@ -755,6 +767,25 @@ pub(super) fn value_hash(key: &[ast::Value], key_tys: &[ColumnType]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// `key` with each `json` element replaced by its canonical form, typed so the row codec writes it
+/// untagged ([`value_hash`]): the bytes an earlier release wrote for that value in a `json` column.
+fn canonical_json_key(
+    key: &[ast::Value],
+    key_tys: &[ColumnType],
+) -> (Vec<ast::Value>, Vec<ColumnType>) {
+    key.iter()
+        .zip(key_tys)
+        .map(|(value, &ty)| match (value, ty) {
+            (ast::Value::JsonText(s) | ast::Value::Text(s), ColumnType::Json) => (
+                ast::Value::Json(crate::json_text::canonical(s).into_owned()),
+                ColumnType::Jsonb,
+            ),
+            (ast::Value::Json(_), ColumnType::Json) => (value.clone(), ColumnType::Jsonb),
+            _ => (value.clone(), ty),
+        })
+        .unzip()
 }
 
 // === helpers ==============================================================
@@ -1157,4 +1188,70 @@ pub(super) fn catalog_rows(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec
         ]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FNV-1a over `bytes`, as [`value_hash`] computes it.
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, &b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn a_json_key_hashes_by_its_value_as_an_earlier_release_stored_it() {
+        // An earlier release stored a `json` value as its canonical text, untagged: the bytes the
+        // `jsonb` column type still writes.
+        let earlier = row::encode(
+            &[ast::Value::Json(r#"{"a":1,"b":[1,2]}"#.to_owned())],
+            &[ColumnType::Jsonb],
+        )
+        .unwrap();
+        let expected = fnv(&earlier);
+        for spelling in [
+            r#"{"a":1,"b":[1,2]}"#,
+            r#"{"b": [1,  2], "a": 1}"#,
+            r#"  { "a" : 0, "b" : [1,2], "a" : 1 }  "#,
+        ] {
+            for value in [
+                ast::Value::JsonText(spelling.to_owned()),
+                ast::Value::Text(spelling.to_owned()),
+            ] {
+                assert_eq!(
+                    value_hash(&[value], &[ColumnType::Json]),
+                    expected,
+                    "{spelling}"
+                );
+            }
+        }
+        assert_eq!(
+            value_hash(
+                &[ast::Value::Json(r#"{"a":1,"b":[1,2]}"#.to_owned())],
+                &[ColumnType::Json]
+            ),
+            expected
+        );
+        // A key element of another type next to it hashes as before.
+        let two = row::encode(
+            &[
+                ast::Value::Int(7),
+                ast::Value::Json(r#"{"a":1,"b":[1,2]}"#.to_owned()),
+            ],
+            &[ColumnType::Int, ColumnType::Jsonb],
+        )
+        .unwrap();
+        assert_eq!(
+            value_hash(
+                &[
+                    ast::Value::Int(7),
+                    ast::Value::JsonText(r#"{"b":[1,2],"a":1}"#.to_owned())
+                ],
+                &[ColumnType::Int, ColumnType::Json]
+            ),
+            fnv(&two)
+        );
+    }
 }
