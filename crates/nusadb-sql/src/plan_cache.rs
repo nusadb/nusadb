@@ -257,6 +257,10 @@ impl Catalog for RecordingCatalog<'_> {
         Ok(resolved)
     }
 
+    fn routine_path(&self) -> Option<Vec<String>> {
+        self.inner.routine_path()
+    }
+
     fn search_path(&self) -> Vec<String> {
         // Forward the session search path: an unqualified name must resolve under the real
         // session path during cached-plan analysis, not the default `public`, or the wire's read

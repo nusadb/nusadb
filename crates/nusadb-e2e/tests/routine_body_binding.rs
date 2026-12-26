@@ -662,3 +662,31 @@ async fn a_nusascript_body_fails_when_a_table_it_was_made_over_is_dropped() {
     );
     assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "0");
 }
+
+/// Inside a routine body, `current_schema()` and `current_setting('search_path')` report the path
+/// the body resolves its names through, where an unqualified `CREATE` in it creates, not the
+/// caller's.
+#[tokio::test]
+async fn a_body_reports_the_path_it_keeps() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT USAGE ON SCHEMA app TO alice",
+        "SET search_path = app, public",
+        "CREATE FUNCTION public.where_sql() RETURNS TEXT LANGUAGE sql AS \
+         $$ SELECT current_schema() || '|' || current_setting('search_path') $$",
+        "CREATE FUNCTION public.where_ns() RETURNS TEXT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN current_schema() || '|' || current_setting('search_path'); END $$",
+        "RESET search_path",
+    ] {
+        ok(root, sql).await;
+    }
+    for conn in [&mut db.root, &mut db.alice] {
+        ok(conn, "SET search_path = alice, public").await;
+        assert_eq!(one(conn, "SELECT where_sql()").await, "app|app, public");
+        assert_eq!(one(conn, "SELECT where_ns()").await, "app|app, public");
+        assert_eq!(one(conn, "SELECT current_schema()").await, "alice");
+    }
+}

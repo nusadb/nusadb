@@ -648,6 +648,12 @@ impl Catalog for Bound<'_> {
         }
         self.inner.search_path()
     }
+    fn routine_path(&self) -> Option<Vec<String>> {
+        if let Some(body) = self.answering_body() {
+            return Some(body.path().to_vec());
+        }
+        self.inner.routine_path()
+    }
     fn current_schema(&self) -> String {
         if let Some(body) = self.answering_body() {
             return body

@@ -41,6 +41,53 @@ pub(super) fn analyze_expr(
     analyze_expr_agg(expr, scope, catalog, hint, None)
 }
 
+/// Inside a routine body or a trigger's action, what `current_schema()` and
+/// `current_setting('search_path')` report: the first schema of the path the body resolves its
+/// names through, where an unqualified `CREATE` in it creates, and that path. `None` for any other
+/// call, or outside such a body, where the session answers when the call runs.
+fn routine_session_value(
+    func: ast::ScalarFunc,
+    args: &[ast::Expr],
+    catalog: &dyn Catalog,
+) -> Option<String> {
+    let path = match (func, args) {
+        (ast::ScalarFunc::CurrentSchema, []) => catalog.routine_path()?,
+        (ast::ScalarFunc::CurrentSetting, [ast::Expr::Literal(ast::Value::Text(name)), ..])
+            if name.eq_ignore_ascii_case("search_path") =>
+        {
+            catalog.routine_path()?
+        },
+        _ => return None,
+    };
+    if func == ast::ScalarFunc::CurrentSchema {
+        return Some(
+            path.first()
+                .cloned()
+                .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned()),
+        );
+    }
+    // Each schema as `SET search_path` takes it: in double quotes unless it is a plain lower-case
+    // name.
+    let plain = |schema: &str| {
+        schema.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            && schema
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    Some(
+        path.iter()
+            .map(|schema| {
+                if plain(schema) {
+                    schema.clone()
+                } else {
+                    super::quote_identifier(schema)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 /// Like [`analyze_expr`], but with an optional aggregate sink. When
 /// `aggregates` is `Some`, an aggregate call anywhere in the expression is
 /// registered into the sink and replaced by a [`TypedExprKind::AggregateRef`];
@@ -274,6 +321,10 @@ pub(super) fn analyze_expr_agg(
             analyze_crypto(CryptoOp::Decrypt, value, key, scope, catalog, aggregates)
         },
         ast::Expr::ScalarFunction { func, args } => {
+            if let Some(value) = routine_session_value(*func, args, catalog) {
+                let literal = ast::Expr::Literal(ast::Value::Text(value));
+                return analyze_expr_agg(&literal, scope, catalog, hint, aggregates);
+            }
             analyze_scalar_function(*func, args, scope, catalog, aggregates)
         },
         ast::Expr::FunctionCall { schema, name, args } => {

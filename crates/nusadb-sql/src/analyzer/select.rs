@@ -3783,6 +3783,9 @@ impl Catalog for CteCatalog<'_> {
         // base table must resolve it under the real session path, not the default `public`.
         self.inner.search_path()
     }
+    fn routine_path(&self) -> Option<Vec<String>> {
+        self.inner.routine_path()
+    }
 
     fn current_schema(&self) -> String {
         self.inner.current_schema()

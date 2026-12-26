@@ -78,6 +78,9 @@ impl Catalog for ViaParent<'_> {
     fn search_path(&self) -> Vec<String> {
         self.inner.search_path()
     }
+    fn routine_path(&self) -> Option<Vec<String>> {
+        self.inner.routine_path()
+    }
     fn current_schema(&self) -> String {
         self.inner.current_schema()
     }

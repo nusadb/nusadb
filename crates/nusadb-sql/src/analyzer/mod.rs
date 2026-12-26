@@ -91,6 +91,14 @@ pub trait Catalog {
         vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]
     }
 
+    /// The schemas a routine body (or a trigger's action) being analyzed resolves its names
+    /// through, while this catalog answers for one; `None` for any other text. Inside such a body
+    /// `current_schema()` and `current_setting('search_path')` report this path rather than the
+    /// calling session's.
+    fn routine_path(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// The session's current schema — where an unqualified name is *created* (the first entry of the
     /// [`search_path`](Self::search_path)). Defaults to deriving from the search path.
     fn current_schema(&self) -> String {
