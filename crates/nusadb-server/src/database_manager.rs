@@ -918,9 +918,10 @@ pub(crate) struct AutoAnalyzeConfig {
 
 /// Keep one btree database's planner statistics fresh on a cadence: a detached thread that, holding
 /// only a weak reference (so it exits when the engine drops), periodically runs
-/// [`auto_analyze_stale_tables`](nusadb_sql::auto_analyze_stale_tables) — which re-`ANALYZE`s exactly
-/// the tables whose churn has crossed the threshold, off any query's path. Does nothing (spawns no
-/// thread) when auto-analyze is disabled.
+/// [`auto_analyze_stale_tables_in`](nusadb_sql::auto_analyze_stale_tables_in), which
+/// re-`ANALYZE`s exactly the tables whose churn has crossed the threshold, off any query's path,
+/// with one sweep state for this engine. Does nothing (spawns no thread) when auto-analyze is
+/// disabled.
 fn spawn_analyze_scheduler(engine: &Arc<BtreeEngine>, db: &str, config: AutoAnalyzeConfig) {
     let Some(interval) = config.interval else {
         return; // auto-analyze disabled
@@ -932,8 +933,16 @@ fn spawn_analyze_scheduler(engine: &Arc<BtreeEngine>, db: &str, config: AutoAnal
         // `ANALYZE` runs as a statement: it gets a statement's stack.
         .stack_size(nusadb_sql::stack::statement_stack_size())
         .spawn(move || {
+            // What the sweep remembers between passes over this one engine.
+            let mut sweep = nusadb_sql::AutoAnalyzeSweep::default();
             while let Some(engine) = weak.upgrade() {
-                match nusadb_sql::auto_analyze_stale_tables(&*engine, config.scale, config.base) {
+                let swept = nusadb_sql::auto_analyze_stale_tables_in(
+                    &*engine,
+                    config.scale,
+                    config.base,
+                    &mut sweep,
+                );
+                match swept {
                     Ok(tables) if !tables.is_empty() => {
                         tracing::debug!(db = %db, ?tables, "auto-analyze refreshed statistics");
                     },

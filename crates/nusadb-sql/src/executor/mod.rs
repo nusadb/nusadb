@@ -567,11 +567,13 @@ pub fn execute(plan: PhysicalPlan, engine: &dyn StorageEngine) -> Result<Executi
 /// cost of one defeated pause.
 const MAX_TIMES_GIVEN_WAY: u32 = 3;
 
-thread_local! {
-    /// The sweeps in a row each table's `ANALYZE` gave way to a checkpoint, by table id. Each
-    /// database's sweep runs on a thread of its own, so the ids are one database's.
-    static GIVEN_WAY: std::cell::RefCell<HashMap<u64, u32>> =
-        std::cell::RefCell::new(HashMap::new());
+/// What [`auto_analyze_stale_tables_in`] remembers from one sweep to the next for one engine.
+///
+/// It counts how many sweeps in a row each table's read gave way to a checkpoint. A scheduler
+/// keeps one per engine, since table ids are only unique within one.
+#[derive(Debug, Default)]
+pub struct AutoAnalyzeSweep {
+    given_way: HashMap<u64, u32>,
 }
 
 /// Auto-analyze policy: keep the planner's statistics fresh without a manual
@@ -595,6 +597,10 @@ thread_local! {
 /// three sweeps in a row that stopped on one table, its next read runs to its end, so a table too
 /// large to read between two checkpoints still gets statistics.
 ///
+/// This form remembers nothing between calls, so a table whose read always gives way is never
+/// forced through; a scheduler calls [`auto_analyze_stale_tables_in`] with one
+/// [`AutoAnalyzeSweep`] per engine instead.
+///
 /// # Errors
 /// Propagates a failure to enumerate the tables or read one's churn/row-count (engine-lock poison —
 /// the whole sweep is moot); an individual table's `ANALYZE` failure is skipped, not propagated.
@@ -603,11 +609,31 @@ pub fn auto_analyze_stale_tables(
     scale: f64,
     base: u64,
 ) -> Result<Vec<String>, Error> {
+    auto_analyze_stale_tables_in(engine, scale, base, &mut AutoAnalyzeSweep::default())
+}
+
+/// [`auto_analyze_stale_tables`] with memory between calls on the same engine.
+///
+/// `sweep` carries how often each table gave way to a checkpoint, so that after three sweeps in a
+/// row that gave way on one table its next read runs to its end. That forced read can still
+/// outlive one checkpoint pause, at most once per four sweeps of such a table.
+///
+/// # Errors
+/// As [`auto_analyze_stale_tables`].
+pub fn auto_analyze_stale_tables_in(
+    engine: &dyn StorageEngine,
+    scale: f64,
+    base: u64,
+    sweep: &mut AutoAnalyzeSweep,
+) -> Result<Vec<String>, Error> {
     let mut analysed = Vec::new();
+    let mut seen = Vec::new();
+    let mut complete = true;
     for name in engine.list_tables()? {
         let Some(table) = engine.lookup_table(&name)? else {
             continue;
         };
+        seen.push(table.id.0);
         let churn = engine.churn_since_analyze(table.id)?;
         if churn == 0 {
             continue; // untouched since the last analyze — nothing to refresh
@@ -628,22 +654,23 @@ pub fn auto_analyze_stale_tables(
         }
         // A checkpoint is waiting for the running transactions: start none.
         if engine.admission_paused() {
+            complete = false;
             break;
         }
         // Refresh off any query, in two short transactions around the statistics work.
         let columns = (0..table.columns.len()).collect();
         let plan = AnalyzePlan { table, columns };
         let table_id = plan.table.id.0;
-        let gives_way = GIVEN_WAY
-            .with(|g| g.borrow().get(&table_id).copied().unwrap_or(0) < MAX_TIMES_GIVEN_WAY);
+        let gives_way = sweep.given_way.get(&table_id).copied().unwrap_or(0) < MAX_TIMES_GIVEN_WAY;
         match ddl::sweep_analyze(&plan, engine, gives_way) {
             Ok(ddl::SweepAnalyze::Analyzed) => {
-                GIVEN_WAY.with(|g| g.borrow_mut().remove(&table_id));
+                sweep.given_way.remove(&table_id);
                 analysed.push(name);
             },
             Ok(ddl::SweepAnalyze::GaveWay) => {
-                GIVEN_WAY.with(|g| *g.borrow_mut().entry(table_id).or_default() += 1);
+                *sweep.given_way.entry(table_id).or_default() += 1;
                 tracing::debug!(table = %name, "auto-analyze gave way to a checkpoint");
+                complete = false;
                 break;
             },
             Ok(ddl::SweepAnalyze::Changed) => {
@@ -653,6 +680,10 @@ pub fn auto_analyze_stale_tables(
                 tracing::warn!(table = %name, error = %e, "auto-analyze skipped a table");
             },
         }
+    }
+    // A sweep that saw every table forgets the ones gone since.
+    if complete {
+        sweep.given_way.retain(|table, _| seen.contains(table));
     }
     Ok(analysed)
 }

@@ -7022,23 +7022,75 @@ fn the_statistics_sweep_gives_way_to_a_checkpoint_a_few_times_then_finishes() {
         s.sweep.churn = 1_000;
         s.sweep.pause_on_begin = true;
     }
+    let mut state = super::AutoAnalyzeSweep::default();
     for sweep in 1..=super::MAX_TIMES_GIVEN_WAY {
         // A checkpoint comes while the table is read: the read stops and the sweep ends.
         engine.state.lock().unwrap().sweep.paused = false;
-        let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+        let analysed = super::auto_analyze_stale_tables_in(&engine, 0.1, 50, &mut state).unwrap();
         assert!(analysed.is_empty(), "sweep {sweep} gave way");
         assert!(!users_analyzed(&engine));
         assert_eq!(engine.scans_of("users"), sweep);
     }
-    // The next sweep reads the table to its end even with a checkpoint waiting, so a table too
-    // large to read between two checkpoints still gets statistics.
+    // Without the state carried over, a sweep keeps giving way.
     engine.state.lock().unwrap().sweep.paused = false;
-    let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+    assert!(
+        super::auto_analyze_stale_tables(&engine, 0.1, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!users_analyzed(&engine));
+    // With it, the next sweep reads the table to its end even with a checkpoint waiting, so a
+    // table too large to read between two checkpoints still gets statistics.
+    engine.state.lock().unwrap().sweep.paused = false;
+    let analysed = super::auto_analyze_stale_tables_in(&engine, 0.1, 50, &mut state).unwrap();
     assert_eq!(analysed, vec!["users".to_owned()]);
     assert!(users_analyzed(&engine));
     // A user's ANALYZE never gives way.
     engine.state.lock().unwrap().sweep.churn = 0;
     run("ANALYZE users", &engine).unwrap();
+}
+
+#[test]
+fn the_statistics_sweep_forgets_a_dropped_table_once_it_sees_every_table() {
+    let engine = seeded_users();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.sweep.churn = 1_000;
+        s.sweep.pause_on_begin = true;
+    }
+    let users = StorageEngine::lookup_table(&engine, "users")
+        .unwrap()
+        .unwrap()
+        .id
+        .0;
+    let mut state = super::AutoAnalyzeSweep::default();
+    assert!(
+        super::auto_analyze_stale_tables_in(&engine, 0.1, 50, &mut state)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.given_way.get(&users), Some(&1), "the read gave way");
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.sweep.pause_on_begin = false;
+        s.sweep.paused = false;
+    }
+    run("DROP TABLE users", &engine).unwrap();
+    run("CREATE TABLE others (id INT)", &engine).unwrap();
+    // A sweep that stops before it has seen every table cannot tell a dropped table from one it
+    // did not reach, so it keeps the count.
+    engine.state.lock().unwrap().sweep.paused = true;
+    assert!(
+        super::auto_analyze_stale_tables_in(&engine, 0.1, 50, &mut state)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.given_way.get(&users), Some(&1));
+    // One that sees every table forgets it.
+    engine.state.lock().unwrap().sweep.paused = false;
+    let analysed = super::auto_analyze_stale_tables_in(&engine, 0.1, 50, &mut state).unwrap();
+    assert_eq!(analysed, vec!["others".to_owned()]);
+    assert!(state.given_way.is_empty(), "{:?}", state.given_way);
 }
 
 #[test]
