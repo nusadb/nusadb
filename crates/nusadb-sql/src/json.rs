@@ -33,11 +33,16 @@ pub fn parse(s: &str) -> Option<J> {
 
 /// Rewrite every number in `value` to its canonical decimal text (see
 /// [`crate::jsonb::normalize_number`]). A literal that does not fit is left exactly as written, so
-/// the transformation never loses a digit.
+/// the transformation never loses a digit. An integer already in canonical form (see
+/// [`is_canonical_integer`]) is its own canonical text and is kept without the decimal round trip,
+/// which is what most numbers in a document are.
 fn normalize_numbers(value: &mut J) {
     match value {
         J::Number(n) => {
-            if let Some(canonical) = crate::jsonb::normalize_number(&n.to_string())
+            if is_canonical_integer(n.as_str()) {
+                return;
+            }
+            if let Some(canonical) = crate::jsonb::normalize_number(n.as_str())
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Number>(&canonical)
             {
                 *n = parsed;
@@ -54,6 +59,24 @@ fn normalize_numbers(value: &mut J) {
             }
         },
         _ => {},
+    }
+}
+
+/// Whether the number literal `raw` is an integer already written the way
+/// [`crate::jsonb::normalize_number`] writes it: an optional minus, then digits without a leading
+/// zero, its value fitting an `i64`. `-0` is not, since it normalizes to `0`.
+///
+/// The decimal round trip leaves such a literal exactly as it was, so the caller keeps it as written
+/// instead.
+pub(crate) fn is_canonical_integer(raw: &str) -> bool {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    match digits.as_bytes() {
+        [b'0'] => digits.len() == raw.len(),
+        [] | [b'0', ..] => false,
+        bytes => {
+            bytes.iter().all(u8::is_ascii_digit)
+                && (bytes.len() < 19 || (bytes.len() == 19 && raw.parse::<i64>().is_ok()))
+        },
     }
 }
 
@@ -590,7 +613,7 @@ fn write_canonical(v: &J, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&string_literal(key));
+                append_string(key, out);
                 out.push(':');
                 write_canonical(val, out);
             }
@@ -606,9 +629,14 @@ fn write_canonical(v: &J, out: &mut String) {
             }
             out.push(']');
         },
-        scalar => {
-            out.push_str(&serde_json::to_string(scalar).unwrap_or_else(|_| "null".to_owned()));
-        },
+        // Scalars are written as `serde_json` renders them, without a string per scalar: a number
+        // is its literal (the crate keeps it as text), a string is escaped by [`append_string`],
+        // which escapes as `serde_json` does.
+        J::Number(n) => out.push_str(n.as_str()),
+        J::String(s) => append_string(s, out),
+        J::Bool(true) => out.push_str("true"),
+        J::Bool(false) => out.push_str("false"),
+        J::Null => out.push_str("null"),
     }
 }
 
@@ -2544,6 +2572,335 @@ fn value_contains(a: &J, b: &J) -> bool {
 )]
 mod tests {
     use super::*;
+
+    // --- the number path before the canonical-integer fast path, kept as the reference ----------
+
+    /// Number normalization as it was: every literal through the decimal round trip.
+    fn earlier_normalize_numbers(value: &mut J) {
+        match value {
+            J::Number(n) => {
+                if let Some(canonical) = crate::jsonb::normalize_number(&n.to_string())
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Number>(&canonical)
+                {
+                    *n = parsed;
+                }
+            },
+            J::Array(items) => items.iter_mut().for_each(earlier_normalize_numbers),
+            J::Object(map) => map.values_mut().for_each(earlier_normalize_numbers),
+            _ => {},
+        }
+    }
+
+    /// The canonical writer as it was: keys and scalars rendered by `serde_json`, one string each.
+    fn earlier_write_canonical(v: &J, out: &mut String) {
+        match v {
+            J::Object(map) => {
+                let mut entries: Vec<(&String, &J)> = map.iter().collect();
+                entries.sort_by(|a, b| crate::jsonb::key_order(a.0, b.0));
+                out.push('{');
+                for (i, (key, val)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(&J::String(key.clone())).unwrap());
+                    out.push(':');
+                    earlier_write_canonical(val, out);
+                }
+                out.push('}');
+            },
+            J::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    earlier_write_canonical(item, out);
+                }
+                out.push(']');
+            },
+            scalar => out.push_str(&serde_json::to_string(scalar).unwrap()),
+        }
+    }
+
+    fn earlier_parse(s: &str) -> Option<J> {
+        let mut value: J = serde_json::from_str(s).ok()?;
+        earlier_normalize_numbers(&mut value);
+        Some(value)
+    }
+
+    fn earlier_canonicalize(s: &str) -> Option<String> {
+        let mut out = String::new();
+        earlier_write_canonical(&earlier_parse(s)?, &mut out);
+        Some(out)
+    }
+
+    /// The binary `jsonb` number text as it was.
+    fn earlier_number_text(raw: &str) -> String {
+        crate::jsonb::normalize_number(raw).unwrap_or_else(|| raw.to_owned())
+    }
+
+    /// xorshift64*, so every generated input reproduces from its seed.
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn digits(&mut self, out: &mut String, count: u64, leading_nonzero: bool) {
+            for i in 0..count {
+                let low = u64::from(leading_nonzero && i == 0);
+                out.push(char::from(
+                    b'0' + u8::try_from(low + self.below(10 - low)).unwrap(),
+                ));
+            }
+        }
+
+        /// A valid JSON number literal: integers of every length around the 64-bit boundary, `0`
+        /// and `-0`, fractions, and exponents (some far beyond what a decimal holds).
+        fn number(&mut self) -> String {
+            const EDGES: &[&str] = &[
+                "0",
+                "-0",
+                "-0.0",
+                "0.0",
+                "1.50",
+                "1e3",
+                "1E+3",
+                "-1e-3",
+                "0e0",
+                "-0e5",
+                "10",
+                "-10",
+                "999999999999999999",
+                "1000000000000000000",
+                "-1000000000000000000",
+                "9223372036854775807",
+                "-9223372036854775808",
+                "9223372036854775808",
+                "-9223372036854775809",
+                "9999999999999999999",
+                "18446744073709551616",
+                "1234567890123456789012345678901234567890",
+                "-1234567890123456789012345678901234567890",
+                "1e400",
+                "-1e-400",
+                "123456789012345678901234567890e10",
+            ];
+            if self.below(8) == 0 {
+                let edge = usize::try_from(self.below(EDGES.len() as u64)).unwrap();
+                return EDGES[edge].to_owned();
+            }
+            let mut out = String::new();
+            if self.below(5) < 2 {
+                out.push('-');
+            }
+            if self.below(6) == 0 {
+                out.push('0');
+            } else {
+                let len = match self.below(4) {
+                    0 => 1 + self.below(3),
+                    1 => 17 + self.below(5),
+                    _ => 1 + self.below(25),
+                };
+                self.digits(&mut out, len, true);
+            }
+            if self.below(4) == 0 {
+                out.push('.');
+                let len = 1 + self.below(20);
+                self.digits(&mut out, len, false);
+            }
+            if self.below(5) == 0 {
+                out.push(if self.below(2) == 0 { 'e' } else { 'E' });
+                match self.below(3) {
+                    0 => out.push('+'),
+                    1 => out.push('-'),
+                    _ => {},
+                }
+                let len = 1 + self.below(3);
+                self.digits(&mut out, len, false);
+            }
+            out
+        }
+
+        fn space(&mut self, out: &mut String) {
+            if self.below(4) == 0 {
+                out.push_str([" ", "\n", "\t ", "\r\n  "][usize::try_from(self.below(4)).unwrap()]);
+            }
+        }
+
+        fn string(&mut self, out: &mut String) {
+            const PIECES: &[&str] = &[
+                "a",
+                "key",
+                "é",
+                "日本",
+                "\\\"",
+                "\\\\",
+                "\\n",
+                "\\u0000",
+                "\\u001f",
+                "\\u00e9",
+                "\\ud83d\\ude00",
+                "\\/",
+                "\u{7f}",
+                "😀",
+                " ",
+                "1",
+            ];
+            out.push('"');
+            for _ in 0..self.below(5) {
+                out.push_str(PIECES[usize::try_from(self.below(PIECES.len() as u64)).unwrap()]);
+            }
+            out.push('"');
+        }
+
+        /// A JSON document mixing every kind of value, nested a few levels, with white space
+        /// between tokens and repeated keys.
+        fn value(&mut self, depth: u32, out: &mut String) {
+            self.space(out);
+            match self.below(if depth == 0 { 4 } else { 9 }) {
+                0 | 3 | 4 | 5 => out.push_str(&self.number()),
+                1 => self.string(out),
+                2 => {
+                    out.push_str(
+                        ["true", "false", "null"][usize::try_from(self.below(3)).unwrap()],
+                    );
+                },
+                6 | 7 => {
+                    out.push('[');
+                    for i in 0..self.below(6) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        self.value(depth - 1, out);
+                    }
+                    self.space(out);
+                    out.push(']');
+                },
+                _ => {
+                    out.push('{');
+                    for i in 0..self.below(5) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        self.space(out);
+                        if self.below(3) == 0 {
+                            out.push_str("\"k\"");
+                        } else {
+                            self.string(out);
+                        }
+                        self.space(out);
+                        out.push(':');
+                        self.value(depth - 1, out);
+                    }
+                    self.space(out);
+                    out.push('}');
+                },
+            }
+            self.space(out);
+        }
+    }
+
+    /// Differential test of the number fast path against the earlier path over generated input:
+    /// for every number literal the canonical text, the parsed tree and the binary `jsonb` number
+    /// text are identical, and for every generated document `parse` and `canonicalize` are, byte
+    /// for byte. Both kinds of number (kept as written, normalized) occur many times.
+    #[test]
+    fn canonical_integers_kept_as_written_match_the_decimal_round_trip() {
+        let mut generator = Gen(0x9e37_79b9_7f4a_7c15);
+        let (mut kept, mut normalized) = (0_u32, 0_u32);
+        for _ in 0..200_000 {
+            let literal = generator.number();
+            if is_canonical_integer(&literal) {
+                kept += 1;
+            } else {
+                normalized += 1;
+            }
+            assert_eq!(
+                canonicalize(&literal),
+                earlier_canonicalize(&literal),
+                "literal {literal}"
+            );
+            assert_eq!(
+                parse(&literal),
+                earlier_parse(&literal),
+                "literal {literal}"
+            );
+            let number: serde_json::Number = serde_json::from_str(&literal).unwrap();
+            let mut expected = vec![crate::jsonb::TAG, 3];
+            let text = earlier_number_text(&number.to_string());
+            expected.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+            expected.extend_from_slice(text.as_bytes());
+            assert_eq!(
+                crate::jsonb::encode(&J::Number(number)),
+                expected,
+                "binary jsonb of {literal}"
+            );
+        }
+        assert!(
+            kept > 50_000 && normalized > 50_000,
+            "{kept} kept, {normalized} normalized"
+        );
+        for _ in 0..20_000 {
+            let mut doc = String::new();
+            generator.value(4, &mut doc);
+            assert_eq!(
+                canonicalize(&doc),
+                earlier_canonicalize(&doc),
+                "document {doc}"
+            );
+            assert_eq!(parse(&doc), earlier_parse(&doc), "document {doc}");
+            assert!(
+                canonicalize(&doc).is_some(),
+                "generated document is valid: {doc}"
+            );
+        }
+    }
+
+    /// The literals at the edges: what is kept as written and what still goes through the round
+    /// trip, with the text each one ends as.
+    #[test]
+    fn canonical_integer_edges() {
+        for raw in [
+            "0",
+            "7",
+            "-7",
+            "10",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ] {
+            assert!(is_canonical_integer(raw), "{raw} is canonical");
+            assert_eq!(canonicalize(raw).as_deref(), Some(raw));
+        }
+        for raw in [
+            "-0",
+            "",
+            "-",
+            "01",
+            "-01",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "12345678901234567890",
+        ] {
+            assert!(!is_canonical_integer(raw), "{raw:?} is not canonical");
+        }
+        assert_eq!(canonicalize("-0").as_deref(), Some("0"));
+        assert_eq!(canonicalize("1e3").as_deref(), Some("1000"));
+        assert_eq!(
+            canonicalize("[1, -0, 1.50, 9223372036854775808, 1e400]").as_deref(),
+            Some("[1,0,1.50,9223372036854775808,1e+400]")
+        );
+    }
 
     /// The tree of a document is counted from its text by what each array, object, string and
     /// number takes; a short text by its length; a text past the depth the parser reads as what was

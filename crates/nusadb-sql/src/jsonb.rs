@@ -86,8 +86,11 @@ pub(crate) fn key_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// The source text is what is normalized, never an `f64`: `serde_json` is built with
 /// `arbitrary_precision` so a number arrives as its literal rather than a rounded double.
 fn number_text(n: &serde_json::Number) -> String {
-    let raw = n.to_string();
-    normalize_number(&raw).unwrap_or(raw)
+    let raw = n.as_str();
+    if crate::json::is_canonical_integer(raw) {
+        return raw.to_owned();
+    }
+    normalize_number(raw).unwrap_or_else(|| raw.to_owned())
 }
 
 /// Parse a JSON number literal — including the exponent form, which [`Decimal::parse`] does not

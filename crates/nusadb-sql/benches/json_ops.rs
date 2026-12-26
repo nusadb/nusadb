@@ -101,6 +101,33 @@ fn bench_write_path(c: &mut Criterion) {
             b.iter(|| black_box(json::canonicalize(black_box(&doc))));
         });
     }
+    // An array of 240 numbers, mostly 0, against 240 booleans: what a number costs on top of any
+    // other scalar. Most numbers in a document are integers already written canonically.
+    let numbers = format!(
+        "[{}]",
+        (0..240)
+            .map(|i| if i < 200 { 0 } else { i - 200 }.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let booleans = format!("[{}]", vec!["true"; 240].join(","));
+    let decimals = format!(
+        "[{}]",
+        (0..240)
+            .map(|i| format!("{i}.5"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for (name, doc) in [
+        ("numbers_240", &numbers),
+        ("booleans_240", &booleans),
+        ("decimals_240", &decimals),
+    ] {
+        group.throughput(criterion::Throughput::Bytes(doc.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(json::canonicalize(black_box(doc))));
+        });
+    }
     group.finish();
 }
 
