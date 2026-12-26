@@ -112,8 +112,10 @@ struct StoredTrigger {
     /// For a trigger with a `WHEN` condition, the functions the condition was recorded calling
     /// when it was made (see [`super::routine_deps`]); filled as the triggers are loaded.
     when_names: Option<crate::analyzer::NameBindings>,
-    /// What the names of the action statement resolve through, as kept with the trigger; `None`
-    /// for a trigger kept without it (see [`default_action_names`]).
+    /// What the names of the action statement resolve through, as kept with the trigger. A trigger
+    /// kept without it gets the default path read for its table's owner as the triggers are loaded
+    /// ([`default_action_names`]), once per statement rather than per row it fires for; `None`
+    /// until then, and for an `EXECUTE FUNCTION` action.
     action_record: Option<std::sync::Arc<crate::analyzer::RoutineNames>>,
 }
 
@@ -1184,7 +1186,47 @@ pub(super) fn load_table_triggers(
             &trig.name,
         )?);
     }
+    fill_default_action_names(&mut set, engine, txn)?;
     Ok(set)
+}
+
+/// The record a trigger kept without one resolves its action through.
+type DefaultNames = (
+    (String, String),
+    std::sync::Arc<crate::analyzer::RoutineNames>,
+);
+
+/// Give each trigger of `set` kept without a record the default path read for its table's owner
+/// ([`default_action_names`]): read here, once per table and statement, not at every row the
+/// trigger fires for.
+///
+/// # Errors
+/// Propagates storage errors.
+fn fill_default_action_names(
+    set: &mut TriggerSet,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let mut defaults: Vec<DefaultNames> = Vec::new();
+    for trig in set
+        .before_row
+        .iter_mut()
+        .chain(&mut set.after_row)
+        .chain(&mut set.before_stmt)
+        .chain(&mut set.after_stmt)
+        .chain(&mut set.instead_row)
+        .filter(|t| t.action_record.is_none() && execute_function_target(&t.action).is_none())
+    {
+        let names = if let Some((_, names)) = defaults.iter().find(|(on, _)| *on == trig.on) {
+            std::sync::Arc::clone(names)
+        } else {
+            let names = std::sync::Arc::new(default_action_names(engine, txn, &trig.on)?);
+            defaults.push((trig.on.clone(), std::sync::Arc::clone(&names)));
+            names
+        };
+        trig.action_record = Some(names);
+    }
+    Ok(())
 }
 
 /// The partitioned tables above `schema.table`, nearest first, as `(schema, name)`; empty for a
