@@ -24,12 +24,28 @@
 //! - the composite type `kp (a INT, j JSON)` and `ct (id INT, c kp)` holding
 //!   `(1, '(1,"{""b"":1, ""a"":2}")')`, with the unique index `ct_c` on `(c)`;
 //! - `pe (k INT)` partitioned `BY LIST ((CAST(json_build_object('k', k) AS TEXT)))` into `pe1`
-//!   (`'{"k": 1}'`) and the default `pe_d`, holding `1` in `pe1` and `2` in `pe_d`.
+//!   (`'{"k": 1}'`) and the default `pe_d`, holding `1` in `pe1` and `2` in `pe_d`;
+//! - `c1`, `c2`, `c3` and `c4`, each `(id INT PRIMARY KEY, j JSON, k INT)`, holding `(1, NULL, 1)`
+//!   (and a second row with a document in `j`), with the unique indexes `c1_co` on
+//!   `(CAST(COALESCE(j, '{"b": 1,  "a": 2}') AS TEXT))`, `c2_case` on
+//!   `(CAST(CASE WHEN j IS NULL THEN '{"b": 1,  "a": 2}' ELSE j END AS TEXT))`, `c3_gr` on
+//!   `(CAST(GREATEST(j, '{"b": 1,  "a": 2}') AS TEXT))` (that release keyed row 1 of each
+//!   `{"a": 2, "b": 1}`), the unique partial index `c4_p` on `(k) WHERE CAST(COALESCE(j,
+//!   '{"b": 1,  "a": 2}') AS TEXT) <> '{"a": 2, "b": 1}'`, which left row 1 out, and the index
+//!   `c1_j` on the plain `json` column `c1 (j)`;
+//! - `pn (k INT, v INT)` partitioned `BY LIST` on the same text as `pe` with only `pn1`
+//!   (`'{"k": 1}'`), holding `(1, 0)`, and `pr (k INT, v INT)` partitioned `BY RANGE` on it into
+//!   `pr_lo` (`'{'` to `'{"k": 0}'`) and `pr_hi` (`'{"k": 0}'` to `'{"k": 9}'`), holding `(1, 0)`
+//!   and `(2, 0)` in `pr_hi`;
+//! - `g (id INT PRIMARY KEY, a INT, t TEXT GENERATED ALWAYS AS (CAST(json_build_object('a', a) AS
+//!   TEXT)) STORED)` holding `(1, 1)` (`t` = `{"a": 1}`), with the unique index `g_t` on `(t)`.
 //!
 //! A `json` value now keeps its text, and the json builders write another layout, but a row that
 //! release routed is still found by a lookup that prunes to one partition, a row it wrote into
 //! the view is still the one maintenance removes when its base row changes, and an index it keyed
-//! by such text answers as a scan would and keeps its keys unique until `REINDEX` rebuilds it.
+//! over `json` answers as a scan would and keeps its keys unique until `REINDEX` rebuilds it. A
+//! table partitioned on such text routes new and updated rows by the new text, and a stored
+//! generated column keeps the old text until its row is written again; the first open names both.
 
 #![allow(
     clippy::unwrap_used,
@@ -48,8 +64,9 @@ use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
 use wire_session::{Conn, ROOT, ok, open, refused};
 
-/// A copy of the fixture's log in `dir`, opened as a server opens a database.
-fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
+/// A copy of the fixture's log in `dir`, opened as a server opens a database, and what the first
+/// open recorded.
+fn legacy_engine_noted(dir: &Path) -> (Arc<dyn StorageEngine>, nusadb_sql::LegacyNote) {
     let wal = dir.join("btree.wal");
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -59,8 +76,13 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
     .expect("copy the fixture");
     let engine = BtreeEngine::open(&wal).expect("open the engine");
     nusadb_sql::settle_incremental_views(&engine).expect("settle the incremental views");
-    nusadb_sql::note_legacy_char_indexes(&engine).expect("record the indexes it built");
-    Arc::new(engine)
+    let note = nusadb_sql::note_legacy_char_indexes(&engine).expect("record the indexes it built");
+    (Arc::new(engine), note)
+}
+
+/// [`legacy_engine_noted`] without the record.
+fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
+    legacy_engine_noted(dir).0
 }
 
 /// The rows of `sql`, each row's cells joined with `|` (`NULL` as `-`), in the order returned.
@@ -352,4 +374,153 @@ async fn a_list_partition_an_earlier_release_routed_by_json_text_keeps_its_rows(
         .await,
         ["2"]
     );
+}
+
+/// The unique indexes the fixture keyed through `COALESCE`, `CASE` and `GREATEST` over a string
+/// literal resolved to `json`, with a lookup of row 1 by the text its key gives now.
+const RESOLVED_LITERAL_KEYS: [(&str, &str, &str); 3] = [
+    (
+        "c1_co",
+        "c1",
+        r#"CAST(COALESCE(j, '{"b": 1,  "a": 2}') AS TEXT) = '{"b": 1,  "a": 2}'"#,
+    ),
+    (
+        "c2_case",
+        "c2",
+        r#"CAST(CASE WHEN j IS NULL THEN '{"b": 1,  "a": 2}' ELSE j END AS TEXT) = '{"b": 1,  "a": 2}'"#,
+    ),
+    (
+        "c3_gr",
+        "c3",
+        r#"CAST(GREATEST(j, '{"b": 1,  "a": 2}') AS TEXT) = '{"b": 1,  "a": 2}'"#,
+    ),
+];
+
+/// The partial unique index `c4_p`, with a lookup that implies its predicate.
+const PARTIAL_LOOKUP: &str = r#"SELECT id FROM c4 WHERE k = 1 AND CAST(COALESCE(j, '{"b": 1,  "a": 2}') AS TEXT) <> '{"a": 2, "b": 1}'"#;
+
+#[tokio::test]
+async fn an_index_an_earlier_release_keyed_on_any_json_expression_answers_as_a_scan_until_reindex()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    // A string literal resolved to json inside COALESCE, CASE or GREATEST now keeps its text, so
+    // these keys changed for row 1: the indexes are not used, the lookups find the row anyway, and
+    // the unique ones refuse a second row with that key.
+    for (index, table, predicate) in RESOLVED_LITERAL_KEYS {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        let plan = lines(&mut root, &format!("EXPLAIN {sql}")).await.join("\n");
+        assert!(!plan.contains(index), "{sql}\n{plan}");
+        assert_eq!(lines(&mut root, &sql).await, ["1"], "{sql}");
+        refused(
+            &mut root,
+            &format!("INSERT INTO {table} VALUES (3, NULL, 3)"),
+            "23505",
+        )
+        .await;
+    }
+    let plan = lines(&mut root, &format!("EXPLAIN {PARTIAL_LOOKUP}"))
+        .await
+        .join("\n");
+    assert!(!plan.contains("c4_p"), "{plan}");
+    assert_eq!(lines(&mut root, PARTIAL_LOOKUP).await, ["1"]);
+    refused(&mut root, "INSERT INTO c4 VALUES (2, NULL, 1)", "23505").await;
+    // An index on plain columns is not recorded (see the count of the first open), so on the same
+    // table the primary key is used at once. (No release plans `j = ...` through an index on a
+    // json column such as c1_j.)
+    let plan = lines(&mut root, "EXPLAIN SELECT id FROM c1 WHERE id = 2")
+        .await
+        .join("\n");
+    assert!(plan.contains("IndexScan"), "{plan}");
+    assert_eq!(
+        lines(&mut root, r#"SELECT id FROM c1 WHERE j = '{"x":1}'"#).await,
+        ["2"]
+    );
+    // REINDEX rebuilds each one (it failed with 23505 when the duplicate got in); then it is still
+    // unique. (No release plans these three lookups through their index: the literal in the key
+    // does not match the one in the query.)
+    for index in ["c1_co", "c2_case", "c3_gr", "c4_p"] {
+        ok(&mut root, &format!("REINDEX INDEX {index}")).await;
+    }
+    for (_, table, predicate) in RESOLVED_LITERAL_KEYS {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        assert_eq!(lines(&mut root, &sql).await, ["1"], "{sql}");
+        refused(
+            &mut root,
+            &format!("INSERT INTO {table} VALUES (3, NULL, 3)"),
+            "23505",
+        )
+        .await;
+    }
+    let plan = lines(&mut root, &format!("EXPLAIN {PARTIAL_LOOKUP}"))
+        .await
+        .join("\n");
+    assert!(plan.contains("c4_p"), "{plan}");
+    assert_eq!(lines(&mut root, PARTIAL_LOOKUP).await, ["1"]);
+    refused(&mut root, "INSERT INTO c4 VALUES (2, NULL, 1)", "23505").await;
+}
+
+#[tokio::test]
+async fn the_first_open_names_the_tables_partitioned_or_generated_from_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, note) = legacy_engine_noted(dir.path());
+    let mut partitioned = note.json_partitioned.clone();
+    partitioned.sort();
+    assert_eq!(partitioned, ["public.pe", "public.pn", "public.pr"]);
+    assert_eq!(note.json_generated, ["public.g"]);
+    // jm_obj, u_obj, u_cast, u_part, c1_co, c2_case, c3_gr and c4_p (c1_j and ct_c are on columns).
+    assert_eq!(note.indexes, 8);
+    // Later opens list the tables no more; the indexes stay recorded until REINDEX.
+    let again = nusadb_sql::note_legacy_char_indexes(&*engine).unwrap();
+    assert!(again.json_partitioned.is_empty() && again.json_generated.is_empty());
+    assert_eq!(again.indexes, 8);
+}
+
+#[tokio::test]
+async fn a_partition_key_over_json_routes_new_and_updated_rows_by_the_new_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    // No partition names the new text and there is no default: a new row is refused, and so is an
+    // update of any column of the old row, which is routed again.
+    refused(&mut root, "INSERT INTO pn VALUES (1, 1)", "23514").await;
+    refused(&mut root, "UPDATE pn SET v = 1", "23514").await;
+    assert_eq!(lines(&mut root, "SELECT k, v FROM pn").await, ["1|0"]);
+    // With a default partition, an updated old row moves there.
+    ok(&mut root, "UPDATE pe SET k = k WHERE k = 1").await;
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT 'pe1', k FROM pe1 UNION ALL SELECT 'pe_d', k FROM pe_d ORDER BY 1, 2"
+        )
+        .await,
+        ["pe_d|1", "pe_d|2"]
+    );
+    // A range bound written in the old layout sorts the new text elsewhere: the new row and the
+    // updated old row go to another range than the old rows.
+    ok(&mut root, "INSERT INTO pr VALUES (3, 0)").await;
+    ok(&mut root, "UPDATE pr SET v = 1 WHERE k = 2").await;
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT 'pr_lo', k FROM pr_lo UNION ALL SELECT 'pr_hi', k FROM pr_hi ORDER BY 1, 2"
+        )
+        .await,
+        ["pr_hi|1", "pr_lo|2", "pr_lo|3"]
+    );
+    assert_eq!(lines(&mut root, "SELECT count(*) FROM pr").await, ["3"]);
+}
+
+#[tokio::test]
+async fn a_generated_column_an_earlier_release_computed_from_json_keeps_its_value_until_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    assert_eq!(lines(&mut root, "SELECT t FROM g").await, [r#"{"a": 1}"#]);
+    // Writing the row again computes the column from the new text, and the unique index on it then
+    // spans old and new rows.
+    ok(&mut root, "UPDATE g SET a = a").await;
+    assert_eq!(lines(&mut root, "SELECT t FROM g").await, [r#"{"a" : 1}"#]);
+    refused(&mut root, "INSERT INTO g (id, a) VALUES (2, 1)", "23505").await;
 }

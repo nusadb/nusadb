@@ -136,7 +136,7 @@ mod stats;
 mod advisory;
 pub mod agg;
 pub(crate) mod coldefault;
-pub use char_canon::{note_legacy_char_indexes, reindex_each_table};
+pub use char_canon::{LegacyNote, note_legacy_char_indexes, reindex_each_table};
 pub use seqcatalog::{
     SettledSequences, note_legacy_sequences, note_legacy_sequences_among, settle_unowned_sequences,
 };
@@ -5318,13 +5318,6 @@ pub fn catalog_list_indexes_in(
     scannable_indexes_of(engine, txn, &table)
 }
 
-/// Whether the key expressions or the predicate of `def` name `json` anywhere: a cheap filter before
-/// [`char_canon::needs_legacy_probe`] analyzes them.
-fn mentions_json(def: &nusadb_core::IndexDef) -> bool {
-    let mentions = |sql: &str| sql.to_ascii_lowercase().contains("json");
-    def.key_exprs.iter().any(|sql| mentions(sql)) || def.predicate.as_deref().is_some_and(mentions)
-}
-
 /// The indexes of `schema` the planner may scan through. An index another transaction created
 /// and has not committed is left out: its entries are visible only to that transaction.
 pub(super) fn scannable_indexes_of(
@@ -5334,10 +5327,6 @@ pub(super) fn scannable_indexes_of(
 ) -> Result<Vec<crate::IndexInfo>, Error> {
     let defs = engine.list_indexes_as_of(txn, schema.id)?;
     let mut out = Vec::with_capacity(defs.len());
-    let has_char = schema
-        .columns
-        .iter()
-        .any(|c| matches!(c.ty, ColumnType::Char(_)));
     for mut def in defs {
         let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
             continue;
@@ -5354,12 +5343,10 @@ pub(super) fn scannable_indexes_of(
         // blanks its row no longer has. A column index is scanned through every spelling of the
         // key (`scan::legacy_index_entries`); an expression over such a column cannot be spelled,
         // and a predicate over one may have admitted rows by that older value, so such an index is
-        // not offered until REINDEX. Only a table with a CHAR(n) column can hold one, which keeps
-        // the check (it re-reads the key and predicate) off every other table. The same holds for
-        // an index whose key or predicate reads `json` text an earlier release computed in another
-        // form (a json builder's layout, text cast to json); only one whose text names json can.
+        // not offered until REINDEX. The same holds for an index whose key or predicate touches
+        // json. The recorded legacy set is read first (cached), so the key and predicate are
+        // re-read only for an index an earlier release built.
         if (!def.key_exprs.is_empty() || predicate_len.is_some())
-            && (has_char || mentions_json(&def))
             && char_canon::needs_legacy_probe(engine, txn, id, &def, schema)?
         {
             continue;

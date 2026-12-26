@@ -34,10 +34,12 @@
 //!
 //! # Indexes over `json` text
 //!
-//! The same holds for an index whose key or predicate reads `json` text an earlier release computed
-//! in another form ([`reads_json_text`]): the output of a `json` builder, whose layout changed, or a
-//! value cast to `json`, whose text is now kept where it was normalized. Its entries for older rows
-//! hold the old text, so its key cannot be probed by the text the expression gives now. A second
+//! The same holds for an index whose key expression or predicate touches `json` or `jsonb`
+//! ([`reads_json_text`]): `json` now keeps its input text and the `json` builders write another
+//! layout, so such an expression may give another value for a row an earlier release indexed, and
+//! the key cannot be probed by the value it gives now. The rule is deliberately broad (any node of
+//! either type, any `json` function or operator, any user-defined function), so no such index can
+//! be missed; an index on plain columns is never counted. A second
 //! snapshot, marked by its own row, records such indexes the first time this build opens a
 //! database that an earlier build of the `CHAR(n)` snapshot may already have opened; until it
 //! exists every index of either kind counts as legacy. A legacy one is not offered to the planner,
@@ -149,20 +151,15 @@ pub(super) fn typed_reads_char(predicate: &crate::planner::TypedExpr, table: &Ta
     })
 }
 
-/// Whether index `def` of `table` reads `json` text whose form changed when `json` started keeping
-/// its input text: its key or predicate calls a `json` builder (`json_build_object`,
-/// `json_build_array`, `json_object`, `row_to_json`, `to_json`, `json_strip_nulls`, which write
-/// another layout now), casts a value of another type to `json` (the text is kept now, where it was
-/// normalized), holds a `json` literal, or reads a text value as `json` (`json_*` functions and the
-/// `->` operators given text). Its entries for rows an earlier release wrote may hold the text that
-/// release computed. A `json` or `jsonb` column read as such is not counted: a value an earlier
-/// release stored reads back as the text it gave then.
+/// Whether index `def` of `table` may hold `json` text an earlier release computed in another form.
+///
+/// `json` now keeps its input text and the `json` builders write another layout, so an expression
+/// over `json` may give another value for a row an earlier release indexed. Which expressions do is
+/// not judged case by case: every index keyed on an expression, or given a predicate, whose
+/// expression touches `json` or `jsonb` anywhere ([`typed_reads_json_text`]) counts, so none can be
+/// missed. An index on plain columns with no such predicate does not: a stored value reads back as
+/// the text it gave then. One that counts without need only loses its use until `REINDEX`.
 pub(super) fn reads_json_text(def: &nusadb_core::IndexDef, table: &TableSchema) -> bool {
-    let mentions = |sql: &str| sql.to_ascii_lowercase().contains("json");
-    let predicate = super::unique_index::split_predicate(def).0;
-    if !def.key_exprs.iter().any(|sql| mentions(sql)) && !predicate.is_some_and(mentions) {
-        return false;
-    }
     for sql in &def.key_exprs {
         match crate::analyzer::analyze_index_key_expr(sql, table, &dml::EmptyCatalog) {
             Ok(typed) if typed_reads_json_text(&typed) => return true,
@@ -171,62 +168,108 @@ pub(super) fn reads_json_text(def: &nusadb_core::IndexDef, table: &TableSchema) 
             Err(_) => return true,
         }
     }
-    if let Some(sql) = predicate {
-        return crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
-            .map_or(true, |typed| typed_reads_json_text(&typed));
-    }
-    false
+    super::unique_index::split_predicate(def)
+        .0
+        .is_some_and(|sql| {
+            crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
+                .map_or(true, |typed| typed_reads_json_text(&typed))
+        })
 }
 
-/// [`reads_json_text`] for an analyzed expression.
+/// Whether an analyzed expression touches `json` or `jsonb` anywhere: a node of either type (a
+/// column, a literal resolved to it, a cast, a `COALESCE`, `CASE`, `GREATEST` or `LEAST` over it,
+/// a field of a composite), a function whose name says `json`, a `json` operator, an `IS JSON`
+/// test, or a call of a user-defined function, whose body cannot be seen from here. A subquery
+/// counts too.
 pub(super) fn typed_reads_json_text(expr: &crate::planner::TypedExpr) -> bool {
     use crate::planner::TypedExprKind as K;
-    let is_text = |ty: ColumnType| {
-        matches!(
-            ty,
-            ColumnType::Text | ColumnType::VarChar(_) | ColumnType::Char(_)
-        )
-    };
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
-        let changed = match &node.kind {
-            K::ScalarFunction { func, args } => {
-                matches!(
-                    func,
-                    ast::ScalarFunc::JsonBuildObject
-                        | ast::ScalarFunc::JsonBuildArray
-                        | ast::ScalarFunc::JsonObject
-                        | ast::ScalarFunc::RowToJson
-                        | ast::ScalarFunc::ToJson
-                        | ast::ScalarFunc::JsonStripNulls
-                ) || (func.name().starts_with("json_") && args.iter().any(|a| is_text(a.ty)))
-            },
-            K::Cast(inner, _, jsonb) => {
-                !*jsonb && node.ty == ColumnType::Json && inner.ty != ColumnType::Json
-            },
-            K::Literal(ast::Value::JsonText(_)) => true,
-            K::Binary { left, op, .. } => {
-                matches!(
-                    op,
-                    ast::BinaryOp::JsonGet
-                        | ast::BinaryOp::JsonGetText
-                        | ast::BinaryOp::JsonGetPath
-                        | ast::BinaryOp::JsonGetPathText
-                ) && is_text(left.ty)
-            },
+        if matches!(node.ty, ColumnType::Json | ColumnType::Jsonb) {
+            return true;
+        }
+        let touches = match &node.kind {
+            K::ScalarFunction { func, .. } => func.name().contains("json"),
+            K::Binary { op, .. } => matches!(
+                op,
+                ast::BinaryOp::JsonGet
+                    | ast::BinaryOp::JsonGetText
+                    | ast::BinaryOp::JsonContains
+                    | ast::BinaryOp::JsonContainedBy
+                    | ast::BinaryOp::JsonExists
+                    | ast::BinaryOp::JsonExistsAny
+                    | ast::BinaryOp::JsonExistsAll
+                    | ast::BinaryOp::JsonGetPath
+                    | ast::BinaryOp::JsonGetPathText
+                    | ast::BinaryOp::JsonDeletePath
+                    | ast::BinaryOp::JsonPathExists
+            ),
+            K::Literal(ast::Value::JsonText(_) | ast::Value::Json(_))
+            | K::IsJson { .. }
+            | K::ScalarUdf { .. }
+            | K::NusaCall { .. } => true,
             _ => false,
         };
-        if changed {
+        if touches {
             return true;
         }
         let (operands, plans) = node.operands();
-        // A subquery cannot appear in an index key or predicate; one that did is judged the worst.
         if !plans.is_empty() {
             return true;
         }
         stack.extend(operands);
     }
     false
+}
+
+/// The tables whose partition key, or one of whose stored generated columns, is an expression that
+/// touches `json` ([`typed_reads_json_text`]), by qualified name, in that order. Rows an earlier
+/// release wrote hold a key or a value computed from the old text: a partition key routes new and
+/// updated rows by the new text, and a generated column keeps the old text until its row is
+/// written again. Read from the catalogs alone.
+fn json_text_tables(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(Vec<String>, Vec<String>), Error> {
+    let (mut partitioned, mut generated) = (Vec::new(), Vec::new());
+    let has_partitions = super::partition::has_any(engine, txn)?;
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
+            continue;
+        };
+        let qualified = format!("{schema}.{name}");
+        if has_partitions
+            && let Some(parts) = super::partition::parent_key_parts(engine, txn, &name)?
+            && parts.iter().any(|part| match part {
+                super::partition::KeyPart::Column(_) => false,
+                super::partition::KeyPart::Expression(sql) => {
+                    crate::analyzer::analyze_index_key_expr(sql, &table, &dml::EmptyCatalog)
+                        .map_or(true, |typed| typed_reads_json_text(&typed))
+                },
+            })
+        {
+            partitioned.push(qualified.clone());
+        }
+        let stored = super::coldefault::load_defaults(
+            &super::coldefault::catalog_key(&schema, &name),
+            engine,
+            txn,
+        )?;
+        let reads = stored.iter().any(|(column, sql)| {
+            let Some(expr) = super::coldefault::generated_expr(sql) else {
+                return false;
+            };
+            let Some(col) = table.columns.iter().find(|c| &c.name == column) else {
+                return false;
+            };
+            crate::analyzer::analyze_generated_expr(expr, &table, col.ty, &dml::EmptyCatalog)
+                .map_or(true, |typed| typed_reads_json_text(&typed))
+        });
+        if reads {
+            generated.push(qualified);
+        }
+    }
+    Ok((partitioned, generated))
 }
 
 /// Whether index `def` of `table` may hold entries an earlier release wrote in another form than
@@ -244,18 +287,34 @@ pub(super) fn typed_may_hold_old_keys(
     typed_reads_char(predicate, table) || typed_reads_json_text(predicate)
 }
 
+/// What [`note_legacy_char_indexes`] found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LegacyNote {
+    /// How many legacy indexes there are now.
+    pub indexes: usize,
+    /// The tables partitioned on an expression that touches `json`, by qualified name: rows an
+    /// earlier release routed by the old text stay where they are, new and updated rows are routed
+    /// by the new text. Listed only by the call that takes the `json` snapshot (the first open of
+    /// the database by this release).
+    pub json_partitioned: Vec<String>,
+    /// The tables with a stored generated column computed by an expression that touches `json`:
+    /// rows an earlier release wrote keep the value it computed until they are written again.
+    /// Listed only by the call that takes the `json` snapshot.
+    pub json_generated: Vec<String>,
+}
+
 /// Record the legacy set of `engine` if it is not recorded yet (see the module docs): one pass
-/// over the catalogs, no row is read. Returns how many legacy indexes there are now.
+/// over the catalogs, no row is read.
 ///
 /// # Errors
 /// Storage errors; the transaction is rolled back and nothing is recorded.
-pub fn note_legacy_char_indexes(engine: &dyn StorageEngine) -> Result<usize, Error> {
+pub fn note_legacy_char_indexes(engine: &dyn StorageEngine) -> Result<LegacyNote, Error> {
     let txn = engine.begin(IsolationLevel::default())?;
     match snapshot_in(engine, txn) {
-        Ok(count) => {
+        Ok(note) => {
             super::deferred::commit(engine, txn)?;
             forget_state(engine);
-            Ok(count)
+            Ok(note)
         },
         Err(e) => {
             let _ = super::deferred::rollback(engine, txn);
@@ -310,7 +369,7 @@ fn snapshots_taken(engine: &dyn StorageEngine) -> Result<bool, Error> {
 }
 
 /// The body of [`note_legacy_char_indexes`], inside `txn`.
-fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
+fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<LegacyNote, Error> {
     let rows = catalog_rows(engine, txn)?
         .map(|(_, rows)| rows)
         .unwrap_or_default();
@@ -328,6 +387,10 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
     // built by an earlier release, or by this one before the snapshot, which only costs them the
     // slower path until REINDEX.
     let mut legacy = Vec::new();
+    let mut note = LegacyNote::default();
+    if !json_taken {
+        (note.json_partitioned, note.json_generated) = json_text_tables(engine, txn)?;
+    }
     if !(char_taken && json_taken) {
         for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
             let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
@@ -382,11 +445,12 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
     }
     // Only the ones still there (an index dropped since leaves its row behind).
     let live = index_ids(engine, txn)?;
-    Ok(recorded
+    note.indexes = recorded
         .iter()
         .chain(&legacy)
         .filter(|id| live.contains(id))
-        .count())
+        .count();
+    Ok(note)
 }
 
 // === What a probe needs to know ==========================================================
@@ -471,8 +535,8 @@ pub(super) fn state(
     Ok(out)
 }
 
-/// Whether index `id` (`def`, on `table`) needs the legacy probe: it reads a `CHAR(n)` column and
-/// predates this release.
+/// Whether index `id` (`def`, on `table`) needs the legacy probe: it predates this release and reads
+/// a `CHAR(n)` column or touches `json` ([`may_hold_old_keys`]).
 ///
 /// # Errors
 /// Storage errors reading the catalog.
@@ -483,10 +547,11 @@ pub(super) fn needs_legacy_probe(
     def: &nusadb_core::IndexDef,
     table: &TableSchema,
 ) -> Result<bool, Error> {
-    if !may_hold_old_keys(def, table) {
-        return Ok(false);
-    }
-    Ok(super::global_unique::canon_state(engine, txn)?.is_legacy(id))
+    // The recorded state first (cached), so an index this release built is never analyzed here.
+    Ok(
+        super::global_unique::canon_state(engine, txn)?.is_legacy(id)
+            && may_hold_old_keys(def, table),
+    )
 }
 
 // === REINDEX =============================================================================
@@ -1585,7 +1650,7 @@ mod tests {
         }
         let engine = BtreeEngine::open(&path).unwrap();
         // The open records what predates this release, from the catalogs alone.
-        assert!(note_legacy_char_indexes(&engine).unwrap() >= 7);
+        assert!(note_legacy_char_indexes(&engine).unwrap().indexes >= 7);
         for name in ["ou_k_key", "opk_pkey", "ix_k", "ui_k", "ui_part", "dq_k"] {
             assert!(is_legacy(&engine, name), "{name}");
         }
@@ -1633,7 +1698,7 @@ mod tests {
         // A restart keeps it.
         drop(engine);
         let engine = BtreeEngine::open(&path).unwrap();
-        assert_eq!(note_legacy_char_indexes(&engine).unwrap(), 0);
+        assert_eq!(note_legacy_char_indexes(&engine).unwrap().indexes, 0);
         assert!(!is_legacy(&engine, "ou_k_key"));
         still_correct(&engine);
     }
@@ -2291,7 +2356,7 @@ mod tests {
             "CREATE TABLE pp_1 PARTITION OF pp FOR VALUES IN (1)",
         );
         ok(&engine, "TRUNCATE ou CASCADE");
-        assert_eq!(note_legacy_char_indexes(&engine).unwrap(), 0);
+        assert_eq!(note_legacy_char_indexes(&engine).unwrap().indexes, 0);
         for name in [
             "ou_k_key",
             "opk_pkey",
@@ -2331,7 +2396,7 @@ mod tests {
         still_correct(&engine);
         ok(&engine, "REINDEX DATABASE nusadb");
         assert!(!is_legacy(&engine, "ou_k_key"));
-        assert_eq!(note_legacy_char_indexes(&engine).unwrap(), 0);
+        assert_eq!(note_legacy_char_indexes(&engine).unwrap().indexes, 0);
         still_correct(&engine);
     }
 }

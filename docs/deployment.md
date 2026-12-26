@@ -1722,23 +1722,38 @@ nothing an earlier release would misread, and the next open raises it. Nothing i
 values written before the upgrade keep reading back as they did.
 
 `json_build_object`, `json_build_array`, `json_object`, `row_to_json`, `to_json`, `json_agg`,
-`json_object_agg` and `json_strip_nulls` now write another layout (see the SQL reference), and text
-cast to `json` keeps its spelling. An index an earlier release built whose key
-or predicate reads such text, for example `((json_build_object('id', id)::text))` or
-`((s::json ->> 'e'))` over a text column `s`, holds the text that release computed for its rows.
-The first open records such indexes, as it records old indexes over `CHAR` columns, and the server
-log says how many there are: queries do not use them, and a unique one is checked against the
-table's rows, so results and uniqueness stay right, only slower. `REINDEX INDEX`, `REINDEX TABLE`
-or `REINDEX DATABASE` rebuilds them, after which they are used again. Indexes on `json` and `jsonb`
-columns, on `j::text` or on `j ->> 'k'` of a `json` column are not affected. A table partitioned
-on an expression that reads such text keeps the rows an earlier release routed where they are, and
-every query on the parent finds them (a partition key that is an expression is never pruned), but a
-new row is routed by the text its key gives now: a `LIST` or `RANGE` bound written in the old layout
-no longer names it, so it goes to the default partition, and a `HASH` partition may place it apart
-from older rows of the same key. Recreate such a table with bounds in the new layout and copy its
-rows into it. A materialized view holding such text keeps the old layout until `REFRESH
-MATERIALIZED VIEW`, and an incremental one should be refreshed once after the upgrade so that rows
-it maintains match.
+`json_object_agg` and `json_strip_nulls` now write another layout (see the SQL reference), and a
+value read as `json`, whether cast or a string literal resolved to `json` (for example inside
+`COALESCE`, `CASE`, `GREATEST` or `LEAST`), keeps its spelling. An expression over `json` may
+therefore give another value for a row an earlier release wrote than it gave then.
+
+The first open records every index an earlier release built whose key expression or partial-index
+predicate touches `json` or `jsonb` in any way: a value of either type anywhere in it, any `json` or
+`jsonb` function or operator, or a user-defined function. The rule is broad on purpose so that no
+affected index is missed, and it catches some indexes whose keys did not change (`((b ->> 'k'))`
+over a `jsonb` column, for example); those only go unused until rebuilt. It is the same record kept
+for old indexes over `CHAR` columns, and the server log says how many there are. Queries do not use
+a recorded index, and a unique one is checked against the table's rows, so results and uniqueness
+stay right, only slower. `REINDEX INDEX`, `REINDEX TABLE` or `REINDEX DATABASE` rebuilds them, after
+which they work as any other index. An index on plain columns, `json` and `jsonb` columns included, with no
+predicate over `json`, is not affected.
+
+A table partitioned on an expression that touches `json` is named in the server log at the first
+open. Rows an earlier release routed stay where they are, and every query on the parent finds them
+(a partition key that is an expression is never pruned). A new row, and an old row whenever any of
+its columns is updated, is routed by the value its key gives now: when no partition accepts it and
+there is no default partition, the statement fails with `23514`; with a default partition the row
+goes there; under `RANGE` it may go to another range than the rows it was written beside, and under
+`HASH` to another partition. To get out of this, create a new table with bounds in the new layout
+and copy the rows into it (`INSERT INTO new_t SELECT * FROM t`), then drop the old one, or move the
+rows of each affected key into the partition you want yourself.
+
+A stored generated column computed by an expression that touches `json` keeps, in rows an earlier
+release wrote, the value that release computed until the row is written again, so a unique index on
+it no longer compares those rows with new ones. Such tables are named in the server log at the first
+open; `UPDATE t SET c = c`, with `c` any column that is not generated, recomputes them. A
+materialized view holding such values keeps the old layout until `REFRESH MATERIALIZED VIEW`, and an
+incremental one should be refreshed once after the upgrade so that the rows it maintains match.
 
 `json_array_elements` and `json_array_elements_text` of a value that is not an array now raise
 `22023` instead of returning no rows, and text that is not JSON is refused with "invalid input

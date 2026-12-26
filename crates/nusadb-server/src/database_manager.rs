@@ -2491,23 +2491,50 @@ fn save_catalog(root: &Path, databases: &BTreeSet<String>) -> io::Result<()> {
 }
 
 /// Record, once per database and from the catalogs alone, which indexes over `CHAR(n)` columns or
-/// over `json` text an earlier release built (see
+/// over `json` values an earlier release built, and name the tables partitioned on, or generating a
+/// stored column from, an expression over `json` (see
 /// [`note_legacy_char_indexes`](nusadb_sql::note_legacy_char_indexes)), and say how to rebuild them
 /// when there are any. No row is read, so it costs nothing at open; a failure is logged and those
 /// indexes stay on their slower but correct path.
 fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
-    match nusadb_sql::note_legacy_char_indexes(engine) {
-        Ok(0) => {},
-        Ok(count) => tracing::warn!(
-            db,
-            indexes = count,
-            "{count} index(es) over CHAR columns or json text were built by an earlier release \
-             and are checked through a slower path (one over json text is not used by queries) \
-             until rebuilt; run REINDEX DATABASE (or REINDEX TABLE / REINDEX INDEX) to rebuild them"
-        ),
+    let note = match nusadb_sql::note_legacy_char_indexes(engine) {
+        Ok(note) => note,
         Err(e) => {
             tracing::warn!(db, error = %e, "could not record the indexes built by an earlier release");
+            return;
         },
+    };
+    let count = note.indexes;
+    if count > 0 {
+        tracing::warn!(
+            db,
+            indexes = count,
+            "{count} index(es) over CHAR columns or json values were built by an earlier release \
+             and are checked through a slower path (one over json is not used by queries) until \
+             rebuilt; run REINDEX DATABASE (or REINDEX TABLE / REINDEX INDEX) to rebuild them"
+        );
+    }
+    if !note.json_partitioned.is_empty() {
+        let tables = note.json_partitioned.join(", ");
+        tracing::warn!(
+            db,
+            tables = %tables,
+            "table(s) {tables} are partitioned on an expression over json, whose text this release \
+             computes differently: rows written before the upgrade stay in their partitions, but a \
+             new or updated row is routed by the new text and may go to another partition or be \
+             refused; re-create such a table with bounds in the new form and copy its rows into it"
+        );
+    }
+    if !note.json_generated.is_empty() {
+        let tables = note.json_generated.join(", ");
+        tracing::warn!(
+            db,
+            tables = %tables,
+            "table(s) {tables} have a stored generated column computed from json, whose text this \
+             release computes differently: rows written before the upgrade keep the old value until \
+             written again; run UPDATE <table> SET c = c, with c a column that is not generated, to \
+             recompute them"
+        );
     }
 }
 
