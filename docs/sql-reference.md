@@ -2881,26 +2881,29 @@ procedure can work with a temporary table it makes; a temporary table never hide
 schemas hold. A routine is never looked up in a temporary schema, and neither is a type, which no
 temporary schema holds.
 
-A name that named nothing when the routine was made is found where it is made later, in any of
-the kept schemas, `public` included, where every role may create by default. A function that a
-row-level security policy, or a view running with its owner's rights, calls should therefore
-qualify every name it reads (`app.gate`), or be made after the objects it reads, so that each
-name is bound; and the role making it should leave out of the path in force any schema it does
-not trust others not to create in. Inside a body, `current_schema()` reports the first kept
-schema, where an unqualified `CREATE` in the body creates, and `current_setting('search_path')`
-reports the kept schemas, not the caller's path.
+A name that named nothing when the routine was made is found where it is made later, in any of the
+kept schemas, `public` included, where every role may create by default. A function that a row-level
+security policy, or a view running with its owner's rights, calls should therefore qualify every
+name it reads (`app.gate`), or be made after the objects it reads, so that each name is bound; and
+the role making it should leave out of the path in force any schema it does not trust others not to
+create in. A body cannot pick a schema at run time: there is no statement built from text in a body,
+so a routine meant to work on each tenant's schema is made once per schema, under that schema's
+path, or the work is done by a view per tenant, a plain statement or a `DO` block, which resolve
+through the session's path. Inside a body, `current_schema()` reports the first kept schema, where
+an unqualified `CREATE` in the body creates, and `current_setting('search_path')` reports the kept
+schemas, not the caller's path.
 
 That holds for the body of a function a statement calls directly or through a view (one that runs
 with its owner's rights included), a materialized view as it is refreshed or kept up to date, a
 row-level security policy (its `USING` and its `WITH CHECK`) or a trigger's `WHEN`; for a trigger
 function, whoever's write fires it; for a procedure a `CALL` runs; for prepared statements and
-statements run again in a session alike; and for every routine a body calls in turn, each by its
-own record. A column default and a `CHECK` constraint cannot call a user function (`42883` when
-a row is written), so no routine runs there. An unqualified `CREATE` in a procedure's or a
-NusaScript body creates in the first kept schema. A name the body qualifies (`app.helper(v)`) means that schema's object, as anywhere. A
-sequence name a NusaScript body or a procedure computes as it runs (`nextval(seq_name)`) is looked
-up in the kept schemas too; one a SQL function's body computes is looked up through the path of the
-session that calls it, so qualify such a name.
+statements run again in a session alike; and for every routine a body calls in turn, each by its own
+record. A column default and a `CHECK` constraint cannot call a user function (`42883` when a row is
+written), so no routine runs there. An unqualified `CREATE` in a procedure's or a NusaScript body
+creates in the first kept schema. A name the body qualifies (`app.helper(v)`) means that schema's
+object, as anywhere. A sequence name a NusaScript body or a procedure computes as it runs
+(`nextval(seq_name)`) is looked up in the kept schemas too; one a SQL function's body computes is
+looked up through the path of the session that calls it, so qualify such a name.
 
 A trigger's action statement (an `INSERT`, `UPDATE`, `DELETE` or `SELECT` rather than `EXECUTE
 FUNCTION`) runs for whoever writes the table, and resolves its names the same way, by a record
@@ -2910,12 +2913,13 @@ outside a temporary schema, with `NEW` and `OLD` standing for rows of nulls. A w
 schema and temporary tables never decide what the action writes: a trigger that writes `audit` keeps
 writing the `audit` it was made over, and once that table is dropped the write that fires the
 trigger fails (`42P01`). A name the statement could not resolve when the trigger was made is looked
-up in the kept schemas. An `INSTEAD OF` trigger's action keeps the path only. `CREATE OR REPLACE
-TRIGGER` keeps the path in force then and binds the statement again. A trigger an earlier release
-made keeps no record: its action resolves its names as if made under the default path, `"$user",
-public`, with the owner of the trigger's table as `"$user"` (the schema of that name counts only
-when the owner, or a superuser, owns it). The function a trigger runs is the one `EXECUTE FUNCTION`
-named when the trigger was created, and its body resolves its names by the function's record.
+up in the kept schemas. An `INSTEAD OF` trigger's action is bound the same way, with `NEW` and `OLD`
+standing for rows of the view's columns. `CREATE OR REPLACE TRIGGER` keeps the path in force then
+and binds the statement again. A trigger an earlier release made keeps no record: its action
+resolves its names as if made under the default path, `"$user", public`, with the owner of the
+trigger's table as `"$user"` (the schema of that name counts only when the owner, or a superuser,
+owns it). The function a trigger runs is the one `EXECUTE FUNCTION` named when the trigger was
+created, and its body resolves its names by the function's record.
 
 A `DO` block is the session's own text and runs with the session's rights, so it resolves its
 names through the session's `search_path` and its temporary tables first, as a statement does,

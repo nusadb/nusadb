@@ -1207,24 +1207,22 @@ database raised to format 6 or 7 back to an earlier release, export its tables w
 the `json` values then take that release's parsed form. An earlier release started on the raised
 directory refuses it, naming the format, and changes nothing.
 
-Formats 8 and 9 are formats 6 and 7 in a database that holds a type, a domain or a materialized
-view in a schema other than `public`. The catalogs then file those objects by schema, and views,
+Formats 8 and 9 are formats 6 and 7 in a database that holds a type, a domain or a materialized view
+in a schema other than `public`. The catalogs then file those objects by schema, and views,
 policies, routines and triggers record the schema of each type they name. A release that reads only
-formats up to 7 would
-read those catalogs as naming `public` objects only, and would resolve the type names of views and
-policies, and with them their table names, through the search path of whoever reads them; it
-refuses the database by its number instead. A database is raised to format 8 or 9 **before the
-first such object is created in it** (`CREATE TYPE app.mood`, `CREATE DOMAIN app.pos`,
-`CREATE MATERIALIZED VIEW app.mv`, or an unqualified one whose current schema is not `public`), and
-stays there even if that transaction rolls back. The raise is marked by an empty catalog table,
-`nusadb_schema_type_names`, so a standby, a restored archive and an encrypted copy take the same
-format. A database whose types, domains and materialized views are all in `public` keeps its
-format, and older releases keep opening it. Nothing is rewritten. To move a database raised to
-format 8 or 9 back to an earlier release, export its tables with this release
-(`COPY table TO STDOUT`), create its schema in a fresh `--data-dir` started with the earlier
-release with those types, domains and materialized views in `public`, and load the tables there.
-An earlier release started on the raised directory refuses it, naming the format, and changes
-nothing.
+formats up to 7 would read those catalogs as naming `public` objects only, and would resolve the
+type names of views and policies, and with them their table names, through the search path of
+whoever reads them; it refuses the database by its number instead. A database is raised to format 8
+or 9 **before the first such object is created in it** (`CREATE TYPE app.mood`, `CREATE DOMAIN
+app.pos`, `CREATE MATERIALIZED VIEW app.mv`, or an unqualified one whose current schema is not
+`public`), and stays there even if that transaction rolls back. The raise is marked by an empty
+catalog table, `nusadb_schema_type_names`, so a standby, a restored archive and an encrypted copy
+take the same format. A database whose types, domains and materialized views are all in `public`
+keeps its format, and older releases keep opening it. Nothing is rewritten. To move a database
+raised to format 8 or 9 back to an earlier release, export its tables with this release (`COPY table
+TO STDOUT`), create its schema in a fresh `--data-dir` started with the earlier release with those
+types, domains and materialized views in `public`, and load the tables there. An earlier release
+started on the raised directory refuses it, naming the format, and changes nothing.
 
 **When the format changes.** A release that changes how anything on disk is written, in a way an
 older release cannot read, raises the format number, and its release notes say so. Patch releases
@@ -1255,15 +1253,27 @@ function's included) now resolves its unqualified names as they were when the ro
 never through the `search_path` or the temporary tables of the session that calls it, directly or
 through a view, a policy, a materialized view or a trigger (see Routines and triggers in [the SQL
 reference](sql-reference.md#routines-and-triggers)). A routine an earlier release made keeps no
-record of its names: it resolves them as if made under the default path, `"$user", public`, with
-the routine's owner as `"$user"`. Such a body keeps reading what it read when called under the
-default path by its owner. What changes is a call from a role whose path, or whose own schema,
-reaches an object of the same name ahead of the one the owner's path reaches, or that has a
-temporary table of the name: the body no longer uses that object. A routine that relied on its
-caller's path, say to read the table of each tenant's schema, should take the schema as an
-argument and qualify its names, or be made again under the path it needs (`SET search_path = ...`,
-then `CREATE OR REPLACE`). `ALTER FUNCTION ... OWNER TO` also gives a routine a record, through the
-default path read for its new owner.
+record of its names: it resolves them as if made under the default path, `"$user", public`, with the
+routine's owner as `"$user"`. Such a body keeps reading what it read when called under the default
+path by its owner. What changes is a call from a role whose path, or whose own schema, reaches an
+object of the same name ahead of the one the owner's path reaches, or that has a temporary table of
+the name: the body no longer uses that object. A routine that relied on its caller's path, say to
+read the table of each tenant's schema, can no longer do so, and a body cannot build a statement
+from a schema name it is given either. Make one routine per tenant schema, each made under that
+schema's path (`SET search_path = tenant_7`, then `CREATE FUNCTION tenant_7.report()`); or give each
+tenant a view over its own tables; or run the work as a plain statement or a `DO` block, which is
+the session's own text and still resolves through the session's path. `ALTER FUNCTION ... OWNER TO`
+also gives a routine a record, through the default path read for its new owner.
+
+A routine an earlier release made whose objects live in neither the owner's schema nor `public` (one
+made under `app, public` that reads `appflags`, say) now looks for them in `public` only. The call
+fails (`42P01`) until a table of the name appears there, and any role that may create in `public`
+can make one, which the routine then reads for every caller. On the earlier release any caller could
+already redirect such a routine through its own path, so nothing is exposed that was not before; but
+the routine is only safe once it has a record. Re-create with `CREATE OR REPLACE`, under the path it
+is meant to use, every routine and trigger an earlier release made that a row-level security policy,
+a view or another role calls, and take the right to create in `public` away where the application
+allows (`REVOKE CREATE ON SCHEMA public FROM PUBLIC`).
 
 In that default path, `"$user"` is the owner's schema only when the owner, or a superuser, owns
 it. A role with `CREATEDB` may make a schema of any free name, `nusadb-root` included, so a schema
@@ -1278,11 +1288,11 @@ not one a caller's path, or a schema ahead of it on the kept path, holds since.
 
 The record is kept in a column of the routine's catalog row that the release before this one does
 not read, so the data format does not change and that release opens the directory unchanged. A
-record that binds a type outside `public` raises the database to format 8 or 9 before it is
-written, as a view or a policy naming such a type does; the type it names had raised it already. It
-resolves every routine's names as it always did, through the caller's path. A routine it makes or
-replaces has no record, and this release then resolves its names through the default path read
-for its owner.
+record that binds a type outside `public` raises the database to format 8 or 9 before it is written,
+as a view or a policy naming such a type does; the type it names had raised it already. The release
+before this one resolves every routine's names as it always did, through the caller's path. A
+routine it makes or replaces has no record, and this release then resolves its names through the
+default path read for its owner.
 
 **Names in trigger actions.** A trigger's action statement (one that is not `EXECUTE FUNCTION`) now
 resolves its unqualified names as they were when the trigger was made, never through the
