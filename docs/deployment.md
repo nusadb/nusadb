@@ -1241,17 +1241,13 @@ after a role, that role's unqualified names resolve in that schema first, and it
 schemas `information_schema.schemata` lists with your role names, and qualify such names, or set
 `search_path`, where they should keep meaning `public`.
 
-**Names in trigger, procedure and `DO` bodies.** A trigger's action and a `DO` block resolve
-their unqualified names through the `search_path` of the session that fires the trigger or runs the
-block, and its temporary tables first; so does an unqualified sequence name in `nextval`, `currval`
-and `setval` in a statement. `public` is searched last whatever the path names, so a name found in
-`public` keeps being found under the default path, under any path that lists `public`, and under a
-path that leaves it out. What changes is where a schema the session's path names ahead of `public`
-holds an object of the same name, or the session has a temporary table of the name: the statement
-uses that object. Before upgrading, look for tables, views, sequences, functions and procedures
-whose names exist in more than one schema on the paths your sessions use
-(`information_schema.tables`, `information_schema.routines`), and qualify the names in trigger
-actions that must keep meaning one schema (`INSERT INTO public.audit ...`).
+**Names in `DO` blocks and sequence calls.** A `DO` block resolves its unqualified names through
+the `search_path` of the session that runs it, and its temporary tables first; so does an
+unqualified sequence name in `nextval`, `currval` and `setval` in a statement. `public` is searched
+last whatever the path names, so a name found in `public` keeps being found under the default path,
+under any path that lists `public`, and under a path that leaves it out. What changes is where a
+schema the session's path names ahead of `public` holds an object of the same name, or the session
+has a temporary table of the name: the statement uses that object.
 
 **Names in function and procedure bodies.** The body of a function or a procedure (a trigger
 function's included) now resolves its unqualified names as they were when the routine was made,
@@ -1273,6 +1269,19 @@ not read, so the data format does not change and that release opens the director
 resolves every routine's names as it always did, through the caller's path. A routine it makes or
 replaces has no record, and this release then resolves its names through the default path read
 for its owner.
+
+**Names in trigger actions.** A trigger's action statement (one that is not `EXECUTE FUNCTION`) now
+resolves its unqualified names as they were when the trigger was made, never through the
+`search_path` or the temporary tables of the session whose write fires it. A trigger an earlier
+release made keeps no record: its action resolves its names as if made under the default path,
+`"$user", public`, with the owner of the trigger's table as `"$user"`. A writer whose own schema or
+temporary table held a table of the name the action writes, `audit` say, used to have the action
+write that table; it now writes the table the default path finds for the table's owner. A trigger
+whose action relied on the writer's path should qualify its names, or be made again under the path
+it needs (`CREATE OR REPLACE TRIGGER`). As for routines, the record is kept after the columns the
+release before this one reads, so the data format does not change; a trigger that release makes,
+replaces or renames loses the record and resolves through the default path read for its table's
+owner.
 
 **Names that hold a dot.** Owner and grant records name an object `schema.name` (a view, function
 or procedure of `public` by its name alone), so this release refuses a dot in a new schema name and

@@ -2883,11 +2883,25 @@ own record. An unqualified `CREATE` in a procedure's or a NusaScript body create
 schema. A name the body qualifies (`app.helper(v)`) means that schema's object, as anywhere. A
 sequence name a NusaScript body or a procedure computes as it runs (`nextval(seq_name)`) is looked
 up in the kept schemas too; one a SQL function's body computes is looked up through the path of the
-session that calls it, so qualify such a name. A trigger's action statement and a `DO` block are
-not routines: they resolve their names through the `search_path` of the session that fires the
-trigger or runs the block, and its temporary tables first, except that a `DO` block run from a
-routine's body resolves them as that body does. The function a trigger runs is the one `EXECUTE
-FUNCTION` named when the trigger was created.
+session that calls it, so qualify such a name.
+
+A trigger's action statement (an `INSERT`, `UPDATE`, `DELETE` or `SELECT` rather than `EXECUTE
+FUNCTION`) runs for whoever writes the table, and resolves its names the same way, by a record
+`CREATE TRIGGER` keeps: the schemas of the `search_path` in force, and the schema each unqualified
+table, view, sequence and function of the statement was found in then, with `NEW` and `OLD`
+standing for rows of nulls. A writer's path, own schema and temporary tables never decide what the
+action writes: a trigger that writes `audit` keeps writing the `audit` it was made over, and once
+that table is dropped the write that fires the trigger fails (`42P01`). A name the statement could
+not resolve when the trigger was made is looked up in the kept schemas. An `INSTEAD OF` trigger's
+action keeps the path only. `CREATE OR REPLACE TRIGGER` keeps the path in force then and binds the
+statement again. A trigger an earlier release made keeps no record: its action resolves its names
+as if made under the default path, `"$user", public`, with the owner of the trigger's table as
+`"$user"`. The function a trigger runs is the one `EXECUTE FUNCTION` named when the trigger was
+created, and its body resolves its names by the function's record.
+
+A `DO` block is the session's own text and runs with the session's rights, so it resolves its
+names through the session's `search_path` and its temporary tables first, as a statement does,
+except that a `DO` block run from a routine's body resolves them as that body does.
 
 `CREATE OR REPLACE FUNCTION` and `CREATE OR REPLACE PROCEDURE` keep the path in force then and bind
 the body again. `ALTER FUNCTION ... OWNER TO` and `ALTER PROCEDURE ... OWNER TO` bind the body
@@ -3214,10 +3228,10 @@ row, and a statement-level trigger has neither, so a condition naming one is ref
 such a condition. The trigger calls the functions its condition names whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
 function resolves its own names as they were when the function was made. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
-function, so several triggers can share one body. The function's body resolves its unqualified
-names as they were when the function was made, whoever's statement fires it; the action's statement
-resolves them as the trigger fires, through the `search_path` and temporary schema of the session
-whose statement fires it (see [Routines and triggers](#routines-and-triggers)):
+function, so several triggers can share one body. The action's statement and the function's body
+resolve their unqualified names as they were when the trigger or the function was made, whoever's
+statement fires it, never through that statement's `search_path` or temporary schema (see
+[Routines and triggers](#routines-and-triggers)):
 
 ```sql
 CREATE FUNCTION log_stock() RETURNS trigger LANGUAGE nusascript AS $$
