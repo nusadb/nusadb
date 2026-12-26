@@ -173,7 +173,10 @@ async fn activity(client: &mut Client, pid: &str) -> (String, String, bool) {
     )
 }
 
-async fn setup_roles(addr: std::net::SocketAddr) {
+/// Create the roles and the table the tests share. Returns the pids of the two sessions it used;
+/// they close as it returns, and a test that counts sessions waits for them with
+/// [`wait_until_gone`], since a closed session leaves the list a moment later.
+async fn setup_roles(addr: std::net::SocketAddr) -> Vec<String> {
     let mut root = connect(addr, "nusadb-root", "nusadb").await;
     for sql in [
         "CREATE ROLE alice LOGIN",
@@ -190,6 +193,22 @@ async fn setup_roles(addr: std::net::SocketAddr) {
     }
     let mut other = connect(addr, "nusadb-root", "other").await;
     ok(&mut other, "CREATE ROLE alice LOGIN").await;
+    vec![pid(&mut root).await, pid(&mut other).await]
+}
+
+/// Wait until none of `pids` is listed any more, as seen by `client`.
+async fn wait_until_gone(client: &mut Client, pids: &[String]) {
+    for _ in 0..500 {
+        if !listed(client)
+            .await
+            .iter()
+            .any(|(p, _, _)| pids.contains(p))
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("sessions {pids:?} stay listed after they closed");
 }
 
 #[tokio::test]
@@ -294,8 +313,9 @@ async fn each_session_is_listed_with_what_it_runs_and_the_block_it_holds_open() 
 #[tokio::test]
 async fn a_role_lists_the_sessions_of_its_database_whose_role_it_holds() {
     let addr = start().await;
-    setup_roles(addr).await;
+    let setup = setup_roles(addr).await;
     let mut root = connect(addr, "nusadb-root", "nusadb").await;
+    wait_until_gone(&mut root, &setup).await;
     let mut alice = connect(addr, "alice", "nusadb").await;
     let mut alice2 = connect(addr, "alice", "nusadb").await;
     let mut bob = connect(addr, "bob", "nusadb").await;
