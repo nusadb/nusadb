@@ -14,11 +14,21 @@
 //!   `SELECT id, j, b, CAST(j AS JSONB) AS jb, json_build_object('id', id, 'j', j) AS o,
 //!   b -> 'a' AS ba FROM jm`, and the index `jm_obj` on
 //!   `(CAST(json_build_object('id', id) AS TEXT))`, keyed by the text that release wrote for it
-//!   (`{"id": 1}`).
+//!   (`{"id": 1}`);
+//! - `u (id INT PRIMARY KEY, k INT, s TEXT)` holding `(1, 1, '{"e": 1e2}')` and
+//!   `(2, 2, '{"e": 2}')`, with the unique index `u_obj` on
+//!   `(CAST(json_build_object('k', k) AS TEXT))`, the index `u_cast` on
+//!   `(CAST(s AS JSON) ->> 'e')` (which that release keyed `100` for row 1) and the unique index
+//!   `u_part` on `(s) WHERE CAST(json_build_object('k', k) AS TEXT) <> '{"k": 1}'`, which left
+//!   row 1 out;
+//! - the composite type `kp (a INT, j JSON)` and `ct (id INT, c kp)` holding
+//!   `(1, '(1,"{""b"":1, ""a"":2}")')`, with the unique index `ct_c` on `(c)`;
+//! - `pe (k INT)` partitioned `BY LIST ((CAST(json_build_object('k', k) AS TEXT)))` into `pe1`
+//!   (`'{"k": 1}'`) and the default `pe_d`, holding `1` in `pe1` and `2` in `pe_d`.
 //!
 //! A `json` value now keeps its text, but a row that release routed is still found by a lookup
-//! that prunes to one partition, and a row it wrote into the view is still the one maintenance
-//! removes when its base row changes.
+//! that prunes to one partition, a row it wrote into the view is still the one maintenance
+//! removes when its base row changes, and a composite value it wrote keeps its unique key.
 
 #![allow(
     clippy::unwrap_used,
@@ -35,7 +45,7 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use wire_session::{Conn, ROOT, ok, open};
+use wire_session::{Conn, ROOT, ok, open, refused};
 
 /// A copy of the fixture's log in `dir`, opened as a server opens a database.
 fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
@@ -48,6 +58,7 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
     .expect("copy the fixture");
     let engine = BtreeEngine::open(&wal).expect("open the engine");
     nusadb_sql::settle_incremental_views(&engine).expect("settle the incremental views");
+    nusadb_sql::note_legacy_char_indexes(&engine).expect("record the indexes it built");
     Arc::new(engine)
 }
 
@@ -161,20 +172,32 @@ async fn an_incremental_view_an_earlier_release_filled_drops_the_rows_its_base_r
 }
 
 #[tokio::test]
-async fn an_index_on_the_text_of_a_json_builder_finds_its_old_rows_after_a_reindex() {
+async fn a_composite_value_an_earlier_release_wrote_keeps_its_unique_key() {
     let dir = tempfile::tempdir().unwrap();
     let engine = legacy_engine(dir.path());
     let mut root = open(&engine, ROOT).await;
-    let lookup =
-        r#"SELECT id FROM jm WHERE CAST(json_build_object('id', id) AS TEXT) = '{"id" : 1}'"#;
-    let plan = lines(&mut root, &format!("EXPLAIN {lookup}"))
-        .await
-        .join("\n");
-    assert!(plan.contains("IndexScan: jm using jm_obj"), "{plan}");
-    // json_build_object writes another layout now, so the keys the earlier release wrote are not
-    // the text the expression gives: as the upgrade notes say, such an index misses its old rows
-    // (it never returns a wrong one, the condition is checked again) until it is rebuilt.
-    assert!(lines(&mut root, lookup).await.is_empty());
-    ok(&mut root, "REINDEX INDEX jm_obj").await;
-    assert_eq!(lines(&mut root, lookup).await, ["1"]);
+    // The json field is written as the jsonb value it spells, as that release wrote it, so another
+    // spelling is the same composite value to DISTINCT, GROUP BY and the unique index.
+    refused(
+        &mut root,
+        r#"INSERT INTO ct VALUES (2, '(1,"{ ""a"" : 2, ""b"" : 1 }")')"#,
+        "23505",
+    )
+    .await;
+    ok(
+        &mut root,
+        r#"INSERT INTO ct VALUES (2, '(2,"{ ""a"" : 2, ""b"" : 1 }")')"#,
+    )
+    .await;
+    assert_eq!(
+        lines(&mut root, "SELECT id, c FROM ct ORDER BY id").await,
+        [
+            r#"1|(1,"{""a"": 2, ""b"": 1}")"#,
+            r#"2|(2,"{""a"": 2, ""b"": 1}")"#
+        ]
+    );
+    assert_eq!(
+        lines(&mut root, "SELECT count(DISTINCT (c).j) FROM ct").await,
+        ["1"]
+    );
 }

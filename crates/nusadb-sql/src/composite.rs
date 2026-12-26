@@ -81,7 +81,8 @@ impl CompositeVal {
         Self { fields }
     }
 
-    /// Canonical text form: `(f1,f2,…)`, with a `NULL` field written as nothing.
+    /// Canonical text form: `(f1,f2,…)`, with a `NULL` field written as nothing and a `json` field
+    /// as the `jsonb` value it spells ([`crate::json_text::value_text`]).
     #[must_use]
     pub fn format(&self) -> String {
         let mut out = String::with_capacity(self.text_len());
@@ -93,6 +94,7 @@ impl CompositeVal {
             match f {
                 ast::Value::Null => {},
                 ast::Value::Text(s) => push_field(&mut out, s),
+                ast::Value::JsonText(s) => push_field(&mut out, &crate::json_text::value_text(s)),
                 other => push_field(&mut out, &crate::display::value_text(other)),
             }
         }
@@ -113,6 +115,7 @@ impl CompositeVal {
         let fields = self.fields.iter().map(|f| match f {
             ast::Value::Null => 0,
             ast::Value::Text(s) => field_len(s),
+            ast::Value::JsonText(s) => field_len(&crate::json_text::value_text(s)),
             other => field_len(&crate::display::value_text(other)),
         });
         fields.fold(
@@ -312,10 +315,10 @@ fn parse_field(s: &str, ty: &FieldType) -> Option<ast::Value> {
         ColumnType::Geometry(kind) => ast::Value::Geometry(crate::geometry::parse(s, kind)?),
         ColumnType::Inet => ast::Value::Inet(crate::inet::parse_inet(s)?),
         ColumnType::Cidr => ast::Value::Inet(crate::inet::parse_cidr(s)?),
-        // A `json` field keeps its text, a `jsonb` field the canonical form.
-        ColumnType::Json => {
-            crate::json_text::validate(s).then(|| ast::Value::JsonText(s.to_owned()))?
-        },
+        // A `json` field holds the jsonb value it spells, shown as a `json` value, so the
+        // composite's canonical text is one for every spelling of the document (see `format`).
+        ColumnType::Json => crate::json_text::validate(s)
+            .then(|| ast::Value::JsonText(crate::json_text::value_text(s).into_owned()))?,
         ColumnType::Jsonb => ast::Value::Json(crate::json::canonicalize(s)?),
         ColumnType::Tsvector => ast::Value::Tsvector(crate::fts::parse_tsvector(s).ok()?),
         ColumnType::Tsquery => ast::Value::Tsquery(crate::fts::parse_tsquery(s).ok()?),

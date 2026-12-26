@@ -5091,7 +5091,10 @@ parsed and keeps reading back as it did then.
 indexes, unique and primary keys and foreign keys on a `JSON` column treat two spellings of one
 document as one value. The text each row keeps is not changed by that. A document `JSONB` cannot
 hold (a lone surrogate escape such as `"\ud800"`, or nesting deeper than `JSONB` reads) compares by
-its text, so a comparison never fails on it.
+its text, so a comparison never fails on it. A `JSON` field of a composite value does not keep its
+text: the composite is written in its canonical text form, with the field as the `JSONB` value it
+spells (`'(1,"{""b"":1, ""a"":2}")'::pair` reads back `(1,"{""a"": 2, ""b"": 1}")`), so that
+`DISTINCT`, `GROUP BY` and a unique index on a composite column see one value where `=` does.
 
 Because a `JSON` value is kept as text, everything that reads it as a `JSONB` value parses it each
 time: comparing `JSON` values (`=`, `DISTINCT`, `GROUP BY`, `ORDER BY`), `CAST(j AS jsonb)` and the

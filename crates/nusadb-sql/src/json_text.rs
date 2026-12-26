@@ -228,6 +228,19 @@ pub fn canonical(text: &str) -> Cow<'_, str> {
     crate::json::canonicalize(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
+/// The text that stands for the value `text` spells.
+///
+/// That is the display form of its canonical form (what a `jsonb` value shows), or `text` itself
+/// when `jsonb` cannot hold it. A composite value writes a `json` field this way, so its canonical
+/// text form, which DISTINCT, GROUP BY and index keys use, is the same for every spelling of one
+/// document.
+#[must_use]
+pub fn value_text(text: &str) -> Cow<'_, str> {
+    crate::json::canonicalize(text).map_or(Cow::Borrowed(text), |canonical| {
+        Cow::Owned(crate::json::display_form(&canonical))
+    })
+}
+
 /// The text of a stored `json` value (see the module docs).
 ///
 /// That is the text after [`TEXT_TAG`] as is, or the display form of an old canonical value, which
