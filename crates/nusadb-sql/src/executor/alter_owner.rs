@@ -27,13 +27,6 @@ struct Target {
     table: Option<nusadb_core::engine::TableSchema>,
 }
 
-/// Run `ALTER <kind> name OWNER TO role`.
-///
-/// # Errors
-/// `42P01`/`42704`/`42883`/`3F000` when the object is missing, `42809` when it is of another kind,
-/// `42704` for a missing role, `0A000` for a column's sequence, `42501` when the session may not
-/// give it away, `40001` while another transaction creates, drops or renames the new owner;
-/// propagates storage errors.
 /// Bind the body of the routine `target` names again, after its owner changed: its names resolve
 /// from now on as they do now (nothing for another kind of object).
 fn rebind_routine(target: &Target, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
@@ -48,6 +41,13 @@ fn rebind_routine(target: &Target, engine: &dyn StorageEngine, txn: TxnId) -> Re
     }
 }
 
+/// Run `ALTER <kind> name OWNER TO role`.
+///
+/// # Errors
+/// `42P01`/`42704`/`42883`/`3F000` when the object is missing, `42809` when it is of another kind,
+/// `42704` for a missing role, `0A000` for a column's sequence, `42501` when the session may not
+/// give it away, `40001` while another transaction creates, drops or renames the new owner;
+/// propagates storage errors.
 pub(super) fn run_alter_owner(
     plan: &AlterOwnerPlan,
     engine: &dyn StorageEngine,

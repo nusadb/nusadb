@@ -7342,8 +7342,8 @@ fn analyze_routine_statement(
     }
 }
 
-/// The table the unqualified `name` means in a statement of the routine body running on this thread,
-/// as [`analyze_routine_statement`] resolves it; for a statement that is no routine's, the
+/// The table the unqualified `name` means in a statement of the routine body running on this
+/// thread, as [`analyze_routine_statement`] resolves it; for a statement that is no routine's, the
 /// session's temporary table of the name, else the first schema of the session's search path
 /// holding one.
 ///

@@ -513,8 +513,8 @@ pub(super) fn run_drop_trigger(
 }
 
 /// Look up the trigger catalog, creating it (lazily) if it does not exist yet. Its nine declared
-/// columns leave out the record each row carries after them (see [`TRIGGER_CATALOG_SCHEMA`]). A legacy
-/// seven-column catalog (created before the `enabled` column existed) is upgraded in place:
+/// columns leave out the record each row carries after them (see [`TRIGGER_CATALOG_SCHEMA`]). A
+/// legacy seven-column catalog (created before the `enabled` column existed) is upgraded in place:
 /// every row is rewritten at the eight-column width (enabled) and the declared schema gains the
 /// `enabled` column, so a plain `SELECT * FROM nusadb_triggers` decodes cleanly afterwards.
 fn ensure_trigger_catalog(

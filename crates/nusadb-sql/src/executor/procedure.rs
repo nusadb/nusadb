@@ -20,10 +20,10 @@ use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutinePa
 
 /// Engine-scoped system catalog of procedure definitions:
 /// `(name, in_param_count, out_params, param_names, body, schema, params)` text columns, each row
-/// followed by `names` (see [`PROCEDURE_CATALOG_SCHEMA`]). `names` keeps the schemas of the search path in force when the procedure was made, which its
-/// body's names are looked up in wherever it is called ([`crate::analyzer::RoutineNames`]); a row
-/// without it (an earlier release wrote it) is read as if made under the default path, with the
-/// procedure's owner as `$user`.
+/// followed by `names` (see [`PROCEDURE_CATALOG_SCHEMA`]). `names` keeps the schemas of the search
+/// path in force when the procedure was made, which its body's names are looked up in wherever it
+/// is called ([`crate::analyzer::RoutineNames`]); a row without it (an earlier release wrote it)
+/// is read as if made under the default path, with the procedure's owner as `$user`.
 /// `out_params` and `param_names` are comma-separated lists of the output (`OUT`, `INOUT`) and input
 /// (`IN`, `INOUT`) parameter names; `params` lists every parameter in order with its mode and type
 /// (see [`encode_params`]). Rows written before `schema` and `params` existed have five columns (a

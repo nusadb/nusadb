@@ -9,11 +9,11 @@
 //! interpreter, which yields the value of its `RETURN expr` coerced to the stored `return_type`.
 //!
 //! The catalog schema grew over time — `param_names` (named-parameter calls), then `language`
-//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, then `attributes`, then
-//! `names`, so the current row has ten text columns. [`decode_function_row`] decodes the current
-//! shape and every older shape (nine without `names`, eight without `attributes`, six without
-//! `schema` and `param_types`, five
-//! without `return_type`, four without `language`, three without `param_names`), each older column
+//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, then `attributes`,
+//! then `names`, so the current row has ten text columns. [`decode_function_row`] decodes the
+//! current shape and every older shape (nine without `names`, eight without `attributes`, six
+//! without `schema` and `param_types`, five without `return_type`, four without `language`, three
+//! without `param_names`), each older column
 //! defaulting sensibly (no attributes → `VOLATILE`, not strict; no schema → `public`, no types →
 //! untyped parameters, no names → positional-only, no language → `SQL`, no return type → `TEXT`), so
 //! the change needs no migration. A release that predates a column reads the leading columns it
