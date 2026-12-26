@@ -1243,16 +1243,9 @@ pub(super) fn load_table_triggers(
     Ok(set)
 }
 
-/// The record a trigger kept without one resolves its action through.
-type DefaultNames = (
-    (String, String),
-    std::sync::Arc<crate::analyzer::RoutineNames>,
-);
-
-/// Give each trigger of `set` kept without a record the default path read for its table's owner
-/// ([`default_action_names`]), and shut off in the record of each other one the schemas that are
-/// not the ones it was made over ([`super::function::trusted_names`]): read here, once per statement,
-/// not at every row the trigger fires for.
+/// Give each trigger of `set` its record with the schemas it may not read shut off
+/// ([`trusted_action_names`]): read here, once per statement, not at every row the trigger fires
+/// for.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -1261,6 +1254,8 @@ fn fill_default_action_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
+    // The default path read for each table's owner, for the triggers kept without a record.
+    let mut defaults: Vec<((String, String), crate::analyzer::RoutineNames)> = Vec::new();
     for trig in set
         .before_row
         .iter_mut()
@@ -1268,36 +1263,41 @@ fn fill_default_action_names(
         .chain(&mut set.before_stmt)
         .chain(&mut set.after_stmt)
         .chain(&mut set.instead_row)
+        .filter(|t| execute_function_target(&t.action).is_none())
     {
-        if let Some(names) = &trig.action_record {
-            let owner = (
-                ast::ObjectKind::Table,
-                format!("{}.{}", trig.on.0, trig.on.1),
-            );
-            let trusted = super::function::trusted_names(engine, txn, (**names).clone(), owner)?;
-            trig.action_record = Some(std::sync::Arc::new(trusted));
-        }
-    }
-    let mut defaults: Vec<DefaultNames> = Vec::new();
-    for trig in set
-        .before_row
-        .iter_mut()
-        .chain(&mut set.after_row)
-        .chain(&mut set.before_stmt)
-        .chain(&mut set.after_stmt)
-        .chain(&mut set.instead_row)
-        .filter(|t| t.action_record.is_none() && execute_function_target(&t.action).is_none())
-    {
-        let names = if let Some((_, names)) = defaults.iter().find(|(on, _)| *on == trig.on) {
-            std::sync::Arc::clone(names)
+        let names = if let Some(names) = &trig.action_record {
+            (**names).clone()
+        } else if let Some((_, names)) = defaults.iter().find(|(on, _)| *on == trig.on) {
+            names.clone()
         } else {
-            let names = std::sync::Arc::new(default_action_names(engine, txn, &trig.on)?);
-            defaults.push((trig.on.clone(), std::sync::Arc::clone(&names)));
+            let names = default_action_names(engine, txn, &trig.on)?;
+            defaults.push((trig.on.clone(), names.clone()));
             names
         };
-        trig.action_record = Some(names);
+        let trusted = trusted_action_names(engine, txn, trig, names)?;
+        trig.action_record = Some(std::sync::Arc::new(trusted));
     }
     Ok(())
+}
+
+/// `names`, the record of the trigger `trig` (or, for one kept without a record, the default path
+/// read for its table's owner), with every schema shut off that is not the one it was made over or,
+/// for a schema it noted no owner for, that neither the table's owner nor a superuser owns
+/// ([`super::function::trusted_names`]).
+///
+/// # Errors
+/// Propagates storage errors.
+fn trusted_action_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    trig: &StoredTrigger,
+    names: crate::analyzer::RoutineNames,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let owner = (
+        ast::ObjectKind::Table,
+        format!("{}.{}", trig.on.0, trig.on.1),
+    );
+    super::function::trusted_names(engine, txn, names, owner, &trig.action)
 }
 
 /// The partitioned tables above `schema.table`, nearest first, as `(schema, name)`; empty for a
@@ -1594,9 +1594,11 @@ fn fire_one(
     // The action resolves its names by the trigger's record, whoever writes the table: never
     // through the writer's search path or temporary schema, nor the body of a routine whose
     // statement fired it.
-    let names = match &trig.action_record {
-        Some(names) => std::sync::Arc::clone(names),
-        None => std::sync::Arc::new(default_action_names(engine, txn, &trig.on)?),
+    let names = if let Some(names) = &trig.action_record {
+        std::sync::Arc::clone(names)
+    } else {
+        let names = default_action_names(engine, txn, &trig.on)?;
+        std::sync::Arc::new(trusted_action_names(engine, txn, trig, names)?)
     };
     let body = super::function::RunningBody {
         names,

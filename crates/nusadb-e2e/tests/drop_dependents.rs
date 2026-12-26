@@ -7,8 +7,9 @@
 //! routine or a trigger action that keeps a schema by name passes over a schema of that name that
 //! another role made since: it does not read what that role put there.
 //!
-//! The fixture `dangling_policies.wal` is the log of a data directory an earlier build wrote, which
-//! let a table or schema be dropped under a policy of another table:
+//! The fixture `dropped_schema_readers.wal` is the log of a data directory the release before this
+//! one wrote, which let a table or schema be dropped under a policy of another table (it is
+//! described in full in `schema_trust.rs`). Of it, this file reads:
 //!
 //! - the roles `bob` and `alice` (`CREATEDB`);
 //! - `secrets (id, body)` holding two rows under the policy `gate`, `FOR SELECT USING ((SELECT
@@ -417,7 +418,7 @@ async fn a_named_sequence_type_or_function_is_held_by_its_readers() {
 fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
     let wal = dir.join("btree.wal");
     std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dangling_policies.wal"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dropped_schema_readers.wal"),
         &wal,
     )
     .expect("copy the fixture");

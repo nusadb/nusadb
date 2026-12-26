@@ -470,7 +470,8 @@ pub(super) struct DecodedProc {
 
 impl DecodedProc {
     /// What the body's names resolve through: the record the procedure keeps, or the default path
-    /// read for its owner.
+    /// read for its owner, with the schemas it may not trust shut off
+    /// ([`super::function::trusted_names`]).
     ///
     /// # Errors
     /// Propagates storage errors.
@@ -479,28 +480,21 @@ impl DecodedProc {
         engine: &dyn StorageEngine,
         txn: TxnId,
     ) -> Result<crate::analyzer::RoutineNames, Error> {
-        self.record.as_ref().map_or_else(
-            || {
-                super::function::default_routine_names(
-                    engine,
-                    txn,
-                    ast::ObjectKind::Procedure,
-                    &self.schema,
-                    &self.name,
-                )
-            },
-            |names| {
-                super::function::trusted_names(
-                    engine,
-                    txn,
-                    names.clone(),
-                    (
-                        ast::ObjectKind::Procedure,
-                        super::function::routine_key(&self.schema, &self.name),
-                    ),
-                )
-            },
-        )
+        let names = match &self.record {
+            Some(names) => names.clone(),
+            None => super::function::default_routine_names(
+                engine,
+                txn,
+                ast::ObjectKind::Procedure,
+                &self.schema,
+                &self.name,
+            )?,
+        };
+        let owner = (
+            ast::ObjectKind::Procedure,
+            super::function::routine_key(&self.schema, &self.name),
+        );
+        super::function::trusted_names(engine, txn, names, owner, &self.body)
     }
 
     /// The record the procedure keeps of what its body's names resolve through, if it keeps one.

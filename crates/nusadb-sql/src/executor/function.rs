@@ -828,31 +828,41 @@ fn qualifiers(text: &str) -> Vec<String> {
 }
 
 /// `names`, the record of a routine or trigger whose owner is `owner` (the owner of the trigger's
-/// table, for a trigger), with every schema it names that is not the one it was made over shut off
-/// ([`crate::analyzer::RoutineNames::distrust`]): a schema now owned by a role that is neither
-/// `owner`, a superuser nor the role the record noted as its owner when it was made. Such a schema
-/// was dropped and made again under the name by another role (or given away to one), so what is
-/// in it never answers the body; a call that needs it fails instead. A record that noted no owners
-/// (kept before owners were) trusts a schema of `owner` or a superuser only.
+/// table, for a trigger) and whose body or action is `text`, with every schema it names that is
+/// not the one it was made over shut off ([`crate::analyzer::RoutineNames::distrust`]): a schema
+/// now owned by a role that is neither `owner`, a superuser nor the role the record noted as its
+/// owner when it was made. Such a schema was dropped and made again under the name by another role
+/// (or given away to one), so what is in it never answers the body; a call that needs it fails
+/// instead. The schemas judged are those of the record and every name `text` spells as a schema
+/// qualifier ([`qualifiers`]). A schema the record noted no owner for (one that did not exist when
+/// the routine was made, or any schema of a record kept before owners were, or of a routine kept
+/// without a record) is trusted only when `owner` or a superuser owns it.
 ///
 /// # Errors
-/// Propagates storage errors.
+/// Propagates storage errors: a schema whose owner cannot be read is never trusted.
 pub(super) fn trusted_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
     names: crate::analyzer::RoutineNames,
     owner: (ast::ObjectKind, String),
+    text: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
-    let schemas: Vec<String> = names
-        .schemas()
-        .into_iter()
-        .filter(|schema| {
-            schema != nusadb_core::PUBLIC_SCHEMA
-                && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
-                && crate::analyzer::distrusted_schema(schema).is_none()
-                && engine.lookup_schema(schema).ok().flatten().is_some()
-        })
-        .collect();
+    let mut named = names.schemas();
+    for schema in qualifiers(text) {
+        if !named.contains(&schema) {
+            named.push(schema);
+        }
+    }
+    let mut schemas = Vec::with_capacity(named.len());
+    for schema in named {
+        if schema != nusadb_core::PUBLIC_SCHEMA
+            && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+            && crate::analyzer::distrusted_schema(&schema).is_none()
+            && engine.lookup_schema(&schema)?.is_some()
+        {
+            schemas.push(schema);
+        }
+    }
     if schemas.is_empty() {
         return Ok(names);
     }
@@ -1224,18 +1234,11 @@ fn input_types(count: usize, recorded: &[Option<ColumnType>]) -> Vec<Option<Colu
 
 impl DecodedFunction {
     /// The definition, with what its body's names resolve through: the record it keeps, or the
-    /// default path read for its owner.
+    /// default path read for its owner, with the schemas it may not trust shut off
+    /// ([`trusted_names`]).
     fn into_def(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<FunctionDef, Error> {
         let names = match self.record {
-            Some(names) => trusted_names(
-                engine,
-                txn,
-                names,
-                (
-                    ast::ObjectKind::Function,
-                    routine_key(&self.schema, &self.name),
-                ),
-            )?,
+            Some(names) => names,
             None => default_routine_names(
                 engine,
                 txn,
@@ -1244,6 +1247,11 @@ impl DecodedFunction {
                 &self.name,
             )?,
         };
+        let owner = (
+            ast::ObjectKind::Function,
+            routine_key(&self.schema, &self.name),
+        );
+        let names = trusted_names(engine, txn, names, owner, &self.body)?;
         Ok(FunctionDef {
             param_types: input_types(self.param_count, &self.param_types),
             schema: self.schema,

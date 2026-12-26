@@ -2998,8 +2998,12 @@ name bound to it is not found there, and a qualified name of it finds nothing, s
 reads or writes what that role put there. A call that needs it fails with `42P01`, naming the
 schema. `CREATE OR REPLACE`, or `ALTER FUNCTION ... OWNER TO` / `ALTER PROCEDURE ... OWNER TO`,
 notes the owners as they are then, which is the way to keep a routine working after a schema it
-reads changes hands. A routine or trigger an earlier release made, or one made before owners were
-kept, trusts a schema of its owner or of a superuser only.
+reads changes hands. A schema a routine or trigger did not note an owner for counts only while its
+owner (the table's owner, for a trigger) or a superuser owns it: one that did not exist when the
+routine was made and was made since by another role, and every schema named by a routine or trigger
+an earlier release made, or one made before owners were kept. Such a routine that reads a schema of
+another ordinary role fails with `42P01` after an upgrade until it is replaced with
+`CREATE OR REPLACE` (a trigger: `CREATE OR REPLACE TRIGGER`), which notes the owners as they are.
 
 A `DO` block is the session's own text and runs with the session's rights, so it resolves its
 names through the session's `search_path` and its temporary tables first, as a statement does,

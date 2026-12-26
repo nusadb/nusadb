@@ -482,10 +482,15 @@ pub(super) fn explain_dropped(
         return error;
     }
     if let Some(shut) = distrusted_named(&error, names) {
+        let owner = if label.starts_with("trigger ") {
+            "the owner of its table"
+        } else {
+            "the owner of the routine"
+        };
         return Error::Coded {
             message: format!(
-                "schema {shut} is not the one {label} was created over: another role owns it now; \
-                 replace the routine, or give it to its owner again, to use the schema as it is now"
+                "schema {shut} is not one {label} was created over: another role owns it now; \
+                 replace {label}, or give the schema to {owner} or to a superuser, to use it"
             ),
             sqlstate: "42P01",
         };

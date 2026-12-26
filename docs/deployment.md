@@ -1967,9 +1967,10 @@ time this release opens the database, named in the log at `WARN`, and from then 
 lets no row through. That is recorded in a new catalog, `nusadb_dangling_policies`, which the release
 before this one does not read: opened with that release again, such a policy reads whatever has been
 made under the name since, as it did there. Before going back, drop or redefine the policies the log
-named. A routine or trigger an earlier release made that names a schema dropped before the upgrade
-is not found that way; if a role other than its owner, or a superuser, could make that schema again,
-re-create the routine or trigger.
+named. A routine or trigger an earlier
+release made that names a schema dropped before the upgrade is covered by the owner check above: a
+schema made again under the name by a role other than its owner (the table's owner, for a trigger)
+or a superuser does not answer it, and its calls fail with `42P01` instead.
 
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
