@@ -1965,7 +1965,11 @@ A policy an earlier release left reading a table or schema that no longer exists
 server opens the database, and is logged once at `WARN`. From then on each of its expressions reads
 as `false`, so it grants no row and lets no row through, even after an object of the name is made
 again, by any role. `ALTER POLICY` with a new `USING` or `WITH CHECK`, or `DROP POLICY` and
-`CREATE POLICY`, lets it go; a change of its roles or its name keeps it as it is.
+`CREATE POLICY`, lets it go; a change of its roles or its name keeps it as it is. The policies found
+so are listed in the internal catalog table `nusadb_dangling_policies`, which only a superuser can
+read; it is not changed by hand. If the database cannot be searched for such policies as it opens,
+it is not opened, and the next open tries again. A standby takes the primary's list through the log,
+so upgrade the primary for it to be made.
 
 `CREATE DATABASE` needs the `CREATEDB` attribute, or a superuser, and the role that runs it owns the
 new database; `nusadb_databases` lists each database with its `owner`. `DROP DATABASE` and

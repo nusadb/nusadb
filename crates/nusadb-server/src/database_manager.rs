@@ -511,7 +511,7 @@ impl DatabaseManager {
             settle_incremental_views(&engine, name);
             settle_materialized_views(&engine, name);
             sync_routine_dependencies(&engine, name);
-            freeze_dangling_policies(&engine, name);
+            freeze_dangling_policies(&engine, name)?;
         }
         // Before any session reaches it: the owner and grant keys an earlier release could give to
         // two objects. A database whose keys cannot be read is not opened, so no session decides
@@ -2407,25 +2407,29 @@ fn sync_routine_dependencies(engine: &BtreeEngine, db: &str) {
 
 /// Keep every row-level security policy that reads a dropped object reading as `false` (see
 /// [`freeze_dangling_policies`](nusadb_sql::freeze_dangling_policies)), before any session can make
-/// an object under the name it reads. Each policy frozen now is logged as a warning; a failure is
-/// logged as an error and the database still opens, and the next open tries again.
-fn freeze_dangling_policies(engine: &BtreeEngine, db: &str) {
-    match nusadb_sql::freeze_dangling_policies(engine) {
-        Ok(frozen) => {
-            for policy in &frozen {
-                tracing::warn!(
-                    db,
-                    "{policy} reads a table or schema that no longer exists; it grants no row \
-                     and lets no row through until it is given new expressions or dropped"
-                );
-            }
-        },
-        Err(e) => tracing::error!(
+/// an object under the name it reads. Each policy frozen now is logged as a warning. A failure
+/// fails the open, as a policy left reading a dropped object would grant rows from whatever is made
+/// under its name; the next open tries again. A standby takes the primary's frozen policies through
+/// the log.
+fn freeze_dangling_policies(engine: &BtreeEngine, db: &str) -> io::Result<()> {
+    let frozen = nusadb_sql::freeze_dangling_policies(engine).map_err(|e| {
+        tracing::error!(
             db,
             error = %e,
-            "could not look for policies that read dropped objects; the next open tries again"
-        ),
+            "could not look for policies that read dropped objects"
+        );
+        io::Error::other(format!(
+            "could not look for the policies of the database {db} that read dropped objects: {e}"
+        ))
+    })?;
+    for policy in &frozen {
+        tracing::warn!(
+            db,
+            "{policy} reads a table or schema that no longer exists; it grants no row and lets no \
+             row through until it is given new expressions or dropped"
+        );
     }
+    Ok(())
 }
 
 /// Clear what the temporary schemas of sessions that ended with the previous process left in the
