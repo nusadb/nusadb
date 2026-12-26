@@ -911,8 +911,8 @@ pub struct FunctionDef {
     pub attributes: crate::ast::FunctionAttributes,
     /// What the body's names resolve through, wherever the function is called from: the record
     /// kept when it was made, or for a function an earlier release made, the default path with
-    /// its owner as `$user`.
-    pub names: RoutineNames,
+    /// its owner as `$user`. Shared, as every call of the function reads it.
+    pub names: std::sync::Arc<RoutineNames>,
 }
 
 /// A stored procedure as the [`Catalog`] reports it for a `CALL`.
@@ -3517,7 +3517,7 @@ pub(crate) fn sql_function_body_bindings(
 /// [`view_path::in_routine_body_of`]).
 pub(crate) fn in_routine_body_of<R>(
     inner: &dyn Catalog,
-    names: &RoutineNames,
+    names: &std::sync::Arc<RoutineNames>,
     temporary_last: bool,
     work: impl FnOnce(&dyn Catalog) -> R,
 ) -> R {

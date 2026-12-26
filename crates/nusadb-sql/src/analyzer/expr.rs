@@ -1225,10 +1225,10 @@ pub(super) fn sql_function_body_bindings(
         })
         .collect();
     crate::params::substitute_param_exprs(&mut expr, &args, param_names);
-    let names = crate::analyzer::RoutineNames {
+    let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: path.to_vec(),
-    };
+    });
     let ((), bindings) = super::recording_bindings(|| {
         super::view_path::in_routine_body_of(catalog, &names, false, |body| {
             let mut aggregates = Vec::new();
@@ -1328,7 +1328,7 @@ fn per_row_call(
                 return_type: func.return_type,
                 strict: func.attributes.strict,
                 sql_body,
-                names: func.names.clone(),
+                names: std::sync::Arc::clone(&func.names),
             }),
         },
         ty: super::expr_type(func.return_type),

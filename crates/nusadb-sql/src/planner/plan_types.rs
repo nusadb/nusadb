@@ -3182,7 +3182,7 @@ pub struct NusaCallDef {
     /// function whose call is not inlined, so that each argument is evaluated once.
     pub sql_body: bool,
     /// What the body's names resolve through (see [`crate::analyzer::RoutineNames`]).
-    pub names: crate::analyzer::RoutineNames,
+    pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
 }
 
 /// The shape of a [`TypedExpr`].

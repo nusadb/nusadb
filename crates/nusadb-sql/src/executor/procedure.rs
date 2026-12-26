@@ -236,8 +236,11 @@ pub(super) fn run_call(
     let outputs: Vec<&StoredParam> = proc.params.iter().filter(|p| p.mode.is_output()).collect();
     // The body's names resolve by the procedure's record, wherever it is called from, and then in
     // the session's temporary schema, for a temporary table the body makes.
-    let names = proc.names(engine, txn)?;
-    let values = super::function::running_body(Some((names, true)), || {
+    let body = super::function::RunningBody {
+        names: std::sync::Arc::new(proc.names(engine, txn)?),
+        temporary_last: true,
+    };
+    let values = super::function::running_body(Some(body), || {
         call_body(&proc, &inputs, &input_names, &outputs, engine, txn)
     })?;
     let mut columns = Vec::with_capacity(outputs.len());

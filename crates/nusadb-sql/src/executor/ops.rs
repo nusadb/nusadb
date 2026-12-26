@@ -1353,9 +1353,9 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     // A statement of a running routine body looks in the path the routine keeps (and a procedure's
     // in the session's temporary schema after it), never in the session's path.
     let path = match super::function::running() {
-        Some((names, temporary_last)) => {
-            let mut path = names.path;
-            if temporary_last {
+        Some(running) => {
+            let mut path = running.names.path.clone();
+            if running.temporary_last {
                 path.extend(own);
             }
             path

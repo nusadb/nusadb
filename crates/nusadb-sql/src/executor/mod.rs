@@ -7333,11 +7333,12 @@ fn analyze_routine_statement(
 ) -> Result<crate::planner::LogicalPlan, Error> {
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     match function::running() {
-        Some((names, temporary_last)) => {
-            crate::analyzer::in_routine_body_of(&catalog, &names, temporary_last, |body| {
-                crate::analyze(stmt, body)
-            })
-        },
+        Some(running) => crate::analyzer::in_routine_body_of(
+            &catalog,
+            &running.names,
+            running.temporary_last,
+            |body| crate::analyze(stmt, body),
+        ),
         None => crate::analyze(stmt, &catalog),
     }
 }
@@ -7356,11 +7357,12 @@ fn routine_unqualified_table(
 ) -> Result<Option<TableSchema>, Error> {
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     match function::running() {
-        Some((names, temporary_last)) => {
-            crate::analyzer::in_routine_body_of(&catalog, &names, temporary_last, |body| {
-                body.lookup_table(name)
-            })
-        },
+        Some(running) => crate::analyzer::in_routine_body_of(
+            &catalog,
+            &running.names,
+            running.temporary_last,
+            |body| body.lookup_table(name),
+        ),
         None => crate::analyzer::unqualified_table(name, &catalog),
     }
 }

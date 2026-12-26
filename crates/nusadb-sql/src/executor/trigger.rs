@@ -114,7 +114,7 @@ struct StoredTrigger {
     when_names: Option<crate::analyzer::NameBindings>,
     /// What the names of the action statement resolve through, as kept with the trigger; `None`
     /// for a trigger kept without it (see [`default_action_names`]).
-    action_record: Option<crate::analyzer::RoutineNames>,
+    action_record: Option<std::sync::Arc<crate::analyzer::RoutineNames>>,
 }
 
 // === DDL: CREATE / DROP TRIGGER ===========================================
@@ -269,7 +269,8 @@ fn action_names(
         if substitute_row_refs(&mut stmt, &refs).is_ok() {
             let catalog = ExecCatalog::for_routine_body(engine, txn);
             let ((), bindings) = crate::analyzer::recording_bindings(|| {
-                crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
+                let path = std::sync::Arc::new(names.clone());
+                crate::analyzer::in_routine_body_of(&catalog, &path, false, |body| {
                     let _ = crate::analyze(stmt, body);
                 });
             });
@@ -1426,7 +1427,7 @@ fn decode_trigger(
         enabled: text(7)? != "f",
         on: (schema.to_owned(), table.to_owned()),
         when_names: None,
-        action_record: crate::analyzer::RoutineNames::decode(&text(9)?),
+        action_record: crate::analyzer::RoutineNames::decode(&text(9)?).map(std::sync::Arc::new),
     }))
 }
 
@@ -1481,10 +1482,14 @@ fn fire_one(
     // through the writer's search path or temporary schema, nor the body of a routine whose
     // statement fired it.
     let names = match &trig.action_record {
-        Some(names) => names.clone(),
-        None => default_action_names(engine, txn, &trig.on)?,
+        Some(names) => std::sync::Arc::clone(names),
+        None => std::sync::Arc::new(default_action_names(engine, txn, &trig.on)?),
     };
-    super::function::running_body(Some((names, false)), || {
+    let body = super::function::RunningBody {
+        names,
+        temporary_last: false,
+    };
+    super::function::running_body(Some(body), || {
         let logical = super::analyze_routine_statement(stmt, engine, txn)?;
         super::dispatch_routine_statement(crate::plan(logical), engine, txn)
     })?;
@@ -1550,7 +1555,11 @@ fn fire_trigger_function(
         }
     }
     // The body's names resolve by the function's record, whoever writes the table.
-    let (env, returned) = super::function::running_body(Some((def.names, false)), || {
+    let body = super::function::RunningBody {
+        names: def.names,
+        temporary_last: false,
+    };
+    let (env, returned) = super::function::running_body(Some(body), || {
         super::script::run_trigger_block(&block, env, engine, txn)
     })?;
     let Some(new) = refs.new else {
@@ -2165,7 +2174,7 @@ mod tests {
         let trig = decode_trigger(&row, "app", "orders")
             .expect("decode")
             .expect("for orders");
-        assert_eq!(trig.action_record, Some(names));
+        assert_eq!(trig.action_record.as_deref(), Some(&names));
         assert_eq!(
             row::decode(&bytes, &TRIGGER_CATALOG_SCHEMA_V9)
                 .map(|r| r.len())

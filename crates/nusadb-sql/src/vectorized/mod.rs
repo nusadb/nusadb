@@ -597,7 +597,7 @@ mod tests {
                     return_type: ColumnType::BigInt,
                     strict: false,
                     sql_body: false,
-                    names: crate::analyzer::RoutineNames::default(),
+                    names: std::sync::Arc::default(),
                 }),
             },
             ty: ColumnType::BigInt,

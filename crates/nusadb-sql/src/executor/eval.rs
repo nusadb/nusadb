@@ -442,7 +442,11 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
                 return Ok(ast::Value::Null);
             }
             // The body's statements resolve their names by the function's record.
-            super::function::running_body(Some((def.names.clone(), false)), || {
+            let body = super::function::RunningBody {
+                names: std::sync::Arc::clone(&def.names),
+                temporary_last: false,
+            };
+            super::function::running_body(Some(body), || {
                 if def.sql_body {
                     let types: Vec<ColumnType> = args.iter().map(|arg| arg.ty).collect();
                     return invoke_sql_function(def, &values, &types);

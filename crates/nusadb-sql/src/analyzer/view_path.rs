@@ -29,6 +29,8 @@
 //! temporary table it makes itself. A routine an earlier release made has no record and resolves
 //! as if made under the default path, `"$user", public`, with its owner as `$user`.
 
+use std::sync::Arc;
+
 use nusadb_core::TableSchema;
 
 use super::{Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint};
@@ -263,24 +265,38 @@ impl RoutineNames {
 /// body).
 pub(super) fn in_routine_body_of<R>(
     inner: &dyn Catalog,
-    names: &RoutineNames,
+    names: &Arc<RoutineNames>,
     temporary_last: bool,
     work: impl FnOnce(&dyn Catalog) -> R,
 ) -> R {
     let mark = super::new_body_mark();
-    let bound = Bound::routine_body(inner, names.clone(), mark, temporary_last);
+    let bound = Bound::routine_body(inner, Arc::clone(names), mark, temporary_last);
     super::reading_routine_body(Some(mark), || work(&bound))
 }
 
-/// What a [`Bound`] made for a routine body resolves through, beyond the bindings.
+/// What a [`Bound`] made for a routine body resolves through.
 struct Body {
     /// The mark of the body (see [`super::routine_body`]): the catalog answers for the body's own
     /// names only while it is the one analyzed.
     mark: u64,
-    /// The schemas a name the bindings do not hold is looked up in.
-    path: Vec<String>,
+    /// The record: the bindings and the schemas a name the bindings do not hold is looked up in.
+    names: Arc<RoutineNames>,
     /// Whether the session's temporary schema is looked in after the path.
     temporary_last: bool,
+}
+
+impl Body {
+    /// The schemas a name the bindings do not hold is looked up in: the kept path, or the default
+    /// schema for a record that keeps none.
+    fn path(&self) -> &[String] {
+        static DEFAULT: std::sync::LazyLock<Vec<String>> =
+            std::sync::LazyLock::new(|| vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]);
+        if self.names.path.is_empty() {
+            &DEFAULT
+        } else {
+            &self.names.path
+        }
+    }
 }
 
 /// The catalog a stored definition is analyzed under (see the module docs).
@@ -323,21 +339,17 @@ impl<'a> Bound<'a> {
     /// answers as `inner` does.
     fn routine_body(
         inner: &'a dyn Catalog,
-        names: RoutineNames,
+        names: Arc<RoutineNames>,
         mark: u64,
         temporary_last: bool,
     ) -> Self {
         Self {
             inner,
-            names: names.bindings,
+            names: NameBindings::default(),
             in_default_schema: false,
             body: Some(Body {
                 mark,
-                path: if names.path.is_empty() {
-                    vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]
-                } else {
-                    names.path
-                },
+                names,
                 temporary_last,
             }),
         }
@@ -366,7 +378,7 @@ impl<'a> Bound<'a> {
     /// nothing outside the record and the path answers it; while the body's names are being
     /// recorded, it means nothing, so no binding is recorded for it.
     fn body_relation(&self, body: &Body, name: &str) -> Option<String> {
-        if let Some(schema) = self.names.relation_schema(name) {
+        if let Some(schema) = body.names.bindings.relation_schema(name) {
             return Some(schema.to_owned());
         }
         let holds = |schema: &str| -> bool {
@@ -377,7 +389,7 @@ impl<'a> Bound<'a> {
             matches!(self.inner.lookup_view(&key), Ok(Some(_)))
                 && super::select::view_filed_here(self.inner, &key, schema).unwrap_or(true)
         };
-        if let Some(schema) = body.path.iter().find(|schema| holds(schema)) {
+        if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
             return Some(schema.clone());
         }
         if let Some(temp) = self.temporary_after(body)
@@ -388,16 +400,16 @@ impl<'a> Bound<'a> {
         if super::recording_bindings_now() {
             return None;
         }
-        body.path.first().cloned()
+        body.path().first().cloned()
     }
 
     /// [`Self::body_relation`] for the sequence a `nextval` / `currval` / `setval` literal names.
     fn body_sequence(&self, body: &Body, name: &str) -> Option<String> {
-        if let Some(schema) = self.names.sequence_schema(name) {
+        if let Some(schema) = body.names.bindings.sequence_schema(name) {
             return Some(schema.to_owned());
         }
         let holds = |schema: &str| !matches!(self.inner.sequence_in(schema, name), Ok(false));
-        if let Some(schema) = body.path.iter().find(|schema| holds(schema)) {
+        if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
             return Some(schema.clone());
         }
         if let Some(temp) = self.temporary_after(body)
@@ -408,13 +420,13 @@ impl<'a> Bound<'a> {
         if super::recording_bindings_now() {
             return None;
         }
-        body.path.first().cloned()
+        body.path().first().cloned()
     }
 
     /// The schemas of the kept path a routine body looks a function or a procedure up in: never
     /// a temporary one, which holds no routine.
     fn routine_schemas(body: &Body) -> impl Iterator<Item = &String> {
-        body.path
+        body.path()
             .iter()
             .filter(|schema| !schema.starts_with(crate::TEMP_SCHEMA_PREFIX))
     }
@@ -513,8 +525,8 @@ impl Catalog for Bound<'_> {
     // A routine body calls the function its record binds the name to; any other name is looked up
     // in its kept path ([`Catalog::lookup_function`]).
     fn bound_function(&self, name: &str) -> Option<String> {
-        if self.answering_body().is_some() {
-            return self.names.function_schema(name).map(str::to_owned);
+        if let Some(body) = self.answering_body() {
+            return body.names.bindings.function_schema(name).map(str::to_owned);
         }
         if self.body.is_some() {
             return self.inner.bound_function(name);
@@ -548,7 +560,7 @@ impl Catalog for Bound<'_> {
     // `in_default_schema`); for a routine body, through the path it keeps.
     fn search_path(&self) -> Vec<String> {
         if let Some(body) = self.answering_body() {
-            let mut path = body.path.clone();
+            let mut path = body.path().to_vec();
             path.extend(self.temporary_after(body));
             return path;
         }
@@ -557,7 +569,7 @@ impl Catalog for Bound<'_> {
     fn current_schema(&self) -> String {
         if let Some(body) = self.answering_body() {
             return body
-                .path
+                .path()
                 .first()
                 .cloned()
                 .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());

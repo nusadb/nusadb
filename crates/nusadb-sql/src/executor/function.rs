@@ -476,9 +476,14 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// What the statements of a running routine body resolve their names through, and whether the
-/// session's temporary schema is looked in after its path (a procedure's body).
-pub(super) type RunningBody = (crate::analyzer::RoutineNames, bool);
+/// A running routine body or trigger action, as its statements read it.
+#[derive(Debug, Clone)]
+pub(super) struct RunningBody {
+    /// What its statements resolve their names through.
+    pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
+    /// Whether the session's temporary schema is looked in after its path (a procedure's body).
+    pub temporary_last: bool,
+}
 
 /// Run `work` with [`running`] answering `body`: the routine or trigger action whose statements
 /// `work` runs, or `None` for text that resolves through the session, and put back the answer
@@ -508,8 +513,8 @@ pub(super) fn running() -> Option<RunningBody> {
 /// left unresolved (a catalog that does not resolve routines answered it). A statement of a
 /// running routine body reads the path the routine keeps instead.
 pub(super) fn session_routine_path() -> Vec<String> {
-    if let Some((names, _)) = running() {
-        return routine_search_path(names.path);
+    if let Some(body) = running() {
+        return routine_search_path(body.names.path.clone());
     }
     let role = super::session_ctx::current_user();
     routine_search_path(crate::search_path_schemas_for(
@@ -1006,7 +1011,7 @@ impl DecodedFunction {
             return_type: self.return_type,
             body: self.body,
             attributes: self.attributes,
-            names,
+            names: std::sync::Arc::new(names),
         })
     }
 }
