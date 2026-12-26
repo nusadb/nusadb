@@ -222,16 +222,16 @@ SELECT 'dumped'::regclass
 statement error unsupported SQL construct
 CREATE TABLE reg_col (r REGCLASS)
 
-# --- The default is shown as written ---
+# --- The default is shown with its sequence bound: schema-qualified when it was declared ---
 query TT
 SELECT table_name, column_default FROM information_schema.columns
 WHERE table_name IN ('t', 'invoices', 'quoted', 'dump_t') AND ordinal_position = 1
 ORDER BY table_name
 ----
-dump_t nextval('dumped'::REGCLASS)
-invoices 'INV-' || nextval('inv')
-quoted nextval('"MixedCase"')
-t nextval('s')
+dump_t nextval('public.dumped'::REGCLASS)
+invoices 'INV-' || nextval('public.inv')
+quoted nextval('public."MixedCase"')
+t nextval('public.s')
 
 # --- A sequence that does not exist is refused when the default is declared ---
 statement error sequence "nosuch" does not exist
@@ -242,6 +242,77 @@ CREATE TABLE missing (id BIGINT DEFAULT nextval('app.nosuch'::regclass))
 
 statement error sequence "nosuch" does not exist
 ALTER TABLE t ALTER COLUMN v SET DEFAULT nextval('nosuch')
+
+# --- The sequence is the one the declaring session finds, whatever a writer's search path ---
+statement ok
+SELECT setval('app.ids', 200)
+
+statement ok
+SET search_path = app, public
+
+statement ok
+CREATE TABLE public.bound_t (id BIGINT DEFAULT nextval('ids'), code TEXT DEFAULT 'B' || nextval('ids'))
+
+statement ok
+SET search_path = public
+
+query TT
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'bound_t'
+ORDER BY ordinal_position
+----
+id nextval('app.ids')
+code 'B' || nextval('app.ids')
+
+statement ok
+CREATE SEQUENCE ids START 900
+
+query IT
+INSERT INTO bound_t DEFAULT VALUES RETURNING id, code
+----
+201 B202
+
+statement ok
+DROP TABLE bound_t
+
+statement ok
+DROP SEQUENCE ids
+
+# CAST(... AS regclass) binds as the :: form does.
+statement ok
+CREATE TABLE cast_t (id BIGINT DEFAULT nextval(CAST('dumped' AS regclass)))
+
+query T
+SELECT column_default FROM information_schema.columns WHERE table_name = 'cast_t'
+----
+nextval(CAST('public.dumped' AS REGCLASS))
+
+statement ok
+DROP TABLE cast_t
+
+# A name the default computes cannot be bound.
+statement error must name its sequence as a string literal
+CREATE TABLE computed (id BIGINT DEFAULT nextval(lower('S')))
+
+# A temporary sequence serves only a temporary table.
+statement ok
+CREATE TEMP TABLE tmp_src (id SERIAL)
+
+statement error cannot use the temporary sequence "tmp_src_id_seq"
+CREATE TABLE perm_t (id BIGINT DEFAULT nextval('tmp_src_id_seq'))
+
+statement ok
+CREATE TEMP TABLE tmp_t (id BIGINT DEFAULT nextval('tmp_src_id_seq'))
+
+query I
+INSERT INTO tmp_t DEFAULT VALUES RETURNING id
+----
+1
+
+statement ok
+DROP TABLE tmp_t
+
+statement ok
+DROP TABLE tmp_src
 
 # --- ALTER COLUMN ... SET DEFAULT nextval(...) and DROP DEFAULT ---
 statement ok

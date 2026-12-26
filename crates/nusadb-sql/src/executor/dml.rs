@@ -753,17 +753,10 @@ fn apply_column_fills(
             continue;
         }
         let value = match fill {
-            Some(super::coldefault::ColumnFill::Expr(expr)) => {
-                super::coldefault::eval_default(expr, engine)?
-            },
-            Some(super::coldefault::ColumnFill::Serial {
-                id, name, limits, ..
-            }) => ast::Value::Int(super::seqcatalog::next_value_within(
-                engine, *id, name, limits,
-            )?),
             // No default/serial: the column stays NULL. A generated column is computed in pass 2
             // below, once the columns it references are populated.
             None | Some(super::coldefault::ColumnFill::Generated(_)) => continue,
+            Some(fill) => fill.value(engine)?,
         };
         set_at(full, index, value)?;
     }
@@ -8633,15 +8626,8 @@ fn apply_default_assignments(
 ) -> Result<(), Error> {
     for assignment in assignments.iter().filter(|a| a.default) {
         let value = match defaults.get(assignment.column).and_then(Option::as_ref) {
-            Some(super::coldefault::ColumnFill::Expr(expr)) => {
-                super::coldefault::eval_default(expr, engine)?
-            },
-            Some(super::coldefault::ColumnFill::Serial {
-                id, name, limits, ..
-            }) => ast::Value::Int(super::seqcatalog::next_value_within(
-                engine, *id, name, limits,
-            )?),
             Some(super::coldefault::ColumnFill::Generated(_)) => continue,
+            Some(fill) => fill.value(engine)?,
             None => ast::Value::Null,
         };
         set_at(row, assignment.column, value)?;

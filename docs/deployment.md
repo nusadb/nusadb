@@ -1078,15 +1078,22 @@ move such a view to its owner's privileges, run `ALTER VIEW v RESET (security_in
 `nextval('s'::regclass)`, now gives each row that takes it a value of its own (see
 [Column defaults that draw from a sequence](sql-reference.md#column-defaults-that-draw-from-a-sequence)).
 Before, such a table was created, but every row that left the column out was refused with `0A000`.
-A table an earlier release created with such a default takes rows after the upgrade with nothing to
-change: the default is stored as the same text and read the same way, so nothing on disk changes
-and the data format stays as it was. A role that leaves the column out needs `USAGE` or `UPDATE` on
-the sequence, as for a `SERIAL` column. Two statements that were accepted are now refused:
-declaring such a default when the sequence does not exist (`42704`), and `DROP SEQUENCE` on a
-sequence such a default draws from (`2BP01`; `DROP SEQUENCE ... CASCADE` drops the default
-instead, and is now accepted). `DROP SCHEMA ... CASCADE` now also drops a default of a table outside
-the schema that draws from one of the schema's sequences, instead of leaving a default no row can
-take.
+A default declared from this release on is bound to its sequence when it is declared and stored
+schema-qualified (`nextval('public.s')`), still as text, so the data format stays as it was;
+`information_schema.columns.column_default` shows that qualified form. A table an earlier release
+created with such a default takes rows after the upgrade with nothing to change. Its stored text
+keeps the name as written: a qualified name is that schema's sequence, an unqualified one is the
+sequence of that name in the table's own schema, else in `public`, and never one the writing
+session's `search_path` or temporary schema finds. If that is not the sequence you meant, declare
+the default again with `ALTER COLUMN ... SET DEFAULT`, which stores it bound. A role that leaves
+the column out needs `USAGE` or `UPDATE` on the sequence, as for a `SERIAL` column. Statements that
+were accepted and are now refused: declaring such a default when the sequence does not exist
+(`42704`), declaring one whose sequence name is computed rather than written as a string literal,
+or that names a temporary sequence from a table that is not temporary (`0A000`), and `DROP
+SEQUENCE` on a sequence such a default is bound to (`2BP01`; `DROP SEQUENCE ... CASCADE` drops the
+default instead, and is now accepted). `DROP SCHEMA ... CASCADE` now also drops a default of a
+table outside the schema that is bound to one of the schema's sequences, instead of leaving a
+default no row can take; a default bound to a sequence of another schema is left alone.
 
 **Embedding the engine crates.** Code that links the Rust crates directly (rather than talking to
 the server) should note two changes in the release that adds two-phase commit. The

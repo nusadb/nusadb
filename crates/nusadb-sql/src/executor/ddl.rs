@@ -364,14 +364,14 @@ pub(super) fn run_create_table(
             )?;
         }
     }
-    // A default naming a sequence that does not exist could never fill a row.
-    for (column, sql) in &plan.defaults {
+    // Each sequence a default names is bound now, by this session's rules, and stored qualified.
+    for (column, sql) in &mut plan.defaults {
         let ty = def
             .columns
             .iter()
             .find(|c| c.name == *column)
             .map_or(ColumnType::BigInt, |c| c.ty);
-        super::coldefault::check_default_sequences(sql, ty, engine, txn)?;
+        *sql = super::coldefault::bind_default_sequences(sql, ty, &def.schema, engine, txn)?;
     }
     // Persist column DEFAULTs / SERIAL sentinels in the SQL-layer catalog so INSERT can fill
     // an omitted column.
@@ -3155,7 +3155,6 @@ pub(super) fn schema_sequences(
 /// committed while it was dropping the first ones.
 const MEMBER_RELISTS: usize = 8;
 
-/// Drop `members` of `schema`, each the way its own `DROP ... CASCADE` would.
 /// Drop the sequence `sequence` of a schema `DROP SCHEMA ... CASCADE` removes, with the column
 /// defaults elsewhere that draw from it. A SERIAL or identity column's sequence went with its
 /// table already.
@@ -3181,6 +3180,7 @@ fn drop_member_sequence(
     Ok(())
 }
 
+/// Drop `members` of `schema`, each the way its own `DROP ... CASCADE` would.
 fn drop_members(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -3487,12 +3487,7 @@ pub(super) fn run_drop_sequence(
             // drop is refused, or with CASCADE takes those defaults with it. (A drop that follows
             // a dependency, with no schema, is a `DROP SCHEMA ... CASCADE`: the tables of the
             // schema are gone by now, and a default of a table elsewhere goes as with CASCADE.)
-            let schema = plan.schema.as_deref().unwrap_or_else(|| {
-                crate::analyzer::split_qualified(&plan.name)
-                    .0
-                    .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
-            });
-            drop_sequence_dependents(&plan.name, schema, plan.cascade, engine, txn)?;
+            drop_sequence_dependents(&plan.name, plan.cascade, engine, txn)?;
             engine.drop_sequence(txn, id)?;
             super::seqcatalog::remove(engine, txn, &plan.name)?;
             super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;
@@ -3510,11 +3505,11 @@ pub(super) fn run_drop_sequence(
     Ok(ExecutionResult::SequenceDropped)
 }
 
-/// The column defaults that draw from the sequence `key` of `schema`: refused (`2BP01`) unless
-/// `cascade`, which drops each of them, with a notice, and leaves the columns and their values.
+/// The column defaults that draw from the sequence `key`: refused (`2BP01`) unless `cascade`,
+/// which drops each of them, with a notice, and leaves the columns and their values. A default
+/// draws from the sequence its bound name finds, whoever drops it and whatever their search path.
 fn drop_sequence_dependents(
     key: &str,
-    schema: &str,
     cascade: bool,
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -3528,7 +3523,7 @@ fn drop_sequence_dependents(
         }
     }
     dependents.extend(super::coldefault::columns_naming_sequence(
-        key, schema, engine, txn,
+        key, engine, txn,
     )?);
     let Some((table, _)) = dependents.first() else {
         return Ok(());
@@ -4556,14 +4551,7 @@ fn apply_column_op(
             column,
             default_sql,
         } => {
-            let ty = table
-                .columns
-                .iter()
-                .find(|c| c.name == *column)
-                .map_or(ColumnType::BigInt, |c| c.ty);
-            super::coldefault::check_default_sequences(default_sql, ty, engine, txn)?;
-            let key = super::coldefault::catalog_key(&table.schema, &table.name);
-            super::coldefault::set_default(&key, column, default_sql, engine, txn)?;
+            super::coldefault::set_bound_default(table, column, default_sql, engine, txn)?;
             return Ok(());
         },
         // Dropping the default of a SERIAL or identity column drops the sequence it drew from:
@@ -5298,19 +5286,19 @@ pub(super) fn rewrite_add_column(
         rows_seen = Some(seen);
         Ok(seen)
     };
-    let backfill = match &column.default_sql {
+    // Each sequence the default names is bound now and stored qualified.
+    let bound_default = super::coldefault::bind_added_default(table, column, engine, txn)?;
+    let backfill = match &bound_default {
         Some(sql) => {
-            super::coldefault::check_default_sequences(sql, column.ty, engine, txn)?;
             let typed = crate::analyzer::analyze_default_expr(
                 sql,
                 column.ty,
                 &super::coldefault::StoredExprCatalog { engine, txn },
             )?;
-            if super::ops::contains_sequence_call(&typed) {
+            if super::ops::contains_sequence_function(&typed) {
                 return backfill_drawing_default(
                     table,
                     column,
-                    &typed,
                     sql,
                     &new_types,
                     array_element,
@@ -5351,7 +5339,7 @@ pub(super) fn rewrite_add_column(
     }
     // Persist the default so a later `INSERT` that omits the column also gets it (parity with the
     // reference engine), under the same schema-qualified key the insert path reads.
-    if let Some(sql) = &column.default_sql {
+    if let Some(sql) = &bound_default {
         super::coldefault::set_default(&key, &column.name, sql, engine, txn)?;
     }
     // Re-index every rewritten row version: the rewrite supersedes each row under a new
@@ -5370,14 +5358,9 @@ pub(super) fn rewrite_add_column(
 /// Fill the column `ADD COLUMN` adds to `table` from a default that calls a sequence function
 /// (`nextval('s')`), evaluated once for each existing row so that every row takes a value of its
 /// own, as a row inserted later does, and persist the default.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the pieces of the running ADD COLUMN that the caller has already worked out"
-)]
 fn backfill_drawing_default(
     table: &TableSchema,
     column: &ast::ColumnDef,
-    typed: &crate::planner::TypedExpr,
     sql: &str,
     new_types: &[ColumnType],
     array_element: Option<ColumnType>,
@@ -5388,9 +5371,11 @@ fn backfill_drawing_default(
     super::coldefault::set_default(&key, &column.name, sql, engine, txn)?;
     let labels = enum_labels_of(column, engine, txn)?;
     let index_targets = dml::secondary_index_targets(table, engine)?;
+    // Each row takes the default as an `INSERT` that omits the column takes it.
+    let fill = super::coldefault::added_column_fill(table, column, sql, engine, txn)?;
     for (tid, mut row) in scan_table(table, engine, txn)? {
         crate::cancel::check()?;
-        let mut value = super::coldefault::eval_default(typed, engine)?;
+        let mut value = fill.value(engine)?;
         row::adopt_column_type(&mut value, column.ty)?;
         fit_added_value(&mut value, column.ty, array_element, labels.as_ref())?;
         if !column.nullable && matches!(value, ast::Value::Null) {

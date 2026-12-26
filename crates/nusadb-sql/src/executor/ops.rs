@@ -876,6 +876,27 @@ pub(crate) fn contains_sequence_call(expr: &TypedExpr) -> bool {
     })
 }
 
+/// Whether `expr` calls a sequence built-in (`nextval` / `currval` / `setval`) outside any
+/// subquery. Unlike [`contains_sequence_call`], an advisory-lock built-in does not count.
+pub(crate) fn contains_sequence_function(expr: &TypedExpr) -> bool {
+    any_scalar_call(expr, &mut |func, _| func.is_sequence())
+}
+
+/// Whether every sequence built-in call in `expr`, outside any subquery, gives its sequence name
+/// as a text literal rather than computing it.
+pub(crate) fn sequence_names_are_literals(expr: &TypedExpr) -> bool {
+    !any_scalar_call(expr, &mut |func, args| {
+        func.is_sequence()
+            && !matches!(
+                args.first(),
+                Some(TypedExpr {
+                    kind: crate::planner::TypedExprKind::Literal(ast::Value::Text(_)),
+                    ..
+                })
+            )
+    })
+}
+
 /// The sequence names that the `nextval` / `currval` / `setval` calls in `expr` give as a text
 /// literal, as written, in the order they appear. A name computed at run time is not among them,
 /// and neither is a call inside a subquery.
@@ -1016,37 +1037,77 @@ pub(super) fn resolve_sequence_calls(
     expr: &mut TypedExpr,
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
-    crate::stack::grow_if_short(move || resolve_sequence_calls_step(expr, engine))
+    // Resolve each sequence or advisory built-in: both are side-effecting and must be evaluated
+    // exactly once, which this pre-pass (run only in a single-evaluation context) guarantees.
+    visit_scalar_calls(expr, &mut |call| {
+        if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind {
+            if func.is_sequence() {
+                let value = eval_sequence_call(*func, args, engine)?;
+                call.kind = crate::planner::TypedExprKind::Literal(ast::Value::Int(value));
+            } else if func.is_advisory() {
+                let value = eval_advisory_call(*func, args)?;
+                call.kind = crate::planner::TypedExprKind::Literal(value);
+            }
+        }
+        Ok(())
+    })
 }
 
-/// [`resolve_sequence_calls`], with the stack to go on with.
+/// [`resolve_sequence_calls`] for the sequence built-ins alone: each is called against the engine
+/// and replaced by its value, while an advisory-lock built-in is left for the per-row evaluator to
+/// refuse. A column default resolves its sequence calls this way for each row that takes it.
+pub(super) fn resolve_sequence_calls_only(
+    expr: &mut TypedExpr,
+    engine: &dyn StorageEngine,
+) -> Result<(), Error> {
+    visit_scalar_calls(expr, &mut |call| {
+        if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind
+            && func.is_sequence()
+        {
+            let value = eval_sequence_call(*func, args, engine)?;
+            call.kind = crate::planner::TypedExprKind::Literal(ast::Value::Int(value));
+        }
+        Ok(())
+    })
+}
+
+/// Call `visit` on every built-in scalar call in `expr` outside any subquery, children before
+/// their parent, left to right; `visit` may replace the call it is given.
+pub(super) fn visit_scalar_calls(
+    expr: &mut TypedExpr,
+    visit: &mut dyn FnMut(&mut TypedExpr) -> Result<(), Error>,
+) -> Result<(), Error> {
+    crate::stack::grow_if_short(move || visit_scalar_calls_step(expr, visit))
+}
+
+/// [`visit_scalar_calls`], with the stack to go on with.
 #[allow(
     clippy::too_many_lines,
     reason = "flat one-arm-per-node-kind traversal mirroring resolve_subqueries; splitting it \
               would scatter the tree walk"
 )]
-fn resolve_sequence_calls_step(
+fn visit_scalar_calls_step(
     expr: &mut TypedExpr,
-    engine: &dyn StorageEngine,
+    visit: &mut dyn FnMut(&mut TypedExpr) -> Result<(), Error>,
 ) -> Result<(), Error> {
     use crate::planner::TypedExprKind as K;
-    // Descend into children first (post-order): a nested sequence call resolves before its parent.
+    // Descend into children first (post-order): a nested call is visited before its parent.
     match &mut expr.kind {
         K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
-            resolve_sequence_calls(left, engine)?;
-            resolve_sequence_calls(right, engine)?;
+            visit_scalar_calls(left, visit)?;
+            visit_scalar_calls(right, visit)?;
         },
         K::Unary { expr: inner, .. }
         | K::IsNull { expr: inner, .. }
         | K::IsJson { operand: inner, .. }
         | K::IsBool { expr: inner, .. }
-        | K::Cast(inner, _) => resolve_sequence_calls(inner, engine)?,
+        | K::Cast(inner, _) => visit_scalar_calls(inner, visit)?,
         K::InList {
             expr: inner, list, ..
         } => {
-            resolve_sequence_calls(inner, engine)?;
+            visit_scalar_calls(inner, visit)?;
             for item in list {
-                resolve_sequence_calls(item, engine)?;
+                visit_scalar_calls(item, visit)?;
             }
         },
         K::Between {
@@ -1055,15 +1116,15 @@ fn resolve_sequence_calls_step(
             high,
             ..
         } => {
-            resolve_sequence_calls(inner, engine)?;
-            resolve_sequence_calls(low, engine)?;
-            resolve_sequence_calls(high, engine)?;
+            visit_scalar_calls(inner, visit)?;
+            visit_scalar_calls(low, visit)?;
+            visit_scalar_calls(high, visit)?;
         },
         K::Overlaps { s1, e1, s2, e2 } => {
-            resolve_sequence_calls(s1, engine)?;
-            resolve_sequence_calls(e1, engine)?;
-            resolve_sequence_calls(s2, engine)?;
-            resolve_sequence_calls(e2, engine)?;
+            visit_scalar_calls(s1, visit)?;
+            visit_scalar_calls(e1, visit)?;
+            visit_scalar_calls(s2, visit)?;
+            visit_scalar_calls(e2, visit)?;
         },
         K::Like {
             expr: inner,
@@ -1080,8 +1141,8 @@ fn resolve_sequence_calls_step(
             pattern,
             ..
         } => {
-            resolve_sequence_calls(inner, engine)?;
-            resolve_sequence_calls(pattern, engine)?;
+            visit_scalar_calls(inner, visit)?;
+            visit_scalar_calls(pattern, visit)?;
         },
         K::Case {
             operand,
@@ -1089,14 +1150,14 @@ fn resolve_sequence_calls_step(
             default,
         } => {
             if let Some(operand) = operand {
-                resolve_sequence_calls(operand, engine)?;
+                visit_scalar_calls(operand, visit)?;
             }
             for branch in branches {
-                resolve_sequence_calls(&mut branch.when, engine)?;
-                resolve_sequence_calls(&mut branch.then, engine)?;
+                visit_scalar_calls(&mut branch.when, visit)?;
+                visit_scalar_calls(&mut branch.then, visit)?;
             }
             if let Some(default) = default {
-                resolve_sequence_calls(default, engine)?;
+                visit_scalar_calls(default, visit)?;
             }
         },
         K::Coalesce(args)
@@ -1106,30 +1167,30 @@ fn resolve_sequence_calls_step(
         | K::ArrayLiteral(args)
         | K::SetReturning { args, .. } => {
             for arg in args {
-                resolve_sequence_calls(arg, engine)?;
+                visit_scalar_calls(arg, visit)?;
             }
         },
         K::Crypto { value, key, .. } => {
-            resolve_sequence_calls(value, engine)?;
-            resolve_sequence_calls(key, engine)?;
+            visit_scalar_calls(value, visit)?;
+            visit_scalar_calls(key, visit)?;
         },
         K::QuantifiedArray { expr, array, .. } => {
-            resolve_sequence_calls(expr, engine)?;
-            resolve_sequence_calls(array, engine)?;
+            visit_scalar_calls(expr, visit)?;
+            visit_scalar_calls(array, visit)?;
         },
         K::Subscript { base, index } => {
-            resolve_sequence_calls(base, engine)?;
-            resolve_sequence_calls(index, engine)?;
+            visit_scalar_calls(base, visit)?;
+            visit_scalar_calls(index, visit)?;
         },
         K::ArraySlice { base, lower, upper } => {
-            resolve_sequence_calls(base, engine)?;
+            visit_scalar_calls(base, visit)?;
             for bound in [lower, upper].into_iter().flatten() {
-                resolve_sequence_calls(bound, engine)?;
+                visit_scalar_calls(bound, visit)?;
             }
         },
         K::Composite(op) => {
             for child in op.children_mut() {
-                resolve_sequence_calls(child, engine)?;
+                visit_scalar_calls(child, visit)?;
             }
         },
         // Subqueries carry their own scope; their sequence calls resolve when the subquery executes.
@@ -1142,17 +1203,8 @@ fn resolve_sequence_calls_step(
         | K::OuterColumn { .. }
         | K::AggregateRef(_) => {},
     }
-    // Resolve this node if it is itself a sequence or advisory built-in — both are side-effecting
-    // and must be evaluated exactly once, which this pre-pass (run only in a single-evaluation
-    // context) guarantees.
-    if let K::ScalarFunction { func, args } = &expr.kind {
-        if func.is_sequence() {
-            let value = eval_sequence_call(*func, args, engine)?;
-            expr.kind = K::Literal(ast::Value::Int(value));
-        } else if func.is_advisory() {
-            let value = eval_advisory_call(*func, args)?;
-            expr.kind = K::Literal(value);
-        }
+    if matches!(expr.kind, K::ScalarFunction { .. }) {
+        visit(expr)?;
     }
     Ok(())
 }

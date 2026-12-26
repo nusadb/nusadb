@@ -167,24 +167,43 @@ Every row that takes the default draws a value of its own, the way a `SERIAL` co
 row of a multi-row `INSERT`, an explicit `DEFAULT` cell, `INSERT ... DEFAULT VALUES`, `INSERT ...
 SELECT`, `COPY ... FROM`, the insert arm of `ON CONFLICT` and of `MERGE`, `UPDATE ... SET id =
 DEFAULT`, and every existing row when `ALTER TABLE ... ADD COLUMN` adds such a column. A default
-that does more than call `nextval`, like `ref` above, is evaluated for each row too. Values are
-never handed out twice, also to sessions inserting at the same time or to two tables sharing the
-sequence, and a rolled-back insert keeps the values it drew, so the next row leaves a gap.
+that does more than call `nextval`, like `ref` above, is evaluated for each row too. Every
+sequence call in it is made for each such row, a call in a `CASE` or `COALESCE` branch the row
+does not take included, so such a call still moves its sequence. Values are never handed out
+twice, also to sessions inserting at the same time or to two tables sharing the sequence, and a
+rolled-back insert keeps the values it drew, so the next row leaves a gap.
+
+The sequence is bound when the default is declared. `CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`
+and `ALTER COLUMN ... SET DEFAULT` look the name up once, the way the declaring session looks up
+any sequence name: a qualified name (`'app.ids'`) in its schema, an unqualified one among the
+session's temporary sequences and then through its `search_path`, and a quoted part (`'"OrderNo"'`)
+as written. The default is stored with the sequence it found, schema-qualified, so
+`information_schema.columns.column_default` shows `nextval('public.order_no'::REGCLASS)` for the
+`id` column above and `'ORD-' || nextval('public.order_no')` for `ref` (a part that needs quotes
+keeps them: `nextval('public."OrderNo"')`). Every row that takes the default draws from that
+sequence, whatever the `search_path` or temporary sequences of the session writing the row, so a
+writer cannot point the default at a sequence of its own. The name must be a string literal right
+inside the call, optionally cast to `regclass`: a name the default computes (`nextval(lower('S'))`)
+is refused (`0A000`), and so is a temporary sequence in the default of a table that is not in that
+session's temporary schema. A default naming a sequence that does not exist is refused when it is
+declared (`42704`: `sequence "order_no" does not exist`). Only the sequence functions of a default
+are called for each row; an advisory-lock function in a default is refused when a row takes it
+(`0A000`), as before.
 
 The sequence stays yours. An explicit value for the column is stored as given and does not move
 the sequence (a `SERIAL` or identity column moves its own sequence past it), and dropping the
-default or the table leaves the sequence in place. The name may be qualified (`'app.ids'`) or
-quoted (`'"OrderNo"'`); an unqualified name is looked up when a row takes the default, through the
-temporary sequences and the `search_path` of the session writing the row, as the same call written
-in its `INSERT` would be, so qualify it when sessions with other paths write the table. A default
-naming a sequence that does not exist is refused when it is declared, by `CREATE TABLE`, `ALTER
-TABLE ... ADD COLUMN` or `ALTER COLUMN ... SET DEFAULT` (`42704`: `sequence "order_no" does not
-exist`). Taking the default needs `USAGE` or `UPDATE` on the sequence, as calling `nextval` does
-(see [Access control](#access-control)); `DROP SEQUENCE` refuses a sequence a default draws from
-unless given `CASCADE` (see [Sequences](#views-sequences-domains-schemas-databases)).
-`information_schema.columns.column_default` shows the default as it was written, with the cast
-spelled `::REGCLASS` when it had one. The value is held to the column's type like any value written
-to it; the sequence's own `MAXVALUE` is the only bound a draw is judged by.
+default or the table leaves the sequence in place. Taking the default needs `USAGE` or `UPDATE` on
+the sequence, as calling `nextval` does (see [Access control](#access-control)); `DROP SEQUENCE`
+refuses a sequence a default is bound to unless given `CASCADE` (see
+[Sequences](#views-sequences-domains-schemas-databases)). The value is held to the column's type
+like any value written to it; the sequence's own `MAXVALUE` is the only bound a draw is judged by.
+
+A default stored by an earlier release keeps the name as it was written. A qualified name there is
+that schema's sequence; an unqualified one is read as the sequence of that name in the table's own
+schema, and failing that in `public`, never one found through the writing session's `search_path`
+or temporary schema. A row that takes such a default when neither exists is refused with `42704`,
+while a row that gives the column a value is written. Declaring the default again
+(`ALTER COLUMN ... SET DEFAULT`) stores it bound.
 
 ### Text and binary
 
@@ -2006,9 +2025,11 @@ its first `ALTER SEQUENCE`). The sequence of a `SERIAL` or identity column is dr
 of table "t" depends on it`). `DROP SEQUENCE s CASCADE` drops those defaults instead, with a notice
 for each, and keeps the columns and their values; a `SERIAL` column stays `NOT NULL` and takes only
 a value given for it from then on. `DROP SCHEMA ... CASCADE` drops a default of a table outside the
-schema that draws from one of its sequences the same way. A default whose name is unqualified
-counts as drawing from the sequence the name finds through the dropping session's `search_path`,
-and from a sequence of that name in its own table's schema. Sequence functions take the sequence
+schema that draws from one of its sequences the same way. A default counts as drawing from the
+sequence it was bound to when it was declared (an unqualified name stored by an earlier release
+from the sequence that name reads as when a row takes the default), never from one the dropping
+session's `search_path` finds, so dropping a sequence of the same name in another schema, by any
+role, leaves the default alone. Sequence functions take the sequence
 name as a text literal, which may be cast to `regclass` (`nextval('s'::regclass)`, `CAST('s' AS
 regclass)`); `regclass` is accepted nowhere else (`0A000`). In a query they may only appear where
 they are evaluated exactly once: a `SELECT` without `FROM` or a `VALUES` row. A column default is
@@ -4180,8 +4201,10 @@ WHERE state = 'idle in transaction' AND xact_start < now() - INTERVAL '1 hour';
 `nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`. An unqualified name is the
 session's temporary sequence of that name, else the sequence of the first schema of the
 `search_path` that has one, in a statement and in a routine's body alike; `'app.seq'` names the
-sequence of schema `app`. See [Access control](#access-control) for the privileges each needs.
-`setval(name, value)` returns `value` and makes the next `nextval` return the value one increment
+sequence of schema `app`. In a column default the name is looked up once, when the default is
+declared, and stored schema-qualified (see
+[Column defaults that draw from a sequence](#column-defaults-that-draw-from-a-sequence)). See
+[Access control](#access-control) for the privileges each needs. `setval(name, value)` returns `value` and makes the next `nextval` return the value one increment
 after it; with `is_called` `false`, as in `setval('invoice_no', 1, false)`, the next `nextval`
 returns `value` itself.
 

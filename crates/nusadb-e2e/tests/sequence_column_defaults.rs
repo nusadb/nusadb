@@ -313,3 +313,250 @@ fn a_nextval_default_survives_restart_and_checkpoint() {
     });
     with_engine(&path, check("after checkpoint"));
 }
+
+/// The value of `column_default` for `table`.`column` of `schema`.
+async fn column_default(
+    conn: &mut Conn,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Option<String> {
+    let rows = ok(
+        conn,
+        &format!(
+            "SELECT column_default FROM information_schema.columns WHERE table_schema = \
+             '{schema}' AND table_name = '{table}' AND column_name = '{column}'"
+        ),
+    )
+    .await;
+    rows[0][0].clone()
+}
+
+/// The sequence a default names is the one the declaring statement found. A writer who may not
+/// set the column cannot point the default at a sequence of its own, by a temporary sequence of
+/// the same name or by a schema of its own first on its search path: the row draws from the
+/// owner's sequence, which the writer needs the privilege for, or is refused.
+#[tokio::test]
+async fn a_writer_cannot_point_a_default_at_a_sequence_of_its_own() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SEQUENCE orders_id_seq",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY DEFAULT nextval('orders_id_seq'), v TEXT)",
+        "GRANT INSERT (v), SELECT ON orders TO alice",
+        "CREATE SCHEMA asch",
+        "GRANT CREATE, USAGE ON SCHEMA asch TO alice",
+        "INSERT INTO orders (v) VALUES ('root')",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    refused(
+        &mut db.alice,
+        "INSERT INTO orders (id, v) VALUES (42, 'x')",
+        DENIED,
+    )
+    .await;
+    // A temporary sequence of the same name, moved far ahead.
+    ok(&mut db.alice, "CREATE TEMP TABLE orders (id SERIAL)").await;
+    ok(&mut db.alice, "SELECT setval('orders_id_seq', 4999)").await;
+    let planted = "INSERT INTO public.orders (v) VALUES ('temp') RETURNING id";
+    refused(&mut db.alice, planted, DENIED).await;
+    // A sequence of the same name in a schema of its own, first on its search path.
+    ok(
+        &mut db.alice,
+        "CREATE SEQUENCE asch.orders_id_seq START 7000",
+    )
+    .await;
+    ok(&mut db.alice, "SET search_path = asch, public").await;
+    let shadowed = "INSERT INTO public.orders (v) VALUES ('schema') RETURNING id";
+    refused(&mut db.alice, shadowed, DENIED).await;
+    // With the privilege the rows come from the owner's sequence, whatever the writer has set up.
+    ok(
+        &mut db.root,
+        "GRANT USAGE ON SEQUENCE orders_id_seq TO alice",
+    )
+    .await;
+    assert_eq!(one(&mut db.alice, planted).await, "2");
+    assert_eq!(one(&mut db.alice, shadowed).await, "3");
+    assert_eq!(
+        one(
+            &mut db.root,
+            "INSERT INTO orders (v) VALUES ('root again') RETURNING id"
+        )
+        .await,
+        "4"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT nextval('orders_id_seq')").await,
+        "5000"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT nextval('asch.orders_id_seq')").await,
+        "7000"
+    );
+    assert_eq!(
+        column_default(&mut db.root, "public", "orders", "id")
+            .await
+            .as_deref(),
+        Some("nextval('public.orders_id_seq')")
+    );
+}
+
+/// Sessions whose search paths find different sequences of the same name all draw from the one
+/// the default was declared with, so they never hand out the same value twice.
+#[tokio::test]
+async fn writers_with_different_search_paths_draw_from_one_sequence() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA a",
+        "CREATE SCHEMA b",
+        "CREATE SEQUENCE a.s",
+        "CREATE SEQUENCE b.s START 1000",
+        "SET search_path = a",
+        "CREATE TABLE public.t (id BIGINT DEFAULT nextval('s'), code TEXT DEFAULT 'C' || nextval('s'))",
+        "SET search_path = public",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut on_a = open(&db.engine, ROOT).await;
+    let mut on_b = open(&db.engine, ROOT).await;
+    ok(&mut on_a, "SET search_path = a, public").await;
+    ok(&mut on_b, "SET search_path = b, public").await;
+    ok(&mut on_a, "INSERT INTO t DEFAULT VALUES").await;
+    ok(&mut on_b, "INSERT INTO t DEFAULT VALUES").await;
+    ok(&mut db.root, "INSERT INTO t DEFAULT VALUES").await;
+    assert_eq!(
+        ok(&mut db.root, "SELECT id, code FROM t ORDER BY id").await,
+        [["1", "C2"], ["3", "C4"], ["5", "C6"]]
+            .map(|row| row.map(|v| Some(v.to_owned())).to_vec())
+            .to_vec()
+    );
+    assert_eq!(one(&mut db.root, "SELECT nextval('b.s')").await, "1000");
+    assert_eq!(
+        column_default(&mut db.root, "public", "t", "id")
+            .await
+            .as_deref(),
+        Some("nextval('a.s')")
+    );
+    assert_eq!(
+        column_default(&mut db.root, "public", "t", "code")
+            .await
+            .as_deref(),
+        Some("'C' || nextval('a.s')")
+    );
+}
+
+/// Dropping a sequence takes, or with no `CASCADE` refuses over, only the defaults bound to that
+/// sequence. A role that drops a sequence of its own of the same name, with its search path set
+/// to find it, leaves another owner's default alone, and dropping one tenant's schema leaves
+/// another tenant's defaults alone.
+#[tokio::test]
+async fn dropping_a_sequence_touches_only_the_defaults_bound_to_it() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SEQUENCE orders_id_seq",
+        "CREATE TABLE orders (id BIGINT DEFAULT nextval('orders_id_seq'), v TEXT)",
+        "CREATE SCHEMA asch",
+        "GRANT CREATE, USAGE ON SCHEMA asch TO alice",
+        "CREATE SCHEMA tenant1",
+        "CREATE SCHEMA tenant2",
+        "CREATE SEQUENCE tenant1.s",
+        "CREATE SEQUENCE tenant2.s START 100",
+        "SET search_path = tenant1",
+        "CREATE TABLE tenant1.t (id BIGINT DEFAULT nextval('s'))",
+        "SET search_path = tenant2",
+        "CREATE TABLE tenant2.t (id BIGINT DEFAULT nextval('s'))",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE SEQUENCE asch.orders_id_seq").await;
+    ok(&mut db.alice, "SET search_path = asch, public").await;
+    ok(&mut db.alice, "DROP SEQUENCE asch.orders_id_seq").await;
+    ok(&mut db.alice, "CREATE SEQUENCE asch.orders_id_seq").await;
+    ok(&mut db.alice, "DROP SEQUENCE asch.orders_id_seq CASCADE").await;
+    assert_eq!(
+        column_default(&mut db.root, "public", "orders", "id")
+            .await
+            .as_deref(),
+        Some("nextval('public.orders_id_seq')")
+    );
+    ok(&mut db.root, "SET search_path = tenant1, public").await;
+    ok(&mut db.root, "DROP SCHEMA tenant1 CASCADE").await;
+    assert_eq!(
+        column_default(&mut db.root, "tenant2", "t", "id")
+            .await
+            .as_deref(),
+        Some("nextval('tenant2.s')")
+    );
+    assert_eq!(
+        one(
+            &mut db.root,
+            "INSERT INTO tenant2.t DEFAULT VALUES RETURNING id"
+        )
+        .await,
+        "100"
+    );
+    // The owner's own drop still finds its dependent.
+    refused(&mut db.root, "DROP SEQUENCE public.orders_id_seq", "2BP01").await;
+}
+
+/// A default stored unqualified by an earlier release names the sequence of its table's own
+/// schema, else of the default schema; never one the writer's search path or temporary schema
+/// finds. A drop finds it by the same rule.
+#[tokio::test]
+async fn an_unqualified_stored_default_reads_its_tables_schema_then_the_default_one() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE SCHEMA other",
+        "CREATE SEQUENCE app.s",
+        "CREATE SEQUENCE s START 100",
+        "CREATE SEQUENCE other.s START 500",
+        "CREATE SEQUENCE other.only START 900",
+        "CREATE SEQUENCE tmp_id_seq START 300",
+        "CREATE TABLE app.t (id BIGINT DEFAULT nextval('app.s'), n INT)",
+        "CREATE TABLE p (id BIGINT DEFAULT nextval('s'), n INT)",
+        "CREATE TABLE q (id BIGINT DEFAULT nextval('other.only'), n INT)",
+        "CREATE TABLE r (id BIGINT DEFAULT nextval('tmp_id_seq'), n INT)",
+        // What an earlier release stored: the name as written.
+        "UPDATE nusadb_column_defaults SET default_sql = 'nextval(''s'')' \
+         WHERE \"table\" IN ('app.t', 'p') AND \"column\" = 'id'",
+        "UPDATE nusadb_column_defaults SET default_sql = 'nextval(''only'')' \
+         WHERE \"table\" = 'q' AND \"column\" = 'id'",
+        "UPDATE nusadb_column_defaults SET default_sql = 'nextval(''tmp_id_seq'')' \
+         WHERE \"table\" = 'r' AND \"column\" = 'id'",
+        // The writer's path finds `other.s` and `other.only`, its temporary schema `tmp_id_seq`.
+        "SET search_path = other, public",
+        "CREATE TEMP TABLE tmp (id SERIAL)",
+        "SELECT setval('tmp_id_seq', 800)",
+        "INSERT INTO app.t (n) VALUES (1)",
+        "INSERT INTO p (n) VALUES (1)",
+        "INSERT INTO r (n) VALUES (1)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT id FROM app.t").await, "1");
+    assert_eq!(one(&mut db.root, "SELECT id FROM p").await, "100");
+    assert_eq!(one(&mut db.root, "SELECT id FROM r").await, "300");
+    refused(&mut db.root, "INSERT INTO q (n) VALUES (1)", "42704").await;
+    ok(&mut db.root, "INSERT INTO q (id, n) VALUES (1, 1)").await;
+    refused(&mut db.root, "DROP SEQUENCE app.s", "2BP01").await;
+    ok(&mut db.root, "DROP SEQUENCE other.s").await;
+    ok(&mut db.root, "DROP SEQUENCE other.only").await;
+}
+
+/// An advisory-lock function in a default is refused when a row takes the default, as before:
+/// only the sequence functions of a default are called for each row.
+#[tokio::test]
+async fn an_advisory_lock_default_is_refused() {
+    let mut db = Db::new().await;
+    ok(
+        &mut db.root,
+        "CREATE TABLE adv (id INT, held BOOL DEFAULT nusadb_try_advisory_lock(42))",
+    )
+    .await;
+    refused(&mut db.root, "INSERT INTO adv (id) VALUES (1)", "0A000").await;
+    refused(&mut db.root, "INSERT INTO adv DEFAULT VALUES", "0A000").await;
+    ok(&mut db.root, "INSERT INTO adv VALUES (1, false)").await;
+    refused(&mut db.root, "UPDATE adv SET held = DEFAULT", "0A000").await;
+    assert_eq!(one(&mut db.root, "SELECT held FROM adv").await, "false");
+}

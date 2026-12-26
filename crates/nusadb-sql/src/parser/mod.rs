@@ -4773,6 +4773,147 @@ pub(crate) fn rename_column_in_sql(sql: &str, from: &str, to: &str) -> Result<St
     Ok(out)
 }
 
+/// The default expression text `sql` with the sequence name of each `nextval`, `currval` and
+/// `setval` call replaced by what `bind` returns for it. Only a name written as a string literal
+/// right after the call's opening parenthesis is replaced (`nextval('s')`, `nextval('s'::regclass)`),
+/// or right inside a `CAST` there (`nextval(CAST('s' AS regclass))`); the rest of the text is kept
+/// as written, comments and spacing included.
+///
+/// # Errors
+/// `42601` for text that does not tokenize; whatever `bind` returns.
+pub(crate) fn rewrite_sequence_names(
+    sql: &str,
+    bind: &mut dyn FnMut(&str) -> Result<String, Error>,
+) -> Result<String, Error> {
+    let tokens = Tokenizer::new(&NusaParserDialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| Error::Syntax(e.to_string()))?;
+    let significant: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let mut edits = Vec::new();
+    for (at, call) in significant.iter().enumerate() {
+        let Token::Word(word) = &call.token else {
+            continue;
+        };
+        let names_function = word.quote_style.is_none()
+            && ["nextval", "currval", "setval"]
+                .iter()
+                .any(|f| word.value.eq_ignore_ascii_case(f));
+        // `x.nextval(...)` is a function of that name somewhere else.
+        let qualified = at
+            .checked_sub(1)
+            .and_then(|before| significant.get(before))
+            .is_some_and(|before| matches!(before.token, Token::Period));
+        if !names_function || qualified {
+            continue;
+        }
+        let is_cast = |t: Option<&&TokenWithSpan>| {
+            t.is_some_and(|t| {
+                matches!(&t.token, Token::Word(w) if w.quote_style.is_none()
+                    && w.value.eq_ignore_ascii_case("cast"))
+            })
+        };
+        let is_open = |t: Option<&&TokenWithSpan>| t.is_some_and(|t| t.token == Token::LParen);
+        if !is_open(significant.get(at + 1)) {
+            continue;
+        }
+        let name_at = if is_cast(significant.get(at + 2)) && is_open(significant.get(at + 3)) {
+            at + 4
+        } else {
+            at + 2
+        };
+        if let Some(name) = significant.get(name_at)
+            && let Token::SingleQuotedString(text) = &name.token
+        {
+            edits.push((name.span, bind(text)?));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(sql.to_owned());
+    }
+    let mut out = String::with_capacity(sql.len() + edits.len() * 16);
+    let mut copied = 0;
+    for (span, text) in edits {
+        let (Some(start), Some(end)) = (byte_offset(sql, span.start), byte_offset(sql, span.end))
+        else {
+            return Err(Error::Internal(
+                "a sequence name in a column default lies outside its text".to_owned(),
+            ));
+        };
+        if start < copied
+            || !sql
+                .get(start..end)
+                .is_some_and(|literal| literal.starts_with('\''))
+        {
+            return Err(Error::Internal(
+                "a sequence name in a column default is not where it was read".to_owned(),
+            ));
+        }
+        out.push_str(sql.get(copied..start).unwrap_or_default());
+        out.push('\'');
+        out.push_str(&text.replace('\'', "''"));
+        out.push('\'');
+        copied = end;
+    }
+    out.push_str(sql.get(copied..).unwrap_or_default());
+    Ok(out)
+}
+
+/// The byte offset in `sql` of the tokenizer location `at` (lines and columns counted in
+/// characters from 1), or `None` when `sql` has no such place.
+fn byte_offset(sql: &str, at: sqlparser::tokenizer::Location) -> Option<usize> {
+    let (mut line, mut column) = (1_u64, 1_u64);
+    for (offset, c) in sql.char_indices() {
+        if (line, column) == (at.line, at.column) {
+            return Some(offset);
+        }
+        if c == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    ((line, column) == (at.line, at.column)).then_some(sql.len())
+}
+
+#[cfg(test)]
+mod sequence_name_tests {
+    use super::rewrite_sequence_names;
+
+    fn qualify(sql: &str) -> String {
+        rewrite_sequence_names(sql, &mut |name| Ok(format!("app.{name}"))).unwrap()
+    }
+
+    #[test]
+    fn only_the_literal_name_of_a_sequence_call_is_rewritten() {
+        assert_eq!(qualify("nextval('s')"), "nextval('app.s')");
+        assert_eq!(
+            qualify("NEXTVAL ( 's'::REGCLASS )"),
+            "NEXTVAL ( 'app.s'::REGCLASS )"
+        );
+        assert_eq!(
+            qualify("'nextval(''s'')' || nextval('s') || currval('t')"),
+            "'nextval(''s'')' || nextval('app.s') || currval('app.t')"
+        );
+        assert_eq!(
+            qualify("nextval(CAST('s' AS REGCLASS))"),
+            "nextval(CAST('app.s' AS REGCLASS))"
+        );
+        assert_eq!(qualify("x.nextval('s')"), "x.nextval('s')");
+        assert_eq!(qualify("\"nextval\"('s')"), "\"nextval\"('s')");
+        assert_eq!(qualify("nextval(lower('S'))"), "nextval(lower('S'))");
+        assert_eq!(
+            qualify("length('é') +\n nextval('s')"),
+            "length('é') +\n nextval('app.s')"
+        );
+        assert_eq!(qualify("nextval('it''s')"), "nextval('app.it''s')");
+        assert_eq!(qualify("1 + 2"), "1 + 2");
+    }
+}
+
 #[cfg(test)]
 mod column_reference_tests {
     use super::{rename_column_in_sql, sql_references_column};

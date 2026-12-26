@@ -13,11 +13,13 @@
 //! rather than a pure expression — the sequence advance needs the engine, which a `DEFAULT`
 //! expression's row-only evaluation does not have.
 //!
-//! A default written as `nextval('<sequence>')` names a sequence the user made. It is stored as
-//! written, and the insert path draws from that sequence the way it draws for a `SERIAL` column
-//! (a [`ColumnFill::Serial`] that does not own its sequence). Any other default that calls a
-//! sequence function has its calls resolved against the engine for each row it fills
-//! ([`eval_default`]).
+//! A default that calls `nextval('<sequence>')` names a sequence the user made. The statement that
+//! declares the default binds each such name: it is resolved once, by the declaring session's
+//! rules, and stored schema-qualified (`nextval('public.s')`, see [`bind_default_sequences`]), so
+//! the role and search path of a session that later writes a row never choose the sequence. A
+//! default that is exactly that call draws the way a `SERIAL` column draws (a
+//! [`ColumnFill::Serial`] that does not own its sequence); any other default that calls a sequence
+//! function has its calls resolved against the engine for each row it fills ([`eval_default`]).
 #![allow(clippy::wildcard_imports)]
 #![allow(
     clippy::redundant_pub_crate,
@@ -190,6 +192,12 @@ pub(super) fn serial_sequence(default_sql: &str) -> Option<&str> {
 pub(super) enum ColumnFill {
     /// Evaluate this typed `DEFAULT` expression per row.
     Expr(crate::planner::TypedExpr),
+    /// Evaluate this typed `DEFAULT` expression per row, calling the sequence functions in it
+    /// against the engine first ([`eval_default`]). Each names its sequence fully qualified.
+    Drawing(crate::planner::TypedExpr),
+    /// A default no row can take, as stored by an earlier release: each row that takes it fails
+    /// with this refusal, while a row that gives the column a value is written.
+    Refused(DefaultRefusal),
     /// Advance this sequence (`nextval`) for each row. `always` marks a `GENERATED ALWAYS AS IDENTITY`
     /// column, which rejects an explicit value (#9a).
     Serial {
@@ -808,13 +816,20 @@ pub(super) fn column_fills(
                 owned: true,
             }
         } else {
-            let typed = crate::analyzer::analyze_default_expr(
+            let mut typed = crate::analyzer::analyze_default_expr(
                 &sql,
                 col.ty,
                 &StoredExprCatalog { engine, txn },
             )?;
-            named_sequence_draw(&typed, col.ty, engine, txn)?
-                .unwrap_or_else(|| ColumnFill::Expr(typed))
+            if super::ops::contains_sequence_function(&typed) {
+                match qualify_stored_sequences(&mut typed, &table.schema, engine, txn)? {
+                    Some(refusal) => ColumnFill::Refused(refusal),
+                    None => named_sequence_draw(&typed, col.ty, engine, txn)?
+                        .unwrap_or_else(|| ColumnFill::Drawing(typed)),
+                }
+            } else {
+                ColumnFill::Expr(typed)
+            }
         };
         if let Some(slot) = fills.get_mut(index) {
             *slot = Some(fill);
@@ -825,9 +840,10 @@ pub(super) fn column_fills(
 
 /// The draw for a default that is exactly `nextval('<sequence>')` on an integer column, with the
 /// sequence resolved once for the statement as a `SERIAL` column's is: the inserting role needs
-/// the privilege a `nextval` call needs, and each draw is the sequence's next value. `None` for
-/// any other default, and for a sequence the name does not find now, which is then reported by
-/// the row that takes the default ([`eval_default`]).
+/// the privilege a `nextval` call needs, and each draw is the sequence's next value. The name is
+/// fully qualified by [`qualify_stored_sequences`]. `None` for any other default, and for a
+/// sequence that is gone, which is then reported by the row that takes the default
+/// ([`eval_default`]).
 fn named_sequence_draw(
     typed: &crate::planner::TypedExpr,
     ty: ColumnType,
@@ -874,55 +890,350 @@ fn named_sequence_draw(
     }))
 }
 
-/// The value of the `DEFAULT` expression `expr` for one row. A sequence function in it
-/// (`'INV-' || nextval('s')`) is called against the engine for this row alone, as one in a
-/// `VALUES` row is, so each row takes a value of its own.
+/// The value of the drawing `DEFAULT` expression `expr` ([`ColumnFill::Drawing`]) for one row.
+/// Each sequence function in it (`'INV-' || nextval('s')`) is called against the engine for this
+/// row alone, as one in a `VALUES` row is, so each row takes a value of its own. Every call is
+/// made, in a `CASE` or `COALESCE` branch the row does not take too. An advisory-lock function is
+/// left for the evaluator, which refuses it as it refuses one in any other default.
 pub(super) fn eval_default(
     expr: &crate::planner::TypedExpr,
     engine: &dyn StorageEngine,
 ) -> Result<ast::Value, Error> {
-    let empty_row: Row = Vec::new();
-    if !super::ops::contains_sequence_call(expr) {
-        return super::eval::eval(expr, &empty_row);
-    }
     let mut resolved = expr.clone();
-    super::ops::resolve_sequence_calls(&mut resolved, engine)?;
-    super::eval::eval(&resolved, &empty_row)
+    super::ops::resolve_sequence_calls_only(&mut resolved, engine)?;
+    super::eval::eval(&resolved, &Vec::new())
 }
 
-/// Refuse a default `sql` for a column of type `ty` that names a sequence that does not exist,
-/// as a `nextval` call naming it would be refused: a table whose default can never be evaluated
-/// takes no row that omits the column. The name is resolved as the row that takes the default
-/// resolves it (a qualified name in its schema, an unqualified one through the session's
-/// temporary schema and search path).
+/// Store `sql` as the default of `column` of `table` (`ALTER COLUMN ... SET DEFAULT`), its
+/// sequence names bound by [`bind_default_sequences`].
 ///
 /// # Errors
-/// `42704` for a sequence that does not exist; storage errors.
-pub(super) fn check_default_sequences(
+/// As [`bind_default_sequences`]; storage errors.
+pub(super) fn set_bound_default(
+    table: &TableSchema,
+    column: &str,
     sql: &str,
-    ty: ColumnType,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    if draws_from_sequence(sql) || generated_expr(sql).is_some() || !mentions_sequence_call(sql) {
-        return Ok(());
+    let ty = table
+        .columns
+        .iter()
+        .find(|c| c.name == column)
+        .map_or(ColumnType::BigInt, |c| c.ty);
+    let bound = bind_default_sequences(sql, ty, &table.schema, engine, txn)?;
+    set_default(
+        &catalog_key(&table.schema, &table.name),
+        column,
+        &bound,
+        engine,
+        txn,
+    )
+}
+
+/// The default of the column `ADD COLUMN` adds to `table`, its sequence names bound by
+/// [`bind_default_sequences`], or `None` when the column has no default.
+///
+/// # Errors
+/// As [`bind_default_sequences`].
+pub(super) fn bind_added_default(
+    table: &TableSchema,
+    column: &ast::ColumnDef,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<String>, Error> {
+    column
+        .default_sql
+        .as_deref()
+        .map(|sql| bind_default_sequences(sql, column.ty, &table.schema, engine, txn))
+        .transpose()
+}
+
+/// What fills each existing row of the column `ADD COLUMN` adds to `table` with the default
+/// `sql`, which calls a sequence function and was bound by [`bind_default_sequences`]: the fill a
+/// later `INSERT` that omits the column uses.
+///
+/// # Errors
+/// `42704` for a sequence that is gone; analysis and storage errors.
+pub(super) fn added_column_fill(
+    table: &TableSchema,
+    column: &ast::ColumnDef,
+    sql: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<ColumnFill, Error> {
+    let mut typed =
+        crate::analyzer::analyze_default_expr(sql, column.ty, &StoredExprCatalog { engine, txn })?;
+    if let Some(refusal) = qualify_stored_sequences(&mut typed, &table.schema, engine, txn)? {
+        return Err(refusal.error());
     }
-    // The statement checked the default already; one this reading cannot analyze is left to the
-    // row that takes it.
-    let Ok(typed) =
-        crate::analyzer::analyze_default_expr(sql, ty, &StoredExprCatalog { engine, txn })
-    else {
-        return Ok(());
+    Ok(named_sequence_draw(&typed, column.ty, engine, txn)?
+        .unwrap_or_else(|| ColumnFill::Drawing(typed)))
+}
+
+impl ColumnFill {
+    /// The value this fill gives one row that takes it. A generated column has none of its own.
+    ///
+    /// # Errors
+    /// Evaluation, sequence and storage errors; the refusal of a default no row can take.
+    pub(super) fn value(&self, engine: &dyn StorageEngine) -> Result<ast::Value, Error> {
+        match self {
+            Self::Expr(expr) => super::eval::eval(expr, &Vec::new()),
+            Self::Drawing(expr) => eval_default(expr, engine),
+            Self::Serial {
+                id, name, limits, ..
+            } => Ok(ast::Value::Int(super::seqcatalog::next_value_within(
+                engine, *id, name, limits,
+            )?)),
+            Self::Refused(refusal) => Err(refusal.error()),
+            Self::Generated(_) => Err(Error::Internal(
+                "a generated column is computed from its row, not filled".to_owned(),
+            )),
+        }
+    }
+}
+
+/// Why no row can take a stored default ([`ColumnFill::Refused`]).
+pub(super) enum DefaultRefusal {
+    /// The sequence the default names, as written, does not exist where it may be found.
+    Missing(String),
+    /// The default computes the name of the sequence a function call uses.
+    ComputedName,
+}
+
+impl DefaultRefusal {
+    /// The error the row that takes the default fails with.
+    pub(super) fn error(&self) -> Error {
+        match self {
+            Self::Missing(text) => {
+                Error::ObjectNotFound(format!("sequence \"{text}\" does not exist"))
+            },
+            Self::ComputedName => computed_name_refusal(),
+        }
+    }
+}
+
+/// The refusal of a column default that computes the name of the sequence it calls.
+fn computed_name_refusal() -> Error {
+    Error::Unsupported(
+        "a sequence function in a column default must name its sequence as a string literal, \
+         as in nextval('<sequence>')"
+            .to_owned(),
+    )
+}
+
+/// Write each sequence name of the stored default `typed`, of a table in `table_schema`, fully
+/// qualified and quoted (`"public"."s"`), so that calling the function later finds that sequence
+/// and no other. A qualified name is the sequence of that schema. An unqualified name, which only
+/// a default stored by an earlier release holds, is the sequence of the table's own schema, else
+/// of the default schema; never one the writing session's search path or temporary schema finds.
+/// Returns why no row can take the default when a sequence is not found or a name is computed.
+///
+/// # Errors
+/// Storage errors.
+fn qualify_stored_sequences(
+    typed: &mut crate::planner::TypedExpr,
+    table_schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<DefaultRefusal>, Error> {
+    use crate::planner::TypedExprKind as K;
+    let mut refusal = None;
+    super::ops::visit_scalar_calls(typed, &mut |call| {
+        let K::ScalarFunction { func, args } = &mut call.kind else {
+            return Ok(());
+        };
+        if !func.is_sequence() || refusal.is_some() {
+            return Ok(());
+        }
+        let Some(crate::planner::TypedExpr {
+            kind: K::Literal(ast::Value::Text(text)),
+            ..
+        }) = args.first_mut()
+        else {
+            refusal = Some(DefaultRefusal::ComputedName);
+            return Ok(());
+        };
+        match stored_sequence(text, table_schema, engine, txn)? {
+            Some((schema, name)) => *text = quoted_sequence_text(&schema, &name),
+            None => refusal = Some(DefaultRefusal::Missing(text.clone())),
+        }
+        Ok(())
+    })?;
+    Ok(refusal)
+}
+
+/// The parts of the sequence name `text` as a sequence function reads it: `[schema, name]` for a
+/// qualified name, `[name]` for an unqualified one. `None` for text that is no such name.
+fn sequence_text_parts(text: &str) -> Option<Vec<String>> {
+    if text.contains('"') {
+        return crate::analyzer::sequence_name_parts(text);
+    }
+    Some(match text.split_once('.') {
+        Some((schema, name)) => vec![schema.to_owned(), name.to_owned()],
+        None => vec![text.to_owned()],
+    })
+}
+
+/// The `(schema, name)` of the sequence the stored default text `text` names, for a default of a
+/// table in `table_schema`, or `None` when it names none. A qualified name is that schema's
+/// sequence; an unqualified one, stored by an earlier release, is the sequence of the table's own
+/// schema, else of the default schema. The session's search path and temporary schema play no
+/// part. A temporary sequence serves only a table of the same temporary schema.
+///
+/// # Errors
+/// Storage errors.
+fn stored_sequence(
+    text: &str,
+    table_schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<(String, String)>, Error> {
+    let candidates = match sequence_text_parts(text).as_deref() {
+        Some([schema, name]) => vec![(schema.clone(), name.clone())],
+        Some([name]) => [table_schema, nusadb_core::PUBLIC_SCHEMA]
+            .iter()
+            .map(|schema| ((*schema).to_owned(), name.clone()))
+            .collect(),
+        _ => Vec::new(),
     };
-    for text in super::ops::sequence_literals(&typed) {
-        let key = super::ops::sequence_key(engine, &text)?;
+    for (schema, name) in candidates {
+        if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema != table_schema {
+            continue;
+        }
+        if super::sequence_in(engine, txn, &schema, &name)? {
+            return Ok(Some((schema, name)));
+        }
+    }
+    Ok(None)
+}
+
+/// The text naming sequence `name` of `schema` that a sequence function reads as exactly that
+/// sequence, with every part in double quotes.
+fn quoted_sequence_text(schema: &str, name: &str) -> String {
+    format!("{}.{}", quoted_part(schema), quoted_part(name))
+}
+
+/// `part` in double quotes, a `"` in it doubled.
+fn quoted_part(part: &str) -> String {
+    format!("\"{}\"", part.replace('"', "\"\""))
+}
+
+/// The text naming sequence `name` of `schema` as a bound default stores it: a part in double
+/// quotes only when it needs them (`public.s`, `app."MixedCase"`).
+fn bound_sequence_text(schema: &str, name: &str) -> String {
+    let part = |p: &str| {
+        let plain = p
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && p.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if plain { p.to_owned() } else { quoted_part(p) }
+    };
+    format!("{}.{}", part(schema), part(name))
+}
+
+/// The `(schema, name)` of the sequence filed under `key`.
+///
+/// # Errors
+/// Storage errors.
+fn sequence_key_parts(
+    key: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(String, String), Error> {
+    if !key.contains('.') {
+        return Ok((nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned()));
+    }
+    let filed = super::object_schema::filed_in(engine, txn, super::object_schema::SEQUENCE, key)?;
+    if let Some(schema) = filed {
+        if schema == nusadb_core::PUBLIC_SCHEMA {
+            return Ok((schema, key.to_owned()));
+        }
+        if let Some(name) = key
+            .strip_prefix(schema.as_str())
+            .and_then(|r| r.strip_prefix('.'))
+        {
+            return Ok((schema.clone(), name.to_owned()));
+        }
+    }
+    let (schema, name) = key
+        .split_once('.')
+        .unwrap_or((nusadb_core::PUBLIC_SCHEMA, key));
+    Ok((schema.to_owned(), name.to_owned()))
+}
+
+/// Bind the sequence names of the default `sql` declared for a column of type `ty` of a table in
+/// `table_schema`, returning the text to store. Each name a sequence function gives is resolved
+/// now, as the declaring statement resolves any sequence name (a qualified name in its schema,
+/// an unqualified one through the session's temporary schema and search path), and written back
+/// schema-qualified: `nextval('orders_id_seq')` is stored as `nextval('public.orders_id_seq')`.
+/// A row that takes the default later draws from that sequence whatever the writing session's
+/// search path, and a drop of the sequence finds the default by that name alone. A `SERIAL`
+/// sentinel, a generated expression and a default with no sequence function are stored as they
+/// are.
+///
+/// # Errors
+/// `42704` for a sequence that does not exist; `0A000` for a sequence name the default computes
+/// or does not write as a plain string literal, and for a temporary sequence named by the default
+/// of a table outside its schema; storage errors.
+pub(super) fn bind_default_sequences(
+    sql: &str,
+    ty: ColumnType,
+    table_schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<String, Error> {
+    if draws_from_sequence(sql) || generated_expr(sql).is_some() || !mentions_sequence_call(sql) {
+        return Ok(sql.to_owned());
+    }
+    let catalog = StoredExprCatalog { engine, txn };
+    // The statement checked the default already; one this reading cannot analyze calls no
+    // sequence function a row could reach.
+    let Ok(typed) = crate::analyzer::analyze_default_expr(sql, ty, &catalog) else {
+        return Ok(sql.to_owned());
+    };
+    if !super::ops::contains_sequence_function(&typed) {
+        return Ok(sql.to_owned());
+    }
+    if !super::ops::sequence_names_are_literals(&typed) {
+        return Err(computed_name_refusal());
+    }
+    let bound = crate::parser::rewrite_sequence_names(sql, &mut |text| {
+        let key = super::ops::sequence_key(engine, text)?;
         if engine.lookup_sequence(&key)?.is_none() {
             return Err(Error::ObjectNotFound(format!(
                 "sequence \"{text}\" does not exist"
             )));
         }
+        let (schema, name) = sequence_key_parts(&key, engine, txn)?;
+        if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema != table_schema {
+            return Err(Error::Unsupported(format!(
+                "the default of a column of a table that is not temporary cannot use the \
+                 temporary sequence \"{text}\""
+            )));
+        }
+        let written = bound_sequence_text(&schema, &name);
+        // The stored name must find this sequence again, and only it.
+        let again = stored_sequence(&written, table_schema, engine, txn)?;
+        if again.is_none_or(|(s, n)| crate::analyzer::qualified_display(&s, &n) != key) {
+            return Err(Error::Unsupported(format!(
+                "the sequence \"{text}\" cannot be named in a column default"
+            )));
+        }
+        Ok(written)
+    })?;
+    // Every name must now be bound: one written in a form the rewrite does not reach
+    // (`nextval(CAST('s' AS regclass))`) is refused rather than left to a writer's search path.
+    let typed = crate::analyzer::analyze_default_expr(&bound, ty, &catalog)?;
+    let all_bound = super::ops::sequence_literals(&typed)
+        .iter()
+        .all(|text| sequence_text_parts(text).is_some_and(|parts| parts.len() == 2));
+    if !all_bound {
+        return Err(computed_name_refusal());
     }
-    Ok(())
+    Ok(bound)
 }
 
 /// Whether the default text `sql` may call a sequence function: a cheap filter before parsing it.
@@ -934,28 +1245,24 @@ fn mentions_sequence_call(sql: &str) -> bool {
 }
 
 /// The columns, as `(table catalog key, column)`, whose default calls a sequence function naming
-/// the sequence `key` of schema `schema` (a `SERIAL` or identity column's sentinel is not among
-/// them; see [`tables_drawing_from`]). A qualified name in the default means that schema's
-/// sequence. An unqualified one means the sequence it finds now through the session's search
-/// path, and also a sequence of that name in the schema of the default's own table, since a row
-/// written there by a session whose search path starts with that schema finds it.
+/// the sequence `key` (a `SERIAL` or identity column's sentinel is not among them; see
+/// [`tables_drawing_from`]). A default names the sequence its bound, schema-qualified name finds
+/// ([`bind_default_sequences`]); an unqualified name stored by an earlier release is read as the
+/// row that takes the default reads it ([`stored_sequence`]). The session that drops the sequence
+/// plays no part.
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn columns_naming_sequence(
     key: &str,
-    schema: &str,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(String, String)>, Error> {
-    let bare = key.rsplit_once('.').map_or(key, |(_, name)| name);
-    let bare_lower = bare.to_lowercase();
     let mut out = Vec::new();
     for (table, column, sql) in all_defaults(engine, txn)? {
         if draws_from_sequence(&sql)
             || generated_expr(&sql).is_some()
             || !mentions_sequence_call(&sql)
-            || !sql.to_lowercase().contains(&bare_lower)
         {
             continue;
         }
@@ -971,12 +1278,15 @@ pub(super) fn columns_naming_sequence(
         else {
             continue;
         };
-        let names_it = super::ops::sequence_literals(&typed).iter().any(|text| {
-            super::ops::sequence_key(engine, text).is_ok_and(|found| found == key)
-                || (table_schema == schema
-                    && crate::analyzer::sequence_name_parts(text)
-                        .is_some_and(|parts| matches!(parts.as_slice(), [only] if only == bare)))
-        });
+        let mut names_it = false;
+        for text in super::ops::sequence_literals(&typed) {
+            if let Some((schema, name)) = stored_sequence(&text, table_schema, engine, txn)?
+                && crate::analyzer::qualified_display(&schema, &name) == key
+            {
+                names_it = true;
+                break;
+            }
+        }
         if names_it {
             out.push((table, column));
         }
