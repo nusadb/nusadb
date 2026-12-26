@@ -162,11 +162,12 @@ async fn types_and_domains_live_in_any_schema() {
     assert_eq!(
         one(
             root,
-            "SELECT attribute_udt_name FROM information_schema.attributes \
+            "SELECT attribute_udt_schema || '|' || attribute_udt_name \
+             FROM information_schema.attributes \
              WHERE udt_schema = 'public' AND udt_name = 'outer_pair'",
         )
         .await,
-        "app.pair"
+        "app|pair"
     );
     // Comments, owners and privileges go with the schema's type.
     ok(root, "COMMENT ON TYPE app.mood IS 'feeling'").await;

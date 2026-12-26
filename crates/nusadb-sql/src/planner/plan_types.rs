@@ -642,8 +642,10 @@ impl InfoSchemaView {
                 int("character_maximum_length"),
                 int("numeric_precision"),
                 int("numeric_scale"),
-                // The field's declared type as written in `CREATE TYPE`, which names the type for a
-                // field whose `data_type` is `USER-DEFINED` (a nested composite or an enum).
+                // For a field whose `data_type` is `USER-DEFINED` (a nested composite type), the
+                // schema and name of its type; for a field of a built-in type, no schema and the
+                // type as written in `CREATE TYPE`.
+                text("attribute_udt_schema"),
                 text("attribute_udt_name"),
             ],
             Self::System(catalog) => catalog

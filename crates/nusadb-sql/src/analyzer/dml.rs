@@ -102,15 +102,16 @@ fn analyze_insert_named(
         .iter()
         .filter_map(|&index| table.columns.get(index).cloned())
         .collect();
-    // For each target column, its user-defined composite type name (if it is a composite column).
-    // A composite column stores as `TEXT`, so a `ROW(...)` / text value is coerced to its type here.
+    // For each target column, the reference naming its user-defined composite type (if it is a
+    // composite column). A composite column stores as `TEXT`, so a `ROW(...)` / text value is
+    // coerced to its type here.
     let mut composite_targets: Vec<Option<String>> = Vec::with_capacity(target_columns.len());
     for column in &target_columns {
-        composite_targets.push(catalog.lookup_composite_column(
-            &table.schema,
-            &table.name,
-            &column.name,
-        )?);
+        let key = catalog.lookup_composite_column(&table.schema, &table.name, &column.name)?;
+        composite_targets.push(
+            key.map(|key| super::type_key_reference(catalog, &key))
+                .transpose()?,
+        );
     }
 
     let source = match ins.source {
@@ -139,7 +140,7 @@ fn analyze_insert_named(
                             Some(type_name) if !super::typecheck::is_bare_null(expr) => {
                                 let wrapped = ast::Expr::CastNamed {
                                     expr: Box::new(expr.clone()),
-                                    type_name: super::type_key_reference(catalog, type_name)?,
+                                    type_name: type_name.clone(),
                                     try_cast: false,
                                 };
                                 Some(analyze_insert_value(&wrapped, column, catalog)?)

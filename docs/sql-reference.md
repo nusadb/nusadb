@@ -639,8 +639,9 @@ SELECT id, (p).* FROM cpx ORDER BY id;
 
 The fields of every composite type are listed in `information_schema.attributes` (`udt_schema`,
 `udt_name`, `attribute_name`, `ordinal_position`, `data_type`, the length, precision and scale
-columns, and `attribute_udt_name`, which names the type of a field of a composite type, as
-`schema.name` outside the default schema), and the types themselves, with their schemas, in
+columns, and `attribute_udt_schema` and `attribute_udt_name`, which name the type of a field of
+a composite type; for a field of a built-in type the schema is null and the name is the type as
+written), and the types themselves, with their schemas, in
 `information_schema.user_defined_types`. Types carry no privileges, so
 every role can read both.
 

@@ -4472,7 +4472,8 @@ fn info_schema_user_defined_types(
 
 /// `information_schema.attributes`: one row per field of every composite type, numbered from 1 in
 /// declared order. A field of a built-in type reports its standard `data_type` name; a field of a
-/// nested composite or an enum reports `USER-DEFINED`, with its type named in `attribute_udt_name`.
+/// nested composite reports `USER-DEFINED`, with its type named by `attribute_udt_schema` and
+/// `attribute_udt_name`.
 fn info_schema_attributes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let nullable_int =
         |v: Option<u32>| v.map_or(ast::Value::Null, |n| ast::Value::Int(i64::from(n)));
@@ -4487,6 +4488,17 @@ fn info_schema_attributes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
         for (pos, (field, type_sql)) in fields.into_iter().enumerate() {
             let ty = crate::parser::parse_column_type(&type_sql).ok();
             let data_type = ty.map_or("USER-DEFINED", info_schema_data_type);
+            // A field of a user-defined type holds its type key: split as the type's own row is.
+            let (udt_schema, udt_name) = if ty.is_some() {
+                (ast::Value::Null, type_sql)
+            } else {
+                let (schema, name) = super::object_schema::default_schema_split(
+                    &attributed,
+                    super::object_schema::TYPE,
+                    &type_sql,
+                );
+                (ast::Value::Text(schema), name)
+            };
             rows.push(vec![
                 catalog_name(),
                 ast::Value::Text(schema.clone()),
@@ -4499,7 +4511,8 @@ fn info_schema_attributes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
                 nullable_int(ty.and_then(char_max_length)),
                 nullable_int(ty.and_then(numeric_precision)),
                 nullable_int(ty.and_then(numeric_scale)),
-                ast::Value::Text(type_sql),
+                udt_schema,
+                ast::Value::Text(udt_name),
             ]);
         }
     }
