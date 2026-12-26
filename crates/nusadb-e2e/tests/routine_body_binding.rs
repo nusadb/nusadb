@@ -1,0 +1,430 @@
+//! The body of a routine resolves its names as they were when the routine was made: a SQL
+//! function's unqualified tables, functions and sequences are bound to the schemas they resolved
+//! to then, and any other name of a routine body is looked up in the search path kept with it. The
+//! search path and the temporary objects of the role that calls it, directly or through a policy,
+//! a view, a materialized view, a trigger, a default, a `CHECK` or another routine, never change
+//! what it reads.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
+)]
+
+mod wire_session;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::StorageEngine;
+use wire_session::{Conn, Db, ROOT, ok, one, open, refused, run_as, session};
+
+/// The tables, functions and grants the tests share, made by `root` under the default path, and a
+/// schema `alice` that `alice` may create in, first on her default path.
+async fn setup(db: &mut Db) {
+    for sql in [
+        "CREATE SCHEMA alice",
+        "GRANT USAGE, CREATE ON SCHEMA alice TO alice",
+        "CREATE TABLE flags (on_ BOOLEAN)",
+        "INSERT INTO flags VALUES (false)",
+        "GRANT SELECT ON flags TO alice",
+        "CREATE FUNCTION allowed() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT (SELECT bool_or(on_) FROM flags) $$",
+        "CREATE FUNCTION allowed_ns() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN (SELECT bool_or(on_) FROM flags); END $$",
+        "CREATE TABLE secrets (id INT, body TEXT)",
+        "INSERT INTO secrets VALUES (1, 's1'), (2, 's2')",
+        "ALTER TABLE secrets ENABLE ROW LEVEL SECURITY",
+        "GRANT SELECT, INSERT ON secrets TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+}
+
+/// `alice` makes `alice.flags` holding `true`, ahead of `public.flags` on her path.
+async fn shadow_flags(alice: &mut Conn) {
+    ok(alice, "CREATE TABLE alice.flags (on_ BOOLEAN)").await;
+    ok(alice, "INSERT INTO alice.flags VALUES (true)").await;
+}
+
+/// A policy calling a SQL function keeps hiding the rows after the reader makes a table of the
+/// function's table name ahead of it on her path; so does a `WITH CHECK` policy for a write, and a
+/// policy calling a NusaScript function.
+#[tokio::test]
+async fn a_policy_function_reads_what_it_was_made_over() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE POLICY gate ON secrets FOR SELECT TO alice USING (allowed())",
+        "CREATE POLICY add ON secrets FOR INSERT TO alice WITH CHECK (allowed_ns())",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let count = "SELECT count(*) FROM secrets";
+    assert_eq!(one(&mut db.alice, count).await, "0");
+    shadow_flags(&mut db.alice).await;
+    assert_eq!(one(&mut db.alice, count).await, "0");
+    refused(
+        &mut db.alice,
+        "INSERT INTO secrets VALUES (3, 's3')",
+        "42501",
+    )
+    .await;
+    // A temporary table of the name does not stand in for it either.
+    ok(&mut db.alice, "DROP TABLE alice.flags").await;
+    ok(&mut db.alice, "CREATE TEMP TABLE flags (on_ BOOLEAN)").await;
+    ok(&mut db.alice, "INSERT INTO flags VALUES (true)").await;
+    assert_eq!(one(&mut db.alice, count).await, "0");
+    refused(
+        &mut db.alice,
+        "INSERT INTO secrets VALUES (3, 's3')",
+        "42501",
+    )
+    .await;
+    // The table it was made over decides.
+    ok(&mut db.root, "UPDATE flags SET on_ = true").await;
+    assert_eq!(one(&mut db.alice, count).await, "2");
+    ok(&mut db.alice, "INSERT INTO secrets VALUES (3, 's3')").await;
+}
+
+/// A function's table, the function it calls and the sequence it advances stay the ones its
+/// creation resolved, whatever the caller puts ahead of them; so does the type it casts to.
+#[tokio::test]
+async fn a_function_body_keeps_its_table_function_type_and_sequence() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE TABLE prices (v INT)",
+        "INSERT INTO prices VALUES (5)",
+        "GRANT SELECT ON prices TO alice",
+        "CREATE FUNCTION price() RETURNS INT LANGUAGE sql AS $$ SELECT (SELECT v FROM prices) $$",
+        "CREATE FUNCTION helper() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'public' $$",
+        "CREATE FUNCTION calls_helper() RETURNS TEXT LANGUAGE sql AS $$ SELECT helper() $$",
+        "CREATE TYPE mood AS ENUM ('ok', 'bad')",
+        "CREATE FUNCTION mood_ok() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT CAST('ok' AS mood) IS NOT NULL $$",
+        "CREATE SEQUENCE ids START 1",
+        "GRANT USAGE ON SEQUENCE ids TO alice",
+        "CREATE FUNCTION next_id() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('ids') $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let alice = &mut db.alice;
+    assert_eq!(one(alice, "SELECT price()").await, "5");
+    assert_eq!(one(alice, "SELECT calls_helper()").await, "public");
+    assert_eq!(one(alice, "SELECT mood_ok()").await, "true");
+    assert_eq!(one(alice, "SELECT next_id()").await, "1");
+    for sql in [
+        "CREATE TABLE alice.prices (v INT)",
+        "INSERT INTO alice.prices VALUES (999)",
+        "CREATE FUNCTION alice.helper() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'alice' $$",
+        "CREATE SEQUENCE alice.ids START 1000",
+        "CREATE TYPE alice.mood AS ENUM ('x')",
+    ] {
+        ok(alice, sql).await;
+    }
+    for search_path in ["alice, public", "\"$user\", public"] {
+        ok(alice, &format!("SET search_path = {search_path}")).await;
+        assert_eq!(one(alice, "SELECT price()").await, "5", "{search_path}");
+        assert_eq!(
+            one(alice, "SELECT calls_helper()").await,
+            "public",
+            "{search_path}"
+        );
+        assert_eq!(
+            one(alice, "SELECT mood_ok()").await,
+            "true",
+            "{search_path}"
+        );
+    }
+    assert_eq!(one(alice, "SELECT next_id()").await, "2");
+    assert_eq!(one(alice, "SELECT nextval('ids')").await, "1000");
+}
+
+/// A body made under a path that does not start with the default schema reads the views of that
+/// path, and its own common table expressions, recursive or not, as any query does.
+#[tokio::test]
+async fn a_body_reads_its_views_and_common_table_expressions() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "GRANT USAGE ON SCHEMA app TO alice",
+        "CREATE TABLE app.base (v INT)",
+        "INSERT INTO app.base VALUES (4)",
+        "CREATE VIEW app.vbase AS SELECT v FROM app.base",
+        "GRANT SELECT ON app.base, app.vbase TO alice",
+        "SET search_path = app, public",
+        "CREATE FUNCTION public.via_view() RETURNS INT LANGUAGE sql AS \
+         $$ SELECT (SELECT v FROM vbase) $$",
+        "CREATE FUNCTION public.via_cte() RETURNS INT LANGUAGE nusascript AS $$ BEGIN \
+         DECLARE r INT; WITH base AS (SELECT v + 1 AS v FROM app.base) SELECT v INTO r FROM base; \
+         RETURN r; END $$",
+        "CREATE FUNCTION public.via_rec() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         DECLARE t BIGINT; WITH RECURSIVE base (n) AS \
+         (SELECT 1 UNION ALL SELECT n + 1 FROM base WHERE n < 3) SELECT sum(n) INTO t FROM base; \
+         RETURN t; END $$",
+        "CREATE TABLE app.out (v INT)",
+        "GRANT INSERT, SELECT ON app.out TO alice",
+        "CREATE PROCEDURE public.via_proc() AS $$ \
+         WITH base AS (SELECT v + 10 AS v FROM app.base) INSERT INTO out SELECT v FROM base $$",
+        "RESET search_path",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE VIEW alice.vbase AS SELECT 99 AS v",
+        "CREATE TABLE alice.base (v INT)",
+        "CREATE TABLE alice.out (v INT)",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    for conn in [&mut db.root, &mut db.alice] {
+        assert_eq!(one(conn, "SELECT via_view()").await, "4");
+        assert_eq!(one(conn, "SELECT via_cte()").await, "5");
+        assert_eq!(one(conn, "SELECT via_rec()").await, "6");
+        ok(conn, "CALL via_proc()").await;
+    }
+    assert_eq!(
+        one(&mut db.root, "SELECT string_agg(v::TEXT, ',') FROM app.out").await,
+        "14,14"
+    );
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) FROM alice.out").await,
+        "0"
+    );
+}
+
+/// A function called from a view that runs with its owner's rights reads what the function was
+/// made over, for any reader; so do a function a materialized view's refresh or its incremental
+/// upkeep calls, and a trigger function.
+#[tokio::test]
+async fn every_call_site_reads_what_the_function_was_made_over() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE VIEW v_allowed AS SELECT allowed() AS a",
+        "GRANT SELECT ON v_allowed TO alice",
+        "CREATE TABLE prices (v INT)",
+        "INSERT INTO prices VALUES (5)",
+        "GRANT SELECT ON prices TO alice",
+        "CREATE FUNCTION price() RETURNS INT LANGUAGE sql AS $$ SELECT (SELECT v FROM prices) $$",
+        "CREATE TABLE orders (id BIGINT, k TEXT)",
+        "GRANT INSERT, SELECT ON orders TO alice",
+        "CREATE MATERIALIZED VIEW mv AS SELECT price() AS p",
+        "CREATE TABLE audit (who TEXT)",
+        "GRANT INSERT, SELECT ON audit TO alice",
+        "CREATE FUNCTION note() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO audit VALUES ('noted'); RETURN NEW; END $$",
+        "CREATE TRIGGER t_note AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION note()",
+        "CREATE TABLE items (id INT)",
+        "GRANT INSERT ON items TO alice",
+        "CREATE FUNCTION lim() RETURNS INT LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$",
+        "CREATE FUNCTION threshold() RETURNS INT LANGUAGE sql STABLE AS $$ SELECT lim() $$",
+        "CREATE MATERIALIZED VIEW big WITH (incremental = true) AS \
+         SELECT id FROM items WHERE id > threshold()",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    shadow_flags(&mut db.alice).await;
+    for sql in [
+        "CREATE TABLE alice.prices (v INT)",
+        "INSERT INTO alice.prices VALUES (999)",
+        "CREATE TABLE alice.audit (who TEXT)",
+        "CREATE FUNCTION alice.lim() RETURNS INT LANGUAGE sql IMMUTABLE AS $$ SELECT 100 $$",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    let alice = &mut db.alice;
+    assert_eq!(one(alice, "SELECT a FROM v_allowed").await, "false");
+    ok(alice, "INSERT INTO orders VALUES (1, 'x')").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM public.audit").await, "1");
+    assert_eq!(one(alice, "SELECT count(*) FROM alice.audit").await, "0");
+    ok(alice, "INSERT INTO items VALUES (50)").await;
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM big").await, "1");
+    // The owner refreshing under a path that reaches `alice` first.
+    ok(&mut db.root, "SET search_path = alice, public").await;
+    ok(&mut db.root, "UPDATE public.prices SET v = 7").await;
+    ok(&mut db.root, "REFRESH MATERIALIZED VIEW public.mv").await;
+    assert_eq!(one(&mut db.root, "SELECT p FROM public.mv").await, "7");
+}
+
+/// A procedure's body writes where it was made to, whoever calls it; it can still work with a
+/// temporary table, which it looks in after its path.
+#[tokio::test]
+async fn a_procedure_body_resolves_through_its_path() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    for sql in [
+        "CREATE TABLE log (v TEXT)",
+        "GRANT INSERT, SELECT ON log TO alice",
+        "CREATE PROCEDURE note_it() LANGUAGE sql AS $$ INSERT INTO log VALUES ('noted') $$",
+        "CREATE PROCEDURE scratch() LANGUAGE sql AS \
+         $$BEGIN CREATE TEMP TABLE scratch_rows (v INT); INSERT INTO scratch_rows VALUES (1); END$$",
+        "CREATE PROCEDURE more(OUT n INT) LANGUAGE sql AS \
+         $$ INSERT INTO scratch_rows VALUES (2); SELECT count(*) FROM scratch_rows $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let alice = &mut db.alice;
+    ok(alice, "CREATE TABLE alice.log (v TEXT)").await;
+    ok(alice, "CALL note_it()").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "1");
+    assert_eq!(one(alice, "SELECT count(*) FROM alice.log").await, "0");
+    ok(alice, "CREATE TEMP TABLE log (v TEXT)").await;
+    ok(alice, "CALL note_it()").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "2");
+    ok(alice, "CALL scratch()").await;
+    assert_eq!(one(alice, "CALL more(NULL)").await, "2");
+    assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "2");
+}
+
+/// A table the body was bound to and that is dropped since is not found, though another schema on
+/// the caller's or the routine's path holds one of the name; `CREATE OR REPLACE` and `ALTER
+/// FUNCTION ... OWNER TO` bind the body again, to what its names resolve to then.
+#[tokio::test]
+async fn a_dropped_binding_fails_and_a_replacement_binds_again() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.t (v INT)",
+        "INSERT INTO app.t VALUES (1)",
+        "SET search_path = app, public",
+        "CREATE FUNCTION public.f() RETURNS INT LANGUAGE sql AS $$ SELECT (SELECT v FROM t) $$",
+        "RESET search_path",
+        "CREATE TABLE public.t (v INT)",
+        "INSERT INTO public.t VALUES (2)",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(one(root, "SELECT f()").await, "1");
+    ok(root, "DROP TABLE app.t").await;
+    refused(root, "SELECT f()", "42P01").await;
+    ok(root, "SET search_path = app, public").await;
+    refused(root, "SELECT f()", "42P01").await;
+    ok(root, "RESET search_path").await;
+    // Given away, it is bound again through the path it keeps: `app` holds no `t` now.
+    ok(root, "ALTER FUNCTION f() OWNER TO owner").await;
+    assert_eq!(one(root, "SELECT f()").await, "2");
+    ok(root, "CREATE TABLE app.t (v INT)").await;
+    ok(root, "INSERT INTO app.t VALUES (3)").await;
+    assert_eq!(one(root, "SELECT f()").await, "2");
+    // Made again under a path that reaches `app` first, it reads `app.t`.
+    ok(root, "SET search_path = app, public").await;
+    ok(
+        root,
+        "CREATE OR REPLACE FUNCTION public.f() RETURNS INT LANGUAGE sql AS \
+         $$ SELECT (SELECT v FROM t) $$",
+    )
+    .await;
+    ok(root, "RESET search_path").await;
+    assert_eq!(one(root, "SELECT f()").await, "3");
+}
+
+/// A statement calling a function gives every role the function's answer, run again in one
+/// session, by another session, after `SET ROLE`, and as a prepared statement.
+#[tokio::test]
+async fn cached_and_prepared_plans_answer_alike_for_every_role() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    let call = "SELECT allowed()";
+    for extended in [false, true] {
+        for _ in 0..2 {
+            assert_eq!(
+                run_as(&mut db.root, call, extended).await.unwrap()[0][0].as_deref(),
+                Some("false")
+            );
+        }
+    }
+    shadow_flags(&mut db.alice).await;
+    for extended in [false, true] {
+        for _ in 0..2 {
+            assert_eq!(
+                run_as(&mut db.alice, call, extended).await.unwrap()[0][0].as_deref(),
+                Some("false")
+            );
+        }
+    }
+    let mut again = session(&db, "alice").await;
+    assert_eq!(one(&mut again, call).await, "false");
+    for sql in [
+        "GRANT alice TO owner",
+        "GRANT USAGE ON SCHEMA alice TO owner",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.owner, "SET ROLE alice").await;
+    ok(&mut db.owner, "SET search_path = alice, public").await;
+    for extended in [false, true] {
+        assert_eq!(
+            run_as(&mut db.owner, call, extended).await.unwrap()[0][0].as_deref(),
+            Some("false")
+        );
+    }
+}
+
+/// A copy of the fixture's log in `dir`, opened as a server opens a database.
+///
+/// The fixture `routines_from_an_earlier_release.wal` is the log of a database an earlier release
+/// wrote, whose routines keep no record of the names their bodies resolve:
+///
+/// - roles `owner` and `alice`, schemas `owner` (where `owner` and `alice` hold `USAGE`) and
+///   `alice` (where `alice` holds `USAGE` and `CREATE`);
+/// - `flags (on_ BOOLEAN)` holding `false`, readable by `alice`; the SQL function `allowed()`,
+///   `SELECT (SELECT bool_or(on_) FROM flags)`, and the NusaScript function `allowed_ns()`, which
+///   returns the same;
+/// - `secrets (id INT, body TEXT)` holding two rows, with row-level security on and the policy
+///   `gate` (`FOR SELECT TO alice USING (allowed())`), readable by `alice`;
+/// - `log (v TEXT)`, which `alice` may read and write, and the procedure `note_it()`, `INSERT
+///   INTO log VALUES ('noted')`;
+/// - `owner.marks` holding `'owner'` and `public.marks` holding `'public'`, both readable by
+///   `owner` and `alice`, and `public.whose_marks()`, `SELECT (SELECT v FROM marks)`, made by
+///   `owner`, whose path then reached `owner.marks`.
+fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
+    let wal = dir.join("btree.wal");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/routines_from_an_earlier_release.wal"),
+        &wal,
+    )
+    .expect("copy the fixture");
+    Arc::new(BtreeEngine::open(&wal).expect("open the engine"))
+}
+
+/// A routine an earlier release made resolves its names as if made under the default path, with
+/// its owner as `$user`: the caller's path and tables play no part.
+#[tokio::test]
+async fn a_routine_an_earlier_release_made_resolves_through_the_default_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    let mut alice = open(&engine, "alice").await;
+    let count = "SELECT count(*) FROM secrets";
+    assert_eq!(one(&mut alice, count).await, "0");
+    shadow_flags(&mut alice).await;
+    ok(&mut alice, "CREATE TABLE alice.log (v TEXT)").await;
+    ok(&mut alice, "CREATE TABLE alice.marks (v TEXT)").await;
+    ok(&mut alice, "INSERT INTO alice.marks VALUES ('alice')").await;
+    for search_path in ["\"$user\", public", "alice, public"] {
+        ok(&mut alice, &format!("SET search_path = {search_path}")).await;
+        assert_eq!(one(&mut alice, count).await, "0", "{search_path}");
+        assert_eq!(one(&mut alice, "SELECT allowed()").await, "false");
+        assert_eq!(one(&mut alice, "SELECT allowed_ns()").await, "false");
+        assert_eq!(one(&mut alice, "SELECT whose_marks()").await, "owner");
+    }
+    ok(&mut alice, "CALL note_it()").await;
+    assert_eq!(
+        one(&mut alice, "SELECT count(*) FROM public.log").await,
+        "1"
+    );
+    assert_eq!(one(&mut alice, "SELECT count(*) FROM alice.log").await, "0");
+    // `$user` is the routine's owner, not the caller.
+    assert_eq!(one(&mut root, "SELECT whose_marks()").await, "owner");
+    ok(&mut root, "SET search_path = alice, public").await;
+    assert_eq!(one(&mut root, "SELECT whose_marks()").await, "owner");
+}
