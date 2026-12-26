@@ -564,6 +564,236 @@ fn a_full_scan_sees_a_committed_insert_under_an_uncommitted_update() {
     f.engine.rollback(z).unwrap();
 }
 
+/// A second table, `y`, next to the fixture's.
+fn other_table(f: &Fixture) -> TableId {
+    let txn = f.engine.begin(RC).unwrap();
+    let y = f
+        .engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: "public".to_owned(),
+                name: "y".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    ty: ColumnType::Bytes,
+                    nullable: false,
+                }],
+            },
+        )
+        .unwrap();
+    f.engine.commit(txn).unwrap();
+    y
+}
+
+/// How the first transaction reads the fixture's table.
+#[derive(Clone, Copy, Debug)]
+enum ReadBy {
+    FullScan,
+    Index,
+}
+
+/// `x` reads table `t` and writes `y`; `emptier` reads `y` in full and then empties `t`, either by
+/// dropping and recreating it (the way `TRUNCATE` empties a table) or by deleting its rows. It
+/// commits, or with `emptier_commits = false` is still open, when `x` commits. Returns `x`'s outcome.
+fn empty_after_read(
+    read_by: ReadBy,
+    drop_it: bool,
+    emptier_commits: bool,
+) -> nusadb_core::Result<()> {
+    let f = fixture(false, 1..=10);
+    let other = other_table(&f);
+    let x = f.engine.begin(SER).unwrap();
+    match read_by {
+        ReadBy::FullScan => {
+            let mut scan = f.engine.scan(x, f.table).unwrap();
+            while scan.try_next().unwrap().is_some() {}
+        },
+        ReadBy::Index => assert_eq!(f.range(x, 1, 10).len(), 10),
+    }
+    f.engine.insert(x, other, &row(1, 1)).unwrap();
+    let emptier = f.engine.begin(SER).unwrap();
+    let mut scan = f.engine.scan(emptier, other).unwrap();
+    while scan.try_next().unwrap().is_some() {}
+    drop(scan);
+    if drop_it {
+        f.engine.drop_table(emptier, f.table).unwrap();
+        f.engine
+            .create_table(
+                emptier,
+                &TableDef {
+                    schema: "public".to_owned(),
+                    name: "t".to_owned(),
+                    columns: vec![ColumnDef {
+                        name: "k".to_owned(),
+                        ty: ColumnType::Bytes,
+                        nullable: false,
+                    }],
+                },
+            )
+            .unwrap();
+    } else {
+        for (tid, _) in f.range(emptier, 1, 10) {
+            f.engine.delete(emptier, f.table, tid).unwrap();
+        }
+    }
+    if emptier_commits {
+        f.engine.commit(emptier).unwrap();
+    }
+    let r = f.engine.commit(x);
+    if !emptier_commits {
+        assert!(
+            is_conflict(&f.engine.commit(emptier)),
+            "it read y, which x wrote"
+        );
+    }
+    r
+}
+
+#[test]
+fn a_table_dropped_after_it_was_read_conflicts_like_deleted_rows() {
+    for read_by in [ReadBy::FullScan, ReadBy::Index] {
+        for drop_it in [false, true] {
+            let r = empty_after_read(read_by, drop_it, true);
+            assert!(is_conflict(&r), "{read_by:?} drop={drop_it}: {r:?}");
+        }
+        // A drop still in flight when the reader commits is not a conflict yet; the dropper
+        // then fails on what it read.
+        let r = empty_after_read(read_by, true, false);
+        assert!(r.is_ok(), "{read_by:?} in flight: {r:?}");
+        // A transaction that reads a table and then empties it itself commits.
+        let f = fixture(false, 1..=10);
+        let other = other_table(&f);
+        let x = f.engine.begin(SER).unwrap();
+        read_all(&f, x, f.table, f.index, read_by);
+        f.engine.drop_table(x, f.table).unwrap();
+        create_plain(&f, x, "t");
+        f.engine.insert(x, other, &row(1, 1)).unwrap();
+        f.engine.commit(x).unwrap();
+    }
+}
+
+/// Create table `name` with one `Bytes` column in `txn`.
+fn create_plain(f: &Fixture, txn: TxnId, name: &str) -> TableId {
+    f.engine
+        .create_table(
+            txn,
+            &TableDef {
+                schema: "public".to_owned(),
+                name: name.to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    ty: ColumnType::Bytes,
+                    nullable: false,
+                }],
+            },
+        )
+        .unwrap()
+}
+
+/// Create table `name` with one `Bytes` column in `txn`, and an index on it.
+fn create_named(f: &Fixture, txn: TxnId, name: &str) -> (TableId, IndexId) {
+    let table = create_plain(f, txn, name);
+    let index = f
+        .engine
+        .create_index(
+            txn,
+            &IndexDef {
+                name: format!("{name}_k"),
+                table,
+                columns: vec!["k".to_owned()],
+                key_exprs: Vec::new(),
+                predicate: None,
+                include: Vec::new(),
+                kind: IndexKind::BTree,
+                unique: false,
+            },
+        )
+        .unwrap();
+    (table, index)
+}
+
+/// Read `table` the way `read_by` says, through `index` for an index read.
+fn read_all(f: &Fixture, txn: TxnId, table: TableId, index: IndexId, read_by: ReadBy) {
+    let mut scan = match read_by {
+        ReadBy::FullScan => f.engine.scan(txn, table).unwrap(),
+        ReadBy::Index => f
+            .engine
+            .index_scan_directed_limited(
+                txn,
+                index,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                ScanDirection::Forward,
+                None,
+            )
+            .unwrap(),
+    };
+    while scan.try_next().unwrap().is_some() {}
+}
+
+/// A table this transaction created and read, then lost again to a savepoint rollback (nested or
+/// not) or dropped itself, is no conflict: nobody else could see it, let alone drop it.
+#[test]
+fn tables_this_transaction_created_and_lost_again_are_not_conflicts() {
+    for read_by in [ReadBy::FullScan, ReadBy::Index] {
+        let f = fixture(false, 1..=10);
+        let x = f.engine.begin(SER).unwrap();
+        f.engine.savepoint(x, "a").unwrap();
+        let (tmp, tmp_k) = create_named(&f, x, "tmp");
+        f.engine.insert(x, tmp, &row(1, 1)).unwrap();
+        read_all(&f, x, tmp, tmp_k, read_by);
+        f.engine.rollback_to(x, "a").unwrap();
+        f.insert(x, 100, 1).unwrap();
+        assert!(f.engine.commit(x).is_ok(), "{read_by:?} rolled back");
+
+        let x = f.engine.begin(SER).unwrap();
+        f.engine.savepoint(x, "outer").unwrap();
+        let (one, one_k) = create_named(&f, x, "one");
+        read_all(&f, x, one, one_k, read_by);
+        f.engine.savepoint(x, "inner").unwrap();
+        let (two, two_k) = create_named(&f, x, "two");
+        read_all(&f, x, two, two_k, read_by);
+        f.engine.rollback_to(x, "inner").unwrap();
+        f.engine.rollback_to(x, "outer").unwrap();
+        f.insert(x, 101, 1).unwrap();
+        assert!(f.engine.commit(x).is_ok(), "{read_by:?} nested");
+
+        let x = f.engine.begin(SER).unwrap();
+        f.engine.savepoint(x, "a").unwrap();
+        let (gone, gone_k) = create_named(&f, x, "gone");
+        read_all(&f, x, gone, gone_k, read_by);
+        f.engine.release_savepoint(x, "a").unwrap();
+        f.engine.drop_table(x, gone).unwrap();
+        f.insert(x, 102, 1).unwrap();
+        assert!(
+            f.engine.commit(x).is_ok(),
+            "{read_by:?} released and dropped"
+        );
+    }
+}
+
+/// A drop this transaction rolled back to a savepoint is not its own any more: when another
+/// transaction then drops the table it read and commits first, that is a conflict.
+#[test]
+fn a_drop_rolled_back_to_a_savepoint_does_not_hide_a_later_one() {
+    for read_by in [ReadBy::FullScan, ReadBy::Index] {
+        let f = fixture(false, 1..=10);
+        let other = other_table(&f);
+        let x = f.engine.begin(SER).unwrap();
+        read_all(&f, x, f.table, f.index, read_by);
+        f.engine.savepoint(x, "a").unwrap();
+        f.engine.drop_table(x, f.table).unwrap();
+        f.engine.rollback_to(x, "a").unwrap();
+        let dropper = f.engine.begin(RC).unwrap();
+        f.engine.drop_table(dropper, f.table).unwrap();
+        f.engine.commit(dropper).unwrap();
+        f.engine.insert(x, other, &row(1, 1)).unwrap();
+        let r = f.engine.commit(x);
+        assert!(is_conflict(&r), "{read_by:?}: {r:?}");
+    }
+}
+
 #[test]
 fn a_prepared_reader_is_checked_at_prepare_and_keeps_no_read_set_after() {
     let dir = tempfile::tempdir().unwrap();

@@ -180,7 +180,13 @@ walked from the newest version down, so an in-flight write on top of a committed
 it. Past 4096 ranges (or 1 MiB of range keys) in one table the table is recorded as read in full
 instead, and a range over an index dropped since is checked as the whole table. Unique, primary key
 and foreign key probes read the latest committed state under key locks and are not recorded.
-Per-table write versions let the check skip tables nobody wrote.
+Per-table write versions let the check skip tables nobody wrote. A read table that is gone from the
+catalog at commit was dropped after the read (`TRUNCATE` drops and recreates its table), and the
+drop stamps no row and moves no write version, so it conflicts unless this transaction created the
+table (and lost it again to a savepoint rollback or its own drop), dropped it itself, or the drop is
+still in flight. Each transaction keeps the tables it created, which a savepoint rollback does not
+shrink, and the tables it dropped with the position of each undo entry, which a savepoint rollback
+trims, so telling these cases apart looks up one set per running transaction.
 
 Because no lock waits, no wait cycle can form, and the engine never raises a deadlock error.
 `nusadb_core::Error::Deadlock` and its SQLSTATE `40P01` exist so that clients retrying on class `40`

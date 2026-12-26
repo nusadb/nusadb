@@ -102,7 +102,7 @@ use super::{
     UndoOp, append_commit_marker, corrupt_row, index_not_found, poisoned, table_not_found, tid_of,
     tuple_not_found, unix_time_ms, unknown_txn,
 };
-use crate::idhash::IdSet;
+use crate::idhash::{IdMap, IdSet};
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
 use crate::wal::{LoggedOp, PreparedLock};
 
@@ -1067,6 +1067,8 @@ impl BtreeEngine {
                         reads: IdSet::default(),
                         predicate_reads: HashSet::new(),
                         index_reads: HashMap::new(),
+                        created_tables: IdSet::default(),
+                        dropped_tables: IdMap::default(),
                         locks: Vec::new(),
                         write_versions_at_begin: HashMap::new(),
                         write_bytes: 0,

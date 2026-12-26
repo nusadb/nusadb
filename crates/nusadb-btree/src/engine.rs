@@ -471,6 +471,38 @@ struct TxnDomain {
     next_prepare_seq: u64,
 }
 
+impl TxnDomain {
+    /// Whether a table `state` read (in full or through an index) has been dropped since by a
+    /// transaction that committed or staged its commit. A table is looked up when it is read, so
+    /// one now missing from `cat` was created by this transaction (and dropped again, or rolled
+    /// back to a savepoint), dropped by it, or dropped after the read by a transaction its snapshot
+    /// cannot see. `TRUNCATE` drops its table and creates a new one, so such a drop removed every
+    /// row the read saw without leaving a stamp on any of them, and the per-table write versions
+    /// do not move for it either. A drop still in flight is in its transaction's
+    /// `dropped_tables`; a rolled-back one put the table back.
+    fn read_table_dropped(&self, cat: &Catalog, txn: u64, state: &TxnState) -> bool {
+        state
+            .predicate_reads
+            .iter()
+            .chain(state.index_reads.keys())
+            .filter(|table| {
+                !cat.tables.contains_key(table)
+                    && !state.created_tables.contains(table)
+                    && !state.dropped_tables.contains_key(table)
+            })
+            .any(|table| {
+                match self
+                    .txns
+                    .iter()
+                    .find(|&(&id, other)| id != txn && other.dropped_tables.contains_key(table))
+                {
+                    Some((id, _)) => self.staged.contains(id),
+                    None => true,
+                }
+            })
+    }
+}
+
 impl UndoOp {
     /// The table whose ROW STATE this op mutated (a stamp the antidependency check can see), or
     /// `None` for catalog/index-entry ops — an index-entry move always rides a row op on the
@@ -1798,6 +1830,13 @@ struct TxnState {
     /// too many ranges moves to `predicate_reads` (read in full), and a table already there
     /// records no ranges.
     index_reads: HashMap<u64, TableRangeReads>,
+    /// The tables this transaction created, kept when a savepoint rollback removes one again: a
+    /// table it read and is now gone from the catalog was its own, not dropped by anyone else.
+    created_tables: IdSet<u64>,
+    /// The tables this transaction dropped, each with the position of its undo entry, so a
+    /// savepoint rollback that restores a table forgets its drop. Read by other transactions'
+    /// commit-time checks to tell a drop in flight from a committed one.
+    dropped_tables: IdMap<u64, usize>,
     /// Every lock this transaction holds, released when it ends (commit, rollback, or abort).
     locks: Vec<LockId>,
     /// The per-table write versions observed at `begin` — tracked **only under `SERIALIZABLE`**
@@ -8848,6 +8887,8 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 reads: IdSet::default(),
                 predicate_reads: HashSet::new(),
                 index_reads: HashMap::new(),
+                created_tables: IdSet::default(),
+                dropped_tables: IdMap::default(),
                 locks: Vec::new(),
                 // The FINISHED-instant versions at begin (SSI narrowing) — empty for
                 // levels that never validate reads.
@@ -9080,6 +9121,8 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 .map_or((0, 0), |sp| (sp.undo, sp.locks));
             // Keep the savepoint itself (SQL: ROLLBACK TO leaves it re-usable); drop later ones.
             txn_state.savepoints.truncate(pos + 1);
+            // A drop undone here puts its table back, so it is no longer this transaction's.
+            txn_state.dropped_tables.retain(|_, at| *at < mark);
             (txn_state.undo.split_off(mark), lock_mark)
         };
         // Compensations are appended and the memory undo applied under one catalog guard, so
@@ -11636,6 +11679,15 @@ impl BtreeEngine {
     fn push_undo(&self, txn: u64, op: UndoOp) -> Result<()> {
         self.ensure_healthy()?;
         if let Some(t) = self.txns.lock().map_err(|_| poisoned())?.txns.get_mut(&txn) {
+            match op {
+                UndoOp::CreatedTable { table } => {
+                    t.created_tables.insert(table);
+                },
+                UndoOp::DroppedTable { table, .. } => {
+                    t.dropped_tables.insert(table, t.undo.len());
+                },
+                _ => {},
+            }
             t.undo.push(op);
         }
         Ok(())
@@ -12040,6 +12092,9 @@ impl BtreeEngine {
                     && state.index_reads.is_empty())
             {
                 return Ok(false);
+            }
+            if txns.read_table_dropped(&cat, txn, state) {
+                return Ok(true);
             }
             // SSI narrowing: a table whose write version has not moved since this
             // transaction began provably had no concurrent committer (or stager) write a row

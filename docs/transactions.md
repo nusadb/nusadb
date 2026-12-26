@@ -110,7 +110,8 @@ first to commit succeeds and the second fails. What counts as read depends on ho
 found.
 
 A full scan of a table reads the whole table. Any row another transaction inserted, changed or
-deleted in it is a conflict, whether or not the row matched the `WHERE`.
+deleted in it is a conflict, whether or not the row matched the `WHERE`. A `TRUNCATE` or
+`DROP TABLE` of a table read in full or through an index counts as deleting every row in it.
 
 A read through an index reads the range of keys it covered, also when it found nothing there. That
 holds for a lookup by key or primary key, a range, an `ORDER BY ... LIMIT` served from the index,

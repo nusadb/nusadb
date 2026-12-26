@@ -1,8 +1,9 @@
 //! `SERIALIZABLE` over the wire when the reads go through an index. Two sessions each read what the
 //! other then writes, through a point lookup, an empty lookup, a range, an ordered `LIMIT`, the inner
 //! side of a join, an `IN` list, `= ANY`, a primary key or a correlated subquery, and one of them
-//! must fail with `40001`, as it does when the same reads scan the table. Disjoint keys commit, and
-//! `READ COMMITTED` and `REPEATABLE READ` are unchanged.
+//! must fail with `40001`, as it does when the same reads scan the table. A `TRUNCATE` of a table
+//! read counts as a write of what was read. Disjoint keys commit, and `READ COMMITTED` and
+//! `REPEATABLE READ` are unchanged.
 
 #![allow(
     clippy::unwrap_used,
@@ -271,6 +272,108 @@ async fn doctors_cannot_both_sign_up_for_an_empty_shift() {
         ok(&mut db.root, check).await,
         vec![vec![Some("1".to_owned())]]
     );
+}
+
+/// `TRUNCATE` empties its table by dropping and recreating it. Committed after another session read
+/// the table, through an index or in full, it is a write of every row that session read, as a
+/// `DELETE` of them would be.
+#[tokio::test]
+async fn truncate_after_a_read_is_a_write_of_what_was_read() {
+    for (y_read, uses) in [
+        (
+            "SELECT count(*) FROM big WHERE k = 10",
+            "IndexScan: big using big_k",
+        ),
+        ("SELECT count(*) FROM big", "SeqScan: big"),
+    ] {
+        let mut db = Db::new().await;
+        setup(&mut db.root).await;
+        let lines = plan(&mut db.root, y_read).await;
+        assert!(
+            lines.iter().any(|l| l.starts_with(uses)),
+            "{y_read}: {lines:?}"
+        );
+        write_skew_is_refused(
+            [
+                "SELECT count(*) FROM small",
+                y_read,
+                "TRUNCATE big",
+                "INSERT INTO small VALUES (3, 1)",
+            ],
+            "SeqScan: small",
+        )
+        .await;
+    }
+}
+
+/// Run `script` in one session on a fresh database, then `ROLLBACK` whatever is left open.
+/// Returns the SQLSTATE of the first statement refused, if any.
+async fn first_refusal(script: &[&str]) -> Option<String> {
+    let mut db = Db::new().await;
+    setup(&mut db.root).await;
+    let mut conn = open(&db.engine, wire_session::ROOT).await;
+    let mut refused = None;
+    for sql in script {
+        if let Err(code) = run(&mut conn, sql).await {
+            refused = Some(format!("{sql}: {code}"));
+            break;
+        }
+    }
+    let _ = run(&mut conn, "ROLLBACK").await;
+    refused
+}
+
+/// A table a `SERIALIZABLE` transaction created and read, then lost again to `ROLLBACK TO
+/// SAVEPOINT`, nested or not, ordinary or temporary, is no conflict at `COMMIT`; nor is a table it
+/// read and then emptied itself.
+#[tokio::test]
+async fn tables_created_and_lost_again_or_emptied_by_the_reader_commit() {
+    let scripts: [&[&str]; 4] = [
+        &[
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "SAVEPOINT a",
+            "CREATE TABLE sp_tmp (x INT)",
+            "SELECT * FROM sp_tmp",
+            "ROLLBACK TO SAVEPOINT a",
+            "INSERT INTO small VALUES (3, 3)",
+            "COMMIT",
+        ],
+        &[
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "SAVEPOINT a",
+            "CREATE TEMP TABLE sp_tmp (x INT)",
+            "SELECT * FROM sp_tmp",
+            "ROLLBACK TO SAVEPOINT a",
+            "INSERT INTO small VALUES (3, 3)",
+            "COMMIT",
+        ],
+        &[
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "SAVEPOINT a",
+            "CREATE TABLE n1 (x INT)",
+            "CREATE INDEX n1_x ON n1 (x)",
+            "SELECT * FROM n1 WHERE x = 1",
+            "SAVEPOINT b",
+            "CREATE TEMP TABLE n2 (x INT)",
+            "SELECT * FROM n2",
+            "ROLLBACK TO SAVEPOINT b",
+            "ROLLBACK TO SAVEPOINT a",
+            "INSERT INTO small VALUES (3, 3)",
+            "COMMIT",
+        ],
+        &[
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "SELECT count(*) FROM small",
+            "SELECT count(*) FROM big WHERE k = 10",
+            "TRUNCATE small",
+            "TRUNCATE big",
+            "INSERT INTO small VALUES (9, 9)",
+            "COMMIT",
+        ],
+    ];
+    for script in scripts {
+        assert_eq!(first_refusal(script).await, None, "{script:?}");
+    }
 }
 
 #[tokio::test]
