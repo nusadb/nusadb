@@ -615,3 +615,50 @@ async fn a_schema_named_after_the_owner_that_another_role_owns_is_passed_over() 
     assert_eq!(one(&mut db.alice, count).await, "0");
     assert_eq!(one(&mut db.alice, "SELECT allowed_ns()").await, "false");
 }
+
+/// A NusaScript body binds the tables it reads when it is made, as a SQL function's body does: once
+/// the table is dropped the call fails, naming the function, though another schema of the path it
+/// keeps holds a table of the name, even one in the default schema, where every role may create.
+/// A procedure's body does the same.
+#[tokio::test]
+async fn a_nusascript_body_fails_when_a_table_it_was_made_over_is_dropped() {
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.gate (on_ BOOLEAN)",
+        "INSERT INTO app.gate VALUES (false)",
+        "CREATE TABLE app.log (v TEXT)",
+        "GRANT USAGE ON SCHEMA app TO alice",
+        "GRANT SELECT ON app.gate TO alice",
+        "GRANT SELECT, INSERT ON app.log TO alice",
+        "SET search_path = app, public",
+        "CREATE FUNCTION public.open_gate() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN (SELECT bool_or(on_) FROM gate); END $$",
+        "CREATE PROCEDURE public.note() LANGUAGE sql AS \
+         $$ BEGIN INSERT INTO log VALUES ('noted'); END $$",
+        "RESET search_path",
+        "CREATE POLICY gate ON secrets FOR SELECT TO alice USING (open_gate())",
+    ] {
+        ok(root, sql).await;
+    }
+    let alice = &mut db.alice;
+    assert_eq!(one(alice, "SELECT count(*) FROM secrets").await, "0");
+    ok(alice, "CREATE TABLE public.gate (on_ BOOLEAN)").await;
+    ok(alice, "INSERT INTO public.gate VALUES (true)").await;
+    ok(alice, "CREATE TABLE public.log (v TEXT)").await;
+    ok(&mut db.root, "DROP TABLE app.gate").await;
+    ok(&mut db.root, "DROP TABLE app.log").await;
+    let alice = &mut db.alice;
+    refused(alice, "SELECT count(*) FROM secrets", "42P01").await;
+    assert_eq!(
+        error_message(alice, "SELECT count(*) FROM secrets").await,
+        "table app.gate bound by function open_gate() when it was created no longer exists"
+    );
+    assert_eq!(
+        error_message(alice, "CALL note()").await,
+        "table app.log bound by procedure note() when it was created no longer exists"
+    );
+    assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "0");
+}

@@ -22,8 +22,9 @@ use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutinePa
 /// `(name, in_param_count, out_params, param_names, body, schema, params)` text columns, each row
 /// followed by `names` (see [`PROCEDURE_CATALOG_SCHEMA`]). `names` keeps the schemas of the search
 /// path in force when the procedure was made, which its body's names are looked up in wherever it
-/// is called ([`crate::analyzer::RoutineNames`]); a row without it (an earlier release wrote it)
-/// is read as if made under the default path, with the procedure's owner as `$user`.
+/// is called, and what the names resolved to then ([`crate::analyzer::RoutineNames`]); a row
+/// without it (an earlier release wrote it) is read as if made under the default path, with the
+/// procedure's owner as `$user`.
 /// `out_params` and `param_names` are comma-separated lists of the output (`OUT`, `INOUT`) and input
 /// (`IN`, `INOUT`) parameter names; `params` lists every parameter in order with its mode and type
 /// (see [`encode_params`]). Rows written before `schema` and `params` existed have five columns (a
@@ -711,9 +712,10 @@ pub(super) fn load_procedure(
         .find(|p| p.schema == schema && p.name == name))
 }
 
-/// Keep for the procedure `name` of `schema` the path its body resolves through now, as `ALTER
-/// PROCEDURE ... OWNER TO` does: the path it keeps, or for a procedure an earlier release made, the
-/// default path read for its owner, who is the new one by now. A row of a shape older than the
+/// Keep for the procedure `name` of `schema` the path its body resolves through now, and what its
+/// names resolve to through it now, as `ALTER PROCEDURE ... OWNER TO` does: the path it keeps, or
+/// for a procedure an earlier release made, the default path read for its owner, who is the new
+/// one by now. A row of a shape older than the
 /// seven-column one is left as it is; it keeps resolving through the default path read for its
 /// owner.
 ///
@@ -750,7 +752,18 @@ pub(super) fn rebind_procedure(
         ast::ObjectKind::Procedure,
         &super::function::routine_key(schema, name),
     )?;
-    let names = super::function::kept_names(engine, txn, &proc.names(engine, txn)?, &owner)?;
+    let path = proc.names(engine, txn)?.path;
+    let bindings = crate::analyzer::script_body_bindings(
+        &proc.body,
+        &path,
+        &super::ExecCatalog::new(engine, txn),
+    );
+    let names = super::function::kept_names(
+        engine,
+        txn,
+        &crate::analyzer::RoutineNames { bindings, path },
+        &owner,
+    )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
     engine.insert(

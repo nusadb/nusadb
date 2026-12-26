@@ -41,6 +41,7 @@ use crate::planner::{
     WindowExpr, WindowFrame,
 };
 
+mod body_names;
 mod cte_refs;
 mod dcl;
 mod ddl;
@@ -1326,11 +1327,14 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 param_names,
                 out_params,
                 params,
-                body: cp.body,
-                names: RoutineNames {
-                    bindings: NameBindings::default(),
-                    path: routine_creation_path(catalog),
+                names: {
+                    let path = routine_creation_path(catalog);
+                    RoutineNames {
+                        bindings: body_names::script_body_bindings(&cp.body, &path, catalog),
+                        path,
+                    }
                 },
+                body: cp.body,
             }))
         },
         ast::Statement::DropProcedure(dp) => Ok(LogicalPlan::DropProcedure(DropProcedurePlan {
@@ -1402,7 +1406,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 let param_names: Vec<String> = cf.params.iter().map(|p| p.name.clone()).collect();
                 sql_function_body_bindings(&cf.body, &param_names, &types, &path, catalog)
             } else {
-                NameBindings::default()
+                body_names::script_body_bindings(&cf.body, &path, catalog)
             };
             Ok(LogicalPlan::CreateFunction(CreateFunctionPlan {
                 schema,
@@ -3511,6 +3515,16 @@ pub(crate) fn sql_function_body_bindings(
     catalog: &dyn Catalog,
 ) -> NameBindings {
     expr::sql_function_body_bindings(body, param_names, param_types, path, catalog)
+}
+
+/// What the unqualified names of a NusaScript body, or a procedure's SQL statements, resolve to
+/// through `path` alone (see [`body_names::script_body_bindings`]).
+pub(crate) fn script_body_bindings(
+    body: &str,
+    path: &[String],
+    catalog: &dyn Catalog,
+) -> NameBindings {
+    body_names::script_body_bindings(body, path, catalog)
 }
 
 /// Run `work` as the analysis of a routine body whose names `names` hold, over `inner` (see

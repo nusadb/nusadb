@@ -837,16 +837,17 @@ pub(super) fn rebind_function(
         Some(names) => names.path.clone(),
         None => default_routine_names(engine, txn, ast::ObjectKind::Function, schema, name)?.path,
     };
+    let catalog = super::ExecCatalog::new(engine, txn);
     let bindings = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
         crate::analyzer::sql_function_body_bindings(
             &f.body,
             &f.param_names,
             &input_types(f.param_count, &f.param_types),
             &path,
-            &super::ExecCatalog::new(engine, txn),
+            &catalog,
         )
     } else {
-        crate::analyzer::NameBindings::default()
+        crate::analyzer::script_body_bindings(&f.body, &path, &catalog)
     };
     let owner = crate::rbac::object_owner(
         engine,

@@ -337,8 +337,8 @@ async fn a_body_keeps_the_search_path_it_was_made_under() {
         &["11|8", "21|4", "31|4", "41|4", "51|4"],
     )
     .await;
-    // A body's name is looked up in the schemas of the path it was made under, in order, so a
-    // schema of that path takes the name once it holds a table of it; a `DO` block resolves its
+    // A procedure's body binds the tables it reads when it is made, so a table of the name made
+    // later in an earlier schema of its path does not take the name; a `DO` block resolves its
     // names through the session's path.
     all(
         &mut su,
@@ -352,8 +352,8 @@ async fn a_body_keeps_the_search_path_it_was_made_under() {
         ],
     )
     .await;
-    rows(&mut su, "SELECT v FROM public.pubonly", &["1", "1"]).await;
-    rows(&mut su, "SELECT v FROM app.pubonly ORDER BY v", &["1", "2"]).await;
+    rows(&mut su, "SELECT v FROM public.pubonly", &["1", "1", "1"]).await;
+    rows(&mut su, "SELECT v FROM app.pubonly ORDER BY v", &["2"]).await;
 }
 
 /// A function's body finds neither the session's temporary table of a name nor the calling role's
