@@ -1902,6 +1902,10 @@ impl TxnState {
 /// The inverse of one applied write, replayed newest-first on rollback. Row ops carry the whole
 /// previous **encoded** leaf value (header + tuple), so replay restores the version chain
 /// exactly.
+///
+/// A transaction holds one entry per row and per index entry it writes until it ends, so the
+/// enum is kept small: the variants for a dropped object, which are rare and hold that object's
+/// whole state, keep it behind a box (see `undo_entry_stays_small`).
 #[derive(Debug)]
 enum UndoOp {
     Inserted {
@@ -1927,14 +1931,14 @@ enum UndoOp {
     },
     DroppedTable {
         table: u64,
-        state: TableState,
+        state: Box<TableState>,
     },
     CreatedIndex {
         index: u64,
     },
     DroppedIndex {
         index: u64,
-        state: IndexState,
+        state: Box<IndexState>,
     },
     IndexInserted {
         index: u64,
@@ -1957,7 +1961,7 @@ enum UndoOp {
     },
     DroppedConstraint {
         table: u64,
-        state: UniqueState,
+        state: Box<UniqueState>,
     },
     AddedCheck {
         table: u64,
@@ -1965,14 +1969,14 @@ enum UndoOp {
     },
     DroppedCheck {
         table: u64,
-        state: CheckState,
+        state: Box<CheckState>,
     },
     AddedForeignKey {
         name: String,
         child_table: u64,
     },
     DroppedForeignKey {
-        state: FkState,
+        state: Box<FkState>,
     },
     AnalyzedTable {
         table: u64,
@@ -1986,7 +1990,7 @@ enum UndoOp {
     /// it back exactly as it was.
     DroppedSequence {
         id: u64,
-        state: SequenceState,
+        state: Box<SequenceState>,
     },
     AlteredSchema {
         table: u64,
@@ -9434,7 +9438,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             txn.0,
             UndoOp::DroppedTable {
                 table: table.0,
-                state,
+                state: Box::new(state),
             },
         )?;
         if previous_stats.is_some() {
@@ -10401,7 +10405,13 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             entry.1 += 1;
             state
         };
-        self.push_undo(txn.0, UndoOp::DroppedSequence { id: id.0, state })?;
+        self.push_undo(
+            txn.0,
+            UndoOp::DroppedSequence {
+                id: id.0,
+                state: Box::new(state),
+            },
+        )?;
         Ok(())
     }
 
@@ -10679,7 +10689,13 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // Queue the trees for page reclamation; purge frees them once this txn settles, and the
         // rollback path removes the entry again.
         self.queue_index_pages(txn.0, &state)?;
-        self.push_undo(txn.0, UndoOp::DroppedIndex { index: id.0, state })?;
+        self.push_undo(
+            txn.0,
+            UndoOp::DroppedIndex {
+                index: id.0,
+                state: Box::new(state),
+            },
+        )?;
         if parent_durable {
             self.log_op(
                 &cat,
@@ -11059,7 +11075,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                     txn.0,
                     UndoOp::DroppedCheck {
                         table: table.0,
-                        state: check,
+                        state: Box::new(check),
                     },
                 )?;
                 self.log_op(
@@ -11083,7 +11099,12 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 let Some(fk) = cat.foreign_keys.remove(name) else {
                     return Err(constraint_not_found(table, name));
                 };
-                self.push_undo(txn.0, UndoOp::DroppedForeignKey { state: fk })?;
+                self.push_undo(
+                    txn.0,
+                    UndoOp::DroppedForeignKey {
+                        state: Box::new(fk),
+                    },
+                )?;
                 self.log_op(
                     &cat,
                     &LoggedOp::DropConstraint {
@@ -11124,7 +11145,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                     txn.0,
                     UndoOp::DroppedConstraint {
                         table: table.0,
-                        state,
+                        state: Box::new(state),
                     },
                 )?;
                 self.log_op(
@@ -12430,7 +12451,7 @@ impl BtreeEngine {
                         (state.schema.schema.clone(), state.schema.name.clone()),
                         table,
                     );
-                    cat.tables.insert(table, state);
+                    cat.tables.insert(table, *state);
                 },
                 UndoOp::CreatedIndex { index } => {
                     let cat = cat.get_mut()?;
@@ -12452,7 +12473,7 @@ impl BtreeEngine {
                     let cat = cat.get_mut()?;
                     let key = cat.index_name_key(&state.def);
                     cat.idx_by_name.insert(key, index);
-                    cat.indexes.insert(index, state);
+                    cat.indexes.insert(index, *state);
                 },
                 UndoOp::IndexInserted {
                     index,
@@ -12491,7 +12512,7 @@ impl BtreeEngine {
                         .constraints
                         .entry(table)
                         .or_default()
-                        .push(state);
+                        .push(*state);
                 },
                 UndoOp::AddedCheck { table, name } => {
                     if let Some(list) = cat.get_mut()?.checks.get_mut(&table) {
@@ -12499,7 +12520,7 @@ impl BtreeEngine {
                     }
                 },
                 UndoOp::DroppedCheck { table, state } => {
-                    cat.get_mut()?.checks.entry(table).or_default().push(state);
+                    cat.get_mut()?.checks.entry(table).or_default().push(*state);
                 },
                 UndoOp::AddedForeignKey {
                     name,
@@ -12510,7 +12531,7 @@ impl BtreeEngine {
                 UndoOp::DroppedForeignKey { state } => {
                     cat.get_mut()?
                         .foreign_keys
-                        .insert(state.name.clone(), state);
+                        .insert(state.name.clone(), *state);
                 },
                 UndoOp::AnalyzedTable { table, previous } => {
                     let cat = cat.get_mut()?;
@@ -12536,7 +12557,7 @@ impl BtreeEngine {
                         }
                     }
                     seqs.claim_name(&name, id);
-                    seqs.sequences.insert(id, state);
+                    seqs.sequences.insert(id, *state);
                 },
                 UndoOp::AlteredSchema {
                     table,
@@ -13052,6 +13073,18 @@ mod tests {
         }
     }
 
+    /// A transaction keeps one undo entry per row and per index entry it writes until it ends,
+    /// so a large one is mostly its undo list: the entry must stay small, with the state of a
+    /// dropped object kept behind a box.
+    #[test]
+    fn undo_entry_stays_small() {
+        assert!(
+            std::mem::size_of::<UndoOp>() <= 64,
+            "UndoOp is {} bytes",
+            std::mem::size_of::<UndoOp>()
+        );
+    }
+
     /// Live pages of a database that only ever held an empty catalog, checkpointed and reopened.
     fn empty_database_pages() -> usize {
         let dir = tempfile::tempdir().unwrap();
@@ -13449,7 +13482,13 @@ mod tests {
         drop(cat);
         engine.queue_index_pages(txn.0, &state).unwrap();
         engine
-            .push_undo(txn.0, UndoOp::DroppedIndex { index: id.0, state })
+            .push_undo(
+                txn.0,
+                UndoOp::DroppedIndex {
+                    index: id.0,
+                    state: Box::new(state),
+                },
+            )
             .unwrap();
     }
 
