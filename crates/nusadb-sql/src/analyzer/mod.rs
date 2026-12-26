@@ -427,6 +427,30 @@ pub trait Catalog {
         ))
     }
 
+    /// [`type_schema`](Self::type_schema) of `key` with the type's definition as the registries
+    /// hold it (its kind with an enum's labels, a composite's fields or a domain's base type and
+    /// checks), or `None` when no type has the key. Two answers are equal only for the same kind of
+    /// type with the same definition in the same schema, so a type dropped and made again with
+    /// another definition answers differently. The default builds the definition from
+    /// [`enum_labels`](Self::enum_labels), [`lookup_composite`](Self::lookup_composite) and
+    /// [`domain_base_type`](Self::domain_base_type); the production adapter reads the registry row,
+    /// which also holds a domain's checks.
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        let Some(schema) = self.type_schema(key)? else {
+            return Ok(None);
+        };
+        let definition = if let Some(labels) = self.enum_labels(key)? {
+            format!("enum\u{0}{}", labels.join("\u{0}"))
+        } else if let Some(fields) = self.lookup_composite(key)? {
+            format!("composite\u{0}{fields:?}")
+        } else if let Some(base) = self.domain_base_type(key)? {
+            format!("domain\u{0}{base:?}")
+        } else {
+            String::new()
+        };
+        Ok(Some((schema, definition)))
+    }
+
     /// The base type of a user-defined domain named `name`, or `None` if no such domain exists.
     /// Default `None`; the production adapter reads the domain registry. Used to type-check a
     /// column default or generation expression of a domain column as its values are checked.

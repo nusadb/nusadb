@@ -7834,6 +7834,10 @@ impl crate::Catalog for ExecCatalog<'_> {
         type_schema(self.engine, self.txn, key)
     }
 
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        type_identity(self.engine, self.txn, key)
+    }
+
     // Access control, answered for the role in the `user` field: see the note on it.
 
     fn is_superuser(&self) -> bool {
@@ -8248,6 +8252,10 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
         type_schema(self.engine, self.txn, key)
+    }
+
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        type_identity(self.engine, self.txn, key)
     }
 
     fn is_superuser(&self) -> bool {
@@ -10315,6 +10323,33 @@ pub fn type_schema(
         return Ok(None);
     }
     Ok(Some(type_parts(engine, txn, key)?.0))
+}
+
+/// The schema and the definition of the type filed under `key`, or `None` when no type is (see
+/// [`crate::Catalog::type_identity`]): the kind of the type and its row in that kind's registry.
+///
+/// # Errors
+/// Storage errors.
+pub fn type_identity(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<(String, String)>, Error> {
+    let mut definition = None;
+    for (kind, catalog) in [
+        ("enum", ENUM_CATALOG),
+        ("composite", COMPOSITE_CATALOG),
+        ("domain", DOMAIN_CATALOG),
+    ] {
+        if let Some(def) = load_view_def(engine, txn, catalog, key)? {
+            definition = Some(format!("{kind}\u{0}{def}"));
+            break;
+        }
+    }
+    let Some(definition) = definition else {
+        return Ok(None);
+    };
+    Ok(Some((type_parts(engine, txn, key)?.0, definition)))
 }
 
 /// Whether a type of any kind (enum, composite or domain) is named `name`.

@@ -8273,6 +8273,10 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::type_schema(self.engine, self.txn, key)
     }
 
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, nusadb_sql::Error> {
+        nusadb_sql::type_identity(self.engine, self.txn, key)
+    }
+
     fn partitions_to_prune(
         &self,
         parent: &str,

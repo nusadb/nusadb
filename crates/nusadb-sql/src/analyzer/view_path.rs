@@ -431,6 +431,9 @@ impl Catalog for Bound<'_> {
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
         self.inner.type_schema(key)
     }
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        self.inner.type_identity(key)
+    }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }

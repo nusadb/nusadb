@@ -3995,6 +3995,9 @@ impl Catalog for CteCatalog<'_> {
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
         self.inner.type_schema(key)
     }
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        self.inner.type_identity(key)
+    }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.inner.prepared_transactions()

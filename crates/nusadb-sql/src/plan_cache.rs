@@ -31,9 +31,9 @@
 //!    (rule 2). Whether row-level security is on at all is re-checked like a privilege: a plan made
 //!    while it was off for a table it read records that, and `ENABLE ROW LEVEL SECURITY` from any
 //!    session discards the plan, which bakes no policy predicate.
-//!    The schema each type key a bare type name was looked up under is filed in is re-checked the
-//!    same way, so a type created, dropped or moved in a schema of the search path, which moves no
-//!    table's version, discards a plan whose type names it would now resolve differently.
+//!    The schema and the definition of the type filed under each type key the analysis looked up
+//!    are re-checked the same way, so a type created, dropped, moved or made again with another
+//!    definition, which moves no table's version, discards a plan that named it.
 //! 3. **Schema-version fingerprint.** Each entry records the schema version of *every* base table the
 //!    analyzer resolved (captured by a recording catalog, which is complete by construction — the
 //!    analyzer cannot resolve a table without looking it up). The entry is reused only while every one
@@ -70,11 +70,12 @@ type OwnershipCheck = (ast::ObjectKind, String, bool);
 /// Re-checked on reuse exactly like a [`PrivilegeCheck`].
 type RlsCheck = (String, String, bool);
 
-/// One type-key question the analysis asked: the key and the schema of the type filed under it, if
-/// any. Re-checked on reuse exactly like a [`PrivilegeCheck`]: a type created, dropped or moved in
-/// a schema of the search path moves no table's schema version, and changes which type a bare name
-/// resolves to.
-type TypeCheck = (String, Option<String>);
+/// One type-key question the analysis asked: the key and the schema and definition of the type
+/// filed under it, if any ([`Catalog::type_identity`]). Re-checked on reuse exactly like a
+/// [`PrivilegeCheck`]: a type created, dropped, moved or made again with another definition moves no
+/// table's schema version, and changes which type a bare name resolves to or what the plan read of
+/// it.
+type TypeCheck = (String, Option<(String, String)>);
 
 /// A planned read statement plus the schema fingerprint it was planned under.
 struct CachedPlan {
@@ -477,14 +478,19 @@ impl Catalog for RecordingCatalog<'_> {
         self.inner.domain_base_type(name)
     }
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
-        // A type name resolves through the search path, and a type created or dropped in an
-        // earlier schema moves no table's version: record the answer so a hit asks again.
-        let schema = self.inner.type_schema(key)?;
+        // A type name resolves through the search path, and a type created, dropped or made again
+        // moves no table's version: record the type found, with its definition, so a hit asks
+        // again.
+        let identity = self.inner.type_identity(key)?;
+        let schema = identity.as_ref().map(|(schema, _)| schema.clone());
         let mut checks = self.type_checks.borrow_mut();
         if !checks.iter().any(|(seen, _)| seen == key) {
-            checks.push((key.to_owned(), schema.clone()));
+            checks.push((key.to_owned(), identity));
         }
         Ok(schema)
+    }
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        self.inner.type_identity(key)
     }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
@@ -627,7 +633,7 @@ fn access_checks_still_hold(catalog: &dyn Catalog, entry: &CachedPlan) -> Result
         }
     }
     for (key, expected) in &entry.type_checks {
-        if catalog.type_schema(key)? != *expected {
+        if catalog.type_identity(key)? != *expected {
             return Ok(false);
         }
     }

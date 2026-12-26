@@ -98,8 +98,8 @@ pub use executor::{
     set_spill_limit, set_stages_share, set_work_mem, settle_incremental_views,
     settle_materialized_views, settle_unowned_sequences, show_all_session_variables,
     show_session_variable, spilled_bytes, stamp_transaction_start, statement_tz_offset_secs,
-    sync_routine_dependencies, take_session_writes, type_schema, unset_parameter_value,
-    view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
+    sync_routine_dependencies, take_session_writes, type_identity, type_schema,
+    unset_parameter_value, view_filed_in, view_has_instead_of_trigger, wall_clock_micros, work_mem,
 };
 pub use executor::{ColumnOrigin, plan_column_origins};
 

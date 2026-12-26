@@ -627,6 +627,10 @@ impl Catalog for TypeCatalog<'_> {
     fn type_schema(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
         self.read(|txn| nusadb_sql::type_schema(self.0.engine, txn, key))
     }
+
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, nusadb_sql::Error> {
+        self.read(|txn| nusadb_sql::type_identity(self.0.engine, txn, key))
+    }
 }
 
 /// A read that names a type by name alone stays cached, and a type of the name created in a schema
@@ -667,4 +671,14 @@ fn a_plan_naming_a_type_is_cached_until_the_name_resolves_elsewhere() {
     assert_eq!(cache.misses(), 2);
     assert_eq!(count(&mut cache), vec![vec![Value::Int(1)]]);
     assert_eq!(cache.hits(), 2);
+    // The type it resolved to, dropped and made again with its labels in the other order.
+    run_path(&engine, &["public"], "DROP TYPE app.lvl");
+    run_path(
+        &engine,
+        &["public"],
+        "CREATE TYPE app.lvl AS ENUM ('low', 'high')",
+    );
+    assert_eq!(count(&mut cache), vec![vec![Value::Int(0)]]);
+    assert_eq!(cache.hits(), 2, "the plan read the type as it was");
+    assert_eq!(cache.misses(), 3);
 }

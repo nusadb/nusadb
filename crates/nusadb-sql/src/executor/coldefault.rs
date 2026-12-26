@@ -1594,4 +1594,7 @@ impl crate::Catalog for StoredExprCatalog<'_> {
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
         super::type_schema(self.engine, self.txn, key)
     }
+    fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        super::type_identity(self.engine, self.txn, key)
+    }
 }
