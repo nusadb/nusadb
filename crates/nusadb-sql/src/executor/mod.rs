@@ -8355,7 +8355,7 @@ fn replace_rows(
     // entries stay until VACUUM; stale-extra entries are visibility-filtered, only missing ones
     // lose rows.)
     let index_targets = match dml::schema_by_id(engine, txn, table_id)? {
-        Some(table) => dml::secondary_index_targets(&table, engine)?,
+        Some(table) => dml::secondary_index_targets(&table, engine, txn)?,
         None => Vec::new(),
     };
     while let Some(row) = next_row()? {

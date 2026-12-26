@@ -896,7 +896,7 @@ fn backfill_named_index(
     };
     if let Some(target) = dml::build_index_target(id, table, &def) {
         let backing = super::unique_index::backing_index_ids(table, engine)?;
-        let guard = super::unique_index::guard_for(&def, id, table, &backing);
+        let guard = super::unique_index::guard_for(&def, id, table, &backing, engine, txn)?;
         dml::backfill_index(&target.with_guard(guard), table, engine, txn)?;
     }
     Ok(())

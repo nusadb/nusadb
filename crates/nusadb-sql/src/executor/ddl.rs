@@ -3760,7 +3760,9 @@ pub(super) fn build_index(
             id,
             &table,
             &std::collections::HashSet::new(),
-        ));
+            engine,
+            txn,
+        )?);
         // Backfill through the same maintenance path DML writes take (a functional/expression key
         // is evaluated and a partial predicate skips non-matching rows exactly as on later inserts).
         // The build streams the table and applies key-sorted entries — via an external merge sort
@@ -5248,7 +5250,7 @@ pub(super) fn rewrite_add_column(
             engine,
             txn,
         )?;
-        let index_targets = dml::secondary_index_targets(table, engine)?;
+        let index_targets = dml::secondary_index_targets(table, engine, txn)?;
         for (tid, mut row) in scan_table(table, engine, txn)? {
             row.push(ast::Value::Null);
             let mut value = eval::eval(&expr, &row)?;
@@ -5345,7 +5347,7 @@ pub(super) fn rewrite_add_column(
     // Re-index every rewritten row version: the rewrite supersedes each row under a new
     // tid, so without fresh entries every index of the table would lose all its rows to the
     // visibility filter. Ordinals are stable — the new column appends after the indexed ones.
-    let index_targets = dml::secondary_index_targets(table, engine)?;
+    let index_targets = dml::secondary_index_targets(table, engine, txn)?;
     for (tid, mut row) in scan_table(table, engine, txn)? {
         row.push(backfill.clone());
         let bytes = row::encode(&row, &new_types)?;
@@ -5370,7 +5372,7 @@ fn backfill_drawing_default(
     let key = super::coldefault::catalog_key(&table.schema, &table.name);
     super::coldefault::set_default(&key, &column.name, sql, engine, txn)?;
     let labels = enum_labels_of(column, engine, txn)?;
-    let index_targets = dml::secondary_index_targets(table, engine)?;
+    let index_targets = dml::secondary_index_targets(table, engine, txn)?;
     // Each row takes the default as an `INSERT` that omits the column takes it.
     let fill = super::coldefault::added_column_fill(table, column, sql, engine, txn)?;
     for (tid, mut row) in scan_table(table, engine, txn)? {
@@ -5577,7 +5579,7 @@ pub(super) fn rewrite_drop_column(
     // (the analyzer's plan-time skip keeps it from ever being scanned).
     let mut new_schema = table.clone();
     new_schema.columns.remove(index);
-    let index_targets = dml::secondary_index_targets(&new_schema, engine)?;
+    let index_targets = dml::secondary_index_targets(&new_schema, engine, txn)?;
     for (tid, mut row) in scan_table(table, engine, txn)? {
         row.remove(index);
         let bytes = row::encode(&row, &new_types)?;
@@ -5614,8 +5616,8 @@ pub(super) fn rewrite_set_type(
         .get_mut(index)
         .ok_or_else(|| internal_index(index))?
         .ty = ty;
-    let old_targets = dml::secondary_index_targets(table, engine)?;
-    let new_targets = dml::secondary_index_targets(&retyped, engine)?;
+    let old_targets = dml::secondary_index_targets(table, engine, txn)?;
+    let new_targets = dml::secondary_index_targets(&retyped, engine, txn)?;
     for (tid, old_row) in scan_table(table, engine, txn)? {
         let mut row = old_row.clone();
         let old = row.get(index).ok_or_else(|| internal_index(index))?.clone();

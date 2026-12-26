@@ -1730,13 +1730,20 @@ therefore give another value for a row an earlier release wrote than it gave the
 The first open records every index an earlier release built whose key expression or partial-index
 predicate touches `json` or `jsonb` in any way: a value of either type anywhere in it, any `json` or
 `jsonb` function or operator, or a user-defined function. The rule is broad on purpose so that no
-affected index is missed, and it catches some indexes whose keys did not change (`((b ->> 'k'))`
-over a `jsonb` column, for example); those only go unused until rebuilt. It is the same record kept
-for old indexes over `CHAR` columns, and the server log says how many there are. Queries do not use
-a recorded index, and a unique one is checked against the table's rows, so results and uniqueness
-stay right, only slower. `REINDEX INDEX`, `REINDEX TABLE` or `REINDEX DATABASE` rebuilds them, after
-which they work as any other index. An index on plain columns, `json` and `jsonb` columns included, with no
-predicate over `json`, is not affected.
+affected index is missed, so it also records common indexes whose keys did not change, such as
+`UNIQUE ((data ->> 'id'))` over a `jsonb` column. It is the same record kept for old indexes over
+`CHAR` columns, and the server log says how many there are. Until a recorded index is rebuilt,
+queries do not use it, and a unique one is checked against the table's rows: every statement that
+writes to its table reads the whole table once, so an insert into a table of 10 million rows reads
+10 million rows. Results and uniqueness stay right, but writes to such tables become very slow. Run
+`REINDEX DATABASE` (or `REINDEX INDEX` on the indexes concerned, or `REINDEX TABLE`) right after the
+first open of this release, before taking writes; a rebuilt index works as any other index. An index
+on plain columns, `json` and `jsonb` columns included, with no predicate over `json`, is not
+recorded. A data directory with no `json` column is not raised to the new format, so an earlier
+release can still open it after this one did. Opening it with an earlier release and then with this
+one again is not supported: the record is taken once and marked as taken, so an index the earlier
+release built or rebuilt in between is not recorded at the second upgrade, and it may miss rows or
+let a duplicate in. If that happened, run `REINDEX DATABASE` after the second upgrade.
 
 A table partitioned on an expression that touches `json` is named in the server log at the first
 open. Rows an earlier release routed stay where they are, and every query on the parent finds them

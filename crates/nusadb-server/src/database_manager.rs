@@ -2510,8 +2510,9 @@ fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
             db,
             indexes = count,
             "{count} index(es) over CHAR columns or json values were built by an earlier release \
-             and are checked through a slower path (one over json is not used by queries) until \
-             rebuilt; run REINDEX DATABASE (or REINDEX TABLE / REINDEX INDEX) to rebuild them"
+             and stay on a slow path until rebuilt: queries do not use one over json, and every \
+             write to a table with such a unique index reads the whole table; run REINDEX DATABASE \
+             (or REINDEX TABLE / REINDEX INDEX) now, before taking writes"
         );
     }
     if !note.json_partitioned.is_empty() {

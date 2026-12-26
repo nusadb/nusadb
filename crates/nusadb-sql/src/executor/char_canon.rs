@@ -238,8 +238,13 @@ fn json_text_tables(
             continue;
         };
         let qualified = format!("{schema}.{name}");
+        // Partition metadata is keyed by the schema-qualified name (bare for `public`).
         if has_partitions
-            && let Some(parts) = super::partition::parent_key_parts(engine, txn, &name)?
+            && let Some(parts) = super::partition::parent_key_parts(
+                engine,
+                txn,
+                &crate::analyzer::qualified_display(&schema, &name),
+            )?
             && parts.iter().any(|part| match part {
                 super::partition::KeyPart::Column(_) => false,
                 super::partition::KeyPart::Expression(sql) => {
@@ -1523,7 +1528,7 @@ mod tests {
     fn write_old(engine: &dyn StorageEngine, table: &str, values: &[Vec<ast::Value>]) {
         let txn = engine.begin(IsolationLevel::default()).unwrap();
         let t = engine.lookup_table_as_of(txn, table).unwrap().unwrap();
-        let targets = dml::secondary_index_targets(&t, engine).unwrap();
+        let targets = dml::secondary_index_targets(&t, engine, txn).unwrap();
         for row in values {
             let tid = engine
                 .insert(txn, t.id, &row::encode(row, &column_types(&t)).unwrap())
@@ -2398,5 +2403,30 @@ mod tests {
         assert!(!is_legacy(&engine, "ou_k_key"));
         assert_eq!(note_legacy_char_indexes(&engine).unwrap().indexes, 0);
         still_correct(&engine);
+    }
+
+    /// The tables partitioned on, or generating a stored column from, an expression over json are
+    /// found in every schema, each by its own partition key.
+    #[test]
+    fn json_text_tables_names_each_table_by_its_schema() {
+        let dir = nusadb_test_utils::temp_dir();
+        let engine = BtreeEngine::open(dir.path().join("data")).unwrap();
+        for sql in [
+            "CREATE SCHEMA app",
+            "CREATE TABLE pe (k INT) PARTITION BY LIST (k)",
+            "CREATE TABLE app.pe (k INT) PARTITION BY LIST ((CAST(json_build_object('k', k) AS TEXT)))",
+            "CREATE TABLE pf (k INT) PARTITION BY LIST ((CAST(json_build_object('k', k) AS TEXT)))",
+            "CREATE TABLE app.pf (k INT) PARTITION BY LIST (k)",
+            "CREATE TABLE app.g (a INT, t TEXT GENERATED ALWAYS AS (CAST(to_json(a) AS TEXT)) STORED)",
+            "CREATE TABLE h (a INT, t TEXT GENERATED ALWAYS AS (CAST(a AS TEXT)) STORED)",
+        ] {
+            ok(&engine, sql);
+        }
+        let txn = engine.begin(IsolationLevel::default()).unwrap();
+        let (mut partitioned, generated) = json_text_tables(&engine, txn).unwrap();
+        let _ = super::super::deferred::rollback(&engine, txn);
+        partitioned.sort();
+        assert_eq!(partitioned, ["app.pe", "public.pf"]);
+        assert_eq!(generated, ["app.g"]);
     }
 }

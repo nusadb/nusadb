@@ -534,7 +534,7 @@ fn maintain_one(
         }
         // Maintain the backing table's indexes for appended rows: a matview can carry explicit
         // indexes, and an index scan must not miss incrementally-added rows.
-        let index_targets = super::dml::secondary_index_targets(&backing, engine)?;
+        let index_targets = super::dml::secondary_index_targets(&backing, engine, txn)?;
         for base_row in inserted {
             if let Some(view_row) = project_if_match(&select, base_row)? {
                 let tid = engine.insert(txn, backing.id, &row::encode(&view_row, &schema)?)?;

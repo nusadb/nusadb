@@ -74,35 +74,47 @@ pub(super) struct Guard {
     pub(super) types: Vec<ColumnType>,
     /// Whether two `NULL` keys collide.
     pub(super) nulls_not_distinct: bool,
-    /// Whether the index reads a `CHAR(n)` column or `json` text, so that an index an earlier
-    /// release built may hold an entry in another form than this build computes
-    /// (`executor::char_canon`).
+    /// Whether the index was built by an earlier release and reads a `CHAR(n)` column or touches
+    /// `json`, so that it may hold an entry in another form than this build computes
+    /// (`executor::char_canon`). Always false for an index this release built.
     pub(super) reads_char: bool,
-    /// Whether its predicate reads a `CHAR(n)` column or `json` text.
+    /// Whether it was built by an earlier release and its predicate reads a `CHAR(n)` column or
+    /// touches `json`.
     pub(super) predicate_reads_char: bool,
 }
 
 /// The [`Guard`] of index `def` (id `id`) on `table`, or `None` when it is not unique or backs a
-/// constraint (whose checks live in the constraint machinery).
+/// constraint (whose checks live in the constraint machinery). Its key and predicate are re-read
+/// only for an index an earlier release built (the recorded state, cached, is read first).
+///
+/// # Errors
+/// Storage errors reading the record of indexes an earlier release built.
 pub(super) fn guard_for(
     def: &nusadb_core::IndexDef,
     id: nusadb_core::IndexId,
     table: &TableSchema,
     backing: &HashSet<nusadb_core::IndexId>,
-) -> Option<Guard> {
-    (def.unique && !backing.contains(&id)).then(|| Guard {
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<Guard>, Error> {
+    if !def.unique || backing.contains(&id) {
+        return Ok(None);
+    }
+    let legacy = super::global_unique::canon_state(engine, txn)?.is_legacy(id);
+    Ok(Some(Guard {
         name: def.name.clone(),
         table: table.id,
         types: column_types(table),
         nulls_not_distinct: split_predicate(def).1,
-        reads_char: super::char_canon::may_hold_old_keys(def, table),
-        predicate_reads_char: split_predicate(def).0.is_some_and(|sql| {
-            crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
-                .map_or(true, |typed| {
-                    super::char_canon::typed_may_hold_old_keys(&typed, table)
-                })
-        }),
-    })
+        reads_char: legacy && super::char_canon::may_hold_old_keys(def, table),
+        predicate_reads_char: legacy
+            && split_predicate(def).0.is_some_and(|sql| {
+                crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
+                    .map_or(true, |typed| {
+                        super::char_canon::typed_may_hold_old_keys(&typed, table)
+                    })
+            }),
+    }))
 }
 
 /// The no-wait key-lock id for `key` of `index`: every writer of the key takes it exclusively and

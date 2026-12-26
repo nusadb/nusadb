@@ -2111,7 +2111,7 @@ fn insert_rows_with_unique(
         super::exclusion::enforce_on_write(table, &full_rows, &HashSet::new(), &[], engine, txn)?;
     }
 
-    let index_targets = secondary_index_targets(table, engine)?;
+    let index_targets = secondary_index_targets(table, engine, txn)?;
     // A bulk insert — COPY or a streamed INSERT ... SELECT, the callers that pass a cross-batch
     // uniqueness collector — builds each secondary index by handing all of the batch's entries to
     // `index_insert_batch`, which applies them in key order (sequential index writes) rather than a
@@ -2398,7 +2398,7 @@ fn upsert_rows(
 
     let arbiter = resolve_arbiter(table, target, engine, txn)?;
     let existing = scan_table(table, engine, txn)?;
-    let index_targets = secondary_index_targets(table, engine)?;
+    let index_targets = secondary_index_targets(table, engine, txn)?;
 
     // Each conflicting row's `(tid, old image, new image)` — the old image feeds UPDATE triggers
     // (`OLD.col`) and the delete side of IVM.
@@ -4902,7 +4902,7 @@ fn cascade_update_children(
         txn,
     )?;
     let child_types = column_types(child);
-    let index_targets = secondary_index_targets(child, engine)?;
+    let index_targets = secondary_index_targets(child, engine, txn)?;
     // A BEFORE trigger may change other columns of the row the action writes, but not its keys:
     // the action computed the foreign key values.
     let keys = if triggers.has_before_row() {
@@ -5626,6 +5626,7 @@ fn parent_update_step(
 pub(super) fn secondary_index_targets(
     table: &TableSchema,
     engine: &dyn StorageEngine,
+    txn: TxnId,
 ) -> Result<Vec<IndexTarget>, Error> {
     let mut targets = Vec::new();
     let defs = engine.list_indexes(table.id)?;
@@ -5645,7 +5646,7 @@ pub(super) fn secondary_index_targets(
         // skip it, mirroring the analyzer's plan-time skip, which also keeps such an index from
         // ever being offered as a scan candidate.
         if let Some(target) = build_index_target(id, table, &def) {
-            let guard = super::unique_index::guard_for(&def, id, table, &backing);
+            let guard = super::unique_index::guard_for(&def, id, table, &backing, engine, txn)?;
             targets.push(target.with_guard(guard));
         }
     }
@@ -6285,7 +6286,7 @@ pub(super) fn resync_table_indexes(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    let targets: Vec<IndexTarget> = secondary_index_targets(table, engine)?
+    let targets: Vec<IndexTarget> = secondary_index_targets(table, engine, txn)?
         .into_iter()
         .filter(|t| ids.contains(&t.id))
         .collect();
@@ -6838,7 +6839,7 @@ fn run_update_single(
     let needs_unique = table_has_unique_constraint(&plan.table, engine)?
         && update_touches_unique_columns(&plan.table, &set_cols, engine, txn)?;
     let is_fk_parent = table_is_fk_parent(&plan.table, engine, txn)?;
-    let mut index_targets = secondary_index_targets(&plan.table, engine)?;
+    let mut index_targets = secondary_index_targets(&plan.table, engine, txn)?;
     index_targets.retain(|target| index_target_touched_by_set(target, &set_cols));
     // Track each matched row's pre-update value when a changed PRIMARY KEY must propagate to FK
     // children, its old secondary-index entries must be removed, a row trigger binds
@@ -8464,7 +8465,7 @@ fn commit_merge_updates(
         return Ok(0);
     }
     let schema = column_types(table);
-    let index_targets = secondary_index_targets(table, engine)?;
+    let index_targets = secondary_index_targets(table, engine, txn)?;
     let triggers = super::trigger::load_table_triggers(
         &table.schema,
         &table.name,
