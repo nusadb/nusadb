@@ -1655,6 +1655,39 @@ struct Savepoint {
     locks: usize,
 }
 
+/// Whether the version chain of row `row_id`, stored as `stored`, holds a creation or deletion by
+/// a transaction `conflicting` accepts above the version `pinned` sees: a read-write
+/// antidependency on a row that was read. The walk goes from the newest version down, so an
+/// in-flight write stacked on a committed one does not hide it. The caller holds the reclamation
+/// gate `undo`.
+fn chain_conflicts(
+    undo: &UndoDomain,
+    pinned: &ReadView,
+    conflicting: &dyn Fn(u64) -> bool,
+    row_id: u64,
+    stored: &[u8],
+) -> Result<bool> {
+    let (mut meta, _) = mvcc::decode_row(stored).ok_or_else(|| corrupt_row(row_id))?;
+    loop {
+        if conflicting(meta.xmin) || (meta.xmax != mvcc::NO_XMAX && conflicting(meta.xmax)) {
+            return Ok(true);
+        }
+        // Reached the version the snapshot sees (the one that was read): everything below is
+        // what was read or older.
+        if pinned.sees(meta.xmin) || meta.undo == mvcc::NO_UNDO {
+            return Ok(false);
+        }
+        let Some(Some(prev)) = undo
+            .arena
+            .get(usize::try_from(meta.undo).unwrap_or(usize::MAX))
+        else {
+            // A purged slot is unreachable by construction; nothing older to check.
+            return Ok(false);
+        };
+        meta = prev.meta;
+    }
+}
+
 #[derive(Debug)]
 struct TxnState {
     undo: Vec<UndoOp>,
@@ -1682,9 +1715,11 @@ struct TxnState {
     /// committed after this one's snapshot inserted a row into any of these tables, that is a
     /// read-write antidependency over a row that did not exist at scan time (a phantom): the reader
     /// aborts (40001). This extends the row-level check to new rows for a sequential scan, matching a
-    /// relation-level predicate lock. A finer index-range predicate for an index scan is the further
-    /// refinement; an index/point read records no relation predicate here. Empty for every other
-    /// level (snapshot isolation permits phantoms by design).
+    /// relation-level predicate lock. The commit-time walk checks each row's whole chain for a
+    /// concurrent-committed creation or deletion, so it also stands for the rows read. A finer
+    /// index-range predicate for an index scan is the further refinement; an index/point read
+    /// records no relation predicate here. Empty for every other level (snapshot isolation permits
+    /// phantoms by design).
     predicate_reads: HashSet<u64>,
     /// Every lock this transaction holds, released when it ends (commit, rollback, or abort).
     locks: Vec<LockId>,
@@ -11954,34 +11989,14 @@ impl BtreeEngine {
             let Some((stored, _)) = tree.get_stored(row_id)? else {
                 continue;
             };
-            let (mut meta, _) = mvcc::decode_row(&stored).ok_or_else(|| corrupt_row(row_id))?;
-            loop {
-                // A concurrent-committed creation or deletion of a version above what we read is a
-                // read-write antidependency.
-                if conflicting(meta.xmin) || (meta.xmax != mvcc::NO_XMAX && conflicting(meta.xmax))
-                {
-                    return Ok(true);
-                }
-                // Reached the version our snapshot can see (the one we read): everything below is
-                // what we read or older — stop.
-                if pinned.sees(meta.xmin) || meta.undo == mvcc::NO_UNDO {
-                    break;
-                }
-                let Some(Some(prev)) = undo
-                    .arena
-                    .get(usize::try_from(meta.undo).unwrap_or(usize::MAX))
-                else {
-                    break; // a purged slot is unreachable by construction; nothing older to check
-                };
-                meta = prev.meta;
+            if chain_conflicts(&undo, &pinned, &conflicting, row_id, &stored)? {
+                return Ok(true);
             }
         }
-        // Phantom check for a full-scan predicate read: a row whose newest version was created by a
-        // concurrent-committed transaction (a stamp this reader's snapshot cannot see) is a new row
-        // that would have fallen inside the scan's whole-relation predicate — a read-write
-        // antidependency over a row that did not exist at scan time. A relation-level predicate
-        // conflicts with any such insert. (Concurrent modification / deletion of a row this reader
-        // already saw is caught by the row-level walk above; this walk's job is the NEW rows.)
+        // A table read in full: any row a concurrent-committed transaction created, changed or
+        // deleted conflicts. A new row is a phantom that would have fallen inside the scan's
+        // whole-relation predicate; a changed or deleted one is a row the scan saw. Each chain is
+        // walked like a row read, so a committed write under an in-flight one is still found.
         for &table in &predicate_reads {
             let Some(t) = cat.tables.get(&table) else {
                 continue; // the table was dropped; nothing left to conflict on
@@ -11989,8 +12004,7 @@ impl BtreeEngine {
             let tree = ClusteredTree::open(&*self.store, t.root_id());
             let mut phantom = false;
             tree.scan_stored_with(|row_id, stored, _| {
-                let (meta, _) = mvcc::decode_row(stored).ok_or_else(|| corrupt_row(row_id))?;
-                if conflicting(meta.xmin) {
+                if !phantom && chain_conflicts(&undo, &pinned, &conflicting, row_id, stored)? {
                     phantom = true;
                 }
                 Ok(())
