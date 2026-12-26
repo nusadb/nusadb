@@ -798,9 +798,32 @@ moment with no transaction active. With a single writer or a bursty load such mo
 frequent and the worker simply waits for one. Under continuously overlapping transactions from
 many connections they can be rare, so after three consecutive refusals the worker makes one: it
 holds new transactions for at most `--checkpoint-max-pause` seconds (2 by default), lets the
-running ones end, checkpoints, and resumes. Clients see a short wait on their next `BEGIN` or
-autocommit statement, never an error. A transaction held open longer than the pause budget, such
-as an idle client inside `BEGIN`, defeats the pause: the worker logs a warning with the active
+running ones end, checkpoints, and resumes. Clients never get an error from this, but they do
+wait: every checkpoint, the worker's, `CHECKPOINT`'s or one with a pause, holds every new
+transaction and autocommit statement of the database until it has written the changed pages and
+the new image, and a pause adds the time the running transactions take to end. The checkpoint
+cannot let transactions run while it writes, since the image must hold exactly the state the
+truncated log described. How long the wait is depends on how much changed since the last
+checkpoint, not on the size of the database, except for the full rewrite described under
+[Memory limits](#table-data-a-page-cache-over-the-checkpoint-image). Measured on an Apple M5 Pro
+(15 cores, 24 GB, internal SSD, on AC power) with one client appending 1000-row batches (rows of
+about 200 bytes) every 20 ms, `--checkpoint-threshold-bytes 16777216` and
+`--checkpoint-interval 1`:
+
+| database | what the checkpoint did | longest statement |
+| --- | --- | --- |
+| 1.8 GB, 24 segments | 16 to 29 MB of log each | 98 ms (median 11 ms) |
+| 3.6 GB, about 30 segments | 16 to 29 MB of log each | 260 to 800 ms when a statement met one |
+| 3.6 GB, at 32 segments | merge of the smallest segments | 422 ms |
+| 3.6 GB, at 32 segments, release 0.1.0-beta.28 | full rewrite of every page | 2420 ms |
+
+With the default 64 MiB threshold each checkpoint has about four times as much to write and the
+wait grows with it; a lower threshold trades more frequent, shorter waits for a longer one. A
+transaction held open longer than the pause budget makes the clients wait the whole budget for
+nothing: in the same test with the background `ANALYZE` on, its transaction over the growing
+table outlived the 2 second pause nine times in five minutes, and the statements that arrived meanwhile
+took 2 seconds; with `--autoanalyze-interval 0` no statement took longer than 98 ms. An idle
+client inside `BEGIN` does the same. Such a transaction defeats the pause: the worker logs a warning with the active
 count, doubles the number of busy checks it waits before pausing again (up to about sixteen
 minutes between attempts), and the log keeps growing until that transaction ends. A superuser
 finds the sessions holding a transaction open the longest with
