@@ -1712,6 +1712,38 @@ name, and the first time that happens the data format is raised from 2 to 4 (3 t
 as described in **Index names per schema** above. 0.1.0-beta.25 and later read those formats;
 releases before it refuse the directory.
 
+**`json` columns from 0.1.0-beta.28.** A `json` column keeps the text it is given, and a database
+that holds a table with a `json` column is raised to data format 6 (7 when encrypted) the first
+time this release opens it, before anything is written to it (see **Data format** above). Back up
+the data directory first if you may need to go back: earlier releases refuse the raised directory,
+and the way back is `COPY ... TO` with this release and a load into a fresh directory of the
+earlier one. A server that stops during that first open, before the format is raised, has written
+nothing an earlier release would misread, and the next open raises it. Nothing is rewritten:
+values written before the upgrade keep reading back as they did.
+
+`json_build_object`, `json_build_array`, `json_object`, `row_to_json`, `to_json`, `array_to_json`,
+`json_agg`, `json_object_agg` and `json_strip_nulls` now write another layout (see the SQL
+reference). An index whose key is such a call turned into text, for example
+`((json_build_object('id', id)::text))`, holds keys in the old layout for rows written before the
+upgrade, so a lookup by the new text misses those rows (it never returns a wrong one) until the
+index is rebuilt with `REINDEX INDEX`; an index on a `json` or `jsonb` expression is not affected.
+A materialized view holding such text keeps the old layout until `REFRESH MATERIALIZED VIEW`, and
+an incremental one should be refreshed once after the upgrade so that rows it maintains match.
+`json_array_elements` and `json_array_elements_text` of a value that is not an array now raise
+`22023` instead of returning no rows, and text that is not JSON is refused with "invalid input
+syntax for type json" (still `22P02`).
+
+Reading a `json` value as `jsonb` now parses its text each time, where it used to read stored
+canonical text. Comparing `json` values (`=`, `DISTINCT`, `GROUP BY`, `ORDER BY`), `CAST(j AS
+jsonb)` and operators only `jsonb` has (`@>`, `?`, `||`, ...) applied to a `json` column cost more.
+Measured over 200,000 documents of about 130 bytes on a laptop running on battery: `WHERE j = ...`
+went from 0.03 s to 0.55 s, `SELECT DISTINCT j` from 0.06 s to 0.52 s, `CAST(j AS jsonb)` from
+0.07 s to 0.53 s, and a `jsonb` operator on a `json` column from 0.34 s to 0.88 s. The `json`
+operators and functions got 3 to 14 times faster, inserting into a `json` column about 1.6 times
+faster, and `jsonb` did not change. Keep documents you compare, group or search with the `jsonb`
+operators in a `jsonb` column (`ALTER TABLE ... ALTER COLUMN ... TYPE jsonb`), and use `json` for
+documents whose exact text matters.
+
 A database directory written by the removed `lsm` engine is refused the same way rather than
 misread; migrate it by exporting from the last release that shipped that engine and reloading into
 a fresh `--data-dir`.

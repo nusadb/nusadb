@@ -12,7 +12,9 @@
 //!   `(2, '{"z":2,"y":1}', '{"z":2,"y":1}')` and `(3, '[1,2]', '[1,2]')`, and the incremental
 //!   materialized view `jmv` over it:
 //!   `SELECT id, j, b, CAST(j AS JSONB) AS jb, json_build_object('id', id, 'j', j) AS o,
-//!   b -> 'a' AS ba FROM jm`.
+//!   b -> 'a' AS ba FROM jm`, and the index `jm_obj` on
+//!   `(CAST(json_build_object('id', id) AS TEXT))`, keyed by the text that release wrote for it
+//!   (`{"id": 1}`).
 //!
 //! A `json` value now keeps its text, but a row that release routed is still found by a lookup
 //! that prunes to one partition, and a row it wrote into the view is still the one maintenance
@@ -156,4 +158,23 @@ async fn an_incremental_view_an_earlier_release_filled_drops_the_rows_its_base_r
     );
     ok(&mut root, "DELETE FROM jm").await;
     assert!(lines(&mut root, "SELECT id FROM jmv").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_index_on_the_text_of_a_json_builder_finds_its_old_rows_after_a_reindex() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    let lookup =
+        r#"SELECT id FROM jm WHERE CAST(json_build_object('id', id) AS TEXT) = '{"id" : 1}'"#;
+    let plan = lines(&mut root, &format!("EXPLAIN {lookup}"))
+        .await
+        .join("\n");
+    assert!(plan.contains("IndexScan: jm using jm_obj"), "{plan}");
+    // json_build_object writes another layout now, so the keys the earlier release wrote are not
+    // the text the expression gives: as the upgrade notes say, such an index misses its old rows
+    // (it never returns a wrong one, the condition is checked again) until it is rebuilt.
+    assert!(lines(&mut root, lookup).await.is_empty());
+    ok(&mut root, "REINDEX INDEX jm_obj").await;
+    assert_eq!(lines(&mut root, lookup).await, ["1"]);
 }

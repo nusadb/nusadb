@@ -4100,7 +4100,10 @@ text value casts by parsing it as a JSON document, so a JSON string needs its qu
 (`CAST('"x"' AS jsonb)`).
 
 Set-returning: `json_array_elements`, `json_array_elements_text`, `json_each`, `json_each_text`,
-`json_object_keys`, `json_path_query` (and their `jsonb_*` twins).
+`json_object_keys`, `json_path_query` (and their `jsonb_*` twins). `json_array_elements` and
+`json_array_elements_text` of a value that is not an array raise `22023` ("cannot call
+json_array_elements on a non-array", or "on a scalar"); releases before 0.1.0-beta.28 returned no
+rows, as `jsonb_array_elements` still does.
 
 Aggregates: `json_agg`, `jsonb_agg`, `json_object_agg`, `jsonb_object_agg`.
 
@@ -5080,13 +5083,25 @@ only the number of digits kept differs. Round explicitly when a specific scale m
 ### How `JSON` is stored
 
 A `JSON` value is stored as the text it was given, so it reads back byte for byte, and a `JSONB`
-value as its parsed form. A `JSON` value written by a release before 0.1.0-beta.29 was stored
+value as its parsed form. A `JSON` value written by a release before 0.1.0-beta.28 was stored
 parsed and keeps reading back as it did then.
 
 `JSON` values compare by the `JSONB` value they spell: `'{"a":1, "b":2}'::json =
 '{ "b" : 2, "a" : 1 }'::json` is true, and so `DISTINCT`, `GROUP BY`, `ORDER BY`, `UNION`, `IN`,
 indexes, unique and primary keys and foreign keys on a `JSON` column treat two spellings of one
-document as one value. The text each row keeps is not changed by that.
+document as one value. The text each row keeps is not changed by that. A document `JSONB` cannot
+hold (a lone surrogate escape such as `"\ud800"`, or nesting deeper than `JSONB` reads) compares by
+its text, so a comparison never fails on it.
+
+Because a `JSON` value is kept as text, everything that reads it as a `JSONB` value parses it each
+time: comparing `JSON` values (`=`, `DISTINCT`, `GROUP BY`, `ORDER BY`), `CAST(j AS jsonb)` and the
+operators and functions only `JSONB` has. Over 200,000 documents of about 130 bytes, measured on a
+laptop running on battery, `WHERE j = ...` on a `JSON` column took 0.55 s where the same query on
+a release that stored `JSON` parsed took 0.03 s, `SELECT DISTINCT j` 0.52 s (was 0.06 s),
+`CAST(j AS jsonb)` 0.53 s (was 0.07 s) and a `JSONB` operator on a `JSON` column 0.88 s (was
+0.34 s), while the `JSON` operators and functions themselves, which read the text, got 3 to 14
+times faster. Use `JSONB` for documents that are compared, grouped or searched with the `JSONB`
+operators, and `JSON` for documents whose exact text matters.
 
 ### Floating-point text output is canonical
 

@@ -753,7 +753,7 @@ A human-readable UTF-8 rendering:
 | `INTERVAL`  | canonical interval text                         |
 | `UUID`      | canonical `8-4-4-4-12` hex text                 |
 | `TEXT`      | the string verbatim                             |
-| `JSON`      | a `json` value's text as stored, a `jsonb` value's canonical text |
+| `JSON`      | a `json` value's text as stored; a `jsonb` value's display text, keys sorted with a space after each `:` and `,` (`{"a": 1, "b": [1, 2]}`) |
 | `ARRAY`     | canonical `{...}` braced array text             |
 | `VECTOR`    | canonical `[..]` text                           |
 
@@ -774,7 +774,7 @@ A compact fixed layout, big-endian throughout. `NULL` carries no bytes (only its
 | `INTERVAL`     | `months:i32` ‖ `days:i32` ‖ `micros:i64` (16 bytes, each big-endian)                                      |
 | `UUID`         | the 16 bytes verbatim                                                                                     |
 | `TEXT`         | UTF-8 bytes verbatim (text and binary coincide)                                                           |
-| `JSON`         | a `json` value's text as stored, a `jsonb` value's canonical text, UTF-8                                  |
+| `JSON`         | the same text as the text format: a `json` value's text as stored, a `jsonb` value's display text, UTF-8 |
 | `ARRAY`        | canonical `{...}` array text, UTF-8                                                                       |
 | `VECTOR`       | canonical `[..]` text, UTF-8                                                                              |
 | `BYTES`        | the raw bytes                                                                                             |
