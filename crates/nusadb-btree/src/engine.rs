@@ -37,7 +37,7 @@ use std::fs::File;
 use std::io::Seek;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -301,7 +301,18 @@ pub struct BtreeEngine {
     /// before the table [`nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG`] is created, and at open
     /// when it exists.
     schema_type_names: AtomicBool,
+    /// Where a requested full rewrite stands (see [`BtreeEngine::request_full_rewrite`]):
+    /// [`NO_FULL_REWRITE`], [`FULL_REWRITE_REQUESTED`] or [`FULL_REWRITE_WRITTEN`]. Kept in memory
+    /// only: a restart forgets a request, which costs disk space, never data.
+    full_rewrite: AtomicU8,
 }
+
+/// No full rewrite is due.
+const NO_FULL_REWRITE: u8 = 0;
+/// The next checkpoint writes every live page into one new segment.
+const FULL_REWRITE_REQUESTED: u8 = 1;
+/// A full rewrite was written; the checkpoint after it removes the segments it replaced.
+const FULL_REWRITE_WRITTEN: u8 = 2;
 
 /// Whether the table `name` of `schema` is the one whose presence says the SQL catalogs file
 /// types, domains or materialized views by schema, which only a release reading
@@ -6605,13 +6616,19 @@ impl BtreeEngine {
 
     /// Decide what the next image reads from: every live page the current image holds
     /// unchanged keeps its segment and slot, and the rest go to one new segment. All pages are
-    /// written afresh (a `-full` segment) when the current image has no segments, or when the
-    /// segments still named would hold more than twice the live pages, so dead pages stay
-    /// bounded. When there would be more than [`MAX_IMAGE_SEGMENTS`] segments, the live pages of
+    /// written afresh (a `-full` segment) when `rewrite_all` asks for it, when the current image
+    /// has no segments, or when the segments still named would hold more than twice the live
+    /// pages, so dead pages stay bounded. When there would be more than [`MAX_IMAGE_SEGMENTS`] segments, the live pages of
     /// the smallest ones go to the new segment as well, until the image names
     /// [`MERGED_IMAGE_SEGMENTS`], so open files stay bounded at a cost of what is merged rather
     /// than the whole database.
-    fn plan_segments(&self, live: &[u64], covered_lsn: u64, dir: &Path) -> Result<SegmentPlan> {
+    fn plan_segments(
+        &self,
+        live: &[u64],
+        covered_lsn: u64,
+        dir: &Path,
+        rewrite_all: bool,
+    ) -> Result<SegmentPlan> {
         let mut carried = self.store.carried_locations(live)?;
         let current = self.store.image_segments()?;
         // The current image's segments still named, by their index in its list.
@@ -6635,7 +6652,8 @@ impl BtreeEngine {
             .filter_map(|&i| current.get(i as usize).map(|(_, slots)| *slots))
             .sum();
         let live_count = live.len() as u64;
-        let full = kept.is_empty()
+        let full = rewrite_all
+            || kept.is_empty()
             || kept.len() != kept_indexes.len()
             || kept_slots.saturating_add(changed)
                 > live_count.saturating_mul(2).saturating_add(1024);
@@ -6776,6 +6794,24 @@ impl BtreeEngine {
             && self
                 .max_total_resident_bytes
                 .is_some_and(|limit| self.store.dirty_bytes().saturating_mul(2) >= limit)
+    }
+
+    /// Ask for the disk space of dead pages back: the next checkpoint writes every live page into
+    /// one new segment, whatever its usual rules would carry, and the checkpoint after it removes
+    /// the segments the rewrite replaced (they stay one checkpoint longer for a copy of the
+    /// replaced image, as every replaced segment does). Kept in memory only: a restart forgets the
+    /// request. A no-op for the in-memory engine.
+    pub fn request_full_rewrite(&self) {
+        if self.wal.is_some() {
+            self.full_rewrite
+                .store(FULL_REWRITE_REQUESTED, Ordering::Release);
+        }
+    }
+
+    /// Whether a checkpoint is due for a [`request_full_rewrite`](Self::request_full_rewrite):
+    /// the rewrite itself, or the checkpoint after it that removes the replaced segments.
+    pub fn full_rewrite_pending(&self) -> bool {
+        self.full_rewrite.load(Ordering::Acquire) != NO_FULL_REWRITE
     }
 
     /// Bytes of changed pages held in the spill file (they leave it at the next checkpoint).
@@ -7347,7 +7383,9 @@ impl BtreeEngine {
             .into_iter()
             .filter_map(|(name, _)| name)
             .collect();
-        let mut plan = self.plan_segments(&live, covered_lsn, &dir)?;
+        let rewrite = self.full_rewrite.load(Ordering::Acquire);
+        let mut plan =
+            self.plan_segments(&live, covered_lsn, &dir, rewrite == FULL_REWRITE_REQUESTED)?;
         let written: Result<()> = (|| {
             self.write_new_segment(&dir, &live, &mut plan)?;
             let mut file =
@@ -7430,6 +7468,14 @@ impl BtreeEngine {
             remove_unreferenced_segments(&dir, names.iter().chain(replaced.iter()));
         }
         drop(backups);
+        // A request made while this checkpoint ran stays requested.
+        let next = match rewrite {
+            FULL_REWRITE_REQUESTED => FULL_REWRITE_WRITTEN,
+            _ => NO_FULL_REWRITE,
+        };
+        let _ =
+            self.full_rewrite
+                .compare_exchange(rewrite, next, Ordering::AcqRel, Ordering::Acquire);
         Ok(())
     }
 }
@@ -10408,6 +10454,12 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // name in path resolution), so this is not a recursive call into this trait method; the
         // inherent one refuses with a would-block error when a transaction is active.
         Self::checkpoint(self)
+    }
+
+    fn request_full_rewrite(&self) -> Result<()> {
+        // The inherent method, as for `checkpoint` above.
+        Self::request_full_rewrite(self);
+        Ok(())
     }
 
     fn create_sequence(&self, txn: TxnId, def: &SequenceDef) -> Result<SequenceId> {

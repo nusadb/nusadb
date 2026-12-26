@@ -1796,6 +1796,14 @@ pub trait StorageEngine: Send + Sync {
     fn checkpoint(&self) -> Result<()> {
         Err(unsupported("checkpoint"))
     }
+
+    /// Ask the next checkpoints to give back the disk space of dead pages: the next one writes
+    /// every live page afresh, and the one after it removes what that rewrite replaced. Nothing
+    /// is written by the call itself. The default does nothing, for an engine whose space on disk
+    /// needs no such step.
+    fn request_full_rewrite(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The error returned by the default (unimplemented) treaty methods, e.g. an engine that does not

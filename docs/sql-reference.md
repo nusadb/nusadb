@@ -3746,7 +3746,10 @@ it stays enforced, and dropping it and adding it again gives it a new index.
 
 A background worker re-analyzes tables whose statistics have gone stale, so `ANALYZE` by hand
 matters mainly right after a large load. Version reclamation also runs in the background;
-`VACUUM` triggers it now. Reclamation covers every table at once, so a table list
+`VACUUM` triggers it now. `VACUUM FULL` by a superuser also asks the next checkpoint to write the
+database's live pages afresh, so the disk space of dropped and deleted data returns at the second
+checkpoint after it (see [deployment](deployment.md#table-data-a-page-cache-over-the-checkpoint-image)); another role's `VACUUM FULL` is a
+plain `VACUUM` with a warning. Reclamation covers every table at once, so a table list
 (`VACUUM [FULL] [ANALYZE] a, b` or `VACUUM (FULL, ANALYZE) a, b`) only names tables that must
 exist: each name, quoted, schema-qualified or bare as in `ANALYZE`, resolves through the
 `search_path` or is refused with `42P01`, and a column list (`VACUUM ANALYZE t (a, b)`, which needs

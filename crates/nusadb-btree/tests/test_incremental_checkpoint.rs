@@ -495,3 +495,59 @@ fn a_single_file_image_opens_and_converts_at_the_next_checkpoint() {
     let reopened = BtreeEngine::open(&wal).unwrap();
     assert_eq!(rows(&reopened, table), want);
 }
+
+/// Dead pages under the rule that rewrites everything (at most the live pages plus 1024) stay
+/// on disk however many checkpoints run. A requested full rewrite writes the live pages into
+/// one new segment, and the checkpoint after it removes the segments it replaced, so the disk
+/// holds the live pages only.
+#[test]
+fn a_requested_full_rewrite_gives_back_the_space_of_dead_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let engine = BtreeEngine::open(&wal).unwrap();
+    // Both tables in one segment, so dropping one leaves dead pages in a segment still named.
+    let txn = engine.begin(RC).unwrap();
+    let table = engine.create_table(txn, &table_def("t")).unwrap();
+    let gone = engine.create_table(txn, &table_def("gone")).unwrap();
+    for i in 0..5000 {
+        engine.insert(txn, table, &row(i, 0)).unwrap();
+    }
+    for i in 0..30_000 {
+        engine.insert(txn, gone, &row(i, 1)).unwrap();
+    }
+    engine.commit(txn).unwrap();
+    engine.checkpoint().unwrap();
+    let txn = engine.begin(RC).unwrap();
+    engine.drop_table(txn, gone).unwrap();
+    engine.commit(txn).unwrap();
+    let on_disk = |wal: &Path| segments(wal).iter().map(|(_, pages)| pages).sum::<u64>();
+    for _ in 0..3 {
+        engine.checkpoint().unwrap();
+    }
+    let kept = on_disk(&wal);
+    assert!(
+        kept > 900,
+        "the dropped table's pages were kept: {kept} pages"
+    );
+
+    engine.request_full_rewrite();
+    assert!(engine.full_rewrite_pending());
+    engine.checkpoint().unwrap();
+    assert!(
+        engine.full_rewrite_pending(),
+        "the checkpoint after the rewrite is still due"
+    );
+    engine.checkpoint().unwrap();
+    assert!(!engine.full_rewrite_pending());
+    let left = on_disk(&wal);
+    assert!(
+        left < 250,
+        "after the rewrite {left} pages are left on disk (the table holds 5000 rows)"
+    );
+    assert_eq!(segments(&wal).len(), 1, "{:?}", segments(&wal));
+    let expected = rows(&engine, table);
+    assert_eq!(expected.len(), 5000);
+    drop(engine);
+    let reopened = BtreeEngine::open(&wal).unwrap();
+    assert_eq!(rows(&reopened, table), expected);
+}

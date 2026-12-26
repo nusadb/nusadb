@@ -226,6 +226,20 @@ disk for that much only.
 Deleting rows frees pages for reuse and lowers the count the next image carries; page memory
 within a running process is recycled through the cache rather than returned to the OS.
 
+Disk space comes back on its own only in two ways: a segment none of whose pages are live any
+more is removed, and the rule above rewrites everything once dead pages pass the live ones plus
+1024 pages. Until then a large `DROP TABLE`, `TRUNCATE` or `DELETE` leaves its pages in segments
+that still hold live pages of other tables, up to the size of the live data plus 8 MiB. To get
+that space back sooner, a superuser runs `VACUUM FULL`. It reclaims row versions as `VACUUM`
+does and asks the next checkpoint to write every live page into one new segment. The segments
+that checkpoint replaces stay on disk one more checkpoint, as every replaced segment does, so the
+space returns at the second checkpoint after `VACUUM FULL`: run `CHECKPOINT` twice, or let the
+background worker take both (it checkpoints for this at its next two checks, whatever the length
+of the log). The rewrite needs free disk for the live data once more while it runs, and it holds
+transactions for as long as writing the live data takes, as a full rewrite always has. The
+request is kept in memory: a restart before the checkpoint forgets it, and `VACUUM FULL` is run
+again. A `VACUUM FULL` by any other role reclaims row versions only and says so in a warning.
+
 ### Memory above the cache bound
 
 `--max-resident-bytes` bounds the page cache, not the process. Each cached page is held in a

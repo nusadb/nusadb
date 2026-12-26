@@ -3081,3 +3081,21 @@ fn the_barrier_runs_what_may_leak_only_under_the_policy() {
     };
     assert_eq!(inner[0].when, users_filter("1 / id > 0"), "{barrier:?}");
 }
+
+#[test]
+fn vacuum_full_asks_for_a_rewrite_only_for_a_superuser() {
+    let full = |cat: &MockCatalog| match plan("VACUUM FULL", cat) {
+        Ok(LogicalPlan::Vacuum(options)) => options.full,
+        other => panic!("{other:?}"),
+    };
+    assert!(full(&MockCatalog::new()));
+    let _ = crate::notice::take();
+    assert!(!full(&MockCatalog::new().non_superuser()));
+    let notices = crate::notice::take();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "01000" && n.message.contains("superuser")),
+        "{notices:?}"
+    );
+}

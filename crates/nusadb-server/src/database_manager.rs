@@ -1009,10 +1009,14 @@ pub(crate) fn checkpoint_tick(
         Ok(None) => return CheckpointTick::NoLog,
         Err(error) => return CheckpointTick::Failed { error },
     };
-    // Two reasons to checkpoint: the log has grown past the threshold, or the pages changed
+    // Three reasons to checkpoint: the log has grown past the threshold, the pages changed
     // since the last checkpoint fill half the page cache (they cannot leave it until an image
-    // holds them, and writes stop when they fill it).
-    if before < threshold_bytes && !engine.page_cache_needs_checkpoint() {
+    // holds them, and writes stop when they fill it), or a full rewrite asked for by
+    // `VACUUM FULL` is still due.
+    if before < threshold_bytes
+        && !engine.page_cache_needs_checkpoint()
+        && !engine.full_rewrite_pending()
+    {
         return CheckpointTick::BelowThreshold { len: before };
     }
     pause.map_or_else(
@@ -5293,6 +5297,25 @@ mod checkpoint_tests {
             "{tick:?}"
         );
         assert_eq!(engine.wal_len().unwrap().unwrap(), before);
+    }
+
+    /// A full rewrite asked for by `VACUUM FULL` is carried out by the next two ticks, the
+    /// rewrite and the checkpoint that removes what it replaced, whatever the log's length.
+    #[test]
+    fn a_requested_full_rewrite_is_checkpointed_below_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _) = open_engine(&dir);
+        engine.request_full_rewrite();
+        for _ in 0..2 {
+            let tick = checkpoint_tick(&engine, THRESHOLD, None);
+            assert!(matches!(tick, CheckpointTick::Done { .. }), "{tick:?}");
+        }
+        assert!(!engine.full_rewrite_pending());
+        let tick = checkpoint_tick(&engine, THRESHOLD, None);
+        assert!(
+            matches!(tick, CheckpointTick::BelowThreshold { .. }),
+            "{tick:?}"
+        );
     }
 
     #[test]

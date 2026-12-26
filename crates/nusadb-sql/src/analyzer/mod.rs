@@ -1757,9 +1757,24 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             dcl::require_table_metadata_access(catalog, &schema)?;
             Ok(LogicalPlan::ShowColumns(schema))
         },
-        ast::Statement::Vacuum { options, tables } => {
+        ast::Statement::Vacuum {
+            mut options,
+            tables,
+        } => {
             for table in &tables {
                 resolve_vacuumed_table(table, catalog)?;
+            }
+            // The rewrite `FULL` asks of the next checkpoint costs every session of the database,
+            // as `CHECKPOINT` does: another role's `FULL` reclaims row versions only.
+            if options.full && !catalog.is_superuser() {
+                crate::notice::raise(
+                    crate::notice::Severity::Warning,
+                    "01000",
+                    "only a superuser's VACUUM FULL rewrites the database's files; reclaiming \
+                     row versions only"
+                        .to_owned(),
+                );
+                options.full = false;
             }
             Ok(LogicalPlan::Vacuum(options))
         },

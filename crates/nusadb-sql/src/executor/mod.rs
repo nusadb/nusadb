@@ -3941,10 +3941,10 @@ fn run_lock_table(
     Ok(ExecutionResult::TableLocked)
 }
 
-/// `VACUUM [FULL] [ANALYZE]`: reclaim dead row versions across all tables, then — for
-/// `ANALYZE` — recompute statistics for every user table. `FULL` currently behaves as the standard
-/// reclaim (an aggressive rewrite/deep compaction is a follow-up); it is accepted so the surface is
-/// complete. Returns the number of reclaimed versions.
+/// `VACUUM [FULL] [ANALYZE]`: reclaim dead row versions across all tables, then, for `FULL`, ask
+/// the next checkpoints to write the database's files afresh so the space of dead pages returns
+/// to the file system, and for `ANALYZE` recompute statistics for every user table. Returns the
+/// number of reclaimed versions.
 ///
 /// # Errors
 /// Propagates reclaim, table-listing, schema-lookup, and per-table `ANALYZE` errors.
@@ -3954,6 +3954,9 @@ fn run_vacuum(
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
     let reclaimed = engine.vacuum()?;
+    if options.full {
+        engine.request_full_rewrite()?;
+    }
     if options.analyze {
         analyze_every_user_table(engine, txn)?;
     }
