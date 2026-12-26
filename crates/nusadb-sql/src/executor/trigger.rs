@@ -28,8 +28,17 @@ use crate::planner::{AlterTriggerPlan, CreateTriggerPlan, DropTriggerPlan};
 // `pub(super)` so the rename guard can scan for triggers whose WHEN/body name a column.
 pub(super) const TRIGGER_CATALOG: &str = "nusadb_triggers";
 
-/// The nine-text-column schema of [`TRIGGER_CATALOG`].
-const TRIGGER_CATALOG_SCHEMA: [ColumnType; 9] = [ColumnType::Text; 9];
+/// The ten-text-column shape a [`TRIGGER_CATALOG`] row is written in: the nine declared columns,
+/// then the record of what the names of the trigger's action statement resolve through
+/// ([`crate::analyzer::RoutineNames`], see [`action_names`]). The record is not a declared column
+/// of the catalog: a reader of the nine (an earlier release, a `SELECT` of the catalog) passes over
+/// it, and a row such a reader writes back without it resolves its action through the default path
+/// read for the table's owner ([`default_action_names`]). Empty for an `EXECUTE FUNCTION` action,
+/// whose function keeps its own record.
+const TRIGGER_CATALOG_SCHEMA: [ColumnType; 10] = [ColumnType::Text; 10];
+
+/// The nine declared columns, kept for reading rows written without the record.
+const TRIGGER_CATALOG_SCHEMA_V9: [ColumnType; 9] = [ColumnType::Text; 9];
 
 /// The pre-`schema` eight-column schema, kept for reading rows written before the upgrade.
 const TRIGGER_CATALOG_SCHEMA_PRE_SCHEMA: [ColumnType; 8] = [ColumnType::Text; 8];
@@ -58,10 +67,18 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
     if let Ok(row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA) {
         return Ok(row);
     }
+    // A row without the record reads with an empty one: its action resolves as a trigger an
+    // earlier release made does.
+    let no_record = || ast::Value::Text(String::new());
+    if let Ok(mut row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_V9) {
+        row.push(no_record());
+        return Ok(row);
+    }
     if let Ok(mut row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_PRE_SCHEMA) {
         row.push(ast::Value::Text(
             nusadb_core::engine::PUBLIC_SCHEMA.to_owned(),
         ));
+        row.push(no_record());
         return Ok(row);
     }
     let mut row = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_LEGACY)?;
@@ -69,6 +86,7 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
     row.push(ast::Value::Text(
         nusadb_core::engine::PUBLIC_SCHEMA.to_owned(),
     ));
+    row.push(no_record());
     Ok(row)
 }
 
@@ -94,6 +112,9 @@ struct StoredTrigger {
     /// For a trigger with a `WHEN` condition, the functions the condition was recorded calling
     /// when it was made (see [`super::routine_deps`]); filled as the triggers are loaded.
     when_names: Option<crate::analyzer::NameBindings>,
+    /// What the names of the action statement resolve through, as kept with the trigger; `None`
+    /// for a trigger kept without it (see [`default_action_names`]).
+    action_record: Option<crate::analyzer::RoutineNames>,
 }
 
 // === DDL: CREATE / DROP TRIGGER ===========================================
@@ -160,12 +181,13 @@ pub(super) fn run_create_trigger(
     // The function is bound when the trigger is made: an unqualified name is resolved through the
     // search path now and stored with its schema, so a later search path cannot change which
     // function fires.
-    let action = if let Some(func_name) = execute_function_target(&plan.action) {
+    let (action, record) = if let Some(func_name) = execute_function_target(&plan.action) {
         let key = super::function::resolve_trigger_function(engine, txn, func_name)?;
         load_trigger_function(&key, engine, txn)?;
-        format!("EXECUTE FUNCTION {key}()")
+        (format!("EXECUTE FUNCTION {key}()"), String::new())
     } else {
-        plan.action.clone()
+        let names = action_names(engine, txn, &plan.schema, &plan.table, &plan.action)?;
+        (plan.action.clone(), names.encode())
     };
     // A type the `WHEN` condition names by name alone is found through the search path of the
     // session making the trigger, and stored with its schema.
@@ -206,10 +228,76 @@ pub(super) fn run_create_trigger(
         ast::Value::Text(action),
         ast::Value::Text("t".to_owned()),
         ast::Value::Text(plan.schema.clone()),
+        ast::Value::Text(record),
     ];
     engine.insert(txn, cat, &row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?)?;
     made.record(engine, txn)?;
     Ok(ExecutionResult::TriggerCreated)
+}
+
+/// What the names of the action statement `action` of a trigger made now on `schema.table` resolve
+/// through when it fires: the schemas of the search path in force (with `$user` read for the role
+/// making it, temporary and missing schemas left out), and the schema each unqualified table, view,
+/// sequence and function the statement names was found in now, with `NEW` and `OLD` standing for
+/// rows of nulls. What the analysis does not reach binds nothing and is looked up in the path when
+/// the trigger fires.
+///
+/// # Errors
+/// Propagates storage errors.
+fn action_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    action: &str,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let mut names = crate::analyzer::RoutineNames {
+        bindings: crate::analyzer::NameBindings::default(),
+        path: super::function::session_routine_path(),
+    };
+    if let (Some(on), Ok(mut stmt)) = (
+        engine.lookup_table_as_of_in(txn, schema, table)?,
+        crate::parse(action),
+    ) {
+        let nulls: Vec<ast::Value> = on.columns.iter().map(|_| ast::Value::Null).collect();
+        let refs = RowRefs {
+            schema: &on,
+            old: Some(&nulls),
+            new: Some(&nulls),
+            function_body: false,
+        };
+        if substitute_row_refs(&mut stmt, &refs).is_ok() {
+            let catalog = ExecCatalog::for_routine_body(engine, txn);
+            let ((), bindings) = crate::analyzer::recording_bindings(|| {
+                crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
+                    let _ = crate::analyze(stmt, body);
+                });
+            });
+            names.bindings = bindings;
+        }
+    }
+    super::function::kept_names(engine, &names)
+}
+
+/// What the action statement of a trigger on `on` that keeps no record resolves its names through
+/// (an earlier release made it, or one wrote its row back): the default path, `"$user", public`,
+/// with the owner of the table as `$user`.
+///
+/// # Errors
+/// Propagates storage errors.
+fn default_action_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    on: &(String, String),
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let key = format!("{}.{}", on.0, on.1);
+    let owner = crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &key)?;
+    Ok(crate::analyzer::RoutineNames {
+        bindings: crate::analyzer::NameBindings::default(),
+        path: super::function::routine_search_path(super::function::search_path_for(
+            engine, None, &owner,
+        )),
+    })
 }
 
 /// Refuse a `WHEN` that names a row its trigger never has (`42P17`): a statement-level trigger has
@@ -424,7 +512,8 @@ pub(super) fn run_drop_trigger(
     Ok(ExecutionResult::TriggerDropped)
 }
 
-/// Look up the trigger catalog, creating it (lazily) if it does not exist yet. A legacy
+/// Look up the trigger catalog, creating it (lazily) if it does not exist yet. Its nine declared
+/// columns leave out the record each row carries after them (see [`TRIGGER_CATALOG_SCHEMA`]). A legacy
 /// seven-column catalog (created before the `enabled` column existed) is upgraded in place:
 /// every row is rewritten at the eight-column width (enabled) and the declared schema gains the
 /// `enabled` column, so a plain `SELECT * FROM nusadb_triggers` decodes cleanly afterwards.
@@ -705,7 +794,7 @@ pub(super) fn rename_triggers_for_table(
             *table = ast::Value::Text(new.to_owned());
         }
         // `decode_catalog_row` pads a legacy row to the current width, so every row re-encodes at
-        // the nine-column schema.
+        // the ten-column shape, its record kept.
         let bytes = row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?;
         engine.insert(txn, cat.id, &bytes)?;
     }
@@ -1337,6 +1426,7 @@ fn decode_trigger(
         enabled: text(7)? != "f",
         on: (schema.to_owned(), table.to_owned()),
         when_names: None,
+        action_record: crate::analyzer::RoutineNames::decode(&text(9)?),
     }))
 }
 
@@ -1387,8 +1477,14 @@ fn fire_one(
     }
     let mut stmt = crate::parse(&trig.action)?;
     substitute_row_refs(&mut stmt, &refs)?;
-    // The action is the trigger's text, not the body of the routine whose statement fired it.
-    super::function::running_body(None, || {
+    // The action resolves its names by the trigger's record, whoever writes the table: never
+    // through the writer's search path or temporary schema, nor the body of a routine whose
+    // statement fired it.
+    let names = match &trig.action_record {
+        Some(names) => names.clone(),
+        None => default_action_names(engine, txn, &trig.on)?,
+    };
+    super::function::running_body(Some((names, false)), || {
         let logical = super::analyze_routine_statement(stmt, engine, txn)?;
         super::dispatch_routine_statement(crate::plan(logical), engine, txn)
     })?;
@@ -2030,5 +2126,66 @@ fn sub_script_stmt(stmt: &mut ScriptStmt, refs: &RowRefs<'_>) -> Result<(), Erro
             substitute_row_refs(query, refs)
         },
         ScriptStmt::Block(block) => sub_script_block(block, refs),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(v: &str) -> ast::Value {
+        ast::Value::Text(v.to_owned())
+    }
+
+    /// Every row shape reads at the ten-column width: a row with the record keeps it, a row
+    /// without it reads with an empty one, and a reader of the nine declared columns passes over
+    /// the record.
+    #[test]
+    fn every_row_shape_reads_with_or_without_the_record() {
+        let nine = [
+            "t",
+            "orders",
+            "after",
+            "insert",
+            "row",
+            "",
+            "INSERT INTO audit VALUES (1)",
+            "t",
+            "app",
+        ]
+        .map(text);
+        let names = crate::analyzer::RoutineNames {
+            bindings: crate::analyzer::NameBindings::default(),
+            path: vec!["app".to_owned(), "public".to_owned()],
+        };
+        let mut ten = nine.to_vec();
+        ten.push(text(&names.encode()));
+        let bytes = row::encode(&ten, &TRIGGER_CATALOG_SCHEMA).expect("ten");
+        let row = decode_catalog_row(&bytes).expect("decode ten");
+        let trig = decode_trigger(&row, "app", "orders")
+            .expect("decode")
+            .expect("for orders");
+        assert_eq!(trig.action_record, Some(names));
+        assert_eq!(
+            row::decode(&bytes, &TRIGGER_CATALOG_SCHEMA_V9)
+                .map(|r| r.len())
+                .ok(),
+            Some(9)
+        );
+        let bytes = row::encode(&nine, &TRIGGER_CATALOG_SCHEMA_V9).expect("nine");
+        let row = decode_catalog_row(&bytes).expect("decode nine");
+        assert_eq!(row.len(), 10);
+        let trig = decode_trigger(&row, "app", "orders")
+            .expect("decode")
+            .expect("for orders");
+        assert_eq!(trig.action_record, None);
+        let bytes = row::encode(&nine[..7], &TRIGGER_CATALOG_SCHEMA_LEGACY).expect("seven");
+        let row = decode_catalog_row(&bytes).expect("decode seven");
+        assert_eq!(row.len(), 10);
+        assert!(
+            decode_trigger(&row, "public", "orders")
+                .expect("decode")
+                .is_some()
+        );
     }
 }

@@ -7320,8 +7320,9 @@ fn parse_policy_command(text: &str) -> ast::PolicyCommand {
 /// Analyze `stmt`, a statement of the routine body running on this thread (see
 /// [`function::running_body`]): its unqualified names resolve by the routine's record, never through
 /// the session's search path or temporary schema (a procedure's body looks in the temporary schema
-/// after its path). A statement that is no routine's (a `DO` block run by a statement, a
-/// trigger's action) resolves through the session, as a statement does.
+/// after its path); so does a trigger's action statement, by the trigger's record. A statement
+/// that is neither's (a `DO` block run by a statement) resolves through the session, as a
+/// statement does.
 ///
 /// # Errors
 /// Any analysis error.

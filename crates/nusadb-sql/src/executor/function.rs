@@ -480,10 +480,10 @@ thread_local! {
 /// session's temporary schema is looked in after its path (a procedure's body).
 pub(super) type RunningBody = (crate::analyzer::RoutineNames, bool);
 
-/// Run `work` with [`running`] answering `body`: the routine whose body `work` runs, or `None`
-/// for text that is no routine's (a trigger's action, which resolves through the session), and put
-/// back the answer before, also when `work` unwinds. A `DO` block is the text of whatever runs it
-/// and leaves the answer as it is.
+/// Run `work` with [`running`] answering `body`: the routine or trigger action whose statements
+/// `work` runs, or `None` for text that resolves through the session, and put back the answer
+/// before, also when `work` unwinds. A `DO` block is the text of whatever runs it and leaves the
+/// answer as it is.
 pub(super) fn running_body<R>(body: Option<RunningBody>, work: impl FnOnce() -> R) -> R {
     /// Takes the entry off again.
     struct Pop;
