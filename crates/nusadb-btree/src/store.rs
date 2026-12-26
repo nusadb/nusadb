@@ -643,6 +643,12 @@ const SWEEP_LIMIT: usize = 512;
 /// How many times one eviction tries again after its victim was taken or changed meanwhile.
 const EVICT_RETRIES: u32 = 8;
 
+/// Page buffers of frames that left the cache, kept for the next frames to reuse, at most.
+/// Under a bound the cache evicts one page for each one it loads, so a handful is enough for
+/// the steady state to load pages without allocating; the rest of a large eviction (after a
+/// checkpoint made many pages clean) goes back to the allocator.
+const SPARE_FRAMES: usize = 256;
+
 /// What a clock sweep does with an unreferenced changed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirtyPolicy {
@@ -673,10 +679,12 @@ enum Eviction {
 }
 
 /// A resident page: its own latch, whether it differs from the image's copy, and the clock's
-/// second-chance bit.
+/// second-chance bit. The page sits in its own buffer of exactly one page, apart from the
+/// frame's bookkeeping, so the allocator rounds nothing up, and a buffer whose frame leaves the
+/// cache is reused by a later one (see [`SPARE_FRAMES`]).
 #[derive(Debug)]
 struct Frame {
-    data: RwLock<Page>,
+    data: RwLock<Box<Page>>,
     dirty: AtomicBool,
     referenced: AtomicBool,
 }
@@ -728,6 +736,12 @@ pub struct PagedStore {
     /// Changed pages evicted to scratch space. Taken after the directory and a frame latch,
     /// never before them.
     spill: Mutex<Spill>,
+    /// Page buffers of frames that left the cache, for new frames to reuse (at most
+    /// [`SPARE_FRAMES`]). Taken last: no other lock is taken while it is held.
+    spare: Mutex<Vec<Box<Page>>>,
+    /// Page buffers allocated rather than reused, for the tests.
+    #[cfg(test)]
+    fresh_buffers: AtomicU64,
     /// The database's exclusive lock file, when the store belongs to a database opened on a
     /// path: held as long as the store, so as long as anything (a scan outliving its engine,
     /// say) can still reach the database's files.
@@ -1073,7 +1087,7 @@ impl PagedStore {
         let mut checksums = Vec::with_capacity(ids.len());
         for (n, &id) in ids.iter().enumerate() {
             let mut page = match self.locate(id)? {
-                Located::Resident(frame) => *frame.data.read().map_err(|_| poisoned())?,
+                Located::Resident(frame) => **frame.data.read().map_err(|_| poisoned())?,
                 Located::Spilled(page, _) => *page,
                 Located::Image => match file.as_ref() {
                     Some(pages) if pages.holds(id) => pages.read(id)?,
@@ -1125,25 +1139,30 @@ impl PagedStore {
     ) -> Result<Option<Arc<Frame>>> {
         self.make_room()?;
         let frame = Arc::new(Frame {
-            data: RwLock::new(*page),
+            data: RwLock::new(self.page_buffer(page)?),
             dirty: AtomicBool::new(dirty),
             referenced: AtomicBool::new(true),
         });
         {
             let mut frames = self.frames.write().map_err(|_| poisoned())?;
-            if frames.contains_key(&id) {
+            let admitted = !frames.contains_key(&id) && {
+                // A copy loaded while a newer one was spilled (or re-spilled) is stale: refuse
+                // it, and the caller loads again. Checked and settled under the directory lock,
+                // which every spill write also holds.
+                let mut spill = self.spill.lock().map_err(|_| poisoned())?;
+                let admits = spill.admits(id, source);
+                if admits {
+                    // The page is resident again: its spilled copy, if any, is stale from here
+                    // on.
+                    spill.remove(id);
+                }
+                admits
+            };
+            if !admitted {
+                drop(frames);
+                self.recycle(frame)?;
                 return Ok(None);
             }
-            // A copy loaded while a newer one was spilled (or re-spilled) is stale: refuse it,
-            // and the caller loads again. Checked and settled under the directory lock, which
-            // every spill write also holds.
-            let mut spill = self.spill.lock().map_err(|_| poisoned())?;
-            if !spill.admits(id, source) {
-                return Ok(None);
-            }
-            // The page is resident again: its spilled copy, if any, is stale from here on.
-            spill.remove(id);
-            drop(spill);
             frames.insert(id, Arc::clone(&frame));
             if dirty {
                 self.dirty_frames.fetch_add(1, Ordering::AcqRel);
@@ -1319,8 +1338,44 @@ impl PagedStore {
             self.dirty_frames.fetch_sub(1, Ordering::AcqRel);
         }
         drop(latch);
-        frames.remove(&victim.id);
+        let removed = frames.remove(&victim.id);
+        drop(frames);
+        drop(removed);
+        self.recycle(frame)?;
         Ok(Eviction::Done)
+    }
+
+    /// A buffer holding a copy of `page`: a spare one when there is one, else a new one.
+    ///
+    /// # Errors
+    /// Fails only on a poisoned lock.
+    fn page_buffer(&self, page: &Page) -> Result<Box<Page>> {
+        let spare = self.spare.lock().map_err(|_| poisoned())?.pop();
+        if let Some(mut buffer) = spare {
+            *buffer = *page;
+            return Ok(buffer);
+        }
+        #[cfg(test)]
+        self.fresh_buffers.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(*page))
+    }
+
+    /// Keep the page buffer of a frame that has left the directory for a later frame, when no
+    /// one else still holds the frame (a reader that looked it up just before it left; its
+    /// buffer then goes when that reader lets go) and fewer than [`SPARE_FRAMES`] are kept.
+    ///
+    /// # Errors
+    /// Fails only on a poisoned lock.
+    fn recycle(&self, frame: Arc<Frame>) -> Result<()> {
+        let Ok(frame) = Arc::try_unwrap(frame) else {
+            return Ok(());
+        };
+        let buffer = frame.data.into_inner().map_err(|_| poisoned())?;
+        let mut spare = self.spare.lock().map_err(|_| poisoned())?;
+        if spare.len() < SPARE_FRAMES {
+            spare.push(buffer);
+        }
+        Ok(())
     }
 }
 
@@ -1335,7 +1390,7 @@ impl PageStore for PagedStore {
             if let Located::Resident(frame) = located {
                 frame.referenced.store(true, Ordering::Release);
                 let page = frame.data.read().map_err(|_| poisoned())?;
-                return Ok(*page);
+                return Ok(**page);
             }
             if self.free.lock().map_err(|_| poisoned())?.1.contains(&id.0) {
                 return Err(bad_page(id));
@@ -1370,7 +1425,7 @@ impl PageStore for PagedStore {
                 if !self.is_registered(id.0, &frame)? {
                     continue;
                 }
-                *target = *page;
+                **target = *page;
                 frame.referenced.store(true, Ordering::Release);
                 if !frame.dirty.swap(true, Ordering::AcqRel) {
                     self.dirty_frames.fetch_add(1, Ordering::AcqRel);
@@ -1417,14 +1472,19 @@ impl PageStore for PagedStore {
         if id.0 >= self.next_id.load(Ordering::Acquire) {
             return Err(bad_page(id));
         }
-        {
+        let removed = {
             let mut frames = self.frames.write().map_err(|_| poisoned())?;
-            if let Some(frame) = frames.remove(&id.0)
+            let removed = frames.remove(&id.0);
+            if let Some(frame) = &removed
                 && frame.dirty.load(Ordering::Acquire)
             {
                 self.dirty_frames.fetch_sub(1, Ordering::AcqRel);
             }
             self.spill.lock().map_err(|_| poisoned())?.remove(id.0);
+            removed
+        };
+        if let Some(frame) = removed {
+            self.recycle(frame)?;
         }
         let mut free = self.free.lock().map_err(|_| poisoned())?;
         if free.1.insert(id.0) {
@@ -1668,6 +1728,41 @@ mod tests {
         }
         settle(store);
         ids
+    }
+
+    /// Under a bound, a page loaded into the cache reuses the buffer of the page it evicted:
+    /// cycling through many more pages than fit allocates about one buffer per frame, not one
+    /// per load, and every page still reads back right, clean ones from the image and changed
+    /// ones from the spill.
+    #[test]
+    fn a_bounded_cache_reuses_the_buffers_of_evicted_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = imaged(dir.path(), 2000, 64);
+        store.enable_spill(tempfile::tempfile().unwrap()).unwrap();
+        for round in 0..3_u8 {
+            for id in 0..2000_u64 {
+                let page = store.read_page(PageId(id)).unwrap();
+                let expected = if round > 0 && id % 7 == 0 {
+                    page_of(id as u8 ^ 0xff)
+                } else {
+                    page_of(id as u8)
+                };
+                assert_eq!(page, expected, "page {id} in round {round}");
+                if round == 0 && id % 7 == 0 {
+                    store
+                        .write_page(PageId(id), &page_of(id as u8 ^ 0xff))
+                        .unwrap();
+                }
+                assert!(frame_count(&store) <= 64);
+            }
+        }
+        assert_dirty_count(&store);
+        let fresh = store.fresh_buffers.load(Ordering::Relaxed);
+        assert!(
+            fresh <= 64 + 8,
+            "{fresh} buffers allocated for 6000 loads into 64 frames"
+        );
+        assert!(store.spare.lock().unwrap().len() <= SPARE_FRAMES);
     }
 
     /// A cache of changed pages only stays within its bound by spilling, and every page reads
