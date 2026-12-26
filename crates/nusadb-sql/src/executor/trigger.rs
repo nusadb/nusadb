@@ -167,6 +167,13 @@ pub(super) fn run_create_trigger(
     } else {
         plan.action.clone()
     };
+    // A type the `WHEN` condition names by name alone is found through the search path of the
+    // session making the trigger, and stored with its schema.
+    let when = plan
+        .when
+        .as_deref()
+        .map(|when| bind_when_types(when, plan, engine, txn))
+        .transpose()?;
     // The `WHEN` condition must analyze, as the reference requires: a function it calls is found
     // now, through the search path of the session making the trigger, and recorded.
     let made = super::routine_deps::make_trigger(
@@ -175,10 +182,10 @@ pub(super) fn run_create_trigger(
         &plan.schema,
         &plan.table,
         &plan.name,
-        plan.when.as_deref(),
+        when.as_deref(),
         &action,
     )?;
-    if let Some(when) = plan.when.as_deref() {
+    if let Some(when) = when.as_deref() {
         check_when_rows(plan, when, engine, txn)?;
     }
     let cat = ensure_trigger_catalog(engine, txn)?;
@@ -195,7 +202,7 @@ pub(super) fn run_create_trigger(
         ast::Value::Text(plan.timing.as_str().to_owned()),
         ast::Value::Text(events),
         ast::Value::Text(plan.for_each.as_str().to_owned()),
-        ast::Value::Text(plan.when.clone().unwrap_or_default()),
+        ast::Value::Text(when.unwrap_or_default()),
         ast::Value::Text(action),
         ast::Value::Text("t".to_owned()),
         ast::Value::Text(plan.schema.clone()),
@@ -602,6 +609,46 @@ pub(super) fn when_calls(
             crate::analyzer::types_in_default_schema(|| crate::analyze(stmt, &catalog)).map(drop)
         })
     })
+}
+
+/// The `WHEN` condition `when` of the trigger `plan` makes, as it is stored: each type it names by
+/// name alone and finds through the search path of the session making the trigger outside the
+/// default schema written with that schema, since the condition is read with the default schema as
+/// its search path when the trigger fires ([`crate::analyzer::binding_stored_types`]). A condition
+/// that does not analyze is kept as written, for [`super::routine_deps::make_trigger`] to refuse.
+///
+/// # Errors
+/// Storage errors.
+fn bind_when_types(
+    when: &str,
+    plan: &CreateTriggerPlan,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<String, Error> {
+    let Some(table) = engine.lookup_table_as_of_in(txn, &plan.schema, &plan.table)? else {
+        return Ok(when.to_owned());
+    };
+    let nulls = vec![ast::Value::Null; table.columns.len()];
+    let refs = RowRefs {
+        schema: &table,
+        old: Some(&nulls),
+        new: Some(&nulls),
+        function_body: false,
+    };
+    let analyzed = crate::analyzer::reading_stored_text(true, || {
+        crate::analyzer::binding_stored_types(when, || {
+            let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
+            substitute_row_refs(&mut stmt, &refs)?;
+            let catalog = ExecCatalog::for_stored_definition(
+                engine,
+                txn,
+                crate::BOOTSTRAP_SUPERUSER.to_owned(),
+                super::function::session_routine_path(),
+            );
+            crate::analyze(stmt, &catalog).map(drop)
+        })
+    });
+    Ok(analyzed.map_or_else(|_| when.to_owned(), |((), bound)| bound))
 }
 
 /// Remove every trigger declared on `schema.table`, for when the table is dropped.

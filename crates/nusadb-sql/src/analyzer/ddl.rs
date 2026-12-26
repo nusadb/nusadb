@@ -683,8 +683,9 @@ fn resolve_column_defaults(
             }
             let ty = checked_column_type(column, catalog)?;
             let calls = super::UserCalls::open();
-            // A bare type name is the default schema's, as where the expression is evaluated.
-            let typed = super::types_in_default_schema(|| {
+            // A bare type name is stored with the schema it is found in, as where the expression
+            // is evaluated.
+            let (typed, generated_sql) = super::binding_stored_types(&generated.sql, || {
                 analyze_expr(&generated.expr, &non_generated_scope, catalog, Some(ty))
             })?;
             if crate::executor::ops::contains_subquery(&typed) {
@@ -701,7 +702,7 @@ fn resolve_column_defaults(
             super::typecheck::check_assignable(&col, &typed)?;
             defaults.push((
                 column.name.clone(),
-                crate::executor::coldefault::generated_default_sql(&generated.sql),
+                crate::executor::coldefault::generated_default_sql(&generated_sql),
             ));
             continue;
         }
@@ -728,8 +729,9 @@ fn resolve_column_defaults(
         let (Some(expr), Some(sql)) = (&column.default, &column.default_sql) else {
             continue;
         };
-        check_column_default(column, expr, catalog)?;
-        defaults.push((column.name.clone(), sql.clone()));
+        let ((), sql) =
+            super::binding_stored_types(sql, || check_column_default(column, expr, catalog))?;
+        defaults.push((column.name.clone(), sql));
     }
     Ok(defaults)
 }
@@ -776,8 +778,7 @@ fn check_column_default(
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     let ty = checked_column_type(column, catalog)?;
-    // A bare type name is the default schema's, as where the default is evaluated.
-    let typed = super::types_in_default_schema(|| analyze_expr(expr, &[], catalog, Some(ty)))?;
+    let typed = analyze_expr(expr, &[], catalog, Some(ty))?;
     // A quoted integer read as a `SMALLINT` or `INTEGER` is held to the column's width here, as the
     // value is when a row takes it.
     if let TypedExprKind::Literal(ast::Value::Text(text)) = &typed.kind
@@ -1221,12 +1222,14 @@ pub(super) fn analyze_alter_table(
                 }
                 let ty = checked_column_type(&column, catalog)?;
                 let calls = super::UserCalls::open();
-                let typed = analyze_expr(
-                    &generated.expr,
-                    &super::select::single_table_scope(&table),
-                    catalog,
-                    Some(ty),
-                )?;
+                let (typed, generated_sql) = super::binding_stored_types(&generated.sql, || {
+                    analyze_expr(
+                        &generated.expr,
+                        &super::select::single_table_scope(&table),
+                        catalog,
+                        Some(ty),
+                    )
+                })?;
                 if crate::executor::ops::contains_subquery(&typed) {
                     return Err(Error::Unsupported(
                         "a GENERATED column expression may not contain a subquery".to_owned(),
@@ -1239,12 +1242,26 @@ pub(super) fn analyze_alter_table(
                 };
                 super::typecheck::check_assignable(&col, &typed)?;
                 super::require_immutable(&typed, "generation expression", &calls)?;
+                if let Some(generated) = &mut column.generated {
+                    generated.sql = generated_sql;
+                }
             }
-            // The default of a column of an enum or a domain is checked as `CREATE TABLE` checks it.
-            if column.udt_name.is_some()
-                && let Some(default) = &column.default
-            {
-                check_column_default(&column, default, catalog)?;
+            // The default of a column of an enum or a domain is checked as `CREATE TABLE` checks
+            // it. The type names of any default are stored with the schema they are found in.
+            if let (Some(default), Some(sql)) = (&column.default, &column.default_sql) {
+                let bound = if column.udt_name.is_some() {
+                    super::binding_stored_types(sql, || {
+                        check_column_default(&column, default, catalog)
+                    })?
+                    .1
+                } else {
+                    // Checked where the column is added; one this cannot analyze is kept as written.
+                    super::binding_stored_types(sql, || {
+                        analyze_expr(default, &[], catalog, Some(column.ty)).map(drop)
+                    })
+                    .map_or_else(|_| sql.clone(), |((), bound)| bound)
+                };
+                column.default_sql = Some(bound);
             }
             if constraints.is_empty() && !column.unique {
                 AlterColumnOp::AddColumn(column)
@@ -1315,7 +1332,7 @@ pub(super) fn analyze_alter_table(
                 // then persist it. The column ordinal is unused — defaults are keyed by name.
                 ast::ColumnChange::SetDefault { expr, sql } => {
                     let col = find_column(&table.columns, &column, &display)?.1;
-                    let typed = super::types_in_default_schema(|| {
+                    let (typed, sql) = super::binding_stored_types(&sql, || {
                         analyze_expr(&expr, &[], catalog, Some(col.ty.physical()))
                     })?;
                     // A string literal reads as the column's type, as in CREATE TABLE.

@@ -3046,11 +3046,11 @@ pub(super) fn enforce_system_constraint_index(
 /// The type key a type reference names, or `None` when it names no type. A reference is what the
 /// parser keeps for a type name: `schema.name` names the type of that schema alone. A bare name in
 /// a stored definition read under its record means the type of the schema it was bound to (the
-/// default schema's when the record holds none of it); in a column default, a generated column or
-/// a trigger's `WHEN` being declared ([`types_in_default_schema`]) it means the default schema's;
-/// otherwise it is looked up through the session's search path, the first schema holding a type of
-/// the name being the one meant (types live in no temporary schema), and what it resolved to is
-/// recorded for a definition being made.
+/// default schema's when the record holds none of it); otherwise it is looked up through the
+/// session's search path, the first schema holding a type of the name being the one meant (types
+/// live in no temporary schema), and what it resolved to is recorded for a definition being made.
+/// In a column default, a generated column or a trigger's `WHEN` being declared
+/// ([`types_in_default_schema`]) a name the search path does not find is the default schema's.
 ///
 /// # Errors
 /// Propagates catalog errors.
@@ -3070,14 +3070,14 @@ pub(crate) fn resolve_type_ref(
         note_binding(|names| names.bind_type(reference, &schema));
         return in_schema(&schema);
     }
-    if !in_routine_body() && TYPES_IN_DEFAULT_SCHEMA.with(std::cell::Cell::get) {
-        return in_schema(nusadb_core::PUBLIC_SCHEMA);
-    }
     for schema in catalog.search_path() {
         if let Some(key) = in_schema(&schema)? {
             note_binding(|names| names.bind_type(reference, &schema));
             return Ok(Some(key));
         }
+    }
+    if !in_routine_body() && TYPES_IN_DEFAULT_SCHEMA.with(std::cell::Cell::get) {
+        return in_schema(nusadb_core::PUBLIC_SCHEMA);
     }
     Ok(None)
 }
@@ -3087,11 +3087,12 @@ thread_local! {
     static TYPES_IN_DEFAULT_SCHEMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` with every bare type name meaning the default schema's type: for an expression stored
-/// as text and analyzed where it is used with no search path of its own (a column default, a
-/// generated column, a trigger's `WHEN`), which reads a bare type name as the default schema's, so
-/// the statement declaring it reads it the same way. The body of a function it calls is not
-/// affected.
+/// Run `f` with a bare type name the search path does not find meaning the default schema's type:
+/// for an expression stored as text and analyzed where it is used with the default schema as its
+/// only search path (a column default, a generated column, a trigger's `WHEN`). A name the search
+/// path does find is the type it finds, and [`binding_stored_types`] writes it with its schema
+/// into the stored text, so the expression reads it where it is used too. The body of a function
+/// it calls is not affected.
 pub(crate) fn types_in_default_schema<R>(f: impl FnOnce() -> R) -> R {
     /// Puts the flag back as it was, also when `f` unwinds.
     struct Restore(bool);
@@ -3102,6 +3103,30 @@ pub(crate) fn types_in_default_schema<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(TYPES_IN_DEFAULT_SCHEMA.with(|cell| cell.replace(true)));
     f()
+}
+
+/// Run `analyze`, the analysis of the expression stored as the text `sql` (a column default, a
+/// generated column or a trigger's `WHEN`) as its statement declares it ([`types_in_default_schema`]),
+/// and return what it returned with the text to store: `sql` with each type it names by name alone
+/// and found outside the default schema written with that schema (`'a'::app.mood`). The stored
+/// expression is analyzed where it is used with the default schema as its search path, so it then
+/// reads the type its declaration read.
+///
+/// # Errors
+/// What `analyze` returns; `sql` does not tokenize.
+pub(crate) fn binding_stored_types<T>(
+    sql: &str,
+    analyze: impl FnOnce() -> Result<T, Error>,
+) -> Result<(T, String), Error> {
+    let (result, names) = recording_bindings(|| types_in_default_schema(analyze));
+    let result = result?;
+    if !names.binds_types() {
+        return Ok((result, sql.to_owned()));
+    }
+    let bound = crate::parser::rewrite_type_names(sql, &mut |name| {
+        names.type_schema(name).map(str::to_owned)
+    })?;
+    Ok((result, bound))
 }
 
 /// The type reference that names the type filed under the key `key`, for a cast built from a

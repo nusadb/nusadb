@@ -4885,6 +4885,133 @@ fn byte_offset(sql: &str, at: sqlparser::tokenizer::Location) -> Option<usize> {
     ((line, column) == (at.line, at.column)).then_some(sql.len())
 }
 
+/// Rewrite `sql`, an expression stored as text (a column default, a generation expression or a
+/// trigger's `WHEN`), with the type names it casts to by name alone written with their schema:
+/// `'a'::mood` becomes `'a'::app.mood` when `bind("mood")` answers `app`. A type name is a word
+/// after `::` or after `AS` (such an expression holds no query, so its only `AS` is a `CAST`'s),
+/// as the parser folds it. A name already qualified, one `bind` answers `None` for, and anything in
+/// a literal or a quoted name's text are left as written.
+///
+/// # Errors
+/// `sql` does not tokenize.
+pub(crate) fn rewrite_type_names(
+    sql: &str,
+    bind: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<String, Error> {
+    let tokens = Tokenizer::new(&NusaParserDialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| Error::Syntax(e.to_string()))?;
+    let significant: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let mut edits = Vec::new();
+    for (at, name) in significant.iter().enumerate().skip(1) {
+        let Token::Word(word) = &name.token else {
+            continue;
+        };
+        let after_cast = significant
+            .get(at - 1)
+            .is_some_and(|before| match &before.token {
+                Token::DoubleColon => true,
+                Token::Word(w) => w.quote_style.is_none() && w.keyword == Keyword::AS,
+                _ => false,
+            });
+        let qualified = significant
+            .get(at + 1)
+            .is_some_and(|after| after.token == Token::Period);
+        if !after_cast || qualified {
+            continue;
+        }
+        let folded = if word.quote_style.is_some() {
+            word.value.clone()
+        } else {
+            word.value.to_lowercase()
+        };
+        // A quoted name with a dot is the default schema's (made by an earlier release).
+        if folded.contains('.') {
+            continue;
+        }
+        if let Some(schema) = bind(&folded) {
+            edits.push((name.span, schema));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(sql.to_owned());
+    }
+    let mut out = String::with_capacity(sql.len() + edits.len() * 16);
+    let mut copied = 0;
+    for (span, schema) in edits {
+        let Some(start) = byte_offset(sql, span.start).filter(|start| *start >= copied) else {
+            return Err(Error::Internal(
+                "a type name in a stored expression is not where it was read".to_owned(),
+            ));
+        };
+        out.push_str(sql.get(copied..start).unwrap_or_default());
+        out.push_str(&schema_qualifier(&schema));
+        out.push('.');
+        copied = start;
+    }
+    out.push_str(sql.get(copied..).unwrap_or_default());
+    Ok(out)
+}
+
+/// `schema` as it is written before a name: as it is when it reads back as itself unquoted, else
+/// quoted.
+fn schema_qualifier(schema: &str) -> String {
+    let plain = schema
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && schema
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && sqlparser::keywords::ALL_KEYWORDS
+            .binary_search(&schema.to_ascii_uppercase().as_str())
+            .is_err();
+    if plain {
+        schema.to_owned()
+    } else {
+        format!("\"{}\"", schema.replace('"', "\"\""))
+    }
+}
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::rewrite_type_names;
+
+    fn qualify(sql: &str) -> String {
+        rewrite_type_names(sql, &mut |name| match name {
+            "mood" | "Pair" => Some("app".to_owned()),
+            "lvl" => Some("Odd Schema".to_owned()),
+            "tone" => Some("select".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_type_named_by_name_alone_in_a_cast_is_qualified() {
+        assert_eq!(qualify("'a'::mood"), "'a'::app.mood");
+        assert_eq!(qualify("'a' :: MOOD"), "'a' :: app.MOOD");
+        assert_eq!(qualify("CAST('a' AS mood)"), "CAST('a' AS app.mood)");
+        assert_eq!(qualify("ROW(1, 2)::\"Pair\""), "ROW(1, 2)::app.\"Pair\"");
+        assert_eq!(qualify("'a'::mood[]"), "'a'::app.mood[]");
+        assert_eq!(qualify("'a'::lvl"), "'a'::\"Odd Schema\".lvl");
+        assert_eq!(qualify("'a'::tone"), "'a'::\"select\".tone");
+        // Already qualified, not a type position, inside a literal, unknown or built in.
+        assert_eq!(qualify("'a'::other.mood"), "'a'::other.mood");
+        assert_eq!(qualify("mood > 1"), "mood > 1");
+        assert_eq!(qualify("'::mood'"), "'::mood'");
+        assert_eq!(qualify("'a'::text"), "'a'::text");
+        assert_eq!(qualify("'a'::\"app.mood\""), "'a'::\"app.mood\"");
+        assert_eq!(
+            qualify("('high'::lvl < 'low'::lvl) AND CAST(x AS INT) > 0"),
+            "('high'::\"Odd Schema\".lvl < 'low'::\"Odd Schema\".lvl) AND CAST(x AS INT) > 0"
+        );
+    }
+}
+
 #[cfg(test)]
 mod sequence_name_tests {
     use super::rewrite_sequence_names;

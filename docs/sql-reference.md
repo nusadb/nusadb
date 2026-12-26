@@ -580,10 +580,12 @@ were made: an unqualified type name in their text is bound then, as their table 
 `search_path` of the session reading the view, filtered by the policy, or refreshing or writing
 under the materialized view plays no part, so another role cannot put a type of its own in front of
 the one the definition read. A view or policy an earlier release made reads such a name as the
-default schema's type. A column default, a generated column and a trigger's `WHEN` read an
-unqualified type name as the default schema's type, where they are declared and where they are
-used; name a type of another schema as `schema.name` there (a bare name the declaring session would
-find elsewhere is refused with `42704`). The body of a function resolves its names through the
+default schema's type. A column default, a generated column and a trigger's `WHEN` are stored
+with each unqualified type name written with the schema the declaring session's `search_path`
+found it in (`'a'::mood` is kept as `'a'::app.mood` when `app` comes first), so the row a later
+session writes gets the value the declaration read, whatever that session's path. A name found in
+`public`, or found nowhere on the path but in `public`, is kept as written and reads as `public`'s
+type. The body of a function resolves its names through the
 `search_path` of the session calling it, types among them.
 
 A statement that gives a column or a composite field a type and a `DROP TYPE` (or `DROP SCHEMA

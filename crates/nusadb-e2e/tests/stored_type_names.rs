@@ -5,8 +5,8 @@
 //! is made, to the schema of the type it resolved to, as its relation names are: the search path of
 //! the session reading, refreshing or writing never puts another type of the name in its place. A
 //! definition an earlier release made, which has no record, means the default schema's types, the
-//! only ones it could name. A column default, a generated column and a trigger's `WHEN` read a bare
-//! type name as the default schema's, where they are declared and where they are used.
+//! only ones it could name. A column default, a generated column and a trigger's `WHEN` are stored
+//! with each type they name by name alone written with the schema their declaration found it in.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,7 +19,7 @@
 
 mod wire_session;
 
-use wire_session::{Db, ok, one, refused};
+use wire_session::{Db, ok, one};
 
 /// Another role's type of the name, first on its search path, does not change what a policy
 /// lets it read.
@@ -157,51 +157,156 @@ async fn a_materialized_view_keeps_the_types_its_creation_found() {
     assert_eq!(one(root, "SELECT count(*) FROM mi2").await, "3");
 }
 
-/// A column default, a generated column and a trigger's `WHEN` read a bare type name as the
-/// default schema's: one the declaring session's path finds elsewhere is refused there, and a
-/// writer's path plays no part.
+/// A column default, a generated column and a trigger's `WHEN` mean the types their declaration
+/// found through its session's search path, whatever path the session writing the row has.
 #[tokio::test]
-async fn defaults_and_trigger_conditions_read_the_default_schemas_types() {
+async fn defaults_and_trigger_conditions_keep_the_types_their_declaration_found() {
     let mut db = Db::new().await;
     let root = &mut db.root;
     for sql in [
         "CREATE SCHEMA app",
         "CREATE TYPE mood AS ENUM ('sad', 'calm')",
-        "CREATE TYPE app.tone AS ENUM ('calm', 'busy')",
         "CREATE TYPE app.mood AS ENUM ('calm', 'sad')",
-        "CREATE TABLE tw (id INT, m mood DEFAULT 'calm'::mood, \
-         up BOOLEAN GENERATED ALWAYS AS ('calm'::mood > 'sad'::mood) STORED)",
         "CREATE TABLE fired (id INT)",
         "CREATE FUNCTION note() RETURNS trigger LANGUAGE nusascript AS \
          $$ BEGIN INSERT INTO fired VALUES (NEW.id); RETURN NEW; END $$",
+        // Declared with the default schema first: its mood, where 'calm' > 'sad'.
+        "CREATE TABLE tw (id INT, m mood DEFAULT 'calm'::mood, \
+         up BOOLEAN GENERATED ALWAYS AS ('calm'::mood > 'sad'::mood) STORED)",
         "CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW \
          WHEN ('calm'::mood > 'sad'::mood) EXECUTE FUNCTION note()",
+        // Declared with app first: app's mood, where 'calm' < 'sad'.
         "SET search_path = app, public",
+        "CREATE TABLE public.tx (id INT, m mood DEFAULT 'sad'::mood, \
+         up BOOLEAN GENERATED ALWAYS AS ('calm'::mood > 'sad'::mood) STORED)",
+        "CREATE TRIGGER tg2 BEFORE INSERT ON public.tx FOR EACH ROW \
+         WHEN ('calm'::mood < 'sad'::mood) EXECUTE FUNCTION note()",
         "INSERT INTO tw (id) VALUES (1)",
+        "INSERT INTO public.tx (id) VALUES (2)",
+        "SET search_path = public",
+        "INSERT INTO public.tx (id) VALUES (3)",
     ] {
         ok(root, sql).await;
     }
     assert_eq!(one(root, "SELECT CAST(up AS TEXT) FROM tw").await, "true");
-    assert_eq!(one(root, "SELECT count(*) FROM fired").await, "1");
-    // The declaring session's path finds app.tone, which a default does not read.
-    refused(
-        root,
-        "CREATE TABLE app.d (t app.tone DEFAULT 'busy'::tone)",
-        "42704",
-    )
-    .await;
-    ok(
-        root,
-        "CREATE TABLE app.d (t app.tone DEFAULT 'busy'::app.tone)",
-    )
-    .await;
-    ok(root, "INSERT INTO app.d DEFAULT VALUES").await;
-    assert_eq!(one(root, "SELECT t FROM app.d").await, "busy");
-    refused(
-        root,
-        "CREATE TRIGGER tg2 BEFORE INSERT ON tw FOR EACH ROW \
-         WHEN ('busy'::tone IS NOT NULL) EXECUTE FUNCTION note()",
-        "42704",
-    )
-    .await;
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM tw WHERE m = 'calm'::public.mood"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM public.tx WHERE NOT up AND m = 'sad'::app.mood"
+        )
+        .await,
+        "2"
+    );
+    // Both triggers fired for every row.
+    assert_eq!(one(root, "SELECT count(*) FROM fired").await, "3");
+    // The stored default names the schema its type was found in.
+    assert_eq!(
+        one(
+            root,
+            "SELECT column_default FROM information_schema.columns \
+             WHERE table_name = 'tx' AND column_name = 'm'"
+        )
+        .await,
+        "'sad'::app.mood"
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT column_default FROM information_schema.columns \
+             WHERE table_name = 'tw' AND column_name = 'm'"
+        )
+        .await,
+        "'calm'::mood"
+    );
+}
+
+/// A generated column declared with another schema's type of the name first on the path computes
+/// what the declaring session computes, also for a column added or a default set later.
+#[tokio::test]
+async fn a_generated_column_computes_what_its_declaring_session_reads() {
+    let mut db = Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TYPE app.lvl AS ENUM ('high', 'low')",
+        "CREATE TYPE public.lvl AS ENUM ('low', 'high')",
+        "SET search_path = app, public",
+        "CREATE TABLE public.gt (k INT, \
+         c BOOLEAN GENERATED ALWAYS AS ('high'::lvl < 'low'::lvl) STORED)",
+        "INSERT INTO public.gt (k) VALUES (1)",
+        "ALTER TABLE public.gt ADD COLUMN g BOOLEAN \
+         GENERATED ALWAYS AS ('high'::lvl < 'low'::lvl) STORED",
+        "ALTER TABLE public.gt ADD COLUMN d lvl DEFAULT 'high'::lvl",
+        "ALTER TABLE public.gt ALTER COLUMN d SET DEFAULT 'low'::lvl",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(
+        one(root, "SELECT CAST('high'::lvl < 'low'::lvl AS TEXT)").await,
+        "true"
+    );
+    ok(root, "SET search_path = public").await;
+    ok(root, "INSERT INTO public.gt (k) VALUES (2)").await;
+    assert_eq!(
+        one(root, "SELECT count(*) FROM public.gt WHERE c AND g").await,
+        "2"
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM public.gt WHERE d = 'high'::app.lvl"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        one(
+            root,
+            "SELECT count(*) FROM public.gt WHERE d = 'low'::app.lvl"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// Under the default search path, a role with a schema of its own name makes an unqualified type
+/// there, and a column default naming it by name alone is accepted and keeps it.
+#[tokio::test]
+async fn a_default_names_a_type_made_in_the_roles_own_schema() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA alice",
+        "GRANT USAGE, CREATE ON SCHEMA alice TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let alice = &mut db.alice;
+    for sql in [
+        "CREATE TYPE mood3 AS ENUM ('a', 'b')",
+        "CREATE TABLE tq (m mood3 DEFAULT 'a'::mood3)",
+        "INSERT INTO tq DEFAULT VALUES",
+    ] {
+        ok(alice, sql).await;
+    }
+    assert_eq!(
+        one(alice, "SELECT count(*) FROM tq WHERE m = 'a'::mood3").await,
+        "1"
+    );
+    assert_eq!(
+        one(
+            alice,
+            "SELECT column_default FROM information_schema.columns \
+             WHERE table_name = 'tq' AND column_name = 'm'"
+        )
+        .await,
+        "'a'::alice.mood3"
+    );
 }
