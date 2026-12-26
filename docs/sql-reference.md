@@ -2074,16 +2074,11 @@ A function the body calls by its name alone is the one that `search_path` found 
 last `CREATE OR REPLACE`), at every `REFRESH` and in incremental maintenance alike, so a function of
 the name created later in a schema earlier on that path, or found first by the refreshing session's
 `search_path`, is never called in its place; the function cannot be dropped while the view calls it.
-The body of that function resolves its own names through the `search_path` of the session that
-refreshes the view, as it does when a statement calls the function directly. As an incrementally
-maintained view is kept up to date, the body (and the body of each function it calls in turn)
-resolves them through the `search_path` the view was made under instead, whatever the path of the
-session writing the table (`"$user"` in it names the schema of the role that made the view). A
-function of the same name that the writer's path finds first is not called, and a writer whose path
-does not find the body's names writes the table all the same. The view then holds what its owner's
-`REFRESH` gives under the path the view was made under; a `REFRESH` under another path can give
-other rows, and the next write to the table is applied through the path the view was made under
-again.
+The body of that function resolves its own names as they were when the function was made (see
+[Routines and triggers](#routines-and-triggers)), at every `REFRESH` and as the view is kept up to
+date alike, whatever the path of the session refreshing it or writing the table. A function of the
+same name that the writer's path finds first is not called, and a writer whose path does not find
+the body's names writes the table all the same.
 A table, view or materialized view that a materialized view reads, directly or through a view,
 cannot be dropped while it does (`2BP01`, naming the materialized views), so no relation created
 later under its name is read in its place; `DROP ... CASCADE` drops those materialized views too,
@@ -2855,27 +2850,51 @@ which is checked again whenever a function is created. The same holds for a view
 view or a policy in such a database that names a function that does not exist. The server logs that
 line at the `warn` level, which it prints when `RUST_LOG` enables it: the image sets
 `RUST_LOG=info`, and a server started without `RUST_LOG` prints errors only. The body of a
-function or procedure holds nothing: a routine's body is looked up when it runs. `DROP SCHEMA`
+function or procedure holds nothing: dropping a function a routine's body calls is not refused, and
+the body fails when it runs (`42883`). `DROP SCHEMA`
 refuses a schema that holds routines (`2BP01`) and `CASCADE` drops them with it, under the same
 rule (what the schema drops with them holds nothing). An unqualified `CREATE FUNCTION` / `CREATE
 PROCEDURE` whose current schema the role holds no `USAGE` on is refused (`3F000`, no schema
 selected to create in).
 
-A routine's body resolves its unqualified names when it runs, through the `search_path` of the
-session whose statement runs it, and its temporary schema, as a statement of that session resolves
-them: tables, views, sequences (the name a `nextval`, `currval` or `setval` literal gives too),
-functions and procedures. That holds for the body of a function, whether the statement calls the
-function directly or through a view, a materialized view, a policy or a trigger's `WHEN`; of a
-procedure a `CALL` runs; of a trigger function and a trigger's action, which resolve them through
-the path of the session whose statement fires the trigger (through a view's `INSTEAD OF` trigger, a
-write a policy checks, or another trigger's write alike); and of a `DO` block. It holds for a SQL
-body and for the statements of a NusaScript body, and through every routine the body calls in turn.
-The session's temporary table or sequence of a name comes first, and a routine is never looked up in
-its temporary schema. The path is read at every run, so after `SET search_path` the next firing of a
-trigger, the next `CALL` and the next execution of a prepared statement use the new one. A name the
-body qualifies (`app.helper(v)`) is the same in every session; qualify the names a body must find in
-one schema whatever the session's path. The function a trigger runs is the one `EXECUTE FUNCTION`
-named when the trigger was created.
+A routine's body resolves its unqualified names as they were when the routine was made, wherever
+it is called from and whoever calls it. `CREATE FUNCTION` and `CREATE PROCEDURE` keep with the
+routine the schemas of the `search_path` in force, with `"$user"` read for the role making it,
+leaving out a temporary schema and any schema that does not exist then. The body of a SQL function
+is also analyzed then, and each unqualified table, view, sequence (the name a `nextval`, `currval`
+or `setval` literal gives) and function it resolves is bound to the schema it was found in. When
+the routine runs, a bound name means that schema's object and nothing else: if the object has been
+dropped since, the call fails (`42P01` for a table or view, `42883` for a function), and another
+schema's object of the name never stands in for it. Any other name (one a SQL function's body could
+not resolve when it was made, a name in a NusaScript body, a name in a procedure's statements) is
+looked up in the kept schemas, in order. The `search_path` of the calling session plays no part,
+and neither do its temporary tables and sequences, except that a procedure's statements look in the
+session's temporary schema after the kept schemas, so that a procedure can work with a temporary
+table it makes; a temporary table never hides an object the kept schemas hold. A routine is never
+looked up in a temporary schema. Types are not looked up through a path: every type lives in
+`public`.
+
+That holds for the body of a function a statement calls directly or through a view (one that runs
+with its owner's rights included), a materialized view as it is refreshed or kept up to date, a
+row-level security policy (its `USING` and its `WITH CHECK`) or a trigger's `WHEN`; for a trigger
+function, whoever's write fires it; for a procedure a `CALL` runs; for prepared statements and
+statements run again in a session alike; and for every routine a body calls in turn, each by its
+own record. An unqualified `CREATE` in a procedure's or a NusaScript body creates in the first kept
+schema. A name the body qualifies (`app.helper(v)`) means that schema's object, as anywhere. A
+sequence name a NusaScript body or a procedure computes as it runs (`nextval(seq_name)`) is looked
+up in the kept schemas too; one a SQL function's body computes is looked up through the path of the
+session that calls it, so qualify such a name. A trigger's action statement and a `DO` block are
+not routines: they resolve their names through the `search_path` of the session that fires the
+trigger or runs the block, and its temporary tables first, except that a `DO` block run from a
+routine's body resolves them as that body does. The function a trigger runs is the one `EXECUTE
+FUNCTION` named when the trigger was created.
+
+`CREATE OR REPLACE FUNCTION` and `CREATE OR REPLACE PROCEDURE` keep the path in force then and bind
+the body again. `ALTER FUNCTION ... OWNER TO` and `ALTER PROCEDURE ... OWNER TO` bind the body
+again through the path the routine keeps, to what its names resolve to at that time. A routine an
+earlier release made keeps no record: its body resolves its names as if the routine had been made
+under the default path, `"$user", public`, with the routine's owner as `"$user"`, and binds none of
+them until it is replaced or given to an owner.
 
 A stored definition keeps calling the function it resolved when it was made: a later `search_path`
 (another role's schema put in front, say), or a function of the name made since in a schema ahead
@@ -2884,10 +2903,7 @@ read, a trigger's `WHEN` as the trigger fires, and a materialized view's body at
 and as it is kept up to date incrementally: a function the text calls by its name alone is the one
 the `search_path` of the session making it found. In a definition an earlier release made, a
 function called by its name alone is the default schema's. These are the definition's own calls:
-the body of a function it calls resolves its names through the `search_path` of the session
-reading, writing or refreshing, as when a statement calls the function directly, except as a
-materialized view is kept up to date incrementally, when it resolves them through the `search_path`
-the view was made under.
+the body of a function it calls resolves its names by the function's own record, as above.
 A call in a stored definition needs `EXECUTE` on
 the function for the role whose statement reads the definition (the reader of a view or of a table
 with a policy, the writer a trigger fires for, the owner refreshing a materialized view) and no
@@ -3196,11 +3212,12 @@ trigger has: a trigger that fires on `INSERT` has no `OLD` row, one that fires o
 row, and a statement-level trigger has neither, so a condition naming one is refused (`42P17`); an
 `UPDATE` row trigger has both. A database an earlier release wrote keeps any trigger it holds with
 such a condition. The trigger calls the functions its condition names whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
-function resolves its own names through that statement's `search_path`. The action is one `INSERT`,
+function resolves its own names as they were when the function was made. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
-function, so several triggers can share one body. The action's statement and the function's body
-resolve their unqualified names as the trigger fires, through the `search_path` and temporary schema
-of the session whose statement fires it (see [Routines and triggers](#routines-and-triggers)):
+function, so several triggers can share one body. The function's body resolves its unqualified
+names as they were when the function was made, whoever's statement fires it; the action's statement
+resolves them as the trigger fires, through the `search_path` and temporary schema of the session
+whose statement fires it (see [Routines and triggers](#routines-and-triggers)):
 
 ```sql
 CREATE FUNCTION log_stock() RETURNS trigger LANGUAGE nusascript AS $$
@@ -4355,7 +4372,8 @@ WHERE state = 'idle in transaction' AND xact_start < now() - INTERVAL '1 hour';
 
 `nextval(name)`, `currval(name)`, `setval(name, value [, is_called])`. An unqualified name is the
 session's temporary sequence of that name, else the sequence of the first schema of the
-`search_path` that has one, in a statement and in a routine's body alike; `'app.seq'` names the
+`search_path` that has one; in a routine's body it is the sequence the body was made over (see
+[Routines and triggers](#routines-and-triggers)). `'app.seq'` names the
 sequence of schema `app`. In a column default the name is looked up once, when the default is
 declared, and stored schema-qualified (see
 [Column defaults that draw from a sequence](#column-defaults-that-draw-from-a-sequence)). See

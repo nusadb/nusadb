@@ -1241,21 +1241,38 @@ after a role, that role's unqualified names resolve in that schema first, and it
 schemas `information_schema.schemata` lists with your role names, and qualify such names, or set
 `search_path`, where they should keep meaning `public`.
 
-**Names in trigger, procedure and `DO` bodies.** The statements of a trigger function, a trigger's
-action, a procedure and a `DO` block resolve their unqualified names through the `search_path` of
-the session that fires the trigger, makes the call or runs the block, and its temporary tables
-first, as a function's body does (see Routines and triggers in [the SQL
-reference](sql-reference.md#routines-and-triggers)); so does an unqualified sequence name in
-`nextval`, `currval` and `setval`, in any statement. `public` is searched last whatever the path
-names, so a body whose names are found in `public` keeps finding them under the default path, under
-any path that lists `public`, and under a path that leaves it out. What changes is where a schema
-the session's path names ahead of `public` holds an object of the same name, or the session has a
-temporary table of the name: the body now uses that object. A session whose path does not list
-`public` gets the objects of the schemas it does list first, and `public`'s for names they do not
-hold. Before upgrading, look for tables, views, sequences, functions and procedures whose names
-exist in more than one schema on the paths your sessions use (`information_schema.tables`,
-`information_schema.routines`), and qualify the names in bodies that must keep meaning one schema
-(`INSERT INTO public.audit ...`).
+**Names in trigger, procedure and `DO` bodies.** A trigger's action and a `DO` block resolve
+their unqualified names through the `search_path` of the session that fires the trigger or runs the
+block, and its temporary tables first; so does an unqualified sequence name in `nextval`, `currval`
+and `setval` in a statement. `public` is searched last whatever the path names, so a name found in
+`public` keeps being found under the default path, under any path that lists `public`, and under a
+path that leaves it out. What changes is where a schema the session's path names ahead of `public`
+holds an object of the same name, or the session has a temporary table of the name: the statement
+uses that object. Before upgrading, look for tables, views, sequences, functions and procedures
+whose names exist in more than one schema on the paths your sessions use
+(`information_schema.tables`, `information_schema.routines`), and qualify the names in trigger
+actions that must keep meaning one schema (`INSERT INTO public.audit ...`).
+
+**Names in function and procedure bodies.** The body of a function or a procedure (a trigger
+function's included) now resolves its unqualified names as they were when the routine was made,
+never through the `search_path` or the temporary tables of the session that calls it, directly or
+through a view, a policy, a materialized view or a trigger (see Routines and triggers in [the SQL
+reference](sql-reference.md#routines-and-triggers)). A routine an earlier release made keeps no
+record of its names: it resolves them as if made under the default path, `"$user", public`, with
+the routine's owner as `"$user"`. Such a body keeps reading what it read when called under the
+default path by its owner. What changes is a call from a role whose path, or whose own schema,
+reaches an object of the same name ahead of the one the owner's path reaches, or that has a
+temporary table of the name: the body no longer uses that object. A routine that relied on its
+caller's path, say to read the table of each tenant's schema, should take the schema as an
+argument and qualify its names, or be made again under the path it needs (`SET search_path = ...`,
+then `CREATE OR REPLACE`). `ALTER FUNCTION ... OWNER TO` also gives a routine a record, through the
+default path read for its new owner.
+
+The record is kept in a column of the routine's catalog row that the release before this one does
+not read, so the data format does not change and that release opens the directory unchanged. It
+resolves every routine's names as it always did, through the caller's path. A routine it makes or
+replaces has no record, and this release then resolves its names through the default path read
+for its owner.
 
 **Names that hold a dot.** Owner and grant records name an object `schema.name` (a view, function
 or procedure of `public` by its name alone), so this release refuses a dot in a new schema name and
@@ -1504,7 +1521,9 @@ only the row; create it without `incremental` and refresh it.
 **Function bodies in incremental maintenance.** As an incrementally maintained view is kept up to
 date, the body of a function its definition calls now resolves its names through the `search_path`
 the view was made under, not through the path of the session writing the base table, so it holds
-what its owner's `REFRESH` gives under that path. A view whose maintenance depended on the writer's
+what its owner's `REFRESH` gives under that path. (From the release that keeps each routine's names
+with it, the body resolves them as they were when the function was made instead; see **Names in
+function and procedure bodies**.) A view whose maintenance depended on the writer's
 path may hold rows written before the upgrade that differ from that; `REFRESH MATERIALIZED VIEW`
 brings them in line. The data directory is unchanged, and an earlier release opening it again
 maintains such a view as it did before.
