@@ -717,10 +717,12 @@ pub(super) fn run_create_function(
 /// and what it reads, and without any binding to a temporary schema, whose name another session
 /// gets later (see [`crate::analyzer::NameBindings::without_temporary`]). `role` is the role whose
 /// `"$user"` the path was read for: a schema of its name that another role owns
-/// ([`own_schema_trusted`]) is left out of the path, and so is any binding to it.
+/// ([`own_schema_trusted`]) is left out of the path, and so is any binding to it. A record that
+/// binds a type name outside the default schema raises the data format before it is written
+/// ([`super::object_schema::mark_schema_type_names`]).
 ///
 /// # Errors
-/// Propagates storage errors.
+/// Propagates storage errors; `40001` while another transaction raises the data format.
 pub(super) fn kept_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -739,6 +741,11 @@ pub(super) fn kept_names(
     let mut bindings = names.bindings.without_temporary();
     if foreign {
         bindings = bindings.without_schema(role);
+    }
+    // A record naming a type of another schema than the default one raises the data format first,
+    // as a view's or a policy's does.
+    if bindings.binds_types_outside_default() {
+        super::object_schema::mark_schema_type_names(engine, txn)?;
     }
     Ok(crate::analyzer::RoutineNames { bindings, path })
 }

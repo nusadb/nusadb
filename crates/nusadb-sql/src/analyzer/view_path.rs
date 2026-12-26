@@ -20,10 +20,11 @@
 //! The record is the definition's own: the body of a routine the definition calls resolves its
 //! names by the routine's record ([`RoutineNames`]), wherever it is called from.
 //!
-//! A routine keeps, with its body, the schemas of the search path in force when it was made and,
-//! for a SQL function, the [`NameBindings`] its body's names resolved to then. Its body is
-//! analyzed under [`Bound::routine_body`]: a name the record binds means that schema's object and
-//! nothing else, and any other name is looked up in the kept path alone. The search path of the
+//! A routine, and a trigger's action statement, keeps the schemas of the search path in force when
+//! it was made and the [`NameBindings`] its names resolved to then, a type of the default schema
+//! included ([`NameBindings::bind_type_in_body`]). Its body is analyzed under
+//! [`Bound::routine_body`]: a name the record binds means that schema's object and nothing else,
+//! and any other name is looked up in the kept path alone. The search path of the
 //! session calling it never decides what it reads, and neither do the session's temporary objects,
 //! except that a procedure looks in the session's temporary schema after the kept path, for a
 //! temporary table it makes itself. A routine an earlier release made has no record and resolves
@@ -186,6 +187,25 @@ impl NameBindings {
         }
     }
 
+    /// Bind the user-defined type `name` to `schema` in the record of a routine body or a trigger's
+    /// action, unless it is bound already. Unlike [`bind_type`](Self::bind_type), a type of the
+    /// default schema is recorded too: such a record reads a name it does not hold through its kept
+    /// path, where a type of the name made later in a schema ahead of the default one would answer.
+    pub(crate) fn bind_type_in_body(&mut self, name: &str, schema: &str) {
+        if self.type_schema(name).is_none() {
+            self.types.push((name.to_owned(), schema.to_owned()));
+        }
+    }
+
+    /// Whether the record binds a type name to a schema other than the default one, which a release
+    /// that files every type in the default schema would misread.
+    #[must_use]
+    pub fn binds_types_outside_default(&self) -> bool {
+        self.types
+            .iter()
+            .any(|(_, schema)| schema != nusadb_core::PUBLIC_SCHEMA)
+    }
+
     /// The bindings as text: each `r` (relation), `s` (sequence), `f` (function) or `t` (type)
     /// entry followed by its name and schema, each written as its byte length, a colon, and the
     /// bytes.
@@ -241,8 +261,8 @@ impl NameBindings {
 /// when it was made and the schemas of the search path in force then (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineNames {
-    /// What the body's unqualified names were bound to; empty for a body that binds none (a
-    /// procedure's, a NusaScript function's, or one an earlier release made).
+    /// What the body's unqualified names were bound to; empty for a body whose analysis reached
+    /// none, or one an earlier release made.
     pub bindings: NameBindings,
     /// The schemas a name the bindings do not hold is looked up in, in order.
     pub path: Vec<String>,
@@ -313,7 +333,7 @@ pub(super) fn in_routine_body_of<R>(
 }
 
 /// `error`, from analyzing a statement of the routine or trigger `label` (`function f()`) whose
-/// names `names` hold, made to say so when it is the table or function a name of the body was
+/// names `names` hold, made to say so when it is the table, function or type a name of the body was
 /// bound to when it was made that no longer exists (dropped, or renamed away): such a call fails
 /// rather than read another schema's object of the name, and the error names what bound it. Any
 /// other error is returned as it is.
@@ -335,13 +355,26 @@ pub(super) fn explain_dropped(
                         Ok(None)
                     ) =>
             {
-                ("table", name, schema, "42P01")
+                ("table", name.as_str(), schema, "42P01")
             },
             _ => return error,
         },
         Error::FunctionNotFound { name } => match names.bindings.function_schema(name) {
             Some(schema) if matches!(catalog.lookup_function_in(schema, name), Ok(None)) => {
-                ("function", name, schema, "42883")
+                ("function", name.as_str(), schema, "42883")
+            },
+            _ => return error,
+        },
+        Error::ObjectNotFound(message) => match missing_type_name(message)
+            .and_then(|name| Some((name, names.bindings.type_schema(name)?)))
+        {
+            Some((name, schema))
+                if matches!(
+                    catalog.type_schema(&super::qualified_display(schema, name)),
+                    Ok(None)
+                ) =>
+            {
+                ("type", name, schema, "42704")
             },
             _ => return error,
         },
@@ -354,6 +387,15 @@ pub(super) fn explain_dropped(
         ),
         sqlstate,
     }
+}
+
+/// The bare type name a "type ... does not exist" message names, quoted with a backquote or a
+/// double quote; `None` for any other message or a qualified name.
+fn missing_type_name(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("type ")?;
+    let quote = rest.chars().next().filter(|c| matches!(c, '`' | '"'))?;
+    let (name, _) = rest[1..].split_once(quote)?;
+    (!name.contains('.')).then_some(name)
 }
 
 /// What a [`Bound`] made for a routine body resolves through.
@@ -505,6 +547,30 @@ impl<'a> Bound<'a> {
         body.path().first().cloned()
     }
 
+    /// The schema the unqualified user-defined type `name` of a routine body means: the one the
+    /// record binds it to, else the first schema of the kept path holding a type of the name
+    /// (recorded, the default schema's included, while the body's names are recorded). A name
+    /// found nowhere means the first schema of the path, where it is then not found; while the
+    /// names are recorded it means nothing. The caller's path never answers, and neither does a
+    /// temporary schema, which holds no type.
+    fn body_type(&self, body: &Body, name: &str) -> Option<String> {
+        if let Some(schema) = body.names.bindings.type_schema(name) {
+            return Some(schema.to_owned());
+        }
+        let holds = |schema: &str| {
+            let key = super::qualified_display(schema, name);
+            matches!(self.inner.type_schema(&key), Ok(Some(found)) if found == schema)
+        };
+        if let Some(schema) = Self::routine_schemas(body).find(|schema| holds(schema)) {
+            super::note_binding(|names| names.bind_type_in_body(name, schema));
+            return Some(schema.clone());
+        }
+        if super::recording_bindings_now() {
+            return None;
+        }
+        body.path().first().cloned()
+    }
+
     /// The schemas of the kept path a routine body looks a function or a procedure up in: never
     /// a temporary one, which holds no routine.
     fn routine_schemas(body: &Body) -> impl Iterator<Item = &String> {
@@ -615,7 +681,14 @@ impl Catalog for Bound<'_> {
         }
         self.function(name).map(str::to_owned)
     }
+    // A routine body's type names resolve like its relation names ([`Self::body_type`]).
     fn bound_type(&self, name: &str) -> Option<String> {
+        if let Some(body) = self.answering_body() {
+            return self.body_type(body, name);
+        }
+        if self.body.is_some() {
+            return self.inner.bound_type(name);
+        }
         self.type_(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
