@@ -69,6 +69,12 @@ pub use prepared::{DEFAULT_MAX_PREPARED_TRANSACTIONS, MAX_GID_BYTES};
 /// not compress.
 const BATCH_LOG_BYTES: usize = nusadb_wal::MAX_RECORD_BYTES / 2;
 
+/// Index entries an index insert applies under one hold of the index write latch, recording their
+/// undo entries under one transaction lock and their log records under one log lock. Large enough
+/// that the per-entry lock round trips vanish from a bulk load, small enough that the latch is
+/// handed back to readers well within a millisecond.
+const INDEX_INSERT_RUN: usize = 256;
+
 /// The largest user tuple the engine accepts.
 ///
 /// A tuple past one leaf entry lives in an overflow chain; this bound keeps a single row well
@@ -3859,6 +3865,26 @@ impl BtreeEngine {
         if let Some(wal) = &self.wal {
             let mut wal = wal.lock().map_err(|_| poisoned())?;
             wal.writer.append(record)?;
+        }
+        Ok(())
+    }
+
+    /// Append `records` in order under one acquisition of the log lock: what a loop of
+    /// [`log`](Self::log) calls appends, for one lock round trip.
+    fn log_records(&self, records: &[WalRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if self.is_standby() {
+            return Err(Error::ReadOnly(
+                "this server is a standby; writes are refused until it is promoted".to_owned(),
+            ));
+        }
+        if let Some(wal) = &self.wal {
+            let mut wal = wal.lock().map_err(|_| poisoned())?;
+            for record in records {
+                wal.writer.append(record)?;
+            }
         }
         Ok(())
     }
@@ -9465,22 +9491,28 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         w.next_row_id += tuples.len() as u64;
         let mut tree = ClusteredTree::open(&*self.store, t.root_id());
         let mut tids = Vec::with_capacity(tuples.len());
+        let mut undo = Vec::with_capacity(tuples.len());
         for (i, tuple) in tuples.iter().enumerate() {
             let row_id = first_row_id + i as u64;
             let value = mvcc::encode_row(RowMeta::fresh(txn.0), tuple);
-            self.guarded(tree.insert(row_id, &value))?;
+            if let Err(e) = self.guarded(tree.insert(row_id, &value)) {
+                // The rows written so far keep their undo entries, as the loop of single inserts
+                // left them.
+                let _ = self.push_undo_run(txn.0, undo);
+                return Err(e);
+            }
             // Publish the root per row, exactly as the loop of single inserts does, so a failure
             // part-way never discards a root move a split already made.
             t.set_root(tree.root());
-            self.push_undo(
-                txn.0,
-                UndoOp::Inserted {
-                    table: table.0,
-                    row_id,
-                },
-            )?;
+            undo.push(UndoOp::Inserted {
+                table: table.0,
+                row_id,
+            });
             tids.push(tid_of(row_id));
         }
+        // One transaction-lock acquisition for the batch's undo entries, in row order, pushed
+        // before the log append so a failed append leaves them for rollback.
+        self.push_undo_run(txn.0, undo)?;
         // Built from the borrowed tuples — no deep clone of the statement's rows while the
         // writer latch is held. Skipped for a non-durable (temp) table. The batch is logged in
         // runs of at most `BATCH_LOG_BYTES` of tuple bytes: rows may be megabytes each, and one
@@ -10404,85 +10436,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
     }
 
     fn index_insert(&self, txn: TxnId, index: IndexId, key: &[u8], tid: Tid) -> Result<()> {
-        self.ensure_healthy()?;
-        let cat = self.catalog.read().map_err(|_| poisoned())?;
-        if !self.txn_exists(txn.0)? {
-            return Err(unknown_txn(txn));
-        }
-        let row_id = row_id_of(tid);
-        let idx = cat
-            .indexes
-            .get(&index.0)
-            .ok_or_else(|| index_not_found(index))?;
-        let (unique, table, name) = (idx.def.unique, idx.def.table, idx.def.name.as_str());
-        self.drain_open_index_scans(txn, table)?;
-        // A **constraint-backing** index is exempted from the byte-level uniqueness check (a
-        // deliberate layering choice): PRIMARY KEY / UNIQUE semantics are owned by the SQL layer's
-        // scan-based checks + key locks (NULL keys never conflict; a statement may pass through
-        // a transient duplicate), so backing entries are maintained purely as a lookup structure.
-        let backing = cat.constraints.get(&table.0).is_some_and(|cs| {
-            cs.iter()
-                .any(|c| c.index == index.0 && key_index(&cat, table.0, c).is_some())
-        });
-        // The index write latch spans check → apply → undo push → WAL append: the uniqueness
-        // decision and the entry mutation are one atomic step (two same-key inserters cannot
-        // interleave between them), and same-index log order equals apply order.
-        let mut data = idx.data.write().map_err(|_| poisoned())?;
-        // Uniqueness: reject if `key` already maps to a *live* (newest version not deleted) row
-        // other than `tid`. Stale entries (rolled-back / deleted / superseded rows) don't count,
-        // so an UPDATE that re-inserts the same key after deleting the old entry is fine.
-        if unique && !backing {
-            let others: Vec<u64> = data
-                .rows_for(&self.store, key)?
-                .into_iter()
-                // Only an alive range can conflict: a dead-stamped one belongs to a superseded
-                // version of its row (the row has since moved to another key).
-                .filter(|(r, metas)| *r != row_id && metas.iter().any(|m| m.xmax == mvcc::NO_XMAX))
-                .map(|(r, _)| r)
-                .collect();
-            if !others.is_empty()
-                && let Some(t) = cat.tables.get(&table.0)
-            {
-                let tree = ClusteredTree::open(&*self.store, t.root_id());
-                for other in others {
-                    if let Some((stored, _)) = tree.get_stored(other)? {
-                        let (meta, _) =
-                            mvcc::decode_row(&stored).ok_or_else(|| corrupt_row(other))?;
-                        if meta.xmax == mvcc::NO_XMAX {
-                            return Err(Error::ConstraintViolation(format!(
-                                "duplicate key violates unique index {name}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        let owned = key.to_vec();
-        let applied = self.guarded(data.apply_insert(&self.store, &owned, row_id, txn.0))?;
-        // A same-key re-insert (an UPDATE that did not move the key) changed nothing, so nothing
-        // may be undone — recording an undo for it is exactly the
-        // Bug (rollback would strip the committed entry).
-        if let AppliedInsert::Inserted { stamped } = applied {
-            self.push_undo(
-                txn.0,
-                UndoOp::IndexInserted {
-                    index: index.0,
-                    key: owned.clone(),
-                    row_id,
-                    stamped,
-                },
-            )?;
-        }
-        self.log_op(
-            &cat,
-            &LoggedOp::IndexInsert {
-                txn: txn.0,
-                index: index.0,
-                row_id,
-                key: owned,
-            },
-        )?;
-        Ok(())
+        self.index_insert_run(txn, index, &[(key, tid)])
     }
 
     fn index_insert_batch(
@@ -10495,15 +10449,16 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // map keyed by these bytes, so a key-ordered batch turns the random node descents a bulk
         // load's row order would cause into sequential, cache-warm inserts. Ordering changes neither
         // the final index state nor the uniqueness outcome (two entries for one key still collide
-        // once both are seen). Each entry goes through the same per-entry check + apply + undo + WAL
-        // as `index_insert`, and the latch is released between entries, so a large batch stays
-        // cooperative with concurrent readers and a crash mid-batch rolls back with the transaction —
-        // fully indexed or not at all — exactly as the per-row path.
-        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        for (key, tid) in entries {
-            self.index_insert(txn, index, &key, tid)?;
+        // once both are seen).
+        if entries.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let borrowed: Vec<(&[u8], Tid)> = entries
+            .iter()
+            .map(|(key, tid)| (key.as_slice(), *tid))
+            .collect();
+        self.index_insert_run(txn, index, &borrowed)
     }
 
     fn index_delete(&self, txn: TxnId, index: IndexId, key: &[u8], tid: Tid) -> Result<()> {
@@ -11391,6 +11346,152 @@ impl BtreeEngine {
         self.ensure_healthy()?;
         if let Some(t) = self.txns.lock().map_err(|_| poisoned())?.txns.get_mut(&txn) {
             t.undo.push(op);
+        }
+        Ok(())
+    }
+
+    /// Record the inverses of a run of applied writes on `txn`'s undo list, in order, under one
+    /// acquisition of the transaction lock: the entries a loop of [`push_undo`](Self::push_undo)
+    /// calls leaves, for one lock round trip instead of one per write.
+    fn push_undo_run(&self, txn: u64, ops: Vec<UndoOp>) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.ensure_healthy()?;
+        if let Some(t) = self.txns.lock().map_err(|_| poisoned())?.txns.get_mut(&txn) {
+            t.undo.extend(ops);
+        }
+        Ok(())
+    }
+
+    /// Insert index entries for `txn`: the uniqueness check, the apply, the undo entry and the log
+    /// record of each, in order. `index_insert` is a run of one and `index_insert_batch` a run of
+    /// the whole sorted batch.
+    ///
+    /// The catalog guard, the transaction check and the draining of this transaction's open index
+    /// scans happen once per call. The entries then go in runs of [`INDEX_INSERT_RUN`]: each run
+    /// holds the index write latch from its first check to its last log record (so the uniqueness
+    /// decision and the mutation stay one atomic step, and same-index log order equals apply
+    /// order), and pushes its undo entries under one transaction lock and appends its log records
+    /// under one log lock, where the per-entry path took the transaction lock twice and the log
+    /// lock once per entry. The latch is released between runs, so a large batch stays
+    /// cooperative with concurrent readers. An entry that fails ends the call after the entries
+    /// before it are recorded with their undo entries and log records, exactly the state the loop
+    /// of single inserts left, and rollback removes them with the transaction.
+    fn index_insert_run(&self, txn: TxnId, index: IndexId, entries: &[(&[u8], Tid)]) -> Result<()> {
+        self.ensure_healthy()?;
+        let cat = self.catalog.read().map_err(|_| poisoned())?;
+        if !self.txn_exists(txn.0)? {
+            return Err(unknown_txn(txn));
+        }
+        let idx = cat
+            .indexes
+            .get(&index.0)
+            .ok_or_else(|| index_not_found(index))?;
+        let (unique, table, name) = (idx.def.unique, idx.def.table, idx.def.name.as_str());
+        self.drain_open_index_scans(txn, table)?;
+        // A **constraint-backing** index is exempted from the byte-level uniqueness check (a
+        // deliberate layering choice): PRIMARY KEY / UNIQUE semantics are owned by the SQL layer's
+        // scan-based checks + key locks (NULL keys never conflict; a statement may pass through
+        // a transient duplicate), so backing entries are maintained purely as a lookup structure.
+        let backing = cat.constraints.get(&table.0).is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c.index == index.0 && key_index(&cat, table.0, c).is_some())
+        });
+        let check_unique = unique && !backing;
+        let durable = cat.index_is_durable(index.0);
+        for run in entries.chunks(INDEX_INSERT_RUN) {
+            let mut undo = Vec::with_capacity(run.len());
+            let mut records = Vec::with_capacity(if durable { run.len() } else { 0 });
+            let mut data = idx.data.write().map_err(|_| poisoned())?;
+            let mut applied = Ok(());
+            for &(key, tid) in run {
+                let row_id = row_id_of(tid);
+                // Uniqueness: reject if `key` already maps to a *live* (newest version not
+                // deleted) row other than `tid`. Stale entries (rolled-back / deleted / superseded
+                // rows) don't count, so an UPDATE that re-inserts the same key after deleting the
+                // old entry is fine.
+                if check_unique
+                    && let Err(e) = self.check_index_unique(&cat, &data, table, name, key, row_id)
+                {
+                    applied = Err(e);
+                    break;
+                }
+                let owned = key.to_vec();
+                match self.guarded(data.apply_insert(&self.store, &owned, row_id, txn.0)) {
+                    // A same-key re-insert (an UPDATE that did not move the key) changed nothing,
+                    // so nothing may be undone: rollback would strip the committed entry.
+                    Ok(AppliedInsert::Inserted { stamped }) => undo.push(UndoOp::IndexInserted {
+                        index: index.0,
+                        key: owned.clone(),
+                        row_id,
+                        stamped,
+                    }),
+                    Ok(_) => {},
+                    Err(e) => {
+                        applied = Err(e);
+                        break;
+                    },
+                }
+                if durable {
+                    records.push(
+                        LoggedOp::IndexInsert {
+                            txn: txn.0,
+                            index: index.0,
+                            row_id,
+                            key: owned,
+                        }
+                        .to_record(),
+                    );
+                }
+            }
+            // What was applied is recorded before the latch goes, failure or not: undo first, so
+            // a failed log append leaves the transaction able to roll the entries back.
+            let recorded = self
+                .push_undo_run(txn.0, undo)
+                .and_then(|()| self.log_records(&records));
+            drop(data);
+            applied?;
+            recorded?;
+        }
+        Ok(())
+    }
+
+    /// Fail if `key` already maps, in a unique index, to a live row other than `row_id`: one whose
+    /// newest version is not deleted. Called under the index write latch.
+    fn check_index_unique(
+        &self,
+        cat: &Catalog,
+        data: &IndexData,
+        table: TableId,
+        name: &str,
+        key: &[u8],
+        row_id: u64,
+    ) -> Result<()> {
+        let others: Vec<u64> = data
+            .rows_for(&self.store, key)?
+            .into_iter()
+            // Only an alive range can conflict: a dead-stamped one belongs to a superseded
+            // version of its row (the row has since moved to another key).
+            .filter(|(r, metas)| *r != row_id && metas.iter().any(|m| m.xmax == mvcc::NO_XMAX))
+            .map(|(r, _)| r)
+            .collect();
+        if others.is_empty() {
+            return Ok(());
+        }
+        let Some(t) = cat.tables.get(&table.0) else {
+            return Ok(());
+        };
+        let tree = ClusteredTree::open(&*self.store, t.root_id());
+        for other in others {
+            if let Some((stored, _)) = tree.get_stored(other)? {
+                let (meta, _) = mvcc::decode_row(&stored).ok_or_else(|| corrupt_row(other))?;
+                if meta.xmax == mvcc::NO_XMAX {
+                    return Err(Error::ConstraintViolation(format!(
+                        "duplicate key violates unique index {name}"
+                    )));
+                }
+            }
         }
         Ok(())
     }
