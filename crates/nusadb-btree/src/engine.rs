@@ -1790,7 +1790,7 @@ const INDEX_RANGE_READ_OVERHEAD: usize = 96;
 
 #[derive(Debug)]
 struct TxnState {
-    undo: Vec<UndoOp>,
+    undo: UndoLog,
     /// Each open savepoint: its name, and how long the undo list and the lock list were when it
     /// was taken.
     savepoints: Vec<Savepoint>,
@@ -1896,6 +1896,98 @@ impl TxnState {
         self.fresh_reads
             .as_ref()
             .map_or(&self.pinned, |(_, saved)| saved)
+    }
+}
+
+/// Undo entries per chunk of an [`UndoLog`]: 32 KiB of entries.
+const UNDO_CHUNK: usize = 512;
+
+/// A transaction's undo list, oldest entry first, kept in chunks of at most [`UNDO_CHUNK`]
+/// entries. A large transaction grows it by one small chunk at a time: nothing already written
+/// is copied as it grows, and no single allocation grows with the transaction, so the memory a
+/// large load held goes back to the allocator in pieces it reuses.
+#[derive(Debug, Default)]
+struct UndoLog {
+    chunks: Vec<Vec<UndoOp>>,
+    len: usize,
+}
+
+impl UndoLog {
+    fn push(&mut self, op: UndoOp) {
+        match self.chunks.last_mut() {
+            Some(chunk) if chunk.len() < UNDO_CHUNK => chunk.push(op),
+            _ => {
+                let mut chunk = Vec::with_capacity(UNDO_CHUNK);
+                chunk.push(op);
+                self.chunks.push(chunk);
+            },
+        }
+        self.len += 1;
+    }
+
+    /// Move every entry of `other` to the end, in order, without copying them.
+    fn append(&mut self, other: Self) {
+        self.len += other.len;
+        self.chunks.extend(other.chunks);
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The entries, oldest first (`rev` for newest first).
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &UndoOp> {
+        self.chunks.iter().flatten()
+    }
+
+    /// Take the newest entry.
+    fn pop(&mut self) -> Option<UndoOp> {
+        loop {
+            let chunk = self.chunks.last_mut()?;
+            if let Some(op) = chunk.pop() {
+                self.len -= 1;
+                if chunk.is_empty() {
+                    self.chunks.pop();
+                }
+                return Some(op);
+            }
+            self.chunks.pop();
+        }
+    }
+
+    /// Split off the entries from position `at` on (the work since a savepoint), leaving the
+    /// first `at`.
+    fn split_off(&mut self, at: usize) -> Self {
+        if at >= self.len {
+            return Self::default();
+        }
+        // The chunk that holds position `at`, and how many entries come before it.
+        let mut before = 0;
+        let mut index = 0;
+        for chunk in &self.chunks {
+            if before + chunk.len() > at {
+                break;
+            }
+            before += chunk.len();
+            index += 1;
+        }
+        let mut tail = self.chunks.split_off(index);
+        if let Some(first) = tail.first_mut()
+            && at > before
+        {
+            let rest = first.split_off(at - before);
+            self.chunks.push(std::mem::replace(first, rest));
+        }
+        let tail_len = self.len - at;
+        self.len = at;
+        Self {
+            chunks: tail,
+            len: tail_len,
+        }
     }
 }
 
@@ -4336,7 +4428,7 @@ impl BtreeEngine {
         clippy::too_many_lines,
         reason = "a flat one-arm-per-undo-op inverse table; splitting it would scatter the compensation semantics"
     )]
-    fn log_compensations(&self, cat: &Catalog, txn: TxnId, undone: &[UndoOp]) -> Result<()> {
+    fn log_compensations(&self, cat: &Catalog, txn: TxnId, undone: &UndoLog) -> Result<()> {
         if self.wal.is_none() {
             return Ok(());
         }
@@ -4860,10 +4952,10 @@ struct CommitDeltas {
 /// Compute a committed transaction's per-table [`CommitDeltas`] from its undo log in one pass: an
 /// `Inserted` is `+1` net and `+1` churn, a `Deleted` is `−1` net and `+1` churn, an `Updated` is
 /// `0` net and `+1` churn, and every other op (index, DDL, sequence) touches neither.
-fn commit_deltas(undo: &[UndoOp]) -> CommitDeltas {
+fn commit_deltas(undo: &UndoLog) -> CommitDeltas {
     let mut net: HashMap<u64, i64> = HashMap::new();
     let mut churn: HashMap<u64, u64> = HashMap::new();
-    for op in undo {
+    for op in undo.iter() {
         match op {
             UndoOp::Inserted { table, .. } => {
                 *net.entry(*table).or_default() += 1;
@@ -8884,7 +8976,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         t.txns.insert(
             id,
             TxnState {
-                undo: Vec::new(),
+                undo: UndoLog::default(),
                 savepoints: Vec::new(),
                 level,
                 pinned,
@@ -9812,7 +9904,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         w.next_row_id += tuples.len() as u64;
         let mut tree = ClusteredTree::open(&*self.store, t.root_id());
         let mut tids = Vec::with_capacity(tuples.len());
-        let mut undo = Vec::with_capacity(tuples.len());
+        let mut undo = UndoLog::default();
         for (i, tuple) in tuples.iter().enumerate() {
             let row_id = first_row_id + i as u64;
             let value = mvcc::encode_row(RowMeta::fresh(txn.0), tuple);
@@ -11717,13 +11809,13 @@ impl BtreeEngine {
     /// Record the inverses of a run of applied writes on `txn`'s undo list, in order, under one
     /// acquisition of the transaction lock: the entries a loop of [`push_undo`](Self::push_undo)
     /// calls leaves, for one lock round trip instead of one per write.
-    fn push_undo_run(&self, txn: u64, ops: Vec<UndoOp>) -> Result<()> {
+    fn push_undo_run(&self, txn: u64, ops: UndoLog) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
         self.ensure_healthy()?;
         if let Some(t) = self.txns.lock().map_err(|_| poisoned())?.txns.get_mut(&txn) {
-            t.undo.extend(ops);
+            t.undo.append(ops);
         }
         Ok(())
     }
@@ -11792,7 +11884,7 @@ impl BtreeEngine {
                 (None, INDEX_INSERT_RUN.min(rest.len()))
             };
             needs_catalog = false;
-            let mut undo = Vec::with_capacity(limit);
+            let mut undo = UndoLog::default();
             let mut records = Vec::with_capacity(if durable { limit } else { 0 });
             let mut applied = Ok(());
             let mut done = 0;
@@ -11941,7 +12033,7 @@ impl BtreeEngine {
     /// Whether undoing `ops` mutates the catalog maps (DDL-shaped inverses) — those need the
     /// catalog write guard; row/index inverses run under `read` (the per-object latches do the
     /// real exclusion).
-    fn undo_needs_catalog_write(ops: &[UndoOp]) -> bool {
+    fn undo_needs_catalog_write(ops: &UndoLog) -> bool {
         ops.iter().any(|op| {
             !matches!(
                 op,
@@ -11964,7 +12056,7 @@ impl BtreeEngine {
     ///
     /// # Errors
     /// Propagates WAL append/fsync and page-store failures.
-    fn rollback_tail(&self, txn: TxnId, ops: Vec<UndoOp>, compensate: bool) -> Result<()> {
+    fn rollback_tail(&self, txn: TxnId, ops: UndoLog, compensate: bool) -> Result<()> {
         // The ops have already left the transaction's undo list: whatever stops this part way
         // (a compensation that cannot be logged, an undo that cannot be applied) leaves memory
         // disagreeing with the log, so it stops the engine.
@@ -11972,7 +12064,7 @@ impl BtreeEngine {
         self.guarded(undone)
     }
 
-    fn apply_rollback_tail(&self, txn: TxnId, ops: Vec<UndoOp>, compensate: bool) -> Result<()> {
+    fn apply_rollback_tail(&self, txn: TxnId, ops: UndoLog, compensate: bool) -> Result<()> {
         if Self::undo_needs_catalog_write(&ops) {
             let mut cat = self.catalog.write().map_err(|_| poisoned())?;
             if compensate {
@@ -12360,7 +12452,7 @@ impl BtreeEngine {
         clippy::too_many_lines,
         reason = "a flat one-arm-per-undo-op dispatcher; splitting it would scatter the rollback semantics"
     )]
-    fn undo_ops(&self, cat: &mut CatalogRef<'_>, txn: u64, mut ops: Vec<UndoOp>) -> Result<()> {
+    fn undo_ops(&self, cat: &mut CatalogRef<'_>, txn: u64, mut ops: UndoLog) -> Result<()> {
         let store: &PagedStore = &self.store;
         while let Some(op) = ops.pop() {
             match op {
@@ -13083,6 +13175,65 @@ mod tests {
             "UndoOp is {} bytes",
             std::mem::size_of::<UndoOp>()
         );
+    }
+
+    fn inserted(row_id: u64) -> UndoOp {
+        UndoOp::Inserted { table: 1, row_id }
+    }
+
+    fn rows_of(log: &UndoLog) -> Vec<u64> {
+        log.iter()
+            .map(|op| match op {
+                UndoOp::Inserted { row_id, .. } => *row_id,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The chunked undo list keeps order through push, append, a split at any position (a
+    /// savepoint) and pop, and no chunk grows past its size.
+    #[test]
+    fn the_undo_list_keeps_its_order_in_chunks() {
+        let total = UNDO_CHUNK as u64 * 3 + 7;
+        for at in [
+            0,
+            1,
+            UNDO_CHUNK - 1,
+            UNDO_CHUNK,
+            UNDO_CHUNK + 1,
+            UNDO_CHUNK * 3,
+            total as usize,
+            total as usize + 5,
+        ] {
+            let mut log = UndoLog::default();
+            for row in 0..total / 2 {
+                log.push(inserted(row));
+            }
+            let mut run = UndoLog::default();
+            for row in total / 2..total {
+                run.push(inserted(row));
+            }
+            log.append(run);
+            assert_eq!(log.len(), total as usize);
+            assert_eq!(rows_of(&log), (0..total).collect::<Vec<_>>());
+            let tail = log.split_off(at);
+            let at = at.min(total as usize);
+            assert_eq!(log.len(), at);
+            assert_eq!(tail.len(), total as usize - at);
+            assert_eq!(rows_of(&log), (0..at as u64).collect::<Vec<_>>());
+            assert_eq!(rows_of(&tail), (at as u64..total).collect::<Vec<_>>());
+            // The list goes on growing after a split, in chunks no larger than before.
+            log.push(inserted(1000));
+            assert!(log.chunks.iter().all(|c| c.len() <= UNDO_CHUNK));
+            assert_eq!(log.iter().next_back().map(|_| ()), Some(()));
+            let mut popped = Vec::new();
+            let mut tail = tail;
+            while let Some(UndoOp::Inserted { row_id, .. }) = tail.pop() {
+                popped.push(row_id);
+            }
+            assert!(tail.is_empty());
+            assert_eq!(popped, (at as u64..total).rev().collect::<Vec<_>>());
+        }
     }
 
     /// Live pages of a database that only ever held an empty catalog, checkpointed and reopened.

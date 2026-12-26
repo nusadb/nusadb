@@ -99,8 +99,8 @@ use nusadb_wal::WalRecord;
 
 use super::{
     BtreeEngine, Catalog, CatalogRef, ClusteredTree, CommitDeltas, LockId, TxnDomain, TxnState,
-    UndoOp, append_commit_marker, corrupt_row, index_not_found, poisoned, table_not_found, tid_of,
-    tuple_not_found, unix_time_ms, unknown_txn,
+    UndoLog, UndoOp, append_commit_marker, corrupt_row, index_not_found, poisoned, table_not_found,
+    tid_of, tuple_not_found, unix_time_ms, unknown_txn,
 };
 use crate::idhash::{IdMap, IdSet};
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
@@ -644,8 +644,9 @@ impl BtreeEngine {
         reason = "the refusal checks, the next-change map and the one-arm-per-change translation \
                   share the undo list being read"
     )]
-    fn program_of(&self, cat: &Catalog, txn: u64, undo: &[UndoOp]) -> Result<Vec<LoggedOp>> {
-        for op in undo {
+    fn program_of(&self, cat: &Catalog, txn: u64, undo: &UndoLog) -> Result<Vec<LoggedOp>> {
+        let undo: Vec<&UndoOp> = undo.iter().collect();
+        for &op in &undo {
             let durable = match op {
                 UndoOp::Inserted { table, .. }
                 | UndoOp::Updated { table, .. }
@@ -673,13 +674,18 @@ impl BtreeEngine {
         // For each row change, the position of the next change to the same row.
         let mut next: Vec<Option<usize>> = vec![None; undo.len()];
         let mut later: HashMap<(u64, u64), usize> = HashMap::new();
-        for (i, op) in undo.iter().enumerate().rev() {
+        for (i, &op) in undo.iter().enumerate().rev() {
             if let (Some(row), Some(slot)) = (row_of(op), next.get_mut(i)) {
                 *slot = later.insert(row, i);
             }
         }
         let after = |i: usize, table: u64, row_id: u64| -> Result<Vec<u8>> {
-            let encoded = match next.get(i).copied().flatten().and_then(|j| undo.get(j)) {
+            let encoded = match next
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|j| undo.get(j).copied())
+            {
                 Some(UndoOp::Updated { old, .. } | UndoOp::Deleted { old, .. }) => old.clone(),
                 Some(_) => return Err(corrupt_row(row_id)),
                 None => {
@@ -696,7 +702,7 @@ impl BtreeEngine {
             Ok(tuple.to_vec())
         };
         let mut program = Vec::with_capacity(undo.len());
-        for (i, op) in undo.iter().enumerate() {
+        for (i, &op) in undo.iter().enumerate() {
             // A change to a table or index that is gone has nothing left to apply to. DDL that
             // would remove one under a prepared transaction is refused (`lock_table_for_ddl`); this
             // keeps a checkpoint working even if that guard is ever bypassed.
@@ -958,7 +964,7 @@ impl BtreeEngine {
     /// any transaction is still running. The caller holds the commit gate and the catalog
     /// exclusively.
     pub(super) fn park_prepared(&self, cat: &Catalog) -> Result<Vec<Parked>> {
-        let taken: Vec<(u64, PreparedMeta, Vec<PreparedLock>, Vec<UndoOp>)> = {
+        let taken: Vec<(u64, PreparedMeta, Vec<PreparedLock>, UndoLog)> = {
             let mut t = self.txns.lock().map_err(|_| poisoned())?;
             if t.running() > 0 {
                 return Err(Error::Io(std::io::Error::new(
@@ -1055,7 +1061,7 @@ impl BtreeEngine {
                 t.txns.insert(
                     r.txn,
                     TxnState {
-                        undo: Vec::new(),
+                        undo: UndoLog::default(),
                         savepoints: Vec::new(),
                         level: IsolationLevel::ReadCommitted,
                         // Replaced below, once every one of them is active.

@@ -222,6 +222,48 @@ checkpoint writes every page afresh into one segment instead, so dead pages on d
 Deleting rows frees pages for reuse and lowers the count the next image carries; page memory
 within a running process is recycled through the cache rather than returned to the OS.
 
+### Memory above the cache bound
+
+`--max-resident-bytes` bounds the page cache, not the process. Each cached page is held in a
+buffer of exactly 8 KiB plus about 50 bytes of bookkeeping, and a page loaded into a full cache
+reuses the buffer of the page it evicts, so the cache itself stays within about 1% of the bound
+and does not allocate per page once it is full. A few hundred spare buffers (at most 2 MiB) are
+kept for that reuse.
+
+What lives outside the bound:
+
+- The undo list of every open transaction: 64 bytes per row and per index entry it has written,
+  plus the previous version of each row it updated or deleted, held until it commits or rolls
+  back. A single `INSERT` of 3,000,000 rows into a table with no index holds about 190 MB of
+  undo until it commits; with one index, a little more than twice that (an index entry's undo
+  also keeps a copy of its key). `--max-txn-write-bytes` caps one
+  transaction. The list grows in chunks of 32 KiB, so it is never copied as it grows and its
+  memory is reused by the next transaction.
+- Index entries too large for an index page (keys of about 2 KB or more) and the notes of
+  entries awaiting purge. They count against the bound and are refused at it (see above), but
+  sit on top of the cache, so a cache already at the bound is exceeded by them.
+- Vector indexes (`USING hnsw`), held whole by the SQL layer.
+- What each statement's executor holds (see the work memory and shares below), and the
+  connection buffers of each session.
+- Memory the allocator keeps after it is freed, to hand out again. The process seldom returns
+  its peak to the operating system, so size for the peak, not the average.
+
+Measured on a release build (Apple M5 Pro, 24 GB, macOS system allocator, on AC power): a fresh
+server loading 1,600,000 rows of about 200 bytes into a table with one index, in statements of
+100,000 rows, and idle afterwards:
+
+| `--max-resident-bytes` | peak RSS | peak physical footprint |
+| --- | --- | --- |
+| 32 MiB | 70 MiB | 64 MB |
+| 128 MiB | 167 MiB | 166 MB |
+| 512 MiB | 553 MiB | 570 MB |
+
+As a rule of thumb, give the process the bound plus about 64 MiB, plus 64 bytes per row and per
+index entry of the largest transactions that run at the same time (and the previous versions of
+the rows they update or delete), plus the executor memory derived from the memory budget, plus
+any vector indexes. Other allocators (the one of a Linux distribution, for instance) round and
+retain differently, so measure under your own load before setting a tight container limit.
+
 ### Row size
 
 A row is stored inline in its 8 KB B-tree leaf while it fits (about 8 KB encoded); a larger row
