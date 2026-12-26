@@ -1,5 +1,6 @@
 //! A routine or a trigger never reads or writes a schema that another role made under a name it
-//! names, whether it was made by this release or an earlier one.
+//! names, whether it was made by this release or an earlier one, and a `DROP` never drops a
+//! definition it only finds by text.
 //!
 //! The fixture `dropped_schema_readers.wal` is the log of a data directory the release before this
 //! one wrote. Each schema named below was dropped with `CASCADE` at the end, which that release
@@ -114,6 +115,63 @@ async fn routines_and_triggers_an_earlier_release_made_pass_over_a_schema_made_a
     )
     .await;
     assert_eq!(one(&mut bob, "SELECT fallowed()").await, "true");
+}
+
+/// Text that only spells a table's name, in a string literal or as a column, holds nothing up. An
+/// unqualified name in a trigger or routine the earlier release made refuses the drop, and
+/// `CASCADE` never drops a trigger found only by its text.
+#[tokio::test]
+async fn a_definition_found_only_by_its_text_is_never_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, "nusadb-root").await;
+
+    ok(&mut root, "DROP TABLE status").await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT trigger_name FROM information_schema.triggers WHERE event_object_table = 'jobs'"
+        )
+        .await,
+        "jt"
+    );
+    for sql in ["DROP TABLE tally", "DROP TABLE tally CASCADE"] {
+        let message = refusal(&mut root, sql, "2BP01").await;
+        assert!(
+            message.contains("trigger t_tally on table log names it in its text"),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT trigger_name FROM information_schema.triggers WHERE event_object_table = 'log'"
+        )
+        .await,
+        "t_tally"
+    );
+    let message = refusal(&mut root, "DROP TABLE items CASCADE", "2BP01").await;
+    assert!(message.contains("function n_items()"), "{message}");
+
+    // A routine made now: its string literals and comments spell nothing.
+    for sql in [
+        "CREATE TABLE zone (z INT)",
+        "CREATE FUNCTION public.zone_label(x TEXT) RETURNS TEXT LANGUAGE nusascript AS \
+         $$ BEGIN -- zone\n RETURN 'zone: ' || x; END $$",
+        "CREATE TRIGGER zt AFTER INSERT ON jobs FOR EACH ROW \
+         UPDATE log SET id = id WHERE NEW.status = 'public.zone'",
+        "DROP TABLE zone",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT count(*) FROM information_schema.triggers WHERE trigger_name = 'zt'"
+        )
+        .await,
+        "1"
+    );
 }
 
 /// A schema a routine or trigger names that did not exist when it was made answers it only while

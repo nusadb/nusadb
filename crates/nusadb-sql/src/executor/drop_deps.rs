@@ -51,9 +51,14 @@ impl DroppingSchema {
 
 impl Drop for DroppingSchema {
     fn drop(&mut self) {
-        DROPPING_SCHEMAS.with(|s| {
-            s.borrow_mut().pop();
+        let last = DROPPING_SCHEMAS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.pop();
+            s.is_empty()
         });
+        if last {
+            ROUTINE_TEXTS.with(|r| r.borrow_mut().take());
+        }
     }
 }
 
@@ -190,6 +195,14 @@ pub(super) fn drop_definitions_over(
         return Err(routine_refusal(what, routine));
     }
     let attached = attached_reading(engine, txn, &gone)?;
+    if let Some((dependent, _)) = attached.iter().find(|(_, how)| *how == Reading::ByText) {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop {what} because {} names it in its text, and CASCADE drops only what is \
+             known to read it; replace or drop it first",
+            dependent.describe()
+        )));
+    }
+    let attached: Vec<Dependent> = attached.into_iter().map(|(d, _)| d).collect();
     if attached.is_empty() {
         return Ok(());
     }
@@ -311,12 +324,23 @@ fn gone_with(
     Ok(gone)
 }
 
-/// The policies and triggers outside `gone` whose stored text reads one of its relations.
+/// How surely a stored definition reads a dropped object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Its analysis or the record kept with it shows that it reads the object, or its text names
+    /// the object, with its schema, where only a relation stands: `CASCADE` may drop it.
+    Known,
+    /// Only its text names the object: it refuses the drop, `CASCADE` or not.
+    ByText,
+}
+
+/// The policies and triggers outside `gone` whose stored text reads one of its relations, and how
+/// surely each does.
 fn attached_reading(
     engine: &dyn StorageEngine,
     txn: TxnId,
     gone: &Gone,
-) -> Result<Vec<Dependent>, Error> {
+) -> Result<Vec<(Dependent, Reading)>, Error> {
     let mut out = Vec::new();
     let spelled = |text: &str| {
         let lower = text.to_lowercase();
@@ -336,8 +360,9 @@ fn attached_reading(
             continue;
         }
         let names = super::lookup_policy_bindings(engine, txn, &schema, &table, &policy)?;
-        if policy_reads(engine, txn, &schema, &table, &texts, names.as_ref(), gone)? {
-            out.push(Dependent::Policy(schema, table, policy.name));
+        if let Some(how) = policy_reads(engine, txn, &schema, &table, &texts, names.as_ref(), gone)?
+        {
+            out.push((Dependent::Policy(schema, table, policy.name), how));
         }
     }
     for trig in super::trigger::triggers_with_records(engine, txn)? {
@@ -348,25 +373,72 @@ fn attached_reading(
         {
             continue;
         }
-        if gone.names.iter().any(|(schema, name)| {
-            !super::temp_schemas::is_temporary(engine, schema)
-                && record_names(
+        let tokens = crate::parser::significant_tokens(&trig.action);
+        let mut how = None;
+        for (schema, name) in &gone.names {
+            if super::temp_schemas::is_temporary(engine, schema) {
+                continue;
+            }
+            how = surer(
+                how,
+                record_reading(
                     &trig.action,
+                    tokens.as_deref(),
                     trig.record.as_ref(),
                     Kind::Relation,
                     schema,
                     name,
-                )
-        }) {
-            out.push(Dependent::Trigger(trig.schema, trig.table, trig.name));
+                ),
+            );
+        }
+        if let Some(how) = how {
+            out.push((Dependent::Trigger(trig.schema, trig.table, trig.name), how));
         }
     }
     Ok(out)
 }
 
-/// Whether the policy of `schema.table` whose predicates are `texts` and whose names were bound as
-/// `names` record reads a relation of `gone`: as its analysis reads it, or, when a predicate does
-/// not analyze now, as its text names it.
+/// Of two readings of one definition, the one that holds the drop up the more: a reading by text
+/// alone refuses even `CASCADE`.
+const fn surer(a: Option<Reading>, b: Option<Reading>) -> Option<Reading> {
+    match (a, b) {
+        (Some(Reading::ByText), _) | (_, Some(Reading::ByText)) => Some(Reading::ByText),
+        (Some(Reading::Known), _) | (_, Some(Reading::Known)) => Some(Reading::Known),
+        _ => None,
+    }
+}
+
+/// What the predicate `sql` of a policy on `on`, whose unqualified names were bound as `names`
+/// records, reads as its analysis finds it; `None` when it does not analyze now. Analyzed for what
+/// it reads, never run: as the superuser, so no privilege or policy of the session changes what it
+/// is found to read.
+fn policy_text_reads(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    on: &TableSchema,
+    sql: &str,
+    names: Option<&crate::analyzer::NameBindings>,
+) -> Option<crate::analyzer::DefinitionReads> {
+    let (analyzed, reads) = crate::analyzer::recording_reads(|| {
+        session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+            let catalog = ExecCatalog::new(engine, txn);
+            crate::analyzer::stored_calls(
+                crate::analyzer::StoredText::Policy {
+                    sql,
+                    table: on,
+                    names: names.cloned(),
+                },
+                &catalog,
+            )
+            .0
+        })
+    });
+    analyzed.is_ok().then_some(reads)
+}
+
+/// Whether, and how surely, the policy of `schema.table` whose predicates are `texts` and whose
+/// names were bound as `names` records reads a relation of `gone`: as its analysis reads it, or,
+/// when a predicate does not analyze now, as its text names it.
 fn policy_reads(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -375,40 +447,25 @@ fn policy_reads(
     texts: &[&str],
     names: Option<&crate::analyzer::NameBindings>,
     gone: &Gone,
-) -> Result<bool, Error> {
+) -> Result<Option<Reading>, Error> {
     let Some(on) = engine.lookup_table_as_of_in(txn, schema, table)? else {
-        return Ok(false);
+        return Ok(None);
     };
+    let mut how = None;
     for sql in texts {
-        // Analyzed for what it reads, never run: as the superuser, so no privilege or policy of the
-        // role dropping the object changes what the text is found to read.
-        let (analyzed, reads) = crate::analyzer::recording_reads(|| {
-            session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
-                let catalog = ExecCatalog::new(engine, txn);
-                crate::analyzer::stored_calls(
-                    crate::analyzer::StoredText::Policy {
-                        sql,
-                        table: &on,
-                        names: names.cloned(),
-                    },
-                    &catalog,
-                )
-                .0
-            })
-        });
-        let hit = if analyzed.is_ok() {
-            reads.tables.iter().any(|id| gone.tables.contains(id))
-                || reads.views.iter().any(|key| gone.views.contains(key))
-        } else {
-            gone.names
+        let hit = match policy_text_reads(engine, txn, &on, sql, names) {
+            Some(reads) => (reads.tables.iter().any(|id| gone.tables.contains(id))
+                || reads.views.iter().any(|key| gone.views.contains(key)))
+            .then_some(Reading::Known),
+            None => gone
+                .names
                 .iter()
                 .any(|(schema, name)| definition_names(sql, names, Kind::Relation, schema, name))
+                .then_some(Reading::ByText),
         };
-        if hit {
-            return Ok(true);
-        }
+        how = surer(how, hit);
     }
-    Ok(false)
+    Ok(how)
 }
 
 /// What kind of object a name of a stored text is looked for as.
@@ -442,10 +499,131 @@ impl Named<'_> {
     }
 }
 
+/// A function's or procedure's body, as the drop checks read it.
+struct RoutineText {
+    /// `function` or `procedure`.
+    kind: &'static str,
+    schema: String,
+    name: String,
+    body: String,
+    /// The body in lower case, which a dropped object's name is looked for in first.
+    lower: String,
+    /// The body's tokens, read the first time they are needed.
+    tokens: std::cell::OnceCell<Option<Vec<sqlparser::tokenizer::Token>>>,
+    record: Option<crate::analyzer::RoutineNames>,
+}
+
+impl RoutineText {
+    fn tokens(&self) -> Option<&[sqlparser::tokenizer::Token]> {
+        self.tokens
+            .get_or_init(|| crate::parser::significant_tokens(&self.body))
+            .as_deref()
+    }
+}
+
+/// Every function's and procedure's body, read once for a statement, and, while
+/// `DROP SCHEMA ... CASCADE` runs, the bodies each word of them stands in, so each member the
+/// statement drops reads only the bodies that spell its name.
+struct RoutineTexts {
+    txn: TxnId,
+    all: Vec<RoutineText>,
+    by_word: Option<std::collections::HashMap<String, Vec<usize>>>,
+}
+
+thread_local! {
+    /// The [`RoutineTexts`] of the `DROP SCHEMA ... CASCADE` running on this thread: the statement
+    /// drops no routine outside the schemas it drops, so they hold for the whole of it.
+    static ROUTINE_TEXTS: RefCell<Option<std::rc::Rc<RoutineTexts>>> = const { RefCell::new(None) };
+}
+
+/// Whether `c` may stand in an unquoted name.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The bodies of every function and procedure: kept for the statement while
+/// `DROP SCHEMA ... CASCADE` runs (see [`ROUTINE_TEXTS`]), read afresh otherwise.
+///
+/// # Errors
+/// Propagates storage errors.
+fn routine_texts(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::rc::Rc<RoutineTexts>, Error> {
+    let dropping_schema = DROPPING_SCHEMAS.with(|s| !s.borrow().is_empty());
+    if dropping_schema
+        && let Some(kept) = ROUTINE_TEXTS.with(|r| r.borrow().clone())
+        && kept.txn == txn
+    {
+        return Ok(kept);
+    }
+    let mut all = Vec::new();
+    for f in super::function::all_functions(engine, txn)? {
+        all.push(RoutineText {
+            kind: "function",
+            lower: f.body.to_lowercase(),
+            schema: f.schema,
+            name: f.name,
+            body: f.body,
+            tokens: std::cell::OnceCell::new(),
+            record: f.record,
+        });
+    }
+    for p in super::procedure::all_procedures(engine, txn)? {
+        let record = p.record().cloned();
+        all.push(RoutineText {
+            kind: "procedure",
+            lower: p.body.to_lowercase(),
+            schema: p.schema,
+            name: p.name,
+            body: p.body,
+            tokens: std::cell::OnceCell::new(),
+            record,
+        });
+    }
+    let by_word = dropping_schema.then(|| {
+        let mut by_word: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (at, routine) in all.iter().enumerate() {
+            for word in routine.lower.split(|c: char| !is_word_char(c)) {
+                if word.is_empty() {
+                    continue;
+                }
+                let places = by_word.entry(word.to_owned()).or_default();
+                if places.last() != Some(&at) {
+                    places.push(at);
+                }
+            }
+        }
+        by_word
+    });
+    let texts = std::rc::Rc::new(RoutineTexts { txn, all, by_word });
+    if dropping_schema {
+        ROUTINE_TEXTS.with(|r| *r.borrow_mut() = Some(std::rc::Rc::clone(&texts)));
+    }
+    Ok(texts)
+}
+
+impl RoutineTexts {
+    /// The places in [`Self::all`] of the bodies that may spell `name`: those it stands in as a
+    /// word when it is one and the bodies are indexed, else every body.
+    fn spelling(&self, name: &str) -> Vec<usize> {
+        let lower = name.to_lowercase();
+        match &self.by_word {
+            Some(by_word) if !lower.is_empty() && lower.chars().all(is_word_char) => {
+                by_word.get(&lower).cloned().unwrap_or_default()
+            },
+            _ => (0..self.all.len())
+                .filter(|at| self.all.get(*at).is_some_and(|r| r.lower.contains(&lower)))
+                .collect(),
+        }
+    }
+}
+
 /// The functions and procedures outside the schemas being dropped whose body reads one of
-/// `named`: by the record it keeps, or by its text naming it qualified. An object of a temporary
-/// schema is never one a routine reads: a routine never binds one, and its name is another
-/// session's later.
+/// `named`: by the record it keeps, or by its text naming it (see [`record_reading`]). An object of
+/// a temporary schema is never one a routine reads: a routine never binds one, and its name is
+/// another session's later.
 fn routines_reading(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -459,61 +637,85 @@ fn routines_reading(
     if objects.is_empty() {
         return Ok(Vec::new());
     }
-    let reads = |body: &str, record: Option<&crate::analyzer::RoutineNames>| {
-        let lower = body.to_lowercase();
-        objects.iter().any(|(kind, schema, name)| {
-            lower.contains(&name.to_lowercase()) && record_names(body, record, *kind, schema, name)
-        })
-    };
+    let texts = routine_texts(engine, txn)?;
+    let mut places: Vec<usize> = objects
+        .iter()
+        .flat_map(|(_, _, name)| texts.spelling(name))
+        .collect();
+    places.sort_unstable();
+    places.dedup();
     let mut out = Vec::new();
-    for f in super::function::all_functions(engine, txn)? {
-        if being_dropped(&f.schema) || function_being_dropped(&f.schema, &f.name) {
-            continue;
-        }
-        // A function does not depend on itself.
-        if objects
-            .iter()
-            .any(|(kind, s, n)| *kind == Kind::Function && *s == f.schema && *n == f.name)
+    for routine in places.into_iter().filter_map(|at| texts.all.get(at)) {
+        if being_dropped(&routine.schema)
+            || (routine.kind == "function"
+                && function_being_dropped(&routine.schema, &routine.name))
         {
             continue;
         }
-        if reads(&f.body, f.record.as_ref()) {
-            out.push(Dependent::Routine("function", f.schema, f.name));
-        }
-    }
-    for p in super::procedure::all_procedures(engine, txn)? {
-        if being_dropped(&p.schema) {
+        // A routine does not depend on itself.
+        if objects.iter().any(|(kind, s, n)| {
+            *kind == Kind::Function && *s == routine.schema && *n == routine.name
+        }) {
             continue;
         }
-        if reads(&p.body, p.record()) {
+        let reads = objects.iter().any(|(kind, schema, name)| {
+            routine.lower.contains(&name.to_lowercase())
+                && record_reading(
+                    &routine.body,
+                    routine.tokens(),
+                    routine.record.as_ref(),
+                    *kind,
+                    schema,
+                    name,
+                )
+                .is_some()
+        });
+        if reads {
             out.push(Dependent::Routine(
-                "procedure",
-                p.schema.clone(),
-                p.name.clone(),
+                routine.kind,
+                routine.schema.clone(),
+                routine.name.clone(),
             ));
         }
     }
     Ok(out)
 }
 
-/// Whether the routine body or trigger action `text`, whose names resolve by `record` (`None`: one
-/// kept without a record, which reads an unqualified name in the default schema), names the object
-/// `name` of `schema` of `kind`: qualified with its schema, or bound to it by the record.
-fn record_names(
+/// Whether, and how surely, the routine body or trigger action `text` (its significant `tokens`,
+/// `None` when it does not tokenize), whose names resolve by `record` (`None`: one kept without a
+/// record, which reads an unqualified name in the default schema), names the object `name` of
+/// `schema` of `kind`. The record binding the name to the schema is known; so is the name written
+/// with the schema where only a relation stands ([`Spelling::qualified_relation`]). The name written
+/// with the schema anywhere else, or (without a record) alone the way an object of `kind` is
+/// spelled, is a reading by text.
+fn record_reading(
     text: &str,
+    tokens: Option<&[sqlparser::tokenizer::Token]>,
     record: Option<&crate::analyzer::RoutineNames>,
     kind: Kind,
     schema: &str,
     name: &str,
-) -> bool {
-    let (qualified, unqualified) = super::ddl::sql_mentions_table(text, schema, name);
-    if qualified {
-        return true;
+) -> Option<Reading> {
+    if let Some(record) = record
+        && bound_schema(&record.bindings, kind, name) == Some(schema)
+    {
+        return Some(Reading::Known);
     }
-    record.map_or_else(
-        || unqualified && schema == nusadb_core::PUBLIC_SCHEMA && spelled_as(text, kind, name),
-        |record| bound_schema(&record.bindings, kind, name) == Some(schema),
-    )
+    let Some(tokens) = tokens else {
+        // Text that does not tokenize is read as plain text, erring toward a match.
+        let (qualified, unqualified) = super::ddl::sql_mentions_table(text, schema, name);
+        let alone = record.is_none()
+            && unqualified
+            && schema == nusadb_core::PUBLIC_SCHEMA
+            && spelled_as(text, kind, name);
+        return (qualified || alone).then_some(Reading::ByText);
+    };
+    let spelling = spelling(tokens, kind, schema, name);
+    if spelling.qualified_relation {
+        return Some(Reading::Known);
+    }
+    let alone = record.is_none() && spelling.alone && schema == nusadb_core::PUBLIC_SCHEMA;
+    (spelling.qualified || alone).then_some(Reading::ByText)
 }
 
 /// Whether the text `sql` of a view, materialized view or policy, whose unqualified names were
@@ -527,23 +729,191 @@ fn definition_names(
     schema: &str,
     name: &str,
 ) -> bool {
-    let (qualified, unqualified) = super::ddl::sql_mentions_table(sql, schema, name);
-    if qualified {
-        return true;
-    }
-    if !unqualified {
-        return false;
-    }
-    names
-        .and_then(|names| bound_schema(names, kind, name))
-        .map_or_else(
-            || {
-                schema == nusadb_core::PUBLIC_SCHEMA
-                    && (names.is_none() || kind == Kind::Type || kind == Kind::Function)
-                    && spelled_as(sql, kind, name)
-            },
-            |bound| bound == schema,
+    let bound = names.and_then(|names| bound_schema(names, kind, name));
+    let default_named = bound.is_none()
+        && schema == nusadb_core::PUBLIC_SCHEMA
+        && (names.is_none() || kind == Kind::Type || kind == Kind::Function);
+    let Some(tokens) = crate::parser::significant_tokens(sql) else {
+        let (qualified, unqualified) = super::ddl::sql_mentions_table(sql, schema, name);
+        return qualified
+            || (unqualified
+                && bound.map_or_else(
+                    || default_named && spelled_as(sql, kind, name),
+                    |b| b == schema,
+                ));
+    };
+    let spelling = spelling(&tokens, kind, schema, name);
+    spelling.qualified
+        || bound.map_or_else(
+            || default_named && spelling.alone,
+            |b| b == schema && spelling.bare,
         )
+}
+
+/// What the tokens of a stored text spell of one object.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent findings of one scan, read separately"
+)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Spelling {
+    /// Its name written with its schema (in a string literal, for a sequence).
+    qualified: bool,
+    /// Its name written with its schema where only a relation stands: after `FROM`, `JOIN`, `INTO`,
+    /// `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`, or after a comma of a `FROM` list.
+    qualified_relation: bool,
+    /// Its name written alone the way an object of its kind is spelled: a relation where only a
+    /// relation stands, a sequence as a string literal (`nextval('name')`), a type after `::` or
+    /// `AS`, a function before `(`.
+    alone: bool,
+    /// Its name written alone anywhere, neither qualified nor a qualifier itself.
+    bare: bool,
+}
+
+/// Whether the word token `token` is the name `name`: as written when quoted, ignoring case when
+/// not.
+fn word_is(token: Option<&sqlparser::tokenizer::Token>, name: &str) -> bool {
+    match token {
+        Some(sqlparser::tokenizer::Token::Word(word)) => {
+            if word.quote_style.is_some() {
+                word.value == name
+            } else {
+                word.value.to_lowercase() == name.to_lowercase()
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Whether `token` is an unquoted keyword after which only a relation's name stands.
+const fn before_relation(token: Option<&sqlparser::tokenizer::Token>) -> bool {
+    use sqlparser::keywords::Keyword;
+    matches!(token, Some(sqlparser::tokenizer::Token::Word(word))
+    if word.quote_style.is_none()
+        && matches!(
+            word.keyword,
+            Keyword::FROM
+                | Keyword::JOIN
+                | Keyword::INTO
+                | Keyword::UPDATE
+                | Keyword::TABLE
+                | Keyword::ONLY
+                | Keyword::USING
+                | Keyword::TRUNCATE
+        ))
+}
+
+/// Whether the comma at `comma` of `tokens` separates the relations of a `FROM` (or `USING`) list:
+/// walking back over what is nested in parentheses, `FROM` or `USING` comes before any keyword
+/// that starts another clause.
+fn in_from_list(tokens: &[sqlparser::tokenizer::Token], comma: usize) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+    let mut depth = 0usize;
+    for token in tokens.get(..comma).unwrap_or_default().iter().rev() {
+        match token {
+            Token::RParen => depth += 1,
+            Token::LParen => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            },
+            Token::SemiColon if depth == 0 => return false,
+            Token::Word(word) if depth == 0 && word.quote_style.is_none() => match word.keyword {
+                Keyword::FROM | Keyword::USING => return true,
+                Keyword::SELECT
+                | Keyword::WHERE
+                | Keyword::SET
+                | Keyword::VALUES
+                | Keyword::ON
+                | Keyword::GROUP
+                | Keyword::ORDER
+                | Keyword::HAVING
+                | Keyword::RETURNING
+                | Keyword::INTO
+                | Keyword::LIMIT
+                | Keyword::WINDOW => return false,
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether the token at `at` of `tokens` stands where only a relation's name does.
+fn relation_place(tokens: &[sqlparser::tokenizer::Token], at: Option<usize>) -> bool {
+    let Some(at) = at else {
+        return false;
+    };
+    let token = tokens.get(at);
+    before_relation(token)
+        || (matches!(token, Some(sqlparser::tokenizer::Token::Comma)) && in_from_list(tokens, at))
+}
+
+/// What `tokens` spell of the object `name` of `schema` of `kind`. String literals, comments and
+/// the words of other names are passed over: only a sequence is looked for in a literal, the way
+/// `nextval('name')` names it.
+fn spelling(
+    tokens: &[sqlparser::tokenizer::Token],
+    kind: Kind,
+    schema: &str,
+    name: &str,
+) -> Spelling {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+    let same = |written: &str, name: &str| {
+        let written = written.trim();
+        written
+            .strip_prefix('"')
+            .and_then(|w| w.strip_suffix('"'))
+            .map_or_else(
+                || written.to_lowercase() == name.to_lowercase(),
+                |quoted| quoted == name,
+            )
+    };
+    let mut out = Spelling::default();
+    for (at, token) in tokens.iter().enumerate() {
+        let back = |n: usize| at.checked_sub(n);
+        let token_back = |n: usize| back(n).and_then(|i| tokens.get(i));
+        let next = tokens.get(at + 1);
+        if kind == Kind::Sequence
+            && let Token::SingleQuotedString(text) = token
+        {
+            match text.split('.').collect::<Vec<_>>().as_slice() {
+                [n] if same(n, name) => out.alone = true,
+                [s, n] if same(s, schema) && same(n, name) => out.qualified = true,
+                _ => {},
+            }
+            continue;
+        }
+        if !word_is(Some(token), name) || matches!(next, Some(Token::Period)) {
+            continue;
+        }
+        if matches!(token_back(1), Some(Token::Period)) {
+            if word_is(token_back(2), schema)
+                && !matches!(token_back(3), Some(Token::Period))
+                && (kind != Kind::Function || matches!(next, Some(Token::LParen)))
+            {
+                out.qualified = true;
+                out.qualified_relation |= kind == Kind::Relation && relation_place(tokens, back(3));
+            }
+            continue;
+        }
+        out.bare = true;
+        out.alone |= match kind {
+            Kind::Relation => relation_place(tokens, back(1)),
+            Kind::Sequence => false,
+            Kind::Type => {
+                matches!(token_back(1), Some(Token::DoubleColon))
+                    || matches!(token_back(1), Some(Token::Word(w))
+                        if w.quote_style.is_none() && w.keyword == Keyword::AS)
+            },
+            Kind::Function => matches!(next, Some(Token::LParen)),
+        };
+    }
+    out
 }
 
 /// [`refuse_if_named`] for the routine `name` of `kind` (`function` or `procedure`), a member of
@@ -669,7 +1039,15 @@ fn definition_naming(
             if !being_dropped(&trig.schema)
                 && super::trigger::execute_function_target(&trig.action).is_none()
                 && spelled(&trig.action)
-                && record_names(&trig.action, trig.record.as_ref(), kind, schema, name)
+                && record_reading(
+                    &trig.action,
+                    crate::parser::significant_tokens(&trig.action).as_deref(),
+                    trig.record.as_ref(),
+                    kind,
+                    schema,
+                    name,
+                )
+                .is_some()
             {
                 return Ok(Some(Dependent::Trigger(trig.schema, trig.table, trig.name)));
             }
@@ -727,7 +1105,15 @@ fn definition_naming(
             .is_some_and(|when| spelled(when) && definition_names(when, None, kind, schema, name));
         let action_hit = super::trigger::execute_function_target(&trig.action).is_none()
             && spelled(&trig.action)
-            && record_names(&trig.action, trig.record.as_ref(), kind, schema, name);
+            && record_reading(
+                &trig.action,
+                crate::parser::significant_tokens(&trig.action).as_deref(),
+                trig.record.as_ref(),
+                kind,
+                schema,
+                name,
+            )
+            .is_some();
         if when_hit || action_hit {
             return Ok(Some(Dependent::Trigger(trig.schema, trig.table, trig.name)));
         }

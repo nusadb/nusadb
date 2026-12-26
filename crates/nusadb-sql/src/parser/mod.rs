@@ -1925,6 +1925,19 @@ pub(crate) fn reserved_name_error(name: &str) -> Error {
     }
 }
 
+/// The tokens of `sql` as the parser reads them, without the white space and comments between
+/// them: string literals stand as one token each, apart from the words around them. `None` for
+/// text that does not tokenize.
+pub(crate) fn significant_tokens(sql: &str) -> Option<Vec<Token>> {
+    let tokens = Tokenizer::new(&NusaParserDialect, sql).tokenize().ok()?;
+    Some(
+        tokens
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+            .collect(),
+    )
+}
+
 /// `sql` with every double-quoted identifier that needs no quoting (lowercase, a plain word, not a
 /// keyword) written bare, for messages: a column renamed by `ALTER TABLE ... RENAME COLUMN` reads
 /// `period`, not `"period"`. Text that does not tokenize is returned unchanged.

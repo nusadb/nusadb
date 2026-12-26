@@ -1939,11 +1939,20 @@ whose object is gone:
   its relations, and refuses while a routine outside the schema reads one of its objects. A routine
   inside the schema goes with it, so it holds nothing up.
 
-A definition reads a name when it spells it qualified (`app.flags`), or spells it unqualified and
-was bound to that schema when it was made; a policy, view or materialized view is also read the way
-a query reads it. A name that only appears in a string or a comment of a routine body may still hold
-up a drop, since a body is matched by its text as well; replace the body to let it go. Objects of a
-session's temporary schema are left out: they go with the session.
+A definition reads a name when it was bound to that schema when it was made, or when its text
+spells the name qualified (`app.flags`); a policy, view or materialized view is also read the way a
+query reads it. The text is read as SQL tokens, so a name that only appears in a string literal or a
+comment holds nothing up, apart from a sequence, which a `nextval('app.ids')` literal names. A
+routine or trigger an earlier release made keeps no record of its bindings: an unqualified name in
+its text counts for the default schema where only a relation's name can stand (after `FROM`, `JOIN`,
+`INTO`, `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`, or in a `FROM` list).
+
+`CASCADE` drops a policy or trigger only when it is known to read what is dropped: its analysis or
+the record kept with it shows so, or its text names the relation with its schema right after one of
+those keywords. One found only by its text (a qualified name elsewhere in it, or an unqualified one
+in a trigger an earlier release made) refuses the drop with `2BP01` under `CASCADE` too, and the
+message names it; replace it or drop it first. Objects of a session's temporary schema are left out:
+they go with the session.
 
 A policy an earlier release left reading a table or schema that no longer exists is found when the
 server opens the database, and is logged once at `WARN`. From then on each of its expressions reads
