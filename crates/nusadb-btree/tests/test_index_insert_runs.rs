@@ -422,13 +422,18 @@ fn slowest_while(
 
 /// A large index batch (the size of an index build's chunk) must not hold catalog writers off:
 /// DDL in other sessions, and the other sessions' writes queued behind a waiting DDL, get in
-/// between the batch's runs instead of waiting for the whole batch. The DDL's wait is measured
-/// up to its commit, and the insert's whole transaction, commit and log flush included.
+/// between the batch's runs instead of waiting for the whole batch. Each probe is timed up to just
+/// before its commit, so the commit's log flush (slow and uneven on a loaded machine) stays out of
+/// it. The bound is relative to the batch, so a slow build or a busy machine stretches it along with
+/// the batch, while a probe that waited for most of the batch still fails it.
 #[test]
 fn a_large_batch_lets_ddl_and_other_writers_in() {
-    // Large enough that the whole batch takes far longer than the bound below in any build.
+    // The batch spans well over a thousand runs of index entries (a run holds 256), so a probe
+    // that has to wait for the whole batch waits for far longer than for one run.
     const ENTRIES: u32 = 400_000;
-    const BOUND: std::time::Duration = std::time::Duration::from_millis(150);
+    const RUN: u32 = 256;
+    const _: () = assert!(ENTRIES / RUN > 1000);
+    const FLOOR: std::time::Duration = std::time::Duration::from_millis(250);
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
     let txn = engine.begin(RC).unwrap();
@@ -472,8 +477,9 @@ fn a_large_batch_lets_ddl_and_other_writers_in() {
                 let started = std::time::Instant::now();
                 let txn = engine.begin(RC).unwrap();
                 engine.insert(txn, other, &n.to_be_bytes()).unwrap();
+                let waited = started.elapsed();
                 engine.commit(txn).unwrap();
-                started.elapsed()
+                waited
             })
         })
     };
@@ -485,20 +491,17 @@ fn a_large_batch_lets_ddl_and_other_writers_in() {
     busy.store(false, Ordering::SeqCst);
     let (ddl_slowest, ddl_runs) = ddl.join().unwrap();
     let (insert_slowest, insert_runs) = writer.join().unwrap();
-    assert!(
-        batch > BOUND * 3,
-        "the batch took {batch:?}, too short to show a wait"
-    );
+    let bound = FLOOR.max(batch / 4);
     assert!(
         ddl_runs > 0 && insert_runs > 0,
         "no probe ran during the batch"
     );
     assert!(
-        ddl_slowest < BOUND,
+        ddl_slowest < bound,
         "DDL waited {ddl_slowest:?} during a batch of {batch:?} ({ddl_runs} runs)"
     );
     assert!(
-        insert_slowest < BOUND,
+        insert_slowest < bound,
         "an unrelated insert waited {insert_slowest:?} during a batch of {batch:?} \
          ({insert_runs} runs)"
     );

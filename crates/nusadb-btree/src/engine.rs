@@ -318,9 +318,13 @@ pub struct OpenOptions {
 }
 
 /// The schema domain (rank 2): everything DDL-shaped. The `RwLock` around it is the
-/// schema-stability latch — a DML call holds `read` for its whole span, so a table or index it
-/// resolved cannot be dropped from under it; DDL takes `write` and thereby drains every
-/// in-flight operation.
+/// schema-stability latch: a DML call holds `read` while it resolves a table or index and while it
+/// changes what it resolved, so the object cannot be dropped from under it, and DDL takes `write`
+/// and thereby drains those operations. Index insert runs are the exception: a run holds `read`
+/// only to resolve its index and take the index latch, then lets the catalog go, so DDL is not held
+/// off by a large batch. The index latch carries the guarantee instead: a drop (or the rollback that
+/// removes a new index) takes it before it queues the index's trees and logs the removal, so it
+/// waits for the run in flight, and the next run finds the index gone (see `index_insert_run`).
 #[derive(Debug, Default)]
 struct Catalog {
     /// Roots (and next row ids) a physical image declared for tables not yet created during
