@@ -63,6 +63,7 @@
 //! entries for dropped tables and indexes so replay never resurrects them empty). A tuple too
 //! large for a leaf goes to an overflow page chain. Purge scheduling is the caller's.
 
+mod checkpoint_policy;
 pub mod crypt;
 mod engine;
 pub mod format;
@@ -74,6 +75,11 @@ pub mod store;
 pub mod tree;
 pub mod wal;
 
+pub use checkpoint_policy::{
+    BUSY_TICKS_BEFORE_PAUSE, CheckpointPolicy, CheckpointScheduler, CheckpointTick,
+    CheckpointWorker, MAX_CHECKPOINT_PAUSE, MAX_PAUSE_BACKOFF_DOUBLINGS, checkpoint_tick,
+    should_pause, spawn_checkpoint_worker,
+};
 pub use engine::{
     BackupInfo, BtreeEngine, CheckpointOutcome, DEFAULT_MAX_PREPARED_TRANSACTIONS, MAX_GID_BYTES,
     MAX_USER_TUPLE, OpenOptions, PruneStats, PurgeStats, RecoveryTarget, ShipOutcome,

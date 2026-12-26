@@ -817,7 +817,10 @@ while a session's own
 waits inside a block longer than that. The pause is capped at 60 seconds. A prepared transaction (two-phase commit, see
 [transactions](transactions.md#two-phase-commit)) does not count as running here: it may wait
 on its coordinator indefinitely, so the checkpoint carries it into the new image instead of
-waiting for it, and the log is truncated as usual.
+waiting for it, and the log is truncated as usual. An application that embeds the engine instead of running the server
+gets the same worker from `nusadb_btree::spawn_checkpoint_worker` with a `CheckpointPolicy`
+(`CheckpointPolicy::from_flags` takes the three flag values), or calls
+`CheckpointScheduler::tick` from its own scheduler.
 Each checkpoint writes the pages changed since the last one and the image's
 page directory while the engine is paused, and now and then every page (see the page cache
 section above); on a large database, raise the threshold so the pause is paid less often. Watch the server log at `info` for

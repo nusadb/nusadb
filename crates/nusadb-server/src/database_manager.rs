@@ -879,271 +879,27 @@ pub(crate) struct DurabilityOptions {
     pub(crate) master_key: Option<Arc<MasterKey>>,
 }
 
-/// Policy for the background runtime checkpoint: fold the log into a checkpoint image once it
-/// has grown past `threshold_bytes`, checking every `interval`. It reuses the engine's own
-/// stop-the-world `checkpoint()`, which refuses while any transaction is active, so a tick that
-/// lands on a busy engine simply retries next time; the log is bounded whenever the workload
-/// leaves quiesced instants (single-writer and bursty loads do; continuously overlapping
-/// multi-connection saturation may not, and then only `CHECKPOINT` at a quiet moment helps).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CheckpointConfig {
-    /// Log length that arms a checkpoint attempt.
-    pub(crate) threshold_bytes: u64,
-    /// Wait between attempts.
-    pub(crate) interval: Duration,
-    /// After [`BUSY_TICKS_BEFORE_PAUSE`] consecutive busy refusals, hold new transactions for at
-    /// most this long so the running ones drain and the checkpoint can run; `None` never pauses.
-    pub(crate) max_pause: Option<Duration>,
-}
+/// The background checkpoint policy a database runs (see [`nusadb_btree::CheckpointPolicy`]):
+/// the engine's own, so an embedder running [`nusadb_btree::spawn_checkpoint_worker`] gets the
+/// policy the server's flags describe.
+pub(crate) type CheckpointConfig = nusadb_btree::CheckpointPolicy;
 
-impl CheckpointConfig {
-    /// Build the policy from the server flags; `0` for the threshold or the interval disables it
-    /// (no thread is spawned) and `0` for the pause keeps the worker opportunistic only, matching
-    /// the other background workers' `0 = off` convention.
-    pub(crate) const fn from_flags(
-        threshold_bytes: u64,
-        interval_secs: u64,
-        max_pause_secs: u64,
-    ) -> Option<Self> {
-        match (threshold_bytes, interval_secs) {
-            (0, _) | (_, 0) => None,
-            (threshold_bytes, secs) => Some(Self {
-                threshold_bytes,
-                interval: Duration::from_secs(secs),
-                // Capped: a pause is a stall every client feels, and one longer than a minute
-                // would never be what an operator meant.
-                max_pause: match max_pause_secs {
-                    0 => None,
-                    p => Some(Duration::from_secs(if p > MAX_PAUSE_SECS {
-                        MAX_PAUSE_SECS
-                    } else {
-                        p
-                    })),
-                },
-            }),
-        }
-    }
-}
+pub(crate) use nusadb_btree::{CheckpointTick, checkpoint_tick};
 
-/// The longest admission pause the flag accepts, in seconds.
-const MAX_PAUSE_SECS: u64 = 60;
+/// The longest admission pause a flag accepts, in seconds.
+const MAX_PAUSE_SECS: u64 = nusadb_btree::MAX_CHECKPOINT_PAUSE.as_secs();
 
-/// Consecutive busy ticks after which the worker stops hoping for a quiet instant and pauses
-/// admission for one. Three ticks at the default interval is fifteen seconds of a log past its
-/// threshold on an engine that never goes quiet, which is the workload the pause exists for.
-const BUSY_TICKS_BEFORE_PAUSE: u32 = 3;
-
-/// A pause defeated by a transaction that outlives it doubles the busy ticks required before the
-/// next one, up to this many doublings (192 ticks, sixteen minutes at the default interval), so a
-/// client idle inside `BEGIN` costs the other clients a stall a few times an hour, not every tick.
-const MAX_PAUSE_BACKOFF_DOUBLINGS: u32 = 6;
-
-/// Whether the next attempt should pause admission: only once `consecutive_busy` refusals have
-/// shown the engine will not go quiet on its own, backed off by the `defeated` pauses before it,
-/// and only when a pause budget is configured.
-const fn should_pause(
-    consecutive_busy: u32,
-    defeated: u32,
-    max_pause: Option<Duration>,
-) -> Option<Duration> {
-    let doublings = if defeated > MAX_PAUSE_BACKOFF_DOUBLINGS {
-        MAX_PAUSE_BACKOFF_DOUBLINGS
-    } else {
-        defeated
-    };
-    let required = BUSY_TICKS_BEFORE_PAUSE << doublings;
-    match max_pause {
-        Some(budget) if consecutive_busy >= required => Some(budget),
-        _ => None,
-    }
-}
-
-/// What one checkpoint tick observed and did. Separated from the thread loop so the policy is
-/// testable synchronously against a real engine.
-#[derive(Debug)]
-pub(crate) enum CheckpointTick {
-    /// The engine has no durable log (in-memory); nothing to bound, the scheduler can stop.
-    NoLog,
-    /// The log is still under the threshold; nothing done.
-    BelowThreshold {
-        /// Current log length.
-        len: u64,
-    },
-    /// A checkpoint ran: the log went from `before` to `after` bytes, after holding new
-    /// transactions for `paused` (zero when no pause was needed).
-    Done {
-        /// Log length before the checkpoint.
-        before: u64,
-        /// Log length after the truncation.
-        after: u64,
-        /// How long admission was held before the checkpoint began.
-        paused: Duration,
-    },
-    /// The engine did not go quiet: either a plain refusal (transactions active, no pause
-    /// attempted) or a pause whose budget ran out with transactions still running. Retried later.
-    Busy {
-        /// Log length at the refusal.
-        len: u64,
-        /// Transactions still active, when known.
-        active: Option<usize>,
-        /// The pause budget that was spent, when a pause was attempted.
-        paused: Option<Duration>,
-    },
-    /// The checkpoint attempt failed for another reason (disk full, permissions); logged, retried.
-    Failed {
-        /// The failure.
-        error: nusadb_core::Error,
-    },
-}
-
-/// One policy evaluation: read the log length and checkpoint if it is past `threshold_bytes`.
-/// It never invents a second durability path: the only write it can cause is the engine's own
-/// gated `checkpoint()`, whose refusal is the safe outcome.
-pub(crate) fn checkpoint_tick(
-    engine: &BtreeEngine,
-    threshold_bytes: u64,
-    pause: Option<Duration>,
-) -> CheckpointTick {
-    let before = match engine.wal_len() {
-        Ok(Some(len)) => len,
-        Ok(None) => return CheckpointTick::NoLog,
-        Err(error) => return CheckpointTick::Failed { error },
-    };
-    // Three reasons to checkpoint: the log has grown past the threshold, the pages changed
-    // since the last checkpoint fill half the page cache (they cannot leave it until an image
-    // holds them, and writes stop when they fill it), or a full rewrite asked for by
-    // `VACUUM FULL` is still due.
-    if before < threshold_bytes
-        && !engine.page_cache_needs_checkpoint()
-        && !engine.full_rewrite_pending()
-    {
-        return CheckpointTick::BelowThreshold { len: before };
-    }
-    pause.map_or_else(
-        || checkpoint_plain(engine, before),
-        |budget| checkpoint_paused(engine, before, budget),
-    )
-}
-
-/// The log length after a checkpoint, for the log line; a failed read reports zero rather than
-/// turning a completed checkpoint into an error.
-fn log_len_after(engine: &BtreeEngine) -> u64 {
-    engine.wal_len().ok().flatten().unwrap_or(0)
-}
-
-/// The opportunistic attempt: the engine's own checkpoint, refused while transactions are active.
-fn checkpoint_plain(engine: &BtreeEngine, before: u64) -> CheckpointTick {
-    match engine.checkpoint() {
-        Ok(()) => CheckpointTick::Done {
-            before,
-            after: log_len_after(engine),
-            paused: Duration::ZERO,
-        },
-        Err(error) if is_quiesce_refusal(&error) => CheckpointTick::Busy {
-            len: before,
-            active: None,
-            paused: None,
-        },
-        Err(error) => CheckpointTick::Failed { error },
-    }
-}
-
-/// The escalated attempt: hold new transactions for up to `budget` so the running ones drain.
-fn checkpoint_paused(engine: &BtreeEngine, before: u64, budget: Duration) -> CheckpointTick {
-    match engine.checkpoint_with_admission_pause(budget) {
-        Ok(nusadb_btree::CheckpointOutcome::Done { waited }) => CheckpointTick::Done {
-            before,
-            after: log_len_after(engine),
-            paused: waited,
-        },
-        Ok(nusadb_btree::CheckpointOutcome::StillBusy { active, waited }) => CheckpointTick::Busy {
-            len: before,
-            active: Some(active),
-            paused: Some(waited),
-        },
-        Err(error) => CheckpointTick::Failed { error },
-    }
-}
-
-/// The engine signals "not quiesced" as an I/O would-block error; every other error is a real
-/// failure worth an operator's attention.
-fn is_quiesce_refusal(error: &nusadb_core::Error) -> bool {
-    matches!(error, nusadb_core::Error::Io(io) if io.kind() == io::ErrorKind::WouldBlock)
-}
-
-/// Run the runtime checkpoint policy for one btree database: a detached thread holding only a
-/// weak reference (it exits when the engine drops), sleeping `interval` between ticks.
+/// Run the background checkpoint policy for one btree database on a thread of its own, which
+/// ends when the engine drops.
 fn spawn_checkpoint_scheduler(engine: &Arc<BtreeEngine>, db: &str, policy: CheckpointConfig) {
-    let weak = Arc::downgrade(engine);
-    let db = db.to_owned();
-    let thread_name = format!("checkpoint-{db}");
-    let spawned = std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let mut consecutive_busy: u32 = 0;
-            let mut defeated_pauses: u32 = 0;
-            loop {
-                std::thread::sleep(policy.interval);
-                let Some(engine) = weak.upgrade() else { break };
-                let pause = should_pause(consecutive_busy, defeated_pauses, policy.max_pause);
-                match checkpoint_tick(&engine, policy.threshold_bytes, pause) {
-                    CheckpointTick::NoLog => break,
-                    CheckpointTick::BelowThreshold { len } => {
-                        consecutive_busy = 0;
-                        tracing::trace!(db = %db, log_bytes = len, "checkpoint tick: below threshold");
-                    },
-                    CheckpointTick::Done {
-                        before,
-                        after,
-                        paused,
-                    } => {
-                        consecutive_busy = 0;
-                        defeated_pauses = 0;
-                        tracing::info!(
-                            db = %db,
-                            before_bytes = before,
-                            after_bytes = after,
-                            paused_ms = paused.as_millis(),
-                            "runtime checkpoint folded the log into a fresh image"
-                        );
-                    },
-                    CheckpointTick::Busy {
-                        len,
-                        active,
-                        paused: Some(waited),
-                    } => {
-                        // Start the count over and back off: the next pause waits for more busy
-                        // ticks, so one long transaction does not stall every client every tick.
-                        consecutive_busy = 0;
-                        defeated_pauses = defeated_pauses.saturating_add(1);
-                        tracing::warn!(
-                            db = %db,
-                            log_bytes = len,
-                            active_transactions = active.unwrap_or(0),
-                            paused_ms = waited.as_millis(),
-                            "checkpoint could not drain the engine within its pause budget: a \
-                             transaction is being held open (an idle client inside BEGIN?); the \
-                             log keeps growing until it ends"
-                        );
-                    },
-                    CheckpointTick::Busy { len, .. } => {
-                        consecutive_busy = consecutive_busy.saturating_add(1);
-                        tracing::debug!(
-                            db = %db,
-                            log_bytes = len,
-                            consecutive_busy,
-                            "checkpoint tick: engine busy, retrying next tick"
-                        );
-                    },
-                    CheckpointTick::Failed { error } => {
-                        tracing::warn!(db = %db, error = %error, "runtime checkpoint failed");
-                    },
-                }
-                drop(engine);
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "checkpoint scheduler did not start; issue CHECKPOINT manually");
+    match nusadb_btree::spawn_checkpoint_worker(engine, db, policy) {
+        Ok(worker) => worker.detach(),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "checkpoint scheduler did not start; issue CHECKPOINT manually"
+            );
+        },
     }
 }
 
@@ -5269,24 +5025,6 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn zero_on_either_flag_disables_the_policy() {
-        assert_eq!(CheckpointConfig::from_flags(0, 5, 2), None);
-        assert_eq!(CheckpointConfig::from_flags(1024, 0, 2), None);
-        assert_eq!(
-            CheckpointConfig::from_flags(1024, 5, 2),
-            Some(CheckpointConfig {
-                threshold_bytes: 1024,
-                interval: Duration::from_secs(5),
-                max_pause: Some(Duration::from_secs(2)),
-            })
-        );
-        assert_eq!(
-            CheckpointConfig::from_flags(1024, 5, 0).map(|c| c.max_pause),
-            Some(None)
-        );
-    }
-
-    #[test]
     fn tick_below_threshold_leaves_the_log_alone() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, _) = open_engine(&dir);
@@ -5467,35 +5205,6 @@ mod checkpoint_tests {
         );
         assert_eq!(engine.wal_len().unwrap().unwrap(), len_before);
         engine.commit(held).unwrap();
-    }
-
-    #[test]
-    fn the_pause_is_used_only_after_repeated_busy_ticks_and_only_when_configured() {
-        let budget = Some(Duration::from_secs(2));
-        assert_eq!(should_pause(0, 0, budget), None);
-        assert_eq!(should_pause(BUSY_TICKS_BEFORE_PAUSE - 1, 0, budget), None);
-        assert_eq!(should_pause(BUSY_TICKS_BEFORE_PAUSE, 0, budget), budget);
-        assert_eq!(should_pause(u32::MAX, 0, None), None);
-    }
-
-    #[test]
-    fn a_defeated_pause_backs_off_exponentially_up_to_a_cap() {
-        let budget = Some(Duration::from_secs(2));
-        // One defeat doubles the busy ticks required; six defeats cap the doubling.
-        assert_eq!(should_pause(BUSY_TICKS_BEFORE_PAUSE, 1, budget), None);
-        assert_eq!(should_pause(BUSY_TICKS_BEFORE_PAUSE * 2, 1, budget), budget);
-        assert_eq!(should_pause(BUSY_TICKS_BEFORE_PAUSE * 4, 2, budget), budget);
-        let capped = BUSY_TICKS_BEFORE_PAUSE << MAX_PAUSE_BACKOFF_DOUBLINGS;
-        assert_eq!(should_pause(capped - 1, 50, budget), None);
-        assert_eq!(should_pause(capped, 50, budget), budget);
-    }
-
-    #[test]
-    fn the_pause_flag_is_capped_at_a_minute() {
-        assert_eq!(
-            CheckpointConfig::from_flags(1024, 5, 3600).and_then(|c| c.max_pause),
-            Some(Duration::from_mins(1))
-        );
     }
 
     #[test]

@@ -109,14 +109,20 @@ it and is never rewritten; the image is replaced by an atomic rename.
 
 Checkpoints are incremental: only pages changed since the previous image go into a new segment, and
 the new image names older segments for the rest. When the segments an image names would hold more
-than twice the live pages plus 1024, or there would be more than 32 of them, the checkpoint writes
-every live page into one fresh segment instead, which keeps dead space on disk bounded.
+than twice the live pages plus 1024, or after `request_full_rewrite` (what `VACUUM FULL` calls), the
+checkpoint writes every live page into one fresh segment instead, which keeps dead space on disk
+bounded. When there would be more than 32 segments, the live pages of the segments holding the
+fewest go into the new segment until the image names 24 (`merge_smallest_segments`).
 
 A checkpoint needs a moment with no transaction active. The engine takes one at open when the log is
-past 8 MiB, and the server's background worker takes one when the log passes
-`--checkpoint-threshold-bytes`, pausing new transactions for at most `--checkpoint-max-pause`
-seconds when the load never goes quiet by itself. A prepared transaction does not block it; it is
-carried in the image.
+past 8 MiB. The background policy lives in `src/checkpoint_policy.rs`: `checkpoint_tick` checkpoints
+when the log passes its threshold, when changed pages fill half the page cache, or while a full
+rewrite is due, and `CheckpointScheduler` pauses new transactions for at most the pause budget after
+three busy ticks in a row, doubling the ticks it waits after each pause a transaction outlives.
+`spawn_checkpoint_worker` runs it on a thread; the server runs one per database under
+`--checkpoint-threshold-bytes`, `--checkpoint-interval` and `--checkpoint-max-pause`, and an
+application embedding the engine calls the same function. A prepared transaction does not block a
+checkpoint; it is carried in the image.
 
 `PagedStore` (`src/store.rs`) is the page cache over the image. A page is loaded from its segment on
 first use. A clean page (unchanged since the image) can be evicted by the clock rule; a dirty page
