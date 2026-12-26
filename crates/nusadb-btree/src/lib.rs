@@ -66,6 +66,7 @@
 pub mod crypt;
 mod engine;
 pub mod format;
+pub mod idhash;
 pub mod keytree;
 pub mod mvcc;
 pub mod node;

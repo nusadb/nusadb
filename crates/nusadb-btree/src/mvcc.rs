@@ -16,7 +16,7 @@
 //! Purge reclaims arena slots whose chain no view can reach; freed slots are `None` and
 //! their indices are recycled through the engine's free list.
 
-use std::collections::HashSet;
+use crate::idhash::IdSet;
 
 /// `xmax` value meaning "not deleted".
 pub const NO_XMAX: u64 = 0;
@@ -92,7 +92,7 @@ pub struct ReadView {
     /// The observing transaction: its own writes are always visible to it.
     pub own: u64,
     /// Transactions active (begun, not yet ended) when the view was taken — invisible.
-    pub active: HashSet<u64>,
+    pub active: IdSet<u64>,
     /// First transaction id NOT yet assigned when the view was taken — ids at or beyond this
     /// began later and are invisible.
     pub horizon: u64,

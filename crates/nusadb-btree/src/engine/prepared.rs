@@ -102,6 +102,7 @@ use super::{
     UndoOp, append_commit_marker, corrupt_row, index_not_found, poisoned, table_not_found, tid_of,
     tuple_not_found, unix_time_ms, unknown_txn,
 };
+use crate::idhash::IdSet;
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
 use crate::wal::{LoggedOp, PreparedLock};
 
@@ -465,7 +466,7 @@ impl BtreeEngine {
             if let Some(state) = t.txns.get_mut(&txn.0) {
                 state.prepared = Some(Box::new(meta));
                 // Its own antidependency check is behind it.
-                state.reads = HashSet::new();
+                state.reads = IdSet::default();
                 state.predicate_reads = HashSet::new();
             }
         }
@@ -1059,10 +1060,10 @@ impl BtreeEngine {
                         // Replaced below, once every one of them is active.
                         pinned: ReadView {
                             own: r.txn,
-                            active: HashSet::new(),
+                            active: IdSet::default(),
                             horizon: 0,
                         },
-                        reads: HashSet::new(),
+                        reads: IdSet::default(),
                         predicate_reads: HashSet::new(),
                         locks: Vec::new(),
                         write_versions_at_begin: HashMap::new(),

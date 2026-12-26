@@ -9,7 +9,7 @@
 //! page granularity (the property the engine's latch-free B-link readers lean on). Only
 //! allocate/deallocate take the directory exclusively, and both are rare and O(1).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +20,7 @@ use nusadb_core::{PAGE_SIZE, PageId, PageStore, Result};
 use nusadb_wal::Sealer;
 
 use crate::crypt::{DataKey, SEALED_PAGE_SIZE, spill_aad};
+use crate::idhash::{IdBuildHasher, IdMap, IdSet};
 
 /// One page slot: its own latch, shared out of the directory by `Arc` so a page operation never
 /// holds the directory lock across the 8 KiB copy.
@@ -474,7 +475,7 @@ fn write_all_at(file: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
 struct Spill {
     file: Option<File>,
     /// Page id to its slot and the generation of the copy written there.
-    slots: HashMap<u64, (u64, u64)>,
+    slots: IdMap<u64, (u64, u64)>,
     free_slots: Vec<u64>,
     next_slot: u64,
     /// Stamped on every copy written, so a reader can tell whether the copy it loaded is still
@@ -710,12 +711,12 @@ struct Frame {
 /// is never taken while the directory is write-locked.
 #[derive(Debug, Default)]
 pub struct PagedStore {
-    frames: RwLock<HashMap<u64, Arc<Frame>>>,
+    frames: RwLock<IdMap<u64, Arc<Frame>>>,
     /// Resident page ids in clock order; an id may be stale (evicted or freed) and is skipped.
     clock: Mutex<VecDeque<u64>>,
     /// Freed ids: the recycle list, and the same ids as a set so a read of a freed page is an
     /// error rather than a stale image page.
-    free: Mutex<(Vec<u64>, HashSet<u64>)>,
+    free: Mutex<(Vec<u64>, IdSet<u64>)>,
     /// The first id never handed out.
     next_id: AtomicU64,
     /// Frames the cache may hold before evicting; `0` is unbounded.
@@ -1156,7 +1157,8 @@ impl PagedStore {
             if clock.len() > 64 {
                 let frames = self.frames.read().map_err(|_| poisoned())?;
                 if clock.len() > frames.len().saturating_mul(2) {
-                    let mut seen = HashSet::with_capacity(frames.len());
+                    let mut seen =
+                        IdSet::with_capacity_and_hasher(frames.len(), IdBuildHasher::default());
                     clock.retain(|id| frames.contains_key(id) && seen.insert(*id));
                 }
             }

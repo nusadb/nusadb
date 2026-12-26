@@ -53,6 +53,7 @@ use nusadb_core::{
 use nusadb_wal::{WalRecord, WalWriter};
 
 use crate::crypt::{DataKey, KeyCheck, MasterKey, err_at, io_at, io_from_to};
+use crate::idhash::{IdMap, IdSet};
 use crate::keytree::{self, KeyTree};
 use crate::mvcc::{self, ReadView, RowMeta, UndoVersion};
 use crate::store::{PageFile, PagedStore};
@@ -415,9 +416,9 @@ impl Catalog {
 /// lookups, a push) — never a tree walk.
 #[derive(Debug)]
 struct TxnDomain {
-    txns: HashMap<u64, TxnState>,
+    txns: IdMap<u64, TxnState>,
     /// Transactions begun and not yet ended — the raw material of every read view.
-    active: HashSet<u64>,
+    active: IdSet<u64>,
     /// While non-zero, `begin` waits: that many checkpoints are draining the active set so they
     /// can run on a quiesced engine under sustained load. Each one counts itself out, and wakes
     /// every waiter, on every exit, including failure.
@@ -503,8 +504,8 @@ impl TxnDomain {
 impl Default for TxnDomain {
     fn default() -> Self {
         Self {
-            txns: HashMap::new(),
-            active: HashSet::new(),
+            txns: IdMap::default(),
+            active: IdSet::default(),
             admission_paused: 0,
             // Transaction id 0 is reserved: `mvcc::NO_XMAX` (= 0) marks a live version, so a
             // real transaction may never stamp an xmax of 0.
@@ -609,7 +610,7 @@ enum LockId {
 /// coexist; an exclusive holder is alone.
 #[derive(Debug, Default)]
 struct LockHolders {
-    holders: HashMap<u64, bool>,
+    holders: IdMap<u64, bool>,
 }
 
 #[derive(Debug)]
@@ -810,7 +811,7 @@ struct DroppedPages {
 #[derive(Debug)]
 struct PurgeSnapshot {
     pinned: Vec<ReadView>,
-    active: HashSet<u64>,
+    active: IdSet<u64>,
     /// The next transaction id at the snapshot: any stamp at or past it began afterwards.
     horizon: u64,
 }
@@ -1023,7 +1024,7 @@ struct IndexData {
     alive_root: nusadb_core::PageId,
     big: BTreeMap<Vec<u8>, BTreeMap<u64, Vec<EntryMeta>>>,
     /// Rows whose alive key is too long for the row-to-key map's pages.
-    alive_big: HashMap<u64, Vec<u8>>,
+    alive_big: IdMap<u64, Vec<u8>>,
     /// Every `(key, row)` holding a dead-stamped range: what purge visits for settled stamps,
     /// instead of walking the index.
     dead: HashMap<Vec<u8>, HashSet<u64>>,
@@ -1111,7 +1112,7 @@ impl IndexData {
             root,
             alive_root,
             big: BTreeMap::new(),
-            alive_big: HashMap::new(),
+            alive_big: IdMap::default(),
             dead: HashMap::new(),
             bytes: 0,
         }
@@ -1658,7 +1659,7 @@ struct TxnState {
     /// yet exist are the further, predicate-level SSI refinement; snapshot isolation already hides such
     /// rows from a frozen `SERIALIZABLE` reader.) Empty for every other level: `REPEATABLE READ`
     /// is snapshot isolation, which permits write-skew by design.
-    reads: HashSet<(u64, u64)>,
+    reads: IdSet<(u64, u64)>,
     /// The tables this transaction read through a **full scan** — a predicate read of the whole
     /// relation — tracked **only under `SERIALIZABLE`**. At commit, if a concurrent transaction that
     /// committed after this one's snapshot inserted a row into any of these tables, that is a
@@ -8581,7 +8582,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 savepoints: Vec::new(),
                 level,
                 pinned,
-                reads: HashSet::new(),
+                reads: IdSet::default(),
                 predicate_reads: HashSet::new(),
                 locks: Vec::new(),
                 // The FINISHED-instant versions at begin (SSI narrowing) — empty for
