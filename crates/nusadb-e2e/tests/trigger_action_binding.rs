@@ -291,3 +291,30 @@ async fn a_trigger_action_never_binds_a_temporary_table() {
     assert_eq!(one(&mut root, "SELECT count(*) FROM public.tt").await, "1");
     assert_eq!(one(&mut alice, "SELECT count(*) FROM tt").await, "0");
 }
+
+/// A trigger an earlier release made reads `"$user"` as its table owner's schema only when that
+/// owner, or a superuser, owns it: a schema of the owner's name that a role with `CREATEDB` makes
+/// is passed over, so the writer's rows never land in that role's table.
+#[tokio::test]
+async fn a_trigger_passes_over_a_schema_of_the_owners_name_another_role_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    ok(&mut root, "ALTER ROLE alice CREATEDB").await;
+    let mut alice = open(&engine, "alice").await;
+    for sql in [
+        "CREATE SCHEMA \"nusadb-root\"",
+        "CREATE TABLE \"nusadb-root\".audit (v INT)",
+        "INSERT INTO sales VALUES (7)",
+    ] {
+        ok(&mut alice, sql).await;
+    }
+    assert_eq!(
+        one(&mut root, "SELECT count(*) FROM \"nusadb-root\".audit").await,
+        "0"
+    );
+    assert_eq!(
+        one(&mut root, "SELECT count(*) FROM public.audit WHERE v = 7").await,
+        "1"
+    );
+}

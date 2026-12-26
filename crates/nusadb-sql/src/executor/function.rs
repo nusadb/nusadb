@@ -695,7 +695,15 @@ pub(super) fn run_create_function(
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_param_types(&plan.param_types)),
         ast::Value::Text(encode_attributes(plan.attributes)),
-        ast::Value::Text(kept_names(engine, &plan.names)?.encode()),
+        ast::Value::Text(
+            kept_names(
+                engine,
+                txn,
+                &plan.names,
+                &super::session_ctx::current_user(),
+            )?
+            .encode(),
+        ),
     ];
     engine.insert(txn, cat, &row::encode(&row, &FUNCTION_CATALOG_SCHEMA)?)?;
     if !replacing {
@@ -707,29 +715,54 @@ pub(super) fn run_create_function(
 /// What a routine made now keeps for its body's names: `names`, with only the schemas of its path
 /// that exist, so a schema made later under a name the path held never comes between the body
 /// and what it reads, and without any binding to a temporary schema, whose name another session
-/// gets later (see [`crate::analyzer::NameBindings::without_temporary`]).
+/// gets later (see [`crate::analyzer::NameBindings::without_temporary`]). `role` is the role whose
+/// `"$user"` the path was read for: a schema of its name that another role owns
+/// ([`own_schema_trusted`]) is left out of the path, and so is any binding to it.
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn kept_names(
     engine: &dyn StorageEngine,
+    txn: TxnId,
     names: &crate::analyzer::RoutineNames,
+    role: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
+    let foreign =
+        names.path.iter().any(|schema| schema == role) && !own_schema_trusted(engine, txn, role)?;
     let mut path = Vec::with_capacity(names.path.len());
     for schema in &names.path {
-        if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema_exists(engine, schema)? {
+        let left_out = schema.starts_with(crate::TEMP_SCHEMA_PREFIX) || (foreign && schema == role);
+        if !left_out && schema_exists(engine, schema)? {
             path.push(schema.clone());
         }
     }
-    Ok(crate::analyzer::RoutineNames {
-        bindings: names.bindings.without_temporary(),
-        path,
-    })
+    let mut bindings = names.bindings.without_temporary();
+    if foreign {
+        bindings = bindings.without_schema(role);
+    }
+    Ok(crate::analyzer::RoutineNames { bindings, path })
+}
+
+/// Whether the schema named after `role` is one a routine of `role` may resolve its names
+/// through by `"$user"`: one `role` owns, or a superuser does. A role with `CREATEDB` may make a
+/// schema of any free name, so a schema called after another role is not that role's by its name.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn own_schema_trusted(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    role: &str,
+) -> Result<bool, Error> {
+    let holder = crate::rbac::object_owner(engine, txn, ast::ObjectKind::Schema, role)?;
+    Ok(holder == role
+        || holder == crate::BOOTSTRAP_SUPERUSER
+        || crate::rbac::lookup_role(engine, txn, &holder)?.is_some_and(|r| r.superuser))
 }
 
 /// What the body of the routine `name` of `schema` (of `kind`) resolves its names through when it
 /// keeps no record of its own (an earlier release made it): the default path, `"$user", public`,
-/// with the routine's owner as `$user`.
+/// with the routine's owner as `$user` (see [`default_names_for`]).
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -741,9 +774,29 @@ pub(super) fn default_routine_names(
     name: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let owner = crate::rbac::object_owner(engine, txn, kind, &routine_key(schema, name))?;
+    default_names_for(engine, txn, &owner)
+}
+
+/// The record a routine body or a trigger's action that keeps none resolves its names through:
+/// the default path, `"$user", public`, read for `owner`. `"$user"` names the schema called after
+/// `owner` only when `owner` or a superuser owns it: a schema of that name another role made (one
+/// with `CREATEDB` can make a schema of any free name, `nusadb-root` included) is passed over, so
+/// it never comes between the body and the default schema.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn default_names_for(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    owner: &str,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let own = match role_schema(engine, owner) {
+        Some(schema) if own_schema_trusted(engine, txn, owner)? => Some(schema),
+        _ => None,
+    };
     Ok(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
-        path: routine_search_path(search_path_for(engine, None, &owner)),
+        path: routine_search_path(crate::search_path_schemas_for(None, || own.clone())),
     })
 }
 
@@ -795,7 +848,18 @@ pub(super) fn rebind_function(
     } else {
         crate::analyzer::NameBindings::default()
     };
-    let names = kept_names(engine, &crate::analyzer::RoutineNames { bindings, path })?;
+    let owner = crate::rbac::object_owner(
+        engine,
+        txn,
+        ast::ObjectKind::Function,
+        &routine_key(schema, name),
+    )?;
+    let names = kept_names(
+        engine,
+        txn,
+        &crate::analyzer::RoutineNames { bindings, path },
+        &owner,
+    )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
     engine.insert(

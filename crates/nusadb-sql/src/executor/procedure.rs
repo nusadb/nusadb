@@ -136,7 +136,15 @@ pub(super) fn run_create_procedure(
         ast::Value::Text(plan.body.clone()),
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_params(&plan.params)),
-        ast::Value::Text(super::function::kept_names(engine, &plan.names)?.encode()),
+        ast::Value::Text(
+            super::function::kept_names(
+                engine,
+                txn,
+                &plan.names,
+                &super::session_ctx::current_user(),
+            )?
+            .encode(),
+        ),
     ];
     engine.insert(txn, cat, &row::encode(&row, &PROCEDURE_CATALOG_SCHEMA)?)?;
     if !replacing {
@@ -736,7 +744,13 @@ pub(super) fn rebind_procedure(
     let Ok(mut values) = row::decode(&bytes, &PROCEDURE_CATALOG_SCHEMA_V7) else {
         return Ok(());
     };
-    let names = super::function::kept_names(engine, &proc.names(engine, txn)?)?;
+    let owner = crate::rbac::object_owner(
+        engine,
+        txn,
+        ast::ObjectKind::Procedure,
+        &super::function::routine_key(schema, name),
+    )?;
+    let names = super::function::kept_names(engine, txn, &proc.names(engine, txn)?, &owner)?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
     engine.insert(

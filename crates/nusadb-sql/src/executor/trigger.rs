@@ -277,7 +277,7 @@ fn action_names(
             names.bindings = bindings;
         }
     }
-    super::function::kept_names(engine, &names)
+    super::function::kept_names(engine, txn, &names, &super::session_ctx::current_user())
 }
 
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
@@ -293,12 +293,7 @@ fn default_action_names(
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let key = format!("{}.{}", on.0, on.1);
     let owner = crate::rbac::object_owner(engine, txn, ast::ObjectKind::Table, &key)?;
-    Ok(crate::analyzer::RoutineNames {
-        bindings: crate::analyzer::NameBindings::default(),
-        path: super::function::routine_search_path(super::function::search_path_for(
-            engine, None, &owner,
-        )),
-    })
+    super::function::default_names_for(engine, txn, &owner)
 }
 
 /// Refuse a `WHEN` that names a row its trigger never has (`42P17`): a statement-level trigger has

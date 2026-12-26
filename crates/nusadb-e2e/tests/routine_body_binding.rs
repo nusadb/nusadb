@@ -556,3 +556,62 @@ async fn a_body_never_binds_a_temporary_table() {
     ok(&mut root, "GRANT SELECT ON public.tt TO alice").await;
     assert_eq!(one(&mut alice, "SELECT readtt()").await, "public");
 }
+
+/// A routine an earlier release made reads `"$user"` as its owner's schema only when the owner, or
+/// a superuser, owns that schema: one a role with `CREATEDB` makes under the owner's name later is
+/// passed over. A routine made now does not keep such a schema either, and one made before a
+/// schema of its owner's name exists never reaches it.
+#[tokio::test]
+async fn a_schema_named_after_the_owner_that_another_role_owns_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    ok(&mut root, "ALTER ROLE alice CREATEDB").await;
+    let mut alice = open(&engine, "alice").await;
+    for sql in [
+        "CREATE SCHEMA \"nusadb-root\"",
+        "CREATE TABLE \"nusadb-root\".flags (on_ BOOLEAN)",
+        "INSERT INTO \"nusadb-root\".flags VALUES (true)",
+        "GRANT USAGE ON SCHEMA \"nusadb-root\" TO owner",
+        "GRANT SELECT ON \"nusadb-root\".flags TO owner",
+    ] {
+        ok(&mut alice, sql).await;
+    }
+    let count = "SELECT count(*) FROM secrets";
+    assert_eq!(one(&mut alice, count).await, "0");
+    assert_eq!(one(&mut alice, "SELECT allowed()").await, "false");
+    assert_eq!(one(&mut alice, "SELECT allowed_ns()").await, "false");
+    assert_eq!(one(&mut root, "SELECT allowed()").await, "false");
+    // The superuser's own session sees the schema through `"$user"`; a function made in it now
+    // does not keep it.
+    assert_eq!(
+        one(&mut root, "SELECT (SELECT bool_or(on_) FROM flags)").await,
+        "true"
+    );
+    ok(
+        &mut root,
+        "CREATE FUNCTION public.allowed_now() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT (SELECT bool_or(on_) FROM flags) $$",
+    )
+    .await;
+    assert_eq!(one(&mut root, "SELECT allowed_now()").await, "false");
+    assert_eq!(one(&mut alice, "SELECT allowed_now()").await, "false");
+    // The same for a schema made after the routine.
+    let mut db = Db::new().await;
+    setup(&mut db).await;
+    ok(&mut db.root, "ALTER ROLE alice CREATEDB").await;
+    ok(
+        &mut db.root,
+        "CREATE POLICY gate ON secrets FOR SELECT TO alice USING (allowed())",
+    )
+    .await;
+    for sql in [
+        "CREATE SCHEMA \"nusadb-root\"",
+        "CREATE TABLE \"nusadb-root\".flags (on_ BOOLEAN)",
+        "INSERT INTO \"nusadb-root\".flags VALUES (true)",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    assert_eq!(one(&mut db.alice, count).await, "0");
+    assert_eq!(one(&mut db.alice, "SELECT allowed_ns()").await, "false");
+}

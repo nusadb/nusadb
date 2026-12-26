@@ -138,6 +138,24 @@ impl NameBindings {
         }
     }
 
+    /// The bindings without those to `schema`.
+    #[must_use]
+    pub fn without_schema(&self, schema: &str) -> Self {
+        let keep = |entries: &[(String, String)]| -> Vec<(String, String)> {
+            entries
+                .iter()
+                .filter(|(_, s)| s != schema)
+                .cloned()
+                .collect()
+        };
+        Self {
+            relations: keep(&self.relations),
+            sequences: keep(&self.sequences),
+            functions: keep(&self.functions),
+            types: keep(&self.types),
+        }
+    }
+
     /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
     /// name is the one a definition reads).
     pub(crate) fn bind_relation(&mut self, name: &str, schema: &str) {
