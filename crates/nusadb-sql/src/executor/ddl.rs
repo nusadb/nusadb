@@ -5837,35 +5837,128 @@ pub(super) fn run_analyze(
             columns: 0,
         });
     }
-    // The rows, and the bytes they take as stored, which give the table's size in pages.
-    let types = column_types(&plan.table);
-    let mut rows = Vec::new();
-    let mut bytes: u64 = 0;
-    let mut scan = engine.scan(txn, plan.table.id)?;
-    while let Some((tid, tuple)) = scan.try_next()? {
-        crate::cancel::check()?;
-        bytes = bytes.saturating_add(u64::try_from(tuple.len()).unwrap_or(u64::MAX));
-        rows.push((tid, row::decode(&tuple, &types)?));
-    }
-    drop(scan);
-    let mut columns = Vec::with_capacity(plan.columns.len());
-    for &index in &plan.columns {
-        let column = column_at(&plan.table, index)?;
-        let values: Vec<ast::Value> = rows
-            .iter()
-            .map(|(_, row)| row.get(index).cloned().unwrap_or(ast::Value::Null))
-            .collect();
-        columns.push(stats::column_stats(&column.name, &values, column.ty)?);
-    }
-    let page = u64::try_from(nusadb_core::PAGE_SIZE).unwrap_or(u64::MAX);
-    let table_stats = TableStats {
-        row_count: engine.row_count(plan.table.id)?,
-        page_count: bytes.div_ceil(page),
-        columns,
-    };
+    let read = analyze_read(&plan.table, engine, txn, false)?.ok_or(Error::Cancelled)?;
+    let table_stats = analyze_stats(&plan.table, &plan.columns, read, engine)?;
     engine.analyze_table(txn, plan.table.id, &table_stats)?;
     Ok(ExecutionResult::Analyzed {
         table: plan.table.name,
         columns: plan.columns.len(),
     })
+}
+
+/// The rows `ANALYZE` read, decoded.
+struct AnalyzedRows {
+    rows: Vec<Vec<ast::Value>>,
+    /// The bytes the rows take as stored, which give the table's size in pages.
+    bytes: u64,
+}
+
+/// The decoded rows of `table` as `txn` sees them, and the bytes they take as stored. With `gives_way` the read stops and returns `None` as soon as the
+/// engine holds new transactions back for a checkpoint
+/// ([`StorageEngine::admission_paused`]), so the checkpoint need not wait for it.
+fn analyze_read(
+    table: &TableSchema,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    gives_way: bool,
+) -> Result<Option<AnalyzedRows>, Error> {
+    let types = column_types(table);
+    let mut rows = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut scan = engine.scan(txn, table.id)?;
+    while let Some((_, tuple)) = scan.try_next()? {
+        crate::cancel::check()?;
+        if gives_way && engine.admission_paused() {
+            return Ok(None);
+        }
+        bytes = bytes.saturating_add(u64::try_from(tuple.len()).unwrap_or(u64::MAX));
+        rows.push(row::decode(&tuple, &types)?);
+    }
+    Ok(Some(AnalyzedRows { rows, bytes }))
+}
+
+/// The statistics of `columns` of `table` computed from `rows` (read by [`analyze_read`]), with
+/// the engine's row count. Reads no rows and needs no transaction.
+fn analyze_stats(
+    table: &TableSchema,
+    columns: &[usize],
+    read: AnalyzedRows,
+    engine: &dyn StorageEngine,
+) -> Result<TableStats, Error> {
+    let AnalyzedRows { rows, bytes } = read;
+    let mut column_stats = Vec::with_capacity(columns.len());
+    for &index in columns {
+        let column = column_at(table, index)?;
+        let values: Vec<ast::Value> = rows
+            .iter()
+            .map(|row| row.get(index).cloned().unwrap_or(ast::Value::Null))
+            .collect();
+        column_stats.push(stats::column_stats(&column.name, &values, column.ty)?);
+    }
+    let page = u64::try_from(nusadb_core::PAGE_SIZE).unwrap_or(u64::MAX);
+    Ok(TableStats {
+        row_count: engine.row_count(table.id)?,
+        page_count: bytes.div_ceil(page),
+        columns: column_stats,
+    })
+}
+
+/// What a background `ANALYZE` ([`sweep_analyze`]) did.
+pub(super) enum SweepAnalyze {
+    /// The statistics are stored.
+    Analyzed,
+    /// It stopped reading to let a checkpoint run; nothing is stored.
+    GaveWay,
+    /// The table was dropped or altered while its statistics were computed; nothing is stored.
+    Changed,
+}
+
+/// `ANALYZE` for the background statistics sweep, in two short transactions instead of one long
+/// one: the first reads the rows (and, with `gives_way`, stops as soon as a checkpoint waits for
+/// it), the statistics are computed with no transaction open, and the second stores them only if
+/// the table still has the schema the rows were read with. A checkpoint waits for every running
+/// transaction, and computing the statistics of a large table takes seconds, longer than a
+/// checkpoint holds new transactions back for; outside a transaction it holds nothing up.
+/// Statistics are a planning hint: rows written between the two transactions only make them a
+/// little stale, as any later write does.
+pub(super) fn sweep_analyze(
+    plan: &AnalyzePlan,
+    engine: &dyn StorageEngine,
+    gives_way: bool,
+) -> Result<SweepAnalyze, Error> {
+    // Another session's temporary table is its own: its rows are not read.
+    if super::temp_schemas::is_other_sessions_pinned(engine, &plan.table.schema) {
+        return Ok(SweepAnalyze::Analyzed);
+    }
+    let txn = engine.begin(IsolationLevel::default())?;
+    let read = analyze_read(&plan.table, engine, txn, gives_way)
+        .and_then(|read| super::deferred::commit(engine, txn).map(|()| read));
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            return Err(e);
+        },
+    };
+    let Some(read) = read else {
+        return Ok(SweepAnalyze::GaveWay);
+    };
+    let table_stats = analyze_stats(&plan.table, &plan.columns, read, engine)?;
+    let txn = engine.begin(IsolationLevel::default())?;
+    let stored = (|| {
+        if engine
+            .lookup_table_by_id_as_of(txn, plan.table.id)?
+            .as_ref()
+            != Some(&plan.table)
+        {
+            return Ok(SweepAnalyze::Changed);
+        }
+        engine.analyze_table(txn, plan.table.id, &table_stats)?;
+        Ok(SweepAnalyze::Analyzed)
+    })()
+    .and_then(|outcome| super::deferred::commit(engine, txn).map(|()| outcome));
+    if stored.is_err() {
+        let _ = super::deferred::rollback(engine, txn);
+    }
+    stored
 }

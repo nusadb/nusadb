@@ -44,6 +44,23 @@ struct MockState {
     isolation: Option<IsolationLevel>,
     /// How many scans each table has had, so a test can count the catalog reads of a statement.
     scans: HashMap<TableId, u32>,
+    /// What the statistics sweep sees.
+    sweep: SweepKnobs,
+}
+
+/// What [`MockEngine`] tells the statistics sweep; the defaults list and churn nothing.
+#[derive(Default)]
+struct SweepKnobs {
+    /// When set, every table reports this much churn and is listed, so the sweep finds it stale.
+    churn: u64,
+    /// What `admission_paused` reports: the engine holding new transactions back.
+    paused: bool,
+    /// When set, `begin` starts holding new transactions back, as a checkpoint that comes
+    /// while the transaction runs.
+    pause_on_begin: bool,
+    /// When set, `lookup_table_by_id_as_of` finds no table, as after a drop that committed
+    /// between two transactions.
+    tables_gone_by_id: bool,
 }
 
 struct MockTable {
@@ -70,6 +87,7 @@ impl MockEngine {
                 lock_outcomes: HashMap::new(),
                 isolation: None,
                 scans: HashMap::new(),
+                sweep: SweepKnobs::default(),
             }),
         }
     }
@@ -102,7 +120,42 @@ impl StorageEngine for MockEngine {
         let mut s = self.state.lock().unwrap();
         let id = TxnId(s.next_txn_id);
         s.next_txn_id += 1;
+        if s.sweep.pause_on_begin {
+            s.sweep.paused = true;
+        }
         Ok(id)
+    }
+    fn admission_paused(&self) -> bool {
+        self.state.lock().unwrap().sweep.paused
+    }
+    fn list_tables(&self) -> CoreResult<Vec<String>> {
+        let s = self.state.lock().unwrap();
+        if s.sweep.churn == 0 {
+            return Ok(Vec::new());
+        }
+        // The user's tables only: the catalog tables the mock keeps stay out of the sweep.
+        let mut names: Vec<String> = s
+            .tables_by_name
+            .keys()
+            .filter(|name| !name.starts_with("nusadb_"))
+            .cloned()
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+    fn churn_since_analyze(&self, _table: TableId) -> CoreResult<u64> {
+        Ok(self.state.lock().unwrap().sweep.churn)
+    }
+    fn lookup_table_by_id_as_of(
+        &self,
+        _txn: TxnId,
+        table: TableId,
+    ) -> CoreResult<Option<TableSchema>> {
+        let s = self.state.lock().unwrap();
+        if s.sweep.tables_gone_by_id {
+            return Ok(None);
+        }
+        Ok(s.tables_by_id.get(&table).map(|t| t.schema.clone()))
     }
     fn lock_row_current(
         &self,
@@ -6925,4 +6978,82 @@ fn a_now_bound_index_read_stops_at_the_limit() {
     assert_eq!(rows, vec![vec![Value::Int(1999)]]);
     let read = INDEX_ROWS_READ.with(std::cell::Cell::get);
     assert!((1999..=2001).contains(&read), "{read} index rows read");
+}
+
+// --- Statistics sweep and checkpoints --------------------
+
+/// Whether `users` has statistics.
+fn users_analyzed(engine: &MockEngine) -> bool {
+    let id = StorageEngine::lookup_table(engine, "users")
+        .unwrap()
+        .unwrap()
+        .id;
+    StorageEngine::table_stats(engine, id).unwrap().is_some()
+}
+
+#[test]
+fn the_statistics_sweep_starts_nothing_while_a_checkpoint_waits() {
+    let engine = seeded_users();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.sweep.churn = 1_000;
+        s.sweep.paused = true;
+    }
+    let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+    assert!(analysed.is_empty());
+    assert_eq!(
+        engine.scans_of("users"),
+        0,
+        "no table read while the engine holds back"
+    );
+    assert!(!users_analyzed(&engine));
+    // Once the checkpoint is done the next sweep analyzes the table.
+    engine.state.lock().unwrap().sweep.paused = false;
+    let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+    assert_eq!(analysed, vec!["users".to_owned()]);
+    assert!(users_analyzed(&engine));
+}
+
+#[test]
+fn the_statistics_sweep_gives_way_to_a_checkpoint_a_few_times_then_finishes() {
+    let engine = seeded_users();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.sweep.churn = 1_000;
+        s.sweep.pause_on_begin = true;
+    }
+    for sweep in 1..=super::MAX_TIMES_GIVEN_WAY {
+        // A checkpoint comes while the table is read: the read stops and the sweep ends.
+        engine.state.lock().unwrap().sweep.paused = false;
+        let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+        assert!(analysed.is_empty(), "sweep {sweep} gave way");
+        assert!(!users_analyzed(&engine));
+        assert_eq!(engine.scans_of("users"), sweep);
+    }
+    // The next sweep reads the table to its end even with a checkpoint waiting, so a table too
+    // large to read between two checkpoints still gets statistics.
+    engine.state.lock().unwrap().sweep.paused = false;
+    let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+    assert_eq!(analysed, vec!["users".to_owned()]);
+    assert!(users_analyzed(&engine));
+    // A user's ANALYZE never gives way.
+    engine.state.lock().unwrap().sweep.churn = 0;
+    run("ANALYZE users", &engine).unwrap();
+}
+
+#[test]
+fn the_statistics_sweep_stores_nothing_for_a_table_gone_while_it_computed() {
+    let engine = seeded_users();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.sweep.churn = 1_000;
+        s.sweep.tables_gone_by_id = true;
+    }
+    let analysed = super::auto_analyze_stale_tables(&engine, 0.1, 50).unwrap();
+    assert!(analysed.is_empty());
+    assert_eq!(engine.scans_of("users"), 1, "the rows were read");
+    assert!(
+        !users_analyzed(&engine),
+        "but nothing was stored for a table no longer there"
+    );
 }

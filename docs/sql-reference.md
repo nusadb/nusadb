@@ -3745,7 +3745,9 @@ Run `REINDEX DATABASE` in each database until it succeeds; the query then lists 
 it stays enforced, and dropping it and adding it again gives it a new index.
 
 A background worker re-analyzes tables whose statistics have gone stale, so `ANALYZE` by hand
-matters mainly right after a large load. Version reclamation also runs in the background;
+matters mainly right after a large load. The worker gives way to checkpoints (see
+[deployment](deployment.md#checkpoints-backup-and-restore)), so under a heavy write load a
+table's statistics can arrive a sweep or two late. Version reclamation also runs in the background;
 `VACUUM` triggers it now. `VACUUM FULL` by a superuser also asks the next checkpoint to write the
 database's live pages afresh, so the disk space of dropped and deleted data returns at the second
 checkpoint after it (see [deployment](deployment.md#table-data-a-page-cache-over-the-checkpoint-image)); another role's `VACUUM FULL` is a
@@ -3758,7 +3760,7 @@ exist: each name, quoted, schema-qualified or bare as in `ANALYZE`, resolves thr
 value (`VACUUM (ANALYZE true, FULL off)`); any other option, such as `VERBOSE` or `FREEZE`, is
 refused with `0A000` naming it. `CHECKPOINT` is for a superuser (any other role is refused with
 `42501`), and it refuses while any transaction is in flight, including one on the connection that
-issues it; see [deployment](deployment.md#checkpoints-backup-and-restore).
+issues it and the short reads of the background statistics worker; see [deployment](deployment.md#checkpoints-backup-and-restore).
 
 ---
 

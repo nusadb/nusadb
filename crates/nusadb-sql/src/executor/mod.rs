@@ -562,6 +562,18 @@ pub fn execute(plan: PhysicalPlan, engine: &dyn StorageEngine) -> Result<Executi
     }
 }
 
+/// How many sweeps in a row one table's `ANALYZE` gives way to a checkpoint before the next one
+/// runs to its end: a table too large to read between two checkpoints is still analyzed, at the
+/// cost of one defeated pause.
+const MAX_TIMES_GIVEN_WAY: u32 = 3;
+
+thread_local! {
+    /// The sweeps in a row each table's `ANALYZE` gave way to a checkpoint, by table id. Each
+    /// database's sweep runs on a thread of its own, so the ids are one database's.
+    static GIVEN_WAY: std::cell::RefCell<HashMap<u64, u32>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 /// Auto-analyze policy: keep the planner's statistics fresh without a manual
 /// `ANALYZE`.
 ///
@@ -573,6 +585,15 @@ pub fn execute(plan: PhysicalPlan, engine: &dyn StorageEngine) -> Result<Executi
 /// never blocked or perturbed: each `ANALYZE` runs in its own autocommitted transaction, and a
 /// failure on one table is logged and skipped so a single bad table never stalls the sweep. It is a
 /// planning hint only; it never changes query *results*, only how well they are planned.
+///
+/// It also keeps out of a checkpoint's way. A checkpoint waits for every running transaction,
+/// so each table is read in one short transaction and its statistics, which take seconds to
+/// compute for a large table, are computed with none open and stored in a second one. While the
+/// engine holds new transactions back for a checkpoint
+/// ([`StorageEngine::admission_paused`]) the sweep starts no table, and a read already under way
+/// stops at its next row and ends the sweep; the table is analyzed at the next sweep. After
+/// three sweeps in a row that stopped on one table, its next read runs to its end, so a table too
+/// large to read between two checkpoints still gets statistics.
 ///
 /// # Errors
 /// Propagates a failure to enumerate the tables or read one's churn/row-count (engine-lock poison —
@@ -605,16 +626,30 @@ pub fn auto_analyze_stale_tables(
         if churn < limit {
             continue;
         }
-        // Refresh via the normal ANALYZE path in its own autocommitted transaction, off any query.
+        // A checkpoint is waiting for the running transactions: start none.
+        if engine.admission_paused() {
+            break;
+        }
+        // Refresh off any query, in two short transactions around the statistics work.
         let columns = (0..table.columns.len()).collect();
         let plan = AnalyzePlan { table, columns };
-        let Ok(txn) = engine.begin(IsolationLevel::default()) else {
-            continue;
-        };
-        match run_analyze(plan, engine, txn).and_then(|_| deferred::commit(engine, txn)) {
-            Ok(()) => analysed.push(name),
+        let table_id = plan.table.id.0;
+        let gives_way = GIVEN_WAY
+            .with(|g| g.borrow().get(&table_id).copied().unwrap_or(0) < MAX_TIMES_GIVEN_WAY);
+        match ddl::sweep_analyze(&plan, engine, gives_way) {
+            Ok(ddl::SweepAnalyze::Analyzed) => {
+                GIVEN_WAY.with(|g| g.borrow_mut().remove(&table_id));
+                analysed.push(name);
+            },
+            Ok(ddl::SweepAnalyze::GaveWay) => {
+                GIVEN_WAY.with(|g| *g.borrow_mut().entry(table_id).or_default() += 1);
+                tracing::debug!(table = %name, "auto-analyze gave way to a checkpoint");
+                break;
+            },
+            Ok(ddl::SweepAnalyze::Changed) => {
+                tracing::debug!(table = %name, "auto-analyze skipped a table changed meanwhile");
+            },
             Err(e) => {
-                let _ = deferred::rollback(engine, txn);
                 tracing::warn!(table = %name, error = %e, "auto-analyze skipped a table");
             },
         }

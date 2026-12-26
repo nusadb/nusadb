@@ -265,6 +265,9 @@ What lives outside the bound:
 - Vector indexes (`USING hnsw`), held whole by the SQL layer.
 - What each statement's executor holds (see the work memory and shares below), and the
   connection buffers of each session.
+- `ANALYZE`, the background one included, which holds every row of the table it reads, decoded,
+  while it computes the statistics. On the server measured below, once the background `ANALYZE`
+  read the 1,600,000-row table the RSS rose from 70 MiB to about 650 MiB at the 32 MiB bound.
 - Memory the allocator keeps after it is freed, to hand out again. The process seldom returns
   its peak to the operating system, so size for the peak, not the average.
 
@@ -281,7 +284,7 @@ server loading 1,600,000 rows of about 200 bytes into a table with one index, in
 As a rule of thumb, give the process the bound plus about 64 MiB, plus 64 bytes per row and per
 index entry of the largest transactions that run at the same time (and the previous versions of
 the rows they update or delete), plus the executor memory derived from the memory budget, plus
-any vector indexes. Other allocators (the one of a Linux distribution, for instance) round and
+the decoded rows of the largest table `ANALYZE` reads, plus any vector indexes. Other allocators (the one of a Linux distribution, for instance) round and
 retain differently, so measure under your own load before setting a tight container limit.
 
 ### Row size
@@ -808,22 +811,27 @@ checkpoint, not on the size of the database, except for the full rewrite describ
 [Memory limits](#table-data-a-page-cache-over-the-checkpoint-image). Measured on an Apple M5 Pro
 (15 cores, 24 GB, internal SSD, on AC power) with one client appending 1000-row batches (rows of
 about 200 bytes) every 20 ms, `--checkpoint-threshold-bytes 16777216` and
-`--checkpoint-interval 1`:
+`--checkpoint-interval 1`, and the background `ANALYZE` at its defaults:
 
 | database | what the checkpoint did | longest statement |
 | --- | --- | --- |
-| 1.8 GB, 24 segments | 16 to 29 MB of log each | 98 ms (median 11 ms) |
-| 3.6 GB, about 30 segments | 16 to 29 MB of log each | 260 to 800 ms when a statement met one |
-| 3.6 GB, at 32 segments | merge of the smallest segments | 422 ms |
+| 1.8 GB, 24 segments | 16 to 29 MB of log each | 96 ms (median 12 ms, 99th percentile 23 ms) |
+| 3.6 GB, about 30 segments | 16 to 29 MB of log each | 270 to 740 ms when a statement met one (99th percentile 41 ms) |
+| 3.6 GB, at 32 segments | merge of the smallest segments | 420 ms |
 | 3.6 GB, at 32 segments, release 0.1.0-beta.28 | full rewrite of every page | 2420 ms |
 
 With the default 64 MiB threshold each checkpoint has about four times as much to write and the
 wait grows with it; a lower threshold trades more frequent, shorter waits for a longer one. A
 transaction held open longer than the pause budget makes the clients wait the whole budget for
-nothing: in the same test with the background `ANALYZE` on, its transaction over the growing
-table outlived the 2 second pause nine times in five minutes, and the statements that arrived meanwhile
-took 2 seconds; with `--autoanalyze-interval 0` no statement took longer than 98 ms. An idle
-client inside `BEGIN` does the same. Such a transaction defeats the pause: the worker logs a warning with the active
+nothing. The background `ANALYZE` keeps out of the way: it reads a table in one short
+transaction, computes the statistics with none open and stores them in a second, and a read
+under way when a checkpoint starts holding transactions stops and is retried at the next sweep
+(after three sweeps in a row that stopped on one table, its next read runs to its end, so a
+table too large to read between two checkpoints still gets statistics). Up to release
+0.1.0-beta.28 it held one transaction for the whole of its work, about 5 seconds for a table of
+1.5 million rows, and in the same test that defeated the pause about once a minute, each time
+making the statements that arrived meanwhile take 2 seconds. An idle client inside `BEGIN` still
+does it. Such a transaction defeats the pause: the worker logs a warning with the active
 count, doubles the number of busy checks it waits before pausing again (up to about sixteen
 minutes between attempts), and the log keeps growing until that transaction ends. A superuser
 finds the sessions holding a transaction open the longest with
