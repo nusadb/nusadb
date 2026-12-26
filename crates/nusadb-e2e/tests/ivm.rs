@@ -402,3 +402,38 @@ fn ivm_tracks_fk_set_null_on_the_child() {
     run(&engine, "REFRESH MATERIALIZED VIEW child_pids");
     assert_eq!(mv_rows(&engine, "child_pids"), expected);
 }
+
+#[test]
+fn ivm_removes_the_view_rows_of_json_and_jsonb_expressions() {
+    let engine = BtreeEngine::new();
+    run(&engine, "CREATE TABLE docs (id INT, j JSON, b JSONB)");
+    run(
+        &engine,
+        r#"INSERT INTO docs VALUES (1, '{"b": 1,  "a": 2}', '{"x": 1}'), (2, '[1,  2]', '[3]')"#,
+    );
+    // A jsonb expression, a json expression and the json column itself.
+    run(
+        &engine,
+        "CREATE MATERIALIZED VIEW docs_v WITH (incremental = true) AS \
+         SELECT id, j, CAST(j AS JSONB) AS jb, b -> 'x' AS bx, json_build_object('id', id) AS o \
+         FROM docs",
+    );
+    run(&engine, r#"UPDATE docs SET b = '{"x": 5}' WHERE id = 1"#);
+    run(&engine, "DELETE FROM docs WHERE id = 2");
+    let ids = |engine: &BtreeEngine| -> Vec<Value> {
+        mv_rows(engine, "docs_v")
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect()
+    };
+    // One view row per base row, with the values the body gives now.
+    assert_eq!(ids(&engine), vec![Value::Int(1)]);
+    let row = &mv_rows(&engine, "docs_v")[0];
+    assert_eq!(row[1], Value::JsonText(r#"{"b": 1,  "a": 2}"#.to_owned()));
+    assert!(
+        matches!(&row[3], Value::Json(s) | Value::JsonText(s) if s == "5"),
+        "{row:?}"
+    );
+    run(&engine, "DELETE FROM docs");
+    assert!(ids(&engine).is_empty());
+}

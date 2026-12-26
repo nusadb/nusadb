@@ -15,7 +15,8 @@
 //!   b -> 'a' AS ba FROM jm`.
 //!
 //! A `json` value now keeps its text, but a row that release routed is still found by a lookup
-//! that prunes to one partition.
+//! that prunes to one partition, and a row it wrote into the view is still the one maintenance
+//! removes when its base row changes.
 
 #![allow(
     clippy::unwrap_used,
@@ -118,4 +119,41 @@ async fn a_lookup_by_a_json_hash_key_finds_the_rows_an_earlier_release_routed() 
     );
     ok(&mut root, r#"DELETE FROM jh WHERE j = '{"b": 2, "a": 1}'"#).await;
     assert_eq!(lines(&mut root, "SELECT count(*) FROM jh").await, ["7"]);
+}
+
+#[tokio::test]
+async fn an_incremental_view_an_earlier_release_filled_drops_the_rows_its_base_rows_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    ok(&mut root, r#"UPDATE jm SET b = '{"a": 5}' WHERE id = 1"#).await;
+    ok(&mut root, "DELETE FROM jm WHERE id = 2").await;
+    ok(
+        &mut root,
+        r#"INSERT INTO jm VALUES (4, '{"q": [1,  2]}', '{"q": [1,  2]}')"#,
+    )
+    .await;
+    // One view row per base row: the old rows of 1 and 2 are gone, 3 is as it was written.
+    assert_eq!(
+        lines(&mut root, "SELECT id, j, b, jb, ba FROM jmv ORDER BY id").await,
+        [
+            r#"1|{"a": 1}|{"a": 5}|{"a": 1}|5"#,
+            "3|[1, 2]|[1, 2]|[1, 2]|-",
+            r#"4|{"q": [1,  2]}|{"q": [1, 2]}|{"q": [1, 2]}|-"#,
+        ]
+    );
+    // What the view holds is what its body gives now, value for value.
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT count(*) FROM jmv v JOIN (SELECT id, j, b, CAST(j AS JSONB) AS jb, \
+             json_build_object('id', id, 'j', j) AS o, b -> 'a' AS ba FROM jm) n \
+             ON v.id = n.id AND v.j = n.j AND v.b = n.b AND v.jb = n.jb AND v.o = n.o \
+             AND v.ba IS NOT DISTINCT FROM n.ba"
+        )
+        .await,
+        ["3"]
+    );
+    ok(&mut root, "DELETE FROM jm").await;
+    assert!(lines(&mut root, "SELECT id FROM jmv").await.is_empty());
 }

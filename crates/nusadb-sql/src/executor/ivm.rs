@@ -563,6 +563,12 @@ fn project_if_match(select: &SelectPlan, base_row: &Row) -> Result<Option<Row>, 
 }
 
 /// Delete one backing row equal to `view_row` (bag semantics: remove a single occurrence).
+///
+/// A row identical to `view_row` is taken first. Failing that, a row equal to it column by column
+/// under [`eval::compare`], the equality `=`, DISTINCT and GROUP BY use: a stored row decodes at its
+/// backing column's type, which need not be the projected value's (a `jsonb` expression has a
+/// `json` backing column and reads back as `json`), and a row an earlier release wrote holds a
+/// `json` value in another text than the one the expression gives now, though the same value.
 fn delete_one_matching(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -570,12 +576,27 @@ fn delete_one_matching(
     schema: &[ColumnType],
     view_row: &[ast::Value],
 ) -> Result<(), Error> {
+    let mut equal = None;
     let mut scan = engine.scan(txn, table_id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        if row::decode(&bytes, schema)? == view_row {
-            engine.delete(txn, table_id, tid)?;
-            return Ok(());
+        let stored = row::decode(&bytes, schema)?;
+        if stored == view_row {
+            equal = Some(tid);
+            break;
         }
+        if equal.is_none()
+            && stored.len() == view_row.len()
+            && stored
+                .iter()
+                .zip(view_row)
+                .all(|(a, b)| eval::compare(a, b) == std::cmp::Ordering::Equal)
+        {
+            equal = Some(tid);
+        }
+    }
+    drop(scan);
+    if let Some(tid) = equal {
+        engine.delete(txn, table_id, tid)?;
     }
     Ok(())
 }
