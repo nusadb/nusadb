@@ -582,3 +582,89 @@ fn a_deep_plan_is_cached_and_served_on_a_small_stack() {
         .expect("spawn");
     assert_eq!(small.join().expect("the thread ended"), 1);
 }
+
+/// [`PathCatalog`] that also answers the type questions from the engine's type catalogs, as the
+/// production catalog does.
+struct TypeCatalog<'a>(PathCatalog<'a>);
+
+impl TypeCatalog<'_> {
+    fn read<T>(
+        &self,
+        f: impl FnOnce(nusadb_core::TxnId) -> Result<T, nusadb_sql::Error>,
+    ) -> Result<T, nusadb_sql::Error> {
+        let txn = self
+            .0
+            .engine
+            .begin(nusadb_core::IsolationLevel::default())?;
+        let out = f(txn);
+        let _ = self.0.engine.commit(txn);
+        out
+    }
+}
+
+impl Catalog for TypeCatalog<'_> {
+    nusadb_test_utils::catalog_answers_as_superuser!(nusadb_sql);
+    fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, nusadb_sql::Error> {
+        self.0.lookup_table(name)
+    }
+
+    fn lookup_table_in(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<TableSchema>, nusadb_sql::Error> {
+        self.0.lookup_table_in(schema, name)
+    }
+
+    fn search_path(&self) -> Vec<String> {
+        self.0.search_path()
+    }
+
+    fn enum_labels(&self, name: &str) -> Result<Option<Vec<String>>, nusadb_sql::Error> {
+        self.read(|txn| nusadb_sql::lookup_enum(self.0.engine, txn, name))
+    }
+
+    fn type_schema(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        self.read(|txn| nusadb_sql::type_schema(self.0.engine, txn, key))
+    }
+}
+
+/// A read that names a type by name alone stays cached, and a type of the name created in a schema
+/// earlier on the search path, which moves no table's version, discards the plan.
+#[test]
+fn a_plan_naming_a_type_is_cached_until_the_name_resolves_elsewhere() {
+    let engine = BtreeEngine::new();
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TYPE public.lvl AS ENUM ('low', 'high')",
+        "CREATE TABLE public.t (a INT)",
+        "INSERT INTO public.t VALUES (1)",
+    ] {
+        run_path(&engine, &["public"], sql);
+    }
+    let path = ["app", "public"];
+    let mut cache = PlanCache::new();
+    let count = |cache: &mut PlanCache| {
+        let sql = "SELECT count(*) FROM t WHERE 'high'::lvl < 'low'::lvl";
+        let stmt = parse(sql).expect("parse");
+        let catalog = TypeCatalog(path_catalog(&engine, &path));
+        let physical = plan_cached(cache, sql, stmt, &catalog, &engine).expect("plan_cached");
+        match execute(physical, &engine).expect("execute") {
+            ExecutionResult::Rows { rows, .. } => rows,
+            other => panic!("expected SELECT rows, got {other:?}"),
+        }
+    };
+    assert_eq!(count(&mut cache), vec![vec![Value::Int(0)]]);
+    assert_eq!(count(&mut cache), vec![vec![Value::Int(0)]]);
+    assert_eq!(cache.hits(), 1, "the second read reuses the plan");
+    run_path(
+        &engine,
+        &["public"],
+        "CREATE TYPE app.lvl AS ENUM ('high', 'low')",
+    );
+    assert_eq!(count(&mut cache), vec![vec![Value::Int(1)]]);
+    assert_eq!(cache.hits(), 1, "the plan resolved lvl to the other type");
+    assert_eq!(cache.misses(), 2);
+    assert_eq!(count(&mut cache), vec![vec![Value::Int(1)]]);
+    assert_eq!(cache.hits(), 2);
+}

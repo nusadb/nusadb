@@ -31,6 +31,9 @@
 //!    (rule 2). Whether row-level security is on at all is re-checked like a privilege: a plan made
 //!    while it was off for a table it read records that, and `ENABLE ROW LEVEL SECURITY` from any
 //!    session discards the plan, which bakes no policy predicate.
+//!    The schema each type key a bare type name was looked up under is filed in is re-checked the
+//!    same way, so a type created, dropped or moved in a schema of the search path, which moves no
+//!    table's version, discards a plan whose type names it would now resolve differently.
 //! 3. **Schema-version fingerprint.** Each entry records the schema version of *every* base table the
 //!    analyzer resolved (captured by a recording catalog, which is complete by construction — the
 //!    analyzer cannot resolve a table without looking it up). The entry is reused only while every one
@@ -67,6 +70,12 @@ type OwnershipCheck = (ast::ObjectKind, String, bool);
 /// Re-checked on reuse exactly like a [`PrivilegeCheck`].
 type RlsCheck = (String, String, bool);
 
+/// One type-key question the analysis asked: the key and the schema of the type filed under it, if
+/// any. Re-checked on reuse exactly like a [`PrivilegeCheck`]: a type created, dropped or moved in
+/// a schema of the search path moves no table's schema version, and changes which type a bare name
+/// resolves to.
+type TypeCheck = (String, Option<String>);
+
 /// A planned read statement plus the schema fingerprint it was planned under.
 struct CachedPlan {
     /// `(table, schema version)` for every base table the plan references, sorted. The plan is reused
@@ -81,6 +90,8 @@ struct CachedPlan {
     /// Every row-level-security state the analysis consulted, re-verified the same way: the plan
     /// bakes in no policy predicate for a table whose security was off.
     rls_checks: Vec<RlsCheck>,
+    /// Every type key the analysis looked up, with what it found, re-verified the same way.
+    type_checks: Vec<TypeCheck>,
     /// The inheritance/partition metadata fingerprint at plan time, `Some` when the analysis
     /// consulted that metadata (a parent expansion, a partition prune, or merely probing a database
     /// that has edges). Re-checked on reuse: any new edge, attach/detach, or bound change moves the
@@ -180,6 +191,8 @@ struct RecordingCatalog<'a> {
     ownership_checks: RefCell<Vec<OwnershipCheck>>,
     /// Every row-level-security state the analysis asked for, captured the same way.
     rls_checks: RefCell<Vec<RlsCheck>>,
+    /// Every type key the analysis looked up, captured the same way.
+    type_checks: RefCell<Vec<TypeCheck>>,
     /// The listings of tables whose only indexes are partial, re-checked on reuse.
     index_listings: RefCell<Vec<IndexListing>>,
 }
@@ -196,6 +209,7 @@ impl<'a> RecordingCatalog<'a> {
             privilege_checks: RefCell::new(Vec::new()),
             ownership_checks: RefCell::new(Vec::new()),
             rls_checks: RefCell::new(Vec::new()),
+            type_checks: RefCell::new(Vec::new()),
             index_listings: RefCell::new(Vec::new()),
         }
     }
@@ -464,9 +478,13 @@ impl Catalog for RecordingCatalog<'_> {
     }
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
         // A type name resolves through the search path, and a type created or dropped in an
-        // earlier schema moves no table's version: a plan that named a type is not kept.
-        self.saw_unversioned_dep.set(true);
-        self.inner.type_schema(key)
+        // earlier schema moves no table's version: record the answer so a hit asks again.
+        let schema = self.inner.type_schema(key)?;
+        let mut checks = self.type_checks.borrow_mut();
+        if !checks.iter().any(|(seen, _)| seen == key) {
+            checks.push((key.to_owned(), schema.clone()));
+        }
+        Ok(schema)
     }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
@@ -605,6 +623,11 @@ fn access_checks_still_hold(catalog: &dyn Catalog, entry: &CachedPlan) -> Result
     }
     for (schema, name, expected) in &entry.rls_checks {
         if catalog.rls_enabled(schema, name)? != *expected {
+            return Ok(false);
+        }
+    }
+    for (key, expected) in &entry.type_checks {
+        if catalog.type_schema(key)? != *expected {
             return Ok(false);
         }
     }
@@ -752,6 +775,7 @@ pub fn plan_cached(
                 privilege_checks: recorder.privilege_checks.into_inner(),
                 ownership_checks: recorder.ownership_checks.into_inner(),
                 rls_checks: recorder.rls_checks.into_inner(),
+                type_checks: recorder.type_checks.into_inner(),
                 inheritance_fingerprint,
                 index_listings: recorder.index_listings.into_inner(),
                 plan: clone_plan(&physical, sql),
