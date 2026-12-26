@@ -11,6 +11,9 @@
 //!   `(1, 'ok', ROW(1, 2), 5)`;
 //! - the enum type `"app.e" ('planted')` of the default schema, whose name holds a dot, and the
 //!   table `dotted (e "app.e")` holding `'planted'`;
+//! - the domain `"app.d"` over `INT` with `CHECK (VALUE > 0)` and the composite type `"app.c" (a
+//!   INT, b INT)`, both of the default schema with names that hold a dot, and the table `dotted2 (d
+//!   "app.d", c "app.c")` holding `(4, ROW(5, 6))`;
 //! - the materialized view `mv` (`SELECT count(*) AS n FROM p`, commented `counts`, with `SELECT`
 //!   granted to `alice`), the incrementally maintained `imv` (`SELECT id, v FROM app.t WHERE v >
 //!   5`) and `"x.m"` (`SELECT 1 AS a`), whose name holds a dot.
@@ -101,10 +104,10 @@ async fn the_default_schemas_types_and_views_keep_working() {
         lines(
             root,
             "SELECT user_defined_type_schema, user_defined_type_name \
-             FROM information_schema.user_defined_types",
+             FROM information_schema.user_defined_types ORDER BY user_defined_type_name",
         )
         .await,
-        ["public|pair"]
+        ["public|app.c", "public|pair"]
     );
     assert_eq!(
         lines(
@@ -195,4 +198,37 @@ async fn new_types_and_views_of_another_schema_stand_beside_them() {
     ok(root, "DROP TABLE app.u").await;
     ok(root, "DROP TYPE app.mood").await;
     assert_eq!(lines(root, "SELECT 'ok'::mood").await, ["ok"]);
+}
+
+#[tokio::test]
+async fn a_domain_and_a_composite_whose_names_hold_a_dot_stay_the_default_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    let root = &mut root;
+    assert_eq!(lines(root, "SELECT d, c FROM dotted2").await, ["4|(5,6)"]);
+    refused(root, "INSERT INTO dotted2 VALUES (0, NULL)", "23514").await;
+    ok(root, "INSERT INTO dotted2 VALUES (7, ROW(8, 9)::\"app.c\")").await;
+    assert_eq!(lines(root, "SELECT (ROW(1, 2)::\"app.c\").b").await, ["2"]);
+    // Schema `app` holds neither.
+    refused(root, "CREATE TABLE nd (d app.d)", "42704").await;
+    refused(root, "SELECT ROW(1, 2)::app.c", "42704").await;
+    refused(root, "CREATE DOMAIN app.d AS INT", "42710").await;
+    refused(root, "CREATE TYPE app.c AS (z INT)", "42710").await;
+    assert_eq!(
+        lines(
+            root,
+            "SELECT udt_schema, udt_name, attribute_name FROM information_schema.attributes \
+             WHERE udt_name = 'app.c' ORDER BY ordinal_position",
+        )
+        .await,
+        ["public|app.c|a", "public|app.c|b"]
+    );
+    // DROP SCHEMA leaves them, and the composite is still held by its column.
+    ok(root, "DROP SCHEMA app CASCADE").await;
+    assert_eq!(lines(root, "SELECT count(*) FROM dotted2").await, ["2"]);
+    refused(root, "DROP TYPE \"app.c\"", "2BP01").await;
+    ok(root, "DROP TABLE dotted2").await;
+    ok(root, "DROP TYPE \"app.c\"").await;
+    ok(root, "DROP DOMAIN \"app.d\"").await;
 }
