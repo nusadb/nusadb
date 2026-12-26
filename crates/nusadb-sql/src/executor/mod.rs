@@ -5862,6 +5862,9 @@ fn store_policy_bindings(
     txn: TxnId,
     p: &crate::planner::CreatePolicyPlan,
 ) -> Result<(), Error> {
+    if p.bindings.binds_types() {
+        object_schema::mark_schema_type_names(engine, txn)?;
+    }
     let record = format!(
         "{}\u{0}{}\u{0}{}",
         p.using.as_deref().unwrap_or_default(),
@@ -9210,6 +9213,7 @@ fn store_matview_types(
     bindings: &crate::analyzer::NameBindings,
 ) -> Result<(), Error> {
     if bindings.binds_types() {
+        object_schema::mark_schema_type_names(engine, txn)?;
         store_view_def(
             engine,
             txn,
@@ -9567,6 +9571,9 @@ fn store_view_bindings(
     bindings: &crate::analyzer::NameBindings,
     at: nusadb_core::engine::Tid,
 ) -> Result<(), Error> {
+    if bindings.binds_types() {
+        object_schema::mark_schema_type_names(engine, txn)?;
+    }
     let record = format!("{BINDING_RECORD}{}\u{0}{}", tid_text(at), bindings.encode());
     store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)
 }

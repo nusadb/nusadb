@@ -175,6 +175,31 @@ pub(super) fn filed_in(
         .map(|(_, _, _, schema)| schema))
 }
 
+/// Before the catalogs first file a type, a domain or a materialized view in a schema other than
+/// the default one, or record the schema a type name of a view or a policy was bound to: create
+/// the empty table [`nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG`]. The engine raises the
+/// database's data format before that table exists, so a release that would read these catalogs
+/// as naming default-schema objects only refuses the database instead. Creating it again, or after
+/// a concurrent transaction committed it, is a no-op.
+///
+/// # Errors
+/// Storage errors; `40001` while another transaction is creating the table.
+pub(super) fn mark_schema_type_names(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    let name = nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG;
+    if engine.lookup_table_as_of(txn, name)?.is_some() {
+        return Ok(());
+    }
+    let def = TableDef {
+        schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+        name: name.to_owned(),
+        columns: Vec::new(),
+    };
+    match engine.create_table(txn, &def) {
+        Ok(_) | Err(nusadb_core::Error::TableExists { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Record that the `kind` object filed as `key` was created in `schema`. A key without a dot
 /// needs no row; any earlier row for the key is replaced.
 ///
@@ -190,6 +215,9 @@ pub(super) fn record(
     forget(engine, txn, kind, key)?;
     if !key.contains('.') {
         return Ok(());
+    }
+    if (kind == MATVIEW || kind == TYPE) && schema != nusadb_core::PUBLIC_SCHEMA {
+        mark_schema_type_names(engine, txn)?;
     }
     let catalog = match find(engine, txn)? {
         Found::Catalog(id) => id,

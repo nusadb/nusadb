@@ -295,6 +295,19 @@ pub struct BtreeEngine {
     /// before a durable table with a `json` column is created or given one, and at open when one
     /// exists.
     json_text: AtomicBool,
+    /// Whether the database's data format allows SQL catalogs that file types, domains and
+    /// materialized views by schema (format 8 or 9, see
+    /// [`crate::format::PLAIN_SCHEMA_TYPE_NAMES_FORMAT_VERSION`]). Raised, and recorded on disk,
+    /// before the table [`nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG`] is created, and at open
+    /// when it exists.
+    schema_type_names: AtomicBool,
+}
+
+/// Whether the table `name` of `schema` is the one whose presence says the SQL catalogs file
+/// types, domains or materialized views by schema, which only a release reading
+/// [`crate::format::PLAIN_SCHEMA_TYPE_NAMES_FORMAT_VERSION`] or newer reads correctly.
+fn marks_schema_type_names(schema: &str, name: &str) -> bool {
+    schema == nusadb_core::PUBLIC_SCHEMA && name == nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG
 }
 
 /// Whether a column of type `ty` may hold a `json` value kept as its input text, which only a
@@ -2018,11 +2031,8 @@ impl BtreeEngine {
         self.guarded(replayed)?;
         self.data_version.fetch_add(1, Ordering::SeqCst);
         // Indexes the primary gave one name in two schemas raise this directory's format too,
-        // before their records are in its log.
-        if let Err(e) = self
-            .raise_if_index_names_repeat()
-            .and_then(|()| self.raise_if_json_columns())
-        {
+        // before their records are in its log, and so does what else the catalog holds.
+        if let Err(e) = self.raise_for_catalog() {
             self.apply_failed.store(true, Ordering::Release);
             return Err(e);
         }
@@ -2134,14 +2144,17 @@ impl BtreeEngine {
 
     /// The data format of the database's files: format 3 when it is encrypted, 2 otherwise, 5
     /// and 4 once two schemas have held indexes of one name, and 7 and 6 once a durable table has
-    /// had a `json` column.
+    /// had a `json` column, and 9 and 8 once the SQL catalogs have filed a type, a domain or a
+    /// materialized view by schema.
     fn data_format(&self) -> u32 {
         let base = if self.data_key.is_some() {
             crate::format::ENCRYPTED_FORMAT_VERSION
         } else {
             crate::format::PLAIN_FORMAT_VERSION
         };
-        if self.json_text.load(Ordering::Acquire) {
+        if self.schema_type_names.load(Ordering::Acquire) {
+            crate::format::with_schema_type_names(base)
+        } else if self.json_text.load(Ordering::Acquire) {
             crate::format::with_json_text(base)
         } else if self.schema_index_names.load(Ordering::Acquire) {
             crate::format::with_schema_index_names(base)
@@ -2260,6 +2273,70 @@ impl BtreeEngine {
         Ok(())
     }
 
+    /// Raise the data format to what the catalog holds needs: index names repeated across
+    /// schemas, a `json` column, or the marker of SQL catalogs that file types by schema.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn raise_for_catalog(&self) -> Result<()> {
+        self.raise_if_index_names_repeat()?;
+        self.raise_if_json_columns()?;
+        self.raise_if_schema_type_names()
+    }
+
+    /// Before the durable table `name` of `schema` is created or takes that name: when it is
+    /// [`nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG`], raise the database's data format so that
+    /// a release whose SQL catalogs know types, domains and materialized views of the default
+    /// schema only refuses the directory instead of misreading the catalogs that name them by
+    /// schema. The format file (and the archive's) is written and synced first, so no such catalog
+    /// row is ever on disk under the old number.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn allow_schema_type_names(&self, durable: bool, schema: &str, name: &str) -> Result<()> {
+        if self.schema_type_names.load(Ordering::Acquire)
+            || !durable
+            || !marks_schema_type_names(schema, name)
+        {
+            return Ok(());
+        }
+        self.raise_schema_type_names()
+    }
+
+    /// Raise the data format when the catalog holds the table
+    /// [`nusadb_core::engine::SCHEMA_TYPE_NAMES_CATALOG`].
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn raise_if_schema_type_names(&self) -> Result<()> {
+        if self.schema_type_names.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let holds = {
+            let cat = self.catalog.read().map_err(|_| poisoned())?;
+            cat.tables.iter().any(|(id, t)| {
+                cat.table_is_durable(*id)
+                    && marks_schema_type_names(&t.schema.schema, &t.schema.name)
+            })
+        };
+        if holds {
+            self.raise_schema_type_names()?;
+        }
+        Ok(())
+    }
+
+    /// Record the data format that allows SQL catalogs filing types, domains and materialized
+    /// views by schema.
+    ///
+    /// # Errors
+    /// The format file cannot be written.
+    fn raise_schema_type_names(&self) -> Result<()> {
+        let raised = crate::format::with_schema_type_names(self.data_format());
+        self.record_raised_format(raised)?;
+        self.schema_type_names.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Write `raised` to the format file beside the log and to the archive's, when there are.
     ///
     /// # Errors
@@ -2370,6 +2447,8 @@ impl BtreeEngine {
         engine.schema_index_names =
             AtomicBool::new(recorded.is_some_and(crate::format::has_schema_index_names));
         engine.json_text = AtomicBool::new(recorded.is_some_and(crate::format::has_json_text));
+        engine.schema_type_names =
+            AtomicBool::new(recorded.is_some_and(crate::format::has_schema_type_names));
         if engine.data_key.is_some() {
             // Changed pages that leave memory are sealed under a key that never leaves the
             // process: the spill is scratch space, never read after the process ends.
@@ -2539,6 +2618,8 @@ impl BtreeEngine {
         // value as its input text, which an earlier release would misread. A directory an earlier
         // release wrote is raised here, at its first open, before anything is written to it.
         engine.raise_if_json_columns()?;
+        // And a directory whose SQL catalogs file types, domains or materialized views by schema.
+        engine.raise_if_schema_type_names()?;
         Ok(engine)
     }
 
@@ -3107,7 +3188,9 @@ impl BtreeEngine {
             // Index names repeated across schemas, or `json` values kept as their text, in what
             // the archive holds keep the format that says so.
             let recorded = crate::format::archive_format(archive)?;
-            let format = if crate::format::has_json_text(recorded) {
+            let format = if crate::format::has_schema_type_names(recorded) {
+                crate::format::ENCRYPTED_SCHEMA_TYPE_NAMES_FORMAT_VERSION
+            } else if crate::format::has_json_text(recorded) {
                 crate::format::ENCRYPTED_JSON_TEXT_FORMAT_VERSION
             } else if crate::format::has_schema_index_names(recorded) {
                 crate::format::ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
@@ -6814,7 +6897,9 @@ impl BtreeEngine {
         drop(writer);
         // The copy holds the same indexes and tables, so it keeps a format that says their
         // names repeat or their `json` values may be kept as text.
-        let format = if engine.json_text.load(Ordering::Acquire) {
+        let format = if engine.schema_type_names.load(Ordering::Acquire) {
+            crate::format::ENCRYPTED_SCHEMA_TYPE_NAMES_FORMAT_VERSION
+        } else if engine.json_text.load(Ordering::Acquire) {
             crate::format::ENCRYPTED_JSON_TEXT_FORMAT_VERSION
         } else if engine.schema_index_names.load(Ordering::Acquire) {
             crate::format::ENCRYPTED_SCHEMA_INDEX_NAMES_FORMAT_VERSION
@@ -9058,7 +9143,11 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             .get(&def.schema)
             .is_none_or(|nid| !cat.nondurable_namespaces.contains(nid));
         // A durable table with a `json` column raises the format before it exists.
-        if let Err(e) = self.allow_json_text(durable, &def.columns) {
+        // So does the table that marks SQL catalogs filing types by schema.
+        if let Err(e) = self
+            .allow_json_text(durable, &def.columns)
+            .and_then(|()| self.allow_schema_type_names(durable, &def.schema, &def.name))
+        {
             self.store.deallocate_page(tree.root())?;
             return Err(e);
         }
@@ -9281,6 +9370,11 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         let renamed = new_schema.name != previous.name || new_schema.schema != previous.schema;
         // A `json` column added or retyped into a durable table raises the format first.
         self.allow_json_text(cat.table_is_durable(table.0), &new_schema.columns)?;
+        self.allow_schema_type_names(
+            cat.table_is_durable(table.0),
+            &new_schema.schema,
+            &new_schema.name,
+        )?;
         if renamed && self.name_held_by_other(&cat, txn, &new_schema.schema, &new_schema.name)? {
             return Err(Error::SerializationConflict { txn });
         }

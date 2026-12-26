@@ -1143,7 +1143,7 @@ directory records which one:
 | File | Holds |
 | --- | --- |
 | `global/format` | the cluster format: the `global/` and `base/<db>/` layout and the database catalog |
-| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database; 4, or 5 when encrypted, once index names repeat across schemas; 6, or 7 when encrypted, once the database holds a table with a `json` column) |
+| `base/<db>/btree.wal.format` | the data format of that database: its log, checkpoint image, page segments, and page and row layouts (format 3 for an encrypted database; 4, or 5 when encrypted, once index names repeat across schemas; 6, or 7 when encrypted, once the database holds a table with a `json` column; 8, or 9 when encrypted, once it holds a type, a domain or a materialized view in a schema other than `public`) |
 | `<archive>/<db>/format` | the data format of a `--wal-archive-dir` archive |
 
 Each file also names the release that last wrote it, for example:
@@ -1200,6 +1200,24 @@ database raised to format 6 or 7 back to an earlier release, export its tables w
 (`COPY table TO STDOUT`) and load them into a fresh `--data-dir` started with the earlier release;
 the `json` values then take that release's parsed form. An earlier release started on the raised
 directory refuses it, naming the format, and changes nothing.
+
+Formats 8 and 9 are formats 6 and 7 in a database that holds a type, a domain or a materialized
+view in a schema other than `public`. The catalogs then file those objects by schema, and views and
+policies record the schema of each type they name. A release that reads only formats up to 7 would
+read those catalogs as naming `public` objects only, and would resolve the type names of views and
+policies, and with them their table names, through the search path of whoever reads them; it
+refuses the database by its number instead. A database is raised to format 8 or 9 **before the
+first such object is created in it** (`CREATE TYPE app.mood`, `CREATE DOMAIN app.pos`,
+`CREATE MATERIALIZED VIEW app.mv`, or an unqualified one whose current schema is not `public`), and
+stays there even if that transaction rolls back. The raise is marked by an empty catalog table,
+`nusadb_schema_type_names`, so a standby, a restored archive and an encrypted copy take the same
+format. A database whose types, domains and materialized views are all in `public` keeps its
+format, and older releases keep opening it. Nothing is rewritten. To move a database raised to
+format 8 or 9 back to an earlier release, export its tables with this release
+(`COPY table TO STDOUT`), create its schema in a fresh `--data-dir` started with the earlier
+release with those types, domains and materialized views in `public`, and load the tables there.
+An earlier release started on the raised directory refuses it, naming the format, and changes
+nothing.
 
 **When the format changes.** A release that changes how anything on disk is written, in a way an
 older release cannot read, raises the format number, and its release notes say so. Patch releases
@@ -1745,6 +1763,14 @@ and the way back is `COPY ... TO` with this release and a load into a fresh dire
 earlier one. A server that stops during that first open, before the format is raised, has written
 nothing an earlier release would misread, and the next open raises it. Nothing is rewritten:
 values written before the upgrade keep reading back as they did.
+
+**Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
+can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
+`CREATE MATERIALIZED VIEW` makes it in the current schema, which for a role with a schema of its
+own name is that schema rather than `public`. The first such object outside `public` raises the
+database to data format 8 (9 when encrypted), before it is made (see **Data format** above), and
+releases up to 0.1.0-beta.28 then refuse the directory. Back up the data directory before creating
+one if you may need to go back. Write `public.mood` to keep making them in `public`.
 
 `json_build_object`, `json_build_array`, `json_object`, `row_to_json`, `to_json`, `json_agg`,
 `json_object_agg` and `json_strip_nulls` now write another layout (see the SQL reference), and a
