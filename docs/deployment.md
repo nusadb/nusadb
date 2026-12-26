@@ -1208,8 +1208,9 @@ the `json` values then take that release's parsed form. An earlier release start
 directory refuses it, naming the format, and changes nothing.
 
 Formats 8 and 9 are formats 6 and 7 in a database that holds a type, a domain or a materialized
-view in a schema other than `public`. The catalogs then file those objects by schema, and views and
-policies record the schema of each type they name. A release that reads only formats up to 7 would
+view in a schema other than `public`. The catalogs then file those objects by schema, and views,
+policies, routines and triggers record the schema of each type they name. A release that reads only
+formats up to 7 would
 read those catalogs as naming `public` objects only, and would resolve the type names of views and
 policies, and with them their table names, through the search path of whoever reads them; it
 refuses the database by its number instead. A database is raised to format 8 or 9 **before the
@@ -1271,10 +1272,14 @@ default schema holds. A routine made now keeps such a schema out of its record t
 body and a procedure's statements now bind the tables they read when the routine is made, as a SQL
 function's body does, so a routine replaced or given a new owner on this release fails once such
 a table is dropped, rather than reading a table of the name in another schema of its path. A
-temporary table is never bound.
+temporary table is never bound. The type names of a body and of a trigger's action are bound the
+same way: a cast to `lvl` keeps meaning the `lvl` it meant when the routine or the trigger was made,
+not one a caller's path, or a schema ahead of it on the kept path, holds since.
 
 The record is kept in a column of the routine's catalog row that the release before this one does
-not read, so the data format does not change and that release opens the directory unchanged. It
+not read, so the data format does not change and that release opens the directory unchanged. A
+record that binds a type outside `public` raises the database to format 8 or 9 before it is
+written, as a view or a policy naming such a type does; the type it names had raised it already. It
 resolves every routine's names as it always did, through the caller's path. A routine it makes or
 replaces has no record, and this release then resolves its names through the default path read
 for its owner.
