@@ -1213,6 +1213,7 @@ dependencies = [
  "crc32fast",
  "nusadb-btree",
  "nusadb-core",
+ "nusadb-sim",
  "nusadb-wal",
  "sha2",
  "tempfile",

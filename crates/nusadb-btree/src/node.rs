@@ -226,6 +226,88 @@ pub fn leaf_find(page: &Page, key: u64) -> Option<(&[u8], bool)> {
     None
 }
 
+/// Where a new entry for `key` goes in a leaf (see [`LeafSlot`]); `None` when `key` is already
+/// present.
+///
+/// A leaf has no slot array (entries are packed in key order), so finding the point walks the
+/// entry headers; nothing is copied or allocated.
+#[must_use]
+pub fn leaf_insert_point(page: &Page, key: u64) -> Option<LeafSlot> {
+    let n = count(page);
+    let mut at = LEAF_ENTRIES;
+    let mut found: Option<(usize, usize)> = None;
+    for index in 0..n {
+        if found.is_none() {
+            match read_u64(page, at).cmp(&key) {
+                std::cmp::Ordering::Equal => return None,
+                std::cmp::Ordering::Greater => found = Some((at, index)),
+                std::cmp::Ordering::Less => {},
+            }
+        }
+        let (len, _) = entry_len(page, at);
+        at += LEAF_ENTRY_HEADER + len;
+    }
+    let (offset, index) = found.unwrap_or((at, n));
+    Some(LeafSlot {
+        offset,
+        index,
+        used_end: at,
+    })
+}
+
+/// The position [`leaf_insert_point`] found for a new leaf entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafSlot {
+    /// Byte offset the new entry starts at: the first entry with a larger key, or the end of the
+    /// entries when there is none.
+    pub offset: usize,
+    /// How many entries sort before the new one.
+    pub index: usize,
+    /// End of the used entry area before the insert.
+    pub used_end: usize,
+}
+
+/// Insert one entry into a leaf in place at `slot`, found by [`leaf_insert_point`] on this page.
+///
+/// The entries after the slot move right by the new entry's size, the entry is written into the
+/// gap and the count goes up. Returns `false`, leaving the page untouched, when the entry does not
+/// fit; the caller then splits.
+///
+/// The bytes this leaves are exactly the ones [`write_leaf_entries`] writes for the same entries:
+/// entries packed after the header in key order and zeros after the last one (the shift moves the
+/// used area into the zeros past it, nothing else). A page changed this way is therefore the page a
+/// full rewrite would have produced, and every reader sees the same leaf.
+pub fn leaf_insert_at(
+    page: &mut Page,
+    slot: LeafSlot,
+    key: u64,
+    stored: &[u8],
+    overflow: bool,
+) -> bool {
+    let size = LEAF_ENTRY_HEADER + stored.len();
+    let n = count(page);
+    if stored.len() > MAX_TUPLE
+        || slot.used_end + size > PAGE_SIZE
+        || n >= usize::from(u16::MAX)
+        || slot.offset < LEAF_ENTRIES
+        || slot.offset > slot.used_end
+    {
+        return false;
+    }
+    let Ok(mut len) = u16::try_from(stored.len()) else {
+        return false;
+    };
+    if overflow {
+        len |= OVERFLOW_FLAG;
+    }
+    page.copy_within(slot.offset..slot.used_end, slot.offset + size);
+    write_u64(page, slot.offset, key);
+    page[slot.offset + 8..slot.offset + LEAF_ENTRY_HEADER].copy_from_slice(&len.to_le_bytes());
+    page[slot.offset + LEAF_ENTRY_HEADER..slot.offset + size].copy_from_slice(stored);
+    set_count(page, n + 1);
+    true
+}
+
 /// Rewrite a leaf's entry area from `entries` (sorted by the caller), preserving the header
 /// fields. Returns `false` (leaving the page untouched) if the entries do not fit.
 pub fn write_leaf_entries(page: &mut Page, entries: &[Entry]) -> bool {

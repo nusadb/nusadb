@@ -28,3 +28,4 @@ tracing     = { workspace = true }
 [dev-dependencies]
 nusadb-btree = { path = ".", features = ["dst-fault"] }
 tempfile     = { workspace = true }
+nusadb-sim   = { workspace = true }

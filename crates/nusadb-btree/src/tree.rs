@@ -186,25 +186,39 @@ impl<'s> ClusteredTree<'s> {
     /// monotonic, so a duplicate is an internal error, reported loudly). A chained value's chain
     /// is written only after the leaf is found and the key checked, so a refused insert leaves
     /// no pages behind.
+    ///
+    /// The entry goes into the leaf in place (the entries after it shift right) when it fits, so
+    /// an insert copies only the bytes after the new entry; the leaf is decoded and rebuilt only
+    /// when it splits. Both ways leave the same bytes on the page (see [`node::leaf_insert_at`]).
     pub fn insert(&mut self, key: u64, tuple: &[u8]) -> Result<()> {
         let (path, leaf_id, leaf) = self.descend(key)?;
-        let mut entries = node::leaf_entries(&leaf);
-        let Err(at) = entries.binary_search_by_key(&key, |e| e.key) else {
+        let Some(slot) = node::leaf_insert_point(&leaf, key) else {
             return Err(corrupt("duplicate row-id insert"));
         };
+        if tuple.len() <= node::MAX_TUPLE {
+            // An inline value is written straight from the caller's bytes.
+            let mut page = leaf;
+            if node::leaf_insert_at(&mut page, slot, key, tuple, false) {
+                return self.store.write_page(leaf_id, &page);
+            }
+        }
         let entry = self.make_entry(key, tuple)?;
-        let unpublished = entry.clone();
-        entries.insert(at, entry);
-        // Only a failed plain rewrite leaves the stub certainly unpublished; a split may already
-        // have written the stub into a reachable sibling before failing, and then the chain
-        // must stay.
-        let fits = Self::fits_one_leaf(&leaf, &entries);
+        if entry.overflow {
+            // A chained value's stub, written in place when it fits. The chain is already on disk
+            // and nothing references it until this write lands, so a failed write frees it.
+            let mut page = leaf;
+            if node::leaf_insert_at(&mut page, slot, key, &entry.stored, entry.overflow) {
+                return self
+                    .store
+                    .write_page(leaf_id, &page)
+                    .inspect_err(|_| self.discard_unpublished(&entry));
+            }
+        }
+        // The leaf is full: rebuild it from its entries and split. A split that fails part way
+        // may already have written the stub into a reachable sibling, so its chain stays.
+        let mut entries = node::leaf_entries(&leaf);
+        entries.insert(slot.index, entry);
         self.write_leaf_or_split(&path, leaf_id, &leaf, &entries)
-            .inspect_err(|_| {
-                if fits {
-                    self.discard_unpublished(&unpublished);
-                }
-            })
     }
 
     /// Whether `entries` rewrite `leaf` in place, without a split.
