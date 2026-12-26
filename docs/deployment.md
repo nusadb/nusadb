@@ -201,6 +201,15 @@ lived in memory: a bulk load into a table with a primary key and one more index 
 fifth slower, while lookups are as fast. Vector indexes (`USING hnsw`) are held in memory by the
 SQL layer whatever the bound, and reloaded from their saved graphs at open.
 
+A row goes into its table leaf in place: an insert moves only the rows after it in that page, and
+a leaf is rebuilt only when it splits. A statement adds its index entries in runs of 256, each run
+under one hold of the index and with one trip to the transaction table and one to the log, so
+concurrent writers spend little time queued on those. A `jsonb` document keeps an integer that is
+already in canonical form (digits with no leading zero, fitting 64 bits, not `-0`) as written
+instead of normalizing it, so storing a document of small integers costs about a third of what it
+did; the stored text is the same as before. A `json` value is only validated on the way in, whatever
+it holds.
+
 A checkpoint writes only the pages changed since the one before it, into a new segment, and a
 new image that names the older segments for every other page. Its cost grows with the changes,
 plus the image's directory of pages (20 bytes per page). Once the segments
