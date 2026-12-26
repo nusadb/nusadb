@@ -2860,43 +2860,60 @@ selected to create in).
 A routine's body resolves its unqualified names as they were when the routine was made, wherever
 it is called from and whoever calls it. `CREATE FUNCTION` and `CREATE PROCEDURE` keep with the
 routine the schemas of the `search_path` in force, with `"$user"` read for the role making it,
-leaving out a temporary schema and any schema that does not exist then. The body of a SQL function
-is also analyzed then, and each unqualified table, view, sequence (the name a `nextval`, `currval`
-or `setval` literal gives) and function it resolves is bound to the schema it was found in. When
-the routine runs, a bound name means that schema's object and nothing else: if the object has been
-dropped since, the call fails (`42P01` for a table or view, `42883` for a function), and another
-schema's object of the name never stands in for it. Any other name (one a SQL function's body could
-not resolve when it was made, a name in a NusaScript body, a name in a procedure's statements) is
-looked up in the kept schemas, in order. The `search_path` of the calling session plays no part,
-and neither do its temporary tables and sequences, except that a procedure's statements look in the
-session's temporary schema after the kept schemas, so that a procedure can work with a temporary
-table it makes; a temporary table never hides an object the kept schemas hold. A routine is never
-looked up in a temporary schema. Types are not looked up through a path: every type lives in
-`public`.
+leaving out a temporary schema and any schema that does not exist then. `"$user"` names the
+schema called after that role only when the role, or a superuser, owns it: a role with
+`CREATEDB` may make a schema of any free name, so one called after another role is left out of
+the record. The body is also analyzed then, a SQL function's expression, each statement of a
+NusaScript body or of a procedure, and each expression a NusaScript body evaluates, and each
+unqualified table, view, sequence (the name a `nextval`, `currval` or `setval` literal gives) and
+function it resolves is bound to the schema it was found in. A table the body finds in the
+session's temporary schema is not bound: that schema's name is another session's once this one
+ends. When the routine runs, a bound name means that schema's object and nothing else: if the
+object has been dropped since, the call fails, naming the routine (`table app.gate bound by
+function allowed() when it was created no longer exists`, `42P01` for a table or view, `42883` for
+a function), and another schema's object of the name never stands in for it. Any other name is
+looked up in the kept schemas, in order: one the analysis did not reach (it stops at the first
+name it cannot resolve, a variable or a parameter say) or that named nothing when the routine was
+made. The `search_path` of the calling session plays no part, and neither do its temporary tables
+and sequences, except that a procedure's statements look in the session's temporary schema after
+the kept schemas, so that a procedure can work with a temporary table it makes; a temporary table
+never hides an object the kept schemas hold. A routine is never looked up in a temporary schema.
+Types are not looked up through a path: every type lives in `public`.
+
+A name that named nothing when the routine was made is found where it is made later, in any of
+the kept schemas, `public` included, where every role may create by default. A function that a
+row-level security policy, or a view running with its owner's rights, calls should therefore
+qualify every name it reads (`app.gate`), or be made after the objects it reads, so that each
+name is bound; and the role making it should leave out of the path in force any schema it does
+not trust others not to create in. Inside a body, `current_schema()` reports the first kept
+schema, where an unqualified `CREATE` in the body creates, and `current_setting('search_path')`
+reports the kept schemas, not the caller's path.
 
 That holds for the body of a function a statement calls directly or through a view (one that runs
 with its owner's rights included), a materialized view as it is refreshed or kept up to date, a
 row-level security policy (its `USING` and its `WITH CHECK`) or a trigger's `WHEN`; for a trigger
 function, whoever's write fires it; for a procedure a `CALL` runs; for prepared statements and
 statements run again in a session alike; and for every routine a body calls in turn, each by its
-own record. An unqualified `CREATE` in a procedure's or a NusaScript body creates in the first kept
-schema. A name the body qualifies (`app.helper(v)`) means that schema's object, as anywhere. A
+own record. A column default and a `CHECK` constraint cannot call a user function (`42883` when
+a row is written), so no routine runs there. An unqualified `CREATE` in a procedure's or a
+NusaScript body creates in the first kept schema. A name the body qualifies (`app.helper(v)`) means that schema's object, as anywhere. A
 sequence name a NusaScript body or a procedure computes as it runs (`nextval(seq_name)`) is looked
 up in the kept schemas too; one a SQL function's body computes is looked up through the path of the
 session that calls it, so qualify such a name.
 
 A trigger's action statement (an `INSERT`, `UPDATE`, `DELETE` or `SELECT` rather than `EXECUTE
 FUNCTION`) runs for whoever writes the table, and resolves its names the same way, by a record
-`CREATE TRIGGER` keeps: the schemas of the `search_path` in force, and the schema each unqualified
-table, view, sequence and function of the statement was found in then, with `NEW` and `OLD`
-standing for rows of nulls. A writer's path, own schema and temporary tables never decide what the
+`CREATE TRIGGER` keeps: the schemas of the `search_path` in force, read as for a routine, and the
+schema each unqualified table, view, sequence and function of the statement was found in then,
+outside a temporary schema, with `NEW` and `OLD` standing for rows of nulls. A writer's path, own schema and temporary tables never decide what the
 action writes: a trigger that writes `audit` keeps writing the `audit` it was made over, and once
 that table is dropped the write that fires the trigger fails (`42P01`). A name the statement could
 not resolve when the trigger was made is looked up in the kept schemas. An `INSTEAD OF` trigger's
 action keeps the path only. `CREATE OR REPLACE TRIGGER` keeps the path in force then and binds the
 statement again. A trigger an earlier release made keeps no record: its action resolves its names
 as if made under the default path, `"$user", public`, with the owner of the trigger's table as
-`"$user"`. The function a trigger runs is the one `EXECUTE FUNCTION` named when the trigger was
+`"$user"` (the schema of that name counts only when the owner, or a superuser, owns it). The
+function a trigger runs is the one `EXECUTE FUNCTION` named when the trigger was
 created, and its body resolves its names by the function's record.
 
 A `DO` block is the session's own text and runs with the session's rights, so it resolves its
@@ -2908,7 +2925,8 @@ the body again. `ALTER FUNCTION ... OWNER TO` and `ALTER PROCEDURE ... OWNER TO`
 again through the path the routine keeps, to what its names resolve to at that time. A routine an
 earlier release made keeps no record: its body resolves its names as if the routine had been made
 under the default path, `"$user", public`, with the routine's owner as `"$user"`, and binds none of
-them until it is replaced or given to an owner.
+them until it is replaced or given to an owner. Here too the schema called after the owner counts
+only when the owner, or a superuser, owns it.
 
 A stored definition keeps calling the function it resolved when it was made: a later `search_path`
 (another role's schema put in front, say), or a function of the name made since in a schema ahead

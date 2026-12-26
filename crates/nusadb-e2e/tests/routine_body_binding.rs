@@ -1,9 +1,9 @@
-//! The body of a routine resolves its names as they were when the routine was made: a SQL
-//! function's unqualified tables, functions and sequences are bound to the schemas they resolved
-//! to then, and any other name of a routine body is looked up in the search path kept with it. The
-//! search path and the temporary objects of the role that calls it, directly or through a policy,
-//! a view, a materialized view, a trigger, a default, a `CHECK` or another routine, never change
-//! what it reads.
+//! The body of a routine resolves its names as they were when the routine was made: its
+//! unqualified tables, functions and sequences are bound to the schemas they resolved to then
+//! (never a temporary one), and any other name of a routine body is looked up in the search path
+//! kept with it. The search path and the temporary objects of the role that calls it, directly or
+//! through a policy, a view, a materialized view, a trigger or another routine, never change what
+//! it reads.
 
 #![allow(
     clippy::unwrap_used,

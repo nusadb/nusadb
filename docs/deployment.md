@@ -1264,6 +1264,15 @@ argument and qualify its names, or be made again under the path it needs (`SET s
 then `CREATE OR REPLACE`). `ALTER FUNCTION ... OWNER TO` also gives a routine a record, through the
 default path read for its new owner.
 
+In that default path, `"$user"` is the owner's schema only when the owner, or a superuser, owns
+it. A role with `CREATEDB` may make a schema of any free name, `nusadb-root` included, so a schema
+called after a routine's owner that another role made is passed over, and the body reads what the
+default schema holds. A routine made now keeps such a schema out of its record too. A NusaScript
+body and a procedure's statements now bind the tables they read when the routine is made, as a SQL
+function's body does, so a routine replaced or given a new owner on this release fails once such
+a table is dropped, rather than reading a table of the name in another schema of its path. A
+temporary table is never bound.
+
 The record is kept in a column of the routine's catalog row that the release before this one does
 not read, so the data format does not change and that release opens the directory unchanged. It
 resolves every routine's names as it always did, through the caller's path. A routine it makes or
@@ -1274,8 +1283,9 @@ for its owner.
 resolves its unqualified names as they were when the trigger was made, never through the
 `search_path` or the temporary tables of the session whose write fires it. A trigger an earlier
 release made keeps no record: its action resolves its names as if made under the default path,
-`"$user", public`, with the owner of the trigger's table as `"$user"`. A writer whose own schema or
-temporary table held a table of the name the action writes, `audit` say, used to have the action
+`"$user", public`, with the owner of the trigger's table as `"$user"` when that owner, or a
+superuser, owns the schema of its name, as for routines. A writer whose own schema or temporary
+table held a table of the name the action writes, `audit` say, used to have the action
 write that table; it now writes the table the default path finds for the table's owner. A trigger
 whose action relied on the writer's path should qualify its names, or be made again under the path
 it needs (`CREATE OR REPLACE TRIGGER`). As for routines, the record is kept after the columns the
