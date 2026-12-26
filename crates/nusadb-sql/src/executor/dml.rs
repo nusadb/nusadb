@@ -6382,22 +6382,21 @@ fn join_source(
     Ok(Some(source))
 }
 
-/// Find an UPDATE/DELETE's target rows through a **unique point lookup** — an `O(log n)` index probe
-/// in place of the `O(n)` full [`scan_table`].
+/// Find an UPDATE/DELETE's target rows through an index, the way a `SELECT` with the same `WHERE`
+/// finds its rows, in place of the full [`scan_table`].
 ///
-/// Returns `None` (the caller then full-scans) unless the `WHERE` resolves to an equality covering
-/// the whole key of a UNIQUE / PRIMARY KEY index (`WHERE pk = const`); a range, a non-unique bound,
-/// or no matching predicate keeps the sequential scan.
+/// Returns `None` (the caller then reads the whole table) when no index serves the `WHERE` (see
+/// [`target_scan`]). The `WHERE` is constant-folded first, exactly as a `SELECT`'s is before an
+/// index is chosen, so `id = 5::bigint` or a quoted `uuid` literal is a key like `id = 5`; the
+/// caller still applies the `WHERE` as written to every row found.
 ///
-/// Correctness: the returned set is a *superset* of the qualifying rows (an equality point lookup
-/// matches at most one row, and the caller always re-applies the full `WHERE` per row), so no
-/// qualifying row is missed and no extra row is affected. Restricting to a unique *point* lookup
-/// also bounds the result to ≤1 row, so there is no scan-order difference to reason about versus a
-/// sequential scan. Only the complete, plain-column indexes are offered as a path
-/// ([`scannable_indexes_of`] already drops still-building indexes; one keyed on expressions has no
-/// key columns and is skipped here). A partial unique index is a path only when the `WHERE`
-/// implies its predicate, exactly as for a `SELECT`; its predicate is resolved only when no index
-/// over every row already gives the point lookup.
+/// Correctness: the rows returned are a *superset* of the qualifying rows (an index read over the
+/// bounds the `WHERE` implies holds every row the `WHERE` keeps, and the caller re-applies the full
+/// `WHERE` per row), so no qualifying row is missed and no extra row is affected. They are visible
+/// under the statement's snapshot exactly as a full scan would see them, and a range or list read
+/// comes back in the order a full scan reads them (row address order), so row triggers fire and
+/// `RETURNING` rows come out in the same order as before; a unique point lookup or a list of unique
+/// keys keeps the order of its keys, as it always has.
 pub(super) fn try_point_get_rows(
     table: &TableSchema,
     filter: Option<&TypedExpr>,
@@ -6407,15 +6406,60 @@ pub(super) fn try_point_get_rows(
     let Some(filter) = filter else {
         return Ok(None);
     };
+    let folded = crate::planner::fold_constants(filter.clone());
+    let Some(found) = target_scan(table, &folded, engine, txn)? else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    for (lo, hi) in &found.ranges {
+        rows.extend(index_scan_table(
+            table,
+            &found.index,
+            lo,
+            hi,
+            found.key_columns,
+            engine,
+            txn,
+        )?);
+    }
+    if !found.unique {
+        // A row has one visible key per index, but two listed keys may meet one row only if the
+        // list repeats a key; the row is changed once either way.
+        rows.sort_by_key(|(tid, _)| *tid);
+        rows.dedup_by_key(|(tid, _)| *tid);
+    }
+    Ok(Some(rows))
+}
+
+/// The index read that finds the target rows of a plain `UPDATE` or `DELETE` of `table` under the
+/// constant-folded `WHERE` `filter`, or `None` for a full read.
+///
+/// A unique point lookup (`WHERE pk = const`, or a list of whole unique keys) is taken first, over
+/// the complete column indexes and then the unique partial ones whose predicate the `WHERE` implies,
+/// with no statistics needed: it reads at most one row per key. Otherwise the index is chosen
+/// exactly as for a `SELECT` with the same `WHERE` (ranges, a prefix of a composite key, a list of
+/// keys, a partial index the `WHERE` implies), weighed with the table's statistics when it has
+/// them, so a bound that keeps most of the table stays a full read. Under `SERIALIZABLE` only the
+/// unique point lookup is used: a full read of the table there also guards against a concurrent
+/// insert of a new matching row, which a range read through an index does not record.
+fn target_scan(
+    table: &TableSchema,
+    filter: &TypedExpr,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<TargetScan>, Error> {
     let (metas, partial) = point_metas(table, engine, txn)?;
-    // Reuse the SELECT index-selection (single source of truth for matching a predicate to an
-    // index), but take only a *unique point lookup*: a `SeqScan`-superset guarantee plus the
-    // bound of at most one row. No stats are passed: an equality on a unique whole key is always
-    // cheaper than a full scan, so the cost gate is unnecessary here.
-    let mut found = unique_point_scan(table, &metas, filter);
-    if found.is_none() && !partial.is_empty() {
+    // A unique point lookup: a `SeqScan`-superset guarantee plus the bound of at most one row per
+    // key. No stats are passed: an equality on a unique whole key is always cheaper than a full
+    // scan, so the cost gate is unnecessary here.
+    if let Some(found) = unique_point_scan(table, &metas, filter) {
+        return Ok(Some(found));
+    }
+    let partial_metas: Vec<crate::planner::IndexMeta> = if partial.is_empty() {
+        Vec::new()
+    } else {
         let predicates = super::partial_index_predicates(table);
-        let metas: Vec<crate::planner::IndexMeta> = partial
+        partial
             .into_iter()
             .filter_map(|(info, columns)| {
                 let (predicate, _) = predicates.get(info.predicate.as_deref()?)?;
@@ -6423,33 +6467,77 @@ pub(super) fn try_point_get_rows(
                     name: info.name,
                     columns,
                     key_exprs: Vec::new(),
-                    unique: true,
+                    unique: info.unique,
                     predicate: Some(predicate),
                 })
             })
-            .collect();
-        found = unique_point_scan(table, &metas, filter);
-    }
-    let Some((index, ranges, key_columns)) = found else {
-        return Ok(None);
+            .collect()
     };
-    let mut rows = Vec::new();
-    for (lo, hi) in &ranges {
-        rows.extend(index_scan_table(
-            table,
-            &index,
-            lo,
-            hi,
-            key_columns,
-            engine,
-            txn,
-        )?);
+    let unique_partial: Vec<crate::planner::IndexMeta> =
+        partial_metas.iter().filter(|m| m.unique).cloned().collect();
+    if !unique_partial.is_empty()
+        && let Some(found) = unique_point_scan(table, &unique_partial, filter)
+    {
+        return Ok(Some(found));
     }
-    Ok(Some(rows))
+    if matches!(
+        engine.txn_isolation(txn),
+        Some(nusadb_core::IsolationLevel::Serializable)
+    ) {
+        return Ok(None);
+    }
+    let mut all = metas;
+    all.extend(partial_metas);
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let stats = engine.table_stats(table.id)?;
+    let ctx = stats
+        .as_ref()
+        .map(|stats| super::cost::ScanStats::new(table, stats));
+    Ok(
+        match crate::planner::try_index_scan_for(table, &all, filter, ctx.as_ref()) {
+            Some(crate::planner::PhysicalOperator::IndexScan {
+                index,
+                lo,
+                hi,
+                key_columns,
+                unique_point,
+                ..
+            }) => Some(TargetScan {
+                index,
+                ranges: vec![(lo, hi)],
+                key_columns,
+                unique: unique_point,
+            }),
+            Some(crate::planner::PhysicalOperator::IndexPoints {
+                index,
+                points,
+                key_columns,
+                unique,
+                ..
+            }) => Some(TargetScan {
+                index,
+                ranges: points
+                    .into_iter()
+                    .map(|key| {
+                        (
+                            std::ops::Bound::Included(key.clone()),
+                            std::ops::Bound::Included(key),
+                        )
+                    })
+                    .collect(),
+                key_columns,
+                unique,
+            }),
+            _ => None,
+        },
+    )
 }
 
-/// The indexes of `table` a target row can be found through by key: the complete plain-column
-/// indexes over every row, and apart from them the unique partial ones with their key columns.
+/// The indexes of `table` a target row can be found through: the complete plain-column indexes
+/// over every row, and apart from them the partial ones with their key columns (their predicates
+/// are resolved only when the first are not enough).
 #[allow(
     clippy::type_complexity,
     reason = "two lists the one caller takes apart at once"
@@ -6485,10 +6573,8 @@ fn point_metas(
             continue;
         }
         if info.predicate.is_some() {
-            // Only a unique index can give a point lookup; its predicate waits for the second pass.
-            if info.unique {
-                partial.push((info, columns));
-            }
+            // Its predicate waits for the second pass.
+            partial.push((info, columns));
             continue;
         }
         metas.push(crate::planner::IndexMeta {
@@ -6503,8 +6589,8 @@ fn point_metas(
 }
 
 /// How `EXPLAIN` says the rows a plain `UPDATE` or `DELETE` of `table` changes are found: through
-/// the key index it looks them up in, by one key, a list of keys, or the keys an uncorrelated
-/// subquery returns, or by a full read.
+/// the index it reads them from (by one key or range, a list of keys, or the keys an uncorrelated
+/// subquery returns), or by a full read.
 ///
 /// # Errors
 /// Storage errors.
@@ -6518,24 +6604,24 @@ pub(super) fn describe_target_rows(
     let Some(filter) = filter else {
         return Ok(full);
     };
-    let (metas, _) = point_metas(table, engine, txn)?;
-    let mut sampled = filter.clone();
+    let mut sampled = crate::planner::fold_constants(filter.clone());
     let from_subquery = sample_subquery_lists(&mut sampled);
-    Ok(match unique_point_scan(table, &metas, &sampled) {
-        Some((index, _, _)) if from_subquery => {
+    Ok(match target_scan(table, &sampled, engine, txn)? {
+        Some(found) if from_subquery => {
             format!(
-                "IndexScan: {} using {index} (keys from a subquery)",
-                table.name
+                "IndexScan: {} using {} (keys from a subquery)",
+                table.name, found.index
             )
         },
-        Some((index, ranges, _)) if ranges.len() > 1 => {
+        Some(found) if found.ranges.len() > 1 => {
             format!(
-                "IndexScan: {} using {index} ({} keys)",
+                "IndexScan: {} using {} ({} keys)",
                 table.name,
-                ranges.len()
+                found.index,
+                found.ranges.len()
             )
         },
-        Some((index, _, _)) => format!("IndexScan: {} using {index}", table.name),
+        Some(found) => format!("IndexScan: {} using {}", table.name, found.index),
         None => full,
     })
 }
@@ -6593,9 +6679,14 @@ fn sample_subquery_lists(filter: &mut TypedExpr) -> bool {
     }
 }
 
-/// Unique point lookups: the index name, the key range of each, and how many key columns a range
-/// bounds.
-type PointRange = (String, Vec<KeyRange>, usize);
+/// An index read that finds target rows: the index, the key range of each read, how many key
+/// columns a range bounds, and whether each range is a unique point (at most one row).
+struct TargetScan {
+    index: String,
+    ranges: Vec<KeyRange>,
+    key_columns: usize,
+    unique: bool,
+}
 
 /// The bounds of one index key range.
 type KeyRange = (
@@ -6609,7 +6700,7 @@ fn unique_point_scan(
     table: &TableSchema,
     metas: &[crate::planner::IndexMeta],
     filter: &TypedExpr,
-) -> Option<PointRange> {
+) -> Option<TargetScan> {
     match crate::planner::try_point_get_index(table, metas, filter) {
         Some(crate::planner::PhysicalOperator::IndexScan {
             index,
@@ -6618,16 +6709,21 @@ fn unique_point_scan(
             key_columns,
             unique_point: true,
             ..
-        }) => Some((index, vec![(lo, hi)], key_columns)),
+        }) => Some(TargetScan {
+            index,
+            ranges: vec![(lo, hi)],
+            key_columns,
+            unique: true,
+        }),
         Some(crate::planner::PhysicalOperator::IndexPoints {
             index,
             points,
             key_columns,
             unique: true,
             ..
-        }) => Some((
+        }) => Some(TargetScan {
             index,
-            points
+            ranges: points
                 .into_iter()
                 .map(|key| {
                     (
@@ -6637,7 +6733,8 @@ fn unique_point_scan(
                 })
                 .collect(),
             key_columns,
-        )),
+            unique: true,
+        }),
         _ => None,
     }
 }

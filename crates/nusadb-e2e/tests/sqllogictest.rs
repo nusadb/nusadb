@@ -1568,6 +1568,11 @@ fn slt_p3_bytea_keys() {
 }
 
 #[test]
+fn slt_p2_dml_index_ranges() {
+    run_slt("tests/slt/p2_dml/dml_index_ranges.slt");
+}
+
+#[test]
 fn slt_p1_index_word_column_names() {
     run_slt("tests/slt/p1_ddl/index_word_column_names.slt");
 }

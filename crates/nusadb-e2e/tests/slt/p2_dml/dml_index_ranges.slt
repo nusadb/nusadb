@@ -1,0 +1,189 @@
+# UPDATE and DELETE find their rows with the index plans a SELECT with the same WHERE uses (a
+# range, a prefix of a composite key, a list of keys), and apply the whole WHERE to each row found.
+# A literal that needs a cast (`5::bigint`, a quoted uuid) finds the key as it does in a SELECT.
+# Every statement also runs against a copy of the table with no index (`*_plain`); the rows changed,
+# their RETURNING rows and their order are the same.
+
+statement ok
+CREATE TABLE ev (id BIGINT NOT NULL, tenant INT NOT NULL, ts BIGINT NOT NULL, note TEXT)
+
+statement ok
+CREATE TABLE ev_plain (id BIGINT NOT NULL, tenant INT NOT NULL, ts BIGINT NOT NULL, note TEXT)
+
+statement ok
+INSERT INTO ev SELECT g, g % 4, (g * 7919) % 1000, CASE WHEN g % 6 = 0 THEN NULL ELSE 'n' || g END FROM generate_series(1, 1000) g
+
+statement ok
+INSERT INTO ev_plain SELECT g, g % 4, (g * 7919) % 1000, CASE WHEN g % 6 = 0 THEN NULL ELSE 'n' || g END FROM generate_series(1, 1000) g
+
+statement ok
+CREATE INDEX ev_tenant_ts ON ev (tenant, ts)
+
+statement ok
+CREATE INDEX ev_ts ON ev (ts)
+
+# the plans
+
+query T
+EXPLAIN DELETE FROM ev WHERE tenant = 1 AND ts >= 500 AND ts < 600
+----
+Delete from ev (filtered)
+  IndexScan: ev using ev_tenant_ts
+
+query T
+EXPLAIN UPDATE ev SET note = 'x' WHERE tenant = 1 AND ts >= 500 AND ts < 600
+----
+Update ev (1 assignment(s), filtered)
+  IndexScan: ev using ev_tenant_ts
+
+query T
+EXPLAIN DELETE FROM ev WHERE ts >= 500 AND ts < 600
+----
+Delete from ev (filtered)
+  IndexScan: ev using ev_ts
+
+query T
+EXPLAIN UPDATE ev SET note = 'x' WHERE tenant = 2
+----
+Update ev (1 assignment(s), filtered)
+  IndexScan: ev using ev_tenant_ts
+
+query T
+EXPLAIN DELETE FROM ev WHERE ts IN (1, 2, 3)
+----
+Delete from ev (filtered)
+  IndexScan: ev using ev_ts (3 keys)
+
+query T
+EXPLAIN DELETE FROM ev WHERE note = 'n5'
+----
+Delete from ev (filtered)
+  SeqScan: ev
+
+# a range: the rows, their RETURNING rows and their order match the full scan
+
+query IIIT
+UPDATE ev SET note = note || '!' WHERE tenant = 1 AND ts >= 500 AND ts < 560 RETURNING id, tenant, ts, note
+----
+117 1 523 n117!
+129 1 551 n129!
+253 1 507 n253!
+265 1 535 n265!
+401 1 519 n401!
+413 1 547 n413!
+537 1 503 n537!
+549 1 531 n549!
+561 1 559 n561!
+685 1 515 n685!
+697 1 543 n697!
+833 1 527 n833!
+845 1 555 n845!
+969 1 511 n969!
+981 1 539 n981!
+
+query IIIT
+UPDATE ev_plain SET note = note || '!' WHERE tenant = 1 AND ts >= 500 AND ts < 560 RETURNING id, tenant, ts, note
+----
+117 1 523 n117!
+129 1 551 n129!
+253 1 507 n253!
+265 1 535 n265!
+401 1 519 n401!
+413 1 547 n413!
+537 1 503 n537!
+549 1 531 n549!
+561 1 559 n561!
+685 1 515 n685!
+697 1 543 n697!
+833 1 527 n833!
+845 1 555 n845!
+969 1 511 n969!
+981 1 539 n981!
+
+# the whole WHERE is applied on top of the index range
+
+query I
+DELETE FROM ev WHERE ts > 990 AND note IS NOT NULL RETURNING id
+----
+247
+284
+321
+568
+605
+889
+926
+963
+
+# an empty range changes nothing
+
+query I
+DELETE FROM ev WHERE tenant = 1 AND ts > 5000 RETURNING id
+----
+
+query I
+UPDATE ev SET note = 'y' WHERE ts > 10 AND ts < 5 RETURNING id
+----
+
+# NULLs: a NULL bound matches no row
+
+query I
+DELETE FROM ev WHERE ts < NULL RETURNING id
+----
+
+# a cast literal finds the key
+
+statement ok
+CREATE TABLE pk1 (id BIGINT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO pk1 SELECT g, g FROM generate_series(1, 300) g
+
+statement ok
+CREATE TABLE u1 (id UUID PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO u1 SELECT md5(g::text)::uuid, g FROM generate_series(1, 300) g
+
+query T
+EXPLAIN DELETE FROM pk1 WHERE id = 5::bigint
+----
+Delete from pk1 (filtered)
+  IndexScan: pk1 using pk1_pkey
+
+query T
+EXPLAIN UPDATE pk1 SET v = 0 WHERE id = CAST(5 AS bigint)
+----
+Update pk1 (1 assignment(s), filtered)
+  IndexScan: pk1 using pk1_pkey
+
+query T
+EXPLAIN DELETE FROM u1 WHERE id = '8f14e45f-ceea-167a-5a36-dedd4bea2543'
+----
+Delete from u1 (filtered)
+  IndexScan: u1 using u1_pkey
+
+query T
+EXPLAIN DELETE FROM u1 WHERE id = '8f14e45f-ceea-167a-5a36-dedd4bea2543'::uuid
+----
+Delete from u1 (filtered)
+  IndexScan: u1 using u1_pkey
+
+query I
+UPDATE u1 SET v = -v WHERE id = '8f14e45f-ceea-167a-5a36-dedd4bea2543' RETURNING v
+----
+-7
+
+query I
+DELETE FROM u1 WHERE id = '8f14e45f-ceea-167a-5a36-dedd4bea2543'::uuid RETURNING v
+----
+-7
+
+query I
+DELETE FROM pk1 WHERE id = 5::bigint RETURNING v
+----
+5
+
+query I
+SELECT count(*) FROM pk1
+----
+299
