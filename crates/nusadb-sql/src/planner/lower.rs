@@ -1208,7 +1208,7 @@ fn best_points_scan(
             let part = KeyPart::Column(col);
             let found = key_part_bounds(conjuncts, &part, stats);
             let (values, share) =
-                if let Some(value) = found.eq.and_then(|v| coerce_index_bound(v, column.ty)) {
+                if let Some(value) = found.eq.and_then(|v| key_value(v, column.ty)) {
                     (vec![value], found.eq_selectivity)
                 } else if let Some((values, conjunct)) = listed_values(conjuncts, col, column.ty) {
                     // `= ANY (array)` is estimated as the list of its values, as `IN` is.
@@ -1391,10 +1391,7 @@ fn listed_values<'a>(
             if matches!(value, ast::Value::Null) {
                 continue;
             }
-            if !is_index_safe_value(value) {
-                return None;
-            }
-            let value = coerce_index_bound(value, ty)?;
+            let value = key_value(value, ty)?;
             if !values.contains(&value) {
                 values.push(value);
             }
@@ -1442,15 +1439,9 @@ fn index_rank(
 ) -> Option<IndexRank> {
     let part_bounds = |part: &KeyPart<'_>, ty: ColumnType| {
         let found = key_part_bounds(conjuncts, part, None);
-        let eq = found
-            .eq
-            .is_some_and(|v| coerce_index_bound(v, ty).is_some());
-        let range = found
-            .lo
-            .is_some_and(|(v, _)| coerce_index_bound(v, ty).is_some())
-            || found
-                .hi
-                .is_some_and(|(v, _)| coerce_index_bound(v, ty).is_some());
+        let eq = found.eq.is_some_and(|v| key_value(v, ty).is_some());
+        let range = found.lo.is_some_and(|(v, _)| key_value(v, ty).is_some())
+            || found.hi.is_some_and(|(v, _)| key_value(v, ty).is_some());
         (eq, range)
     };
     let (mut prefix, mut range, mut parts) = (0_usize, false, 0_usize);
@@ -1532,7 +1523,7 @@ fn index_shape<'i>(
         let ty = *ty;
         let found = key_part_bounds(conjuncts, part, None);
         // Equality extends the key prefix; it must coerce exactly to the part's type.
-        if let Some(key_val) = found.eq.and_then(|v| coerce_index_bound(v, ty)) {
+        if let Some(key_val) = found.eq.and_then(|v| key_value(v, ty)) {
             prefix.push(key_val);
             continue;
         }
@@ -1540,10 +1531,10 @@ fn index_shape<'i>(
         // (the retained filter removes the extra rows: a superset scan).
         let lo = found
             .lo
-            .and_then(|(v, inc)| coerce_index_bound(v, ty).map(|c| (c, inc)));
+            .and_then(|(v, inc)| key_value(v, ty).map(|c| (c, inc)));
         let hi = found
             .hi
-            .and_then(|(v, inc)| coerce_index_bound(v, ty).map(|c| (c, inc)));
+            .and_then(|(v, inc)| key_value(v, ty).map(|c| (c, inc)));
         if lo.is_some() || hi.is_some() {
             range = Some((lo, hi));
         }
@@ -2229,10 +2220,8 @@ fn predicate_is_exactly_the_index_range(
             && ord == col
             && let (TypedExprKind::Literal(low_value), TypedExprKind::Literal(high_value)) =
                 (&low.kind, &high.kind)
-            && is_index_safe_value(low_value)
-            && is_index_safe_value(high_value)
-            && coerce_index_bound(low_value, col_ty).is_some()
-            && coerce_index_bound(high_value, col_ty).is_some()
+            && key_value(low_value, col_ty).is_some()
+            && key_value(high_value, col_ty).is_some()
         {
             lower += 1;
             upper += 1;
@@ -2241,8 +2230,7 @@ fn predicate_is_exactly_the_index_range(
         let Some((ord, op, value)) = col_op_literal(conjunct) else {
             return false;
         };
-        if ord != col || !is_index_safe_value(value) || coerce_index_bound(value, col_ty).is_none()
-        {
+        if ord != col || key_value(value, col_ty).is_none() {
             return false;
         }
         match op {
@@ -2330,7 +2318,22 @@ const fn is_index_safe_value(value: &ast::Value) -> bool {
             | ast::Value::Uuid(_)
             | ast::Value::Macaddr(_)
             | ast::Value::Macaddr8(_)
+            | ast::Value::Bytes(_)
     )
+}
+
+/// The key value a literal compared with a key part of type `ty` stands for: the one rule every
+/// index path (a range or point read, a list of keys, an ordered read capped at the `LIMIT`) uses to
+/// turn a literal into a key. The literal must be a value whose key bytes compare exactly like the
+/// value ([`is_index_safe_value`]) and must convert exactly to the part's type
+/// ([`coerce_index_bound`]): an integer literal against a `BIGINT` or `SMALLINT` key is that key's
+/// value, as all three share one integer form, and against a `NUMERIC` key it widens exactly.
+/// `None` for `NULL` (equal to nothing) and for a literal no key can stand for.
+fn key_value(value: &ast::Value, ty: ColumnType) -> Option<ast::Value> {
+    if matches!(value, ast::Value::Null) || !is_index_safe_value(value) {
+        return None;
+    }
+    coerce_index_bound(value, ty)
 }
 
 /// Coerce a constant index-bound value to the index column's type so its order-preserving encoding

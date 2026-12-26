@@ -1,0 +1,221 @@
+# A BYTEA key, a primary key included, answers equality and range bounds through its index,
+# alone or as part of a composite key, in SELECT, UPDATE and DELETE. The rows are the ones a copy
+# of the table with no index (`*_plain`) returns.
+
+statement ok
+CREATE TABLE b1 (id BYTEA NOT NULL, v INT NOT NULL)
+
+statement ok
+INSERT INTO b1 SELECT decode(md5(g::text), 'hex'), g FROM generate_series(1, 500) g
+
+statement ok
+INSERT INTO b1 VALUES ('\x', 0), ('\x00', -1), ('\x0000', -2), ('\x0001', -3), ('\x61', -4), ('\x6100', -5), ('\x6101', -6)
+
+statement ok
+CREATE TABLE b1_plain AS SELECT * FROM b1
+
+statement ok
+CREATE UNIQUE INDEX b1_id ON b1 (id)
+
+query T
+EXPLAIN SELECT v FROM b1 WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'::bytea
+----
+Project (1 column(s))
+  Filter
+    IndexScan: b1 using b1_id
+
+query I
+SELECT v FROM b1 WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'::bytea
+----
+7
+
+query T
+EXPLAIN SELECT v FROM b1 WHERE id >= '\x8f' AND id < '\x90'
+----
+Project (1 column(s))
+  Filter
+    IndexScan: b1 using b1_id
+
+query I rowsort
+SELECT v FROM b1 WHERE id >= '\x8f' AND id < '\x90'
+----
+178
+179
+268
+416
+7
+
+query I rowsort
+SELECT v FROM b1_plain WHERE id >= '\x8f' AND id < '\x90'
+----
+178
+179
+268
+416
+7
+
+# an empty value, zero bytes and prefixes order like the values
+
+query I
+SELECT v FROM b1 WHERE id < '\x01' ORDER BY id
+----
+0
+-1
+-2
+-3
+363
+168
+381
+
+query I
+SELECT v FROM b1_plain WHERE id < '\x01' ORDER BY id
+----
+0
+-1
+-2
+-3
+363
+168
+381
+
+query I
+SELECT v FROM b1 WHERE id > '\x61' AND id <= '\x6101' ORDER BY id DESC
+----
+-6
+-5
+
+query I
+SELECT v FROM b1 WHERE id = '\x'
+----
+0
+
+query I
+SELECT v FROM b1 WHERE id = '\x00'
+----
+-1
+
+query I
+SELECT count(*) FROM b1 WHERE id BETWEEN '\x00' AND '\x0001'
+----
+3
+
+query I
+SELECT count(*) FROM b1_plain WHERE id BETWEEN '\x00' AND '\x0001'
+----
+3
+
+query I
+SELECT count(*) FROM b1 WHERE id = NULL
+----
+0
+
+# UPDATE and DELETE find the row through the key
+
+query T
+EXPLAIN UPDATE b1 SET v = 0 WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'::bytea
+----
+Update b1 (1 assignment(s), filtered)
+  IndexScan: b1 using b1_id
+
+query I
+UPDATE b1 SET v = v * 100 WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'::bytea RETURNING v
+----
+700
+
+query T
+EXPLAIN DELETE FROM b1 WHERE id IN ('\x6100', '\x6101')
+----
+Delete from b1 (filtered)
+  IndexScan: b1 using b1_id (2 keys)
+
+query I rowsort
+DELETE FROM b1 WHERE id IN ('\x6100', '\x6101') RETURNING v
+----
+-5
+-6
+
+# a BYTEA primary key
+
+statement ok
+CREATE TABLE bp (id BYTEA PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO bp SELECT decode(md5(g::text), 'hex'), g FROM generate_series(1, 300) g
+
+query T
+EXPLAIN DELETE FROM bp WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'
+----
+Delete from bp (filtered)
+  IndexScan: bp using bp_pkey
+
+query T
+EXPLAIN UPDATE bp SET v = 0 WHERE id >= '\x8f' AND id < '\x90'
+----
+Update bp (1 assignment(s), filtered)
+  IndexScan: bp using bp_pkey
+
+query I rowsort
+UPDATE bp SET v = -v WHERE id >= '\x8f' AND id < '\x90' RETURNING v
+----
+-178
+-179
+-268
+-7
+
+query I
+SELECT v FROM bp WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543'::bytea
+----
+-7
+
+query I
+DELETE FROM bp WHERE id = '\x8f14e45fceea167a5a36dedd4bea2543' RETURNING v
+----
+-7
+
+# a composite key with a BYTEA column after the leading one
+
+statement ok
+CREATE TABLE b2 (k INT NOT NULL, h BYTEA NOT NULL, v INT)
+
+statement ok
+INSERT INTO b2 SELECT g % 3, decode(lpad(to_hex(g), 4, '0'), 'hex'), g FROM generate_series(1, 300) g
+
+statement ok
+CREATE TABLE b2_plain AS SELECT * FROM b2
+
+statement ok
+CREATE INDEX b2_k_h ON b2 (k, h)
+
+query T
+EXPLAIN SELECT v FROM b2 WHERE k = 1 AND h >= '\x0010' ORDER BY h LIMIT 3
+----
+Limit 3
+  Project (1 column(s))
+    Filter
+      IndexScan: b2 using b2_k_h
+
+query I
+SELECT v FROM b2 WHERE k = 1 AND h >= '\x0010' ORDER BY h LIMIT 3
+----
+16
+19
+22
+
+query I
+SELECT v FROM b2_plain WHERE k = 1 AND h >= '\x0010' ORDER BY h LIMIT 3
+----
+16
+19
+22
+
+query I
+SELECT v FROM b2 WHERE k = 2 AND h < '\x0010' ORDER BY h DESC LIMIT 2
+----
+14
+11
+
+query I
+SELECT v FROM b2_plain WHERE k = 2 AND h < '\x0010' ORDER BY h DESC LIMIT 2
+----
+14
+11
