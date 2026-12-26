@@ -6,6 +6,18 @@
 //! A view, a policy, a trigger or a routine naming a dropped sequence or type refuses it too. And a
 //! routine or a trigger action that keeps a schema by name passes over a schema of that name that
 //! another role made since: it does not read what that role put there.
+//!
+//! The fixture `dangling_policies.wal` is the log of a data directory an earlier build wrote, which
+//! let a table or schema be dropped under a policy of another table:
+//!
+//! - the roles `bob` and `alice` (`CREATEDB`);
+//! - `secrets (id, body)` holding two rows under the policy `gate`, `FOR SELECT USING ((SELECT
+//!   bool_or(on_) FROM app.flags))`, and `notes (id)` holding two rows under `notes_gate`, the same
+//!   over `gone`; both readable by `bob`, with row-level security on;
+//! - `memos (id)` holding two rows under `kept`, the same over `switch`, which holds `true`; both
+//!   readable by `bob`;
+//! - then `DROP TABLE gone` and `DROP SCHEMA app CASCADE`, which left `gate` and `notes_gate`
+//!   reading names whose objects were gone.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +29,12 @@
 
 mod wire_session;
 
-use wire_session::{Conn, Db, ok, one, refusal, refused, session};
+use std::path::Path;
+use std::sync::Arc;
+
+use nusadb_btree::BtreeEngine;
+use nusadb_core::StorageEngine;
+use wire_session::{Conn, Db, ok, one, open, refusal, refused, session};
 
 /// `bob`, who reads `secrets` under a policy; `alice`, who may make schemas.
 async fn readers(db: &mut Db) -> Conn {
@@ -394,4 +411,97 @@ async fn a_named_sequence_type_or_function_is_held_by_its_readers() {
     ] {
         ok(&mut db.root, sql).await;
     }
+}
+
+/// The engine over a copy of the fixture's log in `dir`.
+fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
+    let wal = dir.join("btree.wal");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dangling_policies.wal"),
+        &wal,
+    )
+    .expect("copy the fixture");
+    Arc::new(BtreeEngine::open(&wal).expect("open the engine"))
+}
+
+/// A policy an earlier build left reading a dropped table or schema is found as the database opens
+/// and reads as `false` from then on: an object made again under the name, by a role that may make
+/// schemas or by a superuser, grants no row. A policy that reads what exists is left alone, and a
+/// new text for a frozen policy lets it go.
+#[tokio::test]
+async fn a_policy_an_earlier_build_left_dangling_grants_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    assert_eq!(
+        nusadb_sql::freeze_dangling_policies(&*engine).unwrap(),
+        [
+            "policy gate on table secrets",
+            "policy notes_gate on table notes"
+        ]
+    );
+    // Found once: a later open reports nothing new.
+    assert!(
+        nusadb_sql::freeze_dangling_policies(&*engine)
+            .unwrap()
+            .is_empty()
+    );
+    let mut root = open(&engine, "nusadb-root").await;
+    let mut alice = open(&engine, "alice").await;
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM memos").await, "2");
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM secrets").await, "0");
+    // `alice` makes `app.flags` again, holding `true`.
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.flags (on_ BOOLEAN)",
+        "INSERT INTO app.flags VALUES (true)",
+        "GRANT USAGE ON SCHEMA app TO bob",
+        "GRANT SELECT ON app.flags TO bob",
+    ] {
+        ok(&mut alice, sql).await;
+    }
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM secrets").await, "0");
+    // So does a superuser make `gone` again.
+    for sql in [
+        "CREATE TABLE public.gone (on_ BOOLEAN)",
+        "INSERT INTO public.gone VALUES (true)",
+        "GRANT SELECT ON public.gone TO bob",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM notes").await, "0");
+    // A change of roles alone keeps the texts, and the policy frozen; so does a rename.
+    ok(&mut root, "ALTER POLICY notes_gate ON notes TO bob").await;
+    ok(
+        &mut root,
+        "ALTER POLICY notes_gate ON notes RENAME TO gate2",
+    )
+    .await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM notes").await, "0");
+    // A new text is read afresh.
+    ok(
+        &mut root,
+        "ALTER POLICY gate2 ON notes USING ((SELECT bool_or(on_) FROM public.gone))",
+    )
+    .await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM notes").await, "2");
+    // The frozen policy survives a restart, and dropping it lets the table be read by the rest.
+    drop((root, alice, bob));
+    // The sessions' tasks let go of the engine as they see their connections close.
+    while Arc::strong_count(&engine) > 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    drop(engine);
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).expect("reopen"));
+    let mut root = open(&engine, "nusadb-root").await;
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM secrets").await, "0");
+    ok(&mut root, "DROP POLICY gate ON secrets").await;
+    ok(
+        &mut root,
+        "CREATE POLICY gate ON secrets FOR SELECT USING ((SELECT bool_or(on_) FROM app.flags))",
+    )
+    .await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM secrets").await, "2");
 }

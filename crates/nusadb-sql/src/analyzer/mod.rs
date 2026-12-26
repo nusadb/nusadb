@@ -888,6 +888,10 @@ pub struct PolicyDef {
     pub using: Option<String>,
     /// `WITH CHECK` write predicate as canonical SQL, or `None`.
     pub check: Option<String>,
+    /// Whether the policy was found reading an object that no longer existed as the database
+    /// opened, and has kept its texts since: each of its predicates then reads as `false`, so it
+    /// grants no row and lets no row through.
+    pub dangling: bool,
 }
 
 /// A SQL scalar function as the [`Catalog`] reports it for inlining.

@@ -1945,6 +1945,12 @@ a query reads it. A name that only appears in a string or a comment of a routine
 up a drop, since a body is matched by its text as well; replace the body to let it go. Objects of a
 session's temporary schema are left out: they go with the session.
 
+A policy an earlier release left reading a table or schema that no longer exists is found when the
+server opens the database, and is logged once at `WARN`. From then on each of its expressions reads
+as `false`, so it grants no row and lets no row through, even after an object of the name is made
+again, by any role. `ALTER POLICY` with a new `USING` or `WITH CHECK`, or `DROP POLICY` and
+`CREATE POLICY`, lets it go; a change of its roles or its name keeps it as it is.
+
 `CREATE DATABASE` needs the `CREATEDB` attribute, or a superuser, and the role that runs it owns the
 new database; `nusadb_databases` lists each database with its `owner`. `DROP DATABASE` and
 `ALTER DATABASE` are for the database's owner or a superuser. `ALTER DATABASE ... RENAME TO` also

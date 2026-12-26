@@ -5930,6 +5930,134 @@ fn policy_binding_key(schema: &str, table: &str, policy: &str) -> String {
     format!("{schema}\t{table}\t{policy}")
 }
 
+/// The catalog of the row-level security policies found reading an object that no longer existed
+/// as the database opened (see [`freeze_dangling_policies`]): each row holds the policy's key in
+/// [`POLICY_BINDINGS_CATALOG`] and its `USING` and `WITH CHECK` texts then, joined by a NUL, in the
+/// shape of [`VIEW_CATALOG`]. While a policy's texts are the recorded ones, each of them reads as
+/// `false`, so the policy grants no row and lets no row through, whatever is made later under the
+/// names it read. Replacing either text, or dropping the policy, lets it go.
+const DANGLING_POLICIES_CATALOG: &str = "nusadb_dangling_policies";
+
+/// The `USING` and `WITH CHECK` texts of a policy as [`DANGLING_POLICIES_CATALOG`] keeps them.
+fn policy_texts(using: Option<&str>, check: Option<&str>) -> String {
+    format!(
+        "{}\u{0}{}",
+        using.unwrap_or_default(),
+        check.unwrap_or_default()
+    )
+}
+
+/// Move what the catalogs keep under the policy key `old` to `new`: the names its texts were bound
+/// to, and whether it was found reading a dropped object.
+fn move_policy_records(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    for catalog in [POLICY_BINDINGS_CATALOG, DANGLING_POLICIES_CATALOG] {
+        let record = load_view_def(engine, txn, catalog, old)?;
+        delete_view_def(engine, txn, catalog, new)?;
+        if let Some(record) = record {
+            delete_view_def(engine, txn, catalog, old)?;
+            store_view_def(engine, txn, catalog, new, &record)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep every row-level security policy that reads a table, view or schema that does not exist
+/// reading as `false` from now on, as the catalog `nusadb_dangling_policies` records.
+///
+/// An earlier release let such an object be dropped under a policy of another table; a later
+/// object under the name, made by anyone, would otherwise be what the policy reads. Run as a
+/// database opens, before any session; returns each policy it froze, as `policy p on table s.t`,
+/// the ones frozen at an earlier open left out.
+///
+/// # Errors
+/// Storage errors; the transaction is rolled back.
+pub fn freeze_dangling_policies(engine: &dyn StorageEngine) -> Result<Vec<String>, Error> {
+    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    let outcome = session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+        freeze_dangling_policies_in(engine, txn)
+    });
+    match outcome {
+        Ok(frozen) => {
+            deferred::commit(engine, txn)?;
+            Ok(frozen)
+        },
+        Err(e) => {
+            let _ = deferred::rollback(engine, txn);
+            Err(e)
+        },
+    }
+}
+
+/// The body of [`freeze_dangling_policies`], in `txn`.
+fn freeze_dangling_policies_in(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let mut frozen = Vec::new();
+    let catalog = ExecCatalog::new(engine, txn);
+    for (schema, table, policy) in all_policies(engine, txn)? {
+        let Some(on) = engine.lookup_table_as_of_in(txn, &schema, &table)? else {
+            continue;
+        };
+        let key = policy_binding_key(&schema, &table, &policy.name);
+        let texts = policy_texts(policy.using.as_deref(), policy.check.as_deref());
+        if load_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?.as_deref()
+            == Some(texts.as_str())
+        {
+            continue;
+        }
+        let names = lookup_policy_bindings(engine, txn, &schema, &table, &policy)?;
+        let dangles = [policy.using.as_deref(), policy.check.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|sql| {
+                let (outcome, _) = crate::analyzer::stored_calls(
+                    crate::analyzer::StoredText::Policy {
+                        sql,
+                        table: &on,
+                        names: names.clone(),
+                    },
+                    &catalog,
+                );
+                matches!(
+                    outcome,
+                    Err(Error::TableNotFound { .. } | Error::SchemaNotFound { .. })
+                )
+            });
+        if dangles {
+            store_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key, &texts)?;
+            frozen.push(format!(
+                "policy {} on table {}",
+                policy.name,
+                crate::analyzer::qualified_display(&schema, &table)
+            ));
+        }
+    }
+    Ok(frozen)
+}
+
+/// The keys and texts of every policy [`DANGLING_POLICIES_CATALOG`] holds.
+fn dangling_policies(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::collections::HashMap<String, String>, Error> {
+    Ok(
+        ddl::scan_text_catalog(engine, txn, DANGLING_POLICIES_CATALOG, &[2])?
+            .into_iter()
+            .filter_map(|row| {
+                <[String; 2]>::try_from(row)
+                    .ok()
+                    .map(<(String, String)>::from)
+            })
+            .collect(),
+    )
+}
+
 /// Record what the names of the policy `p` was made as were bound to.
 fn store_policy_bindings(
     engine: &dyn StorageEngine,
@@ -6924,12 +7052,9 @@ fn delete_policy_row(
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
     }
-    delete_view_def(
-        engine,
-        txn,
-        POLICY_BINDINGS_CATALOG,
-        &policy_binding_key(schema, table, name),
-    )?;
+    let key = policy_binding_key(schema, table, name);
+    delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+    delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     Ok(present)
 }
 
@@ -6962,12 +7087,9 @@ pub(super) fn delete_policies_for_table(
         engine.delete(txn, cat.id, tid)?;
     }
     for name in names {
-        delete_view_def(
-            engine,
-            txn,
-            POLICY_BINDINGS_CATALOG,
-            &policy_binding_key(schema, table, &name),
-        )?;
+        let key = policy_binding_key(schema, table, &name);
+        delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+        delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     }
     Ok(())
 }
@@ -7000,17 +7122,12 @@ pub(super) fn rename_policies_for_table(
         }
         // The policy keeps the names it was bound to.
         if let Some(ast::Value::Text(name)) = row.get(1) {
-            let old_key = policy_binding_key(schema, old, name);
-            if let Some(record) = load_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)? {
-                delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
-                store_view_def(
-                    engine,
-                    txn,
-                    POLICY_BINDINGS_CATALOG,
-                    &policy_binding_key(schema, new, name),
-                    &record,
-                )?;
-            }
+            move_policy_records(
+                engine,
+                txn,
+                &policy_binding_key(schema, old, name),
+                &policy_binding_key(schema, new, name),
+            )?;
         }
         // `decode_policy_row` appends the schema to a legacy row, so every row re-encodes at the
         // current width.
@@ -7175,6 +7292,12 @@ fn run_create_policy(
         }
     }
     let cat = ensure_policy_catalog(engine, txn)?;
+    // A policy found reading a dropped object stays so while `ALTER POLICY` keeps both its texts.
+    let key = policy_binding_key(&p.schema, &p.table, &p.name);
+    let texts = policy_texts(p.using.as_deref(), p.check.as_deref());
+    let still_dangling = p.replace
+        && load_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?.as_deref()
+            == Some(texts.as_str());
     if p.replace {
         delete_policy_row(engine, txn, &p.schema, &p.table, &p.name)?;
     } else if lookup_policies_for(engine, txn, &p.schema, &p.table)?
@@ -7199,6 +7322,9 @@ fn run_create_policy(
     let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
     engine.insert(txn, cat, &bytes)?;
     store_policy_bindings(engine, txn, p)?;
+    if still_dangling {
+        store_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key, &texts)?;
+    }
     Ok(if p.replace {
         ExecutionResult::PolicyAltered
     } else {
@@ -7276,14 +7402,12 @@ fn run_rename_policy(
     }
     // The policy keeps the names it was bound to; a record left under the new name by a policy
     // that is gone is not taken over.
-    let old_key = policy_binding_key(&p.schema, &p.table, &p.name);
-    let new_key = policy_binding_key(&p.schema, &p.table, &p.new_name);
-    let record = load_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
-    delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &new_key)?;
-    if let Some(record) = record {
-        delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &old_key)?;
-        store_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &new_key, &record)?;
-    }
+    move_policy_records(
+        engine,
+        txn,
+        &policy_binding_key(&p.schema, &p.table, &p.name),
+        &policy_binding_key(&p.schema, &p.table, &p.new_name),
+    )?;
     routine_deps::rename_policy(engine, txn, &p.schema, &p.table, &p.name, &p.new_name)?;
     Ok(ExecutionResult::PolicyAltered)
 }
@@ -7327,6 +7451,7 @@ fn policies_where(
     let mut out = Vec::new();
     // The names of the roles, read once and only when a role list holds more than one entry.
     let mut role_names: Option<Vec<String>> = None;
+    let dangling = dangling_policies(engine, txn)?;
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         let row = decode_policy_row(&bytes)?;
@@ -7372,6 +7497,15 @@ fn policies_where(
                     roles_ambiguous,
                     using: (!using.is_empty()).then(|| using.clone()),
                     check: (!check.is_empty()).then(|| check.clone()),
+                    dangling: dangling
+                        .get(&policy_binding_key(row_schema, t, name))
+                        .is_some_and(|texts| {
+                            *texts
+                                == policy_texts(
+                                    (!using.is_empty()).then_some(using.as_str()),
+                                    (!check.is_empty()).then_some(check.as_str()),
+                                )
+                        }),
                 },
             ));
         }

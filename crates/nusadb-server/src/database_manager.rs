@@ -511,6 +511,7 @@ impl DatabaseManager {
             settle_incremental_views(&engine, name);
             settle_materialized_views(&engine, name);
             sync_routine_dependencies(&engine, name);
+            freeze_dangling_policies(&engine, name);
         }
         // Before any session reaches it: the owner and grant keys an earlier release could give to
         // two objects. A database whose keys cannot be read is not opened, so no session decides
@@ -2400,6 +2401,29 @@ fn sync_routine_dependencies(engine: &BtreeEngine, db: &str) {
             db,
             error = %e,
             "could not record the functions stored definitions call; the next open tries again"
+        ),
+    }
+}
+
+/// Keep every row-level security policy that reads a dropped object reading as `false` (see
+/// [`freeze_dangling_policies`](nusadb_sql::freeze_dangling_policies)), before any session can make
+/// an object under the name it reads. Each policy frozen now is logged as a warning; a failure is
+/// logged as an error and the database still opens, and the next open tries again.
+fn freeze_dangling_policies(engine: &BtreeEngine, db: &str) {
+    match nusadb_sql::freeze_dangling_policies(engine) {
+        Ok(frozen) => {
+            for policy in &frozen {
+                tracing::warn!(
+                    db,
+                    "{policy} reads a table or schema that no longer exists; it grants no row \
+                     and lets no row through until it is given new expressions or dropped"
+                );
+            }
+        },
+        Err(e) => tracing::error!(
+            db,
+            error = %e,
+            "could not look for policies that read dropped objects; the next open tries again"
         ),
     }
 }

@@ -1636,6 +1636,12 @@ fn combine_rls_policies(
         let Some(sql) = pick(&policy) else {
             continue;
         };
+        // A policy found reading a dropped object grants nothing and lets nothing through.
+        let sql = if policy.dangling {
+            "false".to_owned()
+        } else {
+            sql
+        };
         let expr = crate::parser::parse_expression(&sql)?;
         // The policy's names mean what they resolved to when it was made; a policy made without a
         // record reads the default schema's objects, never ones the session's path puts first.

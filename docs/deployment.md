@@ -1962,6 +1962,15 @@ its current owner, or `CREATE OR REPLACE`, to keep the owners as they are now. D
 The owners are kept in the record column the release before this one does not read, so the data
 format does not change.
 
+A policy an earlier release left reading a table or schema that no longer exists is found the first
+time this release opens the database, named in the log at `WARN`, and from then on grants no row and
+lets no row through. That is recorded in a new catalog, `nusadb_dangling_policies`, which the release
+before this one does not read: opened with that release again, such a policy reads whatever has been
+made under the name since, as it did there. Before going back, drop or redefine the policies the log
+named. A routine or trigger an earlier release made that names a schema dropped before the upgrade
+is not found that way; if a role other than its owner, or a superuser, could make that schema again,
+re-create the routine or trigger.
+
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
 `CREATE MATERIALIZED VIEW` makes it in the current schema, which for a role with a schema of its
