@@ -348,6 +348,48 @@ fn concurrent_batches_into_one_index() {
     }
 }
 
+/// A key whose earlier row was deleted still has that row's entry in a unique index, so the check
+/// for it has to read the table to see the row is gone. That entry goes alone, part way through a
+/// batch, and the batch carries on in runs after it.
+#[test]
+fn a_key_of_a_deleted_row_in_the_middle_of_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    let s;
+    let want;
+    {
+        let engine = BtreeEngine::open(&wal).unwrap();
+        s = setup(&engine);
+        let mut sorted: Vec<Vec<u8>> = (0..ROWS).map(key).collect();
+        sorted.sort();
+        let reused = sorted[sorted.len() / 2].clone();
+        let txn = engine.begin(RC).unwrap();
+        let old = engine.insert(txn, s.table, &reused).unwrap();
+        engine
+            .index_insert_batch(txn, s.unique, vec![(reused.clone(), old)])
+            .unwrap();
+        engine.commit(txn).unwrap();
+        let txn = engine.begin(RC).unwrap();
+        engine.delete(txn, s.table, old).unwrap();
+        engine.commit(txn).unwrap();
+
+        let txn = engine.begin(RC).unwrap();
+        let tids = insert_rows(&engine, txn, s.table, 0, ROWS);
+        let entries: Vec<(Vec<u8>, Tid)> = (0..ROWS).map(key).zip(tids).collect();
+        engine.index_insert_batch(txn, s.unique, entries).unwrap();
+        engine.commit(txn).unwrap();
+        want = index_rows(&engine, s.unique);
+        assert_eq!(want.len(), ROWS as usize);
+        assert!(want.iter().any(|(_, k)| *k == reused));
+    }
+    let engine = BtreeEngine::open(&wal).unwrap();
+    assert_eq!(
+        index_rows(&engine, s.unique),
+        want,
+        "after replaying the log"
+    );
+}
+
 /// Entries for an index build over `rows` committed rows: the shape of a large backfill chunk.
 fn committed_rows(engine: &BtreeEngine, table: TableId, rows: u32) -> Vec<(Vec<u8>, Tid)> {
     let txn = engine.begin(RC).unwrap();
