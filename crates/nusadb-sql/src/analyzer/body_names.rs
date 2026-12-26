@@ -37,6 +37,7 @@ pub(super) fn script_body_bindings(
     let names = Arc::new(RoutineNames {
         bindings: NameBindings::default(),
         path: path.to_vec(),
+        ..Default::default()
     });
     let ((), bindings) = super::recording_bindings(|| {
         super::view_path::in_routine_body_of(catalog, &names, false, |body| {

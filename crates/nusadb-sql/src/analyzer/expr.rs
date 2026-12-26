@@ -1386,6 +1386,7 @@ pub(super) fn sql_function_body_bindings(
     let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: path.to_vec(),
+        ..Default::default()
     });
     let params = super::BodyParams::here(name, param_names, args, None);
     let ((), bindings) = super::recording_bindings(|| {

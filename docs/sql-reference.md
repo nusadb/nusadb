@@ -2983,6 +2983,18 @@ trigger's table as `"$user"` (the schema of that name counts only when the owner
 owns it). The function a trigger runs is the one `EXECUTE FUNCTION` named when the trigger was
 created, and its body resolves its names by the function's record.
 
+A routine and a trigger's action also keep, for each schema they name (on the kept path, in a
+binding, or qualified in the text), the role that owned it when they were made. A schema is the same
+one later only while it is owned by that role, by the routine's owner (the owner of the trigger's
+table, for a trigger), or by a superuser. A schema dropped and made again under the name by another
+role, or given to another role with `ALTER SCHEMA ... OWNER TO`, is not: it leaves the kept path, a
+name bound to it is not found there, and a qualified name of it finds nothing, so the body never
+reads or writes what that role put there. A call that needs it fails with `42P01`, naming the
+schema. `CREATE OR REPLACE`, or `ALTER FUNCTION ... OWNER TO` / `ALTER PROCEDURE ... OWNER TO`,
+notes the owners as they are then, which is the way to keep a routine working after a schema it
+reads changes hands. A routine or trigger an earlier release made, or one made before owners were
+kept, trusts a schema of its owner or of a superuser only.
+
 A `DO` block is the session's own text and runs with the session's rights, so it resolves its
 names through the session's `search_path` and its temporary tables first, as a statement does,
 except that a `DO` block run from a routine's body resolves them as that body does.

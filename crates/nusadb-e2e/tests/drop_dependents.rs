@@ -3,7 +3,9 @@
 //!
 //! A policy or a trigger of another table that reads a dropped relation refuses the drop, and goes
 //! with it under `CASCADE`. A routine whose body reads a dropped object refuses the drop either way.
-//! A view, a policy, a trigger or a routine naming a dropped sequence or type refuses it too.
+//! A view, a policy, a trigger or a routine naming a dropped sequence or type refuses it too. And a
+//! routine or a trigger action that keeps a schema by name passes over a schema of that name that
+//! another role made since: it does not read what that role put there.
 
 #![allow(
     clippy::unwrap_used,
@@ -153,6 +155,77 @@ async fn a_function_a_policy_calls_holds_up_the_drop_of_what_it_reads() {
     }
     plant(&mut db.alice, "app", "flags").await;
     assert_eq!(one(&mut bob, COUNT).await, "0");
+}
+
+/// A function made under the default path keeps the schema named after its owner in its path. Once
+/// that schema is dropped and `alice`, who may make schemas, makes one of the name, the function
+/// passes over it: a name its body did not bind when it was made is not answered by her table.
+#[tokio::test]
+async fn a_routine_passes_over_a_schema_another_role_made_under_a_kept_name() {
+    let mut db = Db::new().await;
+    let mut bob = readers(&mut db).await;
+    for sql in [
+        "CREATE SCHEMA \"nusadb-root\"",
+        // Made before the table it reads exists, so the name is looked up in the kept path.
+        "CREATE FUNCTION public.late() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN (SELECT bool_or(open) FROM gate_late); END $$",
+        "CREATE TABLE public.gate_late (open BOOLEAN)",
+        "INSERT INTO public.gate_late VALUES (false)",
+        "GRANT SELECT ON public.gate_late TO bob",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    secrets(&mut db).await;
+    ok(
+        &mut db.root,
+        "CREATE POLICY p ON public.secrets FOR SELECT USING (late())",
+    )
+    .await;
+    assert_eq!(one(&mut db.root, "SELECT late()").await, "false");
+    assert_eq!(one(&mut bob, COUNT).await, "0");
+
+    ok(&mut db.root, "DROP SCHEMA \"nusadb-root\"").await;
+    plant(&mut db.alice, "\"nusadb-root\"", "gate_late").await;
+    assert_eq!(one(&mut bob, COUNT).await, "0");
+    assert_eq!(one(&mut db.root, "SELECT late()").await, "false");
+
+    // It reads the default schema's table, which goes on deciding.
+    ok(&mut db.root, "UPDATE public.gate_late SET open = true").await;
+    assert_eq!(one(&mut bob, COUNT).await, "2");
+}
+
+/// A routine keeps the owner of each schema it names: a schema another ordinary role owned when the
+/// routine was made keeps answering, while a schema given to such a role since answers nothing, and
+/// a call that needs it fails, naming the schema. Given to its owner again, the routine notes the
+/// owners as they are then.
+#[tokio::test]
+async fn a_schema_given_to_another_role_answers_nothing_until_the_routine_is_bound_again() {
+    let mut db = Db::new().await;
+    readers(&mut db).await;
+    plant(&mut db.alice, "tenant", "flags").await;
+    for sql in [
+        "CREATE SCHEMA ops",
+        "CREATE TABLE ops.flags (open BOOLEAN)",
+        "INSERT INTO ops.flags VALUES (false)",
+        "CREATE FUNCTION public.ops_open() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT (SELECT bool_or(open) FROM ops.flags) $$",
+        "CREATE FUNCTION public.tenant_open() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT (SELECT bool_or(open) FROM tenant.flags) $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT ops_open()").await, "false");
+    assert_eq!(one(&mut db.root, "SELECT tenant_open()").await, "true");
+    ok(&mut db.root, "ALTER SCHEMA ops OWNER TO alice").await;
+    let message = refusal(&mut db.root, "SELECT ops_open()", "42P01").await;
+    assert!(message.contains("schema ops"), "{message}");
+    assert_eq!(one(&mut db.root, "SELECT tenant_open()").await, "true");
+    ok(
+        &mut db.root,
+        "ALTER FUNCTION ops_open() OWNER TO \"nusadb-root\"",
+    )
+    .await;
+    assert_eq!(one(&mut db.root, "SELECT ops_open()").await, "false");
 }
 
 /// A trigger action writing `ops.audit`, by its qualified name or bound to `ops` when it was made:

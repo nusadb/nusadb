@@ -701,6 +701,7 @@ pub(super) fn run_create_function(
                 txn,
                 &plan.names,
                 &super::session_ctx::current_user(),
+                &plan.body,
             )?
             .encode(),
         ),
@@ -719,7 +720,9 @@ pub(super) fn run_create_function(
 /// `"$user"` the path was read for: a schema of its name that another role owns
 /// ([`own_schema_trusted`]) is left out of the path, and so is any binding to it. A record that
 /// binds a type name outside the default schema raises the data format before it is written
-/// ([`super::object_schema::mark_schema_type_names`]).
+/// ([`super::object_schema::mark_schema_type_names`]). The record notes the owner of each schema
+/// it names, and of each schema `text` (the body or the action) names qualified, so that a schema
+/// dropped and made again by another role is told from it later ([`trusted_names`]).
 ///
 /// # Errors
 /// Propagates storage errors; `40001` while another transaction raises the data format.
@@ -728,6 +731,7 @@ pub(super) fn kept_names(
     txn: TxnId,
     names: &crate::analyzer::RoutineNames,
     role: &str,
+    text: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let foreign =
         names.path.iter().any(|schema| schema == role) && !own_schema_trusted(engine, txn, role)?;
@@ -747,7 +751,141 @@ pub(super) fn kept_names(
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
     }
-    Ok(crate::analyzer::RoutineNames { bindings, path })
+    let mut kept = crate::analyzer::RoutineNames {
+        bindings,
+        path,
+        ..Default::default()
+    };
+    let mut schemas = kept.schemas();
+    for schema in qualifiers(text) {
+        if !schemas.contains(&schema) {
+            schemas.push(schema);
+        }
+    }
+    let mut noted = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema_exists(engine, &schema)? {
+            noted.push(schema);
+        }
+    }
+    let objects: Vec<(ast::ObjectKind, String)> = noted
+        .iter()
+        .map(|schema| (ast::ObjectKind::Schema, schema.clone()))
+        .collect();
+    let owners = crate::rbac::decided_owners(engine, txn, &objects)?;
+    kept.owners = noted.into_iter().zip(owners).collect();
+    Ok(kept)
+}
+
+/// Every name `text` spells before a dot, as a schema of a qualified name would stand: an unquoted
+/// one folded to lower case, a quoted one as written, inside string literals too (a sequence a
+/// `nextval` literal names). Erring toward more names, of which only schemas that exist count.
+fn qualifiers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars.get(i).copied().unwrap_or_default();
+        let (name, next) = if c == '"' {
+            let mut name = String::new();
+            let mut j = i + 1;
+            loop {
+                match (chars.get(j).copied(), chars.get(j + 1).copied()) {
+                    (Some('"'), Some('"')) => {
+                        name.push('"');
+                        j += 2;
+                    },
+                    (Some('"') | None, _) => break,
+                    (Some(ch), _) => {
+                        name.push(ch);
+                        j += 1;
+                    },
+                }
+            }
+            (name, j + 1)
+        } else if is_part(c) {
+            let mut j = i;
+            while chars.get(j).copied().is_some_and(is_part) {
+                j += 1;
+            }
+            let word: String = chars.get(i..j).unwrap_or_default().iter().collect();
+            (word.to_lowercase(), j)
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut k = next;
+        while chars.get(k).copied().is_some_and(char::is_whitespace) {
+            k += 1;
+        }
+        if chars.get(k).copied() == Some('.') && !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+        i = next.max(i + 1);
+    }
+    out
+}
+
+/// `names`, the record of a routine or trigger whose owner is `owner` (the owner of the trigger's
+/// table, for a trigger), with every schema it names that is not the one it was made over shut off
+/// ([`crate::analyzer::RoutineNames::distrust`]): a schema now owned by a role that is neither
+/// `owner`, a superuser nor the role the record noted as its owner when it was made. Such a schema
+/// was dropped and made again under the name by another role (or given away to one), so what is
+/// in it never answers the body; a call that needs it fails instead. A record that noted no owners
+/// (kept before owners were) trusts a schema of `owner` or a superuser only.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn trusted_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: crate::analyzer::RoutineNames,
+    owner: (ast::ObjectKind, String),
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let schemas: Vec<String> = names
+        .schemas()
+        .into_iter()
+        .filter(|schema| {
+            schema != nusadb_core::PUBLIC_SCHEMA
+                && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+                && crate::analyzer::distrusted_schema(schema).is_none()
+                && engine.lookup_schema(schema).ok().flatten().is_some()
+        })
+        .collect();
+    if schemas.is_empty() {
+        return Ok(names);
+    }
+    let mut objects: Vec<(ast::ObjectKind, String)> = schemas
+        .iter()
+        .map(|schema| (ast::ObjectKind::Schema, schema.clone()))
+        .collect();
+    objects.push(owner);
+    let mut holders = crate::rbac::decided_owners(engine, txn, &objects)?;
+    let owner = holders.pop().unwrap_or_default();
+    let mut superusers: Vec<(String, bool)> = Vec::new();
+    let mut distrusted = Vec::new();
+    for (schema, holder) in schemas.into_iter().zip(holders) {
+        if holder == owner || names.noted_owner(&schema) == Some(holder.as_str()) {
+            continue;
+        }
+        let known = superusers
+            .iter()
+            .find(|(role, _)| *role == holder)
+            .map(|(_, superuser)| *superuser);
+        let superuser = if let Some(superuser) = known {
+            superuser
+        } else {
+            let superuser = holder == crate::BOOTSTRAP_SUPERUSER
+                || crate::rbac::lookup_role(engine, txn, &holder)?.is_some_and(|r| r.superuser);
+            superusers.push((holder.clone(), superuser));
+            superuser
+        };
+        if !superuser {
+            distrusted.push(schema);
+        }
+    }
+    Ok(names.distrust(distrusted))
 }
 
 /// Whether the schema named after `role` is one a routine of `role` may resolve its names
@@ -804,6 +942,7 @@ pub(super) fn default_names_for(
     Ok(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: routine_search_path(crate::search_path_schemas_for(None, || own.clone())),
+        ..Default::default()
     })
 }
 
@@ -866,8 +1005,13 @@ pub(super) fn rebind_function(
     let names = kept_names(
         engine,
         txn,
-        &crate::analyzer::RoutineNames { bindings, path },
+        &crate::analyzer::RoutineNames {
+            bindings,
+            path,
+            ..Default::default()
+        },
         &owner,
+        &f.body,
     )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
@@ -1083,7 +1227,15 @@ impl DecodedFunction {
     /// default path read for its owner.
     fn into_def(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<FunctionDef, Error> {
         let names = match self.record {
-            Some(names) => names,
+            Some(names) => trusted_names(
+                engine,
+                txn,
+                names,
+                (
+                    ast::ObjectKind::Function,
+                    routine_key(&self.schema, &self.name),
+                ),
+            )?,
             None => default_routine_names(
                 engine,
                 txn,
@@ -1447,6 +1599,7 @@ mod tests {
         let names = crate::analyzer::RoutineNames {
             bindings: crate::analyzer::NameBindings::default(),
             path: vec!["app".to_owned(), "public".to_owned()],
+            ..Default::default()
         };
         let mut values = row::decode(&nine, &FUNCTION_CATALOG_SCHEMA_V9).expect("nine columns");
         values.push(text(&names.encode()));

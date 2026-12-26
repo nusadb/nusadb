@@ -143,6 +143,7 @@ pub(super) fn run_create_procedure(
                 txn,
                 &plan.names,
                 &super::session_ctx::current_user(),
+                &plan.body,
             )?
             .encode(),
         ),
@@ -488,7 +489,17 @@ impl DecodedProc {
                     &self.name,
                 )
             },
-            |names| Ok(names.clone()),
+            |names| {
+                super::function::trusted_names(
+                    engine,
+                    txn,
+                    names.clone(),
+                    (
+                        ast::ObjectKind::Procedure,
+                        super::function::routine_key(&self.schema, &self.name),
+                    ),
+                )
+            },
         )
     }
 
@@ -775,8 +786,13 @@ pub(super) fn rebind_procedure(
     let names = super::function::kept_names(
         engine,
         txn,
-        &crate::analyzer::RoutineNames { bindings, path },
+        &crate::analyzer::RoutineNames {
+            bindings,
+            path,
+            ..Default::default()
+        },
         &owner,
+        &proc.body,
     )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;

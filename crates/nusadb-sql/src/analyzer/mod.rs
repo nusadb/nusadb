@@ -62,7 +62,7 @@ pub(crate) use sql_function_body::{
     SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
 };
 use typecheck::*;
-pub use view_path::{NameBindings, RoutineNames};
+pub use view_path::{NameBindings, RoutineNames, distrusted_schema};
 use window::*;
 
 /// Schema-resolution port used by the analyzer.
@@ -1345,6 +1345,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                     RoutineNames {
                         bindings: body_names::script_body_bindings(&cp.body, &path, catalog),
                         path,
+                        ..Default::default()
                     }
                 },
                 body: cp.body,
@@ -1444,7 +1445,11 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 returns_trigger: cf.returns_trigger,
                 body: cf.body,
                 attributes: cf.attributes,
-                names: RoutineNames { bindings, path },
+                names: RoutineNames {
+                    bindings,
+                    path,
+                    ..Default::default()
+                },
             }))
         },
         ast::Statement::DropFunction(df) => Ok(LogicalPlan::DropFunction(DropFunctionPlan {

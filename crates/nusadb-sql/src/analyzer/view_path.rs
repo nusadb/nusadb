@@ -157,6 +157,40 @@ impl NameBindings {
         }
     }
 
+    /// Every schema a name is bound to, each as often as it is bound.
+    pub fn schemas(&self) -> impl Iterator<Item = &String> {
+        self.relations
+            .iter()
+            .chain(&self.sequences)
+            .chain(&self.functions)
+            .chain(&self.types)
+            .map(|(_, schema)| schema)
+    }
+
+    /// The bindings with each name bound to one of `shut` bound instead to a schema no object is
+    /// in: the name of the schema after a NUL, which [`distrusted_schema`] reads back.
+    #[must_use]
+    pub fn shut_off(&self, shut: &[String]) -> Self {
+        let redirect = |entries: &[(String, String)]| -> Vec<(String, String)> {
+            entries
+                .iter()
+                .map(|(name, schema)| {
+                    if shut.contains(schema) {
+                        (name.clone(), format!("{DISTRUSTED_PREFIX}{schema}"))
+                    } else {
+                        (name.clone(), schema.clone())
+                    }
+                })
+                .collect()
+        };
+        Self {
+            relations: redirect(&self.relations),
+            sequences: redirect(&self.sequences),
+            functions: redirect(&self.functions),
+            types: redirect(&self.types),
+        }
+    }
+
     /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
     /// name is the one a definition reads).
     pub(crate) fn bind_relation(&mut self, name: &str, schema: &str) {
@@ -266,6 +300,15 @@ pub struct RoutineNames {
     pub bindings: NameBindings,
     /// The schemas a name the bindings do not hold is looked up in, in order.
     pub path: Vec<String>,
+    /// The role that owned each schema the record names when it was made: the schemas of the path
+    /// and of the bindings, and those the body names qualified. A schema dropped since and made
+    /// again by another role is not the one the routine was made over (see
+    /// [`RoutineNames::distrust`]). Empty for a record kept before owners were.
+    pub owners: Vec<(String, String)>,
+    /// The schemas the record names that are not the ones it was made over: nothing in them
+    /// answers the body, by a binding, through the path or by a qualified name. Never written;
+    /// found as the routine is read (see [`RoutineNames::distrust`]).
+    pub distrusted: Vec<String>,
 }
 
 impl Default for RoutineNames {
@@ -274,46 +317,138 @@ impl Default for RoutineNames {
         Self {
             bindings: NameBindings::default(),
             path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+            owners: Vec::new(),
+            distrusted: Vec::new(),
         }
     }
 }
 
-/// The mark a routine record starts with, so text of another form is told from it.
+/// The mark a routine record of the first form starts with: the path and the bindings.
 const ROUTINE_RECORD: char = '1';
 
+/// The mark a routine record that keeps the owners of its schemas starts with.
+const ROUTINE_RECORD_WITH_OWNERS: char = '2';
+
+/// The schema a name bound to a distrusted schema is looked up in instead: the name of the schema
+/// after a NUL, which no schema's name starts with, so nothing is found there.
+const DISTRUSTED_PREFIX: char = '\u{0}';
+
+/// Each text of `parts`, written as its byte length, a colon, and the bytes.
+fn push_parts<'p>(out: &mut String, parts: impl IntoIterator<Item = &'p String>) {
+    for part in parts {
+        out.push_str(&part.len().to_string());
+        out.push(':');
+        out.push_str(part);
+    }
+}
+
+/// The texts [`push_parts`] wrote at the start of `rest`, up to a NUL, and what follows the NUL.
+fn read_parts(mut rest: &str) -> Option<(Vec<String>, &str)> {
+    let mut parts = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix('\u{0}') {
+            return Some((parts, after));
+        }
+        let (len, tail) = rest.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        parts.push(tail.get(..len)?.to_owned());
+        rest = tail.get(len..)?;
+    }
+}
+
 impl RoutineNames {
-    /// The record as text: the mark `1`, each schema of the path written as its byte
-    /// length, a colon, and the bytes, then a NUL and the [`NameBindings::encode`] text.
+    /// The record as text: the mark `2`, each schema of the path written as its byte length, a
+    /// colon, and the bytes, then a NUL, each schema and its owner written the same way, a NUL,
+    /// and the [`NameBindings::encode`] text.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut out = String::from(ROUTINE_RECORD);
-        for schema in &self.path {
-            out.push_str(&schema.len().to_string());
-            out.push(':');
-            out.push_str(schema);
-        }
+        let mut out = String::from(ROUTINE_RECORD_WITH_OWNERS);
+        push_parts(&mut out, &self.path);
+        out.push('\u{0}');
+        push_parts(
+            &mut out,
+            self.owners
+                .iter()
+                .flat_map(|(schema, owner)| [schema, owner]),
+        );
         out.push('\u{0}');
         out.push_str(&self.bindings.encode());
         out
     }
 
-    /// The record [`encode`](Self::encode) wrote, or `None` for text it did not write.
+    /// The record [`encode`](Self::encode) wrote, or one of the first form, or `None` for text of
+    /// neither.
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
-        let mut path = Vec::new();
-        let mut rest = text.strip_prefix(ROUTINE_RECORD)?;
-        loop {
-            if let Some(bindings) = rest.strip_prefix('\u{0}') {
-                return Some(Self {
-                    bindings: NameBindings::decode(bindings)?,
-                    path,
-                });
-            }
-            let (len, tail) = rest.split_once(':')?;
-            let len: usize = len.parse().ok()?;
-            path.push(tail.get(..len)?.to_owned());
-            rest = tail.get(len..)?;
+        if let Some(rest) = text.strip_prefix(ROUTINE_RECORD) {
+            let (path, bindings) = read_parts(rest)?;
+            return Some(Self {
+                bindings: NameBindings::decode(bindings)?,
+                path,
+                owners: Vec::new(),
+                distrusted: Vec::new(),
+            });
         }
+        let rest = text.strip_prefix(ROUTINE_RECORD_WITH_OWNERS)?;
+        let (path, rest) = read_parts(rest)?;
+        let (owners, bindings) = read_parts(rest)?;
+        if owners.len() % 2 != 0 {
+            return None;
+        }
+        let owners = owners
+            .chunks(2)
+            .filter_map(|pair| match pair {
+                [schema, owner] => Some((schema.clone(), owner.clone())),
+                _ => None,
+            })
+            .collect();
+        Some(Self {
+            bindings: NameBindings::decode(bindings)?,
+            path,
+            owners,
+            distrusted: Vec::new(),
+        })
+    }
+
+    /// The owner the record noted for `schema` when it was made, if it noted one.
+    #[must_use]
+    pub fn noted_owner(&self, schema: &str) -> Option<&str> {
+        self.owners
+            .iter()
+            .find(|(s, _)| s == schema)
+            .map(|(_, owner)| owner.as_str())
+    }
+
+    /// Every schema the record names: those of the path, of the bindings and of the owners it
+    /// noted, each once.
+    #[must_use]
+    pub fn schemas(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for schema in self
+            .path
+            .iter()
+            .chain(self.bindings.schemas())
+            .chain(self.owners.iter().map(|(schema, _)| schema))
+        {
+            if !out.contains(schema) {
+                out.push(schema.clone());
+            }
+        }
+        out
+    }
+
+    /// The record with `distrusted` shut off: those schemas leave the path, a name bound to one of
+    /// them is looked up where nothing is found, and a qualified name of one of them finds nothing
+    /// in the body (see [`Self::distrusted`]).
+    #[must_use]
+    pub fn distrust(mut self, distrusted: Vec<String>) -> Self {
+        if distrusted.is_empty() {
+            return self;
+        }
+        self.path.retain(|schema| !distrusted.contains(schema));
+        self.bindings = self.bindings.shut_off(&distrusted);
+        self.distrusted = distrusted;
+        self
     }
 }
 
@@ -345,6 +480,15 @@ pub(super) fn explain_dropped(
 ) -> Error {
     if super::recording_bindings_now() {
         return error;
+    }
+    if let Some(shut) = distrusted_named(&error, names) {
+        return Error::Coded {
+            message: format!(
+                "schema {shut} is not the one {label} was created over: another role owns it now; \
+                 replace the routine, or give it to its owner again, to use the schema as it is now"
+            ),
+            sqlstate: "42P01",
+        };
     }
     let (kind, name, schema, sqlstate) = match &error {
         Error::TableNotFound { name } => match names.bindings.relation_schema(name) {
@@ -387,6 +531,44 @@ pub(super) fn explain_dropped(
         ),
         sqlstate,
     }
+}
+
+/// The distrusted schema (see [`RoutineNames::distrusted`]) whose object `error` failed to find:
+/// a name the record bound to it, or a qualified name of it.
+fn distrusted_named<'n>(error: &Error, names: &'n RoutineNames) -> Option<&'n str> {
+    if names.distrusted.is_empty() {
+        return None;
+    }
+    let (bound, name) = match error {
+        Error::TableNotFound { name } => (names.bindings.relation_schema(name), name.as_str()),
+        Error::FunctionNotFound { name } => (names.bindings.function_schema(name), name.as_str()),
+        Error::ObjectNotFound(message) => {
+            let name = missing_type_name(message).unwrap_or_default();
+            (names.bindings.type_schema(name), name)
+        },
+        Error::SchemaNotFound { name } => (None, name.as_str()),
+        _ => return None,
+    };
+    if let Some(shut) = bound.and_then(distrusted_schema) {
+        return names
+            .distrusted
+            .iter()
+            .find(|s| *s == shut)
+            .map(String::as_str);
+    }
+    let qualifier = super::split_qualified(name).0.unwrap_or(name);
+    names
+        .distrusted
+        .iter()
+        .find(|s| *s == qualifier)
+        .map(String::as_str)
+}
+
+/// The schema a binding [`NameBindings::shut_off`] redirected was bound to, or `None` for any other
+/// schema name.
+#[must_use]
+pub fn distrusted_schema(schema: &str) -> Option<&str> {
+    schema.strip_prefix(DISTRUSTED_PREFIX)
 }
 
 /// The bare type name a "type ... does not exist" message names, quoted with a backquote or a
@@ -484,6 +666,20 @@ impl<'a> Bound<'a> {
         self.body
             .as_ref()
             .filter(|body| super::routine_body() == Some(body.mark))
+    }
+
+    /// Whether `schema` is one the body being analyzed now may not read: a schema its record names
+    /// that was dropped and made again by another role since (see [`RoutineNames::distrusted`]).
+    fn shut(&self, schema: &str) -> bool {
+        self.answering_body()
+            .is_some_and(|body| body.names.distrusted.iter().any(|s| s == schema))
+    }
+
+    /// [`Self::shut`] for the schema of the qualified name `name`.
+    fn shut_qualified(&self, name: &str) -> bool {
+        super::split_qualified(name)
+            .0
+            .is_some_and(|schema| self.shut(schema))
     }
 
     /// The session's temporary schema, when the body looks in it after its path.
@@ -634,6 +830,9 @@ impl Catalog for Bound<'_> {
     }
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
         if super::split_qualified(name).0.is_some() {
+            if self.shut_qualified(name) {
+                return Ok(None);
+            }
             return self.inner.lookup_table(name);
         }
         if let Some(body) = self.answering_body() {
@@ -650,6 +849,9 @@ impl Catalog for Bound<'_> {
         )
     }
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
+        if self.shut(schema) {
+            return Ok(None);
+        }
         self.inner.lookup_table_in(schema, name)
     }
     fn bound_relation(&self, name: &str) -> Option<String> {
@@ -692,6 +894,9 @@ impl Catalog for Bound<'_> {
         self.type_(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        if self.shut(schema) {
+            return Ok(None);
+        }
         self.inner.lookup_function_in(schema, name)
     }
     fn lookup_procedure(
@@ -707,6 +912,9 @@ impl Catalog for Bound<'_> {
                     return Ok(Some(found));
                 }
             }
+            return Ok(None);
+        }
+        if schema.is_some_and(|schema| self.shut(schema)) {
             return Ok(None);
         }
         self.inner.lookup_procedure(schema, name)
@@ -775,6 +983,9 @@ impl Catalog for Bound<'_> {
         self.inner.has_instead_of_trigger(name, event)
     }
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
+        if self.shut_qualified(name) {
+            return Ok(None);
+        }
         self.inner.lookup_view(name)
     }
 
@@ -798,6 +1009,9 @@ impl Catalog for Bound<'_> {
         self.inner.lookup_view_bindings(key, definition)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        if self.shut(schema) {
+            return Ok(false);
+        }
         self.inner.sequence_in(schema, name)
     }
     fn lookup_policy_bindings(
@@ -867,9 +1081,15 @@ impl Catalog for Bound<'_> {
         self.inner.domain_base_type(name)
     }
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        if self.shut_qualified(key) {
+            return Ok(None);
+        }
         self.inner.type_schema(key)
     }
     fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
+        if self.shut_qualified(key) {
+            return Ok(None);
+        }
         self.inner.type_identity(key)
     }
     fn is_superuser(&self) -> bool {
@@ -970,10 +1190,31 @@ mod tests {
             let names = RoutineNames {
                 bindings: bindings.clone(),
                 path,
+                owners: vec![
+                    ("app".to_owned(), "nusadb-root".to_owned()),
+                    ("x:1\u{0}2".to_owned(), "o\u{0}:9".to_owned()),
+                ],
+                distrusted: Vec::new(),
             };
             assert_eq!(RoutineNames::decode(&names.encode()), Some(names));
         }
-        for bad in ["", "1", "2\u{0}", "13:ab\u{0}", "1x\u{0}", "1\u{0}q1:a1:b"] {
+        // A record of the first form, which noted no owners, still reads.
+        let first = format!("13:app\u{0}{}", bindings.encode());
+        let read = RoutineNames::decode(&first).unwrap();
+        assert_eq!(
+            (read.path, read.owners),
+            (vec!["app".to_owned()], Vec::new())
+        );
+        for bad in [
+            "",
+            "1",
+            "2\u{0}",
+            "13:ab\u{0}",
+            "1x\u{0}",
+            "1\u{0}q1:a1:b",
+            "2\u{0}3:app\u{0}",
+            "3\u{0}\u{0}",
+        ] {
             assert_eq!(RoutineNames::decode(bad), None, "{bad:?}");
         }
     }

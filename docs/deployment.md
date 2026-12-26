@@ -1951,6 +1951,17 @@ role owns) and search `routine_definition` of `information_schema.routines`, `ac
 `action_condition` of `information_schema.triggers`, and the expressions of
 `information_schema.nusadb_policies` for the name.
 
+A routine and a trigger action made by this release keep the owner of each schema they name, and
+pass over a schema of that name that another role made since or was given since (see Routines and
+triggers in [the SQL reference](sql-reference.md#routines-and-triggers)). A routine or trigger an
+earlier release made keeps no owners, and trusts only a schema owned by its owner (the owner of the
+trigger's table, for a trigger) or by a superuser. If such a routine reads a schema owned by another
+ordinary role, its calls fail with `42P01` after the upgrade; run `ALTER FUNCTION ... OWNER TO` with
+its current owner, or `CREATE OR REPLACE`, to keep the owners as they are now. Do the same after
+`ALTER SCHEMA ... OWNER TO` gives a schema that routines of other roles read to an ordinary role.
+The owners are kept in the record column the release before this one does not read, so the data
+format does not change.
+
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
 `CREATE MATERIALIZED VIEW` makes it in the current schema, which for a role with a schema of its

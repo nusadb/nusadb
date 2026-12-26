@@ -257,6 +257,7 @@ fn action_names(
     let mut names = crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: super::function::session_routine_path(),
+        ..Default::default()
     };
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     // A view an `INSTEAD OF` trigger is made on: its output columns are the rows' shape.
@@ -284,7 +285,13 @@ fn action_names(
             names.bindings = bindings;
         }
     }
-    super::function::kept_names(engine, txn, &names, &super::session_ctx::current_user())
+    super::function::kept_names(
+        engine,
+        txn,
+        &names,
+        &super::session_ctx::current_user(),
+        action,
+    )
 }
 
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
@@ -1243,8 +1250,9 @@ type DefaultNames = (
 );
 
 /// Give each trigger of `set` kept without a record the default path read for its table's owner
-/// ([`default_action_names`]): read here, once per table and statement, not at every row the
-/// trigger fires for.
+/// ([`default_action_names`]), and shut off in the record of each other one the schemas that are
+/// not the ones it was made over ([`super::function::trusted_names`]): read here, once per statement,
+/// not at every row the trigger fires for.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -1253,6 +1261,23 @@ fn fill_default_action_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
+    for trig in set
+        .before_row
+        .iter_mut()
+        .chain(&mut set.after_row)
+        .chain(&mut set.before_stmt)
+        .chain(&mut set.after_stmt)
+        .chain(&mut set.instead_row)
+    {
+        if let Some(names) = &trig.action_record {
+            let owner = (
+                ast::ObjectKind::Table,
+                format!("{}.{}", trig.on.0, trig.on.1),
+            );
+            let trusted = super::function::trusted_names(engine, txn, (**names).clone(), owner)?;
+            trig.action_record = Some(std::sync::Arc::new(trusted));
+        }
+    }
     let mut defaults: Vec<DefaultNames> = Vec::new();
     for trig in set
         .before_row
@@ -2265,6 +2290,7 @@ mod tests {
         let names = crate::analyzer::RoutineNames {
             bindings: crate::analyzer::NameBindings::default(),
             path: vec!["app".to_owned(), "public".to_owned()],
+            ..Default::default()
         };
         let mut ten = nine.to_vec();
         ten.push(text(&names.encode()));
