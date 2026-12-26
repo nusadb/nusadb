@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use wire_session::{Conn, Db, ROOT, ok, one, open, refused, run_as, session};
+use nusadb_wire::{BackendMessage, FrontendMessage};
+use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, run_as, send, session};
 
 /// The tables, functions and grants the tests share, made by `root` under the default path, and a
 /// schema `alice` that `alice` may create in, first on her default path.
@@ -305,6 +306,10 @@ async fn a_dropped_binding_fails_and_a_replacement_binds_again() {
     assert_eq!(one(root, "SELECT f()").await, "1");
     ok(root, "DROP TABLE app.t").await;
     refused(root, "SELECT f()", "42P01").await;
+    assert_eq!(
+        error_message(root, "SELECT f()").await,
+        "table app.t bound by function f() when it was created no longer exists"
+    );
     ok(root, "SET search_path = app, public").await;
     refused(root, "SELECT f()", "42P01").await;
     ok(root, "RESET search_path").await;
@@ -464,4 +469,24 @@ async fn the_routine_catalogs_read_whole_with_their_records() {
         ok(conn, "SELECT * FROM nusadb_functions").await;
         ok(conn, "SELECT * FROM nusadb_procedures").await;
     }
+}
+
+/// The message of the error `sql` is refused with (the test fails when it is not refused).
+async fn error_message(conn: &mut Conn, sql: &str) -> String {
+    send(
+        conn,
+        FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut refused = None;
+    loop {
+        match next(conn).await {
+            BackendMessage::Error { message, .. } => refused = Some(message),
+            BackendMessage::ReadyForQuery(_) => break,
+            _ => {},
+        }
+    }
+    refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
 }

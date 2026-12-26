@@ -3183,6 +3183,8 @@ pub struct NusaCallDef {
     pub sql_body: bool,
     /// What the body's names resolve through (see [`crate::analyzer::RoutineNames`]).
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
+    /// The function as an error from its body names it (`function f()`).
+    pub label: std::sync::Arc<str>,
 }
 
 /// The shape of a [`TypedExpr`].

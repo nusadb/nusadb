@@ -274,6 +274,50 @@ pub(super) fn in_routine_body_of<R>(
     super::reading_routine_body(Some(mark), || work(&bound))
 }
 
+/// `error`, from analyzing a statement of the routine or trigger `label` (`function f()`) whose
+/// names `names` hold, made to say so when it is the table or function a name of the body was
+/// bound to when it was made that no longer exists (dropped, or renamed away): such a call fails
+/// rather than read another schema's object of the name, and the error names what bound it. Any
+/// other error is returned as it is.
+pub(super) fn explain_dropped(
+    error: Error,
+    catalog: &dyn Catalog,
+    names: &RoutineNames,
+    label: &str,
+) -> Error {
+    if super::recording_bindings_now() {
+        return error;
+    }
+    let (kind, name, schema, sqlstate) = match &error {
+        Error::TableNotFound { name } => match names.bindings.relation_schema(name) {
+            Some(schema)
+                if matches!(catalog.lookup_table_in(schema, name), Ok(None))
+                    && matches!(
+                        catalog.lookup_view(&super::qualified_display(schema, name)),
+                        Ok(None)
+                    ) =>
+            {
+                ("table", name, schema, "42P01")
+            },
+            _ => return error,
+        },
+        Error::FunctionNotFound { name } => match names.bindings.function_schema(name) {
+            Some(schema) if matches!(catalog.lookup_function_in(schema, name), Ok(None)) => {
+                ("function", name, schema, "42883")
+            },
+            _ => return error,
+        },
+        _ => return error,
+    };
+    Error::Coded {
+        message: format!(
+            "{kind} {} bound by {label} when it was created no longer exists",
+            super::qualified_display(schema, name)
+        ),
+        sqlstate,
+    }
+}
+
 /// What a [`Bound`] made for a routine body resolves through.
 struct Body {
     /// The mark of the body (see [`super::routine_body`]): the catalog answers for the body's own

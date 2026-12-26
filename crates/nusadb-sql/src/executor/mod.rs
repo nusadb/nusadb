@@ -7318,11 +7318,12 @@ fn parse_policy_command(text: &str) -> ast::PolicyCommand {
 }
 
 /// Analyze `stmt`, a statement of the routine body running on this thread (see
-/// [`function::running_body`]): its unqualified names resolve by the routine's record, never through
-/// the session's search path or temporary schema (a procedure's body looks in the temporary schema
-/// after its path); so does a trigger's action statement, by the trigger's record. A statement
-/// that is neither's (a `DO` block run by a statement) resolves through the session, as a
-/// statement does.
+/// [`function::running_body`]): its unqualified names resolve by the routine's record, never
+/// through the session's search path or temporary schema (a procedure's body looks in the
+/// temporary schema after its path); so does a trigger's action statement, by the trigger's
+/// record. A statement that is neither's (a `DO` block run by a statement) resolves through the
+/// session, as a statement does. An object the record binds a name to that no longer exists fails
+/// the statement with an error naming the routine or trigger.
 ///
 /// # Errors
 /// Any analysis error.
@@ -7338,7 +7339,10 @@ fn analyze_routine_statement(
             &running.names,
             running.temporary_last,
             |body| crate::analyze(stmt, body),
-        ),
+        )
+        .map_err(|error| {
+            crate::analyzer::explain_dropped(error, &catalog, &running.names, &running.label)
+        }),
         None => crate::analyze(stmt, &catalog),
     }
 }

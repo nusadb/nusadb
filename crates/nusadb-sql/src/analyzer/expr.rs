@@ -1189,6 +1189,13 @@ fn analyze_sql_function(
         super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
             analyze_expr_agg(&inlined, scope, body, None, aggregates)
         })
+        .map_err(|error| {
+            let label = format!(
+                "function {}()",
+                super::qualified_display(&func.schema, name)
+            );
+            super::view_path::explain_dropped(error, catalog, &func.names, &label)
+        })
     })
 }
 
@@ -1329,6 +1336,11 @@ fn per_row_call(
                 strict: func.attributes.strict,
                 sql_body,
                 names: std::sync::Arc::clone(&func.names),
+                label: format!(
+                    "function {}()",
+                    super::qualified_display(&func.schema, name)
+                )
+                .into(),
             }),
         },
         ty: super::expr_type(func.return_type),

@@ -598,6 +598,7 @@ mod tests {
                     strict: false,
                     sql_body: false,
                     names: std::sync::Arc::default(),
+                    label: "function f()".into(),
                 }),
             },
             ty: ColumnType::BigInt,

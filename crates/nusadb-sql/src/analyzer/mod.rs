@@ -3524,6 +3524,17 @@ pub(crate) fn in_routine_body_of<R>(
     view_path::in_routine_body_of(inner, names, temporary_last, work)
 }
 
+/// `error`, from a statement of the routine or trigger `label`, naming it when what failed to
+/// resolve is an object its record binds a name to (see [`view_path::explain_dropped`]).
+pub(crate) fn explain_dropped(
+    error: Error,
+    catalog: &dyn Catalog,
+    names: &RoutineNames,
+    label: &str,
+) -> Error {
+    view_path::explain_dropped(error, catalog, names, label)
+}
+
 /// Run `work`, the analysis of a stored definition being made, and return with its result what its
 /// unqualified relation and sequence names resolved to ([`NameBindings`]). Names a nested
 /// definition resolves (a view the body reads, a policy of a table it reads, a function it

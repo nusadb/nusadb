@@ -445,6 +445,7 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             let body = super::function::RunningBody {
                 names: std::sync::Arc::clone(&def.names),
                 temporary_last: false,
+                label: std::sync::Arc::clone(&def.label),
             };
             super::function::running_body(Some(body), || {
                 if def.sql_body {

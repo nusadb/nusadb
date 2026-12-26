@@ -483,6 +483,8 @@ pub(super) struct RunningBody {
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
     /// Whether the session's temporary schema is looked in after its path (a procedure's body).
     pub temporary_last: bool,
+    /// The routine or trigger, as an error from one of its statements names it.
+    pub label: std::sync::Arc<str>,
 }
 
 /// Run `work` with [`running`] answering `body`: the routine or trigger action whose statements

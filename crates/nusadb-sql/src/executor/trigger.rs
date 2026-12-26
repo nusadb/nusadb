@@ -1488,6 +1488,12 @@ fn fire_one(
     let body = super::function::RunningBody {
         names,
         temporary_last: false,
+        label: format!(
+            "trigger {} on {}",
+            trig.name,
+            crate::analyzer::qualified_display(&trig.on.0, &trig.on.1)
+        )
+        .into(),
     };
     super::function::running_body(Some(body), || {
         let logical = super::analyze_routine_statement(stmt, engine, txn)?;
@@ -1558,6 +1564,11 @@ fn fire_trigger_function(
     let body = super::function::RunningBody {
         names: def.names,
         temporary_last: false,
+        label: format!(
+            "function {}()",
+            crate::analyzer::qualified_display(&def.schema, func_name)
+        )
+        .into(),
     };
     let (env, returned) = super::function::running_body(Some(body), || {
         super::script::run_trigger_block(&block, env, engine, txn)

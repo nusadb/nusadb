@@ -239,6 +239,11 @@ pub(super) fn run_call(
     let body = super::function::RunningBody {
         names: std::sync::Arc::new(proc.names(engine, txn)?),
         temporary_last: true,
+        label: format!(
+            "procedure {}()",
+            crate::analyzer::qualified_display(&proc.schema, &proc.name)
+        )
+        .into(),
     };
     let values = super::function::running_body(Some(body), || {
         call_body(&proc, &inputs, &input_names, &outputs, engine, txn)
