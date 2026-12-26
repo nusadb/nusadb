@@ -1058,6 +1058,20 @@ moving that archive aside, or the two histories would meet in one archive.
 [Backup](#checkpoints-backup-and-restore)), replace the binary (or pull a newer image tag) and start
 the server again. Recovery replays the log, so a clean restart keeps every committed transaction.
 
+**Rows lost by an `UPDATE` that grew a row of a small table.** Earlier releases could lose rows
+when an `UPDATE` grew one row of a table that still fit in one page to close to the page size: the
+page split into three, and the rows of the first of them dropped out of every scan and lookup. This
+release splits such a page correctly, but it does not repair a table in place, and what the first
+start of the new release does with rows lost that way depends on the log. If a checkpoint has run
+since the loss, the checkpoint image holds the table without those rows, and they stay lost;
+restore them from a backup or from the application. If no checkpoint has run since, recovery
+replays the logged writes with the corrected split and the rows come back. A row that comes back
+is restored as it was, even when a row with the same key was inserted after the loss: the lost row
+was not visible then, so no uniqueness check saw it, and a primary key or unique constraint can now
+hold two rows with that key without anything reporting it. After the upgrade, check tables whose
+rows grew to close to 8 KB for duplicate keys, for example
+`SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1`, and delete or merge the duplicates.
+
 **`CREATE` on `public` in an existing database.** A database keeps the grants it was created with:
 one an earlier release created, or that a trust-on-startup server created, lets every role create in
 `public`, also after an upgrade and when the server now authenticates its users. Its `public` is
