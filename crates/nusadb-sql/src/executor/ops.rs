@@ -1350,12 +1350,23 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
         return Ok(name.to_owned());
     };
     let own = super::session_ctx::current_temp_schema();
-    let path = super::temp_schemas::visible_search_path(
-        engine,
-        super::function::pinned_search_path(engine),
-        own.as_deref(),
-        || false,
-    );
+    // A statement of a running routine body looks in the path the routine keeps (and a procedure's
+    // in the session's temporary schema after it), never in the session's path.
+    let path = match super::function::running() {
+        Some((names, temporary_last)) => {
+            let mut path = names.path;
+            if temporary_last {
+                path.extend(own);
+            }
+            path
+        },
+        None => super::temp_schemas::visible_search_path(
+            engine,
+            super::function::pinned_search_path(engine),
+            own.as_deref(),
+            || false,
+        ),
+    };
     for schema in path {
         if super::sequence_in(engine, txn, &schema, name)? {
             return Ok(crate::analyzer::qualified_display(&schema, name));

@@ -1387,8 +1387,11 @@ fn fire_one(
     }
     let mut stmt = crate::parse(&trig.action)?;
     substitute_row_refs(&mut stmt, &refs)?;
-    let logical = crate::analyze(stmt, &ExecCatalog::for_routine_body(engine, txn))?;
-    super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
+    // The action is the trigger's text, not the body of the routine whose statement fired it.
+    super::function::running_body(None, || {
+        let logical = super::analyze_routine_statement(stmt, engine, txn)?;
+        super::dispatch_routine_statement(crate::plan(logical), engine, txn)
+    })?;
     Ok(Fired::Proceed)
 }
 
@@ -1450,7 +1453,10 @@ fn fire_trigger_function(
             env.insert_typed(new_field(&column.name), value.clone(), column.ty);
         }
     }
-    let (env, returned) = super::script::run_trigger_block(&block, env, engine, txn)?;
+    // The body's names resolve by the function's record, whoever writes the table.
+    let (env, returned) = super::function::running_body(Some((def.names, false)), || {
+        super::script::run_trigger_block(&block, env, engine, txn)
+    })?;
     let Some(new) = refs.new else {
         // A DELETE: the row goes unless the body returned `NULL` (or `NEW`, which is null here).
         return Ok(match returned {

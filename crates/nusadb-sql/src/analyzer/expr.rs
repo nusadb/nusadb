@@ -1131,12 +1131,12 @@ fn analyze_sql_function(
     }
     let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.
-    let caller_is_a_body = super::in_routine_body();
+    let caller = super::routine_body();
     let _spliced = SplicedArgs::open();
     // In a stored definition being made, the call's arguments are the definition's own text and
     // their names are bound, and the routines they call recorded, with it; the function's body
-    // resolves its own names wherever it is called, as a body that is parsed at each call would,
-    // so they are left out. An aggregate is allowed in an argument here, as where the call is.
+    // resolves its own names by the function's record wherever it is called, so they are left
+    // out. An aggregate is allowed in an argument here, as where the call is.
     if super::recording_bindings_now() || super::recording_calls_now() {
         for arg in args {
             let mut aggregates_here = Vec::new();
@@ -1178,17 +1178,64 @@ fn analyze_sql_function(
                 },
             )
             .map(|mut arg| {
-                splice_caller_names(&mut arg, caller_is_a_body);
+                splice_caller_names(&mut arg, caller);
                 arg
             })
             .collect();
         crate::params::substitute_param_exprs(&mut inlined, &args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
-        // The body's own names resolve as in a direct call of the function (`in_routine_body`).
-        super::reading_routine_body(true, || {
-            analyze_expr_agg(&inlined, scope, catalog, None, aggregates)
+        // The body's own names resolve as the function's record says (`routine_body`), wherever
+        // it is called from.
+        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
+            analyze_expr_agg(&inlined, scope, body, None, aggregates)
         })
     })
+}
+
+/// What the unqualified names of the body of a SQL function resolve to now, through `path` alone,
+/// as the body is analyzed where the function is called: the [`NameBindings`] it is made (or made
+/// again) with. Each parameter stands for a `NULL` of its declared type. What the analysis does not
+/// reach (it stops at the first error, such as a name nothing holds yet) binds nothing and is
+/// looked up in the path when the function is called.
+///
+/// [`NameBindings`]: crate::analyzer::NameBindings
+pub(super) fn sql_function_body_bindings(
+    body: &str,
+    param_names: &[String],
+    param_types: &[Option<ColumnType>],
+    path: &[String],
+    catalog: &dyn Catalog,
+) -> crate::analyzer::NameBindings {
+    let Ok(ast::Statement::Select(select)) = crate::parse(body) else {
+        return crate::analyzer::NameBindings::default();
+    };
+    let Some(ast::SelectItem::Expr { mut expr, .. }) = select.projection.into_iter().next() else {
+        return crate::analyzer::NameBindings::default();
+    };
+    let args: Vec<ast::Expr> = param_types
+        .iter()
+        .map(|ty| {
+            ty.map_or(ast::Expr::Literal(ast::Value::Null), |target| {
+                ast::Expr::Cast {
+                    expr: Box::new(ast::Expr::Literal(ast::Value::Null)),
+                    target,
+                    try_cast: false,
+                }
+            })
+        })
+        .collect();
+    crate::params::substitute_param_exprs(&mut expr, &args, param_names);
+    let names = crate::analyzer::RoutineNames {
+        bindings: crate::analyzer::NameBindings::default(),
+        path: path.to_vec(),
+    };
+    let ((), bindings) = super::recording_bindings(|| {
+        super::view_path::in_routine_body_of(catalog, &names, false, |body| {
+            let mut aggregates = Vec::new();
+            let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+        });
+    });
+    bindings
 }
 
 /// The call of a `STRICT` SQL function that is not inlined because inlining would evaluate an
@@ -1281,6 +1328,7 @@ fn per_row_call(
                 return_type: func.return_type,
                 strict: func.attributes.strict,
                 sql_body,
+                names: func.names.clone(),
             }),
         },
         ty: super::expr_type(func.return_type),
@@ -1315,9 +1363,9 @@ fn strict_body(body: ast::Expr, param_count: usize) -> ast::Expr {
 
 thread_local! {
     /// The parts of the arguments of the SQL function calls being inlined on this thread that
-    /// resolve names, each with whether its caller was itself a routine body; an
+    /// resolve names, each with the mark of the routine body its caller was, if it was one; an
     /// [`ast::Expr::Spliced`] stands for one in the body it was substituted into.
-    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, bool)>> =
+    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, Option<u64>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1338,11 +1386,11 @@ impl Drop for SplicedArgs {
 
 /// Replace each part of `arg`, an argument of a SQL function call, that resolves a name (a
 /// function call, a subquery) with an [`ast::Expr::Spliced`] holding it, so that the body the
-/// argument is substituted into reads it with the caller's names (`caller_is_a_body`) while the
-/// body's own names resolve as a routine body's. Everything else stays in place, so the body types
-/// the argument as before.
-fn splice_caller_names(arg: &mut ast::Expr, caller_is_a_body: bool) {
-    crate::stack::grow_if_short(move || splice_caller_names_step(arg, caller_is_a_body));
+/// argument is substituted into reads it with the caller's names (`caller`, the mark of the body
+/// the call is in, if any) while the body's own names resolve as the routine's. Everything else
+/// stays in place, so the body types the argument as before.
+fn splice_caller_names(arg: &mut ast::Expr, caller: Option<u64>) {
+    crate::stack::grow_if_short(move || splice_caller_names_step(arg, caller));
 }
 
 /// [`splice_caller_names`], with the stack to go on with.
@@ -1350,8 +1398,8 @@ fn splice_caller_names(arg: &mut ast::Expr, caller_is_a_body: bool) {
     clippy::too_many_lines,
     reason = "one arm per expression variant; length tracks the AST"
 )]
-fn splice_caller_names_step(arg: &mut ast::Expr, caller_is_a_body: bool) {
-    let go = |expr: &mut ast::Expr| splice_caller_names(expr, caller_is_a_body);
+fn splice_caller_names_step(arg: &mut ast::Expr, caller: Option<u64>) {
+    let go = |expr: &mut ast::Expr| splice_caller_names(expr, caller);
     match arg {
         ast::Expr::FunctionCall { .. }
         | ast::Expr::ScalarSubquery(_)
@@ -1360,7 +1408,7 @@ fn splice_caller_names_step(arg: &mut ast::Expr, caller_is_a_body: bool) {
         | ast::Expr::QuantifiedComparison { .. } => {
             let slot = SPLICED.with(|spliced| spliced.borrow().len());
             let part = std::mem::replace(arg, ast::Expr::Spliced(slot));
-            SPLICED.with(|spliced| spliced.borrow_mut().push((part, caller_is_a_body)));
+            SPLICED.with(|spliced| spliced.borrow_mut().push((part, caller)));
         },
         ast::Expr::Literal(_)
         | ast::Expr::Column(_)
@@ -1477,14 +1525,12 @@ fn analyze_spliced(
     hint: Option<ColumnType>,
     aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
-    let Some((part, caller_is_a_body)) =
-        SPLICED.with(|spliced| spliced.borrow().get(slot).cloned())
-    else {
+    let Some((part, caller)) = SPLICED.with(|spliced| spliced.borrow().get(slot).cloned()) else {
         return Err(Error::Internal(
             "an argument of an inlined function is out of reach".to_owned(),
         ));
     };
-    super::reading_routine_body(caller_is_a_body, || {
+    super::reading_routine_body(caller, || {
         analyze_expr_agg(&part, scope, catalog, hint, aggregates)
     })
 }

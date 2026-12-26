@@ -369,10 +369,8 @@ pub(super) fn upkeep(
         &view.name,
     )?
     .with_types_of(&super::matview_types(engine, txn, &view.name)?);
-    // The body of a function the definition calls resolves its names through the search path the
-    // view was created under, as its owner's `REFRESH` under that path does, never through the
-    // path of the session writing the base table.
-    let bodies = super::matview_search_path(engine, txn, &view.name)?;
+    // The body of a function the definition calls resolves its names by the function's own record,
+    // never through the path of the session writing the base table.
     let catalog = ExecCatalog::for_stored_definition(
         engine,
         txn,
@@ -380,8 +378,7 @@ pub(super) fn upkeep(
         vec![view.base.schema.clone()],
     )
     .passing_over_temporary_descendants()
-    .binding(functions)
-    .resolving_bodies_through(bodies);
+    .binding(functions);
     let analyzed = session_ctx::acting_as(&owner, || {
         crate::analyzer::reading_stored_text(true, || {
             crate::analyze(crate::parse(def_sql)?, &catalog)
@@ -745,16 +742,13 @@ fn legacy_base(
     let Some(backing) = super::matview_table(engine, txn, name)? else {
         return Ok(Err("the view was dropped".to_owned()));
     };
-    // A called function's body resolves as it does in the view's maintenance.
-    let bodies = super::matview_search_path(engine, txn, name)?;
     let read_by = |path: Vec<String>| -> Option<IvmBase> {
         let catalog = ExecCatalog::for_stored_definition(
             engine,
             txn,
             crate::BOOTSTRAP_SUPERUSER.to_owned(),
             path,
-        )
-        .resolving_bodies_through(bodies.clone());
+        );
         let parsed = crate::parse(&def_sql).ok()?;
         match crate::analyze(parsed, &catalog).ok()? {
             LogicalPlan::Select(select) => select.table.map(|t| IvmBase {

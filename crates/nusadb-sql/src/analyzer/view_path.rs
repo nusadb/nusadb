@@ -17,9 +17,17 @@
 //! names mean the default schema's functions and types, the only ones it could name. A type name
 //! the record does not hold is the default schema's type in any definition read under [`Bound`].
 //!
-//! The record is the definition's own: the body of a SQL function the definition calls resolves
-//! its names where it is called, through the session's search path, as in a statement that calls
-//! the function directly ([`in_routine_body`](super::in_routine_body)).
+//! The record is the definition's own: the body of a routine the definition calls resolves its
+//! names by the routine's record ([`RoutineNames`]), wherever it is called from.
+//!
+//! A routine keeps, with its body, the schemas of the search path in force when it was made and,
+//! for a SQL function, the [`NameBindings`] its body's names resolved to then. Its body is
+//! analyzed under [`Bound::routine_body`]: a name the record binds means that schema's object and
+//! nothing else, and any other name is looked up in the kept path alone. The search path of the
+//! session calling it never decides what it reads, and neither do the session's temporary objects,
+//! except that a procedure looks in the session's temporary schema after the kept path, for a
+//! temporary table it makes itself. A routine an earlier release made has no record and resolves
+//! as if made under the default path, `"$user", public`, with its owner as `$user`.
 
 use nusadb_core::TableSchema;
 
@@ -189,6 +197,92 @@ impl NameBindings {
     }
 }
 
+/// What the names of a routine body resolve through: the [`NameBindings`] its names were bound to
+/// when it was made and the schemas of the search path in force then (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineNames {
+    /// What the body's unqualified names were bound to; empty for a body that binds none (a
+    /// procedure's, a NusaScript function's, or one an earlier release made).
+    pub bindings: NameBindings,
+    /// The schemas a name the bindings do not hold is looked up in, in order.
+    pub path: Vec<String>,
+}
+
+impl Default for RoutineNames {
+    /// No bindings, and the default schema alone.
+    fn default() -> Self {
+        Self {
+            bindings: NameBindings::default(),
+            path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+        }
+    }
+}
+
+/// The mark a routine record starts with, so text of another form is told from it.
+const ROUTINE_RECORD: char = '1';
+
+impl RoutineNames {
+    /// The record as text: the mark `1`, each schema of the path written as its byte
+    /// length, a colon, and the bytes, then a NUL and the [`NameBindings::encode`] text.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::from(ROUTINE_RECORD);
+        for schema in &self.path {
+            out.push_str(&schema.len().to_string());
+            out.push(':');
+            out.push_str(schema);
+        }
+        out.push('\u{0}');
+        out.push_str(&self.bindings.encode());
+        out
+    }
+
+    /// The record [`encode`](Self::encode) wrote, or `None` for text it did not write.
+    #[must_use]
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut path = Vec::new();
+        let mut rest = text.strip_prefix(ROUTINE_RECORD)?;
+        loop {
+            if let Some(bindings) = rest.strip_prefix('\u{0}') {
+                return Some(Self {
+                    bindings: NameBindings::decode(bindings)?,
+                    path,
+                });
+            }
+            let (len, tail) = rest.split_once(':')?;
+            let len: usize = len.parse().ok()?;
+            path.push(tail.get(..len)?.to_owned());
+            rest = tail.get(len..)?;
+        }
+    }
+}
+
+/// Run `work` as the analysis of a routine body whose names `names` hold, over `inner`, with the
+/// catalog that resolves them (see [`Bound::routine_body`]). `temporary_last` lets a name the
+/// record and the path do not hold be found in the session's temporary schema (a procedure's
+/// body).
+pub(super) fn in_routine_body_of<R>(
+    inner: &dyn Catalog,
+    names: &RoutineNames,
+    temporary_last: bool,
+    work: impl FnOnce(&dyn Catalog) -> R,
+) -> R {
+    let mark = super::new_body_mark();
+    let bound = Bound::routine_body(inner, names.clone(), mark, temporary_last);
+    super::reading_routine_body(Some(mark), || work(&bound))
+}
+
+/// What a [`Bound`] made for a routine body resolves through, beyond the bindings.
+struct Body {
+    /// The mark of the body (see [`super::routine_body`]): the catalog answers for the body's own
+    /// names only while it is the one analyzed.
+    mark: u64,
+    /// The schemas a name the bindings do not hold is looked up in.
+    path: Vec<String>,
+    /// Whether the session's temporary schema is looked in after the path.
+    temporary_last: bool,
+}
+
 /// The catalog a stored definition is analyzed under (see the module docs).
 pub(super) struct Bound<'a> {
     inner: &'a dyn Catalog,
@@ -197,6 +291,8 @@ pub(super) struct Bound<'a> {
     /// object of that name (a definition made without a record whose names must still not follow
     /// the reader's path); otherwise it resolves as the reader resolves it.
     in_default_schema: bool,
+    /// Set for the catalog of a routine body ([`Self::routine_body`]).
+    body: Option<Body>,
 }
 
 impl<'a> Bound<'a> {
@@ -206,6 +302,7 @@ impl<'a> Bound<'a> {
             inner,
             names,
             in_default_schema: false,
+            body: None,
         }
     }
 
@@ -216,7 +313,110 @@ impl<'a> Bound<'a> {
             inner,
             names: NameBindings::default(),
             in_default_schema: true,
+            body: None,
         }
+    }
+
+    /// The catalog for the body of a routine whose names `names` hold, analyzed with the mark
+    /// `mark` (see the module docs). While another text is analyzed (an argument of a call, which
+    /// keeps the caller's names, or a stored definition the body reads, which keeps its own), it
+    /// answers as `inner` does.
+    fn routine_body(
+        inner: &'a dyn Catalog,
+        names: RoutineNames,
+        mark: u64,
+        temporary_last: bool,
+    ) -> Self {
+        Self {
+            inner,
+            names: names.bindings,
+            in_default_schema: false,
+            body: Some(Body {
+                mark,
+                path: if names.path.is_empty() {
+                    vec![nusadb_core::PUBLIC_SCHEMA.to_owned()]
+                } else {
+                    names.path
+                },
+                temporary_last,
+            }),
+        }
+    }
+
+    /// The body this catalog resolves the names of, while they are the ones analyzed.
+    fn answering_body(&self) -> Option<&Body> {
+        self.body
+            .as_ref()
+            .filter(|body| super::routine_body() == Some(body.mark))
+    }
+
+    /// The session's temporary schema, when the body looks in it after its path.
+    fn temporary_after(&self, body: &Body) -> Option<String> {
+        if body.temporary_last {
+            self.inner.temp_schema()
+        } else {
+            None
+        }
+    }
+
+    /// The schema the unqualified relation `name` of a routine body means: the one the record
+    /// binds it to, else the first schema of the kept path holding a table or view of the name,
+    /// else (for a procedure) the session's temporary schema when it holds a table of the name.
+    /// A name found nowhere means the first schema of the path, where it is then not found, so
+    /// nothing outside the record and the path answers it; while the body's names are being
+    /// recorded, it means nothing, so no binding is recorded for it.
+    fn body_relation(&self, body: &Body, name: &str) -> Option<String> {
+        if let Some(schema) = self.names.relation_schema(name) {
+            return Some(schema.to_owned());
+        }
+        let holds = |schema: &str| -> bool {
+            if !matches!(self.inner.lookup_table_in(schema, name), Ok(None)) {
+                return true;
+            }
+            let key = super::qualified_display(schema, name);
+            matches!(self.inner.lookup_view(&key), Ok(Some(_)))
+                && super::select::view_filed_here(self.inner, &key, schema).unwrap_or(true)
+        };
+        if let Some(schema) = body.path.iter().find(|schema| holds(schema)) {
+            return Some(schema.clone());
+        }
+        if let Some(temp) = self.temporary_after(body)
+            && !matches!(self.inner.lookup_table_in(&temp, name), Ok(None))
+        {
+            return Some(temp);
+        }
+        if super::recording_bindings_now() {
+            return None;
+        }
+        body.path.first().cloned()
+    }
+
+    /// [`Self::body_relation`] for the sequence a `nextval` / `currval` / `setval` literal names.
+    fn body_sequence(&self, body: &Body, name: &str) -> Option<String> {
+        if let Some(schema) = self.names.sequence_schema(name) {
+            return Some(schema.to_owned());
+        }
+        let holds = |schema: &str| !matches!(self.inner.sequence_in(schema, name), Ok(false));
+        if let Some(schema) = body.path.iter().find(|schema| holds(schema)) {
+            return Some(schema.clone());
+        }
+        if let Some(temp) = self.temporary_after(body)
+            && holds(&temp)
+        {
+            return Some(temp);
+        }
+        if super::recording_bindings_now() {
+            return None;
+        }
+        body.path.first().cloned()
+    }
+
+    /// The schemas of the kept path a routine body looks a function or a procedure up in: never
+    /// a temporary one, which holds no routine.
+    fn routine_schemas(body: &Body) -> impl Iterator<Item = &String> {
+        body.path
+            .iter()
+            .filter(|schema| !schema.starts_with(crate::TEMP_SCHEMA_PREFIX))
     }
 
     fn relation(&self, name: &str) -> Option<&str> {
@@ -276,6 +476,14 @@ impl Catalog for Bound<'_> {
         if super::split_qualified(name).0.is_some() {
             return self.inner.lookup_table(name);
         }
+        if let Some(body) = self.answering_body() {
+            return self
+                .body_relation(body, name)
+                .map_or(Ok(None), |schema| self.inner.lookup_table_in(&schema, name));
+        }
+        if self.body.is_some() {
+            return self.inner.lookup_table(name);
+        }
         self.relation(name).map_or_else(
             || self.inner.lookup_table(name),
             |schema| self.inner.lookup_table_in(schema, name),
@@ -285,12 +493,32 @@ impl Catalog for Bound<'_> {
         self.inner.lookup_table_in(schema, name)
     }
     fn bound_relation(&self, name: &str) -> Option<String> {
+        if let Some(body) = self.answering_body() {
+            return self.body_relation(body, name);
+        }
+        if self.body.is_some() {
+            return self.inner.bound_relation(name);
+        }
         self.relation(name).map(str::to_owned)
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {
+        if let Some(body) = self.answering_body() {
+            return self.body_sequence(body, name);
+        }
+        if self.body.is_some() {
+            return self.inner.bound_sequence(name);
+        }
         self.sequence(name).map(str::to_owned)
     }
+    // A routine body calls the function its record binds the name to; any other name is looked up
+    // in its kept path ([`Catalog::lookup_function`]).
     fn bound_function(&self, name: &str) -> Option<String> {
+        if self.answering_body().is_some() {
+            return self.names.function_schema(name).map(str::to_owned);
+        }
+        if self.body.is_some() {
+            return self.inner.bound_function(name);
+        }
         self.function(name).map(str::to_owned)
     }
     fn bound_type(&self, name: &str) -> Option<String> {
@@ -304,13 +532,36 @@ impl Catalog for Bound<'_> {
         schema: Option<&str>,
         name: &str,
     ) -> Result<Option<super::ProcedureDef>, Error> {
+        if schema.is_none()
+            && let Some(body) = self.answering_body()
+        {
+            for schema in Self::routine_schemas(body) {
+                if let Some(found) = self.inner.lookup_procedure(Some(schema), name)? {
+                    return Ok(Some(found));
+                }
+            }
+            return Ok(None);
+        }
         self.inner.lookup_procedure(schema, name)
     }
-    // A name the record does not hold resolves as the reader resolves it (see `in_default_schema`).
+    // For a definition, a name the record does not hold resolves as the reader resolves it (see
+    // `in_default_schema`); for a routine body, through the path it keeps.
     fn search_path(&self) -> Vec<String> {
+        if let Some(body) = self.answering_body() {
+            let mut path = body.path.clone();
+            path.extend(self.temporary_after(body));
+            return path;
+        }
         self.inner.search_path()
     }
     fn current_schema(&self) -> String {
+        if let Some(body) = self.answering_body() {
+            return body
+                .path
+                .first()
+                .cloned()
+                .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
+        }
         self.inner.current_schema()
     }
     fn temp_schema(&self) -> Option<String> {
@@ -379,6 +630,14 @@ impl Catalog for Bound<'_> {
         self.inner.lookup_policy_bindings(schema, table, policy)
     }
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
+        if let Some(body) = self.answering_body() {
+            for schema in Self::routine_schemas(body) {
+                if let Some(found) = self.inner.lookup_function_in(schema, name)? {
+                    return Ok(Some(found));
+                }
+            }
+            return Ok(None);
+        }
         self.inner.lookup_function(name)
     }
     fn any_inheritance(&self) -> Result<bool, Error> {
@@ -510,7 +769,35 @@ impl Catalog for Bound<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::NameBindings;
+    use super::{NameBindings, RoutineNames};
+
+    /// A routine's record keeps its path and bindings through text, whatever the names hold, and
+    /// refuses text it did not write.
+    #[test]
+    fn routine_names_round_trip_through_their_record() {
+        let mut bindings = NameBindings::default();
+        bindings.bind_relation("flags", "public");
+        bindings.bind_function("helper", "app");
+        bindings.bind_sequence("ids", "a:b\u{0}c");
+        for path in [
+            vec![],
+            vec!["public".to_owned()],
+            vec![
+                "app".to_owned(),
+                "x:1\u{0}2".to_owned(),
+                "public".to_owned(),
+            ],
+        ] {
+            let names = RoutineNames {
+                bindings: bindings.clone(),
+                path,
+            };
+            assert_eq!(RoutineNames::decode(&names.encode()), Some(names));
+        }
+        for bad in ["", "1", "2\u{0}", "13:ab\u{0}", "1x\u{0}", "1\u{0}q1:a1:b"] {
+            assert_eq!(RoutineNames::decode(bad), None, "{bad:?}");
+        }
+    }
 
     /// The record keeps every binding through text, whatever the names hold, and refuses text it
     /// did not write.

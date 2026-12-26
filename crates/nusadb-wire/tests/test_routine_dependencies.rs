@@ -859,13 +859,12 @@ async fn a_trigger_keeps_the_functions_of_its_when_across_renames() {
     all(&mut su, &["DROP FUNCTION k2"]).await;
 }
 
-/// The names a function's body calls resolve where the function is called, through the search
-/// path of the session reading or refreshing, whether a statement calls the function or a view, a
-/// materialized view, a policy or a trigger's `WHEN` does (an incrementally maintained view is kept
-/// through the path it was made under); the definition's own calls keep the functions its creation
-/// found.
+/// The names a function's body calls resolve as they did when the function was made, whatever the
+/// search path of the session reading or refreshing, whether a statement calls the function or a
+/// view, a materialized view, a policy or a trigger's `WHEN` does; the definition's own calls keep
+/// the functions its creation found.
 #[tokio::test]
-async fn a_function_a_definition_calls_resolves_its_body_through_the_session_search_path() {
+async fn a_function_a_definition_calls_resolves_its_body_through_its_own_record() {
     let (engine, mut su) = setup().await;
     all(
         &mut su,
@@ -957,11 +956,12 @@ async fn a_function_a_definition_calls_resolves_its_body_through_the_session_sea
     )
     .await;
     rows(&mut su, "SELECT count(*) FROM notes", &["0"]).await;
-    // A session with the default search path resolves the body's name there, as a direct call does.
+    // A session with the default search path, whose path finds the other role's function, gets
+    // the application's function too, from a direct call and through the view.
     all(&mut rd, &["RESET search_path"]).await;
-    rows(&mut rd, "SELECT app.calc(1)", &["0"]).await;
-    rows(&mut rd, "SELECT * FROM public.vc", &["0"]).await;
-    rows(&mut su, "SELECT count(*) FROM notes", &["2"]).await;
+    rows(&mut rd, "SELECT app.calc(1)", &["2"]).await;
+    rows(&mut rd, "SELECT * FROM public.vc", &["2"]).await;
+    rows(&mut su, "SELECT count(*) FROM notes", &["0"]).await;
     // The definitions' own calls still hold their functions.
     let message = refused(&mut su, "DROP FUNCTION app.calc", "2BP01").await;
     for held in ["view vc", "materialized view mc", "policy pp", "trigger tg"] {
@@ -974,11 +974,11 @@ async fn a_function_a_definition_calls_resolves_its_body_through_the_session_sea
     .await;
 }
 
-/// A body reached through several functions, SQL and NusaScript, resolves each body's names
-/// through the session's search path, while the arguments a definition passes keep the functions
-/// the definition was made with.
+/// A body reached through several functions, SQL and NusaScript, resolves each body's names as
+/// they were when that function was made, and the arguments a definition passes keep the functions
+/// the definition was made with; only a statement's own calls follow the session's search path.
 #[tokio::test]
-async fn nested_function_bodies_follow_the_session_and_a_definitions_arguments_do_not() {
+async fn nested_function_bodies_and_a_definitions_arguments_keep_what_they_were_made_with() {
     let (engine, mut su) = setup().await;
     all(
         &mut su,
@@ -1020,17 +1020,17 @@ async fn nested_function_bodies_follow_the_session_and_a_definitions_arguments_d
     // Under the creating path: c(1) = 2, b = 20, a = 21; s(2) = a(2) = 31.
     rows(&mut su, "SELECT * FROM public.va", &["21|31"]).await;
     rows(&mut su, "SELECT * FROM public.ma", &["21|31"]).await;
-    // Under `x, app, public` the bodies find x.c (b(1) = 60, a = 61) and the definition's own
-    // call stays app.own; a statement's own call finds x.own (a(0) = 51).
+    // Under `x, app, public` the bodies still find app.c and the definition's own call stays
+    // app.own; a statement's own call finds x.own (a(0) = 11).
     for sql in [
         "SET search_path = x, app, public",
         "REFRESH MATERIALIZED VIEW public.ma",
     ] {
         all(&mut su, &[sql]).await;
     }
-    rows(&mut su, "SELECT a(own(1)), s(2)", &["51|71"]).await;
-    rows(&mut su, "SELECT * FROM public.va", &["61|71"]).await;
-    rows(&mut su, "SELECT * FROM public.ma", &["61|71"]).await;
+    rows(&mut su, "SELECT a(own(1)), s(2)", &["11|31"]).await;
+    rows(&mut su, "SELECT * FROM public.va", &["21|31"]).await;
+    rows(&mut su, "SELECT * FROM public.ma", &["21|31"]).await;
     all(
         &mut su,
         &["INSERT INTO tw VALUES (1)", "SET search_path = app, public"],
@@ -1041,13 +1041,13 @@ async fn nested_function_bodies_follow_the_session_and_a_definitions_arguments_d
         &["INSERT INTO tw VALUES (1)", "INSERT INTO tw VALUES (2)"],
     )
     .await;
-    rows(&mut su, "SELECT v FROM public.hits", &["1"]).await;
+    rows(&mut su, "SELECT v FROM public.hits", &["1", "1"]).await;
     let mut rd = connect(&engine, "rd").await;
     all(&mut rd, &["SET search_path = app, public"]).await;
     rows(&mut rd, "SELECT v FROM tp", &["21"]).await;
     all(&mut rd, &["SET search_path = x, app, public"]).await;
-    rows(&mut rd, "SELECT v FROM tp", &[]).await;
-    rows(&mut rd, "SELECT * FROM public.va", &["61|71"]).await;
+    rows(&mut rd, "SELECT v FROM tp", &["21"]).await;
+    rows(&mut rd, "SELECT * FROM public.va", &["21|31"]).await;
     let message = refused(&mut su, "DROP FUNCTION app.own", "2BP01").await;
     for held in ["view va", "materialized view ma", "policy pp", "trigger tg"] {
         assert!(message.contains(held), "{held}: {message}");

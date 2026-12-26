@@ -1800,6 +1800,8 @@ pub struct CreateProcedurePlan {
     pub params: Vec<RoutineParam>,
     /// The procedure body as raw SQL.
     pub body: String,
+    /// What the body's names resolve through from now on: the search path in force.
+    pub names: crate::analyzer::RoutineNames,
 }
 
 /// One declared parameter of a routine, as persisted.
@@ -1879,6 +1881,9 @@ pub struct CreateFunctionPlan {
     pub body: String,
     /// The declared volatility and null handling.
     pub attributes: crate::ast::FunctionAttributes,
+    /// What the body's names resolve through from now on: the search path in force and, for a
+    /// SQL function, what its names resolve to now.
+    pub names: crate::analyzer::RoutineNames,
 }
 
 /// `DROP FUNCTION [IF EXISTS] name [(types)] [, ...]`.
@@ -3176,6 +3181,8 @@ pub struct NusaCallDef {
     /// Whether `body` is a SQL function's `SELECT <expr>` rather than a NusaScript block: a SQL
     /// function whose call is not inlined, so that each argument is evaluated once.
     pub sql_body: bool,
+    /// What the body's names resolve through (see [`crate::analyzer::RoutineNames`]).
+    pub names: crate::analyzer::RoutineNames,
 }
 
 /// The shape of a [`TypedExpr`].

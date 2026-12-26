@@ -300,8 +300,8 @@ async fn a_policy_binds_the_schema_its_path_gave_it() {
     assert_eq!(one(&mut db.alice, "SELECT id FROM app.doc").await, "1");
 }
 
-/// A SQL function a view calls resolves its body's names where it is called, as a body parsed at
-/// each call does; the arguments the view passes it are the view's own text, bound with it.
+/// A SQL function a view calls resolves its body's names as they were when the function was made,
+/// wherever it is called; the arguments the view passes it are the view's own text, bound with it.
 #[tokio::test]
 async fn a_view_binds_what_it_passes_a_function_not_the_functions_body() {
     let mut db = Db::new().await;
@@ -321,7 +321,7 @@ async fn a_view_binds_what_it_passes_a_function_not_the_functions_body() {
     }
     assert_eq!(one(root, "SELECT m FROM public.vf").await, "20");
     ok(root, "SET search_path = app, public").await;
-    assert_eq!(one(root, "SELECT m FROM public.vf").await, "99");
-    assert_eq!(one(root, "SELECT biggest()").await, "99");
+    assert_eq!(one(root, "SELECT m FROM public.vf").await, "20");
+    assert_eq!(one(root, "SELECT biggest()").await, "20");
     assert_eq!(one(root, "SELECT m FROM public.vg").await, "20");
 }

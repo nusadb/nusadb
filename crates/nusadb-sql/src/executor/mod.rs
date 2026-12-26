@@ -7317,6 +7317,53 @@ fn parse_policy_command(text: &str) -> ast::PolicyCommand {
     }
 }
 
+/// Analyze `stmt`, a statement of the routine body running on this thread (see
+/// [`function::running_body`]): its unqualified names resolve by the routine's record, never through
+/// the session's search path or temporary schema (a procedure's body looks in the temporary schema
+/// after its path). A statement that is no routine's (a `DO` block run by a statement, a
+/// trigger's action) resolves through the session, as a statement does.
+///
+/// # Errors
+/// Any analysis error.
+fn analyze_routine_statement(
+    stmt: ast::Statement,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<crate::planner::LogicalPlan, Error> {
+    let catalog = ExecCatalog::for_routine_body(engine, txn);
+    match function::running() {
+        Some((names, temporary_last)) => {
+            crate::analyzer::in_routine_body_of(&catalog, &names, temporary_last, |body| {
+                crate::analyze(stmt, body)
+            })
+        },
+        None => crate::analyze(stmt, &catalog),
+    }
+}
+
+/// The table the unqualified `name` means in a statement of the routine body running on this thread,
+/// as [`analyze_routine_statement`] resolves it; for a statement that is no routine's, the
+/// session's temporary table of the name, else the first schema of the session's search path
+/// holding one.
+///
+/// # Errors
+/// Propagates catalog errors.
+fn routine_unqualified_table(
+    name: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<TableSchema>, Error> {
+    let catalog = ExecCatalog::for_routine_body(engine, txn);
+    match function::running() {
+        Some((names, temporary_last)) => {
+            crate::analyzer::in_routine_body_of(&catalog, &names, temporary_last, |body| {
+                body.lookup_table(name)
+            })
+        },
+        None => crate::analyzer::unqualified_table(name, &catalog),
+    }
+}
+
 /// A minimal [`Catalog`] over a [`StorageEngine`] under one transaction, used to re-analyze a view's
 /// stored SQL on `REFRESH`. Resolves base tables, non-materialized views, and — since the backing-index unification — the
 /// engine's scannable indexes + ANALYZE stats, so the re-planned body gets the same index-scan
@@ -7348,9 +7395,6 @@ struct ExecCatalog<'a> {
     /// Whether the catalog resolves the statements of a routine body (see
     /// [`for_routine_body`](Self::for_routine_body)).
     routine_body: bool,
-    /// The `search_path` the body of a function the definition calls resolves through, in place of
-    /// the session's (see [`Self::resolving_bodies_through`]); `None` follows the session.
-    body_path: Option<Vec<String>>,
     /// The session's search path, once [`session_search_path`](Self::session_search_path) has
     /// read it: one statement's analysis reads it once.
     session_path: OnceCell<Vec<String>>,
@@ -7372,7 +7416,6 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
-            body_path: None,
             session_path: OnceCell::new(),
             view_roles: crate::rbac::ViewRoleSessions::default(),
         }
@@ -7380,8 +7423,9 @@ impl<'a> ExecCatalog<'a> {
 
     /// A catalog for a statement of a routine body (a NusaScript function's, a procedure's, a
     /// trigger function's, a trigger's action or a `DO` block's), run as the role the enclosing
-    /// statement runs as: its unqualified names resolve through the session's search path and
-    /// temporary schema, as the names of a SQL function's body do where it is called.
+    /// statement runs as. It never applies the bindings or kept path of a stored definition; the
+    /// names of a routine's body resolve by the routine's record, through the catalog
+    /// [`analyze_routine_statement`] wraps this one in, and the rest through the session.
     fn for_routine_body(engine: &'a dyn StorageEngine, txn: TxnId) -> Self {
         Self {
             routine_body: true,
@@ -7435,7 +7479,6 @@ impl<'a> ExecCatalog<'a> {
             names: None,
             skip_temporary_descendants: false,
             routine_body: false,
-            body_path: None,
             session_path: OnceCell::new(),
             view_roles: crate::rbac::ViewRoleSessions::default(),
         }
@@ -7454,16 +7497,6 @@ impl<'a> ExecCatalog<'a> {
     /// view made with `names` reads it.
     fn binding(mut self, names: crate::analyzer::NameBindings) -> Self {
         self.names = Some(names);
-        self
-    }
-
-    /// Resolve the names in the body of a function the definition calls, and in the bodies that
-    /// body calls in turn, through `path` alone, never through the search path or the temporary
-    /// schema of the session running the statement: the body of a function an incrementally
-    /// maintained view calls reads what it read for the view's owner, whoever writes the base
-    /// table.
-    fn resolving_bodies_through(mut self, path: Vec<String>) -> Self {
-        self.body_path = Some(path);
         self
     }
 
@@ -7592,9 +7625,6 @@ impl crate::Catalog for ExecCatalog<'_> {
 
     fn search_path(&self) -> Vec<String> {
         if self.follows_session() {
-            if let Some(path) = &self.body_path {
-                return path.clone();
-            }
             return self.session_search_path();
         }
         self.stored_path
@@ -7603,7 +7633,7 @@ impl crate::Catalog for ExecCatalog<'_> {
     }
 
     fn temp_schema(&self) -> Option<String> {
-        if self.body_path.is_some() || (self.stored_path.is_some() && !self.follows_session()) {
+        if self.stored_path.is_some() && !self.follows_session() {
             return None;
         }
         session_ctx::current_temp_schema()

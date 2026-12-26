@@ -56,7 +56,7 @@ pub mod xml;
 pub use analyzer::describe_statement;
 pub use analyzer::{
     Catalog, FunctionDef, IndexInfo, NameBindings, PolicyDef, ProcedureDef, PruneConstraint,
-    PruneOp, SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
+    PruneOp, RoutineNames, SYNTHETIC_TYPE_CHECK_PREFIX, SYSTEM_TABLE_PREFIX, analyze,
 };
 pub use batch::{
     Array, ArrayRef, BinaryArray, BooleanArray, DateArray, DecimalArray, Field, Float64Array,

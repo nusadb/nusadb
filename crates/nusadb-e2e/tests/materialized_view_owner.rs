@@ -1774,11 +1774,14 @@ async fn views_over_app_functions(db: &mut Db) {
         "CREATE SCHEMA app",
         "GRANT USAGE ON SCHEMA app TO owner",
         "GRANT CREATE ON SCHEMA public TO owner, alice",
+        // The bodies resolve their names through the path they are made under.
+        "SET search_path = app, public",
         "CREATE FUNCTION app.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 1'",
         "CREATE FUNCTION app.calc(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper(v)'",
         "CREATE FUNCTION app.nest(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT calc(v) * 10'",
         "CREATE FUNCTION app.helper2(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT v + 2'",
         "CREATE FUNCTION app.calc2(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT helper2(v)'",
+        "RESET search_path",
     ] {
         ok(root, sql).await;
     }
@@ -1844,9 +1847,9 @@ async fn a_writers_search_path_does_not_reach_a_called_functions_body() {
     ] {
         notices(&mut alice, sql).await;
     }
-    // A statement of the session calling the function directly resolves the body through its own
-    // path.
-    assert_eq!(one(&mut alice, "SELECT app.calc(1)").await, "1000");
+    // A statement of the session calling the function directly reads what the body was made
+    // over too.
+    assert_eq!(one(&mut alice, "SELECT app.calc(1)").await, "2");
     for sql in [
         "INSERT INTO tb VALUES (2, 2), (3, 3)",
         "UPDATE tb SET v = v + 10 WHERE id = 1",
@@ -1908,8 +1911,9 @@ async fn a_writer_whose_path_lacks_the_bodys_schema_writes_the_base() {
     refreshing_changes_nothing(&mut db).await;
 }
 
-/// A view made under the default path keeps no recorded path: a called function's body resolves in
-/// the default schema, not in a schema the writer's `"$user"` or its own path puts first.
+/// A view made under the default path keeps no recorded path, and a called function's body
+/// resolves through the path the function was made under, not in a schema the writer's `"$user"`
+/// or its own path puts first.
 #[tokio::test]
 async fn a_view_made_under_the_default_path_resolves_bodies_in_the_default_schema() {
     let mut db = Db::new().await;
@@ -1950,7 +1954,7 @@ async fn a_view_made_under_the_default_path_resolves_bodies_in_the_default_schem
         "CREATE FUNCTION alice.helper(v INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1000'",
     )
     .await;
-    assert_eq!(one(alice, "SELECT calc(1)").await, "1000");
+    assert_eq!(one(alice, "SELECT calc(1)").await, "2");
     ok(alice, "INSERT INTO tb VALUES (1, 1)").await;
     ok(alice, "SET search_path = alice, public").await;
     ok(alice, "INSERT INTO tb VALUES (2, 2)").await;

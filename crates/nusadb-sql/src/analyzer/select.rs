@@ -2214,16 +2214,20 @@ pub(super) fn view_lookup_key(
             .lookup_view(&key)?
             .and_then(|definition| found(schema, key, &definition)));
     }
-    // In a stored definition whose names are bound, the name means the view of its schema and
-    // nothing else.
+    // In a stored definition whose names are bound, or a routine body, the name means the view of
+    // its schema and nothing else.
     if let Some(schema) = catalog.bound_relation(name) {
         let key = qualified_display(&schema, name);
         if !view_filed_here(catalog, &key, &schema)? {
             return Ok(None);
         }
-        return Ok(catalog
+        let key = catalog
             .lookup_view(&key)?
-            .and_then(|definition| found(&schema, key, &definition)));
+            .and_then(|definition| found(&schema, key, &definition));
+        if key.is_some() {
+            super::note_binding(|names| names.bind_relation(name, &schema));
+        }
+        return Ok(key);
     }
     // Bare: try the current schema, then fall back to the bare (`public`) name.
     let bound = |schema: &str, key: Option<String>| {
@@ -3883,7 +3887,12 @@ impl Catalog for CteCatalog<'_> {
     ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
         self.inner.lookup_policy_bindings(schema, table, policy)
     }
+    // The CTE's own name is never bound elsewhere: it means the working table, which the probes
+    // of an unqualified name reach (see `shadows`).
     fn bound_relation(&self, name: &str) -> Option<String> {
+        if name == self.name {
+            return None;
+        }
         self.inner.bound_relation(name)
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {

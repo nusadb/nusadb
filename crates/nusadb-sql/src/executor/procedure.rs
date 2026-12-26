@@ -19,7 +19,11 @@ use super::*;
 use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutineParam};
 
 /// Engine-scoped system catalog of procedure definitions:
-/// `(name, in_param_count, out_params, param_names, body, schema, params)` text columns.
+/// `(name, in_param_count, out_params, param_names, body, schema, params, names)` text columns.
+/// `names` keeps the schemas of the search path in force when the procedure was made, which its
+/// body's names are looked up in wherever it is called ([`crate::analyzer::RoutineNames`]); a row
+/// without it (an earlier release wrote it) is read as if made under the default path, with the
+/// procedure's owner as `$user`.
 /// `out_params` and `param_names` are comma-separated lists of the output (`OUT`, `INOUT`) and input
 /// (`IN`, `INOUT`) parameter names; `params` lists every parameter in order with its mode and type
 /// (see [`encode_params`]). Rows written before `schema` and `params` existed have five columns (a
@@ -28,8 +32,11 @@ use crate::planner::{CallPlan, CreateProcedurePlan, DropProcedurePlan, RoutinePa
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const PROCEDURE_CATALOG: &str = "nusadb_procedures";
 
-/// The current seven-text-column schema of [`PROCEDURE_CATALOG`].
-const PROCEDURE_CATALOG_SCHEMA: [ColumnType; 7] = [ColumnType::Text; 7];
+/// The current eight-text-column schema of [`PROCEDURE_CATALOG`].
+const PROCEDURE_CATALOG_SCHEMA: [ColumnType; 8] = [ColumnType::Text; 8];
+
+/// The seven-column schema of rows written before `names` was kept.
+const PROCEDURE_CATALOG_SCHEMA_V7: [ColumnType; 7] = [ColumnType::Text; 7];
 
 /// The five-column schema `(name, in_param_count, out_params, param_names, body)` of rows written
 /// before `schema` and `params` were added.
@@ -126,6 +133,7 @@ pub(super) fn run_create_procedure(
         ast::Value::Text(plan.body.clone()),
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_params(&plan.params)),
+        ast::Value::Text(super::function::kept_names(engine, &plan.names)?.encode()),
     ];
     engine.insert(txn, cat, &row::encode(&row, &PROCEDURE_CATALOG_SCHEMA)?)?;
     if !replacing {
@@ -223,11 +231,39 @@ pub(super) fn run_call(
         }
     }
     let outputs: Vec<&StoredParam> = proc.params.iter().filter(|p| p.mode.is_output()).collect();
-    let values = if crate::parser::is_script(&proc.body) {
+    // The body's names resolve by the procedure's record, wherever it is called from, and then in
+    // the session's temporary schema, for a temporary table the body makes.
+    let names = proc.names(engine, txn)?;
+    let values = super::function::running_body(Some((names, true)), || {
+        call_body(&proc, &inputs, &input_names, &outputs, engine, txn)
+    })?;
+    let mut columns = Vec::with_capacity(outputs.len());
+    let mut row = Vec::with_capacity(outputs.len());
+    for (param, value) in outputs.iter().zip(values) {
+        columns.push(param.name.clone());
+        row.push(match param.ty {
+            Some(ty) => super::eval::cast_value(value, unconstrained(ty))?,
+            None => value,
+        });
+    }
+    Ok(call_result(columns, row))
+}
+
+/// Run the body of `proc` with its input parameters bound to `inputs` (named `input_names`) and
+/// return the values of its `outputs`.
+fn call_body(
+    proc: &DecodedProc,
+    inputs: &[ast::Value],
+    input_names: &[String],
+    outputs: &[&StoredParam],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<ast::Value>, Error> {
+    Ok(if crate::parser::is_script(&proc.body) {
         // A NusaScript `BEGIN ... END` body: run the interpreter, then read back the output
         // parameters' final values from the variable environment.
         let block = crate::parser::parse_script(&proc.body)?;
-        let env = super::script::run_block(&block, &inputs, &input_names, engine, txn)?;
+        let env = super::script::run_block(&block, inputs, input_names, engine, txn)?;
         outputs
             .iter()
             .map(|p| env.get(&p.name).cloned().unwrap_or(ast::Value::Null))
@@ -236,7 +272,7 @@ pub(super) fn run_call(
         // A plain sequence of SQL statements: bind the parameters and run each in order.
         let mut last = None;
         for stmt in crate::parser::parse_statements(&proc.body)? {
-            let logical = analyze_body_statement(&stmt, &inputs, &input_names, engine, txn)?;
+            let logical = analyze_body_statement(&stmt, inputs, input_names, engine, txn)?;
             last = Some(super::dispatch_routine_statement(
                 crate::plan(logical),
                 engine,
@@ -248,17 +284,7 @@ pub(super) fn run_call(
         } else {
             last_row(last, outputs.len())?
         }
-    };
-    let mut columns = Vec::with_capacity(outputs.len());
-    let mut row = Vec::with_capacity(outputs.len());
-    for (param, value) in outputs.iter().zip(values) {
-        columns.push(param.name.clone());
-        row.push(match param.ty {
-            Some(ty) => super::eval::cast_value(value, unconstrained(ty))?,
-            None => value,
-        });
-    }
-    Ok(call_result(columns, row))
+    })
 }
 
 /// `ty` without the length, precision or scale it is declared with: a parameter's value keeps its
@@ -288,7 +314,7 @@ fn analyze_body_statement(
     let mut bound: Vec<(String, usize)> = Vec::new();
     loop {
         let substituted = crate::params::substitute_named_values(stmt.clone(), inputs, &bound)?;
-        match crate::analyze(substituted, &ExecCatalog::for_routine_body(engine, txn)) {
+        match super::analyze_routine_statement(substituted, engine, txn) {
             Err(Error::ColumnNotFound { column, .. } | Error::UndefinedColumn(column))
                 if !bound.iter().any(|(name, _)| *name == column) =>
             {
@@ -344,7 +370,7 @@ pub(super) fn run_do(
         super::script::run_block(&block, &[], &[], engine, txn)?;
     } else {
         for stmt in crate::parser::parse_statements(body)? {
-            let logical = crate::analyze(stmt, &ExecCatalog::for_routine_body(engine, txn))?;
+            let logical = super::analyze_routine_statement(stmt, engine, txn)?;
             super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
         }
     }
@@ -381,6 +407,7 @@ fn ensure_procedure_catalog(
         "body",
         "schema",
         "params",
+        "names",
     ]
     .into_iter()
     .map(|name| ColumnDef {
@@ -407,9 +434,36 @@ pub(super) struct DecodedProc {
     /// (untyped) followed by the `OUT` ones.
     pub(super) params: Vec<StoredParam>,
     pub(super) body: String,
+    /// What the body's names resolve through, as kept with it; `None` for a row without the
+    /// record.
+    record: Option<crate::analyzer::RoutineNames>,
 }
 
 impl DecodedProc {
+    /// What the body's names resolve through: the record the procedure keeps, or the default path
+    /// read for its owner.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub(super) fn names(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<crate::analyzer::RoutineNames, Error> {
+        self.record.as_ref().map_or_else(
+            || {
+                super::function::default_routine_names(
+                    engine,
+                    txn,
+                    ast::ObjectKind::Procedure,
+                    &self.schema,
+                    &self.name,
+                )
+            },
+            |names| Ok(names.clone()),
+        )
+    }
+
     /// The recorded types of the input parameters, in order (`None` where none was recorded).
     pub(super) fn input_types(&self) -> Vec<Option<ColumnType>> {
         self.params
@@ -443,10 +497,36 @@ fn legacy_params(count: usize, names: &[String], outs: &[String]) -> Vec<StoredP
     params
 }
 
-/// Decode one procedure-catalog row, accepting the current seven-column shape and the five- and
-/// four-column shapes written before it.
+/// Decode one procedure-catalog row, accepting the current eight-column shape and the seven-,
+/// five- and four-column shapes written before it.
 fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
     if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA)
+        && let [
+            ast::Value::Text(name),
+            ast::Value::Text(count),
+            ast::Value::Text(outs),
+            ast::Value::Text(names),
+            ast::Value::Text(body),
+            ast::Value::Text(schema),
+            ast::Value::Text(params),
+            ast::Value::Text(record),
+        ] = row.as_slice()
+    {
+        let param_count = count.parse::<usize>().unwrap_or(0);
+        let out_params = super::function::decode_param_names(outs);
+        let param_names = super::function::decode_param_names(names);
+        let params = decode_params(params)
+            .unwrap_or_else(|| legacy_params(param_count, &param_names, &out_params));
+        return Ok(DecodedProc {
+            schema: schema.clone(),
+            name: name.clone(),
+            param_count,
+            params,
+            body: body.clone(),
+            record: crate::analyzer::RoutineNames::decode(record),
+        });
+    }
+    if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V7)
         && let [
             ast::Value::Text(name),
             ast::Value::Text(count),
@@ -468,6 +548,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             param_count,
             params,
             body: body.clone(),
+            record: None,
         });
     }
     if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V5)
@@ -488,6 +569,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             params: legacy_params(param_count, &param_names, &out_params),
             param_count,
             body: body.clone(),
+            record: None,
         });
     }
     let row = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V4)?;
@@ -506,6 +588,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             params: legacy_params(param_count, &[], &out_params),
             param_count,
             body: body.clone(),
+            record: None,
         });
     }
     Err(Error::Internal(
@@ -610,6 +693,50 @@ pub(super) fn load_procedure(
         .find(|p| p.schema == schema && p.name == name))
 }
 
+/// Keep for the procedure `name` of `schema` the path its body resolves through now, as `ALTER
+/// PROCEDURE ... OWNER TO` does: the path it keeps, or for a procedure an earlier release made, the
+/// default path read for its owner, who is the new one by now. A row of a shape older than the
+/// seven-column one is left as it is; it keeps resolving through the default path read for its
+/// owner.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rebind_procedure(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+        return Ok(());
+    };
+    let mut found = None;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let p = decode_procedure_row(&bytes)?;
+        if p.schema == schema && p.name == name {
+            found = Some((tid, bytes, p));
+            break;
+        }
+    }
+    drop(scan);
+    let Some((tid, bytes, proc)) = found else {
+        return Ok(());
+    };
+    let Ok(mut values) = row::decode(&bytes, &PROCEDURE_CATALOG_SCHEMA_V7) else {
+        return Ok(());
+    };
+    let names = super::function::kept_names(engine, &proc.names(engine, txn)?)?;
+    values.push(ast::Value::Text(names.encode()));
+    engine.delete(txn, cat.id, tid)?;
+    engine.insert(
+        txn,
+        cat.id,
+        &row::encode(&values, &PROCEDURE_CATALOG_SCHEMA)?,
+    )?;
+    Ok(())
+}
+
 /// Remove the procedure `name` of `schema`, returning whether one was deleted.
 pub(super) fn delete_procedure_row(
     engine: &dyn StorageEngine,
@@ -706,7 +833,7 @@ mod tests {
                 text("app"),
                 text(&encode_params(&params)),
             ],
-            &PROCEDURE_CATALOG_SCHEMA,
+            &PROCEDURE_CATALOG_SCHEMA_V7,
         )
         .expect("encode seven-column row");
         let d = decode_procedure_row(&seven).expect("decode seven-column row");
@@ -724,5 +851,19 @@ mod tests {
         // A release that predates the two columns reads the first five of a current row.
         let d = row::decode(&seven, &PROCEDURE_CATALOG_SCHEMA_V5).expect("read as five");
         assert_eq!(d.len(), 5);
+        // The current row adds the routine's record, which a release that reads seven columns
+        // passes over.
+        let names = crate::analyzer::RoutineNames::default();
+        let mut values = row::decode(&seven, &PROCEDURE_CATALOG_SCHEMA_V7).expect("seven");
+        values.push(text(&names.encode()));
+        let eight = row::encode(&values, &PROCEDURE_CATALOG_SCHEMA).expect("encode eight");
+        let d = decode_procedure_row(&eight).expect("decode eight-column row");
+        assert_eq!((d.name.as_str(), d.record), ("p7", Some(names)));
+        assert_eq!(
+            row::decode(&eight, &PROCEDURE_CATALOG_SCHEMA_V7)
+                .map(|v| v.len())
+                .ok(),
+            Some(7)
+        );
     }
 }

@@ -441,17 +441,20 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             if def.strict && values.iter().any(|v| matches!(v, ast::Value::Null)) {
                 return Ok(ast::Value::Null);
             }
-            if def.sql_body {
-                let types: Vec<ColumnType> = args.iter().map(|arg| arg.ty).collect();
-                return invoke_sql_function(def, &values, &types);
-            }
-            invoke_nusa_function(
-                &def.name,
-                &def.body,
-                &def.param_names,
-                &values,
-                def.return_type,
-            )
+            // The body's statements resolve their names by the function's record.
+            super::function::running_body(Some((def.names.clone(), false)), || {
+                if def.sql_body {
+                    let types: Vec<ColumnType> = args.iter().map(|arg| arg.ty).collect();
+                    return invoke_sql_function(def, &values, &types);
+                }
+                invoke_nusa_function(
+                    &def.name,
+                    &def.body,
+                    &def.param_names,
+                    &values,
+                    def.return_type,
+                )
+            })
         },
         // `Project` runs over the single row produced by `ScalarAggregate`, whose column `slot`
         // holds the computed value for that aggregate call.

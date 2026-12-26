@@ -9,9 +9,10 @@
 //! interpreter, which yields the value of its `RETURN expr` coerced to the stored `return_type`.
 //!
 //! The catalog schema grew over time — `param_names` (named-parameter calls), then `language`
-//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, then `attributes`, so
-//! the current row has nine text columns. [`decode_function_row`] decodes the current shape and
-//! every older shape (eight without `attributes`, six without `schema` and `param_types`, five
+//! (SQL vs NusaScript), then `return_type`, then `schema` and `param_types`, then `attributes`, then
+//! `names`, so the current row has ten text columns. [`decode_function_row`] decodes the current
+//! shape and every older shape (nine without `names`, eight without `attributes`, six without
+//! `schema` and `param_types`, five
 //! without `return_type`, four without `language`, three without `param_names`), each older column
 //! defaulting sensibly (no attributes → `VOLATILE`, not strict; no schema → `public`, no types →
 //! untyped parameters, no names → positional-only, no language → `SQL`, no return type → `TEXT`), so
@@ -21,6 +22,14 @@
 //! A function lives in a schema; `(schema, name)` is unique, so a name carries one function per
 //! schema (no overloading by parameter types). An unqualified call resolves through the
 //! `search_path` (a temporary schema is never searched for a routine).
+//!
+//! The `names` column keeps what the body's names resolve through wherever the function is
+//! called from ([`crate::analyzer::RoutineNames`]): the schemas of the search path in force when it
+//! was made (those that existed), and for a SQL function what the body's unqualified names
+//! resolved to then. A row without it (written by an earlier release, or replaced by one) resolves
+//! as if made under the default path, `"$user", public`, with the function's owner as `$user`: an
+//! earlier release reads the nine columns it knows, and whatever it writes back leaves the record
+//! out, which falls back to that path, never to the caller's.
 
 #![allow(clippy::wildcard_imports)]
 
@@ -29,13 +38,17 @@ use crate::FunctionDef;
 use crate::planner::{CreateFunctionPlan, DropFunctionPlan};
 
 /// Engine-scoped system catalog of functions: `(name, param_count, param_names, body, language,
-/// return_type, schema, param_types, attributes)` text columns.
+/// return_type, schema, param_types, attributes, names)` text columns.
 // `pub(super)` so the rename guard can scan for bodies that name a column.
 pub(super) const FUNCTION_CATALOG: &str = "nusadb_functions";
 
-/// The current nine-text-column schema of [`FUNCTION_CATALOG`]: `(name, param_count, param_names,
-/// body, language, return_type, schema, param_types, attributes)`.
-const FUNCTION_CATALOG_SCHEMA: [ColumnType; 9] = [ColumnType::Text; 9];
+/// The current ten-text-column schema of [`FUNCTION_CATALOG`]: `(name, param_count, param_names,
+/// body, language, return_type, schema, param_types, attributes, names)`.
+const FUNCTION_CATALOG_SCHEMA: [ColumnType; 10] = [ColumnType::Text; 10];
+
+/// The nine-column schema (`…, param_types, attributes`) of rows written before `names` was kept:
+/// decoded as a fallback (the body resolves through the default path, see the module docs).
+const FUNCTION_CATALOG_SCHEMA_V9: [ColumnType; 9] = [ColumnType::Text; 9];
 
 /// The eight-column schema (`…, schema, param_types`) of rows written before `attributes` was
 /// tracked: decoded as a fallback (the function is `VOLATILE` and not strict).
@@ -155,6 +168,9 @@ pub(super) struct DecodedFunction {
     returns_trigger: bool,
     pub(super) body: String,
     pub(super) attributes: ast::FunctionAttributes,
+    /// What the body's names resolve through, as kept with it; `None` for a row without the
+    /// record (see the module docs).
+    pub(super) record: Option<crate::analyzer::RoutineNames>,
 }
 
 impl DecodedFunction {
@@ -240,8 +256,37 @@ fn decode_return_type(text: &str) -> ColumnType {
     reason = "one arm per historical row shape, each a flat field mapping"
 )]
 fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
-    // Current nine-column row.
+    // Current ten-column row.
     if let Ok(row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA)
+        && let [
+            ast::Value::Text(name),
+            ast::Value::Text(count),
+            ast::Value::Text(names),
+            ast::Value::Text(body),
+            ast::Value::Text(language),
+            ast::Value::Text(return_type),
+            ast::Value::Text(schema),
+            ast::Value::Text(types),
+            ast::Value::Text(attributes),
+            ast::Value::Text(record),
+        ] = row.as_slice()
+    {
+        return Ok(DecodedFunction {
+            schema: schema.clone(),
+            name: name.clone(),
+            param_types: decode_param_types(types),
+            param_count: count.parse::<usize>().unwrap_or(0),
+            param_names: decode_param_names(names),
+            language: decode_language(language),
+            return_type: decode_return_type(return_type),
+            returns_trigger: is_trigger_return(return_type),
+            body: body.clone(),
+            attributes: decode_attributes(attributes),
+            record: crate::analyzer::RoutineNames::decode(record),
+        });
+    }
+    // Nine-column row (no `names`).
+    if let Ok(row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA_V9)
         && let [
             ast::Value::Text(name),
             ast::Value::Text(count),
@@ -265,6 +310,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: decode_attributes(attributes),
+            record: None,
         });
     }
     // Eight-column row (no `attributes`).
@@ -291,6 +337,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
+            record: None,
         });
     }
     // Six-column row (no `schema`, `param_types`): `(name, param_count, param_names, body,
@@ -316,6 +363,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
+            record: None,
         });
     }
     // Five-column row (no `return_type`): `(name, param_count, param_names, body, language)`.
@@ -339,6 +387,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
+            record: None,
         });
     }
     // Four-column row (no `language`): `(name, param_count, param_names, body)` — an `SQL` function.
@@ -361,6 +410,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
+            record: None,
         });
     }
     // Legacy three-column row: `(name, param_count, body)` with no parameter names.
@@ -382,6 +432,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: false,
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
+            record: None,
         });
     }
     Err(Error::MalformedTuple { offset: 0 })
@@ -416,9 +467,47 @@ pub fn routine_search_path(search_path: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+thread_local! {
+    /// The routine bodies running on this thread, innermost last (see [`running_body`]).
+    static RUNNING_BODIES: std::cell::RefCell<Vec<Option<RunningBody>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What the statements of a running routine body resolve their names through, and whether the
+/// session's temporary schema is looked in after its path (a procedure's body).
+pub(super) type RunningBody = (crate::analyzer::RoutineNames, bool);
+
+/// Run `work` with [`running`] answering `body`: the routine whose body `work` runs, or `None`
+/// for text that is no routine's (a trigger's action, which resolves through the session), and put
+/// back the answer before, also when `work` unwinds. A `DO` block is the text of whatever runs it
+/// and leaves the answer as it is.
+pub(super) fn running_body<R>(body: Option<RunningBody>, work: impl FnOnce() -> R) -> R {
+    /// Takes the entry off again.
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            RUNNING_BODIES.with(|bodies| {
+                bodies.borrow_mut().pop();
+            });
+        }
+    }
+    RUNNING_BODIES.with(|bodies| bodies.borrow_mut().push(body));
+    let _pop = Pop;
+    work()
+}
+
+/// The routine body whose statements run on this thread now, if they are one's.
+pub(super) fn running() -> Option<RunningBody> {
+    RUNNING_BODIES.with(|bodies| bodies.borrow().last().cloned().flatten())
+}
+
 /// The session's routine search path, read where a statement runs: for a routine an analysis
-/// left unresolved (a catalog that does not resolve routines answered it).
+/// left unresolved (a catalog that does not resolve routines answered it). A statement of a
+/// running routine body reads the path the routine keeps instead.
 pub(super) fn session_routine_path() -> Vec<String> {
+    if let Some((names, _)) = running() {
+        return routine_search_path(names.path);
+    }
     let role = super::session_ctx::current_user();
     routine_search_path(crate::search_path_schemas_for(
         super::session_ctx::setting("search_path").as_deref(),
@@ -596,12 +685,114 @@ pub(super) fn run_create_function(
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(encode_param_types(&plan.param_types)),
         ast::Value::Text(encode_attributes(plan.attributes)),
+        ast::Value::Text(kept_names(engine, &plan.names)?.encode()),
     ];
     engine.insert(txn, cat, &row::encode(&row, &FUNCTION_CATALOG_SCHEMA)?)?;
     if !replacing {
         super::ownership::record(engine, txn, ast::ObjectKind::Function, &key)?;
     }
     Ok(ExecutionResult::FunctionCreated)
+}
+
+/// What a routine made now keeps for its body's names: `names`, with only the schemas of its path
+/// that exist, so a schema made later under a name the path held never comes between the body
+/// and what it reads.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn kept_names(
+    engine: &dyn StorageEngine,
+    names: &crate::analyzer::RoutineNames,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let mut path = Vec::with_capacity(names.path.len());
+    for schema in &names.path {
+        if schema_exists(engine, schema)? {
+            path.push(schema.clone());
+        }
+    }
+    Ok(crate::analyzer::RoutineNames {
+        bindings: names.bindings.clone(),
+        path,
+    })
+}
+
+/// What the body of the routine `name` of `schema` (of `kind`) resolves its names through when it
+/// keeps no record of its own (an earlier release made it): the default path, `"$user", public`,
+/// with the routine's owner as `$user`.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn default_routine_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ast::ObjectKind,
+    schema: &str,
+    name: &str,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let owner = crate::rbac::object_owner(engine, txn, kind, &routine_key(schema, name))?;
+    Ok(crate::analyzer::RoutineNames {
+        bindings: crate::analyzer::NameBindings::default(),
+        path: routine_search_path(search_path_for(engine, None, &owner)),
+    })
+}
+
+/// Bind the body of the function `name` of `schema` again, as `ALTER FUNCTION ... OWNER TO` does:
+/// its names resolve from now on as they do now, through the path it keeps (for a function an
+/// earlier release made, the default path read for its owner, who is the new one by now). A row of
+/// a shape older than the nine-column one is left as it is; it keeps resolving through the
+/// default path read for its owner.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rebind_function(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(());
+    };
+    let mut found = None;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let f = decode_function_row(&bytes)?;
+        if f.schema == schema && f.name == name {
+            found = Some((tid, bytes, f));
+            break;
+        }
+    }
+    drop(scan);
+    let Some((tid, bytes, f)) = found else {
+        return Ok(());
+    };
+    let Ok(mut values) = row::decode(&bytes, &FUNCTION_CATALOG_SCHEMA_V9) else {
+        return Ok(());
+    };
+    let path = match &f.record {
+        Some(names) => names.path.clone(),
+        None => default_routine_names(engine, txn, ast::ObjectKind::Function, schema, name)?.path,
+    };
+    let bindings = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
+        crate::analyzer::sql_function_body_bindings(
+            &f.body,
+            &f.param_names,
+            &input_types(f.param_count, &f.param_types),
+            &path,
+            &super::ExecCatalog::new(engine, txn),
+        )
+    } else {
+        crate::analyzer::NameBindings::default()
+    };
+    let names = kept_names(engine, &crate::analyzer::RoutineNames { bindings, path })?;
+    values.push(ast::Value::Text(names.encode()));
+    engine.delete(txn, cat.id, tid)?;
+    engine.insert(
+        txn,
+        cat.id,
+        &row::encode(&values, &FUNCTION_CATALOG_SCHEMA)?,
+    )?;
+    Ok(())
 }
 
 /// The text a missing routine is named by: `name(types)` with the types the statement listed (none
@@ -790,8 +981,20 @@ fn input_types(count: usize, recorded: &[Option<ColumnType>]) -> Vec<Option<Colu
 }
 
 impl DecodedFunction {
-    fn into_def(self) -> FunctionDef {
-        FunctionDef {
+    /// The definition, with what its body's names resolve through: the record it keeps, or the
+    /// default path read for its owner.
+    fn into_def(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<FunctionDef, Error> {
+        let names = match self.record {
+            Some(names) => names,
+            None => default_routine_names(
+                engine,
+                txn,
+                ast::ObjectKind::Function,
+                &self.schema,
+                &self.name,
+            )?,
+        };
+        Ok(FunctionDef {
             param_types: input_types(self.param_count, &self.param_types),
             schema: self.schema,
             param_count: self.param_count,
@@ -800,7 +1003,8 @@ impl DecodedFunction {
             return_type: self.return_type,
             body: self.body,
             attributes: self.attributes,
-        }
+            names,
+        })
     }
 }
 
@@ -827,10 +1031,11 @@ pub fn lookup_function_definition_in(
     schema: &str,
     name: &str,
 ) -> Result<Option<FunctionDef>, Error> {
-    Ok(all_functions(engine, txn)?
+    all_functions(engine, txn)?
         .into_iter()
         .find(|f| f.schema == schema && f.name == name)
-        .map(DecodedFunction::into_def))
+        .map(|f| f.into_def(engine, txn))
+        .transpose()
 }
 
 /// The definition of function `name` resolved through `search_path`: the one in the first schema
@@ -860,7 +1065,7 @@ pub fn resolve_function_definition(
             best = Some((rank, f));
         }
     }
-    Ok(best.map(|(_, f)| f.into_def()))
+    best.map(|(_, f)| f.into_def(engine, txn)).transpose()
 }
 
 /// Hold the function `name` of `schema` until `txn` ends: its catalog row is locked shared, so no
@@ -913,6 +1118,7 @@ fn ensure_function_catalog(
         "schema",
         "param_types",
         "attributes",
+        "names",
     ]
     .into_iter()
     .map(|name| ColumnDef {
@@ -1063,7 +1269,7 @@ mod tests {
             "volatile",
         ]
         .map(|v| ast::Value::Text(v.to_owned()));
-        row::encode(&row, &FUNCTION_CATALOG_SCHEMA).expect("encode")
+        row::encode(&row, &FUNCTION_CATALOG_SCHEMA_V9).expect("encode")
     }
 
     #[test]
@@ -1109,7 +1315,7 @@ mod tests {
     /// schema change cannot silently break loading old function definitions.
     #[test]
     fn decode_function_row_reads_the_declared_attributes() {
-        // Current nine-column shape: the declared attributes too.
+        // Nine-column shape: the declared attributes too.
         let nine = row::encode(
             &[
                 text("f9"),
@@ -1122,7 +1328,7 @@ mod tests {
                 text(&encode_param_types(&[ColumnType::Int])),
                 text("immutable strict"),
             ],
-            &FUNCTION_CATALOG_SCHEMA,
+            &FUNCTION_CATALOG_SCHEMA_V9,
         )
         .expect("encode nine-column row");
         let d = decode_function_row(&nine).expect("decode nine-column row");
@@ -1138,6 +1344,20 @@ mod tests {
         // rest.
         let old = row::decode(&nine, &FUNCTION_CATALOG_SCHEMA_V8).expect("leading eight columns");
         assert_eq!(old.len(), 8);
+        assert_eq!(d.record, None);
+        // Current ten-column shape: the routine's record too, which a release that reads nine
+        // columns passes over.
+        let names = crate::analyzer::RoutineNames {
+            bindings: crate::analyzer::NameBindings::default(),
+            path: vec!["app".to_owned(), "public".to_owned()],
+        };
+        let mut values = row::decode(&nine, &FUNCTION_CATALOG_SCHEMA_V9).expect("nine columns");
+        values.push(text(&names.encode()));
+        let ten = row::encode(&values, &FUNCTION_CATALOG_SCHEMA).expect("encode ten-column row");
+        let d = decode_function_row(&ten).expect("decode ten-column row");
+        assert_eq!((d.name.as_str(), d.record), ("f9", Some(names)));
+        let old = row::decode(&ten, &FUNCTION_CATALOG_SCHEMA_V9).expect("leading nine columns");
+        assert_eq!(old.len(), 9);
     }
 
     #[test]

@@ -34,6 +34,20 @@ struct Target {
 /// `42704` for a missing role, `0A000` for a column's sequence, `42501` when the session may not
 /// give it away, `40001` while another transaction creates, drops or renames the new owner;
 /// propagates storage errors.
+/// Bind the body of the routine `target` names again, after its owner changed: its names resolve
+/// from now on as they do now (nothing for another kind of object).
+fn rebind_routine(target: &Target, engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    let Some(schema) = &target.schema else {
+        return Ok(());
+    };
+    let (_, bare) = super::function::split_routine_key(&target.key);
+    match target.kind {
+        ObjectKind::Function => super::function::rebind_function(engine, txn, schema, bare),
+        ObjectKind::Procedure => super::procedure::rebind_procedure(engine, txn, schema, bare),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn run_alter_owner(
     plan: &AlterOwnerPlan,
     engine: &dyn StorageEngine,
@@ -120,6 +134,7 @@ pub(super) fn run_alter_owner(
         &old_owner,
         &new_owner,
     )?;
+    rebind_routine(&target, engine, txn)?;
     let sequences = match &target.table {
         Some(table) => table_sequences(engine, txn, table, &old_owner)?,
         None => Vec::new(),

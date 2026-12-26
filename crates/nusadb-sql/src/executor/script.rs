@@ -26,12 +26,17 @@ thread_local! {
     static SAVEPOINT_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The catalog a statement of the running block is analyzed under. A routine body (a function's,
-/// a procedure's, a trigger function's or a `DO` block's) resolves its unqualified names through
-/// the session's search path, wherever it runs from (a statement, a view, a policy, a materialized
-/// view, a trigger, a `CALL`), as a SQL function's body does.
-fn body_catalog(engine: &dyn StorageEngine, txn: TxnId) -> ExecCatalog<'_> {
-    ExecCatalog::for_routine_body(engine, txn)
+/// Analyze a statement of the running block. A routine body (a function's, a procedure's or a
+/// trigger function's) resolves its unqualified names by the routine's record, wherever it runs
+/// from (a statement, a view, a policy, a materialized view, a trigger, a `CALL`), as a SQL
+/// function's body does; a `DO` block's resolve as the text that runs it resolves them (see
+/// [`super::analyze_routine_statement`]).
+fn analyze_in_block(
+    stmt: ast::Statement,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<crate::planner::LogicalPlan, Error> {
+    super::analyze_routine_statement(stmt, engine, txn)
 }
 
 /// A unique savepoint name for an `EXCEPTION` block.
@@ -489,7 +494,7 @@ fn run_sql(
     txn: TxnId,
 ) -> Result<Flow, Error> {
     let bound = bind(sql.clone(), env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
+    let logical = analyze_in_block(bound, engine, txn)?;
     super::dispatch_routine_statement(crate::plan(logical), engine, txn)?;
     Ok(Flow::Normal)
 }
@@ -514,7 +519,7 @@ fn select_into(
         });
     }
     let bound = bind(query.clone(), env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
+    let logical = analyze_in_block(bound, engine, txn)?;
     let rows = match super::dispatch(crate::plan(logical), engine, txn)? {
         ExecutionResult::Rows { rows, .. } => rows,
         _ => Vec::new(),
@@ -551,7 +556,7 @@ fn eval_value(
 ) -> Result<ast::Value, Error> {
     let select = wrap_select(expr.clone());
     let bound = bind(select, env, params, engine, txn)?;
-    let logical = crate::analyze(bound, &body_catalog(engine, txn))?;
+    let logical = analyze_in_block(bound, engine, txn)?;
     match super::dispatch(crate::plan(logical), engine, txn)? {
         ExecutionResult::Rows { rows, .. } => Ok(rows
             .into_iter()
@@ -833,14 +838,12 @@ struct BindCtx<'a> {
 }
 
 /// The column names of `name` (empty if the table/view is unknown), used to shadow like-named variables.
-/// An unqualified name is the table the statement itself resolves: the session's temporary table of
-/// the name, else the first schema of the session's search path holding one.
+/// An unqualified name is the table the statement itself resolves (see
+/// [`super::routine_unqualified_table`]).
 fn table_columns(name: &str, ctx: &BindCtx) -> Result<HashSet<String>, Error> {
     let table = match crate::analyzer::split_qualified(name) {
         (Some(_), _) => ctx.engine.lookup_table_as_of(ctx.txn, name)?,
-        (None, bare) => {
-            crate::analyzer::unqualified_table(bare, &body_catalog(ctx.engine, ctx.txn))?
-        },
+        (None, bare) => super::routine_unqualified_table(bare, ctx.engine, ctx.txn)?,
     };
     Ok(table
         .map(|schema| schema.columns.into_iter().map(|c| c.name).collect())

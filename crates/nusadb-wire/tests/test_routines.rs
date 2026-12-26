@@ -1009,8 +1009,9 @@ async fn the_user_entry_of_the_search_path_names_the_roles_own_schema() {
         run(&mut su, "SELECT current_schema()").await,
         ok(&["public"])
     );
-    // A prepared statement, and the body of a function a materialized view calls as its owner
-    // refreshes it, resolve through the entry too.
+    // A prepared statement resolves through the entry too. The body of a function resolves
+    // through the path it was made under, with the entry read for the role making it: one the
+    // superuser made under the default path reads the default schema's function, whoever calls it.
     for sql in [
         "RESET search_path",
         "CREATE FUNCTION public.via_ua() RETURNS INT LANGUAGE SQL AS 'SELECT ua()'",
@@ -1024,11 +1025,12 @@ async fn the_user_entry_of_the_search_path_names_the_roles_own_schema() {
     ] {
         assert_eq!(run(&mut alice, sql).await, ok(&[]), "{sql}");
     }
-    assert_eq!(run(&mut alice, "SELECT x FROM public.am").await, ok(&["1"]));
+    assert_eq!(run(&mut alice, "SELECT x FROM public.am").await, ok(&["2"]));
+    assert_eq!(run(&mut alice, "SELECT via_ua()").await, ok(&["2"]));
     assert_eq!(run(&mut alice, "EXECUTE pv").await, ok(&["1"]));
     assert_eq!(
         run(&mut su, "REFRESH MATERIALIZED VIEW public.am").await,
         ok(&[])
     );
-    assert_eq!(run(&mut su, "SELECT x FROM public.am").await, ok(&["1"]));
+    assert_eq!(run(&mut su, "SELECT x FROM public.am").await, ok(&["2"]));
 }

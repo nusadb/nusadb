@@ -57,7 +57,7 @@ use dml::*;
 use expr::*;
 use select::*;
 use typecheck::*;
-pub use view_path::NameBindings;
+pub use view_path::{NameBindings, RoutineNames};
 use window::*;
 
 /// Schema-resolution port used by the analyzer.
@@ -909,6 +909,10 @@ pub struct FunctionDef {
     /// The declared volatility and null handling; a function made by an earlier release, which
     /// recorded none, is `VOLATILE` and not strict.
     pub attributes: crate::ast::FunctionAttributes,
+    /// What the body's names resolve through, wherever the function is called from: the record
+    /// kept when it was made, or for a function an earlier release made, the default path with
+    /// its owner as `$user`.
+    pub names: RoutineNames,
 }
 
 /// A stored procedure as the [`Catalog`] reports it for a `CALL`.
@@ -1323,6 +1327,10 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 out_params,
                 params,
                 body: cp.body,
+                names: RoutineNames {
+                    bindings: NameBindings::default(),
+                    path: routine_creation_path(catalog),
+                },
             }))
         },
         ast::Statement::DropProcedure(dp) => Ok(LogicalPlan::DropProcedure(DropProcedurePlan {
@@ -1386,6 +1394,16 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             enforce_system_catalog(&cf.name, catalog)?;
             refuse_reserved_routine_name(&cf.name)?;
             let schema = routine_create_schema(cf.schema.as_deref(), catalog)?;
+            // The body's names resolve, wherever it is called from, as they do now: through the
+            // search path in force, and for a SQL function's body, to what they resolve to now.
+            let path = routine_creation_path(catalog);
+            let bindings = if cf.language == ast::FunctionLanguage::Sql && !cf.returns_trigger {
+                let types: Vec<Option<ColumnType>> = cf.params.iter().map(|p| Some(p.ty)).collect();
+                let param_names: Vec<String> = cf.params.iter().map(|p| p.name.clone()).collect();
+                sql_function_body_bindings(&cf.body, &param_names, &types, &path, catalog)
+            } else {
+                NameBindings::default()
+            };
             Ok(LogicalPlan::CreateFunction(CreateFunctionPlan {
                 schema,
                 name: cf.name,
@@ -1398,6 +1416,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 returns_trigger: cf.returns_trigger,
                 body: cf.body,
                 attributes: cf.attributes,
+                names: RoutineNames { bindings, path },
             }))
         },
         ast::Statement::DropFunction(df) => Ok(LogicalPlan::DropFunction(DropFunctionPlan {
@@ -3458,12 +3477,51 @@ pub(crate) fn unqualified_table(
     Ok(None)
 }
 
+/// The schemas of the search path a routine made now keeps for its body: the session's path, with
+/// `$user` read for the role making it, without any temporary schema, whose objects a routine body
+/// never resolves to through its path.
+fn routine_creation_path(catalog: &dyn Catalog) -> Vec<String> {
+    let mut path: Vec<String> = Vec::new();
+    for schema in catalog.search_path() {
+        if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && !path.contains(&schema) {
+            path.push(schema);
+        }
+    }
+    if path.is_empty() {
+        path.push(nusadb_core::PUBLIC_SCHEMA.to_owned());
+    }
+    path
+}
+
 thread_local! {
     /// The bindings being recorded for the stored definition analyzed on this thread
     /// ([`recording_bindings`]), with how many nested definitions have paused the recording; `None`
     /// when nothing is recorded.
     static BINDINGS: std::cell::RefCell<Option<(NameBindings, usize)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// What the unqualified names of a SQL function's body resolve to through `path` alone (see
+/// [`expr::sql_function_body_bindings`]).
+pub(crate) fn sql_function_body_bindings(
+    body: &str,
+    param_names: &[String],
+    param_types: &[Option<ColumnType>],
+    path: &[String],
+    catalog: &dyn Catalog,
+) -> NameBindings {
+    expr::sql_function_body_bindings(body, param_names, param_types, path, catalog)
+}
+
+/// Run `work` as the analysis of a routine body whose names `names` hold, over `inner` (see
+/// [`view_path::in_routine_body_of`]).
+pub(crate) fn in_routine_body_of<R>(
+    inner: &dyn Catalog,
+    names: &RoutineNames,
+    temporary_last: bool,
+    work: impl FnOnce(&dyn Catalog) -> R,
+) -> R {
+    view_path::in_routine_body_of(inner, names, temporary_last, work)
 }
 
 /// Run `work`, the analysis of a stored definition being made, and return with its result what its
@@ -3544,22 +3602,34 @@ pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> 
     }
     let _restore = Restore(STORED_TEXT.with(|cell| cell.replace(stored)));
     if stored {
-        reading_routine_body(false, work)
+        reading_routine_body(None, work)
     } else {
         work()
     }
 }
 
 thread_local! {
-    /// Whether the names analyzed now are those of a routine body (see [`in_routine_body`]).
-    static ROUTINE_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The routine body whose names are analyzed now (see [`routine_body`]), `None` outside one.
+    static ROUTINE_BODY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The last mark [`new_body_mark`] handed out on this thread.
+    static BODY_MARKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Run `work` with [`in_routine_body`] answering `body`, and put back what it answered before,
-/// also when `work` unwinds.
-pub(crate) fn reading_routine_body<R>(body: bool, work: impl FnOnce() -> R) -> R {
+/// A mark no routine body analyzed on this thread has had before, for the catalog that resolves
+/// the names of the body about to be analyzed.
+pub(crate) fn new_body_mark() -> u64 {
+    BODY_MARKS.with(|marks| {
+        let mark = marks.get().wrapping_add(1);
+        marks.set(mark);
+        mark
+    })
+}
+
+/// Run `work` with [`routine_body`] answering `body`, and put back what it answered before, also
+/// when `work` unwinds.
+pub(crate) fn reading_routine_body<R>(body: Option<u64>, work: impl FnOnce() -> R) -> R {
     /// Puts back the outer answer.
-    struct Restore(bool);
+    struct Restore(Option<u64>);
     impl Drop for Restore {
         fn drop(&mut self) {
             ROUTINE_BODY.with(|cell| cell.set(self.0));
@@ -3569,13 +3639,19 @@ pub(crate) fn reading_routine_body<R>(body: bool, work: impl FnOnce() -> R) -> R
     work()
 }
 
-/// Whether the names analyzed now are those of the body of a SQL function being inlined where it
-/// is called. A body resolves its names where it is called, through the session's search path and
-/// temporary schema, as it does in a statement that calls the function directly: never through the
-/// names a stored definition that calls the function was bound to, nor through the search path the
-/// definition keeps. The arguments of the call are the caller's text and keep the caller's names.
-pub(crate) fn in_routine_body() -> bool {
+/// The mark of the routine body whose names are analyzed now, `None` when they are a statement's
+/// or a stored definition's. A body resolves its names as they were when the routine was made
+/// (see [`RoutineNames`]), through the catalog that carries its mark, wherever it is called from;
+/// never through the search path or temporary schema of the session calling it, nor through the
+/// names a stored definition that calls it was bound to. The arguments of a call are the
+/// caller's text and keep the caller's names.
+pub(crate) fn routine_body() -> Option<u64> {
     ROUTINE_BODY.with(std::cell::Cell::get)
+}
+
+/// Whether the names analyzed now are those of a routine body (see [`routine_body`]).
+pub(crate) fn in_routine_body() -> bool {
+    routine_body().is_some()
 }
 
 /// Whether the expression analyzed now is a stored definition's own text (see

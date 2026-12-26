@@ -270,9 +270,9 @@ async fn trigger_procedure_and_do_bodies_resolve_names_through_the_session_searc
 }
 
 /// The same connection, the same trigger and the same prepared statements resolve the body's names
-/// through the search path the session has at each run.
+/// through the search path the body was made under, whatever path the session has at each run.
 #[tokio::test]
-async fn a_body_follows_the_search_path_the_session_has_when_it_runs() {
+async fn a_body_keeps_the_search_path_it_was_made_under() {
     let (_engine, mut su) = setup().await;
     all(
         &mut su,
@@ -302,7 +302,7 @@ async fn a_body_follows_the_search_path_the_session_has_when_it_runs() {
     )
     .await;
     for _ in 0..2 {
-        // Under `public` the bodies write and call the default schema's objects ...
+        // Under `public` the bodies write and call the application's objects ...
         all(&mut su, &["SET search_path = public"]).await;
         assert_eq!(execute(&mut su, "ins").await, ok(&[]));
         assert_eq!(execute(&mut su, "call").await, ok(&[]));
@@ -315,7 +315,7 @@ async fn a_body_follows_the_search_path_the_session_has_when_it_runs() {
             ],
         )
         .await;
-        // ... and under `app, public` the application's.
+        // ... and under `app, public` too.
         all(&mut su, &["SET search_path = app, public"]).await;
         assert_eq!(execute(&mut su, "ins").await, ok(&[]));
         assert_eq!(execute(&mut su, "call").await, ok(&[]));
@@ -330,20 +330,16 @@ async fn a_body_follows_the_search_path_the_session_has_when_it_runs() {
         )
         .await;
     }
-    rows(
-        &mut su,
-        "SELECT v, count(*) FROM public.auditlog GROUP BY v ORDER BY v",
-        &["777|10"],
-    )
-    .await;
+    rows(&mut su, "SELECT count(*) FROM public.auditlog", &["0"]).await;
     rows(
         &mut su,
         "SELECT v, count(*) FROM app.auditlog GROUP BY v ORDER BY v",
-        &["11|6", "21|2", "31|2", "51|4"],
+        &["11|8", "21|4", "31|4", "41|4", "51|4"],
     )
     .await;
-    // The default schema is searched last whatever the path names, so a name only it holds is
-    // found; a schema the path puts first takes the name once it holds a table of it.
+    // A body's name is looked up in the schemas of the path it was made under, in order, so a
+    // schema of that path takes the name once it holds a table of it; a `DO` block resolves its
+    // names through the session's path.
     all(
         &mut su,
         &[
@@ -360,11 +356,11 @@ async fn a_body_follows_the_search_path_the_session_has_when_it_runs() {
     rows(&mut su, "SELECT v FROM app.pubonly ORDER BY v", &["1", "2"]).await;
 }
 
-/// A body finds the session's temporary table of a name first, as a statement of the session does,
-/// and a role's own schema where the path names `"$user"`; the function a trigger runs stays the
-/// one it was made with.
+/// A function's body finds neither the session's temporary table of a name nor the calling role's
+/// own schema, which the session's `"$user"` names: it writes what it was made over. The function a
+/// trigger runs stays the one it was made with.
 #[tokio::test]
-async fn a_body_finds_the_sessions_temporary_table_and_the_roles_own_schema() {
+async fn a_body_finds_neither_the_sessions_temporary_table_nor_the_roles_own_schema() {
     let (engine, mut su) = setup().await;
     all(
         &mut su,
@@ -375,6 +371,7 @@ async fn a_body_finds_the_sessions_temporary_table_and_the_roles_own_schema() {
             "CREATE TABLE public.auditlog (v INT)",
             "CREATE TABLE wr.auditlog (v INT)",
             "GRANT INSERT, SELECT ON wr.auditlog TO wr",
+            "GRANT INSERT ON public.auditlog TO wr",
             "CREATE FUNCTION public.tfu() RETURNS trigger LANGUAGE nusascript AS \
              $$ BEGIN INSERT INTO auditlog VALUES (NEW.v); RETURN NEW; END $$",
             "CREATE TABLE public.tu (v INT)",
@@ -383,14 +380,20 @@ async fn a_body_finds_the_sessions_temporary_table_and_the_roles_own_schema() {
         ],
     )
     .await;
-    // `"$user", public`, the default path, puts wr's own schema first for wr.
+    // `"$user", public`, the default path, puts wr's own schema first for wr's statements, not for
+    // the body.
     let mut wr = connect(&engine, "wr").await;
     all(&mut wr, &["INSERT INTO public.tu VALUES (1)"]).await;
-    rows(&mut wr, "SELECT v FROM wr.auditlog", &["1"]).await;
-    rows(&mut su, "SELECT count(*) FROM public.auditlog", &["0"]).await;
-    // The superuser has no schema of its own: the default schema's table, until a temporary one.
+    rows(&mut wr, "SELECT count(*) FROM wr.auditlog", &["0"]).await;
+    rows(&mut su, "SELECT v FROM public.auditlog", &["1"]).await;
+    // Nor does a temporary table of the name stand in for the default schema's.
     all(&mut su, &["INSERT INTO public.tu VALUES (2)"]).await;
-    rows(&mut su, "SELECT v FROM public.auditlog", &["2"]).await;
+    rows(
+        &mut su,
+        "SELECT v FROM public.auditlog ORDER BY v",
+        &["1", "2"],
+    )
+    .await;
     all(
         &mut su,
         &[
@@ -399,8 +402,13 @@ async fn a_body_finds_the_sessions_temporary_table_and_the_roles_own_schema() {
         ],
     )
     .await;
-    rows(&mut su, "SELECT v FROM auditlog", &["3"]).await;
-    rows(&mut su, "SELECT v FROM public.auditlog", &["2"]).await;
+    rows(&mut su, "SELECT count(*) FROM auditlog", &["0"]).await;
+    rows(
+        &mut su,
+        "SELECT v FROM public.auditlog ORDER BY v",
+        &["1", "2", "3"],
+    )
+    .await;
     // The function a trigger runs is the one it was made with, whatever the path says later.
     all(
         &mut su,
@@ -415,7 +423,12 @@ async fn a_body_finds_the_sessions_temporary_table_and_the_roles_own_schema() {
     )
     .await;
     rows(&mut su, "SELECT count(*) FROM x.marks", &["0"]).await;
-    rows(&mut su, "SELECT v FROM auditlog ORDER BY v", &["3", "4"]).await;
+    rows(
+        &mut su,
+        "SELECT v FROM public.auditlog ORDER BY v",
+        &["1", "2", "3", "4"],
+    )
+    .await;
 }
 
 /// A column of a table a body reads wins over a variable of the same name, for the table the
@@ -446,7 +459,8 @@ async fn a_column_of_the_table_a_body_finds_wins_over_a_variable_of_its_name() {
 }
 
 /// An unqualified sequence name in `nextval`, `currval` and `setval` is the sequence of the first
-/// schema of the session's search path that has one, in a statement and in a body alike.
+/// schema that has one of the session's search path in a statement, and of the path a body was made
+/// under in a body.
 #[tokio::test]
 async fn an_unqualified_sequence_name_resolves_through_the_search_path() {
     let (_engine, mut su) = setup().await;
@@ -474,11 +488,11 @@ async fn an_unqualified_sequence_name_resolves_through_the_search_path() {
     rows(
         &mut su,
         "SELECT v FROM public.log ORDER BY v",
-        &["401", "901"],
+        &["401", "402"],
     )
     .await;
     all(&mut su, &["DROP SEQUENCE app.sq"]).await;
-    rows(&mut su, "SELECT nextval('sq')", &["902"]).await;
+    rows(&mut su, "SELECT nextval('sq')", &["901"]).await;
     all(&mut su, &["DROP SEQUENCE public.sq"]).await;
     assert_eq!(run(&mut su, "SELECT nextval('sq')").await, err("42704"));
 }
