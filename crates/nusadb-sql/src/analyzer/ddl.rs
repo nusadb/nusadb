@@ -21,6 +21,9 @@ pub(super) fn analyze_create_table(
     for constraint in &ct.constraints {
         super::enforce_system_constraint_index(constraint, catalog)?;
     }
+    for column in &mut ct.columns {
+        resolve_column_type(column, catalog)?;
+    }
     // `ON COMMIT {DELETE ROWS | DROP}` only means anything for a temporary table (its rows/lifetime
     // are tied to the transaction). On an ordinary table it is meaningless, so reject it loudly rather
     // than create a persistent table that silently ignores the clause.
@@ -728,6 +731,18 @@ fn resolve_column_defaults(
     Ok(defaults)
 }
 
+/// Resolve the user-defined type a column names to its type key, as a table name is resolved:
+/// `schema.name` names that schema's type, a bare name the first one on the search path.
+///
+/// # Errors
+/// `42704` when no type has the name; propagates catalog errors.
+fn resolve_column_type(column: &mut ast::ColumnDef, catalog: &dyn Catalog) -> Result<(), Error> {
+    if let Some(udt) = &mut column.udt_name {
+        *udt = super::require_type_ref(catalog, udt)?;
+    }
+    Ok(())
+}
+
 /// The type the values of `column` are checked as: an enum column's `ENUM`, a domain column's base
 /// type, else its declared type. (The parser holds a user-defined type as text until the executor
 /// resolves it, too late for the column's default.)
@@ -1149,10 +1164,11 @@ pub(super) fn analyze_alter_table(
             });
         },
         ast::AlterTableAction::AddColumn {
-            column,
+            mut column,
             if_not_exists,
             constraints,
         } => {
+            resolve_column_type(&mut column, catalog)?;
             for constraint in &constraints {
                 super::enforce_system_constraint_index(constraint, catalog)?;
             }

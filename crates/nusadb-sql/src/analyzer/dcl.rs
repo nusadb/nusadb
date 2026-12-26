@@ -966,6 +966,21 @@ pub(super) fn analyze_alter_owner(
             if_exists: ao.if_exists,
             new_owner: ao.new_owner,
             routine: Some(routine),
+            missing: false,
+        });
+    }
+    if matches!(ao.kind, ast::OwnedKind::Type | ast::OwnedKind::Domain) {
+        // A type is found as a column's type is, through the search path unless qualified; a name
+        // that finds none is kept as written, for the executor to report it missing.
+        let resolved = super::resolve_type_ref(catalog, &ao.name)?;
+        return Ok(crate::planner::AlterOwnerPlan {
+            kind: ao.kind,
+            schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+            missing: resolved.is_none(),
+            name: resolved.unwrap_or_else(|| super::type_ref_display(&ao.name).to_owned()),
+            if_exists: ao.if_exists,
+            new_owner: ao.new_owner,
+            routine: None,
         });
     }
     let schema = match (ao.kind, ao.schema) {
@@ -998,5 +1013,6 @@ pub(super) fn analyze_alter_owner(
         if_exists: ao.if_exists,
         new_owner: ao.new_owner,
         routine: None,
+        missing: false,
     })
 }

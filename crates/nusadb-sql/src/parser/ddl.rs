@@ -480,8 +480,8 @@ pub(super) fn convert_column_def(
 
 /// The bare user-defined type name to defer to the executor when `convert_data_type` rejects a
 /// column type: a `Custom` type with no modifiers named by a single identifier (e.g. an `ENUM`
-/// name) or by a `public.` one. `None` for anything else, so the original "unsupported type" error
-/// stands. A name in another schema is refused, since types live in the default schema only.
+/// name) or by a schema-qualified one (`schema.name`), resolved by the analyzer. `None` for anything
+/// else, so the original "unsupported type" error stands.
 pub(super) fn deferred_udt_name(ty: &sql::DataType) -> Result<Option<String>, Error> {
     let sql::DataType::Custom(name, modifiers) = ty else {
         return Ok(None);
@@ -490,9 +490,9 @@ pub(super) fn deferred_udt_name(ty: &sql::DataType) -> Result<Option<String>, Er
         return Ok(None);
     }
     match name.0.as_slice() {
-        [part] => Ok(part.as_ident().map(fold_ident)),
+        [part] if part.as_ident().is_some() => super::type_ref_name(name, "a type").map(Some),
         [schema, part] if schema.as_ident().is_some() && part.as_ident().is_some() => {
-            super::default_schema_name(name, "a type").map(Some)
+            super::type_ref_name(name, "a type").map(Some)
         },
         _ => Ok(None),
     }

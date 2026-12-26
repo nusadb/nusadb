@@ -215,6 +215,9 @@ impl Catalog for ViaParent<'_> {
     fn domain_base_type(&self, name: &str) -> Result<Option<nusadb_core::ColumnType>, Error> {
         self.inner.domain_base_type(name)
     }
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.type_schema(key)
+    }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }

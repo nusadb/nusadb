@@ -49,6 +49,7 @@ fn lower(logical: LogicalPlan) -> PhysicalPlan {
         },
         LogicalPlan::CreateMaterializedView(p) => {
             PhysicalPlan::CreateMaterializedView(PhysicalMaterializedView {
+                schema: p.schema,
                 name: p.name,
                 or_replace: p.or_replace,
                 if_not_exists: p.if_not_exists,

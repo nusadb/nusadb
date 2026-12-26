@@ -143,9 +143,9 @@ pub(super) fn view_key(catalog_key: &str) -> CommentKey {
     CommentKey::from_catalog_key(VIEW, catalog_key)
 }
 
-/// The comment key of a materialized view.
-pub(super) fn matview_key(name: &str) -> CommentKey {
-    CommentKey::flat(MATERIALIZED_VIEW, name)
+/// The comment key of the materialized view `name` of `schema`.
+pub(super) fn matview_key(schema: &str, name: &str) -> CommentKey {
+    CommentKey::new(MATERIALIZED_VIEW, schema, name, "")
 }
 
 /// The comment key of a function.
@@ -158,14 +158,14 @@ pub(super) fn procedure_key(name: &str) -> CommentKey {
     CommentKey::flat(PROCEDURE, name)
 }
 
-/// The comment key of an enum or composite type.
-pub(super) fn type_key(name: &str) -> CommentKey {
-    CommentKey::flat(TYPE, name)
+/// The comment key of the enum or composite type `name` of `schema`.
+pub(super) fn type_key(schema: &str, name: &str) -> CommentKey {
+    CommentKey::new(TYPE, schema, name, "")
 }
 
-/// The comment key of a domain.
-pub(super) fn domain_key(name: &str) -> CommentKey {
-    CommentKey::flat(DOMAIN, name)
+/// The comment key of the domain `name` of `schema`.
+pub(super) fn domain_key(schema: &str, name: &str) -> CommentKey {
+    CommentKey::new(DOMAIN, schema, name, "")
 }
 
 /// The comment key of a sequence, from its catalog key.
@@ -443,10 +443,8 @@ fn resolve(
         CommentObject::Table { schema, table } => {
             // A materialized view's backing table: its comment is the materialized view's, so the
             // object carries one comment whichever statement wrote it.
-            let key = if schema == nusadb_core::PUBLIC_SCHEMA
-                && load_view_def(engine, txn, MATVIEW_CATALOG, table)?.is_some()
-            {
-                matview_key(table)
+            let key = if super::is_materialized_view(engine, txn, schema, table)? {
+                matview_key(schema, table)
             } else {
                 CommentKey::new(TABLE, schema, table, "")
             };
@@ -577,11 +575,11 @@ fn resolve(
             super::ownership::require_view(engine, txn, view, super::Relation::View, "comment on")?;
             key
         },
-        CommentObject::MaterializedView { name } => {
-            let key = matview_key(name);
-            if load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_none() {
+        CommentObject::MaterializedView { schema, name } => {
+            let bare = crate::analyzer::split_key_in(schema, name);
+            if !super::is_materialized_view(engine, txn, schema, bare)? {
                 if lookup_view_definition(engine, txn, name)?.is_some()
-                    || engine.lookup_table_as_of(txn, name)?.is_some()
+                    || engine.lookup_table_as_of_in(txn, schema, bare)?.is_some()
                 {
                     return Err(Error::WrongObjectType(format!(
                         "\"{name}\" is not a materialized view"
@@ -589,7 +587,8 @@ fn resolve(
                 }
                 return Err(Error::TableNotFound { name: name.clone() });
             }
-            let _held = on_table(nusadb_core::PUBLIC_SCHEMA, name, key.clone())?;
+            let key = matview_key(schema, bare);
+            let _held = on_table(schema, bare, key.clone())?;
             key
         },
         CommentObject::Schema { name } => {
@@ -616,15 +615,16 @@ fn resolve(
         CommentObject::Type { name } => {
             // A domain is a type as well; its comment is kept under the domain, whichever
             // statement wrote it, so both spellings read and clear the same row.
-            type_key(name).lock(engine, txn)?;
-            domain_key(name).lock(engine, txn)?;
+            let (schema, bare) = super::type_parts(engine, txn, name)?;
+            type_key(&schema, &bare).lock(engine, txn)?;
+            domain_key(&schema, &bare).lock(engine, txn)?;
             let _fresh = FreshReads::begin(engine, txn)?;
             let key = if lookup_enum(engine, txn, name)?.is_some()
                 || composite_defined(engine, txn, name)?
             {
-                type_key(name)
+                type_key(&schema, &bare)
             } else if lookup_domain(engine, txn, name)?.is_some() {
-                domain_key(name)
+                domain_key(&schema, &bare)
             } else {
                 return Err(Error::ObjectNotFound(format!(
                     "type {name:?} does not exist"
@@ -634,7 +634,8 @@ fn resolve(
             key
         },
         CommentObject::Domain { name } => {
-            let key = domain_key(name);
+            let (schema, bare) = super::type_parts(engine, txn, name)?;
+            let key = domain_key(&schema, &bare);
             key.lock(engine, txn)?;
             let _fresh = FreshReads::begin(engine, txn)?;
             if lookup_domain(engine, txn, name)?.is_none() {
@@ -965,17 +966,18 @@ fn known_kind(kind: &str) -> Option<&'static str> {
     .find(|k| *k == kind)
 }
 
-/// The comment on the materialized view `old` travels with it to its new name `new`.
+/// The comment on the materialized view `old` of `schema` travels with it to its new name `new`.
 pub(super) fn rename_matview(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    schema: &str,
     old: &str,
     new: &str,
 ) -> Result<(), Error> {
     refile(
         engine,
         txn,
-        (nusadb_core::PUBLIC_SCHEMA, old),
+        (schema, old),
         |row| row.kind == MATERIALIZED_VIEW,
         |key| new.clone_into(&mut key.object),
     )

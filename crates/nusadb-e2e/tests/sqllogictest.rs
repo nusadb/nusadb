@@ -279,6 +279,17 @@ impl Catalog for SltCatalog<'_> {
         }
     }
 
+    fn type_schema(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        if let Some(txn) = self.txn {
+            nusadb_sql::type_schema(self.engine, txn, key)
+        } else {
+            let txn = self.engine.begin(nusadb_core::IsolationLevel::default())?;
+            let out = nusadb_sql::type_schema(self.engine, txn, key);
+            let _ = self.engine.commit(txn);
+            out
+        }
+    }
+
     fn has_instead_of_trigger(
         &self,
         name: &str,

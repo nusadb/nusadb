@@ -1299,9 +1299,11 @@ pub enum CommentObject {
         /// The view-catalog key.
         key: String,
     },
-    /// A materialized view.
+    /// A materialized view, by its catalog key (`schema.name` outside `public`).
     MaterializedView {
-        /// Materialized view name.
+        /// The schema the view was resolved in.
+        schema: String,
+        /// The materialized-view catalog key.
         name: String,
     },
     /// A schema.
@@ -1383,7 +1385,7 @@ impl CommentObject {
             Self::Function { key, routine: r } => routine("FUNCTION", key, r),
             Self::Procedure { key, routine: r } => routine("PROCEDURE", key, r),
             Self::View { key } => format!("VIEW {key}"),
-            Self::MaterializedView { name } => format!("MATERIALIZED VIEW {name}"),
+            Self::MaterializedView { name, .. } => format!("MATERIALIZED VIEW {name}"),
             Self::Schema { name } => format!("SCHEMA {name}"),
             Self::Sequence { key, .. } => format!("SEQUENCE {key}"),
             Self::Type { name } => format!("TYPE {name}"),
@@ -1528,7 +1530,10 @@ pub struct CheckSpec {
 /// happens at execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterializedViewPlan {
-    /// Materialized view name (also its backing table name).
+    /// The schema the view and its backing table live in.
+    pub schema: String,
+    /// Materialized view catalog key: its name, `schema.name` outside the default schema. The
+    /// backing table is the table of that name in [`Self::schema`].
     pub name: String,
     /// Whether `OR REPLACE` was given (drop an existing view of the same name first).
     pub or_replace: bool,
@@ -1617,7 +1622,10 @@ pub struct IvmBase {
 /// `CREATE MATERIALIZED VIEW` lowered for execution: the body is an executable operator tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalMaterializedView {
-    /// Materialized view name (also its backing table name).
+    /// The schema the view and its backing table live in.
+    pub schema: String,
+    /// Materialized view catalog key: its name, `schema.name` outside the default schema. The
+    /// backing table is the table of that name in [`Self::schema`].
     pub name: String,
     /// Whether `OR REPLACE` was given.
     pub or_replace: bool,
@@ -1691,6 +1699,9 @@ pub struct AlterOwnerPlan {
     pub new_owner: ast::RoleSpec,
     /// A function or procedure as the statement named it, with its argument list if written.
     pub routine: Option<ast::RoutineRef>,
+    /// Set for a type or domain whose name resolved to none: nothing is found, whatever another
+    /// schema's type filed under the same text holds.
+    pub missing: bool,
 }
 
 /// `DROP [MATERIALIZED] VIEW name`.

@@ -149,14 +149,20 @@ pub(super) fn matviews(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row
     let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut definitions = book.definitions(engine, txn);
     let mut rows = Vec::new();
+    let attributed = super::object_schema::load(engine, txn)?;
     for row in super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[3, 2])? {
         let mut cells = row.into_iter();
-        let (Some(name), Some(definition)) = (cells.next(), cells.next()) else {
+        let (Some(key), Some(definition)) = (cells.next(), cells.next()) else {
             continue;
         };
-        let schema = cells
-            .next()
-            .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
+        let (schema, name) = match cells.next() {
+            Some(schema) => (schema, key),
+            None => super::object_schema::default_schema_split(
+                &attributed,
+                super::object_schema::MATVIEW,
+                &key,
+            ),
+        };
         let object = keys.table(&schema, &name);
         if object.is_some_and(|object| !super::info_access::sees_table(&book, object)) {
             continue;

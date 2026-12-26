@@ -56,8 +56,7 @@ enum Relation {
 /// A view or materialized view with its definition and what it reads, as far as that can be told.
 struct Definition {
     kind: &'static str,
-    /// Its catalog key: a view's `schema.name` (bare in the default schema), a materialized view's
-    /// name.
+    /// Its catalog key: `schema.name`, bare in the default schema.
     key: String,
     /// The schema it is in, and its bare name: how another definition spells it.
     schema: String,
@@ -247,7 +246,8 @@ fn definitions(
                 bound: None,
             });
         } else {
-            let table = engine.lookup_table_as_of(txn, &key)?;
+            let (schema, name) = super::matview_parts(engine, txn, &key)?;
+            let table = engine.lookup_table_as_of_in(txn, &schema, &name)?;
             let bound = match &table {
                 Some(table) => matview_tables::load(engine, txn, table.id)?,
                 None => None,
@@ -264,7 +264,7 @@ fn definitions(
             out.push(Definition {
                 kind: "materialized view",
                 identity: table.map(|table| Relation::Table(table.id)),
-                schema: nusadb_core::PUBLIC_SCHEMA.to_owned(),
+                schema,
                 path: super::matview_search_path(engine, txn, &key)?,
                 names: Some(functions),
                 name,

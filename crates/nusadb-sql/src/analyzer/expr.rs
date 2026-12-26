@@ -4734,7 +4734,7 @@ fn composite_type_of_step(
             .and_then(|(_, ty)| ty.nested_fields().map(<[_]>::to_vec)));
     }
     let type_name = match expr {
-        ast::Expr::CastNamed { type_name, .. } => Some(type_name.clone()),
+        ast::Expr::CastNamed { type_name, .. } => super::resolve_type_ref(catalog, type_name)?,
         ast::Expr::Column(name) => super::scoped_composite_type(scope, None, name),
         ast::Expr::QualifiedColumn { table, column } => {
             super::scoped_composite_type(scope, Some(table), column)
@@ -4767,8 +4767,11 @@ fn enum_type_of_step(
             super::scoped_enum_type(scope, Some(table), column)
         },
         // A `::T` cast is enum-typed only when `T` is a declared enum type.
-        ast::Expr::CastNamed { type_name, .. } if catalog.enum_labels(type_name)?.is_some() => {
-            Some(type_name.clone())
+        ast::Expr::CastNamed { type_name, .. } => {
+            match super::resolve_type_ref(catalog, type_name)? {
+                Some(key) if catalog.enum_labels(&key)?.is_some() => Some(key),
+                _ => None,
+            }
         },
         // MIN/MAX return one of their input values unchanged, so they carry the argument's enum
         // type — `min(m) = min(p)` across two enum types must be caught like `m = p` is.
@@ -5045,6 +5048,14 @@ fn analyze_cast_named(
     catalog: &dyn Catalog,
     mut aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
+    // The type is found as a column's type is: through the search path unless qualified.
+    let written = super::type_ref_display(type_name);
+    let Some(key) = super::resolve_type_ref(catalog, type_name)? else {
+        return Err(Error::ObjectNotFound(format!(
+            "type \"{written}\" does not exist or is not a composite type"
+        )));
+    };
+    let type_name = key.as_str();
     // A cast to a user-defined enum type. A constant text literal resolves to its declaration-order
     // ordinal now (an unknown label is `22P02`); `NULL::enum` is a typed null. A non-constant operand
     // is not yet supported (a runtime text→enum cast would need the label set at evaluation time).

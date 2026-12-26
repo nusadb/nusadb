@@ -393,7 +393,7 @@ async fn a_definition_calls_the_function_it_resolved_whatever_the_search_path_sa
             "CREATE TRIGGER g BEFORE INSERT ON guarded FOR EACH ROW WHEN (keep(NEW.v) < 0) \
              EXECUTE FUNCTION refuse()",
             "SET search_path = mine, public",
-            "CREATE MATERIALIZED VIEW mv AS SELECT keep(7) AS x",
+            "CREATE MATERIALIZED VIEW public.mv AS SELECT keep(7) AS x",
             "RESET search_path",
         ],
     )
@@ -625,14 +625,15 @@ async fn a_materialized_view_calls_the_functions_its_creation_found_on_the_searc
             // The function schema first, the default one first, and a schema that does not exist
             // yet ahead of both.
             "SET search_path = app, public",
-            "CREATE MATERIALIZED VIEW mva AS SELECT a3(6) AS x",
-            "CREATE MATERIALIZED VIEW mvb AS SELECT b3(v) AS x FROM t2",
-            "CREATE MATERIALIZED VIEW mvc AS SELECT c3(v) AS x FROM t3",
-            "CREATE MATERIALIZED VIEW mvi WITH (incremental = true) AS SELECT id, ia(v) AS x FROM t5",
+            "CREATE MATERIALIZED VIEW public.mva AS SELECT a3(6) AS x",
+            "CREATE MATERIALIZED VIEW public.mvb AS SELECT b3(v) AS x FROM t2",
+            "CREATE MATERIALIZED VIEW public.mvc AS SELECT c3(v) AS x FROM t3",
+            "CREATE MATERIALIZED VIEW public.mvi WITH (incremental = true) AS \
+             SELECT id, ia(v) AS x FROM t5",
             "SET search_path = public, app",
             "CREATE MATERIALIZED VIEW mve AS SELECT e3(1) AS x, a3(2) AS y",
             "SET search_path = later, app, public",
-            "CREATE MATERIALIZED VIEW mvl AS SELECT a3(3) AS x",
+            "CREATE MATERIALIZED VIEW public.mvl AS SELECT a3(3) AS x",
             "RESET search_path",
         ],
     )
@@ -721,7 +722,7 @@ async fn a_materialized_view_calls_the_functions_its_creation_found_on_the_searc
         &mut su,
         &[
             "SET search_path = app, public",
-            "CREATE OR REPLACE MATERIALIZED VIEW mvb AS SELECT c3(v) AS x FROM t2",
+            "CREATE OR REPLACE MATERIALIZED VIEW public.mvb AS SELECT c3(v) AS x FROM t2",
             "RESET search_path",
             "REFRESH MATERIALIZED VIEW mvb",
             "DROP FUNCTION app.b3",
@@ -742,7 +743,7 @@ async fn a_materialized_view_calling_one_name_with_and_without_its_schema_keeps_
             "CREATE FUNCTION d3(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 200'",
             "CREATE MATERIALIZED VIEW mvd AS SELECT app.d3(1) AS a, d3(2) AS b",
             "SET search_path = app, public",
-            "CREATE MATERIALIZED VIEW mvf AS SELECT public.d3(1) AS a, d3(2) AS b",
+            "CREATE MATERIALIZED VIEW public.mvf AS SELECT public.d3(1) AS a, d3(2) AS b",
             "REFRESH MATERIALIZED VIEW mvd",
             "RESET search_path",
             "REFRESH MATERIALIZED VIEW mvf",

@@ -1264,35 +1264,21 @@ async fn rollback_to_savepoint_gives_back_the_name_of_an_undone_create() {
     refused(&mut db.alice, "CREATE TABLE kept (a INT)", "42P07").await;
 }
 
-/// A materialized view's owner row is its own, whatever its name holds: its owner replaces and drops
-/// it, and the owner of a table its dotted name also reads as cannot.
+/// A materialized view, a type or a domain of the default schema may not have a name holding a dot,
+/// which would read as an object of another schema, as a plain view may not.
 #[tokio::test]
-async fn a_materialized_view_named_with_a_dot_has_an_owner_of_its_own() {
+async fn a_default_schema_name_with_a_dot_is_refused_for_views_and_types() {
     let mut db = Db::new().await;
-    ok(
-        &mut db.owner,
+    for sql in [
         "CREATE MATERIALIZED VIEW \"x.m\" AS SELECT 1 AS a",
-    )
-    .await;
-    refused(&mut db.alice, "DROP MATERIALIZED VIEW \"x.m\"", DENIED).await;
-    ok(
-        &mut db.owner,
-        "CREATE OR REPLACE MATERIALIZED VIEW \"x.m\" AS SELECT 2 AS a",
-    )
-    .await;
-    ok(
-        &mut db.owner,
-        "ALTER MATERIALIZED VIEW \"x.m\" OWNER TO owner",
-    )
-    .await;
-    ok(&mut db.owner, "DROP MATERIALIZED VIEW \"x.m\"").await;
-    // A plain view of the default schema may not have such a name.
-    refused(
-        &mut db.owner,
+        "CREATE MATERIALIZED VIEW public.\"x.m\" AS SELECT 1 AS a",
         "CREATE VIEW \"x.v\" AS SELECT 1 AS a",
-        "42602",
-    )
-    .await;
+        "CREATE TYPE \"x.e\" AS ENUM ('a')",
+        "CREATE TYPE \"x.c\" AS (a INT)",
+        "CREATE DOMAIN \"x.d\" AS INT",
+    ] {
+        refused(&mut db.owner, sql, "42602").await;
+    }
 }
 
 /// An earlier release let a default-schema view whose name holds a dot (`"app.v"`) and the table
@@ -1369,7 +1355,7 @@ async fn an_object_with_two_owner_rows_reads_as_a_superusers() {
 
 /// A default-schema object whose quoted name holds a dot, set up by `alice` with what a role that
 /// may create in the default schema can make, under names that read like objects of schema `app`.
-/// A plain view or a routine of the default schema may not have such a name.
+/// A plain or materialized view, a type or a routine of the default schema may not have such a name.
 async fn dotted_names(db: &mut Db) {
     ok(&mut db.root, "CREATE SCHEMA app").await;
     ok(&mut db.root, "GRANT USAGE ON SCHEMA app TO alice").await;
@@ -1381,14 +1367,14 @@ async fn dotted_names(db: &mut Db) {
         "GRANT ALL ON \"app.audit\" TO PUBLIC",
         "CREATE TABLE \"app.t\" (x TEXT)",
         "GRANT ALL ON \"app.t\" TO PUBLIC",
-        "CREATE MATERIALIZED VIEW \"app.m\" AS SELECT 'alice' AS x",
         "CREATE SEQUENCE \"app.s\"",
         "GRANT ALL ON SEQUENCE \"app.s\" TO PUBLIC",
-        "CREATE TYPE \"app.e\" AS ENUM ('planted')",
     ] {
         ok(&mut db.alice, sql).await;
     }
     for sql in [
+        "CREATE MATERIALIZED VIEW \"app.m\" AS SELECT 'alice' AS x",
+        "CREATE TYPE \"app.e\" AS ENUM ('planted')",
         "CREATE VIEW \"app.v\" AS SELECT 'alice' AS x",
         "CREATE FUNCTION \"app.f\"() RETURNS INT LANGUAGE sql AS 'SELECT 666'",
     ] {
@@ -1453,7 +1439,6 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
         one(&mut db.alice, "SELECT count(*) FROM \"app.audit\"").await,
         "0"
     );
-    assert_eq!(one(&mut db.alice, "SELECT x FROM \"app.m\"").await, "alice");
     assert_eq!(one(&mut db.alice, "SELECT nextval('\"app.s\"')").await, "1");
     ok(&mut db.alice, "INSERT INTO \"app.t\" VALUES ('mine')").await;
     // The schema's owner may not take a name filed under a key a default-schema object holds, so
@@ -1461,7 +1446,6 @@ async fn a_quoted_name_with_a_dot_is_never_read_as_another_schemas_relation() {
     for sql in [
         "CREATE TABLE app.audit (x TEXT)",
         "CREATE VIEW app.t AS SELECT 1 AS x",
-        "CREATE SEQUENCE app.m",
         "CREATE TABLE app.s (x TEXT)",
     ] {
         refused(&mut db.owner, sql, "42P07").await;

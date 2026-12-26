@@ -194,7 +194,7 @@ const fn keyed(kind: Kind) -> bool {
 }
 
 /// The `(schema, name)` a row keeps for `dependent`: a keyed definition's schema and its name in
-/// it, any other's own fields. `attributed` is the object schema record views are split by.
+/// it, any other's own fields. `attributed` is the object schema record keys are split by.
 fn stored_names(
     dependent: &Dependent,
     attributed: &HashMap<(String, String), String>,
@@ -205,10 +205,12 @@ fn stored_names(
     if dependent.kind == Kind::View {
         return super::ops::split_view_key(attributed, &dependent.name);
     }
-    match crate::analyzer::split_qualified(&dependent.name) {
-        (Some(schema), name) => (schema.to_owned(), name.to_owned()),
-        (None, name) => (nusadb_core::PUBLIC_SCHEMA.to_owned(), name.to_owned()),
-    }
+    let kind = if dependent.kind == Kind::MaterializedView {
+        super::object_schema::MATVIEW
+    } else {
+        super::object_schema::TYPE
+    };
+    super::object_schema::default_schema_split(attributed, kind, &dependent.name)
 }
 
 /// The definition a row names. A keyed definition is held under its key: the bare name in the
@@ -1422,7 +1424,7 @@ fn matview_text(
     let Some(sql) = load_view_def(engine, txn, MATVIEW_CATALOG, name)? else {
         return Ok(None);
     };
-    let bound = match engine.lookup_table_as_of(txn, name)? {
+    let bound = match super::matview_table(engine, txn, name)? {
         Some(table) => matview_tables::load(engine, txn, table.id)?,
         None => None,
     };
@@ -1948,15 +1950,17 @@ mod tests {
 
     #[test]
     fn keyed_definitions_are_stored_by_schema_and_bare_name() {
-        let attributed = HashMap::from([(
-            (
-                super::super::object_schema::VIEW.to_owned(),
-                "s.v".to_owned(),
-            ),
-            "s".to_owned(),
-        )]);
+        let record = |kind: &str, key: &str| ((kind.to_owned(), key.to_owned()), "s".to_owned());
+        let attributed = HashMap::from([
+            record(super::super::object_schema::VIEW, "s.v"),
+            record(super::super::object_schema::MATVIEW, "s.m"),
+            record(super::super::object_schema::TYPE, "s.d"),
+        ]);
         for (kind, key, schema, name) in [
             (Kind::View, "s.v", "s", "v"),
+            (Kind::MaterializedView, "s.m", "s", "m"),
+            (Kind::Domain, "s.d", "s", "d"),
+            (Kind::MaterializedView, "x.m", "public", "x.m"),
             (Kind::View, "v", "public", "v"),
             (Kind::MaterializedView, "m", "public", "m"),
             (Kind::Domain, "d", "public", "d"),

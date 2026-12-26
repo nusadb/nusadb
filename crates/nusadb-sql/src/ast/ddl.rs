@@ -392,6 +392,9 @@ pub struct DropType {
     pub name: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// Set by the analyzer when the name resolves to no type: the drop finds nothing, whatever
+    /// a type filed under the same text in another schema holds.
+    pub missing: bool,
 }
 
 /// `CREATE DOMAIN name AS base_type [NOT NULL] [CHECK (VALUE …)]` — a constrained base type.
@@ -417,6 +420,9 @@ pub struct DropDomain {
     pub name: String,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
+    /// Set by the analyzer when the name resolves to no domain: the drop finds nothing, whatever
+    /// a type filed under the same text in another schema holds.
+    pub missing: bool,
 }
 
 /// When a trigger fires relative to the triggering write.

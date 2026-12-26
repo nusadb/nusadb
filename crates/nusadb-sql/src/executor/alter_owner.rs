@@ -208,7 +208,6 @@ fn find(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Option<Target>, Error> {
-    let public = || Some(nusadb_core::PUBLIC_SCHEMA.to_owned());
     let name = plan.name.as_str();
     let target = match plan.kind {
         OwnedKind::Table | OwnedKind::View | OwnedKind::MaterializedView | OwnedKind::Sequence => {
@@ -245,6 +244,9 @@ fn find(
             }
         },
         OwnedKind::Type | OwnedKind::Domain => {
+            if plan.missing {
+                return Ok(None);
+            }
             let domain = super::lookup_domain(engine, txn, name)?.is_some();
             if !domain && !super::type_exists(engine, txn, name)? {
                 return Ok(None);
@@ -255,7 +257,7 @@ fn find(
             Target {
                 kind: ObjectKind::Type,
                 key: name.to_owned(),
-                schema: public(),
+                schema: Some(super::type_parts(engine, txn, name)?.0),
                 table: None,
             }
         },

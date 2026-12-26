@@ -3989,6 +3989,9 @@ impl Catalog for CteCatalog<'_> {
     fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
         self.inner.domain_base_type(name)
     }
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        self.inner.type_schema(key)
+    }
 
     fn prepared_transactions(&self) -> Result<Vec<nusadb_core::PreparedTransaction>, Error> {
         self.inner.prepared_transactions()

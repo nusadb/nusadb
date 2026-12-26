@@ -7810,6 +7810,10 @@ impl crate::Catalog for ExecCatalog<'_> {
         domain_base_type(self.engine, self.txn, name)
     }
 
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        type_schema(self.engine, self.txn, key)
+    }
+
     // Access control, answered for the role in the `user` field: see the note on it.
 
     fn is_superuser(&self) -> bool {
@@ -8222,6 +8226,10 @@ impl crate::Catalog for SessionCatalog<'_> {
         domain_base_type(self.engine, self.txn, name)
     }
 
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        type_schema(self.engine, self.txn, key)
+    }
+
     fn is_superuser(&self) -> bool {
         // The bootstrap user is a superuser unconditionally; any other role is one only if the
         // catalog says so, directly or through a membership. A catalog read that fails answers
@@ -8420,7 +8428,7 @@ impl Relation {
 /// Views and sequences are filed by one text key (`schema.name`, the bare name in the default
 /// schema), so a default-schema object whose own name holds a dot shares its key with an object of
 /// another schema. Only the one filed in `schema` is this schema's (see [`filed_key_is`]). A
-/// materialized view lives in the default schema, and an index in its table's schema.
+/// materialized view is filed the same way, and an index lives in its table's schema.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -8431,26 +8439,23 @@ pub(super) fn relation_named(
     name: &str,
 ) -> Result<Option<Relation>, Error> {
     let key = crate::analyzer::qualified_display(schema, name);
-    let public = schema == nusadb_core::PUBLIC_SCHEMA;
-    Ok(
-        if public && load_view_def(engine, txn, MATVIEW_CATALOG, &key)?.is_some() {
-            Some(Relation::MaterializedView)
-        } else if filed_key_is(engine, txn, object_schema::VIEW, &key, schema)?
-            && load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some()
-        {
-            Some(Relation::View)
-        } else if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
-            Some(Relation::Table)
-        } else if filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?
-            && engine.lookup_sequence(&key)?.is_some()
-        {
-            Some(Relation::Sequence)
-        } else if index_in_schema(engine, txn, schema, name)? {
-            Some(Relation::Index)
-        } else {
-            None
-        },
-    )
+    Ok(if is_materialized_view(engine, txn, schema, name)? {
+        Some(Relation::MaterializedView)
+    } else if filed_key_is(engine, txn, object_schema::VIEW, &key, schema)?
+        && load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some()
+    {
+        Some(Relation::View)
+    } else if engine.lookup_table_as_of_in(txn, schema, name)?.is_some() {
+        Some(Relation::Table)
+    } else if filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?
+        && engine.lookup_sequence(&key)?.is_some()
+    {
+        Some(Relation::Sequence)
+    } else if index_in_schema(engine, txn, schema, name)? {
+        Some(Relation::Index)
+    } else {
+        None
+    })
 }
 
 /// Whether the view or sequence (`kind`, an [`object_schema`] kind) filed under `key`, the key
@@ -8694,7 +8699,7 @@ pub(super) fn claim_schema_exclusively(
 /// The name `name` must be free in `schema` for a new relation of kind `kind`, and no relation of
 /// another schema may be filed under the same key (see [`relation_named`]).
 ///
-/// Types live in the default schema and share its namespace with relations: a table, view,
+/// Types share the namespace of their schema with its relations: a table, view,
 /// materialized view or sequence makes a row type of its name, so it may not take the name of a
 /// type, and a composite type is a relation of its own, so no relation may take its name. (A type
 /// may still take the name of a sequence, as in the reference.)
@@ -8787,20 +8792,20 @@ fn require_claimed_name_free(
     let key = crate::analyzer::qualified_display(schema, name);
     claim_name(engine, txn, "relation", "", &key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    let type_here = type_schema(engine, txn, &key)?.is_some_and(|held| held == schema);
     if relation_named(engine, txn, schema, name)?.is_some()
-        || (schema == nusadb_core::PUBLIC_SCHEMA && composite_defined(engine, txn, name)?)
+        || (type_here && composite_defined(engine, txn, &key)?)
     {
         return Err(Error::Coded {
             message: format!("relation \"{key}\" already exists"),
             sqlstate: "42P07",
         });
     }
-    if schema == nusadb_core::PUBLIC_SCHEMA
+    if type_here
         && matches!(
             kind,
             Relation::Table | Relation::View | Relation::MaterializedView | Relation::Sequence
         )
-        && type_exists(engine, txn, name)?
     {
         return Err(Error::ObjectExists(format!("type {name:?} already exists")));
     }
@@ -8915,8 +8920,16 @@ fn run_create_materialized_view(
     // IF NOT EXISTS must also no-op on an existing PLAIN view (it has no backing table, so the
     // table lookup below cannot see it) — otherwise the new backing table would silently shadow
     // the view (reads resolve tables before views).
-    // A materialized view is the default schema's, whatever its name holds.
-    let (schema, bare) = (nusadb_core::PUBLIC_SCHEMA, p.name.as_str());
+    // The view is filed under its key, `schema.name` outside the default schema, and its backing
+    // table is the table of its name in its schema.
+    let schema = p.schema.as_str();
+    let bare = crate::analyzer::split_key_in(schema, &p.name);
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Err(Error::Unsupported(
+            "a materialized view in a temporary schema".to_owned(),
+        ));
+    }
+    ambiguous_keys::refuse_dotted_name("materialized view", Some(schema), bare)?;
     if p.if_not_exists && relation_name_held(engine, txn, schema, bare)? {
         crate::notice::skipped_existing("42P07", &format!("relation \"{}\"", p.name));
         return Ok(ExecutionResult::MaterializedViewCreated);
@@ -8931,7 +8944,7 @@ fn run_create_materialized_view(
     // What the body reads stays what it was analyzed over until this transaction ends.
     matview_tables::hold_read(engine, txn, &p.tables, &p.views, &p.view_bodies)?;
     let mut replaced = None;
-    match engine.lookup_table_as_of(txn, &p.name)? {
+    match engine.lookup_table_as_of_in(txn, schema, bare)? {
         Some(existing) if p.or_replace => {
             // Checked before anything is replaced, since the body reads the view under the name
             // which is about to be dropped, and against what every committed transaction recorded:
@@ -8965,8 +8978,8 @@ fn run_create_materialized_view(
         None => {},
     }
     let def = TableDef {
-        schema: "public".to_owned(),
-        name: p.name.clone(),
+        schema: schema.to_owned(),
+        name: bare.to_owned(),
         columns: p
             .columns
             .iter()
@@ -9000,6 +9013,7 @@ fn run_create_materialized_view(
         engine.insert(txn, table_id, &row::encode(&row, &schema)?)?;
     }
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
+    object_schema::record(engine, txn, object_schema::MATVIEW, &p.name, &p.schema)?;
     store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
     matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
     // The functions the body calls are the ones its creation resolved, whatever the search path
@@ -9031,13 +9045,71 @@ pub(super) fn is_materialized_view(
     schema: &str,
     name: &str,
 ) -> Result<bool, Error> {
-    Ok(schema == nusadb_core::PUBLIC_SCHEMA
-        && load_view_def(engine, txn, MATVIEW_CATALOG, name)?.is_some())
+    let key = crate::analyzer::qualified_display(schema, name);
+    Ok(load_view_def(engine, txn, MATVIEW_CATALOG, &key)?.is_some()
+        && matview_parts(engine, txn, &key)?.0 == schema)
 }
 
-/// Move what the materialized view `old`, whose backing table `table` was just renamed to `new`,
-/// keeps under its name: its definition, the `search_path` of its body, its incremental
-/// maintenance, its comment, the record of the functions it calls, and the record of what it reads.
+/// The schema and the name of the type (an enum type, a composite type or a domain) filed under
+/// the type key `key` (`schema.name`, bare in the default schema), read as [`matview_parts`] reads
+/// a materialized view's.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn type_parts(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<(String, String), Error> {
+    object_schema::default_schema_parts(engine, txn, object_schema::TYPE, key)
+}
+
+/// The schema and the name of the materialized view filed under the catalog key `key`
+/// (`schema.name`, bare in the default schema). A dotted key recorded in a schema is that
+/// schema's; any other is the default schema's, whose views an earlier release could name with a
+/// dot.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn matview_parts(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<(String, String), Error> {
+    object_schema::default_schema_parts(engine, txn, object_schema::MATVIEW, key)
+}
+
+/// The owner catalog's key of the materialized view filed under `key`: its backing table's,
+/// `schema.name`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn matview_owner_key(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<String, Error> {
+    let (schema, name) = matview_parts(engine, txn, key)?;
+    Ok(format!("{schema}.{name}"))
+}
+
+/// The backing table of the materialized view filed under `key`, as `txn` sees it.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn matview_table(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<TableSchema>, Error> {
+    let (schema, name) = matview_parts(engine, txn, key)?;
+    Ok(engine.lookup_table_as_of_in(txn, &schema, &name)?)
+}
+
+/// Move what the materialized view filed under the key `old` of `schema`, whose backing table
+/// `table` was just renamed, keeps under its key to the key `new`: its definition, the
+/// `search_path` of its body, its incremental maintenance, its comment, the record of the
+/// functions it calls, and the record of what it reads.
 /// Its `REFRESH` then works under the new name, and the record still names the view as the
 /// database opens.
 ///
@@ -9049,7 +9121,10 @@ pub(super) fn rename_materialized_view(
     table: nusadb_core::TableId,
     old: &str,
     new: &str,
+    schema: &str,
 ) -> Result<(), Error> {
+    object_schema::forget(engine, txn, object_schema::MATVIEW, old)?;
+    object_schema::record(engine, txn, object_schema::MATVIEW, new, schema)?;
     for catalog in [MATVIEW_CATALOG, MATVIEW_PATH_CATALOG] {
         if let Some(def) = load_view_def(engine, txn, catalog, old)? {
             delete_view_def(engine, txn, catalog, old)?;
@@ -9060,7 +9135,13 @@ pub(super) fn rename_materialized_view(
         ivm::unregister_ivm_view(engine, txn, old)?;
         ivm::register_ivm_view(engine, txn, new, table, &view.base)?;
     }
-    comment::rename_matview(engine, txn, old, new)?;
+    comment::rename_matview(
+        engine,
+        txn,
+        schema,
+        crate::analyzer::split_key_in(schema, old),
+        crate::analyzer::split_key_in(schema, new),
+    )?;
     routine_deps::rename_matview(engine, txn, old, new)?;
     matview_tables::rename(engine, txn, table, new)
 }
@@ -9460,7 +9541,8 @@ fn run_refresh_materialized_view(
         // A plain view has to be asked for separately: `run_create_view` stores a definition and
         // creates no backing table, so a table lookup alone reports a view as "not found" — true of
         // no table and false of the view the caller can see.
-        let names_something = engine.lookup_table_as_of(txn, name)?.is_some()
+        let (schema, bare) = ownership::relation_of(name);
+        let names_something = engine.lookup_table_as_of_in(txn, schema, bare)?.is_some()
             || load_view_def(engine, txn, VIEW_CATALOG, name)?.is_some();
         return Err(if names_something {
             Error::WrongObjectType(format!(
@@ -9472,11 +9554,9 @@ fn run_refresh_materialized_view(
             }
         });
     };
-    let table = engine
-        .lookup_table_as_of(txn, name)?
-        .ok_or_else(|| Error::TableNotFound {
-            name: name.to_owned(),
-        })?;
+    let table = matview_table(engine, txn, name)?.ok_or_else(|| Error::TableNotFound {
+        name: name.to_owned(),
+    })?;
     ownership::require_relation(engine, txn, &table.schema, &table.name, "refresh")?;
     let owner = crate::rbac::object_owner(
         engine,
@@ -9879,8 +9959,10 @@ fn forget_materialized_view(
 ) -> Result<(), Error> {
     delete_view_def(engine, txn, MATVIEW_CATALOG, name)?;
     delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
+    let (schema, bare) = matview_parts(engine, txn, name)?;
+    object_schema::forget(engine, txn, object_schema::MATVIEW, name)?;
     ivm::unregister_ivm_view(engine, txn, name)?;
-    comment::forget(engine, txn, &comment::matview_key(name))
+    comment::forget(engine, txn, &comment::matview_key(&schema, &bare))
 }
 
 /// The materialized view part of [`drop_view`]: `p` names a materialized view's definition.
@@ -9890,7 +9972,7 @@ fn drop_materialized_view(
     txn: TxnId,
     readers: Readers,
 ) -> Result<(), Error> {
-    if let Some(schema) = engine.lookup_table_as_of(txn, &p.name)? {
+    if let Some(schema) = matview_table(engine, txn, &p.name)? {
         if readers == Readers::Check {
             engine.lock_table(
                 txn,
@@ -9929,12 +10011,13 @@ fn drop_materialized_view(
     // A definition whose backing table is gone: an earlier release dropped the table with
     // `DROP TABLE`, or renamed it with `ALTER TABLE`, and left the definition under the name,
     // which then could be neither created nor dropped. Dropping the view forgets what is left.
+    let (schema, name) = matview_parts(engine, txn, &p.name)?;
     forget_materialized_view(engine, txn, &p.name)?;
     ownership::forget(
         engine,
         txn,
         ast::ObjectKind::Table,
-        &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, p.name),
+        &format!("{schema}.{name}"),
     )
 }
 
@@ -9953,8 +10036,8 @@ fn drop_view(
         Some(schema) => temp_schemas::check_pinned(engine, txn, schema)?,
         None => temp_schemas::check_key_pinned(engine, txn, &p.name)?,
     }
-    // A statement naming a schema reaches neither a materialized view of another schema (one is
-    // always the default schema's) nor a view filed in another schema under the same key.
+    // A statement naming a schema reaches neither a materialized view nor a view filed in another
+    // schema under the same key.
     let view_here = match &p.schema {
         Some(schema) => filed_key_is(engine, txn, object_schema::VIEW, &p.name, schema)?,
         None => true,
@@ -9964,10 +10047,11 @@ fn drop_view(
     let matview = match &found {
         Some(found) => found.matview,
         None => {
-            p.schema
-                .as_deref()
-                .is_none_or(|schema| schema == nusadb_core::PUBLIC_SCHEMA)
-                && load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some()
+            load_view_def(engine, txn, MATVIEW_CATALOG, &p.name)?.is_some()
+                && match p.schema.as_deref() {
+                    Some(schema) => matview_parts(engine, txn, &p.name)?.0 == schema,
+                    None => true,
+                }
         },
     };
     if matview && p.materialized != Some(false) {
@@ -10070,46 +10154,101 @@ fn run_create_enum(
     require_type_name_free(engine, txn, &p.name, false)?;
     let joined = p.labels.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, ENUM_CATALOG, &p.name, &joined)?;
-    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
+    record_type(engine, txn, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
 }
 
-/// The name `name` must be free for a new type of any kind (enum, composite or domain), and no
-/// table, view or materialized view of the default schema may hold it: their row types share the
-/// namespace. A composite type is a relation as well, so no sequence or index may hold its name
-/// either.
+/// The type key `key` (`schema.name`, bare in the default schema) must be free for a new type of
+/// any kind (enum, composite or domain), and no table, view or materialized view of its schema may
+/// hold its name: their row types share the namespace. A composite type is a relation as well, so
+/// no sequence or index may hold its name either. The schema is held until the transaction ends,
+/// so it cannot be dropped under the new type, and must exist.
 ///
 /// Claimed under the key a relation of the name claims, and read as last committed, as
 /// [`require_relation_name_free`] does.
 ///
 /// # Errors
-/// `42710` when a type or a relation with a row type holds it; `42P07` when a sequence or an index
-/// holds the name of a composite type; `40001` while another transaction is creating a type or a
-/// relation of the name; propagates storage errors.
+/// `3F000` for a missing schema; `42710` when a type or a relation with a row type holds it;
+/// `42P07` when a sequence or an index holds the name of a composite type; `40001` while another
+/// transaction is creating a type or a relation of the name; propagates storage errors.
 fn require_type_name_free(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    name: &str,
+    key: &str,
     composite: bool,
 ) -> Result<(), Error> {
-    claim_name(engine, txn, "relation", "", name)?;
+    let (schema, name) = match crate::analyzer::split_qualified(key) {
+        (Some(schema), name) => (schema, name),
+        (None, name) => (nusadb_core::PUBLIC_SCHEMA, name),
+    };
+    claim_schema(engine, txn, schema)?;
+    claim_name(engine, txn, "relation", "", key)?;
     let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
-    let relation = relation_named(engine, txn, nusadb_core::PUBLIC_SCHEMA, name)?;
-    if type_exists(engine, txn, name)?
+    let relation = relation_named(engine, txn, schema, name)?;
+    if type_exists(engine, txn, key)?
         || matches!(
             relation,
             Some(Relation::Table | Relation::View | Relation::MaterializedView)
         )
     {
-        return Err(Error::ObjectExists(format!("type {name:?} already exists")));
+        return Err(Error::ObjectExists(format!("type {key:?} already exists")));
     }
     if composite && relation.is_some() {
         return Err(Error::Coded {
-            message: format!("relation \"{name}\" already exists"),
+            message: format!("relation \"{key}\" already exists"),
             sqlstate: "42P07",
         });
     }
     Ok(())
+}
+
+/// Record the type just filed under `key`: its owner, and outside the default schema the schema
+/// its dotted key reads as.
+///
+/// # Errors
+/// Storage errors.
+fn record_type(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<(), Error> {
+    if let (Some(schema), _) = crate::analyzer::split_qualified(key) {
+        object_schema::record(engine, txn, object_schema::TYPE, key, schema)?;
+    }
+    ownership::record(engine, txn, ast::ObjectKind::Type, key)
+}
+
+/// Forget what [`record_type`] recorded for the type filed under `key`, and its comment.
+///
+/// # Errors
+/// Storage errors.
+fn forget_type(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    domain: bool,
+) -> Result<(), Error> {
+    let (schema, name) = type_parts(engine, txn, key)?;
+    let comment = if domain {
+        comment::domain_key(&schema, &name)
+    } else {
+        comment::type_key(&schema, &name)
+    };
+    comment::forget(engine, txn, &comment)?;
+    object_schema::forget(engine, txn, object_schema::TYPE, key)?;
+    ownership::forget(engine, txn, ast::ObjectKind::Type, key)
+}
+
+/// The schema of the type (an enum type, a composite type or a domain) filed under `key`, or
+/// `None` when no type is (see [`crate::Catalog::type_schema`]).
+///
+/// # Errors
+/// Storage errors.
+pub fn type_schema(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    if !type_exists(engine, txn, key)? {
+        return Ok(None);
+    }
+    Ok(Some(type_parts(engine, txn, key)?.0))
 }
 
 /// Whether a type of any kind (enum, composite or domain) is named `name`.
@@ -10128,6 +10267,16 @@ fn run_drop_type(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if p.missing {
+        if !p.if_exists {
+            return Err(Error::ObjectNotFound(format!(
+                "type {:?} does not exist",
+                p.name
+            )));
+        }
+        crate::notice::skipped_missing(&format!("type \"{}\"", p.name));
+        return Ok(ExecutionResult::TypeDropped);
+    }
     if lookup_enum(engine, txn, &p.name)?.is_some() || composite_defined(engine, txn, &p.name)? {
         ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
     } else if lookup_domain(engine, txn, &p.name)?.is_some() {
@@ -10135,44 +10284,12 @@ fn run_drop_type(
         let domain = ast::DropDomain {
             name: p.name.clone(),
             if_exists: p.if_exists,
+            missing: false,
         };
         run_drop_domain(&domain, engine, txn)?;
         return Ok(ExecutionResult::TypeDropped);
     }
-    // A composite type still used by a column cannot be dropped — report the first dependent column.
-    // Read the stored definition only: resolving the whole nested type is not needed to drop it.
-    if composite_defined(engine, txn, &p.name)?
-        && let Some((table, column)) = first_composite_dependent(engine, txn, &p.name)?
-    {
-        return Err(Error::DependentObjects(format!(
-            "cannot drop type \"{}\" because column \"{column}\" of table \"{table}\" depends on it",
-            p.name
-        )));
-    }
-    // Nor one that is the type of another composite type's field.
-    if let Some((owner, field)) = first_composite_field_dependent(engine, txn, &p.name)? {
-        return Err(Error::DependentObjects(format!(
-            "cannot drop type \"{}\" because field \"{field}\" of type \"{owner}\" depends on it",
-            p.name
-        )));
-    }
-    // Likewise an enum type still used by a column: since an enum column is a real `ColumnType::Enum`
-    // recorded in the per-column enum catalog, dropping the type out from under it would leave a
-    // dangling reference whose later writes fail with a misleading label error.
-    if lookup_enum(engine, txn, &p.name)?.is_some()
-        && let Some((table, column)) = first_enum_dependent(engine, txn, &p.name)?
-    {
-        return Err(Error::DependentObjects(format!(
-            "cannot drop type \"{}\" because column \"{column}\" of table \"{table}\" depends on it",
-            p.name
-        )));
-    }
-    let removed = delete_view_def(engine, txn, ENUM_CATALOG, &p.name)?
-        | delete_view_def(engine, txn, COMPOSITE_CATALOG, &p.name)?;
-    comment::forget(engine, txn, &comment::type_key(&p.name))?;
-    if removed {
-        ownership::forget(engine, txn, ast::ObjectKind::Type, &p.name)?;
-    }
+    let removed = drop_type_now(engine, txn, &p.name)?;
     if !removed && !p.if_exists {
         return Err(Error::ObjectNotFound(format!(
             "type {:?} does not exist",
@@ -10183,6 +10300,45 @@ fn run_drop_type(
         crate::notice::skipped_missing(&format!("type \"{}\"", p.name));
     }
     Ok(ExecutionResult::TypeDropped)
+}
+
+/// Drop the enum or composite type filed under `key`, refusing one a column or another type still
+/// uses, with its comment, owner and schema record. Whether one was there. The caller has checked
+/// that the session may drop it.
+///
+/// # Errors
+/// `2BP01` when a column or a composite field uses it; propagates storage errors.
+fn drop_type_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bool, Error> {
+    // A composite type still used by a column cannot be dropped — report the first dependent column.
+    // Read the stored definition only: resolving the whole nested type is not needed to drop it.
+    if composite_defined(engine, txn, key)?
+        && let Some((table, column)) = first_composite_dependent(engine, txn, key)?
+    {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop type \"{key}\" because column \"{column}\" of table \"{table}\" depends on it"
+        )));
+    }
+    // Nor one that is the type of another composite type's field.
+    if let Some((owner, field)) = first_composite_field_dependent(engine, txn, key)? {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop type \"{key}\" because field \"{field}\" of type \"{owner}\" depends on it"
+        )));
+    }
+    // Likewise an enum type still used by a column: since an enum column is a real `ColumnType::Enum`
+    // recorded in the per-column enum catalog, dropping the type out from under it would leave a
+    // dangling reference whose later writes fail with a misleading label error.
+    if lookup_enum(engine, txn, key)?.is_some()
+        && let Some((table, column)) = first_enum_dependent(engine, txn, key)?
+    {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop type \"{key}\" because column \"{column}\" of table \"{table}\" depends on it"
+        )));
+    }
+    if type_exists(engine, txn, key)? {
+        forget_type(engine, txn, key, false)?;
+    }
+    Ok(delete_view_def(engine, txn, ENUM_CATALOG, key)?
+        | delete_view_def(engine, txn, COMPOSITE_CATALOG, key)?)
 }
 
 /// The ordered labels of a user-defined enum type, or `None` if no such type exists.
@@ -10238,7 +10394,7 @@ fn run_create_composite(
     }
     let encoded = parts.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, COMPOSITE_CATALOG, &p.name, &encoded)?;
-    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
+    record_type(engine, txn, &p.name)?;
     Ok(ExecutionResult::TypeCreated)
 }
 
@@ -10694,7 +10850,7 @@ fn run_create_domain(
     fields.extend(p.checks.iter().cloned());
     let encoded = fields.join(&ENUM_LABEL_SEP.to_string());
     store_view_def(engine, txn, DOMAIN_CATALOG, &p.name, &encoded)?;
-    ownership::record(engine, txn, ast::ObjectKind::Type, &p.name)?;
+    record_type(engine, txn, &p.name)?;
     Ok(ExecutionResult::DomainCreated)
 }
 
@@ -10704,6 +10860,16 @@ fn run_drop_domain(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ExecutionResult, Error> {
+    if p.missing {
+        if !p.if_exists {
+            return Err(Error::ObjectNotFound(format!(
+                "domain {:?} does not exist",
+                p.name
+            )));
+        }
+        crate::notice::skipped_missing(&format!("type \"{}\"", p.name));
+        return Ok(ExecutionResult::DomainDropped);
+    }
     if lookup_domain(engine, txn, &p.name)?.is_some() {
         ownership::require(engine, txn, ast::ObjectKind::Type, &p.name, "drop")?;
     } else if type_exists(engine, txn, &p.name)? {
@@ -10712,11 +10878,7 @@ fn run_drop_domain(
             p.name
         )));
     }
-    let removed = delete_view_def(engine, txn, DOMAIN_CATALOG, &p.name)?;
-    comment::forget(engine, txn, &comment::domain_key(&p.name))?;
-    if removed {
-        ownership::forget(engine, txn, ast::ObjectKind::Type, &p.name)?;
-    }
+    let removed = drop_domain_now(engine, txn, &p.name)?;
     if !removed && !p.if_exists {
         return Err(Error::ObjectNotFound(format!(
             "domain {:?} does not exist",
@@ -10727,6 +10889,18 @@ fn run_drop_domain(
         crate::notice::skipped_missing(&format!("type \"{}\"", p.name));
     }
     Ok(ExecutionResult::DomainDropped)
+}
+
+/// Drop the domain filed under `key`, with its comment, owner and schema record. Whether one was
+/// there. The caller has checked that the session may drop it.
+///
+/// # Errors
+/// Storage errors.
+fn drop_domain_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bool, Error> {
+    if lookup_domain(engine, txn, key)?.is_some() {
+        forget_type(engine, txn, key, true)?;
+    }
+    delete_view_def(engine, txn, DOMAIN_CATALOG, key)
 }
 
 /// The base type of the domain `name`, or `None` when there is no such domain.

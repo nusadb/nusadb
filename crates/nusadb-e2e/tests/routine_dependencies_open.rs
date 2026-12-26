@@ -264,7 +264,7 @@ async fn after_a_reopen_a_materialized_view_and_a_when_call_what_their_creation_
             "CREATE FUNCTION skip() RETURNS trigger LANGUAGE nusascript AS \
              $$ BEGIN RETURN NULL; END $$",
             "SET search_path = app, public",
-            "CREATE MATERIALIZED VIEW mva AS SELECT a3(6) AS x",
+            "CREATE MATERIALIZED VIEW public.mva AS SELECT a3(6) AS x",
             "CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW WHEN (a3(NEW.v) < 0) \
              EXECUTE FUNCTION skip()",
         ] {

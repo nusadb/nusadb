@@ -135,9 +135,10 @@ pub(super) fn register_ivm_view(
         ast::Value::Text(base.name.clone()),
     ];
     engine.insert(txn, cat, &row::encode(&row, &IVM_BASES_SCHEMA)?)?;
-    // The earlier release knows a base by its bare name, which is right only in the default
-    // schema; a view over another schema's table is left to that release's REFRESH.
-    if base.schema == nusadb_core::PUBLIC_SCHEMA {
+    // The earlier release knows a base and a view by their bare names, which is right only in the
+    // default schema; a view over another schema's table, or of another schema, is left to that
+    // release's REFRESH.
+    if base.schema == nusadb_core::PUBLIC_SCHEMA && !name.contains('.') {
         let legacy = ensure_ivm_catalog(engine, txn)?;
         let row = [
             ast::Value::Text(name.to_owned()),
@@ -348,7 +349,7 @@ pub(super) fn upkeep(
         engine,
         txn,
         ast::ObjectKind::Table,
-        &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, view.name),
+        &super::matview_owner_key(engine, txn, &view.name)?,
     )?;
     let base = crate::analyzer::qualified_display(&view.base.schema, &view.base.name);
     if super::rls_table_enabled(engine, txn, &view.base.schema, &view.base.name)?
@@ -459,7 +460,7 @@ pub(super) fn stop_where_policies_apply(
             engine,
             txn,
             ast::ObjectKind::Table,
-            &format!("{}.{}", nusadb_core::PUBLIC_SCHEMA, view.name),
+            &super::matview_owner_key(engine, txn, &view.name)?,
         )?;
         if !crate::rbac::ResolvedSession::resolve(engine, txn, &owner)?.is_superuser() {
             let reason = format!(
@@ -515,7 +516,7 @@ fn maintain_one(
         Upkeep::Maintain { select, owner } => (select, owner),
         Upkeep::Stop(reason) => return stop(engine, txn, view, &reason),
     };
-    let Some(backing) = engine.lookup_table_as_of(txn, &view.name)? else {
+    let Some(backing) = super::matview_table(engine, txn, &view.name)? else {
         return Ok(());
     };
     if backing.id != view.view_id {
@@ -713,7 +714,7 @@ fn registration_problem(
     txn: TxnId,
     view: &Registration,
 ) -> Result<Option<String>, Error> {
-    let backing = engine.lookup_table_as_of(txn, &view.name)?;
+    let backing = super::matview_table(engine, txn, &view.name)?;
     if backing.as_ref().map(|t| t.id) != Some(view.view_id)
         || super::load_view_def(engine, txn, super::MATVIEW_CATALOG, &view.name)?.is_none()
     {
@@ -740,7 +741,7 @@ fn legacy_base(
     let Some(def_sql) = super::load_view_def(engine, txn, super::MATVIEW_CATALOG, name)? else {
         return Ok(Err("the view was dropped".to_owned()));
     };
-    let Some(backing) = engine.lookup_table_as_of(txn, name)? else {
+    let Some(backing) = super::matview_table(engine, txn, name)? else {
         return Ok(Err("the view was dropped".to_owned()));
     };
     // A called function's body resolves as it does in the view's maintenance.

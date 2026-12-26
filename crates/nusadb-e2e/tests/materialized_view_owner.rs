@@ -10,6 +10,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
+    clippy::too_many_lines,
     reason = "integration test harness asserts via unwrap/panic over linear protocol scripts"
 )]
 
@@ -54,10 +55,14 @@ async fn a_refresh_reads_the_tables_the_view_was_created_over() {
 
     let owner = &mut db.owner;
     ok(owner, "SET search_path = early, public").await;
-    ok(owner, "CREATE MATERIALIZED VIEW m AS SELECT n FROM acct").await;
     ok(
         owner,
-        "CREATE MATERIALIZED VIEW mi WITH (incremental = true) AS SELECT n FROM acct",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT n FROM acct",
+    )
+    .await;
+    ok(
+        owner,
+        "CREATE MATERIALIZED VIEW public.mi WITH (incremental = true) AS SELECT n FROM acct",
     )
     .await;
     ok(owner, "RESET search_path").await;
@@ -548,13 +553,21 @@ async fn a_refresh_reads_the_views_the_view_was_created_over() {
 
     let owner = &mut db.owner;
     ok(owner, "SET search_path = early, public").await;
-    ok(owner, "CREATE MATERIALIZED VIEW m2 AS SELECT n FROM va").await;
     ok(
         owner,
-        "CREATE MATERIALIZED VIEW m4 AS SELECT n FROM acct WHERE n IN (SELECT n FROM va)",
+        "CREATE MATERIALIZED VIEW public.m2 AS SELECT n FROM va",
     )
     .await;
-    ok(owner, "CREATE MATERIALIZED VIEW m5 AS SELECT n FROM vb").await;
+    ok(
+        owner,
+        "CREATE MATERIALIZED VIEW public.m4 AS SELECT n FROM acct WHERE n IN (SELECT n FROM va)",
+    )
+    .await;
+    ok(
+        owner,
+        "CREATE MATERIALIZED VIEW public.m5 AS SELECT n FROM vb",
+    )
+    .await;
     ok(owner, "RESET search_path").await;
 
     let alice = &mut db.alice;
@@ -712,7 +725,11 @@ async fn a_view_an_earlier_release_made_reads_what_it_was_made_over() {
         ("mp", "SELECT n FROM pub"),
         ("ml", "SELECT n FROM late"),
     ] {
-        ok(root, &format!("CREATE MATERIALIZED VIEW {view} AS {body}")).await;
+        ok(
+            root,
+            &format!("CREATE MATERIALIZED VIEW public.{view} AS {body}"),
+        )
+        .await;
         as_made_earlier(root, view).await;
     }
     ok(root, "RESET search_path").await;
@@ -851,8 +868,8 @@ async fn a_renamed_materialized_view_keeps_what_it_reads() {
         "CREATE TABLE app.t (n TEXT)",
         "INSERT INTO app.t VALUES ('real')",
         "SET search_path = app, public",
-        "CREATE MATERIALIZED VIEW mv AS SELECT n FROM t",
-        "CREATE MATERIALIZED VIEW mw WITH (incremental = true) AS SELECT n FROM t",
+        "CREATE MATERIALIZED VIEW public.mv AS SELECT n FROM t",
+        "CREATE MATERIALIZED VIEW public.mw WITH (incremental = true) AS SELECT n FROM t",
         "RESET search_path",
         "COMMENT ON MATERIALIZED VIEW mv IS 'kept'",
         "COMMENT ON MATERIALIZED VIEW mw IS 'kept too'",
@@ -1771,10 +1788,12 @@ async fn views_over_app_functions(db: &mut Db) {
         "INSERT INTO tb VALUES (1, 1)",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON tb TO alice",
         "SET search_path = app, public",
-        "CREATE MATERIALIZED VIEW m WITH (incremental = true) AS SELECT id, calc(v) AS c FROM tb",
-        "CREATE MATERIALIZED VIEW mn WITH (incremental = true) AS \
+        "CREATE MATERIALIZED VIEW public.m WITH (incremental = true) AS \
+         SELECT id, calc(v) AS c FROM tb",
+        "CREATE MATERIALIZED VIEW public.mn WITH (incremental = true) AS \
          SELECT id, nest(v) AS c FROM tb WHERE calc(v) > 2",
-        "CREATE MATERIALIZED VIEW ms WITH (incremental = true) AS SELECT id, calc2(v) AS c FROM tb",
+        "CREATE MATERIALIZED VIEW public.ms WITH (incremental = true) AS \
+         SELECT id, calc2(v) AS c FROM tb",
         "RESET search_path",
     ] {
         ok(owner, sql).await;
@@ -1904,7 +1923,7 @@ async fn a_view_made_under_the_default_path_resolves_bodies_in_the_default_schem
         "CREATE MATERIALIZED VIEW md WITH (incremental = true) AS SELECT id, calc(v) AS c FROM tb",
         // A view made under another path, which is recorded.
         "SET search_path = alice, public",
-        "CREATE MATERIALIZED VIEW mo AS SELECT 1 AS x",
+        "CREATE MATERIALIZED VIEW public.mo AS SELECT 1 AS x",
         "RESET search_path",
     ] {
         ok(&mut db.root, sql).await;

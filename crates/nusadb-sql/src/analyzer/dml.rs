@@ -139,7 +139,7 @@ fn analyze_insert_named(
                             Some(type_name) if !super::typecheck::is_bare_null(expr) => {
                                 let wrapped = ast::Expr::CastNamed {
                                     expr: Box::new(expr.clone()),
-                                    type_name: type_name.clone(),
+                                    type_name: super::type_key_reference(catalog, type_name)?,
                                     try_cast: false,
                                 };
                                 Some(analyze_insert_value(&wrapped, column, catalog)?)

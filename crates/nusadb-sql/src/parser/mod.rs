@@ -4408,7 +4408,7 @@ fn parse_create_type_enum(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
-    let name = default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
+    let name = type_create_name(&parser.parse_object_name(false).map_err(syntax)?, "type")?;
     parser.expect_keyword(Keyword::AS).map_err(syntax)?;
     parser.expect_keyword(Keyword::ENUM).map_err(syntax)?;
     parser.expect_token(&Token::LParen).map_err(syntax)?;
@@ -4457,7 +4457,7 @@ fn convert_create_composite(
             Ok(_) => attr.data_type.to_string(),
             Err(Error::ObjectNotFound(msg)) => match &attr.data_type {
                 sql::DataType::Custom(n, args) if args.is_empty() && n.0.len() <= 2 => {
-                    default_schema_name(n, "a type")?
+                    type_ref_name(n, "a type")?
                 },
                 _ => return Err(Error::ObjectNotFound(msg)),
             },
@@ -4466,7 +4466,7 @@ fn convert_create_composite(
         fields.push((fold_ident(&attr.name), type_sql));
     }
     Ok(ast::Statement::CreateComposite(ast::CreateComposite {
-        name: default_schema_name(name, "a type")?,
+        name: type_create_name(name, "type")?,
         fields,
     }))
 }
@@ -4485,8 +4485,12 @@ fn parse_drop_type(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::TYPE).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
-    Ok(ast::Statement::DropType(ast::DropType { name, if_exists }))
+    let name = type_ref_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
+    Ok(ast::Statement::DropType(ast::DropType {
+        name,
+        if_exists,
+        missing: false,
+    }))
 }
 
 /// Recognize `CREATE DOMAIN name [AS] base_type [constraints]`.
@@ -4515,10 +4519,7 @@ fn parse_create_domain(sql: &str) -> Result<ast::Statement, Error> {
         .map_err(syntax)?;
     parser.expect_keyword(Keyword::CREATE).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
-    let name = default_schema_name(
-        &parser.parse_object_name(false).map_err(syntax)?,
-        "a domain",
-    )?;
+    let name = type_create_name(&parser.parse_object_name(false).map_err(syntax)?, "domain")?;
     let _ = parser.parse_keyword(Keyword::AS); // `AS` is optional
     let base = parser.parse_data_type().map_err(syntax)?;
     // The base must be a built-in type — resolve it now so an unknown/unsupported one is a loud
@@ -4580,13 +4581,14 @@ fn parse_drop_domain(sql: &str) -> Result<ast::Statement, Error> {
     parser.expect_keyword(Keyword::DROP).map_err(syntax)?;
     parser.expect_keyword(Keyword::DOMAIN).map_err(syntax)?;
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let name = default_schema_name(
+    let name = type_ref_name(
         &parser.parse_object_name(false).map_err(syntax)?,
         "a domain",
     )?;
     Ok(ast::Statement::DropDomain(ast::DropDomain {
         name,
         if_exists,
+        missing: false,
     }))
 }
 
@@ -5945,8 +5947,8 @@ fn finish_alter_owner(
         | ast::OwnedKind::Sequence
         | ast::OwnedKind::Function
         | ast::OwnedKind::Procedure => table_ref_name(object)?,
-        ast::OwnedKind::Type => (None, default_schema_name(object, "a type")?),
-        ast::OwnedKind::Domain => (None, default_schema_name(object, "a domain")?),
+        ast::OwnedKind::Type => (None, type_ref_name(object, "a type")?),
+        ast::OwnedKind::Domain => (None, type_ref_name(object, "a domain")?),
         ast::OwnedKind::Schema => (None, object_name(object)?),
     };
     parser.expect_keyword(Keyword::TO).map_err(syntax)?;
@@ -6293,11 +6295,8 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
     } else if parser.parse_keyword(Keyword::PROCEDURE) {
         ast::CommentTarget::Procedure(parse_routine_ref(parser)?)
     } else if parser.parse_keywords(&[Keyword::MATERIALIZED, Keyword::VIEW]) {
-        let name = default_schema_name(
-            &parser.parse_object_name(false).map_err(syntax)?,
-            "a materialized view",
-        )?;
-        ast::CommentTarget::MaterializedView { name }
+        let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
+        ast::CommentTarget::MaterializedView { schema, name }
     } else if parser.parse_keyword(Keyword::VIEW) {
         let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
         ast::CommentTarget::View { schema, name }
@@ -6308,11 +6307,10 @@ fn parse_comment_target(parser: &mut Parser<'_>) -> Result<ast::CommentTarget, E
         let (schema, name) = table_ref_name(&parser.parse_object_name(false).map_err(syntax)?)?;
         ast::CommentTarget::Sequence { schema, name }
     } else if parser.parse_keyword(Keyword::TYPE) {
-        let name =
-            default_schema_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
+        let name = type_ref_name(&parser.parse_object_name(false).map_err(syntax)?, "a type")?;
         ast::CommentTarget::Type { name }
     } else if parser.parse_keyword(Keyword::DOMAIN) {
-        let name = default_schema_name(
+        let name = type_ref_name(
             &parser.parse_object_name(false).map_err(syntax)?,
             "a domain",
         )?;
@@ -8358,23 +8356,49 @@ fn object_name(name: &sql::ObjectName) -> Result<String, Error> {
     }
 }
 
-/// Why a type, a domain or a materialized view cannot be named in another schema.
-pub(crate) const DEFAULT_SCHEMA_ONLY: &str =
-    "types, domains and materialized views live in the default schema `public`";
+/// Extract a reference to a type or a domain: a bare name as it is (the analyzer resolves it
+/// through the session's search path), or `schema.name` for a qualified one, `public.name`
+/// included, which names the type of that schema only. `what` names the object for messages.
+fn type_ref_name(name: &sql::ObjectName, what: &str) -> Result<String, Error> {
+    match name.0.as_slice() {
+        // Only the default schema can hold a type whose name holds a dot (made by an earlier
+        // release), so a single quoted part with a dot names that schema's type.
+        [part] => {
+            let folded = fold_part(part)?;
+            Ok(if folded.contains('.') {
+                format!("{PUBLIC_SCHEMA}.{folded}")
+            } else {
+                folded
+            })
+        },
+        [schema_part, name_part] => Ok(format!(
+            "{}.{}",
+            fold_part(schema_part)?,
+            fold_part(name_part)?
+        )),
+        [] => unsupported("empty object name"),
+        _ => unsupported(&format!(
+            "{what} named with more than two parts (only `name` or `schema.name` is understood)"
+        )),
+    }
+}
 
-/// Extract the name of a type, a domain or a materialized view, which live in the default schema
-/// only: a bare name or a `public.` one gives the bare name, and any other schema is refused,
-/// saying so ([`DEFAULT_SCHEMA_ONLY`]). `what` names the object for the message.
-fn default_schema_name(name: &sql::ObjectName, what: &str) -> Result<String, Error> {
-    if let [schema_part, _] = name.0.as_slice() {
-        let schema = fold_part(schema_part)?;
-        if schema != PUBLIC_SCHEMA {
-            return unsupported(&format!(
-                "{what} in schema \"{schema}\" ({DEFAULT_SCHEMA_ONLY})"
-            ));
+/// [`type_ref_name`] for the name of a type or a domain being created: neither part may hold a
+/// dot, so the key `schema.name` it is filed under names one object (`42602` otherwise).
+fn type_create_name(name: &sql::ObjectName, what: &str) -> Result<String, Error> {
+    for part in &name.0 {
+        let folded = fold_part(part)?;
+        if folded.contains('.') {
+            return Err(Error::Coded {
+                message: format!(
+                    "invalid {what} name \"{folded}\": the name of a type or a domain may not \
+                     contain a dot"
+                ),
+                sqlstate: "42602",
+            });
         }
     }
-    object_name(name)
+    type_ref_name(name, what)
 }
 
 /// Resolve a **table-reference** object name into `(schema, name)`. An unqualified name yields

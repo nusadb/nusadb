@@ -774,18 +774,33 @@ SELECT id FROM vw.in_vw_view ORDER BY id
 statement ok
 RESET search_path
 
-# A materialized view lives in the default schema: another qualifier is refused, never silently
-# placed in public.
-statement error live in the default schema
+# A materialized view lives in the schema its name gives, as a table does.
+statement ok
 CREATE MATERIALIZED VIEW vw.mv AS SELECT id FROM vw.t
 
-# A bare materialized view stays public-keyed even under a non-public search path, and is still
-# droppable there (a bare DROP falls back to the public name when the current schema has no such view).
+query I rowsort
+SELECT id FROM vw.mv
+----
+1
+2
+
+statement error
+SELECT id FROM public.mv
+
+statement ok
+DROP MATERIALIZED VIEW vw.mv
+
+# A bare name is created in the current schema and found through the search path.
 statement ok
 SET search_path = 'vw'
 
 statement ok
 CREATE MATERIALIZED VIEW bare_mv AS SELECT id FROM vw.t
+
+query T
+SELECT table_schema FROM information_schema.tables WHERE table_name = 'bare_mv'
+----
+vw
 
 statement ok
 DROP MATERIALIZED VIEW bare_mv

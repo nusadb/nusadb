@@ -661,8 +661,10 @@ pub enum CommentTarget {
         /// View name.
         name: String,
     },
-    /// `COMMENT ON MATERIALIZED VIEW name`.
+    /// `COMMENT ON MATERIALIZED VIEW [schema.]name`.
     MaterializedView {
+        /// The explicit schema qualifier, if any; `None` resolves through the search path.
+        schema: Option<String>,
         /// Materialized view name.
         name: String,
     },

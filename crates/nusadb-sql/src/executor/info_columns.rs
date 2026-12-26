@@ -79,26 +79,33 @@ pub(super) const fn array_udt_name(elem: ColumnType) -> Option<&'static str> {
 }
 
 /// `udt_catalog`, `udt_schema` and `udt_name` of a value of type `ty`, whose enum type (for an
-/// enum) is `enum_type`, a name that may carry its schema (`schema.name`). A built-in type lives
-/// in no schema of this engine, so its `udt_schema` is `NULL`.
-pub(super) fn udt_columns(ty: ColumnType, enum_type: Option<&str>) -> [ast::Value; 3] {
+/// enum) is `enum_type`, as its schema and its name. A built-in type lives in no schema of this
+/// engine, so its `udt_schema` is `NULL`.
+pub(super) fn udt_columns(ty: ColumnType, enum_type: Option<(String, String)>) -> [ast::Value; 3] {
     let catalog = ast::Value::Text(super::session_ctx::current_database());
     if let Some(name) = udt_name(ty) {
         return [catalog, ast::Value::Null, ast::Value::Text(name.to_owned())];
     }
     match enum_type {
-        Some(full) => {
-            let (schema, name) = full
-                .split_once('.')
-                .unwrap_or((nusadb_core::PUBLIC_SCHEMA, full));
-            [
-                catalog,
-                ast::Value::Text(schema.to_owned()),
-                ast::Value::Text(name.to_owned()),
-            ]
-        },
+        Some((schema, name)) => [catalog, ast::Value::Text(schema), ast::Value::Text(name)],
         None => [catalog, ast::Value::Null, ast::Value::Null],
     }
+}
+
+/// The schema and the name of the enum type of column `(schema, table, column)`, if it has one.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn enum_type_of_column(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<Option<(String, String)>, Error> {
+    super::lookup_enum_column(engine, txn, schema, table, column)?
+        .map(|key| super::type_parts(engine, txn, &key))
+        .transpose()
 }
 
 /// `is_identity` and `identity_generation` of a column whose stored default is `default_sql`:
@@ -168,18 +175,14 @@ pub(super) fn view_column_rows(
                 continue;
             }
             let enum_type = match (&column.origin, column.ty) {
-                (Some(origin), ColumnType::Enum) => super::lookup_enum_column(
-                    engine,
-                    txn,
-                    &origin.schema,
-                    &origin.table,
-                    &origin.column,
-                )?,
+                (Some(origin), ColumnType::Enum) => {
+                    enum_type_of_column(engine, txn, &origin.schema, &origin.table, &origin.column)?
+                },
                 _ => None,
             };
             let mut row =
                 super::ops::column_row(&schema, &name, &column.name, pos, column.ty, true, None);
-            row.extend(udt_columns(column.ty, enum_type.as_deref()));
+            row.extend(udt_columns(column.ty, enum_type));
             row.extend([ast::Value::Text("NO".to_owned()), ast::Value::Null]);
             rows.push(row);
         }

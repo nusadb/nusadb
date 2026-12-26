@@ -559,11 +559,29 @@ DROP TABLE t;
 DROP TYPE point3;
 ```
 
-Types and domains live in the default schema. Every statement takes their names bare or as
-`public.name` (`CREATE TYPE public.mood ...`, a column `m public.mood`, `'ok'::public.mood`,
-`DROP DOMAIN public.positive_int`), and one that names a type or a domain in another schema is
-refused with `0A000`. An unqualified `CREATE TYPE` or `CREATE DOMAIN` makes it in `public` whatever
-the `search_path`.
+A type or a domain lives in a schema, as a table does. `CREATE TYPE app.mood ...` makes it in
+`app`, and an unqualified `CREATE TYPE` or `CREATE DOMAIN` makes it in the current schema, where an
+unqualified `CREATE TABLE` puts a table; either needs `CREATE` on that schema (`42501`), and a
+temporary schema holds no type (`0A000`). A column type, a cast (`'ok'::app.mood`), a composite
+field, `DROP`, `COMMENT ON` and `ALTER ... OWNER TO` take the name as `schema.name`, or bare: then
+the first schema of the `search_path` holding a type of that name is the one meant, the default
+schema last, and a name no schema holds is refused with `42704`. Two schemas may each hold a type of
+one name, so `'ok'::mood` can read as another type under another `search_path`, but a column keeps
+the type it was created with. A type or domain name may not hold a dot (`42602`), since it would
+read as a schema's.
+
+```sql
+CREATE SCHEMA app;
+CREATE TYPE app.mood AS ENUM ('calm', 'busy');
+CREATE TABLE app.log (m app.mood);
+SET search_path = app, public;
+SELECT 'busy'::mood;            -- app.mood
+DROP SCHEMA app CASCADE;        -- takes app.log and app.mood
+```
+
+A type of the default schema whose name holds a dot, made by an earlier release, keeps working
+under its quoted name (`"app.e"`), is never reached as `app.e`, and while it exists schema `app`
+cannot get a type `e` (`42710`); dropping it frees the name.
 
 An enum value outside its label list is rejected on insert (`22P02`). Enum comparison and
 `MIN` / `MAX` follow the declaration order of the labels, not the label text, and mixing two
@@ -599,9 +617,11 @@ SELECT id, (p).* FROM cpx ORDER BY id;
 --   1 | 7 | seven
 ```
 
-The fields of every composite type are listed in `information_schema.attributes` (`udt_name`,
-`attribute_name`, `ordinal_position`, `data_type`, and the length, precision and scale columns),
-and the types themselves in `information_schema.user_defined_types`. Types carry no privileges, so
+The fields of every composite type are listed in `information_schema.attributes` (`udt_schema`,
+`udt_name`, `attribute_name`, `ordinal_position`, `data_type`, the length, precision and scale
+columns, and `attribute_udt_name`, which names the type of a field of a composite type, as
+`schema.name` outside the default schema), and the types themselves, with their schemas, in
+`information_schema.user_defined_types`. Types carry no privileges, so
 every role can read both.
 
 A bare `ROW(a, b)` with no cast is an anonymous record: it renders in the canonical text form
@@ -1909,7 +1929,7 @@ procedure of `public`: `CREATE SCHEMA "a.b"`, and `CREATE VIEW "a.v"`, `CREATE F
 dot](#names-that-hold-a-dot)).
 
 `DROP SCHEMA` without `CASCADE` (or with `RESTRICT`) refuses a schema that still holds a table,
-view or sequence, with SQLSTATE `2BP01`. `DROP SCHEMA ... CASCADE` drops each object in the schema
+view, materialized view, sequence, routine, type or domain, with SQLSTATE `2BP01`. `DROP SCHEMA ... CASCADE` drops each object in the schema
 the way its own `DROP ... CASCADE` would:
 
 - every table, with its indexes, constraints, column defaults, triggers, policies, comments,
@@ -1921,7 +1941,11 @@ the way its own `DROP ... CASCADE` would:
   schema whose partitioned parent lives elsewhere (the parent stays, without that partition);
 - the views and the standalone sequences created in the schema. A view or sequence of the
   default schema whose own name holds a dot (`CREATE VIEW public."z.v"`) is never treated as a
-  member of schema `z`.
+  member of schema `z`;
+- the materialized views, functions and procedures of the schema;
+- its enum types, composite types and domains, after its tables. A column or a composite field of
+  another schema that still uses one of them refuses the statement (`2BP01`), and nothing is
+  dropped; drop or change that column first.
 
 A view or materialized view outside the schema that reads a dropped table is dropped with it, the
 same as for `DROP TABLE ... CASCADE` (see [View dependencies](#view-dependencies)).
@@ -1998,11 +2022,15 @@ A materialized view holds the result of its last `REFRESH`. Incremental maintena
 `CREATE MATERIALIZED VIEW ... WITH (incremental = true) AS ...`; a body that cannot be maintained
 incrementally is refused rather than silently downgraded.
 
-A materialized view lives in the default schema: `CREATE MATERIALIZED VIEW` and `COMMENT ON
-MATERIALIZED VIEW` take its name bare or as `public.name` and refuse any other schema (`0A000`). `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` take its name bare or
-as `public.name`, either part quoted. A bare name resolves as it does in a `SELECT`: the session's
-temporary table of that name, else the first schema of the `search_path` holding a relation of the
-name. A name that resolves to a table or a plain view is refused with `42809`, and one that
+A materialized view lives in a schema, as a table does: `CREATE MATERIALIZED VIEW app.mv` makes it
+in `app` (with `CREATE` on it), and an unqualified name in the current schema. A temporary schema
+holds none (`0A000`), and one of the default schema may not have a name holding a dot (`42602`);
+one an earlier release made keeps working under its quoted name. Two schemas may each hold a
+materialized view of one name. `COMMENT ON MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`,
+`DROP MATERIALIZED VIEW` and `ALTER MATERIALIZED VIEW ... RENAME TO` / `OWNER TO` take its name bare
+or as `schema.name`, either part quoted. A bare name resolves as it does in a `SELECT`: the
+session's temporary table of that name, else the first schema of the `search_path` holding a
+relation of the name. A name that resolves to a table or a plain view is refused with `42809`, and one that
 resolves to nothing with `42P01`. `REFRESH` accepts `WITH DATA`, which is what it does anyway;
 `CONCURRENTLY` and `WITH NO DATA` are refused (`0A000`). `DROP MATERIALIZED VIEW [IF EXISTS] a, b
 [CASCADE | RESTRICT]` drops the views in order in one transaction; without `IF EXISTS` a missing
@@ -3953,7 +3981,7 @@ each parameter in order; `params` is the stored form of the same list. A routine
 release stored without types has `param_types` `NULL` (for a procedure, `NULL` elements), and
 one stored before routines had schemas is in `public`. A row an earlier release stored without a
 later column shows `NULL` there, except a missing `schema`, which is `public`. `nusadb_matviews`
-has `schema` `public` for every materialized view, the schema they all live in.
+names each materialized view by its `schema` and its `name` in it.
 Each catalog is stored as a table of its name, every column text, made by the first statement
 that writes it; a query reads the catalog's view of that table, while a superuser's `INSERT`,
 `UPDATE` or `DELETE` writes the table itself. Only a superuser may read a `nusadb_*` catalog; every other role uses
@@ -4664,11 +4692,11 @@ refused with `42P07`. An index takes its name in the schema of its table, so two
 hold an index of one name (see [Indexes](#indexes)).
 Enum types, composite types and domains share one type namespace as well (`42710` for a name
 taken by any of them); `DROP TYPE` also drops a domain, while `DROP DOMAIN` on another kind of type
-is `42809`. Types live in the default schema, where a table, view or materialized view has a row
-type of its own name: a type and one of those relations cannot share a name, whichever is created
-first (`42710`). A sequence may not take the name of a type either (`42710`), while a type may take
-the name of a sequence. A composite type is a relation too, so no relation of the default schema may share
-its name (`42P07`). Two sessions creating a relation and a type of one name at once meet as two
+is `42809`. A type shares the namespace of its schema with the tables, views and materialized views
+there, each of which has a row type of its own name: a type and one of those relations cannot share
+a name in one schema, whichever is created first (`42710`). A sequence may not take the name of a
+type of its schema either (`42710`), while a type may take the name of a sequence. A composite type
+is a relation too, so no relation of its schema may share its name (`42P07`). Two sessions creating a relation and a type of one name at once meet as two
 creators of one relation do: the second is refused with `40001` until the first ends.
 A role cannot be dropped while it owns any of these objects (`2BP01`). A view can be granted on by
 its owner, and a dropped object takes its grants with it.
@@ -5271,9 +5299,10 @@ different name. Identifiers are ASCII letters, digits and `_`.
 
 ### Names that hold a dot
 
-The owner and grant records name an object `schema.name`, and a view or routine of `public` by its
-name alone, so a schema name, and the name of a plain view, function or procedure of `public`, may
-not contain a dot (`42602`). Any other quoted name may: a table `"a.b"` in `public`, or a view,
+The owner and grant records name an object `schema.name`, and a view, materialized view, type or
+routine of `public` by its name alone, so a schema name, the name of a type or a domain, and the
+name of a plain or materialized view, function or procedure of `public`, may not contain a dot
+(`42602`). Any other quoted name may: a table `"a.b"` in `public`, or a view, materialized view,
 function or procedure `s."a.b"` of another schema. A data directory made by an earlier release may
 hold such names; their objects are a superuser's until moved (see Upgrades in the [deployment
 guide](deployment.md#upgrades)).
@@ -5407,8 +5436,7 @@ message rather than half-implemented:
 - a `LANGUAGE` other than `SQL` or `nusascript` for a function, or other than `SQL` for a procedure
   (whose body may still be a NusaScript `BEGIN ... END` block);
 - `SECURITY DEFINER` and `LEAKPROOF` functions;
-- a type, domain or materialized view outside the default schema, and `REFRESH MATERIALIZED VIEW
-  ... CONCURRENTLY` or `... WITH NO DATA`;
+- `REFRESH MATERIALIZED VIEW ... CONCURRENTLY` or `... WITH NO DATA`;
 - a `LIMIT`, `FETCH FIRST` or `OFFSET` count that is an expression rather than a number or a
   parameter (`LIMIT 1 + 1`, `LIMIT (SELECT 2)`);
 - a cursor over a `WITH` query that changes data

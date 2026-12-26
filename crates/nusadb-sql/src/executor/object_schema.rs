@@ -1,4 +1,4 @@
-//! The schema a view or a standalone sequence belongs to.
+//! The schema a view, a standalone sequence, a materialized view or a type belongs to.
 //!
 //! Views and sequences are filed by one text key: the bare name in the default schema and
 //! `schema.name` in any other. A default-schema object whose own name holds a dot
@@ -35,6 +35,36 @@ pub(super) const VIEW: &str = "view";
 
 /// The kind of a sequence row.
 pub(super) const SEQUENCE: &str = "sequence";
+
+/// The kind of a materialized view row. A dotted materialized-view key with no row was filed by a
+/// release that kept materialized views in the default schema only, so it is the default schema's.
+pub(super) const MATVIEW: &str = "matview";
+
+/// The kind of a type row (an enum type, a composite type or a domain). As for a materialized
+/// view, a dotted type key with no row is the default schema's.
+pub(super) const TYPE: &str = "type";
+
+/// The schema and the name of the `kind` ([`MATVIEW`] or [`TYPE`]) object filed under `key`: a
+/// dotted key recorded in a schema is that schema's, and any other key is the default schema's,
+/// whose objects an earlier release could name with a dot.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn default_schema_parts(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: &str,
+    key: &str,
+) -> Result<(String, String), Error> {
+    if let Some(schema) = filed_in(engine, txn, kind, key)?
+        && let Some(name) = key
+            .strip_prefix(schema.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+    {
+        return Ok((schema.clone(), name.to_owned()));
+    }
+    Ok((nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned()))
+}
 
 /// What the catalog's name resolves to.
 enum Found {
@@ -107,6 +137,23 @@ pub(super) fn schema_of<'a>(
     attributed
         .get(&(kind.to_owned(), key.to_owned()))
         .map(String::as_str)
+}
+
+/// [`default_schema_parts`] out of the rows [`load`] read.
+pub(super) fn default_schema_split(
+    attributed: &HashMap<(String, String), String>,
+    kind: &str,
+    key: &str,
+) -> (String, String) {
+    if key.contains('.')
+        && let Some(schema) = attributed.get(&(kind.to_owned(), key.to_owned()))
+        && let Some(name) = key
+            .strip_prefix(schema.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+    {
+        return (schema.clone(), name.to_owned());
+    }
+    (nusadb_core::PUBLIC_SCHEMA.to_owned(), key.to_owned())
 }
 
 /// The schema the `kind` object filed under the dotted key `key` was created in, when recorded.

@@ -6232,6 +6232,14 @@ fn comment_on_other_object_kinds() {
     assert_eq!(
         comment("COMMENT ON MATERIALIZED VIEW mv IS 'x'").target,
         ast::CommentTarget::MaterializedView {
+            schema: None,
+            name: "mv".to_owned(),
+        }
+    );
+    assert_eq!(
+        comment("COMMENT ON MATERIALIZED VIEW app.mv IS 'x'").target,
+        ast::CommentTarget::MaterializedView {
+            schema: Some("app".to_owned()),
             name: "mv".to_owned(),
         }
     );
@@ -6257,7 +6265,14 @@ fn comment_on_other_object_kinds() {
     assert_eq!(
         comment("COMMENT ON DOMAIN public.pos IS 'x'").target,
         ast::CommentTarget::Domain {
-            name: "pos".to_owned(),
+            name: "public.pos".to_owned(),
+        }
+    );
+    // A single quoted name holding a dot is the default schema's (only it can hold such a name).
+    assert_eq!(
+        comment("COMMENT ON TYPE \"a.b\" IS 'x'").target,
+        ast::CommentTarget::Type {
+            name: "public.a.b".to_owned(),
         }
     );
 }

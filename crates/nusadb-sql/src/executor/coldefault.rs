@@ -1591,4 +1591,7 @@ impl crate::Catalog for StoredExprCatalog<'_> {
     fn domain_base_type(&self, name: &str) -> Result<Option<ColumnType>, Error> {
         super::domain_base_type(self.engine, self.txn, name)
     }
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        super::type_schema(self.engine, self.txn, key)
+    }
 }

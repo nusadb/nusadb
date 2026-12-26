@@ -2434,9 +2434,7 @@ fn drop_table_with(
         // through its index whether the table can be one, so the definitions are read only for a
         // table it records as a view's, or when there is no record.
         Some(found)
-            if plan.schema == nusadb_core::PUBLIC_SCHEMA
-                && super::matview_tables::records_as_view(engine, txn, found.id)?
-                    != Some(false)
+            if super::matview_tables::records_as_view(engine, txn, found.id)? != Some(false)
                 && super::is_materialized_view(engine, txn, &plan.schema, &plan.table)? =>
         {
             return Err(Error::WrongObjectType(format!(
@@ -3030,6 +3028,12 @@ struct SchemaMembers {
     functions: Vec<String>,
     /// Procedure names, unqualified.
     procedures: Vec<String>,
+    /// Materialized view keys (`schema.view`); their backing tables are not among `tables`.
+    matviews: Vec<String>,
+    /// Enum and composite type keys (`schema.type`).
+    types: Vec<String>,
+    /// Domain keys (`schema.domain`).
+    domains: Vec<String>,
 }
 
 impl SchemaMembers {
@@ -3039,16 +3043,22 @@ impl SchemaMembers {
             && self.sequences.is_empty()
             && self.functions.is_empty()
             && self.procedures.is_empty()
+            && self.matviews.is_empty()
+            && self.types.is_empty()
+            && self.domains.is_empty()
     }
 
     /// `3 table(s), 1 view(s)`, naming only the kinds present.
     fn describe(&self) -> String {
         [
             (self.tables.len(), "table(s)"),
+            (self.matviews.len(), "materialized view(s)"),
             (self.views.len(), "view(s)"),
             (self.sequences.len(), "sequence(s)"),
             (self.functions.len(), "function(s)"),
             (self.procedures.len(), "procedure(s)"),
+            (self.types.len(), "type(s)"),
+            (self.domains.len(), "domain(s)"),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -3117,12 +3127,45 @@ fn schema_members(
         .map(|p| p.name)
         .collect();
     procedures.sort();
+    // A materialized view's rows are held in a table of its name, which goes with the view.
+    let mut matviews = Vec::new();
+    for tuple in scan_catalog_tuples(engine, txn, super::MATVIEW_CATALOG)? {
+        let key = catalog_key(&tuple, super::MATVIEW_CATALOG)?;
+        let (view_schema, name) = super::object_schema::default_schema_split(
+            &attributed,
+            super::object_schema::MATVIEW,
+            key,
+        );
+        if view_schema == schema {
+            tables.retain(|table| *table != name);
+            matviews.push(key.to_owned());
+        }
+    }
+    matviews.sort();
+    let keys_in = |catalog: &str| -> Result<Vec<String>, Error> {
+        let mut keys = Vec::new();
+        for tuple in scan_catalog_tuples(engine, txn, catalog)? {
+            let key = catalog_key(&tuple, catalog)?;
+            if member(super::object_schema::TYPE, key) {
+                keys.push(key.to_owned());
+            }
+        }
+        Ok(keys)
+    };
+    let mut types = keys_in(super::ENUM_CATALOG)?;
+    types.extend(keys_in(super::COMPOSITE_CATALOG)?);
+    types.sort();
+    let mut domains = keys_in(super::DOMAIN_CATALOG)?;
+    domains.sort();
     Ok(SchemaMembers {
         tables,
         views,
         sequences,
         functions,
         procedures,
+        matviews,
+        types,
+        domains,
     })
 }
 
@@ -3217,6 +3260,7 @@ fn drop_members(
             }
         }
     }
+    drop_member_matviews(engine, txn, schema, members)?;
     let parents_first = members
         .tables
         .iter()
@@ -3282,6 +3326,68 @@ fn drop_members(
         let key = super::function::routine_key(schema, procedure);
         super::comment::forget(engine, txn, &super::comment::procedure_key(&key))?;
         super::ownership::forget(engine, txn, crate::ast::ObjectKind::Procedure, &key)?;
+    }
+    drop_member_types(engine, txn, members)
+}
+
+/// Drop the materialized views of a schema being dropped with `CASCADE`, before its tables, so
+/// none of them is left reading a table that is gone.
+fn drop_member_matviews(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    members: &SchemaMembers,
+) -> Result<(), Error> {
+    for view in &members.matviews {
+        if super::load_view_def(engine, txn, super::MATVIEW_CATALOG, view)?.is_none() {
+            continue;
+        }
+        crate::notice::notice(format!("drop cascades to materialized view \"{view}\""));
+        super::run_drop_view(
+            &DropViewPlan {
+                name: view.clone(),
+                schema: Some(schema.to_owned()),
+                if_exists: true,
+                materialized: Some(true),
+                cascade: true,
+            },
+            engine,
+            txn,
+        )?;
+    }
+    Ok(())
+}
+
+/// Drop the domains and types of a schema being dropped with `CASCADE`, after its tables.
+fn drop_member_types(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    members: &SchemaMembers,
+) -> Result<(), Error> {
+    for domain in &members.domains {
+        crate::notice::notice(format!("drop cascades to type {domain}"));
+        super::drop_domain_now(engine, txn, domain)?;
+    }
+    // A composite type another one of the schema is built from goes after it; a column or a type
+    // of another schema still using one refuses the drop (`2BP01`).
+    let mut types: Vec<&String> = members.types.iter().collect();
+    while !types.is_empty() {
+        let composites = super::all_composites(engine, txn)?;
+        let (free, held): (Vec<&String>, Vec<&String>) = types.iter().partition(|key| {
+            !composites.iter().any(|(owner, fields)| {
+                owner != **key && types.contains(&owner) && fields.iter().any(|(_, ty)| ty == **key)
+            })
+        });
+        // A cycle cannot be made; should a damaged catalog hold one, the drop reports it.
+        let stuck = free.is_empty();
+        for key in if stuck { &held } else { &free } {
+            crate::notice::notice(format!("drop cascades to type {key}"));
+            super::drop_type_now(engine, txn, key)?;
+        }
+        if stuck {
+            break;
+        }
+        types = held;
     }
     Ok(())
 }
@@ -3908,8 +4014,8 @@ pub(super) fn run_alter_table(
             name,
             if_exists,
         } => {
-            // A materialized view is always the default schema's; any other relation of the name
-            // is the wrong kind of object, whether or not `IF EXISTS` was written.
+            // No materialized view holds the name: any other relation of it is the wrong kind of
+            // object, whether or not `IF EXISTS` was written.
             let (schema, bare) = super::ownership::relation_in(&schema, &name);
             if super::relation_named(engine, txn, schema, bare)?.is_some() {
                 return Err(Error::WrongObjectType(format!(
@@ -4153,8 +4259,8 @@ pub(super) fn run_alter_table(
             written,
         } => {
             let to = format!("{schema}.{name}");
-            // A materialized view's table is always the default schema's, and its definition and
-            // the records kept for it travel with it.
+            // A materialized view's definition and the records kept for it travel with its
+            // backing table.
             let matview = super::is_materialized_view(engine, txn, &schema, &old)?;
             if written == crate::ast::RenamedAs::MaterializedView && !matview {
                 return Err(Error::WrongObjectType(format!(
@@ -4167,7 +4273,14 @@ pub(super) fn run_alter_table(
             refuse_relation_rename_with_dependents(&schema, &old, None, engine, txn)?;
             engine.alter_table(txn, table, &AlterOp::RenameTable { name: name.clone() })?;
             if matview {
-                super::rename_materialized_view(engine, txn, table, &old, &name)?;
+                super::rename_materialized_view(
+                    engine,
+                    txn,
+                    table,
+                    &crate::analyzer::qualified_display(&schema, &old),
+                    &crate::analyzer::qualified_display(&schema, &name),
+                    &schema,
+                )?;
             }
             // Ownership and grants (table- and column-level): without this the renamed table
             // reads as unowned — which resolves to the bootstrap superuser — locking its owner

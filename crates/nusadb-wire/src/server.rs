@@ -8269,6 +8269,10 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::domain_base_type(self.engine, self.txn, name)
     }
 
+    fn type_schema(&self, key: &str) -> Result<Option<String>, nusadb_sql::Error> {
+        nusadb_sql::type_schema(self.engine, self.txn, key)
+    }
+
     fn partitions_to_prune(
         &self,
         parent: &str,

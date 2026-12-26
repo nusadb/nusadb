@@ -82,26 +82,29 @@ pub(super) fn owned_relations(
     txn: TxnId,
 ) -> Result<Vec<OwnedRelation>, Error> {
     let viewer = Viewer::current(engine, txn)?;
-    let matviews: BTreeSet<String> =
+    let attributed = super::object_schema::load(engine, txn)?;
+    let matviews: BTreeSet<(String, String)> =
         super::ddl::scan_text_catalog(engine, txn, super::MATVIEW_CATALOG, &[2])?
             .into_iter()
             .filter_map(|row| row.into_iter().next())
+            .map(|key| {
+                super::object_schema::default_schema_split(
+                    &attributed,
+                    super::object_schema::MATVIEW,
+                    &key,
+                )
+            })
             .collect();
     // (schema, name, key)
     let mut relations: Vec<(String, String, String)> = Vec::new();
     for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
-        let matview = if schema == nusadb_core::PUBLIC_SCHEMA {
-            matviews.contains(&name)
-        } else {
-            matviews.contains(&format!("{schema}.{name}"))
-        };
+        let matview = matviews.contains(&(schema.clone(), name.clone()));
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || matview {
             continue;
         }
         let key = format!("{schema}.{name}");
         relations.push((schema, name, key));
     }
-    let attributed = super::object_schema::load(engine, txn)?;
     for row in super::ddl::scan_text_catalog(engine, txn, super::VIEW_CATALOG, &[2])? {
         if let Some(key) = row.first() {
             let (schema, name) = super::ops::split_view_key(&attributed, key);

@@ -232,8 +232,8 @@ fn read_keys(engine: &dyn StorageEngine, txn: TxnId) -> Result<AmbiguousKeys, Er
 }
 
 /// Refuse (`42602`) a new name that would make a key ambiguous: a schema name holding a dot, or a
-/// dotted name for a plain view, function or procedure of the default schema. `what` names the
-/// object (`schema`, `view`, `function`, `procedure`).
+/// dotted name for a plain or materialized view, function or procedure of the default schema.
+/// `what` names the object (`schema`, `view`, `materialized view`, `function`, `procedure`).
 ///
 /// # Errors
 /// `42602` for such a name.

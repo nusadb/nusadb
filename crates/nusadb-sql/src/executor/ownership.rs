@@ -81,8 +81,8 @@ pub(super) fn view_object(key: &str) -> String {
 /// The owner catalog's key of the view or materialized view (`held`) filed under the catalog key
 /// `key`, or `None` when that key is not the object's alone.
 ///
-/// A materialized view is the default schema's, and its owner row is its backing table's,
-/// `public.<key>`. A view's row is filed as `schema.name` read from the key, so the row of a
+/// A materialized view's owner row is its backing table's, `schema.name` of the schema it was
+/// filed in (the default schema for a key with no recorded schema). A view's row is filed as `schema.name` read from the key, so the row of a
 /// default-schema view whose own name holds a dot (`"app.v"`) is also the row of the table `v` of
 /// schema `app`. An earlier release let both exist; such a view reads as the bootstrap
 /// superuser's, and its owner row stays the table's.
@@ -96,7 +96,8 @@ pub(super) fn relation_owner_key(
     held: super::Relation,
 ) -> Result<Option<String>, Error> {
     if held == super::Relation::MaterializedView {
-        return Ok(Some(format!("{}.{key}", nusadb_core::PUBLIC_SCHEMA)));
+        let (schema, name) = super::matview_parts(engine, txn, key)?;
+        return Ok(Some(format!("{schema}.{name}")));
     }
     let (schema, name) = relation_of(key);
     if schema != nusadb_core::PUBLIC_SCHEMA {

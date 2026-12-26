@@ -305,10 +305,11 @@ fn trigger_and_policy_statements_keep_the_table_schema() {
     }
 }
 
-/// Types, domains and materialized views live in the default schema: `public.` names it, and any
-/// other schema is refused with a message that says where they live, whichever statement names one.
+/// A type, a domain or a materialized view is named bare or as `schema.name`, in any schema; the
+/// parser keeps the reference as written for the analyzer to resolve, and refuses a new type name
+/// holding a dot.
 #[test]
-fn a_type_outside_the_default_schema_is_refused_saying_where_types_live() {
+fn a_type_is_named_in_any_schema() {
     for sql in [
         "CREATE TYPE app.mood AS ENUM ('x')",
         "CREATE TYPE app.pair AS (a INT)",
@@ -323,16 +324,6 @@ fn a_type_outside_the_default_schema_is_refused_saying_where_types_live() {
         "COMMENT ON MATERIALIZED VIEW app.mv IS 'x'",
         "ALTER TYPE app.mood OWNER TO alice",
         "ALTER DOMAIN app.pos OWNER TO alice",
-    ] {
-        let Err(Error::Unsupported(message)) = parse(sql) else {
-            panic!("expected `{sql}` to be refused as unsupported");
-        };
-        assert!(
-            message.contains("in schema \"app\"") && message.contains("live in the default schema"),
-            "`{sql}`: {message}"
-        );
-    }
-    for sql in [
         "CREATE TYPE public.mood AS ENUM ('x')",
         "CREATE TYPE public.pair AS (a INT, m public.mood)",
         "DROP TYPE public.mood",
@@ -346,8 +337,19 @@ fn a_type_outside_the_default_schema_is_refused_saying_where_types_live() {
     ] {
         assert!(parse(sql).is_ok(), "`{sql}` should parse");
     }
-    let Ok(nusadb_sql::ast::Statement::DropType(dropped)) = parse("DROP TYPE public.mood") else {
+    let Ok(nusadb_sql::ast::Statement::DropType(dropped)) = parse("DROP TYPE app.mood") else {
         panic!("expected a DROP TYPE");
     };
-    assert_eq!(dropped.name, "mood");
+    assert_eq!(dropped.name, "app.mood");
+    for sql in [
+        "CREATE TYPE \"a.b\" AS ENUM ('x')",
+        "CREATE TYPE app.\"a.b\" AS (a INT)",
+        "CREATE DOMAIN \"a.b\" AS INT",
+    ] {
+        let Err(error) = parse(sql) else {
+            panic!("expected `{sql}` to be refused");
+        };
+        assert_eq!(error.sqlstate(), "42602", "`{sql}`");
+    }
+    assert!(parse("CREATE TYPE a.b.c AS ENUM ('x')").is_err());
 }

@@ -89,7 +89,7 @@ async fn dependents_are_found_through_every_way_of_reading_the_table() {
         // Over a view.
         "CREATE VIEW vv AS SELECT b FROM vq",
         "CREATE VIEW vpp AS SELECT b FROM vp",
-        // Materialized views record what they read.
+        // Materialized views record what they read; this one is made in app, the current schema.
         "SET search_path = app, public",
         "CREATE MATERIALIZED VIEW ma AS SELECT b FROM t",
         "RESET search_path",
@@ -101,15 +101,15 @@ async fn dependents_are_found_through_every_way_of_reading_the_table() {
     ] {
         ok(root, sql).await;
     }
-    assert_eq!(one(root, "SELECT b FROM ma").await, "10");
+    assert_eq!(one(root, "SELECT b FROM app.ma").await, "10");
     assert_eq!(one(root, "SELECT b FROM mp").await, "20");
     // Without CASCADE each table's column is refused for, naming one of its own dependents.
     refused(root, "ALTER TABLE app.t DROP COLUMN b", "2BP01").await;
     refused(root, "ALTER TABLE t DROP COLUMN b", "2BP01").await;
-    // With CASCADE, app.t's column takes vq, vv, ma, mq and the policy pa: nothing of
+    // With CASCADE, app.t's column takes vq, vv, app.ma, mq and the policy pa: nothing of
     // public.t's.
     ok(root, "ALTER TABLE app.t DROP COLUMN b CASCADE").await;
-    for gone in ["vq", "vv", "ma", "mq"] {
+    for gone in ["vq", "vv", "app.ma", "mq"] {
         refused(root, &format!("SELECT * FROM {gone}"), "42P01").await;
     }
     for kept in ["vp", "vpp", "mp", "app.va"] {

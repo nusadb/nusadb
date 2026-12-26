@@ -1111,8 +1111,9 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
             let live = engine
                 .lookup_table_by_id_as_of(txn, view)?
                 .is_some_and(|found| {
-                    found.schema == nusadb_core::PUBLIC_SCHEMA
-                        && named.contains(found.name.as_str())
+                    named.contains(
+                        crate::analyzer::qualified_display(&found.schema, &found.name).as_str(),
+                    )
                 });
             if !live {
                 stale.insert(view);
@@ -1128,7 +1129,7 @@ fn settle_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<SettledMatviews, 
         let [name, definition] = row.as_slice() else {
             continue;
         };
-        if let Some(table) = engine.lookup_table_as_of(txn, name)?
+        if let Some(table) = super::matview_table(engine, txn, name)?
             && !recorded.contains(&table.id)
         {
             pending.push((name.clone(), definition.clone(), table.id));

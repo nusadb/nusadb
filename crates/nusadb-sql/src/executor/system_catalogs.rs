@@ -32,6 +32,7 @@ pub(super) fn rows(
         SystemCatalog::TableStats => table_stats(engine, txn),
         SystemCatalog::TablePartitions => partition::catalog_rows(engine, txn),
         SystemCatalog::Dependencies => dependencies(engine, txn),
+        SystemCatalog::Matviews => matviews(engine, txn),
         _ => stored_rows(catalog, engine, txn),
     }
 }
@@ -156,6 +157,25 @@ fn dependencies(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Erro
     };
     let stored = routine_deps::listed_rows(engine, txn, &names, stored)?;
     Ok(typed_rows(catalog, &names, &stored))
+}
+
+/// `nusadb_matviews`: the stored rows, each materialized view named by its schema and its name in
+/// it (the stored key is `schema.name` outside the default schema).
+fn matviews(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let mut rows = stored_rows(SystemCatalog::Matviews, engine, txn)?;
+    let attributed = super::object_schema::load(engine, txn)?;
+    for row in &mut rows {
+        if let [ast::Value::Text(name), _, schema, ..] = row.as_mut_slice() {
+            let (home, bare) = super::object_schema::default_schema_split(
+                &attributed,
+                super::object_schema::MATVIEW,
+                name,
+            );
+            *name = bare;
+            *schema = ast::Value::Text(home);
+        }
+    }
+    Ok(rows)
 }
 
 /// `nusadb_roles`: the built-in superuser, then every role created, each flagged `builtin` or not.

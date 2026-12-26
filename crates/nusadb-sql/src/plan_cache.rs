@@ -459,6 +459,12 @@ impl Catalog for RecordingCatalog<'_> {
     fn domain_base_type(&self, name: &str) -> Result<Option<nusadb_core::ColumnType>, Error> {
         self.inner.domain_base_type(name)
     }
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        // A type name resolves through the search path, and a type created or dropped in an
+        // earlier schema moves no table's version: a plan that named a type is not kept.
+        self.saw_unversioned_dep.set(true);
+        self.inner.type_schema(key)
+    }
     fn is_superuser(&self) -> bool {
         self.inner.is_superuser()
     }

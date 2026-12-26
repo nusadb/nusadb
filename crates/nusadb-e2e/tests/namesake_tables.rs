@@ -144,12 +144,12 @@ async fn a_materialized_view_keeps_the_tables_its_search_path_named() {
     ok(root, "SET search_path = app, public").await;
     ok(
         root,
-        "CREATE MATERIALIZED VIEW mvt WITH (incremental = true) AS SELECT id, amount FROM t",
+        "CREATE MATERIALIZED VIEW public.mvt WITH (incremental = true) AS SELECT id, amount FROM t",
     )
     .await;
     ok(
         root,
-        "CREATE MATERIALIZED VIEW mvp AS SELECT id, amount FROM t",
+        "CREATE MATERIALIZED VIEW public.mvp AS SELECT id, amount FROM t",
     )
     .await;
     ok(root, "INSERT INTO t VALUES (2, 2)").await;

@@ -403,6 +403,22 @@ pub trait Catalog {
         Ok(None)
     }
 
+    /// The schema of the user-defined type (an enum type, a composite type or a domain) filed under
+    /// the type key `key` (`schema.name`, bare in the default schema), or `None` when no type has
+    /// that key. The default, for a catalog that does not read the type registries, takes every key
+    /// for a type's and reads its schema from the key, so a bare type name resolves to the first
+    /// schema of the search path and a missing type is reported where it is looked up. The
+    /// production adapter reads the registries, and tells a default-schema type whose name an
+    /// earlier release let hold a dot from one of another schema.
+    fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        Ok(Some(
+            split_qualified(key)
+                .0
+                .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+                .to_owned(),
+        ))
+    }
+
     /// The base type of a user-defined domain named `name`, or `None` if no such domain exists.
     /// Default `None`; the production adapter reads the domain registry. Used to type-check a
     /// column default or generation expression of a domain column as its values are checked.
@@ -1084,33 +1100,17 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // computes and stores the rows into a backing table. Plain (non-materialized) views still
         // re-evaluate on read and are not yet implemented.
         ast::Statement::CreateView(mut cv) => {
-            if cv.materialized {
-                // A materialized view lives in the default schema, keyed by its bare name, so a
-                // non-public qualifier is refused (never silently placed in public). A bare or
-                // `public.` one keeps its bare name.
-                if let Some(schema) = cv
-                    .schema
-                    .as_deref()
-                    .filter(|s| *s != nusadb_core::PUBLIC_SCHEMA)
-                {
-                    return Err(Error::Unsupported(format!(
-                        "a materialized view in schema \"{schema}\" ({})",
-                        crate::parser::DEFAULT_SCHEMA_ONLY
-                    )));
-                }
-                dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
-            } else {
-                // A plain view is keyed by name, like a sequence: a non-public schema qualifies the
-                // key (`dev.v`), a public one keeps the bare name, and an unqualified name resolves in
-                // the session's current schema.
-                let schema = cv
-                    .schema
-                    .clone()
-                    .unwrap_or_else(|| catalog.current_schema());
-                dcl::require_schema_create(catalog, &schema)?;
-                cv.name = qualified_display(&schema, &cv.name);
-                cv.schema = Some(schema);
-            }
+            // A view is keyed by name, like a sequence: a non-public schema qualifies the key
+            // (`dev.v`), a public one keeps the bare name, and an unqualified name resolves in the
+            // session's current schema. A materialized view is filed the same way, its backing
+            // table being the table of its name in that schema.
+            let schema = cv
+                .schema
+                .clone()
+                .unwrap_or_else(|| catalog.current_schema());
+            dcl::require_schema_create(catalog, &schema)?;
+            cv.name = qualified_display(&schema, &cv.name);
+            cv.schema = Some(schema);
             analyze_create_materialized_view(cv, catalog)
         },
         // DROP [MATERIALIZED] VIEW drops the backing table (sqlparser does not distinguish the two).
@@ -1118,7 +1118,16 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             // An explicit qualifier names that schema. A bare name resolves like a reference: the
             // current schema if a view/matview exists there, else the bare (`public`) name — so a
             // public-keyed materialized view stays droppable under a non-public search path.
-            let (schema, name) = if let Some(schema) = &dv.schema {
+            let found = if dv.materialized && dv.schema.is_none() {
+                // A materialized view is found through its backing table, as a `SELECT` finds it.
+                lookup_table_ref(None, &dv.name, catalog)?
+            } else {
+                None
+            };
+            let (schema, name) = if let Some(table) = found {
+                let key = qualified_display(&table.schema, &table.name);
+                (table.schema, key)
+            } else if let Some(schema) = &dv.schema {
                 (schema.clone(), qualified_display(schema, &dv.name))
             } else {
                 let schema = catalog.current_schema();
@@ -1145,9 +1154,10 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             }))
         },
         // CREATE TYPE ... AS ENUM: validate the labels (at least one, distinct) and persist.
-        ast::Statement::CreateEnum(ce) => {
-            // Type names are not schema-qualified; every type lives in `public`.
-            dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
+        ast::Statement::CreateEnum(mut ce) => {
+            // A type is filed under its key, `schema.name` outside the default schema; an
+            // unqualified name is created in the current schema, as a table is.
+            ce.name = type_create_key(catalog, &ce.name)?.1;
             if ce.labels.is_empty() {
                 return Err(Error::InvalidStatement(
                     "CREATE TYPE ... AS ENUM requires at least one label".to_owned(),
@@ -1163,13 +1173,28 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             }
             Ok(LogicalPlan::CreateEnum(ce))
         },
-        ast::Statement::DropType(dt) => Ok(LogicalPlan::DropType(dt)),
+        ast::Statement::DropType(mut dt) => {
+            if let Some(key) = resolve_type_ref(catalog, &dt.name)? {
+                dt.name = key;
+            } else {
+                dt.name = type_ref_display(&dt.name).to_owned();
+                dt.missing = true;
+            }
+            Ok(LogicalPlan::DropType(dt))
+        },
         // CREATE TYPE ... AS (...): validate the fields (at least one, distinct names). The field
         // types were validated to parse in the parser; uniqueness against other type objects and the
         // registry write happen in the executor (which alone reads the type catalogs), mirroring the
         // deferred ENUM resolution.
-        ast::Statement::CreateComposite(cc) => {
-            dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
+        ast::Statement::CreateComposite(mut cc) => {
+            cc.name = type_create_key(catalog, &cc.name)?.1;
+            // A field of a type that is no built-in names a user-defined type, found as a column's
+            // type is found.
+            for (_, type_sql) in &mut cc.fields {
+                if crate::parser::parse_column_type(type_sql).is_err() {
+                    *type_sql = require_type_ref(catalog, type_sql)?;
+                }
+            }
             if cc.fields.is_empty() {
                 return Err(Error::InvalidStatement(
                     "CREATE TYPE ... AS (...) requires at least one field".to_owned(),
@@ -1189,12 +1214,20 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // predicate's meaning is checked against the base type when a column of the domain is created
         // (the injected CHECK is analyzed then), mirroring the deferred ENUM resolution. The
         // volatility rule of a table CHECK is enforced here, at definition time.
-        ast::Statement::CreateDomain(cd) => {
-            dcl::require_schema_create(catalog, nusadb_core::PUBLIC_SCHEMA)?;
+        ast::Statement::CreateDomain(mut cd) => {
+            cd.name = type_create_key(catalog, &cd.name)?.1;
             ddl::refuse_volatile_domain_checks(&cd, catalog)?;
             Ok(LogicalPlan::CreateDomain(cd))
         },
-        ast::Statement::DropDomain(dd) => Ok(LogicalPlan::DropDomain(dd)),
+        ast::Statement::DropDomain(mut dd) => {
+            if let Some(key) = resolve_type_ref(catalog, &dd.name)? {
+                dd.name = key;
+            } else {
+                dd.name = type_ref_display(&dd.name).to_owned();
+                dd.missing = true;
+            }
+            Ok(LogicalPlan::DropDomain(dd))
+        },
         ast::Statement::AlterOwner(ao) => {
             dcl::analyze_alter_owner(ao, catalog).map(LogicalPlan::AlterOwner)
         },
@@ -1891,10 +1924,14 @@ fn analyze_create_materialized_view(
     enforce_system_catalog(&cv.name, catalog)?;
     // The view name must be free unless OR REPLACE (the executor drops the old one first) or
     // IF NOT EXISTS (the executor re-checks under its own snapshot and no-ops on a clash).
+    let schema = cv
+        .schema
+        .clone()
+        .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
     if !cv.or_replace
         && !cv.if_not_exists
         && (catalog
-            .lookup_table(&cv.name)
+            .lookup_table_in(&schema, split_key_in(&schema, &cv.name))
             .map_err(crate::executor::temp_schemas::as_create_refusal)?
             .is_some()
             || catalog.lookup_view(&cv.name)?.is_some())
@@ -1922,9 +1959,7 @@ fn analyze_create_materialized_view(
         }
         return Ok(LogicalPlan::CreateView(CreatePlainViewPlan {
             name: cv.name,
-            schema: cv
-                .schema
-                .unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned()),
+            schema,
             or_replace: cv.or_replace,
             if_not_exists: cv.if_not_exists,
             definition_sql: cv.definition_sql,
@@ -1980,6 +2015,7 @@ fn analyze_create_materialized_view(
         None
     };
     Ok(LogicalPlan::CreateMaterializedView(MaterializedViewPlan {
+        schema,
         name: cv.name,
         or_replace: cv.or_replace,
         if_not_exists: cv.if_not_exists,
@@ -2727,6 +2763,25 @@ fn analyze_alter_view_security(
     Err(Error::TableNotFound { name: written })
 }
 
+/// The materialized view a `COMMENT ON MATERIALIZED VIEW` names, found through its backing table
+/// as a `SELECT` finds it; the executor tells a table of the name from it.
+fn comment_matview_target(
+    schema: Option<String>,
+    name: &str,
+    catalog: &dyn Catalog,
+) -> Result<CommentObject, Error> {
+    enforce_system_catalog(name, catalog)?;
+    let (schema, name) = if let Some(table) = lookup_table_ref(schema.as_deref(), name, catalog)? {
+        let key = qualified_display(&table.schema, &table.name);
+        (table.schema, key)
+    } else {
+        let schema = schema.unwrap_or_else(|| nusadb_core::PUBLIC_SCHEMA.to_owned());
+        let key = qualified_display(&schema, name);
+        (schema, key)
+    };
+    Ok(CommentObject::MaterializedView { schema, name })
+}
+
 fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPlan, Error> {
     let target = match c.target {
         ast::CommentTarget::Table { schema, table } => {
@@ -2796,9 +2851,8 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
             }
             CommentObject::View { key }
         },
-        ast::CommentTarget::MaterializedView { name } => {
-            enforce_system_catalog(&name, catalog)?;
-            CommentObject::MaterializedView { name }
+        ast::CommentTarget::MaterializedView { schema, name } => {
+            comment_matview_target(schema, &name, catalog)?
         },
         ast::CommentTarget::Schema { name } => CommentObject::Schema { name },
         ast::CommentTarget::Sequence { schema, name } => {
@@ -2809,8 +2863,17 @@ fn analyze_comment(c: ast::CommentOn, catalog: &dyn Catalog) -> Result<CommentPl
                 schema,
             }
         },
-        ast::CommentTarget::Type { name } => CommentObject::Type { name },
-        ast::CommentTarget::Domain { name } => CommentObject::Domain { name },
+        ast::CommentTarget::Type { name } => CommentObject::Type {
+            name: require_type_ref(catalog, &name)?,
+        },
+        ast::CommentTarget::Domain { name } => CommentObject::Domain {
+            name: resolve_type_ref(catalog, &name)?.ok_or_else(|| {
+                Error::ObjectNotFound(format!(
+                    "domain {:?} does not exist",
+                    type_ref_display(&name)
+                ))
+            })?,
+        },
     };
     Ok(CommentPlan {
         target,
@@ -2972,6 +3035,101 @@ pub(super) fn enforce_system_constraint_index(
     }
 }
 
+/// The type key a type reference names, or `None` when it names no type. A reference is what the
+/// parser keeps for a type name: `schema.name` names the type of that schema alone, and a bare name
+/// is looked up through the session's search path, the first schema holding a type of the name
+/// being the one meant (types live in no temporary schema).
+///
+/// # Errors
+/// Propagates catalog errors.
+pub(crate) fn resolve_type_ref(
+    catalog: &dyn Catalog,
+    reference: &str,
+) -> Result<Option<String>, Error> {
+    if let Some((schema, name)) = reference.split_once('.') {
+        let key = qualified_display(schema, name);
+        return Ok((catalog.type_schema(&key)?.as_deref() == Some(schema)).then_some(key));
+    }
+    for schema in catalog.search_path() {
+        let key = qualified_display(&schema, reference);
+        if catalog.type_schema(&key)?.as_deref() == Some(schema.as_str()) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// The type reference that names the type filed under the key `key`, for a cast built from a
+/// stored key: a default-schema key is qualified, so a dot in its name is not read as a schema's.
+///
+/// # Errors
+/// Propagates catalog errors.
+pub(crate) fn type_key_reference(catalog: &dyn Catalog, key: &str) -> Result<String, Error> {
+    Ok(match catalog.type_schema(key)? {
+        Some(schema) if schema == nusadb_core::PUBLIC_SCHEMA => {
+            format!("{}.{key}", nusadb_core::PUBLIC_SCHEMA)
+        },
+        _ => key.to_owned(),
+    })
+}
+
+/// [`resolve_type_ref`], refusing a reference that names no type (`42704`).
+///
+/// # Errors
+/// `42704` when no type has the name; propagates catalog errors.
+pub(crate) fn require_type_ref(catalog: &dyn Catalog, reference: &str) -> Result<String, Error> {
+    resolve_type_ref(catalog, reference)?.ok_or_else(|| {
+        Error::ObjectNotFound(format!(
+            "type `{}` does not exist",
+            type_ref_display(reference)
+        ))
+    })
+}
+
+/// A type reference as a message writes it: a `public.` qualifier the parser added to a bare name
+/// holding a dot is left out.
+pub(crate) fn type_ref_display(reference: &str) -> &str {
+    reference
+        .strip_prefix("public.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(reference)
+}
+
+/// The schema and the key of a type or domain a `CREATE` names: the schema it names, else the
+/// session's current schema. Creating there needs `CREATE` on it (`42501`), and a temporary schema
+/// holds no type (`0A000`); the executor checks that the schema exists.
+///
+/// # Errors
+/// As above; propagates catalog errors.
+pub(crate) fn type_create_key(
+    catalog: &dyn Catalog,
+    reference: &str,
+) -> Result<(String, String), Error> {
+    let (schema, name) = match reference.split_once('.') {
+        Some((schema, name)) => (schema.to_owned(), name),
+        None => (catalog.current_schema(), reference),
+    };
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Err(Error::Unsupported(
+            "a type or a domain in a temporary schema".to_owned(),
+        ));
+    }
+    dcl::require_schema_create(catalog, &schema)?;
+    let key = qualified_display(&schema, name);
+    Ok((schema, key))
+}
+
+/// The name part of the catalog key `key` of an object of `schema`: the key itself in the default
+/// schema, `key` less its `schema.` prefix in any other.
+pub(crate) fn split_key_in<'a>(schema: &str, key: &'a str) -> &'a str {
+    if schema == nusadb_core::PUBLIC_SCHEMA {
+        return key;
+    }
+    key.strip_prefix(schema)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(key)
+}
+
 /// A table reference for an error message — and the catalog key for inheritance/partition edges:
 /// `schema.name` when qualified by a non-default schema, otherwise the bare name (so every key
 /// recorded before namespaces existed, which is necessarily a `public` table, reads back unchanged).
@@ -3082,10 +3240,10 @@ fn lookup_table_ref(
 ///
 /// The name resolves as a `SELECT` resolves it: an explicit qualifier names that schema, and a bare
 /// name the session's temporary table of that name, else the first schema of the search path
-/// holding one, else a plain view. A materialized view lives in the default schema and is keyed by
-/// its bare name, so the relation found there is handed on by that name, and the executor tells a
-/// materialized view from a plain table. A relation found in any other schema is not a materialized
-/// view (`42809`), and a name that resolves to nothing is `42P01`.
+/// holding one, else a plain view. The relation found is handed on by its catalog key
+/// (`schema.name`, bare in the default schema), and the executor tells a materialized view from a
+/// plain table. One in a temporary schema is not a materialized view (`42809`), and a name that
+/// resolves to nothing is `42P01`.
 fn refreshed_view_key(
     schema: Option<&str>,
     name: &str,
@@ -3097,11 +3255,12 @@ fn refreshed_view_key(
         ))
     };
     if let Some(table) = lookup_table_ref(schema, name, catalog)? {
-        return if table.schema == nusadb_core::PUBLIC_SCHEMA {
-            Ok(table.name)
-        } else {
-            Err(not_matview(&qualified_display(&table.schema, &table.name)))
-        };
+        // A materialized view is filed under the key of its backing table; the executor tells a
+        // plain table of the name from it.
+        if table.schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+            return Err(not_matview(&qualified_display(&table.schema, &table.name)));
+        }
+        return Ok(qualified_display(&table.schema, &table.name));
     }
     if select::view_lookup_key(schema, name, catalog)?.is_some() {
         return Err(not_matview(&qualified_display_opt(schema, name)));

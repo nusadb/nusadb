@@ -4449,12 +4449,18 @@ fn info_schema_user_defined_types(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Row>, Error> {
+    let attributed = super::object_schema::load(engine, txn)?;
     Ok(super::all_composites(engine, txn)?
         .into_iter()
-        .map(|(name, _)| {
+        .map(|(key, _)| {
+            let (schema, name) = super::object_schema::default_schema_split(
+                &attributed,
+                super::object_schema::TYPE,
+                &key,
+            );
             vec![
                 catalog_name(),
-                ast::Value::Text(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
+                ast::Value::Text(schema),
                 ast::Value::Text(name),
                 ast::Value::Text("STRUCTURED".to_owned()),
                 ast::Value::Text("YES".to_owned()),
@@ -4471,13 +4477,19 @@ fn info_schema_attributes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
     let nullable_int =
         |v: Option<u32>| v.map_or(ast::Value::Null, |n| ast::Value::Int(i64::from(n)));
     let mut rows = Vec::new();
-    for (type_name, fields) in super::all_composites(engine, txn)? {
+    let attributed = super::object_schema::load(engine, txn)?;
+    for (key, fields) in super::all_composites(engine, txn)? {
+        let (schema, type_name) = super::object_schema::default_schema_split(
+            &attributed,
+            super::object_schema::TYPE,
+            &key,
+        );
         for (pos, (field, type_sql)) in fields.into_iter().enumerate() {
             let ty = crate::parser::parse_column_type(&type_sql).ok();
             let data_type = ty.map_or("USER-DEFINED", info_schema_data_type);
             rows.push(vec![
                 catalog_name(),
-                ast::Value::Text(nusadb_core::engine::PUBLIC_SCHEMA.to_owned()),
+                ast::Value::Text(schema.clone()),
                 ast::Value::Text(type_name.clone()),
                 ast::Value::Text(field),
                 ast::Value::Int(i64::try_from(pos + 1).unwrap_or(0)),
@@ -5026,15 +5038,26 @@ fn info_schema_statistics(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<
 /// `information_schema.tables`: one row per user table, `table_type` `BASE TABLE`, per
 /// materialized view, `table_type` `MATERIALIZED VIEW`, and per plain view, `table_type` `VIEW`,
 /// that the session may see (see `info_access`). A materialized view's rows are held in a table of
-/// its name in the default schema, which the materialized-view catalog names; a plain view is
+/// its name in its schema, which the materialized-view catalog names; a plain view is
 /// listed as `information_schema.views` lists it.
 fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
     let tables = engine.list_tables_qualified_as_of(txn)?;
     let book = super::info_access::book(engine, txn)?;
     let catalog_rows = super::ddl::scan_catalog_tuples(engine, txn, super::MATVIEW_CATALOG)?;
-    let mut matviews = NameSet::with_capacity(catalog_rows.len());
+    let attributed = super::object_schema::load(engine, txn)?;
+    let mut parts = std::collections::HashSet::with_capacity(catalog_rows.len());
     for tuple in &catalog_rows {
-        matviews.insert(super::ddl::catalog_key(tuple, super::MATVIEW_CATALOG)?);
+        let key = super::ddl::catalog_key(tuple, super::MATVIEW_CATALOG)?;
+        parts.insert(super::object_schema::default_schema_split(
+            &attributed,
+            super::object_schema::MATVIEW,
+            key,
+        ));
+    }
+    // Most tables are no materialized view's: their names are told apart without being hashed.
+    let mut matviews = NameSet::with_capacity(parts.len());
+    for (_, name) in &parts {
+        matviews.insert(name);
     }
     let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut rows = Vec::with_capacity(tables.len());
@@ -5043,7 +5066,7 @@ fn info_schema_tables(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>
         if name.starts_with(crate::SYSTEM_TABLE_PREFIX) || !keys.sees_table(&book, &schema, &name) {
             continue;
         }
-        let kind = if schema == nusadb_core::PUBLIC_SCHEMA && matviews.contains(&name) {
+        let kind = if matviews.contains(&name) && parts.contains(&(schema.clone(), name.clone())) {
             "MATERIALIZED VIEW"
         } else {
             "BASE TABLE"
@@ -5167,11 +5190,11 @@ fn info_schema_columns(
                 stored,
             );
             let enum_type = if col.ty == ColumnType::Enum {
-                super::lookup_enum_column(engine, txn, schema_name, name, &col.name)?
+                super::info_columns::enum_type_of_column(engine, txn, schema_name, name, &col.name)?
             } else {
                 None
             };
-            let mut udt = super::info_columns::udt_columns(col.ty, enum_type.as_deref());
+            let mut udt = super::info_columns::udt_columns(col.ty, enum_type);
             if let Some(name) = declared
                 .get(&col.name)
                 .and_then(|elem| super::info_columns::array_udt_name(*elem))
