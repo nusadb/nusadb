@@ -3034,6 +3034,21 @@ pub struct TypedExpr {
     pub ty: ColumnType,
 }
 
+impl TypedExprKind {
+    /// `expr [NOT] IN (list)`, holding `list` as a set when it is a long enough list of constants
+    /// (see [`crate::executor::in_set::ConstSet`]).
+    #[must_use]
+    pub fn in_list(expr: Box<TypedExpr>, list: Vec<TypedExpr>, negated: bool) -> Self {
+        let set = crate::executor::in_set::ConstSet::of(&list);
+        Self::InList {
+            expr,
+            list,
+            negated,
+            set,
+        }
+    }
+}
+
 impl TypedExpr {
     /// The expressions this one is computed from in its own scope, and the subquery plans it holds
     /// (whose expressions belong to the subquery's scope, so they are not among the operands).
@@ -3223,7 +3238,7 @@ pub enum TypedExprKind {
         /// `true` for the `IS NOT …` form.
         negated: bool,
     },
-    /// `expr [NOT] IN (list...)`.
+    /// `expr [NOT] IN (list...)`. Built with [`TypedExprKind::in_list`].
     InList {
         /// Value being tested.
         expr: Box<TypedExpr>,
@@ -3231,6 +3246,10 @@ pub enum TypedExprKind {
         list: Vec<TypedExpr>,
         /// `true` for `NOT IN`.
         negated: bool,
+        /// The list as a set, when it is a long enough list of constants of one kind: a value is
+        /// then looked up once rather than compared with each member. Built from `list` by
+        /// [`TypedExprKind::in_list`]; `None` means compare with each member.
+        set: Option<crate::executor::in_set::ConstSet>,
     },
     /// `expr [NOT] BETWEEN low AND high`.
     Between {

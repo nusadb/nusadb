@@ -197,15 +197,14 @@ fn fold_children(kind: TypedExprKind) -> TypedExprKind {
             truth,
             negated,
         },
+        // The set is built again from the folded list: a member that folded to a constant may
+        // make the whole list one.
         K::InList {
             expr,
             list,
             negated,
-        } => K::InList {
-            expr: fold_box(expr),
-            list: fold_vec(list),
-            negated,
-        },
+            set: _,
+        } => K::in_list(fold_box(expr), fold_vec(list), negated),
         K::Between {
             expr,
             low,

@@ -336,7 +336,8 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             expr: inner,
             list,
             negated,
-        } => eval_in_list(inner, list, *negated, row),
+            set,
+        } => eval_in_list(inner, list, *negated, set.as_ref(), row),
         TypedExprKind::Between {
             expr: inner,
             low,
@@ -6868,6 +6869,7 @@ fn eval_in_list(
     expr: &TypedExpr,
     list: &[TypedExpr],
     negated: bool,
+    set: Option<&super::in_set::ConstSet>,
     row: &Row,
 ) -> Result<ast::Value, Error> {
     if list.is_empty() {
@@ -6876,6 +6878,15 @@ fn eval_in_list(
     let target = eval(expr, row)?;
     if matches!(target, ast::Value::Null) {
         return Ok(ast::Value::Null);
+    }
+    // A list of constants held as a set answers with one lookup, exactly as the comparisons below
+    // would; a value of another kind than its members is compared with each of them.
+    if let Some(found) = set.and_then(|set| set.contains(&target).map(|f| (f, set.has_null()))) {
+        return Ok(match found {
+            (true, _) => ast::Value::Bool(!negated),
+            (false, true) => ast::Value::Null,
+            (false, false) => ast::Value::Bool(negated),
+        });
     }
     let mut saw_null = false;
     for item in list {

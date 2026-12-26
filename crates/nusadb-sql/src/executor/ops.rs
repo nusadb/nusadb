@@ -704,11 +704,7 @@ pub(super) fn resolve_subqueries_with(
                         ty: elem_ty,
                     })
                     .collect();
-                K::InList {
-                    expr: probe,
-                    list,
-                    negated,
-                }
+                K::in_list(probe, list, negated)
             },
             K::QuantifiedSubquery {
                 expr: mut probe,

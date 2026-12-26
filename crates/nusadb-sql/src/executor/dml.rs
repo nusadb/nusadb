@@ -6672,6 +6672,7 @@ fn sample_subquery_lists(filter: &mut TypedExpr) -> bool {
                 expr: probe,
                 list,
                 negated: false,
+                set: None,
             };
             true
         },

@@ -5647,11 +5647,7 @@ pub(super) fn analyze_in_list(
         .map(|item| promote_temporal(item, common))
         .collect();
     Ok(TypedExpr {
-        kind: TypedExprKind::InList {
-            expr: Box::new(expr_typed),
-            list: typed_list,
-            negated,
-        },
+        kind: TypedExprKind::in_list(Box::new(expr_typed), typed_list, negated),
         ty: ColumnType::Bool,
     })
 }

@@ -386,6 +386,7 @@ fn selectivity_step(pred: &TypedExpr, ctx: &ScanStats) -> f64 {
             expr,
             list,
             negated,
+            ..
         } => in_list_selectivity(expr, list, *negated, ctx),
         TypedExprKind::Between {
             expr,

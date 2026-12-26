@@ -240,6 +240,7 @@ fn key_list(
     let column_ty = table.columns.get(column).map_or(ty, |c| c.ty);
     TypedExpr {
         kind: TypedExprKind::InList {
+            set: None,
             expr: Box::new(TypedExpr {
                 kind: TypedExprKind::Column(column),
                 ty: column_ty,

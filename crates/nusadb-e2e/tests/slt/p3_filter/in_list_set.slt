@@ -1,0 +1,169 @@
+# A long list of constants in IN is held as a set, looked up once per row. The answers are the
+# ones the member-by-member comparison gives: a NULL tested is NULL, a value found in no member is
+# NULL when the list has a NULL member, NOT IN is the negation, and a value of another kind than
+# the members (an integer against numeric members) compares as before.
+
+statement ok
+CREATE TABLE m (id INT, n NUMERIC(6, 2), t TEXT, d DATE, u UUID, b BYTEA, ok BOOL)
+
+statement ok
+INSERT INTO m VALUES (1, 1.00, 'a', '2024-01-01', '00000000-0000-0000-0000-000000000001', '\x01', true), (2, 2.50, 'b', '2024-01-02', '00000000-0000-0000-0000-000000000002', '\x0200', false), (3, NULL, NULL, NULL, NULL, NULL, NULL), (10, 10.00, 'j', '2024-01-10', '00000000-0000-0000-0000-00000000000a', '\x', true), (NULL, 3.00, 'c', '2024-01-03', '00000000-0000-0000-0000-000000000003', '\x02', NULL)
+
+query IT rowsort
+SELECT id, id IN (1, 2, 4, 5, 6, 7, 8, 9) FROM m
+----
+1 1
+10 0
+2 1
+3 0
+NULL NULL
+
+query IT rowsort
+SELECT id, id IN (1, 2, 4, 5, 6, 7, 8, NULL) FROM m
+----
+1 1
+10 NULL
+2 1
+3 NULL
+NULL NULL
+
+query IT rowsort
+SELECT id, id NOT IN (1, 2, 4, 5, 6, 7, 8, 9) FROM m
+----
+1 0
+10 1
+2 0
+3 1
+NULL NULL
+
+query IT rowsort
+SELECT id, id NOT IN (1, 2, 4, 5, 6, 7, 8, NULL) FROM m
+----
+1 0
+10 NULL
+2 0
+3 NULL
+NULL NULL
+
+query I rowsort
+SELECT id FROM m WHERE id IN (10, 20, 30, 40, 50, 60, 70, 80, 90)
+----
+10
+
+query I rowsort
+SELECT id FROM m WHERE id NOT IN (10, 20, 30, 40, 50, 60, 70, 80, 90)
+----
+1
+2
+3
+
+# an integer tested against numeric members, and numeric members of another scale
+
+query IT rowsort
+SELECT id, id IN (1.00, 2.5, 4, 5, 6, 7, 8, 10.0) FROM m
+----
+1 1
+10 1
+2 0
+3 0
+NULL NULL
+
+query RT rowsort
+SELECT n, n IN (1, 2.5, 3.000, 4, 5, 6, 7, 8) FROM m
+----
+1.00 1
+10.00 0
+2.50 1
+3.00 1
+NULL NULL
+
+# text, date, uuid, bytea and bool members
+
+query TT rowsort
+SELECT t, t IN ('a', 'c', 'd', 'e', 'f', 'g', 'h', 'i') FROM m
+----
+NULL NULL
+a 1
+b 0
+c 1
+j 0
+
+query TT rowsort
+SELECT d, d IN ('2024-01-01', '2024-01-03', '2024-02-01', '2024-02-02', '2024-02-03', '2024-02-04', '2024-02-05', '2024-02-06') FROM m
+----
+2024-01-01 1
+2024-01-02 0
+2024-01-03 1
+2024-01-10 0
+NULL NULL
+
+query IT rowsort
+SELECT id, u IN ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-00000000000a', 'a0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'c0000000-0000-0000-0000-000000000001', 'd0000000-0000-0000-0000-000000000001', 'e0000000-0000-0000-0000-000000000001', 'f0000000-0000-0000-0000-000000000001') FROM m
+----
+1 1
+10 1
+2 0
+3 NULL
+NULL 0
+
+query IT rowsort
+SELECT id, b IN ('\x02', '\x', '\x03', '\x04', '\x05', '\x06', '\x07', '\x08') FROM m
+----
+1 0
+10 1
+2 0
+3 NULL
+NULL 1
+
+query IT rowsort
+SELECT id, ok IN (true, true, true, true, true, true, true, true) FROM m
+----
+1 1
+10 1
+2 0
+3 NULL
+NULL NULL
+
+# a member that is not a constant keeps the member-by-member comparison
+
+query IT rowsort
+SELECT id, id IN (1, 2, 4, 5, 6, 7, 8, id) FROM m
+----
+1 1
+10 1
+2 1
+3 1
+NULL NULL
+
+# a list from a subquery
+
+query I rowsort
+SELECT id FROM m WHERE id IN (SELECT g FROM generate_series(2, 40) g)
+----
+10
+2
+3
+
+query I rowsort
+SELECT id FROM m WHERE id NOT IN (SELECT g FROM generate_series(2, 40) g)
+----
+1
+
+query I rowsort
+SELECT id FROM m WHERE id NOT IN (SELECT CASE WHEN g = 5 THEN NULL ELSE g END FROM generate_series(2, 40) g)
+----
+
+# in a prepared statement with parameters
+
+statement ok
+PREPARE p(int) AS SELECT count(*) FROM m WHERE id IN ($1, 2, 4, 5, 6, 7, 8, 9)
+
+query I
+EXECUTE p(10)
+----
+2
+
+query I
+EXECUTE p(NULL)
+----
+1

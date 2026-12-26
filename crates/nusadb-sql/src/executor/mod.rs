@@ -36,6 +36,7 @@ mod clock;
 pub mod cost;
 mod crypto;
 pub mod eval;
+pub mod in_set;
 mod rng;
 pub mod row;
 mod session_ctx;

@@ -1563,6 +1563,11 @@ fn slt_p3_ordered_range_bounds() {
 }
 
 #[test]
+fn slt_p3_in_list_set() {
+    run_slt("tests/slt/p3_filter/in_list_set.slt");
+}
+
+#[test]
 fn slt_p3_bytea_keys() {
     run_slt("tests/slt/p3_filter/bytea_keys.slt");
 }

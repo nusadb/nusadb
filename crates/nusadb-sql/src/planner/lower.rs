@@ -1298,6 +1298,7 @@ fn values_list(col: usize, ty: ColumnType, values: &[ast::Value]) -> TypedExpr {
                 })
                 .collect(),
             negated: false,
+            set: None,
         },
         ty: ColumnType::Bool,
     }
@@ -1359,6 +1360,7 @@ fn listed_values<'a>(
                 expr,
                 list,
                 negated: false,
+                ..
             } if part.is(expr) => list.iter().all(|item| match &item.kind {
                 TypedExprKind::Literal(value) => {
                     literals.push(value.clone());

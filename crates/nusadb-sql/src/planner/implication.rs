@@ -206,6 +206,7 @@ impl<'a> Atom<'a> {
                 expr: operand,
                 list,
                 negated: false,
+                ..
             } if !is_constant(operand) => {
                 let mut constants = Vec::with_capacity(list.len());
                 for item in list {
@@ -442,11 +443,7 @@ mod tests {
 
     fn in_list(e: TypedExpr, list: Vec<TypedExpr>) -> TypedExpr {
         TypedExpr {
-            kind: TypedExprKind::InList {
-                expr: Box::new(e),
-                list,
-                negated: false,
-            },
+            kind: TypedExprKind::in_list(Box::new(e), list, false),
             ty: ColumnType::Bool,
         }
     }
