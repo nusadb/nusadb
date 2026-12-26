@@ -1,0 +1,79 @@
+# `key`, `index`, `fulltext` and `spatial` are not reserved: a column may be named one of them
+# without quotes, in CREATE TABLE and in ALTER TABLE ... ADD. An inline index clause
+# (`KEY name (cols)`, `INDEX (cols)`) is still refused.
+
+statement ok
+CREATE TABLE kv (key text PRIMARY KEY, value text)
+
+statement ok
+INSERT INTO kv VALUES ('a', '1'), ('b', '2')
+
+query TT
+SELECT key, value FROM kv WHERE key = 'a'
+----
+a 1
+
+statement ok
+CREATE TABLE kv2 (id int, key text)
+
+statement ok
+CREATE TABLE kv3 (key varchar(10) NOT NULL, index int, fulltext text, spatial numeric(5, 2), KEY2 int)
+
+statement ok
+INSERT INTO kv3 VALUES ('k', 1, 'f', 1.5, 2)
+
+query TITRI
+SELECT key, index, fulltext, spatial, key2 FROM kv3
+----
+k 1 f 1.50 2
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'kv3' ORDER BY ordinal_position
+----
+key character varying
+index integer
+fulltext text
+spatial numeric
+key2 integer
+
+statement ok
+ALTER TABLE kv2 ADD index int
+
+statement ok
+ALTER TABLE kv2 ADD fulltext text
+
+statement ok
+ALTER TABLE kv2 ADD spatial int
+
+statement ok
+INSERT INTO kv2 VALUES (1, 'x', 2, 'y', 3)
+
+query ITITI
+SELECT id, key, index, fulltext, spatial FROM kv2
+----
+1 x 2 y 3
+
+statement ok
+CREATE TABLE kv4 AS SELECT 1 AS key, 'i' AS index
+
+query IT
+SELECT key, index FROM kv4
+----
+1 i
+
+# a quoted name still works, and the inline index clauses are refused as before
+
+statement ok
+CREATE TABLE kv5 ("key" text, "index" int)
+
+statement error unsupported SQL construct: table constraint `KEY idx \(id\)`
+CREATE TABLE kv6 (id int, KEY idx (id))
+
+statement error unsupported SQL construct: table constraint `INDEX \(id\)`
+CREATE TABLE kv6 (id int, INDEX (id))
+
+statement error unsupported SQL construct: table constraint
+CREATE TABLE kv6 (id int, FULLTEXT KEY ft (id))
+
+statement error
+CREATE TABLE kv6 (id int, KEY USING btree (id))

@@ -1558,6 +1558,11 @@ fn slt_p3_partial_index_ddl() {
 }
 
 #[test]
+fn slt_p1_index_word_column_names() {
+    run_slt("tests/slt/p1_ddl/index_word_column_names.slt");
+}
+
+#[test]
 fn slt_p13_raise_using() {
     run_slt("tests/slt/p13_functions/raise_using.slt");
 }

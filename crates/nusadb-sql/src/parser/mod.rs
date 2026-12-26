@@ -35,6 +35,7 @@ use nusadb_core::ColumnType;
 use crate::ast;
 use crate::error::Error;
 
+mod column_words;
 mod comments;
 pub use comments::{skip_leading_comments, split_statements};
 mod dcl;
@@ -890,6 +891,9 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     // `ON DELETE SET NULL (cols)`: sqlparser has no grammar for the column list, so carry it in a
     // marker inside the referenced column list the foreign key conversion splits back out.
     fk_set_columns::rewrite_set_columns(&mut tokens)?;
+    // `CREATE TABLE kv (key text, ...)`: a column named `key`, `index`, `fulltext` or `spatial`
+    // would be read as the start of an inline index clause; read it as the column's name.
+    column_words::demote_index_words_in_column_lists(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_recursion_limit(crate::parser::SQL_RECURSION_LIMIT)
         .with_tokens_with_locations(tokens)
