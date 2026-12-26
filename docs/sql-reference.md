@@ -182,10 +182,12 @@ as written. The default is stored with the sequence it found, schema-qualified, 
 `id` column above and `'ORD-' || nextval('public.order_no')` for `ref` (a part that needs quotes
 keeps them: `nextval('public."OrderNo"')`). Every row that takes the default draws from that
 sequence, whatever the `search_path` or temporary sequences of the session writing the row, so a
-writer cannot point the default at a sequence of its own. The name must be a string literal right
-inside the call, optionally cast to `regclass`: a name the default computes (`nextval(lower('S'))`)
-is refused (`0A000`), and so is a temporary sequence in the default of a table that is not in that
-session's temporary schema. A default naming a sequence that does not exist is refused when it is
+writer cannot point the default at a sequence of its own. The name must be a plain quoted string
+literal right inside the call, optionally cast to `regclass` (`nextval('s')`,
+`nextval('s'::regclass)`, `nextval(CAST('s' AS regclass))`): a name the default computes
+(`nextval(lower('S'))`) or writes any other way is refused (`0A000`), and so is a temporary
+sequence in the default of a table that is not in that session's temporary schema, and a default
+that calls both a sequence function and an advisory-lock function. A default naming a sequence that does not exist is refused when it is
 declared (`42704`: `sequence "order_no" does not exist`). Only the sequence functions of a default
 are called for each row; an advisory-lock function in a default is refused when a row takes it
 (`0A000`), as before.
@@ -1345,8 +1347,11 @@ replace or drop it first. Dropping the last column of a table, counting the gene
 would go with it, is refused (`42P16`).
 
 `ALTER COLUMN ... DROP DEFAULT` on a `SERIAL` or identity column also drops the sequence it drew
-from, unless another column's default still uses it (a table made with `LIKE ... INCLUDING
-DEFAULTS` shares its source's sequence, and a `DEFAULT nextval('...')` names it). Dropping a
+from, and so do `DROP COLUMN` and `DROP TABLE` on such a column, unless another column's default
+still uses it: a table made with `LIKE ... INCLUDING DEFAULTS` shares its source's sequence, and a
+`DEFAULT nextval('...')` elsewhere may be bound to it. Such a sequence is kept, and the other
+default goes on drawing from it; a default uses the sequence it was bound to when it was declared,
+the same match `DROP SEQUENCE` makes, whatever quotes its name needed. Dropping a
 `DEFAULT nextval('...')` leaves its sequence alone, since the column never owned it.
 
 Dropping a sequence (directly or with its column or table) is transactional. Until the dropping

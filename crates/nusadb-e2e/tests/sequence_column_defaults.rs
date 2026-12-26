@@ -560,3 +560,72 @@ async fn an_advisory_lock_default_is_refused() {
     refused(&mut db.root, "UPDATE adv SET held = DEFAULT", "0A000").await;
     assert_eq!(one(&mut db.root, "SELECT held FROM adv").await, "false");
 }
+
+/// A `SERIAL` column's sequence that another table's default is bound to outlives the column: a
+/// `DROP TABLE`, `DROP COLUMN` or `DROP DEFAULT` that removes the `SERIAL` column keeps the
+/// sequence, also when its name or its schema's needs quotes, and the other default keeps
+/// drawing from it, after a restart too.
+#[test]
+fn a_serial_sequence_another_default_is_bound_to_outlives_its_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("btree.wal");
+    with_engine(&path, |engine| async move {
+        let mut root = open(&engine, ROOT).await;
+        for sql in [
+            "CREATE TABLE \"Orders\" (id SERIAL, v TEXT)",
+            "CREATE SCHEMA \"Sales\"",
+            "CREATE TABLE \"Sales\".items (id SERIAL, v TEXT)",
+            "CREATE TABLE \"Cols\" (id SERIAL, v TEXT)",
+            "CREATE TABLE \"Defs\" (id SERIAL, v TEXT)",
+            "CREATE TABLE u (a BIGINT DEFAULT nextval('\"Orders_id_seq\"'), \
+             b BIGINT DEFAULT nextval('\"Sales\".items_id_seq'), \
+             c BIGINT DEFAULT nextval('\"Cols_id_seq\"'), \
+             d TEXT DEFAULT 'D' || nextval('\"Defs_id_seq\"'))",
+            "INSERT INTO u DEFAULT VALUES",
+            "DROP TABLE \"Orders\"",
+            "DROP TABLE \"Sales\".items",
+            "ALTER TABLE \"Cols\" DROP COLUMN id",
+            "ALTER TABLE \"Defs\" ALTER COLUMN id DROP DEFAULT",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        assert_eq!(
+            ok(
+                &mut root,
+                "INSERT INTO u DEFAULT VALUES RETURNING a, b, c, d"
+            )
+            .await,
+            [[Some("2"), Some("2"), Some("2"), Some("D2")]
+                .map(|v| v.map(str::to_owned))
+                .to_vec()]
+        );
+    }); // crash: no checkpoint
+    with_engine(&path, |engine| async move {
+        let mut root = open(&engine, ROOT).await;
+        let rows = ok(
+            &mut root,
+            "INSERT INTO u DEFAULT VALUES RETURNING a, b, c, d",
+        )
+        .await;
+        let row: Vec<&str> = rows[0].iter().map(|v| v.as_deref().unwrap()).collect();
+        for value in &row[..3] {
+            assert!(value.parse::<i64>().unwrap() > 2, "{row:?}");
+        }
+        assert!(
+            row[3].strip_prefix('D').unwrap().parse::<i64>().unwrap() > 2,
+            "{row:?}"
+        );
+        // The sequences are still there to drop, and each is still held by its default.
+        refused(&mut root, "DROP SEQUENCE \"Orders_id_seq\"", "2BP01").await;
+        refused(&mut root, "DROP SEQUENCE \"Sales\".items_id_seq", "2BP01").await;
+        ok(&mut root, "DROP SEQUENCE \"Cols_id_seq\" CASCADE").await;
+        assert_eq!(
+            one(
+                &mut root,
+                "INSERT INTO u (a) VALUES (0) RETURNING c IS NULL"
+            )
+            .await,
+            "true"
+        );
+    });
+}

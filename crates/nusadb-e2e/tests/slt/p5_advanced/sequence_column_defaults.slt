@@ -290,8 +290,19 @@ statement ok
 DROP TABLE cast_t
 
 # A name the default computes cannot be bound.
-statement error must name its sequence as a string literal
+statement error must name its sequence as a plain quoted string literal
 CREATE TABLE computed (id BIGINT DEFAULT nextval(lower('S')))
+
+# So can a name in a form other than a plain quoted literal right inside the call.
+statement error must name its sequence as a plain quoted string literal
+CREATE TABLE paren_t (id BIGINT DEFAULT nextval(('dumped')))
+
+statement error must name its sequence as a plain quoted string literal
+CREATE TABLE dollar_t (id BIGINT DEFAULT nextval($$dumped$$))
+
+# A default that draws and also takes an advisory lock could never fill a row.
+statement error cannot also call an advisory-lock function
+CREATE TABLE adv_t (id BIGINT DEFAULT CASE WHEN nusadb_try_advisory_lock(1) THEN nextval('dumped') END)
 
 # A temporary sequence serves only a temporary table.
 statement ok

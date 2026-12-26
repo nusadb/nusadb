@@ -486,23 +486,23 @@ pub(super) fn rename_defaults_for_table(
 
 /// Drop the sequence `seq` that backed a `SERIAL` or identity column whose default was just
 /// removed, unless another column's default still draws from it: a table made with `LIKE ...
-/// INCLUDING DEFAULTS` shares its source's sequence, and a plain `DEFAULT nextval('seq')` names it. Without this the sequence outlives its
-/// column, and a later table taking the same name fails to create its own. A sequence that is
-/// already gone is a no-op. Transactional: a rollback brings the sequence back.
+/// INCLUDING DEFAULTS` shares its source's sequence, and a `DEFAULT nextval(...)` may be bound to
+/// it ([`sequences_named_by`], the match `DROP SEQUENCE` uses). Such a sequence is kept, and
+/// the other default goes on drawing from it. Without this the sequence outlives its column, and a
+/// later table taking the same name fails to create its own. A sequence that is already gone is a
+/// no-op. Transactional: a rollback brings the sequence back.
 pub(super) fn drop_owned_sequence(
     seq: &str,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    if let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? {
-        let mut scan = engine.scan(txn, cat.id)?;
-        while let Some((_, bytes)) = scan.try_next()? {
-            let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-            if let Some(ast::Value::Text(sql)) = row.get(2)
-                && (serial_sequence(sql) == Some(seq) || names_sequence(sql, seq))
-            {
-                return Ok(());
-            }
+    for (table, column, sql) in all_defaults(engine, txn)? {
+        if serial_sequence(&sql) == Some(seq) {
+            return Ok(());
+        }
+        let named = sequences_named_by(&table, &column, &sql, engine, txn)?;
+        if names_sequence_key(named.as_deref(), &sql, seq, true) {
+            return Ok(());
         }
     }
     if let Some(id) = engine.lookup_sequence(seq)? {
@@ -515,12 +515,56 @@ pub(super) fn drop_owned_sequence(
     Ok(())
 }
 
-/// Whether the default expression `sql` names the sequence `seq` as a string literal, bare or
-/// schema-qualified, the way `nextval('seq')` and `currval('app.seq')` do. Errs toward a match: a
-/// sequence kept alive by a false match costs nothing, a dropped one breaks every insert.
-fn names_sequence(sql: &str, seq: &str) -> bool {
-    let (sql, seq) = (sql.to_lowercase(), seq.to_lowercase());
-    sql.contains(&format!("'{seq}'")) || sql.contains(&format!(".{seq}'"))
+/// The keys of the sequences the stored default `sql` of `column` of the table filed under
+/// `table` (a [`catalog_key`]) calls a sequence function on: each name as a row taking the
+/// default finds it ([`stored_sequence`]), bound and quoted forms included. Empty for a `SERIAL`
+/// or identity sentinel, a generated expression and a default with no sequence function; `None`
+/// for a default this reading cannot analyze.
+///
+/// # Errors
+/// Storage errors.
+fn sequences_named_by(
+    table: &str,
+    column: &str,
+    sql: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<Vec<String>>, Error> {
+    if draws_from_sequence(sql) || generated_expr(sql).is_some() || !mentions_sequence_call(sql) {
+        return Ok(Some(Vec::new()));
+    }
+    let (table_schema, table_name) = crate::analyzer::split_qualified(table);
+    let table_schema = table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
+    let ty = engine
+        .lookup_table_as_of_in(txn, table_schema, table_name)?
+        .and_then(|t| t.columns.into_iter().find(|c| c.name == column))
+        .map_or(ColumnType::BigInt, |c| c.ty);
+    let Ok(typed) =
+        crate::analyzer::analyze_default_expr(sql, ty, &StoredExprCatalog { engine, txn })
+    else {
+        return Ok(None);
+    };
+    let mut keys = Vec::new();
+    for text in super::ops::sequence_literals(&typed) {
+        if let Some((schema, name)) = stored_sequence(&text, table_schema, engine, txn)? {
+            keys.push(crate::analyzer::qualified_display(&schema, &name));
+        }
+    }
+    Ok(Some(keys))
+}
+
+/// Whether a default whose named sequences are `named` ([`sequences_named_by`]) and whose text is
+/// `sql` names the sequence `key`. One that could not be analyzed names it when `when_unread` is
+/// set and its text holds the sequence's name in any case, so a caller dropping a sequence nothing
+/// else needs errs toward keeping it.
+fn names_sequence_key(named: Option<&[String]>, sql: &str, key: &str, when_unread: bool) -> bool {
+    named.map_or_else(
+        || {
+            let bare = key.rsplit_once('.').map_or(key, |(_, name)| name);
+            when_unread && sql.to_lowercase().contains(&bare.to_lowercase())
+        },
+        |keys| keys.iter().any(|k| k == key),
+    )
 }
 
 /// Remove `column`'s default from the table filed under `table` (a [`catalog_key`]) and drop the
@@ -609,17 +653,13 @@ pub(super) fn sequences_drawn_from(
     candidates: &std::collections::BTreeSet<String>,
 ) -> Result<std::collections::BTreeSet<String>, Error> {
     let mut drawn = std::collections::BTreeSet::new();
-    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
-        return Ok(drawn);
-    };
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((_, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-        if let Some(ast::Value::Text(sql)) = row.get(2) {
-            for seq in candidates {
-                if serial_sequence(sql) == Some(seq.as_str()) || names_sequence(sql, seq) {
-                    drawn.insert(seq.clone());
-                }
+    for (table, column, sql) in all_defaults(engine, txn)? {
+        let named = sequences_named_by(&table, &column, &sql, engine, txn)?;
+        for seq in candidates {
+            if serial_sequence(&sql) == Some(seq.as_str())
+                || names_sequence_key(named.as_deref(), &sql, seq, true)
+            {
+                drawn.insert(seq.clone());
             }
         }
     }
@@ -1013,11 +1053,13 @@ impl DefaultRefusal {
     }
 }
 
-/// The refusal of a column default that computes the name of the sequence it calls.
+/// The refusal of a column default that does not write the name of a sequence it calls as a plain
+/// quoted literal right inside the call.
 fn computed_name_refusal() -> Error {
     Error::Unsupported(
-        "a sequence function in a column default must name its sequence as a string literal, \
-         as in nextval('<sequence>')"
+        "a sequence function in a column default must name its sequence as a plain quoted string \
+         literal right inside the call, optionally cast to regclass, as in nextval('<sequence>') \
+         or nextval('<sequence>'::regclass)"
             .to_owned(),
     )
 }
@@ -1200,6 +1242,15 @@ pub(super) fn bind_default_sequences(
     if !super::ops::sequence_names_are_literals(&typed) {
         return Err(computed_name_refusal());
     }
+    // An advisory-lock function is refused for each row that takes a default, so a default that
+    // also draws could never fill a row: it would only use up values.
+    if super::ops::contains_advisory_function(&typed) {
+        return Err(Error::Unsupported(
+            "a column default that calls a sequence function cannot also call an advisory-lock \
+             function"
+                .to_owned(),
+        ));
+    }
     let bound = crate::parser::rewrite_sequence_names(sql, &mut |text| {
         let key = super::ops::sequence_key(engine, text)?;
         if engine.lookup_sequence(&key)?.is_none() {
@@ -1225,7 +1276,7 @@ pub(super) fn bind_default_sequences(
         Ok(written)
     })?;
     // Every name must now be bound: one written in a form the rewrite does not reach
-    // (`nextval(CAST('s' AS regclass))`) is refused rather than left to a writer's search path.
+    // (`nextval(('s'))`, `"nextval"('s')`) is refused rather than left to a writer's search path.
     let typed = crate::analyzer::analyze_default_expr(&bound, ty, &catalog)?;
     let all_bound = super::ops::sequence_literals(&typed)
         .iter()
@@ -1260,34 +1311,9 @@ pub(super) fn columns_naming_sequence(
 ) -> Result<Vec<(String, String)>, Error> {
     let mut out = Vec::new();
     for (table, column, sql) in all_defaults(engine, txn)? {
-        if draws_from_sequence(&sql)
-            || generated_expr(&sql).is_some()
-            || !mentions_sequence_call(&sql)
-        {
-            continue;
-        }
-        let (table_schema, table_name) = crate::analyzer::split_qualified(&table);
-        let table_schema = table_schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA);
-        let ty = engine
-            .lookup_table_as_of_in(txn, table_schema, table_name)?
-            .and_then(|t| t.columns.into_iter().find(|c| c.name == column))
-            .map_or(ColumnType::BigInt, |c| c.ty);
         // A default that no longer analyzes names nothing a drop could break further.
-        let Ok(typed) =
-            crate::analyzer::analyze_default_expr(&sql, ty, &StoredExprCatalog { engine, txn })
-        else {
-            continue;
-        };
-        let mut names_it = false;
-        for text in super::ops::sequence_literals(&typed) {
-            if let Some((schema, name)) = stored_sequence(&text, table_schema, engine, txn)?
-                && crate::analyzer::qualified_display(&schema, &name) == key
-            {
-                names_it = true;
-                break;
-            }
-        }
-        if names_it {
+        let named = sequences_named_by(&table, &column, &sql, engine, txn)?;
+        if names_sequence_key(named.as_deref(), &sql, key, false) {
             out.push((table, column));
         }
     }

@@ -882,6 +882,11 @@ pub(crate) fn contains_sequence_function(expr: &TypedExpr) -> bool {
     any_scalar_call(expr, &mut |func, _| func.is_sequence())
 }
 
+/// Whether `expr` calls an advisory-lock built-in outside any subquery.
+pub(crate) fn contains_advisory_function(expr: &TypedExpr) -> bool {
+    any_scalar_call(expr, &mut |func, _| func.is_advisory())
+}
+
 /// Whether every sequence built-in call in `expr`, outside any subquery, gives its sequence name
 /// as a text literal rather than computing it.
 pub(crate) fn sequence_names_are_literals(expr: &TypedExpr) -> bool {

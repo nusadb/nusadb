@@ -1088,8 +1088,9 @@ session's `search_path` or temporary schema finds. If that is not the sequence y
 the default again with `ALTER COLUMN ... SET DEFAULT`, which stores it bound. A role that leaves
 the column out needs `USAGE` or `UPDATE` on the sequence, as for a `SERIAL` column. Statements that
 were accepted and are now refused: declaring such a default when the sequence does not exist
-(`42704`), declaring one whose sequence name is computed rather than written as a string literal,
-or that names a temporary sequence from a table that is not temporary (`0A000`), and `DROP
+(`42704`), declaring one whose sequence name is not a plain quoted string literal right inside the
+call (optionally cast to `regclass`), one that names a temporary sequence from a table that is not
+temporary, or one that also calls an advisory-lock function (`0A000`), and `DROP
 SEQUENCE` on a sequence such a default is bound to (`2BP01`; `DROP SEQUENCE ... CASCADE` drops the
 default instead, and is now accepted). `DROP SCHEMA ... CASCADE` now also drops a default of a
 table outside the schema that is bound to one of the schema's sequences, instead of leaving a
