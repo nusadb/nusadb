@@ -435,6 +435,35 @@ async fn a_routine_an_earlier_release_made_resolves_through_the_default_path() {
     assert_eq!(one(&mut root, "SELECT whose_marks()").await, "owner");
 }
 
+/// A routine an earlier release made names its types as if made under the default path read for
+/// its owner: a type the caller makes in a schema of her own, or puts first on her path, plays no
+/// part, and a type of the name in the schema called after the owner, which a superuser owns,
+/// does.
+#[tokio::test]
+async fn a_routine_an_earlier_release_made_names_types_through_the_default_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    let mut alice = open(&engine, "alice").await;
+    assert_eq!(one(&mut alice, "SELECT low_first()").await, "true");
+    ok(&mut alice, "CREATE TYPE alice.lvl AS ENUM ('high', 'low')").await;
+    for search_path in ["\"$user\", public", "alice, public"] {
+        ok(&mut alice, &format!("SET search_path = {search_path}")).await;
+        assert_eq!(
+            one(&mut alice, "SELECT 'low'::lvl < 'high'::lvl").await,
+            "false",
+            "{search_path}"
+        );
+        assert_eq!(
+            one(&mut alice, "SELECT low_first()").await,
+            "true",
+            "{search_path}"
+        );
+    }
+    ok(&mut root, "CREATE TYPE owner.lvl AS ENUM ('high', 'low')").await;
+    assert_eq!(one(&mut alice, "SELECT low_first()").await, "false");
+}
+
 /// The record a routine keeps follows the declared columns of its catalog row, so a query of the
 /// catalog reads every row, on a new database and on one an earlier release wrote alike.
 #[tokio::test]
