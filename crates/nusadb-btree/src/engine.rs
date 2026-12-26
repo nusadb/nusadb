@@ -10382,12 +10382,15 @@ impl nusadb_core::StorageEngine for BtreeEngine {
 
     fn list_indexes(&self, table: TableId) -> Result<Vec<IndexDef>> {
         let cat = self.catalog.read().map_err(|_| poisoned())?;
-        Ok(cat
+        // In index-id order, the same on every start (see `indexes_for`).
+        let mut found: Vec<(&u64, &IndexDef)> = cat
             .indexes
-            .values()
-            .filter(|i| i.def.table == table)
-            .map(|i| i.def.clone())
-            .collect())
+            .iter()
+            .filter(|(_, i)| i.def.table == table)
+            .map(|(id, i)| (id, &i.def))
+            .collect();
+        found.sort_unstable_by_key(|(id, _)| **id);
+        Ok(found.into_iter().map(|(_, def)| def.clone()).collect())
     }
 
     fn list_indexes_as_of(&self, txn: TxnId, table: TableId) -> Result<Vec<IndexDef>> {

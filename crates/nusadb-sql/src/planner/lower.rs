@@ -931,10 +931,12 @@ pub(super) fn try_index_scan(
         .collect();
     // A unique point lookup reads at most one row, so it beats any other candidate (and the DML
     // find path takes only that shape); then the most columns bound by equality, then a range after
-    // them, then the most selective, and on a tie a partial index (it holds no more rows than a full
-    // one over the same key). So the candidates are weighed best rank first (in index order within
-    // a rank), and once one is taken nothing of a lower rank can replace it: their implication
-    // check and their selectivity, which reads the statistics, are never computed.
+    // them, then the most selective, and on a tie an index whose whole key the equalities bound,
+    // then a partial index (it holds no more rows than a full one over the same key). So the
+    // candidates are weighed best rank first (in index order within a rank, which is index-id
+    // order and so the same on every start), and once one is taken nothing of a lower rank can
+    // replace it: their implication check and their selectivity, which reads the statistics, are
+    // never computed.
     ranked.sort_by_key(|&(rank, _)| std::cmp::Reverse(rank));
     // The selectivity of the conjuncts bounding a key column, shared by the indexes over it.
     let mut column_selectivity: Vec<(usize, f64, f64)> = Vec::new();
@@ -971,11 +973,21 @@ pub(super) fn try_index_scan(
             None => 1.0,
         };
         let partial = index.predicate.is_some();
-        let better = best.as_ref().is_none_or(|(r, sel, was_partial, _)| {
-            shape.rank > *r
-                || (shape.rank == *r
-                    && (selectivity < *sel || (selectivity <= *sel && partial && !*was_partial)))
-        });
+        // Equality on every key column: the index holds only rows with exactly these values, so
+        // of two candidates that tie (always the case without statistics) it reads no more rows
+        // than one whose key the equalities bound only in part (a single-column index on the
+        // bound column against a wider index sharing the column).
+        let whole = shape.range.is_none() && shape.prefix.len() == shape.parts.len();
+        let better = best
+            .as_ref()
+            .is_none_or(|(r, sel, was_partial, was_whole, _)| {
+                shape.rank > *r
+                    || (shape.rank == *r
+                        && (selectivity < *sel
+                            || (selectivity <= *sel
+                                && ((whole && !*was_whole)
+                                    || (whole == *was_whole && partial && !*was_partial)))))
+            });
         if !better {
             continue;
         }
@@ -1008,7 +1020,7 @@ pub(super) fn try_index_scan(
             direction: nusadb_core::engine::ScanDirection::Forward,
             limit: None,
         };
-        best = Some((shape.rank, selectivity, partial, scan));
+        best = Some((shape.rank, selectivity, partial, whole, scan));
     }
     // A list of keys (`col IN (...)`, `col = a OR col = b`) bounds more of a key than equalities and
     // a range alone can: take it when it bounds more equality columns than the best single range,
@@ -1022,7 +1034,7 @@ pub(super) fn try_index_scan(
     {
         return Some(scan);
     }
-    best.map(|(_, _, _, scan)| scan)
+    best.map(|(_, _, _, _, scan)| scan)
         .or_else(|| whole_partial_index_scan(table, indexes, &conjuncts, stats))
 }
 
@@ -1605,8 +1617,9 @@ struct IndexShape<'i> {
 }
 
 /// An index scan [`try_index_scan`] weighs: its rank (a unique point, the equality-bound key
-/// columns, a range after them), its selectivity, whether the index is partial, and the scan.
-type IndexCandidate = (IndexRank, f64, bool, PhysicalOperator);
+/// columns, a range after them), its selectivity, whether the index is partial, whether equalities
+/// bound its whole key, and the scan.
+type IndexCandidate = (IndexRank, f64, bool, bool, PhysicalOperator);
 
 /// One side of a range on an index column: the coerced value and whether it is inclusive.
 type RangeSide = Option<(ast::Value, bool)>;

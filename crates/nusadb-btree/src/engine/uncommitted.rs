@@ -703,14 +703,18 @@ impl BtreeEngine {
         table: TableId,
     ) -> Result<Vec<IndexDef>> {
         let hidden = self.hidden_from(cat, txn)?;
-        Ok(cat
+        // In index-id order, so every caller (the planner weighing equally ranked indexes among
+        // them) sees the same order on every start, not the order of the hash map.
+        let mut found: Vec<(&u64, &IndexDef)> = cat
             .indexes
             .iter()
             .filter(|(id, i)| {
                 i.def.table == table && hidden.as_ref().is_none_or(|h| !h.indexes.contains(id))
             })
-            .map(|(_, i)| i.def.clone())
-            .collect())
+            .map(|(id, i)| (id, &i.def))
+            .collect();
+        found.sort_unstable_by_key(|(id, _)| **id);
+        Ok(found.into_iter().map(|(_, def)| def.clone()).collect())
     }
 
     /// The constraints of `table` that `txn` sees: those it had before another running
