@@ -30,6 +30,7 @@ pub(super) fn rows(
         SystemCatalog::Procedures => procedures(engine, txn),
         SystemCatalog::Indexes => index_defs::rows(engine, txn),
         SystemCatalog::TableStats => table_stats(engine, txn),
+        SystemCatalog::RelationSizes => relation_sizes(engine, txn),
         SystemCatalog::TablePartitions => partition::catalog_rows(engine, txn),
         SystemCatalog::Dependencies => dependencies(engine, txn),
         SystemCatalog::Matviews => matviews(engine, txn),
@@ -287,6 +288,59 @@ fn procedures(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error>
         }
         if let Some(slot) = row.get_mut(8) {
             *slot = type_names(&types);
+        }
+    }
+    Ok(out)
+}
+
+/// `nusadb_relation_sizes`: one row per table and materialized view (`kind` `table`) and one per
+/// index of each that keeps pages (`kind` `index`), with the pages it takes now and their bytes.
+/// A table's row counts its tree, overflow pages included, and none of its indexes. The counts are
+/// taken by walking each table's pages, so reading the catalog costs about what reading every
+/// table once does; `NULL` when the engine keeps no pages.
+fn relation_sizes(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<Row>, Error> {
+    let page = nusadb_core::PAGE_SIZE as u64;
+    let pages_and_bytes = |pages: Option<u64>| {
+        let count = |n: u64| ast::Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        pages.map_or([ast::Value::Null, ast::Value::Null], |p| {
+            [count(p), count(p.saturating_mul(page))]
+        })
+    };
+    let mut out = Vec::new();
+    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+        if name.starts_with(crate::SYSTEM_TABLE_PREFIX) {
+            continue;
+        }
+        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
+            continue;
+        };
+        let [pages, bytes] = pages_and_bytes(engine.table_page_count(table.id)?);
+        out.push(vec![
+            ast::Value::Text(schema.clone()),
+            ast::Value::Text(name.clone()),
+            ast::Value::Text(name.clone()),
+            ast::Value::Text("table".to_owned()),
+            pages,
+            bytes,
+        ]);
+        let mut indexes = engine.list_indexes_as_of(txn, table.id)?;
+        indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        for def in indexes {
+            let Some(id) = engine.lookup_table_index(table.id, &def.name)? else {
+                continue;
+            };
+            let Some(count) = engine.index_page_count(id)? else {
+                continue;
+            };
+            let [pages, bytes] = pages_and_bytes(Some(count));
+            out.push(vec![
+                ast::Value::Text(schema.clone()),
+                ast::Value::Text(name.clone()),
+                ast::Value::Text(def.name),
+                ast::Value::Text("index".to_owned()),
+                pages,
+                bytes,
+            ]);
         }
     }
     Ok(out)

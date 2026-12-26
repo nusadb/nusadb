@@ -6819,6 +6819,58 @@ impl BtreeEngine {
         self.store.spilled_bytes()
     }
 
+    /// How many pages `table`'s rows take right now: its tree, overflow chains included, without
+    /// its indexes. `None` for a table that does not exist.
+    ///
+    /// Every page of the tree is read, so the cost is that of reading the table's pages once
+    /// (without decoding its rows), and pages it loads may evict others from the cache. Neither
+    /// the catalog nor any row is held meanwhile; a table written while it is counted gives a
+    /// count from somewhere in between.
+    ///
+    /// # Errors
+    /// Page-store errors; a malformed page.
+    pub fn table_page_count(&self, table: nusadb_core::TableId) -> Result<Option<u64>> {
+        self.ensure_healthy()?;
+        let cat = self.catalog.read().map_err(|_| poisoned())?;
+        let Some(t) = cat.tables.get(&table.0) else {
+            return Ok(None);
+        };
+        let root = t.root_id();
+        // Taken before the catalog is let go: purge frees a dropped table's pages only under the
+        // gate's write side, so none of the pages walked here is freed under the walk.
+        let gate = self.reclaim.read().map_err(|_| poisoned())?;
+        drop(cat);
+        let pages = ClusteredTree::open(&*self.store, root).pages()?;
+        drop(gate);
+        Ok(Some(pages.len() as u64))
+    }
+
+    /// How many pages `index`'s entries take right now: its entry tree and its row-to-key tree.
+    /// Entries too large for a page, kept in memory, are not counted. `None` for an index that does
+    /// not exist or keeps no pages (a vector index).
+    ///
+    /// Only the trees' upper levels are read, so the cost is a small fraction of the index.
+    ///
+    /// # Errors
+    /// Page-store errors; a malformed page.
+    pub fn index_page_count(&self, index: nusadb_core::IndexId) -> Result<Option<u64>> {
+        self.ensure_healthy()?;
+        let cat = self.catalog.read().map_err(|_| poisoned())?;
+        let Some(state) = cat.indexes.get(&index.0) else {
+            return Ok(None);
+        };
+        // The catalog is held over the walk, which reads only upper levels: an index dropped
+        // meanwhile cannot free its pages under it.
+        let data = Arc::clone(&state.data);
+        let pages = data
+            .read()
+            .map_err(|_| poisoned())?
+            .pages(&self.store)?
+            .len();
+        drop(cat);
+        Ok(Some(pages as u64))
+    }
+
     /// Page slots currently on the store's free list: every page a drop, a rollback, purge or a
     /// retired overflow chain handed back and nothing has reused yet. Observability for tests.
     pub fn free_pages(&self) -> Result<usize> {
@@ -10454,6 +10506,14 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         // name in path resolution), so this is not a recursive call into this trait method; the
         // inherent one refuses with a would-block error when a transaction is active.
         Self::checkpoint(self)
+    }
+
+    fn table_page_count(&self, table: nusadb_core::TableId) -> Result<Option<u64>> {
+        Self::table_page_count(self, table)
+    }
+
+    fn index_page_count(&self, index: nusadb_core::IndexId) -> Result<Option<u64>> {
+        Self::index_page_count(self, index)
     }
 
     fn request_full_rewrite(&self) -> Result<()> {

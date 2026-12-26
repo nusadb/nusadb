@@ -3987,6 +3987,7 @@ are `BOOLEAN` and counts integers:
 | `nusadb_indexes` | `schema`, `table`, `name`, `unique` (BOOLEAN), `method`, `definition`, `constraint` |
 | `nusadb_table_partitions` | `parent_schema`, `parent`, `schema`, `partition`, `strategy`, `key`, `bound` |
 | `nusadb_table_stats` | `schema`, `table`, `estimated_rows`, `analyzed_rows`, `size_bytes`, `changes_since_analyze` (BIGINT each) |
+| `nusadb_relation_sizes` | `schema`, `table`, `name`, `kind`, `pages`, `size_bytes` (BIGINT each) |
 | `nusadb_databases` | `name`, `owner` (NULL when none is recorded) |
 | `nusadb_prepared_xacts` | `transaction`, `gid`, `prepared`, `owner`, `database` |
 | `nusadb_sessions` | `pid` (BIGINT), `user_name`, `database`, `client_addr`, `backend_start`, `xact_start`, `query_start` (TIMESTAMPTZ each), `state`, `query` |
@@ -4047,6 +4048,25 @@ estimates, not counts taken by the query that reads them:
   the table was created when it has none), the number the background worker compares to decide
   when to analyze the table again. The count is kept in memory only: it starts again at 0 when the
   server starts.
+
+`nusadb_relation_sizes` has one row for each table and materialized view (`kind` `table`, `name`
+the table again) and one for each of its indexes (`kind` `index`), with the 8 KiB pages it takes
+in the database right now and `size_bytes`, those pages in bytes. A table's pages are its rows'
+tree, the pages of rows larger than a page included, and none of its indexes'; add the rows of
+its indexes for the whole table:
+
+```sql
+SELECT "table", sum(size_bytes) FROM nusadb_relation_sizes WHERE schema = 'public'
+GROUP BY "table" ORDER BY 2 DESC;
+```
+
+The numbers are counted when the catalog is read, not estimated: every page of every table is
+visited, so reading it costs about what reading each table once does, and pages read may push
+others out of the page cache. An index counts only its upper levels and is cheap. A dropped table
+or index leaves the list once its drop commits, and `TRUNCATE` starts a table's count again, while
+the data directory keeps their space until a checkpoint gives it back (see
+[deployment](deployment.md#table-data-a-page-cache-over-the-checkpoint-image)). Index entries too
+large for a page, kept in memory, and vector indexes, which live in memory, are not counted.
 
 `nusadb_roles` lists the built-in superuser `nusadb-root` too, with every attribute and `builtin`
 true; every role created has `builtin` false. A function's `param_count` counts its parameters and

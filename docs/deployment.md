@@ -238,7 +238,9 @@ background worker take both (it checkpoints for this at its next two checks, wha
 of the log). The rewrite needs free disk for the live data once more while it runs, and it holds
 transactions for as long as writing the live data takes, as a full rewrite always has. The
 request is kept in memory: a restart before the checkpoint forgets it, and `VACUUM FULL` is run
-again. A `VACUUM FULL` by any other role reclaims row versions only and says so in a warning.
+again. To see which tables and indexes hold the space, a superuser reads
+`nusadb_relation_sizes` (see [catalogs](sql-reference.md#introspection)): after a full rewrite the
+segments hold the pages it counts and no others. A `VACUUM FULL` by any other role reclaims row versions only and says so in a warning.
 
 ### Memory above the cache bound
 

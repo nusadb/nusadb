@@ -145,11 +145,13 @@ pub enum SystemCatalog {
     TableStats,
     /// `nusadb_table_partitions`: each partition with its parent and its bound as SQL.
     TablePartitions,
+    /// `nusadb_relation_sizes`: the pages each table and each of its indexes take right now.
+    RelationSizes,
 }
 
 impl SystemCatalog {
     /// Every system catalog.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Roles,
         Self::RoleMembers,
         Self::Privileges,
@@ -169,6 +171,7 @@ impl SystemCatalog {
         Self::Indexes,
         Self::TableStats,
         Self::TablePartitions,
+        Self::RelationSizes,
     ];
 
     /// The catalog's name, e.g. `"nusadb_roles"`.
@@ -194,6 +197,7 @@ impl SystemCatalog {
             Self::Indexes => "nusadb_indexes",
             Self::TableStats => "nusadb_table_stats",
             Self::TablePartitions => "nusadb_table_partitions",
+            Self::RelationSizes => "nusadb_relation_sizes",
         }
     }
 
@@ -330,6 +334,14 @@ impl SystemCatalog {
                 ("analyzed_rows", BigInt),
                 ("size_bytes", BigInt),
                 ("changes_since_analyze", BigInt),
+            ],
+            Self::RelationSizes => vec![
+                ("schema", Text),
+                ("table", Text),
+                ("name", Text),
+                ("kind", Text),
+                ("pages", BigInt),
+                ("size_bytes", BigInt),
             ],
             Self::TablePartitions => vec![
                 ("parent_schema", Text),

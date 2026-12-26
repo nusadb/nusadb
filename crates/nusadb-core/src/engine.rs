@@ -1797,6 +1797,20 @@ pub trait StorageEngine: Send + Sync {
         Err(unsupported("checkpoint"))
     }
 
+    /// How many pages `table`'s rows take right now, without its indexes, or `None` when the
+    /// table does not exist or the engine does not keep pages (the default).
+    fn table_page_count(&self, table: TableId) -> Result<Option<u64>> {
+        let _ = table;
+        Ok(None)
+    }
+
+    /// How many pages `index`'s entries take right now, or `None` when the index does not exist
+    /// or keeps no pages (the default).
+    fn index_page_count(&self, index: IndexId) -> Result<Option<u64>> {
+        let _ = index;
+        Ok(None)
+    }
+
     /// Ask the next checkpoints to give back the disk space of dead pages: the next one writes
     /// every live page afresh, and the one after it removes what that rewrite replaced. Nothing
     /// is written by the call itself. The default does nothing, for an engine whose space on disk
