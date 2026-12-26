@@ -2490,8 +2490,8 @@ fn save_catalog(root: &Path, databases: &BTreeSet<String>) -> io::Result<()> {
     sync_dir(&root.join("global"))
 }
 
-/// Record, once per database and from the catalogs alone, which indexes over `CHAR(n)` columns an
-/// earlier release built (see
+/// Record, once per database and from the catalogs alone, which indexes over `CHAR(n)` columns or
+/// over `json` text an earlier release built (see
 /// [`note_legacy_char_indexes`](nusadb_sql::note_legacy_char_indexes)), and say how to rebuild them
 /// when there are any. No row is read, so it costs nothing at open; a failure is logged and those
 /// indexes stay on their slower but correct path.
@@ -2501,9 +2501,9 @@ fn note_legacy_char_indexes(engine: &BtreeEngine, db: &str) {
         Ok(count) => tracing::warn!(
             db,
             indexes = count,
-            "{count} index(es) over CHAR columns were built by an earlier release and are \
-             checked through a slower path until rebuilt; run REINDEX DATABASE (or REINDEX TABLE / \
-             REINDEX INDEX) to rebuild them"
+            "{count} index(es) over CHAR columns or json text were built by an earlier release \
+             and are checked through a slower path (one over json text is not used by queries) \
+             until rebuilt; run REINDEX DATABASE (or REINDEX TABLE / REINDEX INDEX) to rebuild them"
         ),
         Err(e) => {
             tracing::warn!(db, error = %e, "could not record the indexes built by an earlier release");

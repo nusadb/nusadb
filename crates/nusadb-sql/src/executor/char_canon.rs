@@ -1,4 +1,4 @@
-//! Index entries of `CHAR(n)` values.
+//! Index entries of `CHAR(n)` values, and of `json` text an earlier release computed differently.
 //!
 //! Every index entry this build writes holds a `CHAR(n)` value without its trailing blanks, the
 //! form its row is stored in, so one exact probe finds a key. Earlier releases wrote the value as
@@ -31,6 +31,18 @@
 //! column is not offered to the planner.
 //! `REINDEX` ([`run_reindex`]) rebuilds such an index from its rows and takes it out of the
 //! legacy set.
+//!
+//! # Indexes over `json` text
+//!
+//! The same holds for an index whose key or predicate reads `json` text an earlier release computed
+//! in another form ([`reads_json_text`]): the output of a `json` builder, whose layout changed, or a
+//! value cast to `json`, whose text is now kept where it was normalized. Its entries for older rows
+//! hold the old text, so its key cannot be probed by the text the expression gives now. A second
+//! snapshot, marked by its own row, records such indexes the first time this build opens a
+//! database that an earlier build of the `CHAR(n)` snapshot may already have opened; until it
+//! exists every index of either kind counts as legacy. A legacy one is not offered to the planner,
+//! its uniqueness is checked against the table's keys (`super::global_unique::legacy_key_held`),
+//! and `REINDEX` rebuilds it.
 #![allow(clippy::wildcard_imports)]
 
 use std::collections::HashSet;
@@ -47,6 +59,10 @@ pub(super) const CANON_CATALOG: &str = "nusadb_char_index_canon";
 const CANON_SCHEMA: [ColumnType; 2] = [ColumnType::Text; 2];
 
 const MARKER: (&str, &str) = ("\u{0}snapshot", "1");
+
+/// The marker row of the second snapshot: the indexes whose key or predicate reads `json` text an
+/// earlier release wrote in another form ([`reads_json_text`]).
+const JSON_MARKER: (&str, &str) = ("\u{0}json snapshot", "1");
 
 const LEGACY: &str = "legacy";
 
@@ -133,6 +149,101 @@ pub(super) fn typed_reads_char(predicate: &crate::planner::TypedExpr, table: &Ta
     })
 }
 
+/// Whether index `def` of `table` reads `json` text whose form changed when `json` started keeping
+/// its input text: its key or predicate calls a `json` builder (`json_build_object`,
+/// `json_build_array`, `json_object`, `row_to_json`, `to_json`, `json_strip_nulls`, which write
+/// another layout now), casts a value of another type to `json` (the text is kept now, where it was
+/// normalized), holds a `json` literal, or reads a text value as `json` (`json_*` functions and the
+/// `->` operators given text). Its entries for rows an earlier release wrote may hold the text that
+/// release computed. A `json` or `jsonb` column read as such is not counted: a value an earlier
+/// release stored reads back as the text it gave then.
+pub(super) fn reads_json_text(def: &nusadb_core::IndexDef, table: &TableSchema) -> bool {
+    let mentions = |sql: &str| sql.to_ascii_lowercase().contains("json");
+    let predicate = super::unique_index::split_predicate(def).0;
+    if !def.key_exprs.iter().any(|sql| mentions(sql)) && !predicate.is_some_and(mentions) {
+        return false;
+    }
+    for sql in &def.key_exprs {
+        match crate::analyzer::analyze_index_key_expr(sql, table, &dml::EmptyCatalog) {
+            Ok(typed) if typed_reads_json_text(&typed) => return true,
+            Ok(_) => {},
+            // An expression that no longer analyzes: assume the worst.
+            Err(_) => return true,
+        }
+    }
+    if let Some(sql) = predicate {
+        return crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
+            .map_or(true, |typed| typed_reads_json_text(&typed));
+    }
+    false
+}
+
+/// [`reads_json_text`] for an analyzed expression.
+pub(super) fn typed_reads_json_text(expr: &crate::planner::TypedExpr) -> bool {
+    use crate::planner::TypedExprKind as K;
+    let is_text = |ty: ColumnType| {
+        matches!(
+            ty,
+            ColumnType::Text | ColumnType::VarChar(_) | ColumnType::Char(_)
+        )
+    };
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        let changed = match &node.kind {
+            K::ScalarFunction { func, args } => {
+                matches!(
+                    func,
+                    ast::ScalarFunc::JsonBuildObject
+                        | ast::ScalarFunc::JsonBuildArray
+                        | ast::ScalarFunc::JsonObject
+                        | ast::ScalarFunc::RowToJson
+                        | ast::ScalarFunc::ToJson
+                        | ast::ScalarFunc::JsonStripNulls
+                ) || (func.name().starts_with("json_") && args.iter().any(|a| is_text(a.ty)))
+            },
+            K::Cast(inner, _, jsonb) => {
+                !*jsonb && node.ty == ColumnType::Json && inner.ty != ColumnType::Json
+            },
+            K::Literal(ast::Value::JsonText(_)) => true,
+            K::Binary { left, op, .. } => {
+                matches!(
+                    op,
+                    ast::BinaryOp::JsonGet
+                        | ast::BinaryOp::JsonGetText
+                        | ast::BinaryOp::JsonGetPath
+                        | ast::BinaryOp::JsonGetPathText
+                ) && is_text(left.ty)
+            },
+            _ => false,
+        };
+        if changed {
+            return true;
+        }
+        let (operands, plans) = node.operands();
+        // A subquery cannot appear in an index key or predicate; one that did is judged the worst.
+        if !plans.is_empty() {
+            return true;
+        }
+        stack.extend(operands);
+    }
+    false
+}
+
+/// Whether index `def` of `table` may hold entries an earlier release wrote in another form than
+/// this build computes: it reads a `CHAR(n)` column ([`reads_char`]) or `json` text
+/// ([`reads_json_text`]). Such an index built by an earlier release is legacy until `REINDEX`.
+pub(super) fn may_hold_old_keys(def: &nusadb_core::IndexDef, table: &TableSchema) -> bool {
+    reads_char(def, table) || reads_json_text(def, table)
+}
+
+/// Whether a predicate (typed against `table`) reads a `CHAR(n)` column or `json` text.
+pub(super) fn typed_may_hold_old_keys(
+    predicate: &crate::planner::TypedExpr,
+    table: &TableSchema,
+) -> bool {
+    typed_reads_char(predicate, table) || typed_reads_json_text(predicate)
+}
+
 /// Record the legacy set of `engine` if it is not recorded yet (see the module docs): one pass
 /// over the catalogs, no row is read. Returns how many legacy indexes there are now.
 ///
@@ -168,11 +279,11 @@ fn index_ids(engine: &dyn StorageEngine, txn: TxnId) -> Result<HashSet<IndexId>,
     Ok(out)
 }
 
-/// Take the snapshot if no session of this build has opened `engine` yet. Cheap once it exists (a
-/// catalog lookup). A failure (a read-only standby, say) leaves every index reading a `CHAR(n)`
+/// Take the snapshots if no session of this build has opened `engine` yet. Cheap once they exist (a
+/// read of the small legacy catalog). A failure (a read-only standby, say) leaves every index reading a `CHAR(n)`
 /// column on the legacy path, which is slower but correct.
 pub(super) fn ensure_snapshot(engine: &dyn StorageEngine) {
-    if matches!(engine.lookup_table(CANON_CATALOG), Ok(Some(_))) {
+    if snapshots_taken(engine).unwrap_or(false) {
         return;
     }
     if let Err(e) = note_legacy_char_indexes(engine) {
@@ -180,46 +291,67 @@ pub(super) fn ensure_snapshot(engine: &dyn StorageEngine) {
     }
 }
 
+/// Whether both snapshots of `engine` exist (a read of the small legacy catalog).
+fn snapshots_taken(engine: &dyn StorageEngine) -> Result<bool, Error> {
+    if engine.lookup_table(CANON_CATALOG)?.is_none() {
+        return Ok(false);
+    }
+    let txn = engine.begin(IsolationLevel::default())?;
+    let rows = catalog_rows(engine, txn);
+    // A read: ending it either way leaves nothing behind.
+    let _ = super::deferred::commit(engine, txn);
+    Ok(rows?.is_some_and(|(_, rows)| {
+        let has = |marker: (&str, &str)| {
+            rows.iter()
+                .any(|(_, k, v)| (k.as_str(), v.as_str()) == marker)
+        };
+        has(MARKER) && has(JSON_MARKER)
+    }))
+}
+
 /// The body of [`note_legacy_char_indexes`], inside `txn`.
 fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
-    if let Some((_, rows)) = catalog_rows(engine, txn)?
-        && rows
-            .iter()
-            .any(|(_, k, v)| (k.as_str(), v.as_str()) == MARKER)
-    {
-        // Only the ones still there (an index dropped since leaves its row behind).
-        let live = index_ids(engine, txn)?;
-        return Ok(rows
-            .iter()
-            .filter(|(_, k, v)| {
-                k == LEGACY && v.parse::<u64>().is_ok_and(|id| live.contains(&IndexId(id)))
-            })
-            .count());
-    }
+    let rows = catalog_rows(engine, txn)?
+        .map(|(_, rows)| rows)
+        .unwrap_or_default();
+    let has = |marker: (&str, &str)| {
+        rows.iter()
+            .any(|(_, k, v)| (k.as_str(), v.as_str()) == marker)
+    };
+    let (char_taken, json_taken) = (has(MARKER), has(JSON_MARKER));
+    let recorded: HashSet<IndexId> = rows
+        .iter()
+        .filter(|(_, k, _)| k == LEGACY)
+        .filter_map(|(_, _, v)| v.parse::<u64>().ok().map(IndexId))
+        .collect();
+    // Each snapshot not taken yet records the indexes of its kind that exist now: all of them were
+    // built by an earlier release, or by this one before the snapshot, which only costs them the
+    // slower path until REINDEX.
     let mut legacy = Vec::new();
-    for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
-        let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
-            continue;
-        };
-        if !table
-            .columns
-            .iter()
-            .any(|c| matches!(c.ty, ColumnType::Char(_)))
-        {
-            continue;
-        }
-        for def in engine.list_indexes_as_of(txn, table.id)? {
-            if reads_char(&def, &table)
-                && let Some(id) = engine.lookup_table_index(def.table, &def.name)?
-            {
-                legacy.push(id);
+    if !(char_taken && json_taken) {
+        for (schema, name) in engine.list_tables_qualified_as_of(txn)? {
+            let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? else {
+                continue;
+            };
+            let has_char = table
+                .columns
+                .iter()
+                .any(|c| matches!(c.ty, ColumnType::Char(_)));
+            for def in engine.list_indexes_as_of(txn, table.id)? {
+                let old = (!char_taken && has_char && reads_char(&def, &table))
+                    || (!json_taken && reads_json_text(&def, &table));
+                if old
+                    && let Some(id) = engine.lookup_table_index(def.table, &def.name)?
+                    && !recorded.contains(&id)
+                    && !legacy.contains(&id)
+                {
+                    legacy.push(id);
+                }
             }
         }
-    }
-    let cat = if let Some(found) = engine.lookup_table_as_of(txn, CANON_CATALOG)? {
-        found.id
-    } else {
-        {
+        let cat = if let Some(found) = engine.lookup_table_as_of(txn, CANON_CATALOG)? {
+            found.id
+        } else {
             let columns = ["kind", "value"]
                 .into_iter()
                 .map(|name| ColumnDef {
@@ -237,13 +369,24 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
                     columns,
                 },
             )?
+        };
+        for id in &legacy {
+            insert_row(engine, txn, cat, LEGACY, &id.0.to_string())?;
         }
-    };
-    for id in &legacy {
-        insert_row(engine, txn, cat, LEGACY, &id.0.to_string())?;
+        if !char_taken {
+            insert_row(engine, txn, cat, MARKER.0, MARKER.1)?;
+        }
+        if !json_taken {
+            insert_row(engine, txn, cat, JSON_MARKER.0, JSON_MARKER.1)?;
+        }
     }
-    insert_row(engine, txn, cat, MARKER.0, MARKER.1)?;
-    Ok(legacy.len())
+    // Only the ones still there (an index dropped since leaves its row behind).
+    let live = index_ids(engine, txn)?;
+    Ok(recorded
+        .iter()
+        .chain(&legacy)
+        .filter(|id| live.contains(id))
+        .count())
 }
 
 // === What a probe needs to know ==========================================================
@@ -253,14 +396,23 @@ fn snapshot_in(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
 pub(super) struct CanonState {
     /// Whether the snapshot exists; without it every index reading a `CHAR(n)` column is legacy.
     taken: bool,
+    /// Whether the `json` text snapshot exists; without it every index reading `json` text is
+    /// legacy (and, to keep one rule, every index reading a `CHAR(n)` column too).
+    json_taken: bool,
     legacy: HashSet<IndexId>,
 }
 
 impl CanonState {
-    /// Whether `index` may hold entries written with trailing blanks (it predates this release
-    /// and has not been rebuilt). Only meaningful for an index that reads a `CHAR(n)` column.
+    /// Whether `index` may hold entries an earlier release wrote in another form (it predates this
+    /// release and has not been rebuilt). Only meaningful for an index that reads a `CHAR(n)`
+    /// column or `json` text ([`may_hold_old_keys`]).
     pub(super) fn is_legacy(&self, index: IndexId) -> bool {
-        !self.taken || self.legacy.contains(&index)
+        !self.taken || !self.json_taken || self.legacy.contains(&index)
+    }
+
+    /// Whether both snapshots exist.
+    pub(super) const fn taken(&self) -> bool {
+        self.taken && self.json_taken
     }
 }
 
@@ -305,6 +457,8 @@ pub(super) fn state(
         for (_, kind, value) in rows {
             if (kind.as_str(), value.as_str()) == MARKER {
                 out.taken = true;
+            } else if (kind.as_str(), value.as_str()) == JSON_MARKER {
+                out.json_taken = true;
             } else if kind == LEGACY
                 && let Ok(id) = value.parse::<u64>()
             {
@@ -329,7 +483,7 @@ pub(super) fn needs_legacy_probe(
     def: &nusadb_core::IndexDef,
     table: &TableSchema,
 ) -> Result<bool, Error> {
-    if !reads_char(def, table) {
+    if !may_hold_old_keys(def, table) {
         return Ok(false);
     }
     Ok(super::global_unique::canon_state(engine, txn)?.is_legacy(id))
@@ -382,7 +536,7 @@ pub(super) fn run_reindex(
         },
     }
     // A database no session of this build has opened yet: record what predates it first.
-    if !super::global_unique::canon_state(engine, txn)?.taken {
+    if !super::global_unique::canon_state(engine, txn)?.taken() {
         snapshot_in(engine, txn)?;
         forget_state(engine);
         super::global_unique::invalidate_canon();
@@ -407,7 +561,7 @@ pub(super) fn run_reindex(
             let Some(id) = engine.lookup_table_index(def.table, &def.name)? else {
                 continue;
             };
-            if !reads_char(&def, &table) || !state.is_legacy(id) {
+            if !may_hold_old_keys(&def, &table) || !state.is_legacy(id) {
                 in_place.push(id);
                 continue;
             }

@@ -74,10 +74,11 @@ pub(super) struct Guard {
     pub(super) types: Vec<ColumnType>,
     /// Whether two `NULL` keys collide.
     pub(super) nulls_not_distinct: bool,
-    /// Whether the index reads a `CHAR(n)` column, so that an index an earlier release built may
-    /// hold an entry with trailing blanks (`executor::char_canon`).
+    /// Whether the index reads a `CHAR(n)` column or `json` text, so that an index an earlier
+    /// release built may hold an entry in another form than this build computes
+    /// (`executor::char_canon`).
     pub(super) reads_char: bool,
-    /// Whether its predicate reads a `CHAR(n)` column.
+    /// Whether its predicate reads a `CHAR(n)` column or `json` text.
     pub(super) predicate_reads_char: bool,
 }
 
@@ -94,11 +95,11 @@ pub(super) fn guard_for(
         table: table.id,
         types: column_types(table),
         nulls_not_distinct: split_predicate(def).1,
-        reads_char: super::char_canon::reads_char(def, table),
+        reads_char: super::char_canon::may_hold_old_keys(def, table),
         predicate_reads_char: split_predicate(def).0.is_some_and(|sql| {
             crate::analyzer::analyze_check_predicate(sql, table, &dml::EmptyCatalog)
                 .map_or(true, |typed| {
-                    super::char_canon::typed_reads_char(&typed, table)
+                    super::char_canon::typed_may_hold_old_keys(&typed, table)
                 })
         }),
     })
@@ -492,7 +493,7 @@ fn held_by_a_row_legacy(
     let predicate_reads_char = index
         .predicate
         .as_ref()
-        .is_some_and(|p| super::char_canon::typed_reads_char(p, table));
+        .is_some_and(|p| super::char_canon::typed_may_hold_old_keys(p, table));
     if !predicate_reads_char {
         // The key's spellings, each row read checked against the key and the predicate.
         let key_types = dml::ordinal_types(table, &index.ordinals);

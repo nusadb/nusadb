@@ -1721,17 +1721,29 @@ earlier one. A server that stops during that first open, before the format is ra
 nothing an earlier release would misread, and the next open raises it. Nothing is rewritten:
 values written before the upgrade keep reading back as they did.
 
-`json_build_object`, `json_build_array`, `json_object`, `row_to_json`, `to_json`, `array_to_json`,
-`json_agg`, `json_object_agg` and `json_strip_nulls` now write another layout (see the SQL
-reference). An index whose key is such a call turned into text, for example
-`((json_build_object('id', id)::text))`, holds keys in the old layout for rows written before the
-upgrade, so a lookup by the new text misses those rows (it never returns a wrong one) until the
-index is rebuilt with `REINDEX INDEX`; an index on a `json` or `jsonb` expression is not affected.
-A materialized view holding such text keeps the old layout until `REFRESH MATERIALIZED VIEW`, and
-an incremental one should be refreshed once after the upgrade so that rows it maintains match.
+`json_build_object`, `json_build_array`, `json_object`, `row_to_json`, `to_json`, `json_agg`,
+`json_object_agg` and `json_strip_nulls` now write another layout (see the SQL reference), and text
+cast to `json` keeps its spelling. An index an earlier release built whose key
+or predicate reads such text, for example `((json_build_object('id', id)::text))` or
+`((s::json ->> 'e'))` over a text column `s`, holds the text that release computed for its rows.
+The first open records such indexes, as it records old indexes over `CHAR` columns, and the server
+log says how many there are: queries do not use them, and a unique one is checked against the
+table's rows, so results and uniqueness stay right, only slower. `REINDEX INDEX`, `REINDEX TABLE`
+or `REINDEX DATABASE` rebuilds them, after which they are used again. Indexes on `json` and `jsonb`
+columns, on `j::text` or on `j ->> 'k'` of a `json` column are not affected. A table partitioned
+on an expression that reads such text keeps the rows an earlier release routed where they are, and
+every query on the parent finds them (a partition key that is an expression is never pruned), but a
+new row is routed by the text its key gives now: a `LIST` or `RANGE` bound written in the old layout
+no longer names it, so it goes to the default partition, and a `HASH` partition may place it apart
+from older rows of the same key. Recreate such a table with bounds in the new layout and copy its
+rows into it. A materialized view holding such text keeps the old layout until `REFRESH
+MATERIALIZED VIEW`, and an incremental one should be refreshed once after the upgrade so that rows
+it maintains match.
+
 `json_array_elements` and `json_array_elements_text` of a value that is not an array now raise
 `22023` instead of returning no rows, and text that is not JSON is refused with "invalid input
-syntax for type json" (still `22P02`).
+syntax for type json" (still `22P02`). A `json` field of a composite value is still written as the
+`jsonb` value it spells, as earlier releases wrote it.
 
 Reading a `json` value as `jsonb` now parses its text each time, where it used to read stored
 canonical text. Comparing `json` values (`=`, `DISTINCT`, `GROUP BY`, `ORDER BY`), `CAST(j AS

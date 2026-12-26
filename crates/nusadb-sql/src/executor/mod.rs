@@ -5318,6 +5318,13 @@ pub fn catalog_list_indexes_in(
     scannable_indexes_of(engine, txn, &table)
 }
 
+/// Whether the key expressions or the predicate of `def` name `json` anywhere: a cheap filter before
+/// [`char_canon::needs_legacy_probe`] analyzes them.
+fn mentions_json(def: &nusadb_core::IndexDef) -> bool {
+    let mentions = |sql: &str| sql.to_ascii_lowercase().contains("json");
+    def.key_exprs.iter().any(|sql| mentions(sql)) || def.predicate.as_deref().is_some_and(mentions)
+}
+
 /// The indexes of `schema` the planner may scan through. An index another transaction created
 /// and has not committed is left out: its entries are visible only to that transaction.
 pub(super) fn scannable_indexes_of(
@@ -5348,9 +5355,11 @@ pub(super) fn scannable_indexes_of(
         // key (`scan::legacy_index_entries`); an expression over such a column cannot be spelled,
         // and a predicate over one may have admitted rows by that older value, so such an index is
         // not offered until REINDEX. Only a table with a CHAR(n) column can hold one, which keeps
-        // the check (it re-reads the key and predicate) off every other table.
+        // the check (it re-reads the key and predicate) off every other table. The same holds for
+        // an index whose key or predicate reads `json` text an earlier release computed in another
+        // form (a json builder's layout, text cast to json); only one whose text names json can.
         if (!def.key_exprs.is_empty() || predicate_len.is_some())
-            && has_char
+            && (has_char || mentions_json(&def))
             && char_canon::needs_legacy_probe(engine, txn, id, &def, schema)?
         {
             continue;

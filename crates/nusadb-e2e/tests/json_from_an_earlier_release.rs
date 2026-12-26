@@ -26,9 +26,10 @@
 //! - `pe (k INT)` partitioned `BY LIST ((CAST(json_build_object('k', k) AS TEXT)))` into `pe1`
 //!   (`'{"k": 1}'`) and the default `pe_d`, holding `1` in `pe1` and `2` in `pe_d`.
 //!
-//! A `json` value now keeps its text, but a row that release routed is still found by a lookup
-//! that prunes to one partition, a row it wrote into the view is still the one maintenance
-//! removes when its base row changes, and a composite value it wrote keeps its unique key.
+//! A `json` value now keeps its text, and the json builders write another layout, but a row that
+//! release routed is still found by a lookup that prunes to one partition, a row it wrote into
+//! the view is still the one maintenance removes when its base row changes, and an index it keyed
+//! by such text answers as a scan would and keeps its keys unique until `REINDEX` rebuilds it.
 
 #![allow(
     clippy::unwrap_used,
@@ -172,6 +173,126 @@ async fn an_incremental_view_an_earlier_release_filled_drops_the_rows_its_base_r
 }
 
 #[tokio::test]
+async fn an_index_an_earlier_release_keyed_by_json_text_answers_as_a_scan_until_reindex() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    // Each lookup finds what a scan finds, though the index holds the old text for these rows: an
+    // index whose key or predicate reads such text is not used until it is rebuilt.
+    for (sql, index, rows) in [
+        (
+            r#"SELECT id FROM jm WHERE CAST(json_build_object('id', id) AS TEXT) = '{"id" : 1}'"#,
+            "jm_obj",
+            vec!["1"],
+        ),
+        (
+            r#"SELECT id FROM u WHERE CAST(json_build_object('k', k) AS TEXT) = '{"k" : 1}'"#,
+            "u_obj",
+            vec!["1"],
+        ),
+        (
+            "SELECT id FROM u WHERE CAST(s AS JSON) ->> 'e' = '1e2'",
+            "u_cast",
+            vec!["1"],
+        ),
+        (
+            r#"SELECT id FROM u WHERE s = '{"e": 1e2}' AND CAST(json_build_object('k', k) AS TEXT) <> '{"k": 1}'"#,
+            "u_part",
+            vec!["1"],
+        ),
+    ] {
+        let plan = lines(&mut root, &format!("EXPLAIN {sql}")).await.join("\n");
+        assert!(!plan.contains(index), "{sql}\n{plan}");
+        assert_eq!(lines(&mut root, sql).await, rows, "{sql}");
+    }
+    // The unique indexes hold their keys as the rows give them now.
+    refused(&mut root, r#"INSERT INTO u VALUES (3, 1, '"x"')"#, "23505").await;
+    refused(
+        &mut root,
+        r#"INSERT INTO u VALUES (3, 3, '{"e": 1e2}')"#,
+        "23505",
+    )
+    .await;
+    ok(&mut root, r#"INSERT INTO u VALUES (3, 3, '{"e": 3}')"#).await;
+    refused(&mut root, "UPDATE u SET k = 2 WHERE id = 3", "23505").await;
+    // REINDEX rebuilds each index from its rows; then it is used again and still unique.
+    for index in ["jm_obj", "u_obj", "u_cast", "u_part"] {
+        ok(&mut root, &format!("REINDEX INDEX {index}")).await;
+    }
+    for (sql, index, rows) in [
+        (
+            r#"SELECT id FROM jm WHERE CAST(json_build_object('id', id) AS TEXT) = '{"id" : 1}'"#,
+            "jm_obj",
+            vec!["1"],
+        ),
+        (
+            r#"SELECT id FROM u WHERE CAST(json_build_object('k', k) AS TEXT) = '{"k" : 1}'"#,
+            "u_obj",
+            vec!["1"],
+        ),
+        (
+            "SELECT id FROM u WHERE CAST(s AS JSON) ->> 'e' = '1e2'",
+            "u_cast",
+            vec!["1"],
+        ),
+    ] {
+        let plan = lines(&mut root, &format!("EXPLAIN {sql}")).await.join("\n");
+        assert!(plan.contains(index), "{sql}\n{plan}");
+        assert_eq!(lines(&mut root, sql).await, rows, "{sql}");
+    }
+    refused(&mut root, r#"INSERT INTO u VALUES (4, 1, '"y"')"#, "23505").await;
+    refused(
+        &mut root,
+        r#"INSERT INTO u VALUES (4, 4, '{"e": 1e2}')"#,
+        "23505",
+    )
+    .await;
+    ok(&mut root, "REINDEX TABLE u").await;
+    // An index this release builds over such text is used at once.
+    ok(
+        &mut root,
+        "CREATE INDEX jm_new ON jm ((CAST(json_build_object('n', id) AS TEXT)))",
+    )
+    .await;
+    let plan = lines(
+        &mut root,
+        r#"EXPLAIN SELECT id FROM jm WHERE CAST(json_build_object('n', id) AS TEXT) = '{"n" : 3}'"#,
+    )
+    .await
+    .join("\n");
+    assert!(plan.contains("jm_new"), "{plan}");
+}
+
+#[tokio::test]
+async fn an_index_over_json_text_in_a_new_database_is_used_and_unique() {
+    let mut db = wire_session::Db::new().await;
+    let root = &mut db.root;
+    for sql in [
+        "CREATE TABLE n (id INT, k INT, s TEXT)",
+        r#"INSERT INTO n VALUES (1, 1, '{"e": 1e2}')"#,
+        "CREATE UNIQUE INDEX n_obj ON n ((CAST(json_build_object('k', k) AS TEXT)))",
+        "CREATE INDEX n_cast ON n ((CAST(s AS JSON) ->> 'e'))",
+    ] {
+        ok(root, sql).await;
+    }
+    for (sql, index) in [
+        (
+            r#"SELECT id FROM n WHERE CAST(json_build_object('k', k) AS TEXT) = '{"k" : 1}'"#,
+            "n_obj",
+        ),
+        (
+            "SELECT id FROM n WHERE CAST(s AS JSON) ->> 'e' = '1e2'",
+            "n_cast",
+        ),
+    ] {
+        let plan = lines(root, &format!("EXPLAIN {sql}")).await.join("\n");
+        assert!(plan.contains(index), "{sql}\n{plan}");
+        assert_eq!(lines(root, sql).await, ["1"], "{sql}");
+    }
+    refused(root, r#"INSERT INTO n VALUES (2, 1, '"x"')"#, "23505").await;
+}
+
+#[tokio::test]
 async fn a_composite_value_an_earlier_release_wrote_keeps_its_unique_key() {
     let dir = tempfile::tempdir().unwrap();
     let engine = legacy_engine(dir.path());
@@ -199,5 +320,36 @@ async fn a_composite_value_an_earlier_release_wrote_keeps_its_unique_key() {
     assert_eq!(
         lines(&mut root, "SELECT count(DISTINCT (c).j) FROM ct").await,
         ["1"]
+    );
+}
+
+#[tokio::test]
+async fn a_list_partition_an_earlier_release_routed_by_json_text_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = legacy_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    // Every query on the parent reads every partition such a key could route to, so the old rows
+    // are found; a new row is routed by the text its key gives now, which the bound written in the
+    // old layout no longer names, so it goes to the default partition.
+    assert_eq!(
+        lines(&mut root, "SELECT k FROM pe WHERE k = 1").await,
+        ["1"]
+    );
+    ok(&mut root, "INSERT INTO pe VALUES (1)").await;
+    assert_eq!(
+        lines(
+            &mut root,
+            "SELECT 'pe1', k FROM pe1 UNION ALL SELECT 'pe_d', k FROM pe_d ORDER BY 1, 2"
+        )
+        .await,
+        ["pe1|1", "pe_d|1", "pe_d|2"]
+    );
+    assert_eq!(
+        lines(
+            &mut root,
+            r#"SELECT count(*) FROM pe WHERE CAST(json_build_object('k', k) AS TEXT) = '{"k" : 1}'"#
+        )
+        .await,
+        ["2"]
     );
 }
