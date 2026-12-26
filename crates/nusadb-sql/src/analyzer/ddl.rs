@@ -683,7 +683,10 @@ fn resolve_column_defaults(
             }
             let ty = checked_column_type(column, catalog)?;
             let calls = super::UserCalls::open();
-            let typed = analyze_expr(&generated.expr, &non_generated_scope, catalog, Some(ty))?;
+            // A bare type name is the default schema's, as where the expression is evaluated.
+            let typed = super::types_in_default_schema(|| {
+                analyze_expr(&generated.expr, &non_generated_scope, catalog, Some(ty))
+            })?;
             if crate::executor::ops::contains_subquery(&typed) {
                 return Err(Error::Unsupported(
                     "a GENERATED column expression may not contain a subquery".to_owned(),
@@ -773,7 +776,8 @@ fn check_column_default(
     catalog: &dyn Catalog,
 ) -> Result<(), Error> {
     let ty = checked_column_type(column, catalog)?;
-    let typed = analyze_expr(expr, &[], catalog, Some(ty))?;
+    // A bare type name is the default schema's, as where the default is evaluated.
+    let typed = super::types_in_default_schema(|| analyze_expr(expr, &[], catalog, Some(ty)))?;
     // A quoted integer read as a `SMALLINT` or `INTEGER` is held to the column's width here, as the
     // value is when a row takes it.
     if let TypedExprKind::Literal(ast::Value::Text(text)) = &typed.kind
@@ -1311,7 +1315,9 @@ pub(super) fn analyze_alter_table(
                 // then persist it. The column ordinal is unused — defaults are keyed by name.
                 ast::ColumnChange::SetDefault { expr, sql } => {
                     let col = find_column(&table.columns, &column, &display)?.1;
-                    let typed = analyze_expr(&expr, &[], catalog, Some(col.ty.physical()))?;
+                    let typed = super::types_in_default_schema(|| {
+                        analyze_expr(&expr, &[], catalog, Some(col.ty.physical()))
+                    })?;
                     // A string literal reads as the column's type, as in CREATE TABLE.
                     let typed = super::expr::coerce_default_literal(typed, col.ty);
                     if crate::executor::ops::contains_subquery(&typed) {

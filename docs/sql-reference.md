@@ -570,6 +570,22 @@ one name, so `'ok'::mood` can read as another type under another `search_path`, 
 the type it was created with. A type or domain name may not hold a dot (`42602`), since it would
 read as a schema's.
 
+The current schema is the first schema of the `search_path` that exists, so under the default
+path a role with a schema of its own name makes an unqualified type or domain there, not in
+`public`, as it does a table; earlier releases always made it in `public`. Write `public.mood` to
+keep that placement.
+
+A view, a row-level security policy and a materialized view name the types they named when they
+were made: an unqualified type name in their text is bound then, as their table names are, and the
+`search_path` of the session reading the view, filtered by the policy, or refreshing or writing
+under the materialized view plays no part, so another role cannot put a type of its own in front of
+the one the definition read. A view or policy an earlier release made reads such a name as the
+default schema's type. A column default, a generated column and a trigger's `WHEN` read an
+unqualified type name as the default schema's type, where they are declared and where they are
+used; name a type of another schema as `schema.name` there (a bare name the declaring session would
+find elsewhere is refused with `42704`). The body of a function resolves its names through the
+`search_path` of the session calling it, types among them.
+
 ```sql
 CREATE SCHEMA app;
 CREATE TYPE app.mood AS ENUM ('calm', 'busy');

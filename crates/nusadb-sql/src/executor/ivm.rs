@@ -367,7 +367,8 @@ pub(super) fn upkeep(
         "",
         "",
         &view.name,
-    )?;
+    )?
+    .with_types_of(&super::matview_types(engine, txn, &view.name)?);
     // The body of a function the definition calls resolves its names through the search path the
     // view was created under, as its owner's `REFRESH` under that path does, never through the
     // path of the session writing the base table.

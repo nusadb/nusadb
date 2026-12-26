@@ -598,7 +598,8 @@ pub(super) fn when_calls(
                 )
                 .binding(names.clone()),
             };
-            crate::analyze(stmt, &catalog).map(drop)
+            // A type it names by name alone is the default schema's, as when the trigger fires.
+            crate::analyzer::types_in_default_schema(|| crate::analyze(stmt, &catalog)).map(drop)
         })
     })
 }

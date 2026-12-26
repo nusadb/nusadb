@@ -7570,6 +7570,23 @@ impl crate::Catalog for ExecCatalog<'_> {
         )
     }
 
+    // A definition read under its record names the type its record binds, and a type name the
+    // record does not hold is the default schema's, as for a view. A definition read with no record
+    // resolves through its own stored path (never the session's); a routine body's names are its
+    // own.
+    fn bound_type(&self, name: &str) -> Option<String> {
+        if self.follows_session() {
+            return None;
+        }
+        let names = self.names.as_ref()?;
+        Some(
+            names
+                .type_schema(name)
+                .unwrap_or(nusadb_core::PUBLIC_SCHEMA)
+                .to_owned(),
+        )
+    }
+
     fn search_path(&self) -> Vec<String> {
         if self.follows_session() {
             if let Some(path) = &self.body_path {
@@ -9015,6 +9032,7 @@ fn run_create_materialized_view(
     store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
     object_schema::record(engine, txn, object_schema::MATVIEW, &p.name, &p.schema)?;
     store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
+    store_matview_types(engine, txn, &p.name, &p.functions)?;
     matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
     // The functions the body calls are the ones its creation resolved, whatever the search path
     // of a later refresh.
@@ -9125,7 +9143,7 @@ pub(super) fn rename_materialized_view(
 ) -> Result<(), Error> {
     object_schema::forget(engine, txn, object_schema::MATVIEW, old)?;
     object_schema::record(engine, txn, object_schema::MATVIEW, new, schema)?;
-    for catalog in [MATVIEW_CATALOG, MATVIEW_PATH_CATALOG] {
+    for catalog in [MATVIEW_CATALOG, MATVIEW_PATH_CATALOG, MATVIEW_TYPES_CATALOG] {
         if let Some(def) = load_view_def(engine, txn, catalog, old)? {
             delete_view_def(engine, txn, catalog, old)?;
             store_view_def(engine, txn, catalog, new, &def)?;
@@ -9175,6 +9193,45 @@ fn store_matview_search_path(
         .collect::<Vec<_>>()
         .join(",");
     store_view_def(engine, txn, MATVIEW_PATH_CATALOG, name, &joined)
+}
+
+/// Engine-scoped catalog of the user-defined types outside the default schema each materialized
+/// view's body names by an unqualified name: per view name, the type bindings as
+/// [`NameBindings::encode`](crate::analyzer::NameBindings::encode) writes them. A view with no row
+/// names only default-schema types that way.
+const MATVIEW_TYPES_CATALOG: &str = "nusadb_matview_type_bindings";
+
+/// Record the type bindings of `bindings` for materialized view `name`, or forget them when there
+/// are none.
+fn store_matview_types(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    bindings: &crate::analyzer::NameBindings,
+) -> Result<(), Error> {
+    if bindings.binds_types() {
+        store_view_def(
+            engine,
+            txn,
+            MATVIEW_TYPES_CATALOG,
+            name,
+            &bindings.types_only().encode(),
+        )
+    } else {
+        delete_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name).map(drop)
+    }
+}
+
+/// The type bindings materialized view `name` was created with (none for a view whose body names
+/// only default-schema types, or one an earlier release made).
+pub(super) fn matview_types(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<crate::analyzer::NameBindings, Error> {
+    Ok(load_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name)?
+        .and_then(|encoded| crate::analyzer::NameBindings::decode(&encoded))
+        .unwrap_or_default())
 }
 
 /// The `search_path` materialized view `name` was created under.
@@ -9601,7 +9658,8 @@ fn run_refresh_materialized_view(
         "",
         "",
         name,
-    )?;
+    )?
+    .with_types_of(&matview_types(engine, txn, name)?);
     let count = session_ctx::acting_as(&owner, || {
         let catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path)
             .reading(bound)
@@ -9959,6 +10017,7 @@ fn forget_materialized_view(
 ) -> Result<(), Error> {
     delete_view_def(engine, txn, MATVIEW_CATALOG, name)?;
     delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
+    delete_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
     let (schema, bare) = matview_parts(engine, txn, name)?;
     object_schema::forget(engine, txn, object_schema::MATVIEW, name)?;
     ivm::unregister_ivm_view(engine, txn, name)?;

@@ -295,6 +295,14 @@ pub trait Catalog {
         None
     }
 
+    /// [`bound_relation`](Self::bound_relation) for a user-defined type a stored definition names
+    /// by an unqualified name: the schema whose type it means, never found through the search path
+    /// of the session reading it. Default `None`: the name resolves through the search path.
+    fn bound_type(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+
     /// The procedure `name` resolves to: the one of `schema` when given, else the one of the first
     /// schema of the search path holding a procedure of the name. Default `None`; the production
     /// adapter reads the procedure catalog.
@@ -3036,9 +3044,13 @@ pub(super) fn enforce_system_constraint_index(
 }
 
 /// The type key a type reference names, or `None` when it names no type. A reference is what the
-/// parser keeps for a type name: `schema.name` names the type of that schema alone, and a bare name
-/// is looked up through the session's search path, the first schema holding a type of the name
-/// being the one meant (types live in no temporary schema).
+/// parser keeps for a type name: `schema.name` names the type of that schema alone. A bare name in
+/// a stored definition read under its record means the type of the schema it was bound to (the
+/// default schema's when the record holds none of it); in a column default, a generated column or
+/// a trigger's `WHEN` being declared ([`types_in_default_schema`]) it means the default schema's;
+/// otherwise it is looked up through the session's search path, the first schema holding a type of
+/// the name being the one meant (types live in no temporary schema), and what it resolved to is
+/// recorded for a definition being made.
 ///
 /// # Errors
 /// Propagates catalog errors.
@@ -3050,13 +3062,46 @@ pub(crate) fn resolve_type_ref(
         let key = qualified_display(schema, name);
         return Ok((catalog.type_schema(&key)?.as_deref() == Some(schema)).then_some(key));
     }
+    let in_schema = |schema: &str| -> Result<Option<String>, Error> {
+        let key = qualified_display(schema, reference);
+        Ok((catalog.type_schema(&key)?.as_deref() == Some(schema)).then_some(key))
+    };
+    if let Some(schema) = catalog.bound_type(reference) {
+        note_binding(|names| names.bind_type(reference, &schema));
+        return in_schema(&schema);
+    }
+    if !in_routine_body() && TYPES_IN_DEFAULT_SCHEMA.with(std::cell::Cell::get) {
+        return in_schema(nusadb_core::PUBLIC_SCHEMA);
+    }
     for schema in catalog.search_path() {
-        let key = qualified_display(&schema, reference);
-        if catalog.type_schema(&key)?.as_deref() == Some(schema.as_str()) {
+        if let Some(key) = in_schema(&schema)? {
+            note_binding(|names| names.bind_type(reference, &schema));
             return Ok(Some(key));
         }
     }
     Ok(None)
+}
+
+thread_local! {
+    /// Whether a bare type name means the default schema's type ([`types_in_default_schema`]).
+    static TYPES_IN_DEFAULT_SCHEMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every bare type name meaning the default schema's type: for an expression stored
+/// as text and analyzed where it is used with no search path of its own (a column default, a
+/// generated column, a trigger's `WHEN`), which reads a bare type name as the default schema's, so
+/// the statement declaring it reads it the same way. The body of a function it calls is not
+/// affected.
+pub(crate) fn types_in_default_schema<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the flag back as it was, also when `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TYPES_IN_DEFAULT_SCHEMA.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(TYPES_IN_DEFAULT_SCHEMA.with(|cell| cell.replace(true)));
+    f()
 }
 
 /// The type reference that names the type filed under the key `key`, for a cast built from a

@@ -536,10 +536,11 @@ impl Text {
     }
 
     /// Read the functions a materialized view's body or a trigger's `WHEN` calls by name alone
-    /// under `names`, as they are read where they are used.
+    /// under `names`, as they are read where they are used. A materialized view keeps the types it
+    /// was made with.
     fn reread_under(&mut self, names: crate::analyzer::NameBindings) {
         match self {
-            Self::Matview { names: read, .. } => *read = names,
+            Self::Matview { names: read, .. } => *read = names.with_types_of(read),
             Self::Trigger { names: read, .. } => *read = Some(names),
             _ => {},
         }
@@ -1435,7 +1436,7 @@ fn matview_text(
             sql,
             path,
             bound,
-            names: crate::analyzer::NameBindings::default(),
+            names: super::matview_types(engine, txn, name)?,
         },
     )))
 }

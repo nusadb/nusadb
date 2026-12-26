@@ -4,16 +4,18 @@
 //! body is analyzed again at every refresh, a row-level security policy's predicate at every
 //! statement it filters. When such a definition is made, the schema each unqualified relation name
 //! of it resolved to (a table, a view, a materialized view), the schema each sequence a
-//! `nextval` / `currval` / `setval` literal names resolved to, and the schema of each function it
-//! calls by an unqualified name are recorded with it
+//! `nextval` / `currval` / `setval` literal names resolved to, the schema of each function it
+//! calls by an unqualified name, and the schema of each user-defined type it names by an
+//! unqualified name outside the default schema are recorded with it
 //! ([`NameBindings`]), and it is analyzed under [`Bound`] wherever it is used: an unqualified name
 //! means that schema's object of that name and nothing else. The search path and the temporary
 //! objects of the session using it play no part, so another role cannot put a relation of its own
 //! in front of the one the definition read; and a name whose object was dropped since is not found
 //! (`42P01`), never answered by another schema's object of that name. Everything else, privileges
 //! and row-level security among it, is the wrapped catalog's answer. A definition an earlier release
-//! made has no record: its relation names are read as they always were, and its function names
-//! mean the default schema's functions, the only ones it could call.
+//! made has no record: its relation names are read as they always were, and its function and type
+//! names mean the default schema's functions and types, the only ones it could name. A type name
+//! the record does not hold is the default schema's type in any definition read under [`Bound`].
 //!
 //! The record is the definition's own: the body of a SQL function the definition calls resolves
 //! its names where it is called, through the session's search path, as in a statement that calls
@@ -25,13 +27,17 @@ use super::{Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint};
 use crate::ast::{ObjectKind, Privilege, TriggerEvent};
 use crate::error::Error;
 
-/// What the unqualified names of a stored definition were bound to when it was made: per name,
-/// the schema of the relation, and of the sequence, it resolved to.
+/// What the unqualified names of a stored definition were bound to when it was made.
+///
+/// Per name, the schema of the relation, sequence, function and user-defined type it resolved to.
+/// A type of the default schema is not recorded: a type name the record does not hold means that
+/// schema's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NameBindings {
     relations: Vec<(String, String)>,
     sequences: Vec<(String, String)>,
     functions: Vec<(String, String)>,
+    types: Vec<(String, String)>,
 }
 
 impl NameBindings {
@@ -53,6 +59,19 @@ impl NameBindings {
         Self::find(&self.functions, name)
     }
 
+    /// The schema the unqualified type `name` was bound to, if it was bound outside the default
+    /// schema.
+    #[must_use]
+    pub fn type_schema(&self, name: &str) -> Option<&str> {
+        Self::find(&self.types, name)
+    }
+
+    /// Whether the record binds any type name.
+    #[must_use]
+    pub const fn binds_types(&self) -> bool {
+        !self.types.is_empty()
+    }
+
     fn find<'a>(entries: &'a [(String, String)], name: &str) -> Option<&'a str> {
         entries
             .iter()
@@ -60,14 +79,33 @@ impl NameBindings {
             .map(|(_, schema)| schema.as_str())
     }
 
-    /// The function bindings alone: what a definition whose relations are recorded another way
-    /// keeps of its names.
+    /// The function and type bindings alone: what a definition whose relations are recorded
+    /// another way keeps of its names.
     #[must_use]
     pub fn functions_only(&self) -> Self {
         Self {
             functions: self.functions.clone(),
+            types: self.types.clone(),
             ..Self::default()
         }
+    }
+
+    /// The type bindings alone.
+    #[must_use]
+    pub fn types_only(&self) -> Self {
+        Self {
+            types: self.types.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// These bindings with the type bindings of `other` added where these hold none of the name.
+    #[must_use]
+    pub fn with_types_of(mut self, other: &Self) -> Self {
+        for (name, schema) in &other.types {
+            self.bind_type(name, schema);
+        }
+        self
     }
 
     /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
@@ -92,8 +130,17 @@ impl NameBindings {
         }
     }
 
-    /// The bindings as text: each `r` (relation), `s` (sequence) or `f` (function) entry followed
-    /// by its name and schema, each written as its byte length, a colon, and the bytes.
+    /// Bind the user-defined type `name` to `schema`, unless it is bound already. A type of the
+    /// default schema needs no entry.
+    pub(crate) fn bind_type(&mut self, name: &str, schema: &str) {
+        if schema != nusadb_core::PUBLIC_SCHEMA && self.type_schema(name).is_none() {
+            self.types.push((name.to_owned(), schema.to_owned()));
+        }
+    }
+
+    /// The bindings as text: each `r` (relation), `s` (sequence), `f` (function) or `t` (type)
+    /// entry followed by its name and schema, each written as its byte length, a colon, and the
+    /// bytes.
     #[must_use]
     pub fn encode(&self) -> String {
         let mut out = String::new();
@@ -101,6 +148,7 @@ impl NameBindings {
             ('r', &self.relations),
             ('s', &self.sequences),
             ('f', &self.functions),
+            ('t', &self.types),
         ] {
             for (name, schema) in entries {
                 out.push(kind);
@@ -133,6 +181,7 @@ impl NameBindings {
                 'r' => bindings.relations.push((name, schema)),
                 's' => bindings.sequences.push((name, schema)),
                 'f' => bindings.functions.push((name, schema)),
+                't' => bindings.types.push((name, schema)),
                 _ => return None,
             }
         }
@@ -188,6 +237,21 @@ impl<'a> Bound<'a> {
             .or_else(|| self.in_default_schema.then_some(nusadb_core::PUBLIC_SCHEMA))
     }
 
+    /// A type name the record does not hold means the default schema's type: a definition made
+    /// since types had schemas records every type outside it it names, and before that every type
+    /// was in the default schema. It never follows the reader's search path. The body of a function
+    /// the definition calls binds nothing.
+    fn type_<'n>(&'n self, name: &str) -> Option<&'n str> {
+        if super::in_routine_body() {
+            return None;
+        }
+        Some(
+            self.names
+                .type_schema(name)
+                .unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+        )
+    }
+
     /// A function name the record does not hold means the default schema's function: a
     /// definition made since functions had schemas records every function it calls, and before
     /// that every function was in the default schema. It never follows the reader's search path.
@@ -228,6 +292,9 @@ impl Catalog for Bound<'_> {
     }
     fn bound_function(&self, name: &str) -> Option<String> {
         self.function(name).map(str::to_owned)
+    }
+    fn bound_type(&self, name: &str) -> Option<String> {
+        self.type_(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function_in(schema, name)
@@ -451,12 +518,17 @@ mod tests {
         names.bind_relation("a:b\u{0}c", "s\u{1}2:x");
         names.bind_relation("prices", "shared");
         names.bind_sequence("sq", "app");
+        names.bind_type("mood", "app");
+        names.bind_type("mood", "other");
+        names.bind_type("pair", "public");
         let decoded = NameBindings::decode(&names.encode()).unwrap();
         assert_eq!(decoded, names);
         assert_eq!(decoded.relation_schema("prices"), Some("public"));
         assert_eq!(decoded.relation_schema("a:b\u{0}c"), Some("s\u{1}2:x"));
         assert_eq!(decoded.sequence_schema("sq"), Some("app"));
         assert_eq!(decoded.relation_schema("sq"), None);
+        assert_eq!(decoded.type_schema("mood"), Some("app"));
+        assert_eq!(decoded.type_schema("pair"), None);
         assert_eq!(NameBindings::decode(""), Some(NameBindings::default()));
         for bad in ["x1:a1:b", "r9:a1:b", "r1:a", "r1:ab:c"] {
             assert_eq!(NameBindings::decode(bad), None, "{bad}");

@@ -161,6 +161,9 @@ impl Catalog for ViaParent<'_> {
     fn bound_function(&self, name: &str) -> Option<String> {
         self.inner.bound_function(name)
     }
+    fn bound_type(&self, name: &str) -> Option<String> {
+        self.inner.bound_type(name)
+    }
     fn lookup_procedure(
         &self,
         schema: Option<&str>,
