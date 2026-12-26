@@ -774,6 +774,8 @@ pub(super) fn kept_names(
         .collect();
     let owners = crate::rbac::decided_owners(engine, txn, &objects)?;
     kept.owners = noted.into_iter().zip(owners).collect();
+    // What it reads is held until the transaction ends, so a drop of it beside this one fails.
+    super::drop_deps::hold_what_text_names(engine, txn, text, &kept)?;
     Ok(kept)
 }
 

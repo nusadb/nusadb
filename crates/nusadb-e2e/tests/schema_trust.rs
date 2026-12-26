@@ -1,6 +1,7 @@
 //! A routine or a trigger never reads or writes a schema that another role made under a name it
-//! names, whether it was made by this release or an earlier one, and a `DROP` never drops a
-//! definition it only finds by text.
+//! names, whether it was made by this release or an earlier one; a `DROP` never drops a definition
+//! it only finds by text; and a definition being made and a drop of what it reads never both
+//! commit.
 //!
 //! The fixture `dropped_schema_readers.wal` is the log of a data directory the release before this
 //! one wrote. Each schema named below was dropped with `CASCADE` at the end, which that release
@@ -37,7 +38,7 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use wire_session::{Db, ok, one, open, refusal, refused, session};
+use wire_session::{Db, ok, one, open, refusal, refused, run, session};
 
 /// The engine over a copy of the fixture's log in `dir`.
 fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
@@ -225,5 +226,83 @@ async fn a_schema_made_after_the_routine_by_another_role_answers_nothing() {
     assert_eq!(
         one(&mut db.root, "SELECT count(*) FROM rlog.audit").await,
         "1"
+    );
+}
+
+/// A policy or routine being made holds what it reads until its transaction ends: a drop of it in
+/// another transaction at the same time fails with `40001`, whichever of the two comes second, so
+/// no definition is left over an object dropped beside its making.
+#[tokio::test]
+async fn a_definition_and_a_drop_of_what_it_reads_never_both_commit() {
+    let db = Db::new().await;
+    let mut a = session(&db, "nusadb-root").await;
+    let mut b = session(&db, "nusadb-root").await;
+    for n in 1..=5 {
+        for sql in [
+            format!("CREATE SCHEMA a{n}"),
+            format!("CREATE TABLE a{n}.flags (open BOOLEAN)"),
+            format!("CREATE TABLE s{n} (v INT)"),
+            format!("ALTER TABLE s{n} ENABLE ROW LEVEL SECURITY"),
+        ] {
+            ok(&mut a, &sql).await;
+        }
+    }
+    let policy = |n: u32| {
+        format!(
+            "CREATE POLICY p{n} ON s{n} FOR SELECT USING ((SELECT open FROM a{n}.flags LIMIT 1))"
+        )
+    };
+    let function = |n: u32| {
+        format!(
+            "CREATE FUNCTION public.f{n}() RETURNS BOOLEAN LANGUAGE nusascript AS \
+             $$ BEGIN RETURN coalesce((SELECT bool_or(open) FROM a{n}.flags), false); END $$"
+        )
+    };
+
+    // The drop first: the policy is refused.
+    ok(&mut a, "BEGIN").await;
+    ok(&mut a, "DROP SCHEMA a1 CASCADE").await;
+    ok(&mut b, "BEGIN").await;
+    refused(&mut b, &policy(1), "40001").await;
+    ok(&mut a, "COMMIT").await;
+    let _ = run(&mut b, "ROLLBACK").await;
+
+    // The policy first: the drop is refused.
+    ok(&mut b, "BEGIN").await;
+    ok(&mut b, &policy(2)).await;
+    ok(&mut a, "BEGIN").await;
+    refused(&mut a, "DROP SCHEMA a2 CASCADE", "40001").await;
+    let _ = run(&mut a, "ROLLBACK").await;
+    ok(&mut b, "COMMIT").await;
+
+    // The same for a function, and for a table dropped alone.
+    ok(&mut b, "BEGIN").await;
+    ok(&mut b, &function(3)).await;
+    ok(&mut a, "BEGIN").await;
+    refused(&mut a, "DROP SCHEMA a3 CASCADE", "40001").await;
+    let _ = run(&mut a, "ROLLBACK").await;
+    ok(&mut b, "COMMIT").await;
+
+    ok(&mut a, "BEGIN").await;
+    ok(&mut a, "DROP TABLE a4.flags").await;
+    ok(&mut b, "BEGIN").await;
+    refused(&mut b, &function(4), "40001").await;
+    ok(&mut a, "COMMIT").await;
+    let _ = run(&mut b, "ROLLBACK").await;
+
+    // A drop that committed after the other transaction's snapshot was taken is found too.
+    ok(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&mut b, "SELECT count(*) FROM a5.flags").await;
+    ok(&mut a, "DROP SCHEMA a5 CASCADE").await;
+    assert!(run(&mut b, &policy(5)).await.is_err());
+    let _ = run(&mut b, "ROLLBACK").await;
+
+    assert_eq!(
+        one(
+            &mut a,
+            "SELECT policy_name FROM information_schema.nusadb_policies"
+        )
+        .await,
+        "p2"
     );
 }

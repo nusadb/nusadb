@@ -1972,6 +1972,10 @@ release made that names a schema dropped before the upgrade is covered by the ow
 schema made again under the name by a role other than its owner (the table's owner, for a trigger)
 or a superuser does not answer it, and its calls fail with `42P01` instead.
 
+A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` now holds the schemas,
+tables and views it reads until its transaction ends, so it fails with `40001` while another
+transaction drops or alters one of them, as `CREATE VIEW` already did. Retry it.
+
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or
 `CREATE MATERIALIZED VIEW` makes it in the current schema, which for a role with a schema of its

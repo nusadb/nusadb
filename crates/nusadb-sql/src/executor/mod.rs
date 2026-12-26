@@ -7322,6 +7322,20 @@ fn run_create_policy(
     let bytes = row::encode(&row, &POLICY_CATALOG_SCHEMA)?;
     engine.insert(txn, cat, &bytes)?;
     store_policy_bindings(engine, txn, p)?;
+    // What the predicates read is held until the transaction ends, so a drop of it beside this one
+    // fails.
+    let predicates: Vec<&str> = [p.using.as_deref(), p.check.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    drop_deps::hold_what_a_policy_reads(
+        engine,
+        txn,
+        &p.schema,
+        &p.table,
+        &predicates,
+        &p.bindings,
+    )?;
     if still_dangling {
         store_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key, &texts)?;
     }

@@ -52,6 +52,12 @@ pub struct NameBindings {
 }
 
 impl NameBindings {
+    /// Each unqualified relation name bound, with the schema it was bound to, as `(name, schema)`.
+    #[must_use]
+    pub fn relations(&self) -> &[(String, String)] {
+        &self.relations
+    }
+
     /// The schema the unqualified relation `name` was bound to, if it was.
     #[must_use]
     pub fn relation_schema(&self, name: &str) -> Option<&str> {

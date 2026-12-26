@@ -1121,6 +1121,176 @@ fn definition_naming(
     Ok(None)
 }
 
+/// Hold, until the transaction ends, what a definition being made reads: each schema of `schemas`
+/// shared, as a transaction making an object in it does, each table of `tables` shared and each
+/// plain view of `views` by its shared lock. A `DROP` of one of them holds it exclusively before it
+/// looks for what reads it, so of the two, the one that comes second fails with `40001`, and a
+/// definition is never left reading what was dropped beside its making. One dropped by a
+/// transaction that committed before the lock was taken is gone when read again, which is `40001`
+/// too.
+///
+/// # Errors
+/// `40001` as above; storage errors.
+fn hold_reads(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schemas: &[String],
+    tables: &[nusadb_core::TableId],
+    views: &[String],
+) -> Result<(), Error> {
+    let mut held_schemas: Vec<&str> = Vec::new();
+    for schema in schemas {
+        if schema != nusadb_core::PUBLIC_SCHEMA
+            && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+            && !held_schemas.contains(&schema.as_str())
+            && engine.lookup_schema(schema)?.is_some()
+        {
+            lock_schema(
+                engine,
+                txn,
+                schema,
+                nusadb_core::engine::RowLockMode::Shared,
+            )?;
+            held_schemas.push(schema);
+        }
+    }
+    let mut held_tables = Vec::with_capacity(tables.len());
+    for id in tables {
+        if !held_tables.contains(id) && engine.lookup_table_by_id_as_of(txn, *id)?.is_some() {
+            engine.lock_table(txn, *id, nusadb_core::engine::TableLockMode::AccessShare)?;
+            held_tables.push(*id);
+        }
+    }
+    for view in views {
+        lock_view(engine, txn, view, nusadb_core::engine::RowLockMode::Shared)?;
+    }
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    let conflict = || Error::from(nusadb_core::Error::SerializationConflict { txn });
+    for schema in held_schemas {
+        if engine.lookup_schema(schema)?.is_none() {
+            return Err(conflict());
+        }
+    }
+    for id in held_tables {
+        if engine.lookup_table_by_id_as_of(txn, id)?.is_none() {
+            return Err(conflict());
+        }
+    }
+    for view in views {
+        if load_view_def(engine, txn, VIEW_CATALOG, view)?.is_none() {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+/// [`hold_reads`] for a routine body or a trigger action `text` being kept with the record
+/// `names`: the schemas the record names and the body names qualified, and the tables and views
+/// the record binds a name to or the body names with their schema.
+///
+/// # Errors
+/// `40001` while one of them is being dropped, or was dropped since this transaction began;
+/// storage errors.
+pub(super) fn hold_what_text_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    text: &str,
+    names: &crate::analyzer::RoutineNames,
+) -> Result<(), Error> {
+    use sqlparser::tokenizer::Token;
+    let mut schemas = names.schemas();
+    let mut relations: Vec<(String, String)> = names
+        .bindings
+        .relations()
+        .iter()
+        .map(|(name, schema)| (schema.clone(), name.clone()))
+        .collect();
+    if let Some(tokens) = crate::parser::significant_tokens(text) {
+        let written = |token: Option<&Token>| match token {
+            Some(Token::Word(word)) if word.quote_style.is_some() => Some(word.value.clone()),
+            Some(Token::Word(word)) => Some(word.value.to_lowercase()),
+            _ => None,
+        };
+        for at in 0..tokens.len() {
+            if at > 0 && matches!(tokens.get(at - 1), Some(Token::Period)) {
+                continue;
+            }
+            if let (Some(schema), Some(Token::Period), Some(name)) = (
+                written(tokens.get(at)),
+                tokens.get(at + 1),
+                written(tokens.get(at + 2)),
+            ) {
+                if !schemas.contains(&schema) {
+                    schemas.push(schema.clone());
+                }
+                relations.push((schema, name));
+            }
+        }
+    }
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for (schema, name) in relations {
+        if crate::analyzer::distrusted_schema(&schema).is_some()
+            || schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+        {
+            continue;
+        }
+        if let Some(table) = engine.lookup_table_as_of_in(txn, &schema, &name)? {
+            tables.push(table.id);
+        } else {
+            let key = crate::analyzer::qualified_display(&schema, &name);
+            if load_view_def(engine, txn, VIEW_CATALOG, &key)?.is_some() && !views.contains(&key) {
+                views.push(key);
+            }
+        }
+    }
+    hold_reads(engine, txn, &schemas, &tables, &views)
+}
+
+/// [`hold_reads`] for the policy being made on `schema.table` with the predicates `texts`, whose
+/// unqualified names were bound as `names` records: the tables and views its analysis reads, and
+/// their schemas.
+///
+/// # Errors
+/// `40001` while one of them is being dropped, or was dropped since this transaction began;
+/// storage errors.
+pub(super) fn hold_what_a_policy_reads(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    texts: &[&str],
+    names: &crate::analyzer::NameBindings,
+) -> Result<(), Error> {
+    let Some(on) = engine.lookup_table_as_of_in(txn, schema, table)? else {
+        return Ok(());
+    };
+    let mut schemas = Vec::new();
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for sql in texts {
+        let Some(reads) = policy_text_reads(engine, txn, &on, sql, Some(names)) else {
+            continue;
+        };
+        for id in reads.tables {
+            if let Some(read) = engine.lookup_table_by_id_as_of(txn, id)? {
+                schemas.push(read.schema);
+                tables.push(id);
+            }
+        }
+        for key in reads.views {
+            let (written, _) = crate::analyzer::split_qualified(&key);
+            let home = object_schema::filed_in(engine, txn, object_schema::VIEW, &key)?
+                .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+            schemas.push(home);
+            if !views.contains(&key) {
+                views.push(key);
+            }
+        }
+    }
+    hold_reads(engine, txn, &schemas, &tables, &views)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Kind, spelled_as};

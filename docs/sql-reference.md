@@ -1954,6 +1954,13 @@ in a trigger an earlier release made) refuses the drop with `2BP01` under `CASCA
 message names it; replace it or drop it first. Objects of a session's temporary schema are left out:
 they go with the session.
 
+A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` holds the schemas,
+tables and views it reads until its transaction ends, the way a view being created holds what its
+body reads. A `DROP` of one of them in another transaction at the same time fails with `40001`,
+whichever of the two comes second, so a definition is never made over an object dropped beside it.
+The same holds while one of those relations is being altered by another transaction. Retry the one
+that failed.
+
 A policy an earlier release left reading a table or schema that no longer exists is found when the
 server opens the database, and is logged once at `WARN`. From then on each of its expressions reads
 as `false`, so it grants no row and lets no row through, even after an object of the name is made
