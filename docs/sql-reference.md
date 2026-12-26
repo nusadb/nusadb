@@ -586,6 +586,10 @@ used; name a type of another schema as `schema.name` there (a bare name the decl
 find elsewhere is refused with `42704`). The body of a function resolves its names through the
 `search_path` of the session calling it, types among them.
 
+A statement that gives a column or a composite field a type and a `DROP TYPE` (or `DROP SCHEMA
+... CASCADE`) of that type in another transaction never both go on: whichever comes second is
+refused with `40001`, or with `2BP01` once the column is committed.
+
 ```sql
 CREATE SCHEMA app;
 CREATE TYPE app.mood AS ENUM ('calm', 'busy');

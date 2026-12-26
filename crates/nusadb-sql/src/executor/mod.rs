@@ -10368,6 +10368,17 @@ fn run_drop_type(
 /// # Errors
 /// `2BP01` when a column or a composite field uses it; propagates storage errors.
 fn drop_type_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bool, Error> {
+    // Before the dependents are looked for: a column or field another transaction is giving the
+    // type, which this one cannot see yet, holds the type and stops the drop.
+    lock_type(
+        engine,
+        txn,
+        key,
+        nusadb_core::engine::RowLockMode::Exclusive,
+    )?;
+    // The dependents are read as committed now, so one made after this statement read the
+    // catalogs is found too.
+    let latest = crate::rbac::LatestReads::begin(engine, txn)?;
     // A composite type still used by a column cannot be dropped — report the first dependent column.
     // Read the stored definition only: resolving the whole nested type is not needed to drop it.
     if composite_defined(engine, txn, key)?
@@ -10393,6 +10404,7 @@ fn drop_type_now(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<bo
             "cannot drop type \"{key}\" because column \"{column}\" of table \"{table}\" depends on it"
         )));
     }
+    drop(latest);
     if type_exists(engine, txn, key)? {
         forget_type(engine, txn, key, false)?;
     }
@@ -10439,10 +10451,11 @@ fn run_create_composite(
     // resolved one level below the new type, exactly as a later lookup of the new type resolves it,
     // so a type that would nest too deeply is refused here rather than created unusable.
     for (_, type_sql) in &p.fields {
-        if let Err(e) = crate::parser::parse_column_type(type_sql)
-            && lookup_composite_at(engine, txn, &p.name, type_sql, 1)?.is_none()
-        {
-            return Err(e);
+        if let Err(e) = crate::parser::parse_column_type(type_sql) {
+            if lookup_composite_at(engine, txn, &p.name, type_sql, 1)?.is_none() {
+                return Err(e);
+            }
+            hold_type(engine, txn, type_sql)?;
         }
     }
     // Encode the fields as alternating name / type-SQL, separated by the unit separator.
@@ -10580,8 +10593,42 @@ fn store_composite_column(
     column: &str,
     type_name: &str,
 ) -> Result<(), Error> {
+    hold_type(engine, txn, type_name)?;
     let key = composite_column_key(schema, table, column);
     store_view_def(engine, txn, COMPOSITE_COLUMN_CATALOG, &key, type_name)
+}
+
+/// The key-lock namespace in which a statement giving a column or a composite field a user-defined
+/// type meets a statement dropping that type. No table is ever given this id.
+const TYPE_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 107);
+
+/// Take the user-defined type filed under `key` for `txn` until it ends: shared by a statement that
+/// makes something use it, exclusively by one that drops it. The two never both go on (`40001` for
+/// the later one), so a column or field made in a transaction the drop cannot see, or a drop the
+/// statement cannot see, is never left using a type that is gone.
+fn lock_type(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    mode: nusadb_core::engine::RowLockMode,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    engine.lock_key(txn, TYPE_LOCK_SPACE, hasher.finish(), mode)?;
+    Ok(())
+}
+
+/// Take the type filed under `key` shared for a column or field being given it, and make sure it
+/// is still there: a drop that committed after this statement read the catalogs is `40001`.
+fn hold_type(engine: &dyn StorageEngine, txn: TxnId, key: &str) -> Result<(), Error> {
+    lock_type(engine, txn, key, nusadb_core::engine::RowLockMode::Shared)?;
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    if type_exists(engine, txn, key)? {
+        Ok(())
+    } else {
+        Err(nusadb_core::Error::SerializationConflict { txn }.into())
+    }
 }
 
 /// Engine-scoped catalog mapping an enum-typed table column to its enum type name:
@@ -10600,6 +10647,7 @@ fn store_enum_column(
     column: &str,
     type_name: &str,
 ) -> Result<(), Error> {
+    hold_type(engine, txn, type_name)?;
     let key = composite_column_key(schema, table, column);
     store_view_def(engine, txn, ENUM_COLUMN_CATALOG, &key, type_name)
 }
