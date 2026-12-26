@@ -469,3 +469,66 @@ async fn a_point_lookup_under_row_level_security_keeps_its_index() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_json_comparison_beside_the_policies_raises_nothing_on_a_hidden_row() {
+    let mut db = setup().await;
+    // The owner's rows hold documents the json type accepts but jsonb cannot hold: a lone
+    // surrogate escape, and nesting deeper than jsonb reads.
+    for sql in [
+        "CREATE TABLE jd (id INT PRIMARY KEY, who TEXT, j JSON)",
+        r#"INSERT INTO jd VALUES (1, 'alice', '{"ok":1}'), (2, 'owner', '{"s": "\ud800 HIDDEN"}'), (3, 'owner', '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'), (4, 'alice', '{ "ok" : 2 }')"#,
+        "GRANT SELECT ON jd TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for sql in [
+        "ALTER TABLE jd ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pj ON jd FOR SELECT USING (who = current_user)",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    // Each comparison runs beside the policies, on every row, and raises nothing for the hidden
+    // ones: alice gets her rows.
+    for (sql, rows) in [
+        (r#"SELECT id FROM jd WHERE j = '{"ok":1}'"#, "1"),
+        (
+            r#"SELECT id FROM jd WHERE j = '{"ok": 1}' OR id = 4 ORDER BY id"#,
+            "1|4",
+        ),
+        (r#"SELECT id FROM jd WHERE j <> '{"ok":1}'"#, "4"),
+        (r#"SELECT id FROM jd WHERE j < '{"ok":2}'"#, "1"),
+        (r#"SELECT id FROM jd WHERE j >= '{"ok":2}'"#, "4"),
+        (r#"SELECT id FROM jd WHERE j IN ('{"ok":2}', '[1]')"#, "4"),
+        (
+            r#"SELECT id FROM jd WHERE j BETWEEN '{"ok":0}' AND '{"ok":1}'"#,
+            "1",
+        ),
+        (
+            r#"SELECT id FROM jd WHERE j IS DISTINCT FROM '{"ok":1}'"#,
+            "4",
+        ),
+        (
+            r#"SELECT id FROM jd WHERE CASE j WHEN '{"ok":2}' THEN true END"#,
+            "4",
+        ),
+    ] {
+        assert_eq!(joined(&ok(&mut db.alice, sql).await), rows, "{sql}");
+    }
+    // The owner, whom the policies do not filter, compares all four rows, and comparing json
+    // values does not fail on the two jsonb cannot hold: each is equal to itself alone.
+    for (sql, rows) in [
+        (r#"SELECT id FROM jd WHERE j = '{"ok":1}'"#, "1"),
+        (
+            "SELECT a.id, b.id FROM jd a JOIN jd b ON a.j = b.j ORDER BY 1",
+            "1,1|2,2|3,3|4,4",
+        ),
+        (
+            r#"SELECT id FROM jd WHERE j <> '{"s": "x"}' ORDER BY id"#,
+            "1|2|3|4",
+        ),
+        ("SELECT count(DISTINCT j) FROM jd", "4"),
+    ] {
+        assert_eq!(joined(&ok(&mut db.owner, sql).await), rows, "{sql}");
+    }
+}

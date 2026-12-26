@@ -7262,6 +7262,16 @@ fn apply_binary(
     {
         return json_text_op(op, doc, right);
     }
+    // A comparison reads a `json` operand by `compare`, which orders it by its canonical form, or
+    // by its text when `jsonb` cannot hold it, as DISTINCT, ORDER BY and index keys do. It never
+    // fails: a comparison may run beside row-level security policies, on rows they hide, so it must
+    // raise nothing that would quote such a row.
+    if matches!(
+        op,
+        Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq
+    ) {
+        return Ok(apply_comparison(op, left, right));
+    }
     let read_as_jsonb;
     let (left, right) =
         if matches!(left, ast::Value::JsonText(_)) || matches!(right, ast::Value::JsonText(_)) {
