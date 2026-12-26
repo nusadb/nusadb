@@ -3450,10 +3450,16 @@ COMMIT PREPARED 'gid';          -- from any connection, outside a transaction bl
 ROLLBACK PREPARED 'gid';
 ```
 
-The default isolation level is `READ COMMITTED`. A statement outside `BEGIN` runs in its own
-transaction. `SET TRANSACTION` configures the open transaction: an isolation level, and a switch
-back to `READ WRITE`, must come before its first statement (`25001` after it), while `READ ONLY`
-can be set at any point; outside a transaction it is refused (`25P01`).
+The default isolation level is `READ COMMITTED`. `REPEATABLE READ` and `SERIALIZABLE` read from
+one snapshot taken when the transaction begins. `SERIALIZABLE` also fails the transaction with
+`40001` at `COMMIT` when a transaction that committed after that snapshot wrote what it read: any
+row of a table it scanned in full, and any key in a range it read through an index, including a
+lookup that found nothing. An ordered read whose `LIMIT` is pushed into the index read covers the
+keys up to where it stopped; one sorted after the index read covers the whole range. The full rules
+are in [transactions](transactions.md#what-serializable-checks). A statement outside `BEGIN` runs
+in its own transaction. `SET TRANSACTION` configures the open transaction: an isolation level, and
+a switch back to `READ WRITE`, must come before its first statement (`25001` after it), while
+`READ ONLY` can be set at any point; outside a transaction it is refused (`25P01`).
 `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` (also `END AND CHAIN`) end the transaction and begin a
 new transaction block at once, with the isolation level and access mode of the one that ended,
 including those `SET TRANSACTION` gave it. Its savepoints, `SET LOCAL` values and cursors without

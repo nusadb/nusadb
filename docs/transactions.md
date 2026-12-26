@@ -101,6 +101,50 @@ SET default_transaction_isolation = 'serializable';                   -- session
 Higher isolation means more class-`40` aborts under contention, and the retry loop above is what
 makes SERIALIZABLE practical.
 
+### What SERIALIZABLE checks
+
+`SERIALIZABLE` reads from the same snapshot as `REPEATABLE READ` and adds a check at `COMMIT`: the
+transaction fails with `40001` when a transaction that committed (or prepared) after its snapshot
+was taken wrote something it read. When two transactions each read what the other then writes, the
+first to commit succeeds and the second fails. What counts as read depends on how the rows were
+found.
+
+A full scan of a table reads the whole table. Any row another transaction inserted, changed or
+deleted in it is a conflict, whether or not the row matched the `WHERE`.
+
+A read through an index reads the range of keys it covered, also when it found nothing there. That
+holds for a lookup by key or primary key, a range, an `ORDER BY ... LIMIT` served from the index,
+an `IN` list or `= ANY`, the inner side of a join that looks its keys up in an index, and a
+correlated subquery that does. A row inserted with a key in the range is a conflict, as is an
+update that moves a key into or out of the range and a change to or deletion of a row the read
+returned.
+
+A `LIMIT` narrows the range only when it is pushed into the index read, which `EXPLAIN` shows as an
+`IndexScan` under the `Limit` with no `Sort` between them, as for `ORDER BY id LIMIT 3` on the
+primary key. That read stops at the last row it returns and covers the keys up to that one, so a
+key added past that point is not a conflict. When a `Sort (...) top-N` sits between them, as for
+`WHERE k = 7 ORDER BY id LIMIT 3` over an index on `k`, the index read covers every key its range
+holds, whatever the `LIMIT` keeps. Keys outside every range read never conflict: two transactions
+that look up different keys of one index and then insert different keys both commit.
+
+The check runs at `COMMIT` while other commits wait, and it is skipped for a table no transaction
+has written since the snapshot. Where some other transaction commits writes to a table, every
+`SERIALIZABLE` transaction that read that table through an index walks each of its ranges again at
+`COMMIT` and looks up the rows the ranges hold, so commits of such transactions take longer the
+more keys they read, and commit throughput under concurrent writers is lower than under
+`REPEATABLE READ`.
+
+So that this record stays small, a transaction that reads more than 4096 different ranges of one
+table through its indexes, or ranges whose keys come to more than 1 MiB, has the table recorded as
+read in full from then on, which turns any concurrent write to that table into a conflict.
+
+`UNIQUE`, primary key and foreign key checks are not reads in this sense. They look at the latest
+committed rows and hold a lock on the key until the transaction ends, so a concurrent change to
+the same key fails with `40001` right away instead. `PREPARE TRANSACTION` runs the check; a
+prepared transaction has passed it, so nothing committed afterwards can refuse its
+`COMMIT PREPARED`, before or after a restart. `READ COMMITTED` and `REPEATABLE READ` record no
+reads and never fail at `COMMIT` for what they read.
+
 ## Read-only transactions
 
 A transaction is read-only when it is begun that way, when `SET TRANSACTION READ ONLY` makes it

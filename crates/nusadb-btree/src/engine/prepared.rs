@@ -468,6 +468,7 @@ impl BtreeEngine {
                 // Its own antidependency check is behind it.
                 state.reads = IdSet::default();
                 state.predicate_reads = HashSet::new();
+                state.index_reads = HashMap::new();
             }
         }
         drop(gate);
@@ -1065,6 +1066,7 @@ impl BtreeEngine {
                         },
                         reads: IdSet::default(),
                         predicate_reads: HashSet::new(),
+                        index_reads: HashMap::new(),
                         locks: Vec::new(),
                         write_versions_at_begin: HashMap::new(),
                         write_bytes: 0,

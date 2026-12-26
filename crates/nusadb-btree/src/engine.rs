@@ -8,13 +8,13 @@
 //! `READ UNCOMMITTED` take a **fresh view at every read** (statement-level), `REPEATABLE READ` /
 //! `SERIALIZABLE` pin the view taken at `BEGIN`. `REPEATABLE READ` is snapshot isolation (write
 //! skew permitted — snapshot isolation's documented contract). `SERIALIZABLE` adds a **row-level read-write
-//! antidependency check**: a transaction records the rows it
-//! reads and, at commit, aborts (40001) if any was modified by a concurrent transaction that
-//! committed after its snapshot — preventing write-skew over existing rows (the Hermitage `G2`
-//! anomaly). Predicate/phantom antidependencies over not-yet-existing rows are the further
-//! further SSI refinement (predicate-level read tracking); row-level SSI is the shipped contract. Write-write
-//! conflicts are **no-wait**
-//! and **first-updater-wins at every isolation level** (the OCC discipline):
+//! antidependency check**, extended to key ranges: a transaction records what it reads (the rows
+//! and the table for a full scan, the key range for an index scan) and, at commit, aborts (40001)
+//! if a concurrent transaction that committed after its snapshot wrote into it: a changed or
+//! deleted row it read, or a new row (a phantom) in a table it scanned or a key range it read.
+//! This prevents write skew, the Hermitage `G2` anomaly, over existing and new rows alike.
+//! Write-write conflicts are **no-wait** and **first-updater-wins at every isolation level** (the
+//! OCC discipline):
 //! writing over a row whose newest version was written by a concurrent (still-active) transaction,
 //! **or by any transaction the writer's snapshot cannot see**, raises `SerializationConflict`
 //! (SQLSTATE 40001) instead of blocking or silently last-writer-wins. Write admission checks the
@@ -1069,6 +1069,9 @@ fn free_index_pages(store: &PagedStore, state: &IndexState) -> Result<()> {
     Ok(())
 }
 
+/// A visitor of index entries: `(key, row, ranges)`, returning whether to go on.
+type EntryVisit<'a> = dyn FnMut(&[u8], u64, &[EntryMeta]) -> Result<bool> + 'a;
+
 /// One visibility range of an index entry: the transaction that created it and (if dead-stamped)
 /// the one that superseded it — `mvcc::NO_XMAX` while alive. A `(key, row)` slot holds a small
 /// vec of these (almost always one): a row whose key moves away and later moves **back** earns a
@@ -1374,19 +1377,21 @@ impl IndexData {
         Ok(())
     }
 
-    /// Call `visit(row, ranges)` for the entries whose key lies within `lo..hi`, keys ascending
-    /// (descending when `backward`) and, in both directions, the rows under one key ascending,
-    /// until it returns `false`.
+    /// Call `visit(key, row, ranges)` for the entries whose key lies within `lo..hi`, keys
+    /// ascending (descending when `backward`) and, in both directions, the rows under one key
+    /// ascending, until it returns `false`.
     fn walk_rows(
         &self,
         store: &PagedStore,
         lo: Bound<&[u8]>,
         hi: Bound<&[u8]>,
         backward: bool,
-        visit: &mut dyn FnMut(u64, &[EntryMeta]) -> Result<bool>,
+        visit: &mut EntryVisit<'_>,
     ) -> Result<()> {
         if !backward {
-            return self.scan(store, lo, hi, false, |_, row, metas| visit(row, metas));
+            return self.scan(store, lo, hi, false, |key, row, metas| {
+                visit(key, row, metas)
+            });
         }
         // Backward, one key at a time: find the next key below the last one, then visit its rows
         // in a forward walk of just that key, so no key's rows are ever buffered.
@@ -1408,7 +1413,7 @@ impl IndexData {
                 Bound::Included(&key),
                 false,
                 |_, row, metas| {
-                    if visit(row, metas)? {
+                    if visit(&key, row, metas)? {
                         Ok(true)
                     } else {
                         stopped = true;
@@ -1655,6 +1660,9 @@ struct Savepoint {
     locks: usize,
 }
 
+/// The index ranges a `SERIALIZABLE` commit checks, per table.
+type IndexRangeChecks = Vec<(u64, Arc<HashSet<IndexRangeRead>>)>;
+
 /// Whether the version chain of row `row_id`, stored as `stored`, holds a creation or deletion by
 /// a transaction `conflicting` accepts above the version `pinned` sees: a read-write
 /// antidependency on a row that was read. The walk goes from the newest version down, so an
@@ -1688,6 +1696,66 @@ fn chain_conflicts(
     }
 }
 
+/// One key range a `SERIALIZABLE` transaction read through an index: the bounds the scan
+/// covered, which for a lookup that found nothing is still the key it looked for, and for a
+/// `LIMIT` scan ends at the last key it returned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IndexRangeRead {
+    index: u64,
+    lo: Bound<Vec<u8>>,
+    hi: Bound<Vec<u8>>,
+}
+
+impl IndexRangeRead {
+    /// What a scan of `index` over `[lo, hi]` in `direction` covered: the whole range, or, when
+    /// a cap stopped it at the key `stopped_at`, the range from where it started to that key.
+    fn covered(
+        index: u64,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        stopped_at: Option<Vec<u8>>,
+        direction: ScanDirection,
+    ) -> Self {
+        let (lo, hi) = match (stopped_at, direction) {
+            (None, _) => (lo, hi),
+            (Some(key), ScanDirection::Forward) => (lo, Bound::Included(key)),
+            (Some(key), ScanDirection::Backward) => (Bound::Included(key), hi),
+        };
+        Self { index, lo, hi }
+    }
+
+    /// The memory the record holds, for the per-table cap.
+    fn bytes(&self) -> usize {
+        let len = |b: &Bound<Vec<u8>>| match b {
+            Bound::Included(k) | Bound::Excluded(k) => k.len(),
+            Bound::Unbounded => 0,
+        };
+        len(&self.lo) + len(&self.hi) + INDEX_RANGE_READ_OVERHEAD
+    }
+}
+
+/// The index ranges one `SERIALIZABLE` transaction read in one table, with the memory they
+/// hold. Past [`MAX_INDEX_RANGE_READS`] ranges or [`MAX_INDEX_RANGE_READ_BYTES`] bytes the table
+/// is recorded as read in full instead (see `TxnState::index_reads`).
+#[derive(Debug, Default)]
+struct TableRangeReads {
+    ranges: Arc<HashSet<IndexRangeRead>>,
+    bytes: usize,
+}
+
+/// How many distinct index ranges a `SERIALIZABLE` transaction records per table before it
+/// records the table as read in full. Each range costs one index descent at commit, so this
+/// bounds both the memory and the commit-time check.
+const MAX_INDEX_RANGE_READS: usize = 4096;
+
+/// The memory, in bytes, the index ranges of one table may hold before the table is recorded
+/// as read in full.
+const MAX_INDEX_RANGE_READ_BYTES: usize = 1 << 20;
+
+/// Estimated bytes one recorded range holds beyond its keys: the set slot, the bounds and the
+/// vector headers. An over-estimate, only used against the cap.
+const INDEX_RANGE_READ_OVERHEAD: usize = 96;
+
 #[derive(Debug)]
 struct TxnState {
     undo: Vec<UndoOp>,
@@ -1700,15 +1768,15 @@ struct TxnState {
     /// `READ UNCOMMITTED` (`begin_statement`), so every read within one statement sees a consistent
     /// view while a later statement sees intervening commits.
     pinned: ReadView,
-    /// The `(table, row_id)` rows this transaction has read — tracked **only under
-    /// `SERIALIZABLE`** to detect a read-write antidependency:
+    /// The `(table, row_id)` rows this transaction has read through a full scan (an index scan
+    /// records its key range in `index_reads` instead), tracked **only under `SERIALIZABLE`** to
+    /// detect a read-write antidependency:
     /// at commit, if any row it read was modified (or deleted) by a concurrent transaction that
     /// committed after its snapshot, it aborts (40001). This turns snapshot isolation into
     /// row-level serializability — it prevents write-skew over existing rows, the anomaly the
-    /// Hermitage `G2` case exercises. (Predicate/phantom antidependencies over rows that did not
-    /// yet exist are the further, predicate-level SSI refinement; snapshot isolation already hides such
-    /// rows from a frozen `SERIALIZABLE` reader.) Empty for every other level: `REPEATABLE READ`
-    /// is snapshot isolation, which permits write-skew by design.
+    /// Hermitage `G2` case exercises. Rows that did not yet exist are covered by `predicate_reads`
+    /// and `index_reads`. Empty for every other level: `REPEATABLE READ` is snapshot isolation,
+    /// which permits write-skew by design.
     reads: IdSet<(u64, u64)>,
     /// The tables this transaction read through a **full scan** — a predicate read of the whole
     /// relation — tracked **only under `SERIALIZABLE`**. At commit, if a concurrent transaction that
@@ -1716,11 +1784,20 @@ struct TxnState {
     /// read-write antidependency over a row that did not exist at scan time (a phantom): the reader
     /// aborts (40001). This extends the row-level check to new rows for a sequential scan, matching a
     /// relation-level predicate lock. The commit-time walk checks each row's whole chain for a
-    /// concurrent-committed creation or deletion, so it also stands for the rows read. A finer
-    /// index-range predicate for an index scan is the further refinement; an index/point read
-    /// records no relation predicate here. Empty for every other level (snapshot isolation permits
-    /// phantoms by design).
+    /// concurrent-committed creation or deletion, so it also stands for the rows read, which is
+    /// what lets an index read fall back to it (see `index_reads`). Empty for every other level
+    /// (snapshot isolation permits phantoms by design).
     predicate_reads: HashSet<u64>,
+    /// The key ranges this transaction read through an index, per table, tracked **only under
+    /// `SERIALIZABLE`**. An index scan records the range it covered instead of the rows it
+    /// returned: at commit the range is walked again, and an entry in it that a concurrent
+    /// transaction committed after this one's snapshot created or dead-stamped (an insert into
+    /// the range, or an update moving a key into or out of it), or a row it holds that this
+    /// transaction saw and a concurrent one then changed or deleted, is a read-write
+    /// antidependency (40001). Keys outside every recorded range never conflict. A table with
+    /// too many ranges moves to `predicate_reads` (read in full), and a table already there
+    /// records no ranges.
+    index_reads: HashMap<u64, TableRangeReads>,
     /// Every lock this transaction holds, released when it ends (commit, rollback, or abort).
     locks: Vec<LockId>,
     /// The per-table write versions observed at `begin` — tracked **only under `SERIALIZABLE`**
@@ -1744,6 +1821,36 @@ struct TxnState {
 }
 
 impl TxnState {
+    /// Add `range` of `table` to the index reads (nothing for a range that can hold no key). A
+    /// table already read in full records nothing more; one whose ranges pass the caps is
+    /// recorded as read in full instead, and its ranges are dropped.
+    fn record_index_read(&mut self, table: u64, range: IndexRangeRead) {
+        if self.predicate_reads.contains(&table) || index_range_is_empty(&range.lo, &range.hi) {
+            return;
+        }
+        let reads = self.index_reads.entry(table).or_default();
+        let bytes = range.bytes();
+        // Copies the set only while a commit-time check holds the previous one.
+        if Arc::make_mut(&mut reads.ranges).insert(range) {
+            reads.bytes = reads.bytes.saturating_add(bytes);
+        }
+        if reads.ranges.len() > MAX_INDEX_RANGE_READS || reads.bytes > MAX_INDEX_RANGE_READ_BYTES {
+            self.index_reads.remove(&table);
+            self.predicate_reads.insert(table);
+        }
+    }
+
+    /// The index ranges of the tables `write_moved` accepts, for the commit-time check: shared
+    /// handles, not copies. A table read in full needs none of its ranges checked: the whole-table
+    /// walk covers it.
+    fn index_range_checks(&self, write_moved: &dyn Fn(u64) -> bool) -> IndexRangeChecks {
+        self.index_reads
+            .iter()
+            .filter(|&(&table, _)| write_moved(table) && !self.predicate_reads.contains(&table))
+            .map(|(&table, reads)| (table, Arc::clone(&reads.ranges)))
+            .collect()
+    }
+
     /// The transaction's own snapshot: the one saved while it reads fresh for a DDL statement,
     /// else the one it reads under.
     fn snapshot(&self) -> &ReadView {
@@ -8740,6 +8847,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
                 pinned,
                 reads: IdSet::default(),
                 predicate_reads: HashSet::new(),
+                index_reads: HashMap::new(),
                 locks: Vec::new(),
                 // The FINISHED-instant versions at begin (SSI narrowing) — empty for
                 // levels that never validate reads.
@@ -10682,7 +10790,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         hi: Bound<Vec<u8>>,
         direction: ScanDirection,
     ) -> Result<Box<dyn TupleScan>> {
-        self.index_scan_collect(txn, index, &lo, &hi, direction, None)
+        self.index_scan_collect(txn, index, lo, hi, direction, None)
     }
 
     fn index_scan_directed_limited(
@@ -10694,7 +10802,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         direction: ScanDirection,
         limit: Option<usize>,
     ) -> Result<Box<dyn TupleScan>> {
-        self.index_scan_collect(txn, index, &lo, &hi, direction, limit)
+        self.index_scan_collect(txn, index, lo, hi, direction, limit)
     }
 
     fn index_scan_committed(
@@ -11355,14 +11463,14 @@ impl BtreeEngine {
     /// the index's ordered key range in `direction`, resolving each entry to its visible base row,
     /// and — when `limit` is given — stops after that many visible rows, so an `ORDER BY … LIMIT`
     /// served from the index does `O(limit)` work instead of `O(range)`. Under `SERIALIZABLE` the
-    /// read set records exactly the rows read (the first `limit` under a cap), the narrower read set
-    /// an index `LIMIT` scan produces.
+    /// key range the walk covered is recorded (up to the key it stopped at under a cap), the
+    /// narrower read set an index `LIMIT` scan produces.
     fn index_scan_collect(
         &self,
         txn: TxnId,
         index: IndexId,
-        lo: &Bound<Vec<u8>>,
-        hi: &Bound<Vec<u8>>,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
         direction: ScanDirection,
         limit: Option<usize>,
     ) -> Result<Box<dyn TupleScan>> {
@@ -11379,7 +11487,7 @@ impl BtreeEngine {
             .get(&table_id)
             .ok_or_else(|| table_not_found(idx.def.table))?;
         let (view, serializable, registration) = {
-            let txns = self.txns.lock().map_err(|_| poisoned())?;
+            let mut txns = self.txns.lock().map_err(|_| poisoned())?;
             let level = txns
                 .txns
                 .get(&txn.0)
@@ -11387,6 +11495,13 @@ impl BtreeEngine {
                 .ok_or_else(|| unknown_txn(txn))?;
             let view = txns.view_for(txn.0)?;
             let serializable = matches!(level, IsolationLevel::Serializable);
+            // What a SERIALIZABLE scan reads (`TxnState::index_reads`): an uncapped one covers
+            // `[lo, hi]` whatever it finds, recorded here under the lock already held.
+            if let (true, None, Some(state)) = (serializable, limit, txns.txns.get_mut(&txn.0)) {
+                let read =
+                    IndexRangeRead::covered(index.0, lo.clone(), hi.clone(), None, direction);
+                state.record_index_read(table_id, read);
+            }
             // A forward scan of a whole range streams, like a table scan: its view is pinned
             // with purge before `txns` is released and it walks the index a batch at a time. A
             // capped or backward scan reads only what its `ORDER BY ... LIMIT` needs, and a
@@ -11394,8 +11509,8 @@ impl BtreeEngine {
             let registration = if serializable
                 || limit.is_some()
                 || direction == ScanDirection::Backward
-                || index_range_is_empty(lo, hi)
-                || matches!((lo, hi), (Bound::Included(l), Bound::Included(h)) if l == h)
+                || index_range_is_empty(&lo, &hi)
+                || matches!((&lo, &hi), (Bound::Included(l), Bound::Included(h)) if l == h)
             {
                 None
             } else {
@@ -11425,7 +11540,8 @@ impl BtreeEngine {
         // resolves to nothing). Entry iteration holds the index read latch; the base-row hop is
         // a latch-free tree read under the reclamation gate.
         let mut rows: Vec<(Tid, SharedTuple)> = Vec::new();
-        let mut read_ids: Vec<u64> = Vec::new();
+        // The key of the last row a capped scan returned, where it stopped.
+        let mut stopped_at: Option<Vec<u8>> = None;
         {
             let data = idx.data.read().map_err(|_| poisoned())?;
             let undo = self.reclaim.read().map_err(|_| poisoned())?;
@@ -11433,7 +11549,7 @@ impl BtreeEngine {
             // A range that can hold no key is answered empty rather than walked. Each entry
             // is resolved to its row as the walk goes; returning `false` stops it (a `LIMIT`-capped
             // ordered scan needs only the first `limit` visible rows in key order).
-            let mut visit = |row_id: u64, metas: &[EntryMeta]| -> Result<bool> {
+            let mut visit = |key: &[u8], row_id: u64, metas: &[EntryMeta]| -> Result<bool> {
                 if !IndexData::entry_visible(metas, &view) {
                     return Ok(true);
                 }
@@ -11450,39 +11566,48 @@ impl BtreeEngine {
                     None => return Ok(true),
                 };
                 rows.push((tid_of(row_id), SharedTuple::from(visible)));
-                if serializable {
-                    read_ids.push(row_id);
+                if limit.is_none_or(|cap| rows.len() < cap) {
+                    Ok(true)
+                } else {
+                    if serializable {
+                        stopped_at = Some(key.to_vec());
+                    }
+                    Ok(false)
                 }
-                Ok(limit.is_none_or(|cap| rows.len() < cap))
             };
-            if !index_range_is_empty(lo, hi) {
+            if !index_range_is_empty(&lo, &hi) {
                 data.walk_rows(
                     &self.store,
-                    as_slice_bound(lo),
-                    as_slice_bound(hi),
+                    as_slice_bound(&lo),
+                    as_slice_bound(&hi),
                     direction == ScanDirection::Backward,
                     &mut visit,
                 )?;
             }
         }
-        // Record the read set for a SERIALIZABLE transaction: an
-        // index scan reads only the matching rows, so this is the narrower read set a
-        // PK/secondary-key predicate produces.
-        if !read_ids.is_empty()
-            && let Some(state) = self
-                .txns
-                .lock()
-                .map_err(|_| poisoned())?
-                .txns
-                .get_mut(&txn.0)
-        {
-            state
-                .reads
-                .extend(read_ids.into_iter().map(|row_id| (table_id, row_id)));
+        // A capped SERIALIZABLE scan covered the range up to the key it stopped at: a key added
+        // before that point would have changed what the `LIMIT` returned, one past it would not.
+        if serializable && limit.is_some() {
+            let read = IndexRangeRead::covered(index.0, lo, hi, stopped_at, direction);
+            self.record_index_read(txn, table_id, read)?;
         }
         Ok(Box::new(VecScan {
             rows: rows.into_iter(),
         }))
+    }
+
+    /// [`TxnState::record_index_read`] for `txn`, under the transaction table's lock.
+    fn record_index_read(&self, txn: TxnId, table: u64, range: IndexRangeRead) -> Result<()> {
+        if let Some(state) = self
+            .txns
+            .lock()
+            .map_err(|_| poisoned())?
+            .txns
+            .get_mut(&txn.0)
+        {
+            state.record_index_read(table, range);
+        }
+        Ok(())
     }
 
     /// [`TxnDomain::lock_table_for_ddl`] for `txn` on `table`, named for its message from `cat`.
@@ -11904,13 +12029,15 @@ impl BtreeEngine {
     /// can reach is recycled under it.
     fn serializable_read_conflict(&self, txn: u64) -> Result<bool> {
         let cat = self.catalog.read().map_err(|_| poisoned())?;
-        let (reads, predicate_reads, pinned, active, staged) = {
+        let (reads, mut predicate_reads, index_reads, pinned, active, staged) = {
             let txns = self.txns.lock().map_err(|_| poisoned())?;
             let Some(state) = txns.txns.get(&txn) else {
                 return Ok(false);
             };
             if !matches!(state.level, IsolationLevel::Serializable)
-                || (state.reads.is_empty() && state.predicate_reads.is_empty())
+                || (state.reads.is_empty()
+                    && state.predicate_reads.is_empty()
+                    && state.index_reads.is_empty())
             {
                 return Ok(false);
             }
@@ -11949,7 +12076,8 @@ impl BtreeEngine {
                 .copied()
                 .filter(|&table| write_moved(table))
                 .collect();
-            if reads.is_empty() && predicate_reads.is_empty() {
+            let index_reads = state.index_range_checks(&write_moved);
+            if reads.is_empty() && predicate_reads.is_empty() && index_reads.is_empty() {
                 return Ok(false);
             }
             // A prepared transaction will commit unless someone rolls it back, so it counts as
@@ -11960,12 +12088,12 @@ impl BtreeEngine {
             (
                 reads,
                 predicate_reads,
+                index_reads,
                 state.snapshot().clone(),
                 txns.active.clone(),
                 staged,
             )
         };
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
         // A stamp is a conflicting write iff a concurrent transaction (unseen by this one's begin
         // snapshot) made it AND has already committed (is no longer active). An unseen-but-active
         // writer is not itself a conflict — first-committer-wins, checked when it commits — but it
@@ -11981,6 +12109,16 @@ impl BtreeEngine {
                 && !pinned.sees(stamp)
                 && (!active.contains(&stamp) || staged.contains(&stamp))
         };
+        if self.index_range_conflict(
+            &cat,
+            &index_reads,
+            &pinned,
+            &conflicting,
+            &mut predicate_reads,
+        )? {
+            return Ok(true);
+        }
+        let undo = self.reclaim.read().map_err(|_| poisoned())?;
         for &(table, row_id) in &reads {
             let Some(t) = cat.tables.get(&table) else {
                 continue; // the table was dropped; nothing left to conflict on
@@ -11995,8 +12133,9 @@ impl BtreeEngine {
         }
         // A table read in full: any row a concurrent-committed transaction created, changed or
         // deleted conflicts. A new row is a phantom that would have fallen inside the scan's
-        // whole-relation predicate; a changed or deleted one is a row the scan saw. Each chain is
-        // walked like a row read, so a committed write under an in-flight one is still found.
+        // whole-relation predicate; a changed or deleted one is a row the scan saw (or that an
+        // index read recorded as the whole table stood for). Each chain is walked like a row read,
+        // so a committed write under an in-flight one is still found.
         for &table in &predicate_reads {
             let Some(t) = cat.tables.get(&table) else {
                 continue; // the table was dropped; nothing left to conflict on
@@ -12011,6 +12150,82 @@ impl BtreeEngine {
             })?;
             if phantom {
                 return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The index-range half of [`serializable_read_conflict`](Self::serializable_read_conflict):
+    /// whether a range in `reads` holds a conflict. An entry in a range that a transaction
+    /// `conflicting` accepts created or dead-stamped is a key that entered or left the range after
+    /// the snapshot: a phantom the range read would have seen, or a row it saw moving away. An
+    /// entry `pinned` sees stands for a row the scan returned, whose chain is checked as for a row
+    /// read. A range over an index dropped since adds its table to `whole_tables` instead. The
+    /// index latch (rank 4) covers only the entry walk; the reclamation gate (rank 8) is taken
+    /// after it is released.
+    fn index_range_conflict(
+        &self,
+        cat: &Catalog,
+        reads: &IndexRangeChecks,
+        pinned: &ReadView,
+        conflicting: &dyn Fn(u64) -> bool,
+        whole_tables: &mut Vec<u64>,
+    ) -> Result<bool> {
+        // Grouped by `(table, index)`, so each index's latch is taken once for all its ranges.
+        let mut groups: BTreeMap<(u64, u64), Vec<&IndexRangeRead>> = BTreeMap::new();
+        for (table, ranges) in reads {
+            for range in ranges.iter() {
+                groups.entry((*table, range.index)).or_default().push(range);
+            }
+        }
+        for (&(table, index), ranges) in &groups {
+            let Some(t) = cat.tables.get(&table) else {
+                continue; // the table was dropped; nothing left to conflict on
+            };
+            let Some(idx) = cat.indexes.get(&index) else {
+                if !whole_tables.contains(&table) {
+                    whole_tables.push(table);
+                }
+                continue;
+            };
+            // The entry walk holds the index latch; the rows it returned are checked after the
+            // latch is released, so inserts into the index do not wait for the base-row reads.
+            let mut returned: Vec<u64> = Vec::new();
+            {
+                let data = idx.data.read().map_err(|_| poisoned())?;
+                for range in ranges {
+                    let mut found = false;
+                    data.scan(
+                        &self.store,
+                        as_slice_bound(&range.lo),
+                        as_slice_bound(&range.hi),
+                        false,
+                        |_, row_id, metas| {
+                            found = metas.iter().any(|m| {
+                                conflicting(m.xmin)
+                                    || (m.xmax != mvcc::NO_XMAX && conflicting(m.xmax))
+                            });
+                            if !found && IndexData::entry_visible(metas, pinned) {
+                                returned.push(row_id);
+                            }
+                            Ok(!found)
+                        },
+                    )?;
+                    if found {
+                        return Ok(true);
+                    }
+                }
+            }
+            returned.sort_unstable();
+            returned.dedup();
+            let undo = self.reclaim.read().map_err(|_| poisoned())?;
+            let tree = ClusteredTree::open(&*self.store, t.root_id());
+            for row_id in returned {
+                if let Some((stored, _)) = tree.get_stored(row_id)?
+                    && chain_conflicts(&undo, pinned, conflicting, row_id, &stored)?
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)

@@ -249,6 +249,12 @@ The other three limits bound what a single client can do to the server:
 | one transaction's uncommitted writes | `--max-txn-write-bytes` | the transaction fails with `53200` |
 | one `COPY ... FROM STDIN` | `--copy-max-bytes` | the load is aborted; split it or raise the flag |
 
+A `SERIALIZABLE` transaction also keeps a record of what it read, for the check at `COMMIT`: one
+entry per row a full table scan returned, and one per key range an index read covered. Past 4096
+ranges, or 1 MiB of range keys, in one table it records that table as read in full instead, which
+bounds the record but makes any concurrent write to the table a conflict
+([transactions](transactions.md#what-serializable-checks)).
+
 A spilled sort, `DISTINCT` or `GROUP BY` streams its result to the client straight from the merge of
 its spill files, so a result larger than `--work-mem` is fine. Window functions spill too: each
 partition is evaluated in memory when it fits and from its spill file when it does not. What has to

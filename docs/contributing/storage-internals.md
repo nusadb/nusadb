@@ -170,10 +170,16 @@ Write admission uses the same snapshot as the reads, so a `v = v + 1` whose read
 concurrent commit aborts instead of losing the other update.
 
 `REPEATABLE READ` is snapshot isolation and permits write skew by design. `SERIALIZABLE` adds a
-commit-time check. It records the rows the transaction read and, for full table scans, the table
-as a whole. At commit it aborts with `40001` if a transaction that committed after its snapshot
-modified or deleted one of those rows, or inserted into a table it scanned in full. Reads through an
-index range are tracked row by row only, so a phantom insert into an index range is not detected.
+commit-time check. It records the rows a full table scan read together with the table as a whole,
+and for an index scan the key range the scan covered (`[lo, hi]`, or up to the key a capped scan
+stopped at), empty or not. At commit it aborts with `40001` if a transaction that committed after
+its snapshot did any of these: created, changed or deleted a row of a table it scanned in full;
+created or dead-stamped an entry inside a range it read (a key added, or moved into or out of the
+range); changed or deleted a row whose entry in such a range its snapshot sees. Every chain is
+walked from the newest version down, so an in-flight write on top of a committed one does not hide
+it. Past 4096 ranges (or 1 MiB of range keys) in one table the table is recorded as read in full
+instead, and a range over an index dropped since is checked as the whole table. Unique, primary key
+and foreign key probes read the latest committed state under key locks and are not recorded.
 Per-table write versions let the check skip tables nobody wrote.
 
 Because no lock waits, no wait cycle can form, and the engine never raises a deadlock error.

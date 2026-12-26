@@ -1463,7 +1463,7 @@ pub trait StorageEngine: Send + Sync {
     /// `O(range)`: an engine that materializes its scan must stop after `limit` visible rows for the
     /// `LIMIT` to actually bound the work. The default ignores the cap and returns the full directed
     /// scan (correct, but not early-stopping) — an engine overrides it to stop early. A capped scan
-    /// under `SERIALIZABLE` records only the rows it actually read (the first `limit`), the narrower
+    /// under `SERIALIZABLE` records as read only the keys up to the one it stopped at, the narrower
     /// read set an index-`LIMIT` produces, which is what a caller relying on ordered-scan pushdown
     /// must expect.
     fn index_scan_directed_limited(
