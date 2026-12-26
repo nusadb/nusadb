@@ -118,6 +118,26 @@ impl NameBindings {
         self
     }
 
+    /// The bindings without those to a temporary schema: a routine or a trigger never keeps one,
+    /// since a temporary schema's name is reused by other sessions, after a restart too. A name
+    /// whose binding is dropped is looked up in the kept path when the body runs.
+    #[must_use]
+    pub fn without_temporary(&self) -> Self {
+        let keep = |entries: &[(String, String)]| -> Vec<(String, String)> {
+            entries
+                .iter()
+                .filter(|(_, schema)| !schema.starts_with(crate::TEMP_SCHEMA_PREFIX))
+                .cloned()
+                .collect()
+        };
+        Self {
+            relations: keep(&self.relations),
+            sequences: keep(&self.sequences),
+            functions: keep(&self.functions),
+            types: keep(&self.types),
+        }
+    }
+
     /// Bind the relation `name` to `schema`, unless it is bound already (the first resolution of a
     /// name is the one a definition reads).
     pub(crate) fn bind_relation(&mut self, name: &str, schema: &str) {
@@ -620,7 +640,13 @@ impl Catalog for Bound<'_> {
         }
         self.inner.current_schema()
     }
+    // While the names of a routine body are recorded, no name resolves to the session's
+    // temporary schema: its name is another session's after this one ends (or the server
+    // restarts), so a binding to it would read that session's table.
     fn temp_schema(&self) -> Option<String> {
+        if self.answering_body().is_some() && super::recording_bindings_now() {
+            return None;
+        }
         self.inner.temp_schema()
     }
     fn session_timezone(&self) -> Option<String> {

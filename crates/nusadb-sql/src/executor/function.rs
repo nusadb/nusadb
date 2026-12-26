@@ -706,7 +706,8 @@ pub(super) fn run_create_function(
 
 /// What a routine made now keeps for its body's names: `names`, with only the schemas of its path
 /// that exist, so a schema made later under a name the path held never comes between the body
-/// and what it reads.
+/// and what it reads, and without any binding to a temporary schema, whose name another session
+/// gets later (see [`crate::analyzer::NameBindings::without_temporary`]).
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -716,12 +717,12 @@ pub(super) fn kept_names(
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let mut path = Vec::with_capacity(names.path.len());
     for schema in &names.path {
-        if schema_exists(engine, schema)? {
+        if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema_exists(engine, schema)? {
             path.push(schema.clone());
         }
     }
     Ok(crate::analyzer::RoutineNames {
-        bindings: names.bindings.clone(),
+        bindings: names.bindings.without_temporary(),
         path,
     })
 }

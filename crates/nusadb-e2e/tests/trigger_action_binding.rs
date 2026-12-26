@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use wire_session::{Db, ROOT, ok, one, open, refused};
+use nusadb_wire::{BackendMessage, Connection, FrontendMessage, handle_client};
+use tokio::task::JoinHandle;
+use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, send};
 
 /// A schema `alice` that `alice` may create in, first on her default path, and an audit table
 /// `alice` may write to.
@@ -226,4 +228,66 @@ async fn a_trigger_an_earlier_release_made_resolves_through_the_default_path() {
         "3"
     );
     ok(&mut root, "SELECT * FROM nusadb_triggers").await;
+}
+
+/// [`open`], also handing back the task serving the connection, so a test can wait for it to end
+/// before it opens the database again.
+async fn open_held(
+    engine: &Arc<dyn StorageEngine>,
+    user: &str,
+) -> (Conn, JoinHandle<std::io::Result<()>>) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::spawn(handle_client(server, Arc::clone(engine)));
+    let mut conn = Connection::new(client);
+    send(
+        &mut conn,
+        FrontendMessage::Startup {
+            major: 1,
+            minor: 0,
+            user: user.to_owned(),
+            database: "d".to_owned(),
+        },
+    )
+    .await;
+    while !matches!(next(&mut conn).await, BackendMessage::ReadyForQuery(_)) {}
+    (conn, handle)
+}
+
+/// A temporary table the action writes when the trigger is made is not bound: another session's
+/// temporary table of the name, while its maker is still connected, and the writer's own after a
+/// restart, are never written; the name resolves through the kept path alone.
+#[tokio::test]
+async fn a_trigger_action_never_binds_a_temporary_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("btree.wal");
+    {
+        let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&wal).unwrap());
+        let (mut root, root_task) = open_held(&engine, ROOT).await;
+        for sql in [
+            "CREATE ROLE alice LOGIN",
+            "CREATE TABLE src (id INT)",
+            "GRANT INSERT ON src TO alice",
+            "CREATE TEMP TABLE tt (v INT)",
+            "CREATE TRIGGER t_src AFTER INSERT ON src FOR EACH ROW INSERT INTO tt VALUES (NEW.id)",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        let (mut alice, alice_task) = open_held(&engine, "alice").await;
+        refused(&mut alice, "INSERT INTO src VALUES (1)", "42P01").await;
+        assert_eq!(one(&mut root, "SELECT count(*) FROM tt").await, "0");
+        drop((root, alice));
+        root_task.await.unwrap().unwrap();
+        alice_task.await.unwrap().unwrap();
+    }
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&wal).unwrap());
+    let mut alice = open(&engine, "alice").await;
+    ok(&mut alice, "CREATE TEMP TABLE tt (v INT)").await;
+    refused(&mut alice, "INSERT INTO src VALUES (2)", "42P01").await;
+    assert_eq!(one(&mut alice, "SELECT count(*) FROM tt").await, "0");
+    let mut root = open(&engine, ROOT).await;
+    ok(&mut root, "CREATE TABLE public.tt (v INT)").await;
+    ok(&mut root, "GRANT INSERT ON public.tt TO alice").await;
+    ok(&mut alice, "INSERT INTO src VALUES (3)").await;
+    assert_eq!(one(&mut root, "SELECT count(*) FROM public.tt").await, "1");
+    assert_eq!(one(&mut alice, "SELECT count(*) FROM tt").await, "0");
 }

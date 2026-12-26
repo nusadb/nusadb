@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use nusadb_btree::BtreeEngine;
 use nusadb_core::StorageEngine;
-use nusadb_wire::{BackendMessage, FrontendMessage};
+use nusadb_wire::{BackendMessage, Connection, FrontendMessage, handle_client};
+use tokio::task::JoinHandle;
 use wire_session::{Conn, Db, ROOT, next, ok, one, open, refused, run_as, send, session};
 
 /// The tables, functions and grants the tests share, made by `root` under the default path, and a
@@ -489,4 +490,69 @@ async fn error_message(conn: &mut Conn, sql: &str) -> String {
         }
     }
     refused.unwrap_or_else(|| panic!("`{sql}` should be refused"))
+}
+
+/// [`open`], also handing back the task serving the connection, so a test can wait for it to end
+/// before it opens the database again.
+async fn open_held(
+    engine: &Arc<dyn StorageEngine>,
+    user: &str,
+) -> (Conn, JoinHandle<std::io::Result<()>>) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::spawn(handle_client(server, Arc::clone(engine)));
+    let mut conn = Connection::new(client);
+    send(
+        &mut conn,
+        FrontendMessage::Startup {
+            major: 1,
+            minor: 0,
+            user: user.to_owned(),
+            database: "d".to_owned(),
+        },
+    )
+    .await;
+    while !matches!(next(&mut conn).await, BackendMessage::ReadyForQuery(_)) {}
+    (conn, handle)
+}
+
+/// A durable engine over `dir`, made or opened again.
+fn durable_engine(dir: &Path) -> Arc<dyn StorageEngine> {
+    Arc::new(BtreeEngine::open(dir.join("btree.wal")).expect("open the engine"))
+}
+
+/// A temporary table the body reads when the routine is made is not bound: a temporary schema's
+/// name is another session's once this one ends, or the server restarts. Another session's
+/// temporary table of the name, while its maker is still connected, and the caller's own after a
+/// restart, are never read; the name resolves through the kept path alone.
+#[tokio::test]
+async fn a_body_never_binds_a_temporary_table() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = durable_engine(dir.path());
+        let (mut root, root_task) = open_held(&engine, ROOT).await;
+        for sql in [
+            "CREATE ROLE alice LOGIN",
+            "CREATE TEMP TABLE tt (v TEXT)",
+            "INSERT INTO tt VALUES ('root-temp')",
+            "CREATE FUNCTION readtt() RETURNS TEXT LANGUAGE sql AS $$ SELECT (SELECT v FROM tt) $$",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        let (mut alice, alice_task) = open_held(&engine, "alice").await;
+        refused(&mut alice, "SELECT readtt()", "42P01").await;
+        refused(&mut root, "SELECT readtt()", "42P01").await;
+        drop((root, alice));
+        root_task.await.unwrap().unwrap();
+        alice_task.await.unwrap().unwrap();
+    }
+    let engine = durable_engine(dir.path());
+    let mut alice = open(&engine, "alice").await;
+    ok(&mut alice, "CREATE TEMP TABLE tt (v TEXT)").await;
+    ok(&mut alice, "INSERT INTO tt VALUES ('alice-temp')").await;
+    refused(&mut alice, "SELECT readtt()", "42P01").await;
+    let mut root = open(&engine, ROOT).await;
+    ok(&mut root, "CREATE TABLE public.tt (v TEXT)").await;
+    ok(&mut root, "INSERT INTO public.tt VALUES ('public')").await;
+    ok(&mut root, "GRANT SELECT ON public.tt TO alice").await;
+    assert_eq!(one(&mut alice, "SELECT readtt()").await, "public");
 }
