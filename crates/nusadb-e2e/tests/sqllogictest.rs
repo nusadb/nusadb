@@ -818,6 +818,11 @@ fn slt_p2_update_delete() {
 }
 
 #[test]
+fn slt_p2_update_grows_row_in_small_table() {
+    run_slt("tests/slt/p2_dml/update_grows_row_in_small_table.slt");
+}
+
+#[test]
 fn slt_p2_upsert() {
     run_slt("tests/slt/p2_dml/upsert.slt");
 }

@@ -709,6 +709,16 @@ impl<'s> ClusteredTree<'s> {
         right_id: PageId,
     ) -> Result<()> {
         let Some((mut parent_id, _stale_parent)) = path.pop() else {
+            if left_id != self.root {
+                // The root already split earlier in this same write: a leaf that splits into
+                // three publishes two separators, and the first one grew a new root over the
+                // node that split. The second separator goes into that root; growing another
+                // root here would leave the first one, and the leaf only it reached, out of the
+                // tree. Should the grown root not be the parent after all, the search by child
+                // below reports it rather than losing anything.
+                let grown = vec![(self.root, [0u8; nusadb_core::PAGE_SIZE])];
+                return self.publish_separator(grown, left_id, separator, right_id);
+            }
             // The root itself split: grow a new interior root over (left, right).
             let new_root = self.store.allocate_page()?;
             let mut page = [0u8; nusadb_core::PAGE_SIZE];
