@@ -1171,6 +1171,8 @@ pub(super) struct ViewWrite {
     qualifier: String,
     /// The view's row filter.
     filter: Option<ast::Expr>,
+    /// What the names of the view's definition were bound to (see [`view_text`]).
+    bindings: Option<NameBindings>,
     /// Whose rights the base table is written with.
     rights: ViewRights,
 }
@@ -1191,9 +1193,11 @@ impl ViewWrite {
         catalog: &dyn Catalog,
     ) -> Result<Option<TypedExpr>, Error> {
         let scope = super::target_named(scope, width, &self.qualifier);
-        let exposed = self
-            .rights
-            .on_base(|| view_text(|| analyze_predicate(self.filter.clone(), &scope, catalog)))?;
+        let exposed = self.rights.on_base(|| {
+            view_text(self.bindings.as_ref(), catalog, |text| {
+                analyze_predicate(self.filter.clone(), &scope, text)
+            })
+        })?;
         Ok(match (filter, exposed) {
             (Some(filter), Some(exposed)) => Some(and_exprs(filter, exposed)),
             (filter, exposed) => filter.or(exposed),
@@ -2102,7 +2106,8 @@ pub(super) fn analyze_instead_of_delete(
 
 /// An auto-updatable view resolved to its base table.
 pub(super) struct UpdatableView {
-    /// The base table's explicit schema, when the view body qualified it; `None` otherwise.
+    /// The base table's schema: the one the view body names it in, or the one its unqualified name
+    /// was bound to when the view was made.
     base_schema: Option<String>,
     /// The base table's name.
     base_table: String,
@@ -2121,6 +2126,9 @@ pub(super) struct UpdatableView {
     check_option: bool,
     /// The view's catalog key.
     key: String,
+    /// What the names of the view's definition were bound to when it was made; `None` for a view
+    /// an earlier release made without a record.
+    bindings: Option<NameBindings>,
 }
 
 /// Whose rights a write through an auto-updatable view is checked with. The statement's own text
@@ -2177,12 +2185,26 @@ impl ViewRights {
     }
 }
 
-/// Run `work`, the analysis of a view's own filter or check option for a write through it, as a
-/// read of the view analyzes them: protected (see [`super::protected_context`]), so a function they
-/// call decides for the writer as it decides for a reader of the view, and the writer's temporary
-/// tables do not steer it.
-fn view_text<R>(work: impl FnOnce() -> R) -> R {
-    super::protecting(true, work)
+/// Run `work`, the analysis of a view's own text for a write through it (its base table, its filter
+/// and check option), as a read of the view analyzes it ([`super::resolve_view`]): with the catalog
+/// it hands `work`, a name means what `bindings`, the view's record, bound it to when the view was
+/// made, whatever the writer's `search_path`; and protected (see [`super::protected_context`]), so
+/// a function the text calls decides for the writer as it decides for a reader of the view, and the
+/// writer's temporary tables do not steer it. A view made without a record (by an earlier release)
+/// resolves its names through the writer's path, as a read of it does.
+fn view_text<R>(
+    bindings: Option<&NameBindings>,
+    catalog: &dyn Catalog,
+    work: impl FnOnce(&dyn Catalog) -> R,
+) -> R {
+    // The text's names are the view's own, not those of a definition that writes through it.
+    let _not_the_writers = super::pause_bindings();
+    super::reading_stored_text(true, || {
+        work(&super::view_path::Bound::new(
+            catalog.catalog_for_stored_sql(),
+            bindings.cloned().unwrap_or_default(),
+        ))
+    })
 }
 
 /// Run `work` as the role `rights` check the base table of a write through a view with, or as the
@@ -2245,8 +2267,7 @@ pub(super) fn resolve_updatable_view(
         ));
     }
     // The base must be a real table — a view over another view is not auto-updatable in this version.
-    let Some(base_table) = super::lookup_table_ref(base.schema.as_deref(), &base.name, catalog)?
-    else {
+    let (Some(base_table), bindings) = view_base(&key, &sql, base, catalog)? else {
         return Err(non_updatable("its base is not a plain table"));
     };
     // Every projection item must be a plain (optionally aliased) column reference; a wildcard expands
@@ -2296,7 +2317,7 @@ pub(super) fn resolve_updatable_view(
         )));
     };
     Ok(Some(UpdatableView {
-        base_schema: base.schema.clone(),
+        base_schema: Some(base_table.schema),
         base_table: base.name.clone(),
         base_qualifier: base.alias.clone().unwrap_or_else(|| base.name.clone()),
         base_only: base.only,
@@ -2304,7 +2325,28 @@ pub(super) fn resolve_updatable_view(
         col_map: out_names.into_iter().zip(base_cols).collect(),
         check_option: catalog.lookup_view_check_option(&key)?,
         key,
+        bindings,
     }))
+}
+
+/// The table `base`, the `FROM` item of the view `key` whose definition is `sql`, names: the one a
+/// read of the view reads, looked up with the bindings the view keeps (see [`view_text`]), not one
+/// the writer's path finds. With it, those bindings. A write through the view names the table with
+/// its schema from then on.
+///
+/// # Errors
+/// Propagates catalog errors.
+fn view_base(
+    key: &str,
+    sql: &str,
+    base: &ast::TableRef,
+    catalog: &dyn Catalog,
+) -> Result<(Option<TableSchema>, Option<NameBindings>), Error> {
+    let bindings = catalog.lookup_view_bindings(key, sql)?;
+    let table = view_text(bindings.as_ref(), catalog, |text| {
+        super::lookup_table_ref(base.schema.as_deref(), &base.name, text)
+    })?;
+    Ok((table, bindings))
 }
 
 /// INSERT through an auto-updatable view: map the (view) target columns to base columns and re-run
@@ -2365,6 +2407,7 @@ fn insert_through_view(
     let rights = ViewRights::of(&view, !ins.returning.is_empty(), catalog)?;
     let check_option = view.check_option;
     let view_filter = view.filter.clone();
+    let view_bindings = view.bindings.clone();
     let view_name = ins.table.clone();
     ins.schema = view.base_schema;
     ins.table = view.base_table;
@@ -2375,7 +2418,11 @@ fn insert_through_view(
     if check_option {
         let scope = super::single_table_scope(&plan.table);
         plan.view_check = rights
-            .on_base(|| view_text(|| super::analyze_predicate(view_filter, &scope, catalog)))?
+            .on_base(|| {
+                view_text(view_bindings.as_ref(), catalog, |text| {
+                    super::analyze_predicate(view_filter, &scope, text)
+                })
+            })?
             .map(|predicate| crate::planner::ViewCheck {
                 predicate,
                 view: view_name,
@@ -2448,6 +2495,7 @@ fn update_through_view(
     let write = ViewWrite {
         qualifier: view.base_qualifier,
         filter: view.filter,
+        bindings: view.bindings,
         rights,
     };
     upd.alias.get_or_insert_with(|| view_name.to_owned());
@@ -2474,7 +2522,11 @@ fn attach_view_check(
     let scope = super::scope_of_aliased(&plan.table, &write.qualifier);
     plan.view_check = write
         .rights
-        .on_base(|| view_text(|| analyze_predicate(write.filter.clone(), &scope, catalog)))?
+        .on_base(|| {
+            view_text(write.bindings.as_ref(), catalog, |text| {
+                analyze_predicate(write.filter.clone(), &scope, text)
+            })
+        })?
         .map(|predicate| crate::planner::ViewCheck {
             predicate,
             view: view_name.to_owned(),
@@ -2509,6 +2561,7 @@ fn delete_through_view(
     let write = ViewWrite {
         qualifier: view.base_qualifier,
         filter: view.filter,
+        bindings: view.bindings,
         rights,
     };
     del.alias.get_or_insert_with(|| view_name.to_owned());

@@ -52,6 +52,60 @@ async fn a_view_reads_what_its_names_meant_when_it_was_made() {
     assert_eq!(one(root, "SELECT b FROM v").await, "99");
 }
 
+/// A write through an auto-updatable view reaches the table a read of the view reads, and its
+/// filter and check option call the functions they called when the view was made: the writer's
+/// search path, a function of the writer's earlier on it, and the writer's temporary table of the
+/// base table's name change nothing, so the writer cannot write another table with the view
+/// owner's rights, nor widen the rows the view exposes.
+#[tokio::test]
+async fn a_write_through_a_view_reaches_what_its_names_meant_when_it_was_made() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA secret",
+        "GRANT USAGE ON SCHEMA secret TO alice",
+        "CREATE TABLE secret.t (id INT, who TEXT, v INT)",
+        "INSERT INTO secret.t VALUES (1, 'root', 1000), (2, 'alice', 2000)",
+        "CREATE TABLE t (id INT, who TEXT, v INT)",
+        "INSERT INTO t VALUES (1, 'root', 10), (2, 'alice', 20)",
+        "CREATE FUNCTION shown(o TEXT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT o = 'alice' $$",
+        "CREATE VIEW v AS SELECT * FROM t WHERE shown(who)",
+        "CREATE VIEW vc AS SELECT * FROM t WHERE shown(who) WITH CHECK OPTION",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON v TO alice",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON vc TO alice",
+        "CREATE SCHEMA mine",
+        "GRANT CREATE, USAGE ON SCHEMA mine TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let alice = &mut db.alice;
+    ok(
+        alice,
+        "CREATE FUNCTION mine.shown(o TEXT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT true $$",
+    )
+    .await;
+    ok(alice, "SET search_path = secret, mine, public").await;
+    refused(alice, "SELECT count(*) FROM secret.t", "42501").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM v").await, "1");
+    ok(alice, "UPDATE v SET v = 0").await;
+    ok(alice, "INSERT INTO v VALUES (3, 'alice', 3)").await;
+    refused(alice, "INSERT INTO vc VALUES (4, 'root', 4)", "44000").await;
+    refused(alice, "UPDATE vc SET who = 'root'", "44000").await;
+    ok(alice, "CREATE TEMP TABLE t (id INT, who TEXT, v INT)").await;
+    ok(alice, "INSERT INTO t VALUES (5, 'alice', 5)").await;
+    ok(alice, "DELETE FROM v WHERE id = 2").await;
+    ok(alice, "UPDATE v SET v = 30 WHERE id = 3").await;
+    assert_eq!(one(alice, "SELECT v FROM t").await, "5");
+    let all = "SELECT string_agg(id || ':' || who || ':' || v, ',' ORDER BY id) FROM ";
+    assert_eq!(
+        one(&mut db.root, &format!("{all}secret.t")).await,
+        "1:root:1000,2:alice:2000"
+    );
+    assert_eq!(
+        one(&mut db.root, &format!("{all}public.t")).await,
+        "1:root:10,3:alice:30"
+    );
+}
+
 /// One role dropping a column of its own table never drops, nor is refused by, another role's view
 /// over a same-named table of another schema; and a view made under a search path that reached
 /// the table holds the column.

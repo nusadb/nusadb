@@ -2102,7 +2102,10 @@ reader's; a relation dropped since is not found (`42P01`), even when another sch
 the name. A view over its creator's temporary table is bound to that table: other sessions are
 refused it. The body of a function the view calls, SQL or NusaScript, resolves its own names where
 it is called, through the reader's `search_path`, as it does when a statement calls the function
-directly; the arguments the view passes it are bound with the view.
+directly; the arguments the view passes it are bound with the view. A statement that inserts,
+updates or deletes through an auto-updatable view reaches the table a read of the view reads, and
+the view's filter and check option call the functions a read of it calls, whatever the writer's
+`search_path` and temporary tables.
 A view created by an earlier release resolves through its
 reader's `search_path` until it is replaced. `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` judge a
 view by the relations it reads: a view that reads the column holds the change up (`2BP01`, or is
