@@ -416,6 +416,10 @@ fn bind_row_count(
     let Some(n) = *param else {
         return Ok(());
     };
+    // Reading names as positions leaves a count from a position as it is.
+    if QUALIFIER.with(|qualifier| qualifier.borrow().is_some()) {
+        return Ok(());
+    }
     let value = params
         .get(n)
         .ok_or_else(|| Error::UndefinedParameter(format!("parameter ${} was not bound", n + 1)))?;
@@ -682,7 +686,9 @@ fn count_frame_bound(bound: &ast::WindowFrameBound, max: &mut usize) {
 /// Replace each parameter reference in `expr`, the body of a SQL function, with the argument of the
 /// call, as the function is inlined or its body run. A parameter is referenced by position as `$n`
 /// (`args[n-1]`, parsed to [`ast::Expr::Parameter`]) or by name, as an unqualified identifier that
-/// is the `i`-th of `param_names` (`args[i]`). A qualified identifier (`t.x`) is never a parameter.
+/// is the `i`-th of `param_names` (`args[i]`). A qualified identifier (`t.x`) is not a parameter
+/// here (one qualified with the function's own name is read as `$n` first, see
+/// [`qualified_parameters`]).
 ///
 /// A reference by position is replaced everywhere, also inside the subqueries, common table
 /// expressions and derived tables of the body at any depth. A reference by name is replaced
@@ -691,7 +697,7 @@ fn count_frame_bound(bound: &ast::WindowFrameBound, max: &mut usize) {
 /// there. Unlike [`substitute_values`], this splices whole argument expressions. An argument in
 /// place of a whole `ORDER BY`, `GROUP BY` or `DISTINCT ON` key is wrapped so that it is read as a
 /// value, not as the position of an output column or as a constant key (see [`value_key`]), and so
-/// is a parameter's name left as such a key.
+/// is a parameter's name that is such a key outside the subqueries.
 ///
 /// # Errors
 /// [`Error::UndefinedParameter`] for a reference with no argument, and the errors of a `LIMIT` or
@@ -760,6 +766,57 @@ fn in_body_mode(
     substitute()
 }
 
+/// Read each identifier in `select`, the body of the SQL function `function`, that is qualified
+/// with the function's name and names one of its parameters (`function.x`) as that parameter's
+/// position (`$n`), at any depth: such a name says which it is, so it is the parameter even where
+/// a column of a table the body reads has the same name.
+///
+/// # Errors
+/// [`Error::UndefinedParameter`] for a position past the last parameter.
+pub(crate) fn qualified_parameters(
+    select: &mut ast::Select,
+    function: &str,
+    param_names: &[String],
+) -> Result<(), Error> {
+    /// Puts back what was in force before, also when the walk fails.
+    struct Restore(
+        Vec<(String, usize)>,
+        bool,
+        bool,
+        Option<(String, Vec<String>)>,
+    );
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMED.with(|named| *named.borrow_mut() = std::mem::take(&mut self.0));
+            KEYS_AS_VALUES.set(self.1);
+            IN_SUBQUERY.set(self.2);
+            QUALIFIER.with(|qualifier| *qualifier.borrow_mut() = self.3.take());
+        }
+    }
+    let _restore = Restore(
+        NAMED.with(|named| std::mem::take(&mut *named.borrow_mut())),
+        KEYS_AS_VALUES.replace(false),
+        IN_SUBQUERY.replace(false),
+        QUALIFIER
+            .with(|qualifier| qualifier.replace(Some((function.to_owned(), param_names.to_vec())))),
+    );
+    // Each position stands for itself, so the walk changes nothing else.
+    let positions: Vec<ast::Expr> = (0..param_names.len()).map(ast::Expr::Parameter).collect();
+    substitute_select(select, &positions)
+}
+
+/// The position [`qualified_parameters`] reads `table.column` as, if it is one.
+fn qualified_parameter(table: &str, column: &str) -> Option<usize> {
+    QUALIFIER.with(|qualifier| {
+        let qualifier = qualifier.borrow();
+        let (function, names) = qualifier.as_ref()?;
+        if function != table {
+            return None;
+        }
+        names.iter().position(|name| name == column)
+    })
+}
+
 thread_local! {
     /// Whether [`substitute_select`] wraps an argument put in place of a whole sort, grouping or
     /// `DISTINCT ON` key with [`value_key`]: set by [`substitute_param_exprs`] only.
@@ -771,6 +828,9 @@ thread_local! {
     /// Whether the body of a SQL function is being substituted inside one of its subqueries,
     /// where a parameter's name is left to the analyzer (see [`substitute_param_exprs`]).
     static IN_SUBQUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The function and its parameter names while [`qualified_parameters`] runs.
+    static QUALIFIER: std::cell::RefCell<Option<(String, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run `substitute` on a subquery, a common table expression or a derived table with the values
@@ -797,9 +857,11 @@ fn in_subquery(
 /// key that is a parameter of a SQL function (see [`substitute_param_exprs`]) is wrapped by
 /// [`value_key`].
 fn substitute_key(key: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
+    // Inside a subquery of a body a name is left to the analyzer, where a column of the same name
+    // wins: only a position is surely a parameter there.
     let is_parameter = match key {
         ast::Expr::Parameter(_) => true,
-        ast::Expr::Column(name) => is_bound_name(name),
+        ast::Expr::Column(name) => !IN_SUBQUERY.get() && is_bound_name(name),
         _ => false,
     };
     substitute_expr(key, params)?;
@@ -810,8 +872,7 @@ fn substitute_key(key: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error
     Ok(())
 }
 
-/// Whether `name` is one of the names bound to a value, inside a subquery of a SQL function body
-/// too.
+/// Whether `name` is one of the names bound to a value.
 fn is_bound_name(name: &str) -> bool {
     NAMED.with(|named| named.borrow().iter().any(|(bound, _)| bound == name))
 }
@@ -1071,7 +1132,13 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             }
             Ok(())
         },
-        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } | ast::Expr::Spliced(_) => Ok(()),
+        ast::Expr::QualifiedColumn { table, column } => {
+            if let Some(index) = qualified_parameter(table, column) {
+                *expr = ast::Expr::Parameter(index);
+            }
+            Ok(())
+        },
+        ast::Expr::Literal(_) | ast::Expr::Spliced(_) => Ok(()),
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             substitute_expr(left, params)?;
             substitute_expr(right, params)

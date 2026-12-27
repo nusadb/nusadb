@@ -309,7 +309,7 @@ pub(super) fn run_sql_function_body(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ast::Value, Error> {
-    let body = crate::analyzer::sql_function_body(&def.name, &def.body)?;
+    let body = crate::analyzer::sql_function_body(&def.name, &def.body, &def.param_names)?;
     let mut values = Vec::with_capacity(params.len());
     for (value, &ty) in params.iter().zip(param_tys) {
         super::eval::room_for_copy(value)?;
@@ -324,8 +324,23 @@ pub(super) fn run_sql_function_body(
             crate::analyzer::query_call(*select, &values, &def.param_names)?
         },
     };
-    // The body reads its own tables and the values of its parameters, and no other scope.
-    let params = crate::analyzer::BodyParams::here(&def.param_names, values, None);
+    // The body reads its own tables and the values of its parameters, and no other scope. A name
+    // inside a subquery that falls back to a parameter is read with no operand next to it to type
+    // a `NULL`, so a `NULL` there keeps the type of its argument.
+    let named = params
+        .iter()
+        .zip(param_tys)
+        .zip(values)
+        .map(|((value, &ty), expr)| match value {
+            ast::Value::Null => ast::Expr::Cast {
+                expr: Box::new(expr),
+                target: ty,
+                try_cast: false,
+            },
+            _ => expr,
+        })
+        .collect();
+    let params = crate::analyzer::BodyParams::here(&def.param_names, named, None);
     let value = crate::analyzer::running_sql_function_body(&def.name, || {
         crate::analyzer::with_body_names(
             crate::analyzer::enclosing_scopes_hidden(),

@@ -23,14 +23,20 @@ pub(crate) enum SqlFunctionBody {
     Query(Box<ast::Select>),
 }
 
-/// Read the body `body` of the SQL function `name`.
+/// Read the body `body` of the SQL function `name`, whose parameters are `param_names`. A name
+/// qualified with the function's name that names one of them (`name.x`) is read as that
+/// parameter's position ([`crate::params::qualified_parameters`]).
 ///
 /// # Errors
 /// `0A000` when the body is not a `SELECT` of a single expression, or holds what a SQL function
 /// body cannot (see [`crate::parser::sql_function_body_refusal`]; both are refused when the
 /// function is made, and a body stored before is refused here); a syntax error when the text does
 /// not parse.
-pub(crate) fn sql_function_body(name: &str, body: &str) -> Result<SqlFunctionBody, Error> {
+pub(crate) fn sql_function_body(
+    name: &str,
+    body: &str,
+    param_names: &[String],
+) -> Result<SqlFunctionBody, Error> {
     let ast::Statement::Select(mut select) = crate::parse(body)? else {
         return Err(Error::Unsupported(format!(
             "function `{name}` body is not a SELECT"
@@ -48,6 +54,9 @@ pub(crate) fn sql_function_body(name: &str, body: &str) -> Result<SqlFunctionBod
     }
     if let Some(refusal) = crate::parser::sql_function_body_refusal(&select) {
         return Err(Error::Unsupported(format!("function `{name}`: {refusal}")));
+    }
+    if !name.is_empty() && body.to_ascii_lowercase().contains(&format!("{name}.")) {
+        crate::params::qualified_parameters(&mut select, name, param_names)?;
     }
     if is_expression_only(&select)
         && let Some(ast::SelectItem::Expr { expr, .. }) = select.projection.pop()
@@ -130,6 +139,19 @@ pub(crate) fn name_outside_subqueries(expr: &ast::Expr, param_names: &[String]) 
         true
     });
     found.into_inner()
+}
+
+/// Whether `expr`, the expression of a body inlined in place of a call, holds a subquery.
+pub(crate) fn holds_a_subquery(expr: &ast::Expr) -> bool {
+    any_part(expr, &|part| {
+        matches!(
+            part,
+            ast::Expr::ScalarSubquery(_)
+                | ast::Expr::Exists { .. }
+                | ast::Expr::InSubquery { .. }
+                | ast::Expr::QuantifiedComparison { .. }
+        )
+    })
 }
 
 /// Whether `expr`, outside its subqueries, holds an aggregate, a window function or a
@@ -222,7 +244,7 @@ mod tests {
 
     fn is_query(body: &str) -> bool {
         matches!(
-            sql_function_body("f", body).unwrap(),
+            sql_function_body("f", body, &[]).unwrap(),
             SqlFunctionBody::Query(_)
         )
     }
@@ -266,7 +288,10 @@ mod tests {
     fn a_limit_from_a_parameter_is_refused() {
         for body in ["SELECT 1 LIMIT $1", "SELECT 1 OFFSET $1"] {
             assert!(
-                matches!(sql_function_body("f", body), Err(Error::Unsupported(_))),
+                matches!(
+                    sql_function_body("f", body, &[]),
+                    Err(Error::Unsupported(_))
+                ),
                 "{body}"
             );
         }
@@ -278,6 +303,7 @@ mod tests {
             "f",
             "SELECT x + $1 WHERE EXISTS (SELECT 1 FROM t WHERE a IN (SELECT b FROM u WHERE b = $1 \
              AND c = x)) GROUP BY x HAVING $1 > 0 ORDER BY x LIMIT 1",
+            &["x".to_owned()],
         )
         .unwrap() else {
             panic!("a query");
@@ -323,7 +349,7 @@ mod tests {
     #[test]
     fn a_name_outside_the_subqueries_must_be_a_parameter() {
         let names = ["x".to_owned()];
-        let body = |text: &str| match sql_function_body("f", text).unwrap() {
+        let body = |text: &str| match sql_function_body("f", text, &[]).unwrap() {
             SqlFunctionBody::Expr(expr) => expr,
             SqlFunctionBody::Query(_) => panic!("an expression"),
         };

@@ -59,7 +59,7 @@ use dml::*;
 use expr::*;
 use select::*;
 pub(crate) use sql_function_body::{
-    SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
+    SqlFunctionBody, holds_a_subquery, name_outside_subqueries, query_call, sql_function_body,
 };
 use typecheck::*;
 pub use view_path::{NameBindings, RoutineNames};
@@ -1417,7 +1417,18 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             let bindings = if cf.language == ast::FunctionLanguage::Sql && !cf.returns_trigger {
                 let types: Vec<Option<ColumnType>> = cf.params.iter().map(|p| Some(p.ty)).collect();
                 let param_names: Vec<String> = cf.params.iter().map(|p| p.name.clone()).collect();
-                sql_function_body_bindings(&cf.body, &param_names, &types, &path, catalog)
+                let (bindings, shadowed) = expr::shadowed_parameters(|| {
+                    sql_function_body_bindings(
+                        &cf.name,
+                        &cf.body,
+                        &param_names,
+                        &types,
+                        &path,
+                        catalog,
+                    )
+                });
+                note_shadowed_parameters(&cf.name, &param_names, &shadowed);
+                bindings
             } else {
                 body_names::script_body_bindings(&cf.body, &path, catalog)
             };
@@ -3549,13 +3560,31 @@ thread_local! {
 /// What the unqualified names of a SQL function's body resolve to through `path` alone (see
 /// [`expr::sql_function_body_bindings`]).
 pub(crate) fn sql_function_body_bindings(
+    name: &str,
     body: &str,
     param_names: &[String],
     param_types: &[Option<ColumnType>],
     path: &[String],
     catalog: &dyn Catalog,
 ) -> NameBindings {
-    expr::sql_function_body_bindings(body, param_names, param_types, path, catalog)
+    expr::sql_function_body_bindings(name, body, param_names, param_types, path, catalog)
+}
+
+/// Raise a notice, as the SQL function `function` is made, for each of its parameters whose name
+/// `shadowed` lists: inside a subquery of the body a column of a table the body reads has that
+/// name, and is read there instead of the parameter.
+fn note_shadowed_parameters(function: &str, param_names: &[String], shadowed: &[String]) {
+    for name in shadowed {
+        let position = param_names
+            .iter()
+            .position(|p| p == name)
+            .map_or(0, |i| i + 1);
+        crate::notice::notice(format!(
+            "in the body of function {function}(), \"{name}\" inside a subquery reads the column \
+             of that name, not the parameter: write ${position} or {function}.{name} to read the \
+             parameter, or rename it"
+        ));
+    }
 }
 
 /// What the unqualified names of a NusaScript body, or a procedure's SQL statements, resolve to

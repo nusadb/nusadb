@@ -712,3 +712,375 @@ async fn a_policy_reading_its_own_table_through_a_query_body_is_refused() {
     ok(&mut root, "CREATE POLICY pf ON r FOR SELECT USING (rf())").await;
     refused(&mut bob, "SELECT count(*) FROM r", "42P17").await;
 }
+
+/// An argument that is more than a value read where the call is (an aggregate, a window function,
+/// a subquery, a volatile call) is computed once, where the call is, also when the body reads its
+/// parameter inside a subquery: an aggregate counts the caller's rows, not the subquery's, and a
+/// volatile call runs once per call, not once per row the subquery reads.
+#[tokio::test]
+async fn an_argument_read_inside_a_subquery_of_the_body_is_computed_where_the_call_is() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE c (v INT, g INT)",
+        "INSERT INTO c VALUES (1, 1), (2, 0), (3, 1), (4, 0), (5, 1)",
+        "CREATE TABLE one (z INT)",
+        "INSERT INTO one VALUES (0)",
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION fe(x BIGINT) RETURNS BIGINT AS $$ SELECT (SELECT x FROM one) $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION fe1(x BIGINT) RETURNS BIGINT AS $$ SELECT (SELECT $1 FROM one) $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION ex(x BIGINT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM one \
+         WHERE x > 7) $$ LANGUAGE sql",
+        "CREATE FUNCTION distinct_f(x FLOAT) RETURNS BIGINT AS $$ SELECT (SELECT count(DISTINCT \
+         x) FROM c) $$ LANGUAGE sql",
+        "CREATE FUNCTION distinct_n(x BIGINT) RETURNS BIGINT AS $$ SELECT (SELECT count(DISTINCT \
+         x) FROM c) $$ LANGUAGE sql",
+        "CREATE TABLE names (who TEXT)",
+        "INSERT INTO names VALUES ('a')",
+        "CREATE FUNCTION named(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         names WHERE who = owner) $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for f in ["fe", "fe1"] {
+        assert_eq!(
+            column(&mut root, &format!("SELECT {f}(max(v)) FROM c")).await,
+            some(&["5"]),
+            "{f}"
+        );
+        assert_eq!(
+            column(&mut root, &format!("SELECT {f}(count(*)) FROM c")).await,
+            some(&["5"]),
+            "{f}"
+        );
+        assert_eq!(
+            ok(
+                &mut root,
+                &format!("SELECT g, {f}(sum(v)) FROM c GROUP BY g ORDER BY g")
+            )
+            .await,
+            vec![some(&["0", "6"]), some(&["1", "9"])],
+            "{f}"
+        );
+        assert_eq!(
+            column(
+                &mut root,
+                &format!("SELECT {f}(sum(v) OVER (ORDER BY v)) FROM c ORDER BY v")
+            )
+            .await,
+            some(&["1", "3", "6", "10", "15"]),
+            "{f}"
+        );
+        assert_eq!(
+            column(
+                &mut root,
+                &format!("SELECT count(*) FROM c HAVING {f}(max(v)) = 5")
+            )
+            .await,
+            some(&["5"]),
+            "{f}"
+        );
+        assert_eq!(
+            column(&mut root, &format!("SELECT {f}((SELECT max(v) FROM c))")).await,
+            some(&["5"]),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        ok(
+            &mut root,
+            "SELECT g, ex(sum(v)) FROM c GROUP BY g ORDER BY g"
+        )
+        .await,
+        vec![some(&["0", "false"]), some(&["1", "true"])]
+    );
+    // A subquery that finds no row gives a NULL of its type.
+    assert_eq!(
+        value(&mut root, "SELECT fe((SELECT max(v) FROM c WHERE v > 9))").await,
+        None
+    );
+    assert_eq!(
+        ok(
+            &mut root,
+            "SELECT named((SELECT max(who) FROM names)), named((SELECT max(who) FROM names \
+             WHERE false))"
+        )
+        .await,
+        vec![some(&["true", "false"])]
+    );
+    // A column is still read row by row.
+    assert_eq!(
+        column(&mut root, "SELECT fe(v) FROM c ORDER BY 1").await,
+        some(&["1", "2", "3", "4", "5"])
+    );
+    // A volatile argument is one value for the whole call.
+    assert_eq!(one(&mut root, "SELECT distinct_f(random())").await, "1");
+    assert_eq!(one(&mut root, "SELECT distinct_n(nextval('s'))").await, "1");
+    assert_eq!(one(&mut root, "SELECT nextval('s')").await, "2");
+    // A set-returning function is refused in an argument, as for a built-in.
+    refused(&mut root, "SELECT fe(generate_series(1, 3))", "0A000").await;
+    refused(&mut root, "SELECT abs(generate_series(1, 3))", "0A000").await;
+}
+
+/// Inside a subquery of a body, a column named like a parameter is the column wherever it is read:
+/// as a sort key, a grouping key, a `DISTINCT ON` key and as an output name, at any depth. A name
+/// no column answers there is the parameter, and as a whole key it is read as its value.
+#[tokio::test]
+async fn a_column_named_like_a_parameter_is_the_column_in_every_clause_of_a_subquery() {
+    let (_engine, mut root) = fresh().await;
+    ok(&mut root, "CREATE TABLE h (k INT, v INT)").await;
+    ok(&mut root, "INSERT INTO h VALUES (1, 10), (2, 20), (2, 30)").await;
+    for (function, body, want) in [
+        (
+            "oa(x INT) RETURNS INT",
+            "SELECT (SELECT v AS x FROM h ORDER BY x DESC LIMIT 1)",
+            "30",
+        ),
+        (
+            "oa2(x INT) RETURNS INT",
+            "SELECT (SELECT m FROM (SELECT v AS x, v AS m FROM h ORDER BY x DESC LIMIT 1) s)",
+            "30",
+        ),
+        (
+            "gbk(k INT) RETURNS BIGINT",
+            "SELECT (SELECT count(*) FROM (SELECT k FROM h GROUP BY k) s)",
+            "2",
+        ),
+        (
+            "gbk2(k INT) RETURNS BIGINT",
+            "SELECT (SELECT max(c) FROM (SELECT k, count(*) AS c FROM h GROUP BY k) s)",
+            "2",
+        ),
+        (
+            "gbk3(k INT) RETURNS BIGINT",
+            "SELECT (SELECT count(*) FROM (SELECT n FROM (SELECT k AS n FROM h GROUP BY k) s1) \
+             s2)",
+            "2",
+        ),
+        (
+            "obk(k INT) RETURNS INT",
+            "SELECT (SELECT v FROM h ORDER BY k DESC, v LIMIT 1)",
+            "20",
+        ),
+        (
+            "obk2(k INT) RETURNS INT",
+            "SELECT (SELECT w FROM (SELECT v AS w FROM h ORDER BY k DESC, v LIMIT 1) s)",
+            "20",
+        ),
+        (
+            "dok(k INT) RETURNS BIGINT",
+            "SELECT (SELECT count(*) FROM (SELECT DISTINCT ON (k) k, v FROM h ORDER BY k, v) s)",
+            "2",
+        ),
+        (
+            "ox(x INT) RETURNS INT",
+            "SELECT (SELECT v FROM h ORDER BY x, v DESC LIMIT 1)",
+            "30",
+        ),
+        (
+            "gx(x INT) RETURNS BIGINT",
+            "SELECT (SELECT count(*) FROM (SELECT x AS a, count(*) FROM h GROUP BY x) s)",
+            "1",
+        ),
+        (
+            "dx(x INT) RETURNS BIGINT",
+            "SELECT (SELECT count(*) FROM (SELECT DISTINCT ON (x) v FROM h ORDER BY x, v) s)",
+            "1",
+        ),
+    ] {
+        ok(
+            &mut root,
+            &format!("CREATE FUNCTION {function} AS $$ {body} $$ LANGUAGE sql"),
+        )
+        .await;
+        let name = &function[..function.find('(').unwrap()];
+        for arg in ["1", "2"] {
+            assert_eq!(
+                one(&mut root, &format!("SELECT {name}({arg})")).await,
+                want,
+                "{name}({arg})"
+            );
+        }
+    }
+}
+
+/// A body reads the tables of the database: a common table expression of the query that calls
+/// the function, named like one of them, does not take its place, in either form of body and at
+/// any depth. An argument still reads the caller's.
+#[tokio::test]
+async fn a_body_does_not_read_a_common_table_expression_of_the_caller() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE grants (who TEXT)",
+        "INSERT INTO grants VALUES ('alice')",
+        "CREATE TABLE one (z INT)",
+        "INSERT INTO one VALUES (0)",
+        "CREATE FUNCTION granted(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
+         FROM grants WHERE who = owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION granted2(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
+         FROM one WHERE EXISTS (SELECT 1 FROM grants WHERE who = $1)) $$ LANGUAGE sql",
+        "CREATE FUNCTION granted_q(owner TEXT) RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS \
+         (SELECT 1 FROM grants WHERE who = owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION plain(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$ LANGUAGE sql",
+        "CREATE FUNCTION nested(x BIGINT) RETURNS BIGINT AS $$ SELECT (SELECT x FROM one) $$ \
+         LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let cte = "WITH grants AS (SELECT 'bob'::TEXT AS who)";
+    for query in [
+        "SELECT granted('bob'), granted2('bob'), coalesce(granted_q('bob'), false)",
+        "SELECT (SELECT granted('bob')), (SELECT granted2('bob') FROM one), (SELECT \
+         coalesce(granted_q('bob'), false) FROM one)",
+    ] {
+        assert_eq!(
+            ok(&mut root, &format!("{cte} {query}")).await,
+            vec![some(&["false", "false", "false"])],
+            "{query}"
+        );
+    }
+    assert_eq!(
+        ok(
+            &mut root,
+            &format!(
+                "{cte}, x AS (SELECT granted('bob') AS a, granted2('bob') AS b FROM grants) \
+                 SELECT a, b FROM x"
+            )
+        )
+        .await,
+        vec![some(&["false", "false"])]
+    );
+    assert_eq!(
+        ok(
+            &mut root,
+            "WITH w AS (SELECT 'alice'::TEXT AS n) SELECT granted(n), granted2(n) FROM w"
+        )
+        .await,
+        vec![some(&["true", "true"])]
+    );
+    assert_eq!(
+        ok(
+            &mut root,
+            "WITH c AS (SELECT 7 AS v) SELECT plain((SELECT max(v) FROM c)), nested((SELECT \
+             max(v) FROM c))"
+        )
+        .await,
+        vec![some(&["7", "7"])]
+    );
+}
+
+/// A name qualified with the function's own name (`f.x`) is the parameter `x`, also inside a
+/// subquery where a column has the same name, in either form of body.
+#[tokio::test]
+async fn a_parameter_qualified_with_the_function_name_is_the_parameter() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE grants (who TEXT, owner TEXT)",
+        "INSERT INTO grants VALUES ('alice', 'alice')",
+        "CREATE TABLE one (z INT)",
+        "INSERT INTO one VALUES (0)",
+        "CREATE FUNCTION addq(x INT) RETURNS INT AS $$ SELECT addq.x + 1 $$ LANGUAGE sql",
+        "CREATE FUNCTION mayq(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         grants WHERE who = mayq.owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION mayq2(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         one WHERE EXISTS (SELECT 1 FROM grants WHERE who = MAYQ2.owner)) $$ LANGUAGE sql",
+        "CREATE FUNCTION mayqq(owner TEXT) RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS \
+         (SELECT 1 FROM grants WHERE who = mayqq.owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION may(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         grants WHERE who = owner) $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(one(&mut root, "SELECT addq(1)").await, "2");
+    assert_eq!(
+        ok(
+            &mut root,
+            "SELECT mayq('bob'), mayq('alice'), mayq2('bob'), mayq2('alice'), \
+             coalesce(mayqq('bob'), false), mayqq('alice')"
+        )
+        .await,
+        vec![some(&["false", "true", "false", "true", "false", "true"])]
+    );
+    // Unqualified, the column of the same name is read.
+    assert_eq!(one(&mut root, "SELECT may('bob')").await, "true");
+}
+
+/// Making a function whose body reads, inside a subquery, a column named like one of its
+/// parameters raises a notice saying the column is read there and how to read the parameter.
+#[tokio::test]
+async fn making_a_function_says_when_a_column_takes_the_place_of_a_parameter() {
+    let (engine, _) = fresh().await;
+    // Protocol minor 3 receives the notices a statement raises.
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(nusadb_wire::handle_client(server, Arc::clone(&engine)));
+    let mut root = nusadb_wire::Connection::new(client);
+    wire_session::send(
+        &mut root,
+        nusadb_wire::FrontendMessage::Startup {
+            major: 1,
+            minor: 3,
+            user: ROOT.to_owned(),
+            database: "d".to_owned(),
+        },
+    )
+    .await;
+    while !matches!(
+        wire_session::next(&mut root).await,
+        nusadb_wire::BackendMessage::ReadyForQuery(_)
+    ) {}
+    ok(&mut root, "CREATE TABLE grants (who TEXT, owner TEXT)").await;
+    for (sql, warned) in [
+        (
+            "CREATE FUNCTION may(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+             grants WHERE who = owner) $$ LANGUAGE sql",
+            true,
+        ),
+        (
+            "CREATE FUNCTION may1(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
+             FROM grants WHERE who = $1) $$ LANGUAGE sql",
+            false,
+        ),
+        (
+            "CREATE FUNCTION mayq(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
+             FROM grants WHERE who = mayq.owner) $$ LANGUAGE sql",
+            false,
+        ),
+        (
+            "CREATE FUNCTION other(z TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+             grants WHERE who = z) $$ LANGUAGE sql",
+            false,
+        ),
+    ] {
+        wire_session::send(
+            &mut root,
+            nusadb_wire::FrontendMessage::Query {
+                sql: sql.to_owned(),
+            },
+        )
+        .await;
+        let mut raised = Vec::new();
+        loop {
+            match wire_session::next(&mut root).await {
+                nusadb_wire::BackendMessage::NoticeResponse { message, .. } => {
+                    raised.push(message);
+                },
+                nusadb_wire::BackendMessage::Error { code, .. } => panic!("`{sql}`: {code}"),
+                nusadb_wire::BackendMessage::ReadyForQuery(_) => break,
+                _ => {},
+            }
+        }
+        if warned {
+            assert_eq!(raised.len(), 1, "{sql}: {raised:?}");
+            let message = &raised[0];
+            assert!(
+                message.contains("\"owner\" inside a subquery reads the column")
+                    && message.contains("$1")
+                    && message.contains("may.owner"),
+                "{message}"
+            );
+        } else {
+            assert!(raised.is_empty(), "{sql}: {raised:?}");
+        }
+    }
+}

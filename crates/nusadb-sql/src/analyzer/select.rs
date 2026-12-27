@@ -2450,6 +2450,27 @@ impl Drop for VisibleCtesGuard {
     }
 }
 
+/// The CTEs visible where a SQL function is called, for its arguments to read them again inside
+/// the body inlined there ([`with_cte_frame`]).
+pub(super) struct CteFrame(Vec<ResolvedCte>);
+
+/// The CTEs visible here (see [`CteFrame`]).
+pub(super) fn cte_frame_here() -> CteFrame {
+    CteFrame(visible_ctes())
+}
+
+/// Run `analyze` with the CTEs of `frame` visible, and only those; an empty frame shows none (the
+/// body of a SQL function names only relations of the database, as a view's does).
+pub(super) fn with_cte_frame<T>(frame: &CteFrame, analyze: impl FnOnce() -> T) -> T {
+    let _frame = push_visible_ctes(&frame.0);
+    analyze()
+}
+
+/// A frame of no CTEs (see [`with_cte_frame`]).
+pub(super) const fn no_cte_frame() -> CteFrame {
+    CteFrame(Vec::new())
+}
+
 /// The CTEs lexically visible at the current point (the top [`VISIBLE_CTES`] frame); empty at the top
 /// level. A nested `analyze_select` (a subquery, or a set-operation branch) inherits these.
 fn visible_ctes() -> Vec<ResolvedCte> {
@@ -4291,7 +4312,11 @@ pub(super) fn intern_group_key(
         other => other,
     };
     let typed = analyze_expr(effective, scope, catalog, None)?;
-    if matches!(typed.kind, TypedExprKind::Literal(_)) {
+    // A name inside the body of a SQL function that no column answers is the argument of the
+    // parameter of that name: grouping by it groups by its value, whatever the argument is.
+    let parameter =
+        matches!(effective, ast::Expr::Column(name) if super::body_parameter(name).is_some());
+    if matches!(typed.kind, TypedExprKind::Literal(_)) && !parameter {
         return Err(Error::InvalidColumnReference(
             "GROUP BY on a constant; group by a column or expression".to_owned(),
         ));

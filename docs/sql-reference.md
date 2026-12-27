@@ -2757,10 +2757,21 @@ meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are 
 
 In a SQL body a parameter is read wherever it is named, also inside the body's subqueries, common
 table expressions and derived tables, at any depth. Inside one of those, a column of a table the
-body reads wins over a parameter of the same name; write the parameter as `$n` to read it there.
-The body reads nothing else of where it is called: a name that is neither a parameter nor a
+body reads wins over a parameter of the same name, as a sort, grouping or `DISTINCT ON` key and
+as an output name too. To read the parameter there, write it as `$n` or qualify it with the
+function's name (`granted.owner` in a function `granted(owner TEXT)`); a name qualified so is
+always the parameter. `CREATE FUNCTION` raises a notice for each parameter a column takes the
+place of in this way.
+
+The body reads nothing else of where it is called. A name that is neither a parameter nor a
 column of a table the body names is refused with `42703` when the function is called, also when
-the query calling it has a column of that name.
+the query calling it has a column of that name, and a table the body names is the table of the
+database even when the query calling it has a common table expression of that name. An argument
+is read where the call is. When the body has a subquery, an argument that is more than a value
+read there (an aggregate such as `max(v)`, a window function, a subquery, a call of a volatile
+function such as `random()`, or of another user-defined function) is computed once, where the
+call is, and the body runs over its value: `f(count(*))` counts the caller's rows, and
+`f(random())` is one value for the whole call.
 
 After `RETURNS`, in any order with `LANGUAGE` and `AS`, a function may declare:
 

@@ -847,6 +847,7 @@ pub(super) fn rebind_function(
     let catalog = super::ExecCatalog::new(engine, txn);
     let bindings = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
         crate::analyzer::sql_function_body_bindings(
+            name,
             &f.body,
             &f.param_names,
             &input_types(f.param_count, &f.param_types),
