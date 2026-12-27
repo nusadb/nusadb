@@ -1359,7 +1359,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
                 return Ok(crate::analyzer::qualified_display(schema, name));
             }
             let mut path = running.names.path.clone();
-            if running.temporary_last {
+            if matches!(running.temporary(), crate::analyzer::Temporary::Any) {
                 path.extend(own);
             }
             path

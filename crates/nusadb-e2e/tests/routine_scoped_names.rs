@@ -874,33 +874,119 @@ async fn every_kind_a_routine_reads_holds_its_drop() {
     ok(&mut db.root, "DROP PROCEDURE kpr()").await;
 }
 
-/// A function that makes its temporary table only if it is missing does not read one its caller
-/// made first, nor one an earlier call made in the caller's session, which the caller could write:
-/// the call is refused rather than steered.
+/// A function a row-level security policy or a view calls reads only the temporary tables its own
+/// call made, never one its caller made first, so the caller cannot steer what the policy or the
+/// view returns; a statement that reaches the policy from a body the caller called directly is
+/// protected the same way. A `DROP TABLE` such a function runs never drops the caller's table.
 #[tokio::test]
-async fn a_temporary_table_the_caller_made_first_does_not_steer_a_function() {
+async fn a_temporary_table_the_caller_made_does_not_steer_a_policy_or_a_view() {
     let mut db = Db::new().await;
     for sql in [
         "CREATE FUNCTION mk() RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
          CREATE TEMP TABLE IF NOT EXISTS scratch (ok BOOLEAN); \
          RETURN coalesce((SELECT bool_or(ok) FROM scratch), false); END $$",
-        "GRANT EXECUTE ON FUNCTION mk() TO alice",
+        "CREATE FUNCTION dr() RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
+         DROP TABLE IF EXISTS scratch; RETURN true; END $$",
         "CREATE TABLE s3 (v TEXT)",
         "INSERT INTO s3 VALUES ('top')",
         "ALTER TABLE s3 ENABLE ROW LEVEL SECURITY",
         "GRANT SELECT ON s3 TO alice",
         "CREATE POLICY p3 ON s3 FOR SELECT USING (mk())",
+        "CREATE TABLE s4 (v TEXT)",
+        "INSERT INTO s4 VALUES ('top')",
+        "ALTER TABLE s4 ENABLE ROW LEVEL SECURITY",
+        "GRANT SELECT ON s4 TO alice",
+        "CREATE POLICY p4 ON s4 FOR SELECT USING (dr())",
+        "CREATE FUNCTION rd() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         RETURN (SELECT count(*) FROM s3); END $$",
+        "CREATE VIEW vmk AS SELECT mk() AS m",
+        "GRANT SELECT ON vmk TO alice",
+        "CREATE VIEW vdr AS SELECT dr() AS m",
+        "GRANT SELECT ON vdr TO alice",
     ] {
         ok(&mut db.root, sql).await;
     }
     ok(&mut db.alice, "CREATE TEMP TABLE scratch (ok BOOLEAN)").await;
     ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
-    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+    // Called directly, the function reads the session's table, as the session itself would.
+    assert_eq!(one(&mut db.alice, "SELECT mk()").await, "true");
     refused(&mut db.alice, "SELECT count(*) FROM s3", "42P01").await;
+    refused(&mut db.alice, "SELECT m FROM vmk", "42P01").await;
+    refused(&mut db.alice, "SELECT rd()", "42P01").await;
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM s4").await, "1");
+    assert_eq!(one(&mut db.alice, "SELECT m FROM vdr").await, "true");
+    assert_eq!(
+        one(&mut db.alice, "SELECT count(*) FROM scratch").await,
+        "1"
+    );
+    // Without one, the policy's call makes its own table and reads it.
     ok(&mut db.alice, "DROP TABLE scratch").await;
-    assert_eq!(one(&mut db.alice, "SELECT mk()").await, "false");
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM s3").await, "0");
     ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
-    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+    refused(&mut db.alice, "SELECT count(*) FROM s3", "42P01").await;
+    // A session running as the function's owner, or as a superuser, steers no one but itself.
+    assert_eq!(one(&mut db.root, "SELECT m FROM vmk").await, "false");
+    ok(&mut db.root, "INSERT INTO scratch VALUES (true)").await;
+    assert_eq!(one(&mut db.root, "SELECT m FROM vmk").await, "true");
+}
+
+/// A function the session calls itself works with the session's temporary tables as a statement
+/// of the session would, for a caller that does not own it: one that drops and makes its scratch
+/// table on each call, one that makes it only if it is missing, two that share a scratch name, and a
+/// helper that reads the table the function calling it made.
+#[tokio::test]
+async fn a_function_the_session_calls_works_with_its_temporary_tables() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE FUNCTION scr_ine(n INT) RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE IF NOT EXISTS scr (a INT); INSERT INTO scr VALUES (n); \
+         RETURN (SELECT count(*) FROM scr); END $$",
+        "CREATE FUNCTION scr_drop(n INT) RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         DROP TABLE IF EXISTS scr2; CREATE TEMP TABLE scr2 (a INT); \
+         INSERT INTO scr2 VALUES (n); RETURN (SELECT count(*) FROM scr2); END $$",
+        "CREATE FUNCTION pd1() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE wd (a INT); INSERT INTO wd VALUES (1); \
+         RETURN (SELECT count(*) FROM wd); END $$",
+        "CREATE FUNCTION pd2() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         DROP TABLE IF EXISTS wd; RETURN 0; END $$",
+        "CREATE FUNCTION helper_cnt() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         RETURN (SELECT count(*) FROM work5); END $$",
+        "CREATE FUNCTION outer5() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE work5 (a INT); INSERT INTO work5 VALUES (1), (2); \
+         RETURN helper_cnt(); END $$",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    for function in [
+        "scr_ine(INT)",
+        "scr_drop(INT)",
+        "pd1()",
+        "pd2()",
+        "helper_cnt()",
+        "outer5()",
+    ] {
+        ok(
+            &mut db.owner,
+            &format!("GRANT EXECUTE ON FUNCTION {function} TO alice"),
+        )
+        .await;
+    }
+    for (sql, want) in [
+        ("SELECT scr_ine(1)", "1"),
+        ("SELECT scr_ine(2)", "2"),
+        ("SELECT scr_drop(1)", "1"),
+        ("SELECT scr_drop(2)", "1"),
+        ("SELECT pd1()", "1"),
+        ("SELECT pd2()", "0"),
+        ("SELECT pd1()", "1"),
+        ("SELECT outer5()", "2"),
+    ] {
+        assert_eq!(one(&mut db.alice, sql).await, want, "{sql}");
+    }
+    assert_eq!(one(&mut db.alice, "SELECT count(*) FROM scr").await, "2");
+    ok(&mut db.alice, "BEGIN").await;
+    assert_eq!(one(&mut db.alice, "SELECT scr_ine(3)").await, "3");
+    ok(&mut db.alice, "ROLLBACK").await;
 }
 
 /// A schema the routine's owner owns vouches for an object in it only while no other role may

@@ -302,13 +302,13 @@ pub(super) fn run_call(
     // the session's temporary schema, for a temporary table the body makes.
     let body = super::function::RunningBody {
         names: std::sync::Arc::new(proc.names(engine, txn)?),
-        temporary_last: true,
         label: format!(
             "procedure {}()",
             crate::analyzer::qualified_display(&proc.schema, &proc.name)
         )
         .into(),
         made: std::rc::Rc::default(),
+        protected: super::function::RunningBody::call_is_protected(false),
     };
     body.refuse_frozen()?;
     let values = super::function::running_body(Some(body), || {

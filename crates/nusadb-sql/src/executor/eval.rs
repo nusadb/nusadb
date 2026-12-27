@@ -445,9 +445,9 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             // The body's statements resolve their names by the function's record.
             let body = super::function::RunningBody {
                 names: std::sync::Arc::clone(&def.names),
-                temporary_last: false,
                 label: std::sync::Arc::clone(&def.label),
                 made: std::rc::Rc::default(),
+                protected: super::function::RunningBody::call_is_protected(def.protected),
             };
             body.refuse_frozen()?;
             // A STRICT function does not run on a NULL argument: the call is NULL.

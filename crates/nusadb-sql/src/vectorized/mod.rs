@@ -600,6 +600,7 @@ mod tests {
                     prepared: None,
                     names: std::sync::Arc::default(),
                     label: "function f()".into(),
+                    protected: false,
                 }),
             },
             ty: ColumnType::BigInt,

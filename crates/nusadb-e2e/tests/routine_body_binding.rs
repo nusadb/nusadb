@@ -612,11 +612,11 @@ fn durable_engine(dir: &Path) -> Arc<dyn StorageEngine> {
 }
 
 /// A temporary table the body reads when the routine is made is not bound: a temporary schema's
-/// name is another session's once this one ends, or the server restarts. A function reads its
-/// caller's temporary table only when the caller runs as its owner or as a superuser: another
-/// session's temporary table of the name is never read, and neither is that of a caller whose
-/// own table would decide what the function returns. A table of the name made later by a
-/// superuser is read by the calls that find it.
+/// name is another session's once this one ends, or the server restarts. A session calling the
+/// function reads its own temporary table of the name, never another session's; a view calling it
+/// for that session reads it only when the session runs as the function's owner or as a superuser,
+/// as the session's table would otherwise decide what the view returns. A table of the name made
+/// later by a superuser in a schema the function keeps is read by the calls that find it.
 #[tokio::test]
 async fn a_body_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -630,14 +630,19 @@ async fn a_body_never_binds_a_temporary_table() {
             "CREATE FUNCTION readtt() RETURNS TEXT LANGUAGE sql AS $$ SELECT (SELECT v FROM tt) $$",
             "CREATE FUNCTION readtt_ns() RETURNS TEXT LANGUAGE nusascript AS \
              $$ BEGIN RETURN (SELECT v FROM tt); END $$",
+            "CREATE VIEW vtt AS SELECT readtt() AS v, readtt_ns() AS w",
+            "GRANT SELECT ON vtt TO alice",
         ] {
             ok(&mut root, sql).await;
         }
         let (mut alice, alice_task) = open_held(&engine, "alice").await;
+        refused(&mut alice, "SELECT readtt()", "42P01").await;
         ok(&mut alice, "CREATE TEMP TABLE tt (v TEXT)").await;
         ok(&mut alice, "INSERT INTO tt VALUES ('alice-temp')").await;
-        refused(&mut alice, "SELECT readtt()", "42P01").await;
-        refused(&mut alice, "SELECT readtt_ns()", "42P01").await;
+        assert_eq!(one(&mut alice, "SELECT readtt()").await, "alice-temp");
+        assert_eq!(one(&mut alice, "SELECT readtt_ns()").await, "alice-temp");
+        refused(&mut alice, "SELECT v FROM vtt", "42P01").await;
+        assert_eq!(one(&mut root, "SELECT w FROM vtt").await, "root-temp");
         assert_eq!(one(&mut root, "SELECT readtt()").await, "root-temp");
         assert_eq!(one(&mut root, "SELECT readtt_ns()").await, "root-temp");
         drop((root, alice));
@@ -648,7 +653,8 @@ async fn a_body_never_binds_a_temporary_table() {
     let mut alice = open(&engine, "alice").await;
     ok(&mut alice, "CREATE TEMP TABLE tt (v TEXT)").await;
     ok(&mut alice, "INSERT INTO tt VALUES ('alice-temp')").await;
-    refused(&mut alice, "SELECT readtt()", "42P01").await;
+    assert_eq!(one(&mut alice, "SELECT readtt()").await, "alice-temp");
+    refused(&mut alice, "SELECT w FROM vtt", "42P01").await;
     let mut root = open(&engine, ROOT).await;
     ok(&mut root, "CREATE TABLE public.tt (v TEXT)").await;
     ok(&mut root, "INSERT INTO public.tt VALUES ('public')").await;

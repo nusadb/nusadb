@@ -1953,6 +1953,12 @@ role owns) and search `routine_definition` of `information_schema.routines`, `ac
 `action_condition` of `information_schema.triggers`, and the expressions of
 `information_schema.nusadb_policies` for the name.
 
+A function that a row-level security policy, a view or a trigger calls no longer reads the
+temporary tables of the session it runs for, unless that session runs as the function's owner or as
+a superuser: it reads only a temporary table the same call made (see Routines and triggers in [the
+SQL reference](sql-reference.md#routines-and-triggers)). A function the session calls directly, a
+procedure, and a routine such a body calls in turn read the session's temporary tables as before.
+
 A routine and a trigger action made by this release keep the owner of each schema they name, and
 pass over a schema of that name that another role made since or was given since (see Routines and
 triggers in [the SQL reference](sql-reference.md#routines-and-triggers)). Run

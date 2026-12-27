@@ -7561,12 +7561,14 @@ fn analyze_routine_statement(
     match function::running() {
         Some(running) => {
             running.note_made(&stmt, &catalog);
-            crate::analyzer::in_routine_body_of(
-                &catalog,
-                &running.names,
-                running.temporary(),
-                |body| crate::analyze(stmt, body),
-            )
+            crate::analyzer::protecting(running.protected, || {
+                crate::analyzer::in_routine_body_of(
+                    &catalog,
+                    &running.names,
+                    running.temporary(),
+                    |body| crate::analyze(stmt, body),
+                )
+            })
             .map_err(|error| {
                 crate::analyzer::explain_dropped(error, &catalog, &running.names, &running.label)
             })

@@ -514,31 +514,40 @@ thread_local! {
 pub(super) struct RunningBody {
     /// What its statements resolve their names through.
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
-    /// Whether the session's temporary schema is looked in after its path (a procedure's body).
-    pub temporary_last: bool,
     /// The routine or trigger, as an error from one of its statements names it.
     pub label: std::sync::Arc<str>,
     /// The temporary tables this run of a function's body made, which its statements read after
     /// its path.
     pub made: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// Whether it runs where its result decides something for another role than the session's
+    /// (see [`crate::analyzer::protected_context`]): called from a view, a policy, a materialized
+    /// view, a trigger, or a body running so.
+    pub protected: bool,
 }
 
 impl RunningBody {
     /// Which tables of the session's temporary schema its statements read by a name its record and
-    /// its path do not hold: any for a procedure; for a function, those its call made, or any when
-    /// its caller runs as its owner or as a superuser; none for a trigger's action, which runs for
-    /// whoever writes the table.
+    /// its path do not hold. None for a trigger's action, which runs for whoever writes the table.
+    /// Any for a routine the session calls itself, as its own statements would. In a protected run,
+    /// those its call made, or any when the session runs as its owner or as a superuser (see
+    /// [`crate::analyzer::Temporary`]), so that the caller's temporary tables cannot steer it.
     pub(super) fn temporary(&self) -> crate::analyzer::Temporary {
-        if self.temporary_last {
-            return crate::analyzer::Temporary::Any;
-        }
         if matches!(
             self.names.of,
             Some(crate::analyzer::RoutineOf::Trigger { .. })
         ) {
             return crate::analyzer::Temporary::None;
         }
+        if !self.protected {
+            return crate::analyzer::Temporary::Any;
+        }
         crate::analyzer::Temporary::Made(self.made.borrow().clone())
+    }
+
+    /// Whether a call made now runs protected: `called` (the call's own mark, from where it was
+    /// analyzed), or a protected body is running on this thread.
+    pub(super) fn call_is_protected(called: bool) -> bool {
+        called || running().is_some_and(|body| body.protected)
     }
 
     /// Note that `stmt`, one of its statements about to run, makes the temporary table it names.

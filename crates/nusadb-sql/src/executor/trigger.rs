@@ -1712,7 +1712,6 @@ fn fire_one(
     );
     let body = super::function::RunningBody {
         names,
-        temporary_last: false,
         label: format!(
             "trigger {} on {}",
             trig.name,
@@ -1720,6 +1719,7 @@ fn fire_one(
         )
         .into(),
         made: std::rc::Rc::default(),
+        protected: true,
     };
     body.refuse_frozen()?;
     super::function::running_body(Some(body), || {
@@ -1790,13 +1790,13 @@ fn fire_trigger_function(
     // The body's names resolve by the function's record, whoever writes the table.
     let body = super::function::RunningBody {
         names: def.names,
-        temporary_last: false,
         label: format!(
             "function {}()",
             crate::analyzer::qualified_display(&def.schema, func_name)
         )
         .into(),
         made: std::rc::Rc::default(),
+        protected: true,
     };
     body.refuse_frozen()?;
     let (env, returned) = super::function::running_body(Some(body), || {

@@ -4065,10 +4065,41 @@ pub(crate) fn reading_stored_text<R>(stored: bool, work: impl FnOnce() -> R) -> 
     }
     let _restore = Restore(STORED_TEXT.with(|cell| cell.replace(stored)));
     if stored {
-        reading_routine_body(None, work)
+        protecting(true, || reading_routine_body(None, work))
     } else {
         work()
     }
+}
+
+thread_local! {
+    /// Whether what is analyzed now decides something for a role other than the one running the
+    /// statement ([`protected_context`]).
+    static PROTECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` inside a protected context when `on` is set (see [`protected_context`]); a context
+/// already protected stays so, also when `on` is not.
+pub(crate) fn protecting<R>(on: bool, work: impl FnOnce() -> R) -> R {
+    /// Puts back the outer answer.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROTECTED.with(|cell| cell.set(self.0));
+        }
+    }
+    let outer = PROTECTED.with(std::cell::Cell::get);
+    let _restore = Restore(outer);
+    PROTECTED.with(|cell| cell.set(outer || on));
+    work()
+}
+
+/// Whether the expression analyzed now is part of a stored definition that decides something for
+/// whoever reads or writes through it (a view, a policy, a materialized view's body, a trigger's
+/// `WHEN` or action), or of a routine body called from one. A function called there reads only the
+/// temporary tables its own call makes, so that the caller's temporary tables cannot steer it; a
+/// function the session calls itself reads them as any statement of the session does.
+pub(crate) fn protected_context() -> bool {
+    PROTECTED.with(std::cell::Cell::get)
 }
 
 thread_local! {

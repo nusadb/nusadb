@@ -3233,6 +3233,10 @@ pub struct NusaCallDef {
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
     /// The function as an error from its body names it (`function f()`).
     pub label: std::sync::Arc<str>,
+    /// Whether the call is made where its result decides something for another role (a policy, a
+    /// view, a trigger, or a body called from one): its body then reads only the temporary tables
+    /// the call makes.
+    pub protected: bool,
 }
 
 /// The body of a SQL function analyzed for a call run per row: an expression over a row holding

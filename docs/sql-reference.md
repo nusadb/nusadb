@@ -2971,19 +2971,23 @@ call fails, naming the routine (`table app.gate bound by function allowed() when
 longer exists`, `42P01` for a table or view, `42883` for a function, `42704` for a type), and
 another schema's object of the name never stands in for it. A name that named nothing when the
 routine was made is looked up in the kept schemas, in order, at each call, and read as described
-below. The `search_path` of the calling session plays no part, and neither do its temporary tables
-and sequences, except that a procedure's statements look in the session's temporary schema after
-the kept schemas, so that a procedure can work with a temporary table its caller made before or
-after it, and a NusaScript function's statements look there for a temporary table the same call of
-the function made with `CREATE TEMP TABLE`, and for any temporary table of a caller that runs as
-the function's owner or as a superuser. A `CREATE TEMP TABLE IF NOT EXISTS` that finds the table
-already there makes nothing, so the call does not read that table, whether the caller made it or an
-earlier call of the function did in the same session (the caller could have written it since): the
-statement that reads it fails with `42P01`. A function that keeps a scratch table across calls
-drops it first, or is a procedure. A function never reads the temporary table of another
-caller: such a caller could otherwise decide what a function a policy or a view calls returns. A
-temporary table never hides an object the kept schemas hold. A routine is never looked up in a
-temporary schema, and neither is a type, which no temporary schema holds.
+below. The `search_path` of the calling session plays no part. Its temporary tables and sequences
+are looked in after the kept schemas when the session calls the routine itself: a procedure a
+`CALL` runs, a function a statement of the session calls directly, and a routine such a body calls
+in turn. Such a body works with a scratch table as the session would, whether it drops and makes
+it on each call, makes it with `CREATE TEMP TABLE IF NOT EXISTS` and empties it, shares its name
+with another function, or reads one the function that called it made. A function that runs for
+another role is protected instead: one a row-level security policy calls, one a view calls (a
+materialized view as it is refreshed included), a trigger's action or `WHEN` and anything a
+function called there calls in turn, also when the statement that reaches the policy or the view
+is itself inside a body the session called directly. Such a body reads only a temporary table the
+same call made with `CREATE TEMP TABLE`, and a temporary table of a caller that runs as the
+function's owner or as a superuser: a `CREATE TEMP TABLE IF NOT EXISTS` that finds the table
+already there makes nothing, so the call does not read it (`42P01`), and a `DROP TABLE` of a bare
+name drops only a table the call made, never the caller's. The statement `CREATE TRIGGER` keeps as
+a trigger's action reads no temporary table at all. Without this, a caller's temporary table could decide what a policy or a view
+returns to that caller. A temporary table never hides an object the kept schemas hold. A routine
+is never looked up in a temporary schema, and neither is a type, which no temporary schema holds.
 
 A routine may be made before the objects its body reads, as a dump that writes
 functions before tables. `CREATE` then raises a `NOTICE` naming each table, view, sequence, function
