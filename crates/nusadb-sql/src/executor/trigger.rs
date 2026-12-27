@@ -413,56 +413,6 @@ pub(super) fn record_legacy_triggers(
     Ok(frozen)
 }
 
-/// Apply `update` to the complete record of the trigger `name` on the table `table` of `schema`
-/// and write it back when `update` says it changed it; whether it was written.
-///
-/// # Errors
-/// Propagates storage errors.
-pub(super) fn rerecord_trigger(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    (schema, table, name): (&str, &str, &str),
-    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
-) -> Result<bool, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
-        return Ok(false);
-    };
-    let mut found = None;
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = decode_catalog_row(&bytes)?;
-        if let (
-            Some(ast::Value::Text(n)),
-            Some(ast::Value::Text(t)),
-            Some(ast::Value::Text(s)),
-            Some(ast::Value::Text(record)),
-        ) = (row.first(), row.get(1), row.get(8), row.get(9))
-            && n == name
-            && t == table
-            && s == schema
-            && crate::analyzer::RoutineNames::is_complete(record)
-        {
-            let names = crate::analyzer::RoutineNames::decode(record);
-            found = Some((tid, row, names));
-            break;
-        }
-    }
-    drop(scan);
-    let Some((tid, mut row, Some(mut names))) = found else {
-        return Ok(false);
-    };
-    if !update(&mut names) {
-        return Ok(false);
-    }
-    if let Some(slot) = row.get_mut(9) {
-        *slot = ast::Value::Text(names.encode());
-    }
-    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &row, |v| {
-        row::encode(v, &TRIGGER_CATALOG_SCHEMA)
-    })?;
-    Ok(true)
-}
-
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
 /// (an earlier release made it, or one wrote its row back): the default path, `"$user", public`,
 /// with the owner of the table as `$user`.

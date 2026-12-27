@@ -353,10 +353,10 @@ pub struct RoutineNames {
     /// found as the routine is read (see [`RoutineNames::distrust`]).
     pub distrusted: Vec<String>,
     /// The objects the body reached when the record was kept that its bindings do not hold (one it
-    /// names qualified, a procedure it calls), and those a call has bound since by a qualified
-    /// name, as `(kind, schema, name)`. Each is read as it is, whoever owns it. Any other object
-    /// a call reaches, through the path or by a qualified name, is bound only when the routine's
-    /// owner can vouch for it.
+    /// names qualified, a procedure it calls), as `(kind, schema, name)`. Each is read as it is,
+    /// whoever owns it. Any other object a call reaches, through the path or by a qualified name,
+    /// is read only when the routine's owner can vouch for it, checked at each call
+    /// (`crate::executor` keeps no record of it).
     pub reached: Vec<(ReadKind, String, String)>,
     /// The objects an unqualified name of the body resolved to when this release first opened the
     /// database an earlier release made it in, that neither its owner nor a superuser owns, in a
@@ -1053,14 +1053,8 @@ impl<'a> Bound<'a> {
 
     /// Note that the body reached the object `name` of `schema` of `kind`, which exists: while its
     /// names are recorded, as one it reached ([`RoutineNames::reached`]); as it runs, admitted
-    /// ([`Self::admit`]). `unqualified` says the body named it without its schema.
-    fn reach(
-        &self,
-        kind: ReadKind,
-        schema: &str,
-        name: &str,
-        unqualified: bool,
-    ) -> Result<(), Error> {
+    /// ([`Self::admit`]).
+    fn reach(&self, kind: ReadKind, schema: &str, name: &str) -> Result<(), Error> {
         let Some(body) = self.answering_body() else {
             return Ok(());
         };
@@ -1068,7 +1062,7 @@ impl<'a> Bound<'a> {
             super::note_body_found(kind, schema, name);
             return Ok(());
         }
-        self.admit(body, kind, schema, name, unqualified)
+        self.admit(body, kind, schema, name)
     }
 
     /// Whether a call of the body may read the object `name` of `schema` of `kind` that it reached.
@@ -1076,18 +1070,12 @@ impl<'a> Bound<'a> {
     /// reached ([`RoutineNames::reached`]); when the object is in the session's temporary schema,
     /// which only a name the path does not hold reaches and which is never recorded; and when the
     /// routine's owner (its table's owner, for a trigger) owns it, a superuser owns it, or it is in
-    /// a schema other than the default one that the routine's owner owns. An object admitted so is
-    /// bound for later calls ([`super::note_late_binding`]). Any other object is refused with
+    /// a schema other than the default one that the routine's owner owns and in which no other role
+    /// may create ([`Catalog::schema_create_shared`]). An object admitted so is read by this
+    /// analysis only; the next call checks it again. Any other object is refused with
     /// `42501`, naming the routine and the object: whoever may create in a schema of the path, or
     /// in a schema the body names, would otherwise decide what the body reads for every caller.
-    fn admit(
-        &self,
-        body: &Body,
-        kind: ReadKind,
-        schema: &str,
-        name: &str,
-        unqualified: bool,
-    ) -> Result<(), Error> {
+    fn admit(&self, body: &Body, kind: ReadKind, schema: &str, name: &str) -> Result<(), Error> {
         let Some(of) = &body.names.of else {
             return Ok(());
         };
@@ -1114,7 +1102,8 @@ impl<'a> Bound<'a> {
         let admitted = object_owner == routine_owner
             || self.inner.role_is_superuser(&object_owner)?
             || (schema != nusadb_core::PUBLIC_SCHEMA
-                && self.owner(body, ObjectKind::Schema, schema, schema)? == routine_owner);
+                && self.owner(body, ObjectKind::Schema, schema, schema)? == routine_owner
+                && !self.inner.schema_create_shared(schema, &routine_owner)?);
         if !admitted {
             let label = of.label();
             let whose = if matches!(of, RoutineOf::Trigger { .. }) {
@@ -1129,8 +1118,8 @@ impl<'a> Bound<'a> {
             let refusal = (
                 format!(
                     "{label} reads {} {shown}, which {object_owner} owns; a name not bound when \
-                     {label} was made binds only to an object {whose} or a superuser owns, or one \
-                     in a schema {whose} owns",
+                     {label} was made reads only an object {whose} or a superuser owns, or one in \
+                     a schema only {whose} may create in; drop that object or qualify the name",
                     kind.word()
                 ),
                 "42501",
@@ -1145,13 +1134,6 @@ impl<'a> Bound<'a> {
         body.admitted
             .borrow_mut()
             .push((kind, schema.to_owned(), name.to_owned()));
-        super::note_late_binding(super::LateBinding {
-            of: of.clone(),
-            kind,
-            schema: schema.to_owned(),
-            name: name.to_owned(),
-            unqualified,
-        });
         Ok(())
     }
 
@@ -1162,7 +1144,7 @@ impl<'a> Bound<'a> {
         if super::recording_body_now() {
             return schema;
         }
-        match self.admit(body, kind, &schema, name, true) {
+        match self.admit(body, kind, &schema, name) {
             Ok(()) => schema,
             Err(_) => REFUSED_SCHEMA.to_owned(),
         }
@@ -1330,7 +1312,7 @@ impl Catalog for Bound<'_> {
             }
             let found = self.inner.lookup_table(name)?;
             if found.is_some() {
-                self.reach(ReadKind::Relation, schema, bare, false)?;
+                self.reach(ReadKind::Relation, schema, bare)?;
             }
             return Ok(found);
         }
@@ -1357,7 +1339,7 @@ impl Catalog for Bound<'_> {
         }
         let found = self.inner.lookup_table_in(schema, name)?;
         if found.is_some() {
-            self.reach(ReadKind::Relation, schema, name, false)?;
+            self.reach(ReadKind::Relation, schema, name)?;
         }
         Ok(found)
     }
@@ -1410,7 +1392,7 @@ impl Catalog for Bound<'_> {
         }
         let found = self.inner.lookup_function_in(schema, name)?;
         if found.is_some() {
-            self.reach(ReadKind::Function, schema, name, false)?;
+            self.reach(ReadKind::Function, schema, name)?;
         }
         Ok(found)
     }
@@ -1424,7 +1406,7 @@ impl Catalog for Bound<'_> {
         {
             for schema in Self::routine_schemas(body) {
                 if let Some(found) = self.inner.lookup_procedure(Some(schema), name)? {
-                    self.reach(ReadKind::Procedure, schema, name, false)?;
+                    self.reach(ReadKind::Procedure, schema, name)?;
                     return Ok(Some(found));
                 }
             }
@@ -1442,7 +1424,7 @@ impl Catalog for Bound<'_> {
         if let Some(schema) = schema
             && found.is_some()
         {
-            self.reach(ReadKind::Procedure, schema, name, false)?;
+            self.reach(ReadKind::Procedure, schema, name)?;
         }
         Ok(found)
     }
@@ -1523,7 +1505,6 @@ impl Catalog for Bound<'_> {
                 ReadKind::Relation,
                 schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
                 bare,
-                false,
             )?;
         }
         Ok(found)
@@ -1558,7 +1539,7 @@ impl Catalog for Bound<'_> {
         }
         let found = self.inner.sequence_in(schema, name)?;
         if found {
-            self.reach(ReadKind::Sequence, schema, name, false)?;
+            self.reach(ReadKind::Sequence, schema, name)?;
         }
         Ok(found)
     }
@@ -1574,7 +1555,7 @@ impl Catalog for Bound<'_> {
         if let Some(body) = self.answering_body() {
             for schema in Self::routine_schemas(body) {
                 if let Some(found) = self.inner.lookup_function_in(schema, name)? {
-                    self.reach(ReadKind::Function, schema, name, true)?;
+                    self.reach(ReadKind::Function, schema, name)?;
                     return Ok(Some(found));
                 }
             }
@@ -1644,7 +1625,7 @@ impl Catalog for Bound<'_> {
             && found.as_deref() == Some(schema)
             && self.answering_body().is_some()
         {
-            self.reach(ReadKind::Type, schema, name, false)?;
+            self.reach(ReadKind::Type, schema, name)?;
         }
         Ok(found)
     }
@@ -1731,6 +1712,9 @@ impl Catalog for Bound<'_> {
     }
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
         self.inner.role_is_superuser(role)
+    }
+    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
+        self.inner.schema_create_shared(schema, owner)
     }
 }
 

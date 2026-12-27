@@ -1379,7 +1379,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
                 && !running.names.reached.iter().any(|(kind, s, n)| {
                     *kind == crate::analyzer::ReadKind::Sequence && *s == schema && n == name
                 })
-                && !super::late_bindings::admitted(
+                && !super::vouched::admitted(
                     engine,
                     txn,
                     of,
@@ -1391,7 +1391,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
                 return Err(Error::Coded {
                     message: format!(
                         "{} reads sequence {schema}.{name}, which neither its owner nor a \
-                         superuser owns, in a schema its owner does not own",
+                         superuser owns, in a schema not only its owner may create in",
                         of.label()
                     ),
                     sqlstate: "42501",

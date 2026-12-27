@@ -869,8 +869,8 @@ pub(super) fn kept_names(
                 "its owner"
             };
             crate::notice::notice(format!(
-                "{label} reads {}, not found yet: the first call that finds one binds it, if \
-                 {whose} or a superuser owns it, or it is in a schema {whose} owns",
+                "{label} reads {}, not found yet: each call reads one only if {whose} or a \
+                 superuser owns it, or it is in a schema only {whose} may create in",
                 unbound.join(", ")
             ));
         }
@@ -1241,48 +1241,6 @@ pub(super) fn record_legacy_functions(
         })?;
     }
     Ok(frozen)
-}
-
-/// Apply `update` to the complete record of the function `name` of `schema` and write it back when
-/// `update` says it changed it; whether it was written.
-///
-/// # Errors
-/// Propagates storage errors.
-pub(super) fn rerecord_function(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    name: &str,
-    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
-) -> Result<bool, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
-        return Ok(false);
-    };
-    let mut found = None;
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let f = decode_function_row(&bytes)?;
-        if f.complete && f.schema == schema && f.name == name {
-            found = Some((tid, bytes, f));
-            break;
-        }
-    }
-    drop(scan);
-    let Some((tid, bytes, f)) = found else {
-        return Ok(false);
-    };
-    let Some(mut names) = f.record else {
-        return Ok(false);
-    };
-    if !update(&mut names) {
-        return Ok(false);
-    }
-    let mut values = declared_columns(&bytes)?;
-    values.push(ast::Value::Text(names.encode()));
-    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
-        row::encode(v, &FUNCTION_CATALOG_SCHEMA)
-    })?;
-    Ok(true)
 }
 
 /// The nine declared columns of the catalog row `bytes`, of whatever shape it was written in: a

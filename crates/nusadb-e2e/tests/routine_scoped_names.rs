@@ -1,10 +1,12 @@
 //! Every table a routine body or a trigger action names is bound when it is made, whatever comes
 //! before it in the statement: a parameter, a declared variable, a loop variable, a
 //! `SELECT ... INTO` target, a name it assigns to, a field of `NEW` or `OLD`, a trigger variable,
-//! or a statement of an exception handler. A name that resolves to nothing then is bound at the
-//! first call that finds an object its owner may vouch for (one its owner or a superuser owns, or
-//! one in a schema its owner owns), and refused with `42501` when another role's object answers
-//! it; the binding is kept, so later calls read the same object and a drop of it is refused.
+//! or a statement of an exception handler. A name that resolves to nothing then is looked up at
+//! each call, which reads the object it finds only when the routine's owner may vouch for it (its
+//! owner or a superuser owns it, or it is in a schema its owner owns and no other role may create
+//! in), and is refused with `42501` when another role's object answers it. A call writes nothing
+//! about what it found, so it never conflicts with its caller's transaction, and every kind of
+//! object a routine was bound to when it was made holds up its drop.
 //!
 //! The fixture `earlier_release_scoped_names.wal` is the log of a data directory the release
 //! before this one wrote, with the roles `bob`, `carol` and `mallory`, and:
@@ -230,7 +232,8 @@ async fn a_policy_gate_reading_its_table_after_a_parameter_keeps_it() {
 
 /// A routine or trigger made before its table, as a dump writes functions first, works once the
 /// table exists, made by its owner or a superuser, in the same transaction or later; `CREATE` says
-/// which names are not bound yet. The first call binds the table, which then holds up its drop.
+/// which names are not bound yet. Each call checks the table it finds: one another role makes under
+/// the name once the table drops is refused.
 #[tokio::test]
 async fn a_routine_made_before_its_table_binds_it_at_the_first_call() {
     let mut db = Db::new().await;
@@ -265,8 +268,12 @@ async fn a_routine_made_before_its_table_binds_it_at_the_first_call() {
     ok(&mut db.root, "GRANT SELECT ON latert TO alice").await;
     assert_eq!(one(&mut db.alice, "SELECT later()").await, "3");
     assert_eq!(one(&mut db.root, "SELECT later_ns(1)").await, "4");
-    let message = refusal(&mut db.root, "DROP TABLE latert", "2BP01").await;
-    assert!(message.contains("later"), "{message}");
+    ok(&mut db.root, "DROP TABLE latert").await;
+    ok(&mut db.alice, "CREATE TABLE public.latert (v INT)").await;
+    ok(&mut db.alice, "GRANT SELECT ON public.latert TO PUBLIC").await;
+    let message = refusal(&mut db.root, "SELECT later()", "42501").await;
+    assert!(message.contains("public.latert"), "{message}");
+    ok(&mut db.alice, "DROP TABLE public.latert").await;
     // A function and its table made in one transaction, in either order.
     for sql in [
         "BEGIN",
@@ -390,7 +397,7 @@ async fn a_late_name_is_not_bound_to_another_roles_object() {
         one(&mut db.alice, "SELECT count(*) FROM public.sinkt").await,
         "0"
     );
-    // Once the superuser's own objects answer the names, the calls bind them.
+    // Once the superuser's own objects answer the names, the calls read them.
     for sql in [
         "DROP FUNCTION public.check_flag()",
         "DROP TABLE public.x60",
@@ -413,7 +420,10 @@ async fn a_late_name_is_not_bound_to_another_roles_object() {
     assert_eq!(one(&mut db.root, "SELECT v60()").await, "1");
     ok(&mut db.root, "INSERT INTO src VALUES (2)").await;
     assert_eq!(one(&mut db.root, "SELECT count(*) FROM sinkt").await, "1");
-    refused(&mut db.root, "DROP TABLE public.x60", "2BP01").await;
+    // No call keeps what it read: the table drops, and alice's under the name is refused again.
+    ok(&mut db.root, "DROP TABLE public.x60").await;
+    ok(&mut db.alice, "CREATE TABLE public.x60 (a INT)").await;
+    refused(&mut db.root, "SELECT v60()", "42501").await;
 }
 
 /// The same holds for a sequence a body names by text, a temporary table the routine was made over
@@ -534,9 +544,9 @@ async fn a_late_name_binds_to_what_the_routines_owner_vouches_for() {
     assert_eq!(one(&mut db.alice, "SELECT public.a_mine()").await, "0");
 }
 
-/// A routine an earlier release made that reads a table dropped before the upgrade is bound at the
-/// first call that finds its owner's table: one another role makes under the name is refused. One
-/// that makes the table it reads works as before.
+/// A routine an earlier release made that reads a table dropped before the upgrade reads its
+/// owner's table once one is made: one another role makes under the name is refused. One that
+/// makes the table it reads works as before.
 #[tokio::test]
 async fn an_earlier_routine_reading_a_dropped_table_binds_only_its_owners_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -759,33 +769,54 @@ async fn an_earlier_name_holding_a_control_character_is_still_reached() {
     ok(&mut root, "DROP SCHEMA \"s\u{1}\" CASCADE").await;
 }
 
-/// A function that makes its temporary table only if it is missing does not read one its caller
-/// made first, nor one an earlier call made in the caller's session, which the caller could write:
-/// the call is refused rather than steered.
+/// A call that reads a table its routine was made before, in a `SERIALIZABLE` transaction, writes
+/// nothing: the transaction commits, so does another session's that called the routine
+/// meanwhile, and so does an insert firing a trigger function made before the table it writes.
 #[tokio::test]
-async fn a_temporary_table_the_caller_made_first_does_not_steer_a_function() {
+async fn a_late_name_read_in_a_serializable_transaction_commits() {
     let mut db = Db::new().await;
     for sql in [
-        "CREATE FUNCTION mk() RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
-         CREATE TEMP TABLE IF NOT EXISTS scratch (ok BOOLEAN); \
-         RETURN coalesce((SELECT bool_or(ok) FROM scratch), false); END $$",
-        "GRANT EXECUTE ON FUNCTION mk() TO alice",
-        "CREATE TABLE s3 (v TEXT)",
-        "INSERT INTO s3 VALUES ('top')",
-        "ALTER TABLE s3 ENABLE ROW LEVEL SECURITY",
-        "GRANT SELECT ON s3 TO alice",
-        "CREATE POLICY p3 ON s3 FOR SELECT USING (mk())",
+        "CREATE TABLE acc (id INT PRIMARY KEY, bal INT)",
+        "INSERT INTO acc VALUES (1, 100)",
+        "CREATE FUNCTION lf() RETURNS BIGINT LANGUAGE sql AS $$ SELECT (SELECT count(*) FROM lt) $$",
+        "CREATE TABLE lt (x INT)",
+        "CREATE FUNCTION lg() RETURNS BIGINT LANGUAGE sql AS $$ SELECT (SELECT count(*) FROM lgt) $$",
+        "CREATE TABLE lgt (x INT)",
+        "GRANT EXECUTE ON FUNCTION lg() TO alice",
+        "GRANT SELECT ON lgt TO alice",
+        "CREATE TABLE alicet (x INT)",
+        "GRANT INSERT ON alicet TO alice",
+        "CREATE FUNCTION trgf() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO taudit VALUES (NEW.id); RETURN NEW; END $$",
+        "CREATE TABLE tord (id INT)",
+        "CREATE TABLE taudit (id INT)",
+        "CREATE TRIGGER tt AFTER INSERT ON tord FOR EACH ROW EXECUTE FUNCTION trgf()",
     ] {
         ok(&mut db.root, sql).await;
     }
-    ok(&mut db.alice, "CREATE TEMP TABLE scratch (ok BOOLEAN)").await;
-    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
-    refused(&mut db.alice, "SELECT mk()", "42P01").await;
-    refused(&mut db.alice, "SELECT count(*) FROM s3", "42P01").await;
-    ok(&mut db.alice, "DROP TABLE scratch").await;
-    assert_eq!(one(&mut db.alice, "SELECT mk()").await, "false");
-    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
-    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+    for _ in 0..2 {
+        ok(&mut db.root, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+        assert_eq!(one(&mut db.root, "SELECT lf()").await, "0");
+        ok(&mut db.root, "UPDATE acc SET bal = bal - 1 WHERE id = 1").await;
+        ok(&mut db.root, "COMMIT").await;
+    }
+    ok(&mut db.root, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+    ok(&mut db.root, "INSERT INTO tord VALUES (1)").await;
+    ok(&mut db.root, "COMMIT").await;
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM taudit").await, "1");
+    ok(&mut db.alice, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+    assert_eq!(one(&mut db.alice, "SELECT 1").await, "1");
+    assert_eq!(one(&mut db.root, "SELECT lg()").await, "0");
+    assert_eq!(one(&mut db.alice, "SELECT lg()").await, "0");
+    ok(&mut db.alice, "INSERT INTO alicet VALUES (1)").await;
+    ok(&mut db.alice, "COMMIT").await;
+    ok(
+        &mut db.root,
+        "SET default_transaction_isolation = 'serializable'",
+    )
+    .await;
+    ok(&mut db.root, "UPDATE acc SET bal = lf() + 7").await;
+    assert_eq!(one(&mut db.root, "SELECT bal FROM acc").await, "7");
 }
 
 /// Each kind of object a routine reads when it is made holds up its drop, with or without
@@ -841,4 +872,86 @@ async fn every_kind_a_routine_reads_holds_its_drop() {
     assert!(message.contains("procedure r_pr()"), "{message}");
     ok(&mut db.root, "DROP PROCEDURE r_pr()").await;
     ok(&mut db.root, "DROP PROCEDURE kpr()").await;
+}
+
+/// A function that makes its temporary table only if it is missing does not read one its caller
+/// made first, nor one an earlier call made in the caller's session, which the caller could write:
+/// the call is refused rather than steered.
+#[tokio::test]
+async fn a_temporary_table_the_caller_made_first_does_not_steer_a_function() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE FUNCTION mk() RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE IF NOT EXISTS scratch (ok BOOLEAN); \
+         RETURN coalesce((SELECT bool_or(ok) FROM scratch), false); END $$",
+        "GRANT EXECUTE ON FUNCTION mk() TO alice",
+        "CREATE TABLE s3 (v TEXT)",
+        "INSERT INTO s3 VALUES ('top')",
+        "ALTER TABLE s3 ENABLE ROW LEVEL SECURITY",
+        "GRANT SELECT ON s3 TO alice",
+        "CREATE POLICY p3 ON s3 FOR SELECT USING (mk())",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TEMP TABLE scratch (ok BOOLEAN)").await;
+    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
+    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+    refused(&mut db.alice, "SELECT count(*) FROM s3", "42P01").await;
+    ok(&mut db.alice, "DROP TABLE scratch").await;
+    assert_eq!(one(&mut db.alice, "SELECT mk()").await, "false");
+    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
+    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+}
+
+/// A schema the routine's owner owns vouches for an object in it only while no other role may
+/// create there: once its owner grants `CREATE` on it to another role, or to `PUBLIC`, another
+/// role's object there is refused, as in the default schema.
+#[tokio::test]
+async fn a_schema_others_may_create_in_vouches_for_nothing() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA ops",
+        "CREATE FUNCTION public.rg() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT coalesce((SELECT bool_or(ok) FROM ops.rflags), false) $$",
+        "GRANT USAGE, CREATE ON SCHEMA ops TO alice",
+        "CREATE SCHEMA osch",
+        "ALTER SCHEMA osch OWNER TO owner",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TABLE ops.rflags (ok BOOLEAN)").await;
+    ok(&mut db.alice, "INSERT INTO ops.rflags VALUES (true)").await;
+    ok(&mut db.alice, "GRANT SELECT ON ops.rflags TO PUBLIC").await;
+    let message = refusal(&mut db.root, "SELECT public.rg()", "42501").await;
+    assert!(
+        message.contains("ops.rflags") && message.contains("alice"),
+        "{message}"
+    );
+    // The owner's own schema: a table of another role there is read while only the owner may
+    // create in it, and refused once the owner lets another role create there.
+    for sql in [
+        "CREATE FUNCTION osch.of() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT (SELECT count(*) FROM osch.cfg) $$",
+        "CREATE TABLE osch.cfg (v INT)",
+        "INSERT INTO osch.cfg VALUES (1)",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(&mut db.root, "ALTER TABLE osch.cfg OWNER TO alice").await;
+    ok(&mut db.alice, "GRANT SELECT ON osch.cfg TO PUBLIC").await;
+    assert_eq!(one(&mut db.owner, "SELECT osch.of()").await, "1");
+    for grantee in ["alice", "PUBLIC"] {
+        ok(
+            &mut db.owner,
+            &format!("GRANT CREATE ON SCHEMA osch TO {grantee}"),
+        )
+        .await;
+        refused(&mut db.owner, "SELECT osch.of()", "42501").await;
+        ok(
+            &mut db.owner,
+            &format!("REVOKE CREATE ON SCHEMA osch FROM {grantee}"),
+        )
+        .await;
+        assert_eq!(one(&mut db.owner, "SELECT osch.of()").await, "1");
+    }
 }

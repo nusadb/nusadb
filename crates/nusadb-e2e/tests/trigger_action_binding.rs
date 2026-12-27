@@ -318,8 +318,9 @@ async fn open_held(
 
 /// A temporary table the action writes when the trigger is made is not bound: another session's
 /// temporary table of the name, while its maker is still connected, and the writer's own after a
-/// restart, are never written. A table its table's owner makes later under the name is bound at the
-/// first firing that finds it, and then holds up its drop.
+/// restart, are never written. A table its table's owner makes later under the name is written by
+/// each firing that finds it, and checked again at each: one another role makes there instead is
+/// refused.
 #[tokio::test]
 async fn a_trigger_action_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -351,12 +352,21 @@ async fn a_trigger_action_never_binds_a_temporary_table() {
     let mut root = open(&engine, ROOT).await;
     ok(&mut root, "CREATE TABLE public.tt (v INT)").await;
     ok(&mut root, "GRANT INSERT ON public.tt TO alice").await;
-    // Made over no table but a temporary one, the trigger binds the table its table's owner made
-    // at the first firing that finds it.
+    // Made over no table but a temporary one, the trigger writes the table its table's owner made
+    // once a firing finds it.
     ok(&mut alice, "INSERT INTO src VALUES (3)").await;
     assert_eq!(one(&mut root, "SELECT count(*) FROM public.tt").await, "1");
     assert_eq!(one(&mut alice, "SELECT count(*) FROM tt").await, "0");
-    refused(&mut root, "DROP TABLE public.tt", "2BP01").await;
+    // Nothing is kept from that firing: the table drops, and one alice makes under the name is
+    // refused at the next.
+    ok(&mut root, "DROP TABLE public.tt").await;
+    ok(&mut root, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&mut alice, "CREATE TABLE public.tt (v INT)").await;
+    let message = refusal(&mut alice, "INSERT INTO src VALUES (4)", "42501").await;
+    assert!(
+        message.contains("public.tt") && message.contains("alice"),
+        "{message}"
+    );
 }
 
 /// A trigger an earlier release made reads `"$user"` as its table owner's schema only when that

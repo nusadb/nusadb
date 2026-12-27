@@ -1927,6 +1927,35 @@ pub fn owner_of(
     object_owner(engine, txn, kind, &key)
 }
 
+/// Whether a role other than `owner` and the superusers holds `CREATE` on the schema `schema`,
+/// through a grant to it or to `PUBLIC` (the built-in one on `public` included).
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn schema_create_shared(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    owner: &str,
+) -> Result<bool, Error> {
+    if schema == nusadb_core::PUBLIC_SCHEMA {
+        return Ok(true);
+    }
+    for grant in grants_on(engine, txn, ObjectKind::Schema, schema)? {
+        if grant.privilege != Privilege::Create {
+            continue;
+        }
+        match &grant.grantee {
+            Grantee::Public => return Ok(true),
+            Grantee::Role(role) if role != owner && !role_is_superuser(engine, txn, role) => {
+                return Ok(true);
+            },
+            Grantee::Role(_) => {},
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `role` is a superuser, directly or through a membership; `false` when its row cannot be
 /// read.
 #[must_use]

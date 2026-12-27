@@ -609,6 +609,15 @@ pub trait Catalog {
 
     /// Whether `role` is a superuser.
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error>;
+
+    /// Whether a role other than `owner` and the superusers may create in the schema `schema`
+    /// (through a grant to it or to `PUBLIC`). A routine body does not take an object of such a
+    /// schema on its owner's word for owning the schema. The default answers `true`, so a catalog
+    /// that cannot tell trusts only objects the routine's owner or a superuser owns.
+    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
+        let _ = (schema, owner);
+        Ok(true)
+    }
 }
 
 /// A [`Catalog`] that resolves nothing and allows nothing, for an expression that reads only the
@@ -3791,49 +3800,6 @@ impl ReadKind {
             _ => format!("{} {schema}.{name}", self.word()),
         }
     }
-}
-
-/// An object a call of a routine reached that its record did not hold, admitted because the
-/// routine's owner can vouch for it, and to be recorded with it, so later calls read it without
-/// the check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LateBinding {
-    /// The routine or trigger.
-    pub of: RoutineOf,
-    /// The kind of object.
-    pub kind: ReadKind,
-    /// Its schema.
-    pub schema: String,
-    /// Its name.
-    pub name: String,
-    /// Whether the body named it without its schema, through its path.
-    pub unqualified: bool,
-}
-
-thread_local! {
-    /// The late bindings admitted on this thread and not recorded yet ([`take_late_bindings`]).
-    static LATE_BINDINGS: std::cell::RefCell<Vec<LateBinding>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The most late bindings kept waiting to be recorded on one thread; more are checked again at
-/// the next call instead.
-const LATE_BINDINGS_HELD: usize = 256;
-
-/// Keep `binding` to be recorded with its routine ([`take_late_bindings`]).
-pub(super) fn note_late_binding(binding: LateBinding) {
-    LATE_BINDINGS.with(|cell| {
-        let mut held = cell.borrow_mut();
-        if held.len() < LATE_BINDINGS_HELD && !held.contains(&binding) {
-            held.push(binding);
-        }
-    });
-}
-
-/// The late bindings admitted on this thread since the last call, to be recorded with their
-/// routines.
-pub fn take_late_bindings() -> Vec<LateBinding> {
-    LATE_BINDINGS.with(std::cell::RefCell::take)
 }
 
 /// What the analysis of a routine body or a trigger's action found it naming, beside the

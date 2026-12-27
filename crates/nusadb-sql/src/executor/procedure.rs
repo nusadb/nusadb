@@ -938,48 +938,6 @@ pub(super) fn record_legacy_procedures(
     Ok(frozen)
 }
 
-/// Apply `update` to the complete record of the procedure `name` of `schema` and write it back
-/// when `update` says it changed it; whether it was written.
-///
-/// # Errors
-/// Propagates storage errors.
-pub(super) fn rerecord_procedure(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    schema: &str,
-    name: &str,
-    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
-) -> Result<bool, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
-        return Ok(false);
-    };
-    let mut found = None;
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let p = decode_procedure_row(&bytes)?;
-        if p.complete && p.schema == schema && p.name == name {
-            found = Some((tid, bytes, p));
-            break;
-        }
-    }
-    drop(scan);
-    let Some((tid, bytes, proc)) = found else {
-        return Ok(false);
-    };
-    let Some(mut names) = proc.record.clone() else {
-        return Ok(false);
-    };
-    if !update(&mut names) {
-        return Ok(false);
-    }
-    let mut values = declared_columns(&bytes, &proc)?;
-    values.push(ast::Value::Text(names.encode()));
-    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
-        row::encode(v, &PROCEDURE_CATALOG_SCHEMA)
-    })?;
-    Ok(true)
-}
-
 /// Remove the procedure `name` of `schema`, returning whether one was deleted.
 pub(super) fn delete_procedure_row(
     engine: &dyn StorageEngine,

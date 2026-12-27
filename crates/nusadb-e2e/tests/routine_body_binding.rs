@@ -321,11 +321,11 @@ async fn a_function_reads_a_temporary_table_its_call_makes() {
     assert_eq!(one(&mut db.root, "SELECT mkdrop()").await, "1");
 }
 
-/// What a call binds is kept with the routine: after a restart the routine still reads the same
-/// table, and the table's drop is still refused. A call in a read-only transaction binds nothing,
-/// and its next call checks the table again.
+/// A call writes nothing about a table its routine's record does not hold, in a read-only
+/// transaction or not: after a restart the table drops, and a table another role makes under the
+/// name is refused, while the owner's own table under it is read.
 #[tokio::test]
-async fn a_late_binding_is_kept_with_the_routine() {
+async fn a_late_name_is_checked_at_every_call() {
     let dir = tempfile::tempdir().unwrap();
     {
         let engine = durable_engine(dir.path());
@@ -350,7 +350,8 @@ async fn a_late_binding_is_kept_with_the_routine() {
     }
     let engine = durable_engine(dir.path());
     let mut root = open(&engine, ROOT).await;
-    refused(&mut root, "DROP TABLE keptt", "2BP01").await;
+    assert_eq!(one(&mut root, "SELECT kept()").await, "1");
+    ok(&mut root, "DROP TABLE keptt").await;
     ok(&mut root, "DROP TABLE rot").await;
     let mut alice = {
         ok(&mut root, "CREATE ROLE alice LOGIN").await;
@@ -358,8 +359,12 @@ async fn a_late_binding_is_kept_with_the_routine() {
         open(&engine, "alice").await
     };
     ok(&mut alice, "CREATE TABLE public.rot (v INT)").await;
+    ok(&mut alice, "CREATE TABLE public.keptt (v INT)").await;
     refused(&mut root, "SELECT ro()", "42501").await;
-    assert_eq!(one(&mut root, "SELECT kept()").await, "1");
+    refused(&mut root, "SELECT kept()", "42501").await;
+    ok(&mut alice, "DROP TABLE public.keptt").await;
+    ok(&mut root, "CREATE TABLE keptt (v INT)").await;
+    assert_eq!(one(&mut root, "SELECT kept()").await, "0");
 }
 
 /// A table the body was bound to holds up its drop, though another schema on the caller's or the
@@ -611,7 +616,7 @@ fn durable_engine(dir: &Path) -> Arc<dyn StorageEngine> {
 /// caller's temporary table only when the caller runs as its owner or as a superuser: another
 /// session's temporary table of the name is never read, and neither is that of a caller whose
 /// own table would decide what the function returns. A table of the name made later by a
-/// superuser is bound at the first call that finds it.
+/// superuser is read by the calls that find it.
 #[tokio::test]
 async fn a_body_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();

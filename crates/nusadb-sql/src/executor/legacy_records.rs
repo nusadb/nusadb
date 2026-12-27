@@ -12,9 +12,9 @@
 //! object that neither the routine's owner nor a superuser owns, in a schema the owner does not
 //! own, is kept and listed in `information_schema.nusadb_routine_foreign_reads` for review: it may
 //! be an object another role made under a name the body reads, which callers read before the
-//! upgrade too. A name that resolves to nothing then is bound, as any name a routine made now
-//! leaves unbound, at the first call that finds an object its owner may vouch for (see
-//! [`crate::analyzer::RoutineNames::reached`]). A body that does not read as SQL is frozen: every
+//! upgrade too. A name that resolves to nothing then is looked up at each call, as any name a
+//! routine made now leaves unbound, and read only when its owner may vouch for the object found
+//! (see [`crate::analyzer::RoutineNames::reached`]). A body that does not read as SQL is frozen: every
 //! call is refused until it is replaced. A record of an earlier form this release wrote (one that
 //! did not note every schema its text names) is completed the same way, keeping what it holds.
 
@@ -211,7 +211,10 @@ fn foreign_bindings(
                      schema: &str,
                      name: &str|
      -> Result<(), Error> {
-        if schema != nusadb_core::PUBLIC_SCHEMA && names.noted_owner(schema) == Some(owner) {
+        if schema != nusadb_core::PUBLIC_SCHEMA
+            && names.noted_owner(schema) == Some(owner)
+            && !crate::rbac::schema_create_shared(engine, txn, schema, owner)?
+        {
             return Ok(());
         }
         let object_owner = crate::rbac::object_owner(engine, txn, object_kind, &key)?;

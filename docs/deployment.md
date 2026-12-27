@@ -1380,14 +1380,14 @@ also gives a routine a record, through the default path read for its new owner.
 
 A routine an earlier release made whose objects live in neither the owner's schema nor `public` (one
 made under `app, public` that reads `appflags`, say) finds nothing under that name in its default
-path when the database is first opened by this release, so it is left frozen: every call fails with
-`42P01`, naming what it reads, and a table of the name made in `public` afterwards is not read by it.
-One whose unqualified name resolves at that open to an object that neither its owner nor a superuser
-owns (a table another role made in `public` under the name, say) is left frozen as well, with
-`42501`, so it does not read or write that role's table for every caller. Re-create with
-`CREATE OR REPLACE`, under the path it is meant to use, every routine and trigger the log names,
-and take the right to create in `public` away where the application allows
-(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`).
+path when the database is first opened by this release. Each call then looks the name up in that
+path again and fails with `42P01` while nothing answers it; a table another role makes in `public`
+under the name is refused with `42501`, and only one that the routine's owner or a superuser owns is
+read. One whose unqualified name resolves at that open to an object that neither its owner nor a
+superuser owns keeps reading it and is listed in `information_schema.nusadb_routine_foreign_reads`
+(see below). Re-create with `CREATE OR REPLACE`, under the path it is meant to use, every routine
+and trigger in either case, and take the right to create in `public` away where the application
+allows (`REVOKE CREATE ON SCHEMA public FROM PUBLIC`).
 
 In that default path, `"$user"` is the owner's schema only when the owner, or a superuser, owns
 it. A role with `CREATEDB` may make a schema of any free name, `nusadb-root` included, so a schema
@@ -1965,9 +1965,10 @@ each routine and trigger action reads and the owners of the schemas named, as `C
 [Routines and triggers an earlier release
 made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). What their names find then
 is bound and kept, whoever owns it. A name that finds nothing then, such as one of a table dropped
-before the upgrade, is bound at the first call that finds an object the routine's owner or a
-superuser owns, or one in a schema other than `public` that the routine's owner owns; a call that
-finds any other object fails with `42501`. One whose text cannot be read is left frozen: it is
+before the upgrade, is looked up at each call, which reads an object the routine's owner or a
+superuser owns, or one in a schema other than `public` that the routine's owner owns and no other
+role may create in; a call that finds any other object fails with `42501`, until that object is
+dropped or the routine replaced with the name qualified. One whose text cannot be read is left frozen: it is
 named in the log at `WARN`, listed in `information_schema.nusadb_frozen_routines`, and its calls
 fail with `42601` until it is replaced with `CREATE OR REPLACE`. Routines and triggers whose
 unqualified names find objects of other roles at that moment keep reading them; the log counts
