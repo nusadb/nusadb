@@ -548,7 +548,7 @@ pub enum Error {
 
     /// A failure surfaced by the storage/transaction spine (e.g. a catalog
     /// read error) while resolving schema.
-    #[error(transparent)]
+    #[error("{}", core_message(.0))]
     Core(#[from] nusadb_core::Error),
 
     /// An error that already carries its own SQLSTATE, surfaced by a layer above the SQL engine — the
@@ -819,6 +819,18 @@ const fn is_datetime(ty: ColumnType) -> bool {
     )
 }
 
+/// The message of the spine's error `e`. A table the engine no longer finds by its id, as when
+/// another session dropped it while this statement was reading it, is told as such: the id means
+/// nothing to the client.
+fn core_message(e: &nusadb_core::Error) -> String {
+    match e {
+        nusadb_core::Error::TableNotFound { name } if name.starts_with("table id ") => {
+            "a table this statement uses was dropped".to_owned()
+        },
+        _ => e.to_string(),
+    }
+}
+
 /// Whether `e` reports a disk (or the user's quota on it) with no room left.
 fn is_disk_full(e: &std::io::Error) -> bool {
     matches!(
@@ -833,13 +845,19 @@ mod tests {
     use nusadb_core::ColumnType;
 
     /// A table the engine no longer finds, dropped by another session under a running statement,
-    /// is an undefined table, not an internal error.
+    /// is an undefined table, not an internal error, and the message does not show the engine's id
+    /// for it.
     #[test]
     fn a_table_the_engine_no_longer_finds_is_undefined() {
         let error = Error::Core(nusadb_core::Error::TableNotFound {
             name: "table id 7".to_owned(),
         });
         assert_eq!(error.sqlstate(), "42P01");
+        assert_eq!(error.to_string(), "a table this statement uses was dropped");
+        let named = Error::Core(nusadb_core::Error::TableNotFound {
+            name: "app.t".to_owned(),
+        });
+        assert_eq!(named.to_string(), "table not found: app.t");
     }
 
     /// Every variant a query can provoke reports the class a client acts on. Asserted by code, not
