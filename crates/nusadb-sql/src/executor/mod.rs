@@ -69,6 +69,7 @@ pub fn release_advisory_locks(session_token: &str) {
     advisory::unlock_all(session_token);
     let _ = crate::retry::take_lasting_effect(session_token);
 }
+pub use legacy_records::record_legacy_routines;
 pub use trigger::view_has_instead_of_trigger;
 
 /// The pinned session's canonical `timezone` setting, if one is set — wrapped like
@@ -179,6 +180,7 @@ mod index_key;
 mod inheritance;
 mod instrument;
 mod ivm;
+mod legacy_records;
 mod routine_deps;
 pub use ivm::{SettledViews, settle_incremental_views};
 pub use matview_tables::{SettledMatviews, settle_materialized_views};

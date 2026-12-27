@@ -442,16 +442,17 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
             for arg in args {
                 values.push(eval(arg, row)?);
             }
-            // A STRICT function does not run on a NULL argument: the call is NULL.
-            if def.strict && values.iter().any(|v| matches!(v, ast::Value::Null)) {
-                return Ok(ast::Value::Null);
-            }
             // The body's statements resolve their names by the function's record.
             let body = super::function::RunningBody {
                 names: std::sync::Arc::clone(&def.names),
                 temporary_last: false,
                 label: std::sync::Arc::clone(&def.label),
             };
+            body.refuse_frozen()?;
+            // A STRICT function does not run on a NULL argument: the call is NULL.
+            if def.strict && values.iter().any(|v| matches!(v, ast::Value::Null)) {
+                return Ok(ast::Value::Null);
+            }
             super::function::running_body(Some(body), || {
                 if def.sql_body {
                     let types: Vec<ColumnType> = args.iter().map(|arg| arg.ty).collect();

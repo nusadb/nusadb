@@ -696,6 +696,8 @@ fn legacy_seven_column_trigger_catalog_upgrades_in_place() {
         "INSERT INTO nusadb_triggers VALUES ('legacy', 't', 'after', 'insert', 'row', '', \
          'INSERT INTO audit VALUES (''ins'', new.val)')",
     );
+    // The server records such a row as it opens the database.
+    nusadb_sql::record_legacy_routines(&engine).expect("record the routines");
 
     // (a) The legacy seven-column row fires as an enabled trigger (padded decode).
     run(&engine, "INSERT INTO t VALUES (1, 10)");

@@ -206,3 +206,12 @@ pub async fn refusal(conn: &mut Conn, sql: &str, code: &str) -> String {
     );
     message
 }
+
+/// What the server does as it opens a database an earlier release wrote, before any session: give
+/// its routines and trigger actions their records, then freeze the policies that read dropped
+/// objects. Returns the lines it logs for what it left frozen.
+pub fn open_as_the_server_does(engine: &dyn StorageEngine) -> Vec<String> {
+    let mut lines = nusadb_sql::record_legacy_routines(engine).expect("record the routines");
+    lines.extend(nusadb_sql::freeze_dangling_policies(engine).expect("freeze the policies"));
+    lines
+}

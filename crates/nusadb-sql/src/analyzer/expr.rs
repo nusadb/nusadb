@@ -1190,6 +1190,18 @@ fn analyze_sql_function(
     mut aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
     super::note_user_call(name, func.attributes.volatility);
+    // A routine whose record keeps it frozen is never called; while the names of a definition are
+    // recorded, the call is analyzed for what the definition itself names, and the routine's
+    // body is not reached.
+    if !super::recording_bindings_now() {
+        let label = format!(
+            "function {}()",
+            super::qualified_display(&func.schema, name)
+        );
+        if let Some(error) = func.names.frozen_error(&label) {
+            return Err(error);
+        }
+    }
     if args.len() != func.param_count {
         return Err(Error::ArityMismatch {
             context: format!("function `{name}`"),
@@ -1347,9 +1359,11 @@ fn call_arguments(
 /// as the body is analyzed where the function is called: the [`NameBindings`] it is made (or made
 /// again) with. Each parameter stands for a `NULL` of its declared type. What the analysis does not
 /// reach (it stops at the first error, such as a name nothing holds yet) binds nothing and is
-/// looked up in the path when the function is called.
+/// looked up in the path when the function is called. With them, what else the analysis found the
+/// body naming ([`BodyReads`]).
 ///
 /// [`NameBindings`]: crate::analyzer::NameBindings
+/// [`BodyReads`]: crate::analyzer::BodyReads
 pub(super) fn sql_function_body_bindings(
     name: &str,
     body: &str,
@@ -1357,9 +1371,9 @@ pub(super) fn sql_function_body_bindings(
     param_types: &[Option<ColumnType>],
     path: &[String],
     catalog: &dyn Catalog,
-) -> crate::analyzer::NameBindings {
+) -> (crate::analyzer::NameBindings, crate::analyzer::BodyReads) {
     let Ok(body) = super::sql_function_body(name, body, param_names) else {
-        return crate::analyzer::NameBindings::default();
+        return Default::default();
     };
     let args: Vec<ast::Expr> = param_types
         .iter()
@@ -1381,7 +1395,7 @@ pub(super) fn sql_function_body_bindings(
         super::SqlFunctionBody::Query(select) => super::query_call(*select, &args, param_names),
     };
     let Ok(expr) = expr else {
-        return crate::analyzer::NameBindings::default();
+        return Default::default();
     };
     let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
@@ -1389,15 +1403,19 @@ pub(super) fn sql_function_body_bindings(
         ..Default::default()
     });
     let params = super::BodyParams::here(name, param_names, args, None);
-    let ((), bindings) = super::recording_bindings(|| {
-        super::view_path::in_routine_body_of(catalog, &names, false, |body| {
-            super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
-                let mut aggregates = Vec::new();
-                let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+    let (((), reads), bindings) = super::recording_bindings(|| {
+        super::recording_body_reads(|| {
+            super::reading_rows(true, || {
+                super::view_path::in_routine_body_of(catalog, &names, false, |body| {
+                    super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
+                        let mut aggregates = Vec::new();
+                        let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+                    });
+                });
             });
-        });
+        })
     });
-    bindings
+    (bindings, reads)
 }
 
 /// The call of a `STRICT` SQL function that is not inlined because inlining would evaluate an

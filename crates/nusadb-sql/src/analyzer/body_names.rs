@@ -11,42 +11,71 @@
 
 use std::sync::Arc;
 
-use super::{Catalog, NameBindings, RoutineNames};
+use super::{BodyReads, Catalog, NameBindings, RoutineNames};
 use crate::ast;
 use crate::parser::{RaiseText, ScriptBlock, ScriptStmt};
 
 /// The bindings the body `body` (a NusaScript block, or a list of SQL statements) records under
-/// `path`. A body that does not parse binds nothing.
+/// `path`, and what else its analysis found it naming ([`BodyReads`]): an object the body makes
+/// itself (`CREATE TABLE`, `CREATE TABLE ... AS`, `CREATE VIEW`,
+/// `CREATE SEQUENCE`) is not one it reads. A body that does
+/// not parse binds nothing.
 pub(super) fn script_body_bindings(
     body: &str,
     path: &[String],
     catalog: &dyn Catalog,
-) -> NameBindings {
+) -> (NameBindings, BodyReads) {
     let mut statements = Vec::new();
     if crate::parser::is_script(body) {
         let Ok(block) = crate::parser::parse_script(body) else {
-            return NameBindings::default();
+            return (NameBindings::default(), BodyReads::default());
         };
         collect_block(&block, &mut statements);
     } else if let Ok(list) = crate::parser::parse_statements(body) {
         statements = list;
     }
     if statements.is_empty() {
-        return NameBindings::default();
+        return (NameBindings::default(), BodyReads::default());
     }
+    let made = made_by(&statements);
     let names = Arc::new(RoutineNames {
         bindings: NameBindings::default(),
         path: path.to_vec(),
         ..Default::default()
     });
-    let ((), bindings) = super::recording_bindings(|| {
-        super::view_path::in_routine_body_of(catalog, &names, false, |body| {
-            for statement in statements {
-                let _ = crate::analyze(statement, body);
-            }
-        });
+    let (((), mut reads), bindings) = super::recording_bindings(|| {
+        super::recording_body_reads(|| {
+            super::view_path::in_routine_body_of(catalog, &names, false, |body| {
+                for statement in statements {
+                    let rows = super::reads_rows(&statement);
+                    let _ = super::reading_rows(rows, || crate::analyze(statement, body));
+                }
+            });
+        })
     });
-    bindings
+    reads
+        .unresolved
+        .retain(|(_, name)| !made.iter().any(|(_, made)| made == name));
+    reads.qualified.retain(|(_, schema, name)| {
+        !made
+            .iter()
+            .any(|(s, made)| made == name && s.as_deref() == Some(schema.as_str()))
+    });
+    (bindings, reads)
+}
+
+/// The relations and sequences `statements` make, as `(schema written, name)`.
+fn made_by(statements: &[ast::Statement]) -> Vec<(Option<String>, String)> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            ast::Statement::CreateTable(t) => Some((t.schema.clone(), t.name.clone())),
+            ast::Statement::CreateTableAs(t) => Some((t.schema.clone(), t.name.clone())),
+            ast::Statement::CreateView(v) => Some((v.schema.clone(), v.name.clone())),
+            ast::Statement::CreateSequence(q) => Some((q.schema.clone(), q.name.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The statements of `block` and of its handler, in order, into `out`.

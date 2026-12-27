@@ -394,7 +394,10 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
         &wal,
     )
     .expect("copy the fixture");
-    Arc::new(BtreeEngine::open(&wal).expect("open the engine"))
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(&wal).expect("open the engine"));
+    nusadb_sql::record_legacy_routines(&*engine).expect("record the routines");
+    engine
 }
 
 /// A routine an earlier release made resolves its names as if made under the default path, with
@@ -432,8 +435,9 @@ async fn a_routine_an_earlier_release_made_resolves_through_the_default_path() {
 
 /// A routine an earlier release made names its types as if made under the default path read for
 /// its owner: a type the caller makes in a schema of her own, or puts first on her path, plays no
-/// part, and a type of the name in the schema called after the owner, which a superuser owns,
-/// does.
+/// part. As the database opens the routine is bound to the type its name found then, so a type of
+/// the name made later earlier on that path, here in the schema called after the owner, plays no
+/// part either, as for a routine made now.
 #[tokio::test]
 async fn a_routine_an_earlier_release_made_names_types_through_the_default_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -456,7 +460,7 @@ async fn a_routine_an_earlier_release_made_names_types_through_the_default_path(
         );
     }
     ok(&mut root, "CREATE TYPE owner.lvl AS ENUM ('high', 'low')").await;
-    assert_eq!(one(&mut alice, "SELECT low_first()").await, "false");
+    assert_eq!(one(&mut alice, "SELECT low_first()").await, "true");
 }
 
 /// The record a routine keeps follows the declared columns of its catalog row, so a query of the

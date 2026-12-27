@@ -337,7 +337,6 @@ async fn rows_without_a_schema_belong_to_the_default_schema() {
          \"check\" TEXT NOT NULL, permissive TEXT NOT NULL)",
         "INSERT INTO nusadb_policies VALUES ('t', 'old', 'SELECT', '', 'v > 10', '', 't')",
         "INSERT INTO a.t VALUES (1, 1), (2, 20)",
-        "INSERT INTO public.t VALUES (1, 1), (2, 20)",
         "ALTER TABLE a.t ENABLE ROW LEVEL SECURITY",
         "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY",
         "GRANT USAGE ON SCHEMA a TO alice",
@@ -345,6 +344,11 @@ async fn rows_without_a_schema_belong_to_the_default_schema() {
     ] {
         ok(root, sql).await;
     }
+    // The trigger row is one an older build left, which the server records as it opens the
+    // database.
+    nusadb_sql::record_legacy_routines(&*db.engine).expect("record the routines");
+    let root = &mut db.root;
+    ok(root, "INSERT INTO public.t VALUES (1, 1), (2, 20)").await;
     assert_eq!(logged(root).await, "old:1,old:2");
     let ids = "SELECT coalesce(string_agg(CAST(id AS TEXT), ',' ORDER BY id), '') FROM";
     assert_eq!(one(&mut db.alice, &format!("{ids} public.t")).await, "2");

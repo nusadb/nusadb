@@ -254,11 +254,41 @@ fn action_names(
     table: &str,
     action: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
-    let mut names = crate::analyzer::RoutineNames {
+    let path = super::function::session_routine_path();
+    let (bindings, reads) = action_body_names(engine, txn, schema, table, action, &path)?;
+    super::function::kept_names(
+        engine,
+        txn,
+        &crate::analyzer::RoutineNames {
+            bindings,
+            path,
+            qualified: reads.schemas,
+            ..Default::default()
+        },
+        &super::session_ctx::current_user(),
+        action,
+    )
+}
+
+/// What the unqualified names of the action statement `action` of a trigger on `schema.table`
+/// resolve to through `path`, and what else its analysis finds it naming, with `NEW` and `OLD`
+/// standing for rows of nulls (see [`action_names`]).
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn action_body_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    table: &str,
+    action: &str,
+    path: &[String],
+) -> Result<(crate::analyzer::NameBindings, crate::analyzer::BodyReads), Error> {
+    let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
-        path: super::function::session_routine_path(),
+        path: path.to_vec(),
         ..Default::default()
-    };
+    });
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     // A view an `INSTEAD OF` trigger is made on: its output columns are the rows' shape.
     let on = engine
@@ -267,31 +297,99 @@ fn action_names(
             let key = crate::analyzer::qualified_display(schema, table);
             crate::analyzer::view_output_schema(table, &key, &catalog).ok()
         });
-    if let (Some(on), Ok(mut stmt)) = (on, crate::parse(action)) {
-        let nulls: Vec<ast::Value> = on.columns.iter().map(|_| ast::Value::Null).collect();
-        let refs = RowRefs {
-            schema: &on,
-            old: Some(&nulls),
-            new: Some(&nulls),
-            function_body: false,
-        };
-        if substitute_row_refs(&mut stmt, &refs).is_ok() {
-            let ((), bindings) = crate::analyzer::recording_bindings(|| {
-                let path = std::sync::Arc::new(names.clone());
-                crate::analyzer::in_routine_body_of(&catalog, &path, false, |body| {
+    let (Some(on), Ok(mut stmt)) = (on, crate::parse(action)) else {
+        return Ok(Default::default());
+    };
+    let nulls: Vec<ast::Value> = on.columns.iter().map(|_| ast::Value::Null).collect();
+    let refs = RowRefs {
+        schema: &on,
+        old: Some(&nulls),
+        new: Some(&nulls),
+        function_body: false,
+    };
+    if substitute_row_refs(&mut stmt, &refs).is_err() {
+        return Ok(Default::default());
+    }
+    let rows = crate::analyzer::reads_rows(&stmt);
+    let (((), reads), bindings) = crate::analyzer::recording_bindings(|| {
+        crate::analyzer::recording_body_reads(|| {
+            crate::analyzer::reading_rows(rows, || {
+                crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
                     let _ = crate::analyze(stmt, body);
                 });
             });
-            names.bindings = bindings;
+        })
+    });
+    Ok((bindings, reads))
+}
+
+/// Give each trigger action whose record is not complete its record (see
+/// [`super::legacy_records`]); returns a line for each one left frozen. An `EXECUTE FUNCTION`
+/// action keeps none: its function keeps its own.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn record_legacy_triggers(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut pending = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = decode_catalog_row(&bytes)?;
+        let (
+            Some(ast::Value::Text(name)),
+            Some(ast::Value::Text(table)),
+            Some(ast::Value::Text(action)),
+            Some(ast::Value::Text(schema)),
+            Some(ast::Value::Text(record)),
+        ) = (row.first(), row.get(1), row.get(6), row.get(8), row.get(9))
+        else {
+            continue;
+        };
+        if execute_function_target(action).is_some()
+            || crate::analyzer::RoutineNames::is_complete(record)
+        {
+            continue;
         }
+        let what = (
+            name.clone(),
+            schema.clone(),
+            table.clone(),
+            action.clone(),
+            crate::analyzer::RoutineNames::decode(record),
+        );
+        pending.push((tid, row, what));
     }
-    super::function::kept_names(
-        engine,
-        txn,
-        &names,
-        &super::session_ctx::current_user(),
-        action,
-    )
+    drop(scan);
+    let mut frozen = Vec::new();
+    for (tid, mut row, (name, schema, table, action, base)) in pending {
+        let on = (schema.clone(), table.clone());
+        let legacy = super::legacy_records::Legacy {
+            base,
+            default_path: default_action_names(engine, txn, &on)?.path,
+            text: &action,
+            parses: crate::parse(&action).is_ok(),
+            label: format!(
+                "trigger {name} on {}",
+                crate::analyzer::qualified_display(&schema, &table)
+            ),
+        };
+        let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
+            action_body_names(engine, txn, &schema, &table, &action, path)
+        })?;
+        frozen.extend(line);
+        if let Some(slot) = row.get_mut(9) {
+            *slot = ast::Value::Text(names.encode());
+        }
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &row, |v| {
+            row::encode(v, &TRIGGER_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(frozen)
 }
 
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
@@ -300,7 +398,7 @@ fn action_names(
 ///
 /// # Errors
 /// Propagates storage errors.
-fn default_action_names(
+pub(super) fn default_action_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
     on: &(String, String),
@@ -1245,7 +1343,8 @@ pub(super) fn load_table_triggers(
 
 /// Give each trigger of `set` its record with the schemas it may not read shut off
 /// ([`trusted_action_names`]): read here, once per statement, not at every row the trigger fires
-/// for.
+/// for. A trigger an earlier release made that has no record yet is
+/// [`Frozen::Unchecked`](crate::analyzer::Frozen::Unchecked).
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -1254,8 +1353,6 @@ fn fill_default_action_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    // The default path read for each table's owner, for the triggers kept without a record.
-    let mut defaults: Vec<((String, String), crate::analyzer::RoutineNames)> = Vec::new();
     for trig in set
         .before_row
         .iter_mut()
@@ -1265,25 +1362,18 @@ fn fill_default_action_names(
         .chain(&mut set.instead_row)
         .filter(|t| execute_function_target(&t.action).is_none())
     {
-        let names = if let Some(names) = &trig.action_record {
-            (**names).clone()
-        } else if let Some((_, names)) = defaults.iter().find(|(on, _)| *on == trig.on) {
-            names.clone()
-        } else {
-            let names = default_action_names(engine, txn, &trig.on)?;
-            defaults.push((trig.on.clone(), names.clone()));
-            names
+        let names = match &trig.action_record {
+            Some(names) => trusted_action_names(engine, txn, trig, (**names).clone())?,
+            None => super::function::unchecked_names(),
         };
-        let trusted = trusted_action_names(engine, txn, trig, names)?;
-        trig.action_record = Some(std::sync::Arc::new(trusted));
+        trig.action_record = Some(std::sync::Arc::new(names));
     }
     Ok(())
 }
 
-/// `names`, the record of the trigger `trig` (or, for one kept without a record, the default path
-/// read for its table's owner), with every schema shut off that is not the one it was made over or,
-/// for a schema it noted no owner for, that neither the table's owner nor a superuser owns
-/// ([`super::function::trusted_names`]).
+/// `names`, the record of the trigger `trig`, with every schema shut off that is not the one it was
+/// made over or, for a schema it noted as absent, that neither the table's owner nor a superuser
+/// owns ([`super::function::trusted_names`]).
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -1297,7 +1387,7 @@ fn trusted_action_names(
         ast::ObjectKind::Table,
         format!("{}.{}", trig.on.0, trig.on.1),
     );
-    super::function::trusted_names(engine, txn, names, owner, &trig.action)
+    super::function::trusted_names(engine, txn, names, owner)
 }
 
 /// The partitioned tables above `schema.table`, nearest first, as `(schema, name)`; empty for a
@@ -1594,12 +1684,10 @@ fn fire_one(
     // The action resolves its names by the trigger's record, whoever writes the table: never
     // through the writer's search path or temporary schema, nor the body of a routine whose
     // statement fired it.
-    let names = if let Some(names) = &trig.action_record {
-        std::sync::Arc::clone(names)
-    } else {
-        let names = default_action_names(engine, txn, &trig.on)?;
-        std::sync::Arc::new(trusted_action_names(engine, txn, trig, names)?)
-    };
+    let names = trig.action_record.as_ref().map_or_else(
+        || std::sync::Arc::new(super::function::unchecked_names()),
+        std::sync::Arc::clone,
+    );
     let body = super::function::RunningBody {
         names,
         temporary_last: false,
@@ -1610,6 +1698,7 @@ fn fire_one(
         )
         .into(),
     };
+    body.refuse_frozen()?;
     super::function::running_body(Some(body), || {
         let logical = super::analyze_routine_statement(stmt, engine, txn)?;
         super::dispatch_routine_statement(crate::plan(logical), engine, txn)
@@ -1685,6 +1774,7 @@ fn fire_trigger_function(
         )
         .into(),
     };
+    body.refuse_frozen()?;
     let (env, returned) = super::function::running_body(Some(body), || {
         super::script::run_trigger_block(&block, env, engine, txn)
     })?;

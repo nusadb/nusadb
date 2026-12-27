@@ -110,6 +110,9 @@ pub(crate) struct DatabaseManager {
     /// The master key every database is encrypted under (`--encryption-key-file`); `None` for
     /// an unencrypted cluster.
     master_key: Option<Arc<MasterKey>>,
+    /// Whether each database opens without the checks of what an earlier release left (see
+    /// [`DurabilityOptions::skip_upgrade_checks`]).
+    skip_upgrade_checks: bool,
     /// How a database this server creates starts out (see [`NewDatabaseRule`]).
     new_databases: NewDatabaseRule,
     state: Mutex<ManagerState>,
@@ -180,6 +183,7 @@ impl DatabaseManager {
             standby,
             max_prepared_transactions,
             master_key,
+            skip_upgrade_checks,
         } = durability;
         let root = data_dir.as_ref().to_path_buf();
         let default_name = default_name.into();
@@ -276,6 +280,7 @@ impl DatabaseManager {
             standby,
             max_prepared_transactions,
             master_key,
+            skip_upgrade_checks,
             new_databases: NewDatabaseRule::default(),
             state: Mutex::new(ManagerState {
                 databases,
@@ -511,7 +516,18 @@ impl DatabaseManager {
             settle_incremental_views(&engine, name);
             settle_materialized_views(&engine, name);
             sync_routine_dependencies(&engine, name);
-            freeze_dangling_policies(&engine, name)?;
+            if self.skip_upgrade_checks {
+                tracing::warn!(
+                    db = name,
+                    "opened without checking the routines, triggers and policies an earlier \
+                     release left (--skip-upgrade-checks): routines and triggers without a record \
+                     refuse to run, and policies that read dropped objects are not frozen; restart \
+                     without the flag once the database is repaired"
+                );
+            } else {
+                record_legacy_routines(&engine, name)?;
+                freeze_dangling_policies(&engine, name)?;
+            }
         }
         // Before any session reaches it: the owner and grant keys an earlier release could give to
         // two objects. A database whose keys cannot be read is not opened, so no session decides
@@ -878,6 +894,9 @@ pub(crate) struct DurabilityOptions {
     pub(crate) max_prepared_transactions: Option<usize>,
     /// The master key every database is encrypted under; `None` for an unencrypted cluster.
     pub(crate) master_key: Option<Arc<MasterKey>>,
+    /// Open each database without recording the routines and freezing the policies an earlier
+    /// release left (`--skip-upgrade-checks`), for a database whose checks fail.
+    pub(crate) skip_upgrade_checks: bool,
 }
 
 /// The background checkpoint policy a database runs (see [`nusadb_btree::CheckpointPolicy`]):
@@ -2405,6 +2424,30 @@ fn sync_routine_dependencies(engine: &BtreeEngine, db: &str) {
     }
 }
 
+/// Give every routine and trigger action an earlier release made a record of what it reads (see
+/// [`record_legacy_routines`](nusadb_sql::record_legacy_routines)), before any session can make an
+/// object under a name it reads. Each one left frozen now is logged as a warning. A failure fails
+/// the open, as such a routine would run with no record at all; the next open tries again, and
+/// `--skip-upgrade-checks` opens the database without it. A standby takes the primary's records
+/// through the log.
+fn record_legacy_routines(engine: &BtreeEngine, db: &str) -> io::Result<()> {
+    let frozen = nusadb_sql::record_legacy_routines(engine).map_err(|e| {
+        tracing::error!(
+            db,
+            error = %e,
+            "could not record what the routines and triggers of an earlier release read"
+        );
+        io::Error::other(format!(
+            "could not record what the routines and triggers of the database {db} read: {e} \
+             (--skip-upgrade-checks opens it without this check)"
+        ))
+    })?;
+    for line in &frozen {
+        tracing::warn!(db, "{line}");
+    }
+    Ok(())
+}
+
 /// Keep every row-level security policy that reads a dropped object reading as `false` (see
 /// [`freeze_dangling_policies`](nusadb_sql::freeze_dangling_policies)), before any session can make
 /// an object under the name it reads. Each policy frozen now is logged as a warning. A failure
@@ -2419,7 +2462,8 @@ fn freeze_dangling_policies(engine: &BtreeEngine, db: &str) -> io::Result<()> {
             "could not look for policies that read dropped objects"
         );
         io::Error::other(format!(
-            "could not look for the policies of the database {db} that read dropped objects: {e}"
+            "could not look for the policies of the database {db} that read dropped objects: {e} \
+             (--skip-upgrade-checks opens it without this check)"
         ))
     })?;
     for policy in &frozen {

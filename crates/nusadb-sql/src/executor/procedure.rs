@@ -96,6 +96,47 @@ fn decode_params(text: &str) -> Option<Vec<StoredParam>> {
     Some(out)
 }
 
+/// The seven declared columns of the catalog row `bytes`, decoded as `proc`, of whatever shape it
+/// was written in: a record it holds is left off, and an older row gains `public` for its schema
+/// and its parameters as it read them (untyped), so the row can be written back with a record.
+///
+/// # Errors
+/// A row of no shape the catalog was ever written in.
+fn declared_columns(bytes: &[u8], proc: &DecodedProc) -> Result<Vec<ast::Value>, Error> {
+    if let Ok(mut row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA) {
+        row.truncate(PROCEDURE_CATALOG_SCHEMA_V7.len());
+        return Ok(row);
+    }
+    if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V7) {
+        return Ok(row);
+    }
+    let mut row = if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V5) {
+        row
+    } else {
+        // `(name, in_param_count, out_params, body)`: no parameter names.
+        let mut row = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V4)?;
+        row.insert(3, ast::Value::Text(String::new()));
+        row
+    };
+    let mut params = String::new();
+    for p in &proc.params {
+        params.push(match p.mode {
+            ast::ParamMode::In => 'i',
+            ast::ParamMode::Out => 'o',
+            ast::ParamMode::InOut => 'b',
+        });
+        let ty = p.ty.map(super::ddl::type_name).unwrap_or_default();
+        for part in [p.name.as_str(), ty.as_str()] {
+            params.push_str(&part.len().to_string());
+            params.push(':');
+            params.push_str(part);
+        }
+    }
+    row.push(ast::Value::Text(nusadb_core::PUBLIC_SCHEMA.to_owned()));
+    row.push(ast::Value::Text(params));
+    Ok(row)
+}
+
 /// One parameter of a stored procedure; the type is `None` when the row predates types.
 #[derive(Debug, Clone)]
 pub(super) struct StoredParam {
@@ -264,6 +305,7 @@ pub(super) fn run_call(
         )
         .into(),
     };
+    body.refuse_frozen()?;
     let values = super::function::running_body(Some(body), || {
         call_body(&proc, &inputs, &input_names, &outputs, engine, txn)
     })?;
@@ -466,12 +508,16 @@ pub(super) struct DecodedProc {
     /// What the body's names resolve through, as kept with it; `None` for a row without the
     /// record.
     record: Option<crate::analyzer::RoutineNames>,
+    /// Whether the record is of the complete form, which the database's first open by this release
+    /// leaves as it is ([`super::legacy_records`]).
+    pub(super) complete: bool,
 }
 
 impl DecodedProc {
-    /// What the body's names resolve through: the record the procedure keeps, or the default path
-    /// read for its owner, with the schemas it may not trust shut off
-    /// ([`super::function::trusted_names`]).
+    /// What the body's names resolve through: the record the procedure keeps, with the schemas it
+    /// may not trust shut off ([`super::function::trusted_names`]). A procedure an earlier release
+    /// made that has no record yet is
+    /// [`Frozen::Unchecked`](crate::analyzer::Frozen::Unchecked).
     ///
     /// # Errors
     /// Propagates storage errors.
@@ -480,21 +526,39 @@ impl DecodedProc {
         engine: &dyn StorageEngine,
         txn: TxnId,
     ) -> Result<crate::analyzer::RoutineNames, Error> {
-        let names = match &self.record {
-            Some(names) => names.clone(),
-            None => super::function::default_routine_names(
-                engine,
-                txn,
-                ast::ObjectKind::Procedure,
-                &self.schema,
-                &self.name,
-            )?,
+        let Some(names) = &self.record else {
+            return Ok(super::function::unchecked_names());
         };
         let owner = (
             ast::ObjectKind::Procedure,
             super::function::routine_key(&self.schema, &self.name),
         );
-        super::function::trusted_names(engine, txn, names, owner, &self.body)
+        super::function::trusted_names(engine, txn, names.clone(), owner)
+    }
+
+    /// The path the body's names are looked up in: the one the record keeps, or for a procedure an
+    /// earlier release made, the default path read for its owner.
+    ///
+    /// # Errors
+    /// Propagates storage errors.
+    pub(super) fn kept_path(
+        &self,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Vec<String>, Error> {
+        Ok(match &self.record {
+            Some(names) => names.path.clone(),
+            None => {
+                super::function::default_routine_names(
+                    engine,
+                    txn,
+                    ast::ObjectKind::Procedure,
+                    &self.schema,
+                    &self.name,
+                )?
+                .path
+            },
+        })
     }
 
     /// The record the procedure keeps of what its body's names resolve through, if it keeps one.
@@ -562,6 +626,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             params,
             body: body.clone(),
             record: crate::analyzer::RoutineNames::decode(record),
+            complete: crate::analyzer::RoutineNames::is_complete(record),
         });
     }
     if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V7)
@@ -587,6 +652,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             params,
             body: body.clone(),
             record: None,
+            complete: false,
         });
     }
     if let Ok(row) = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V5)
@@ -608,6 +674,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             param_count,
             body: body.clone(),
             record: None,
+            complete: false,
         });
     }
     let row = row::decode(bytes, &PROCEDURE_CATALOG_SCHEMA_V4)?;
@@ -627,6 +694,7 @@ fn decode_procedure_row(bytes: &[u8]) -> Result<DecodedProc, Error> {
             param_count,
             body: body.clone(),
             record: None,
+            complete: false,
         });
     }
     Err(Error::Internal(
@@ -762,17 +830,15 @@ pub(super) fn rebind_procedure(
     let Some((tid, bytes, proc)) = found else {
         return Ok(());
     };
-    let Ok(mut values) = row::decode(&bytes, &PROCEDURE_CATALOG_SCHEMA_V7) else {
-        return Ok(());
-    };
+    let mut values = declared_columns(&bytes, &proc)?;
     let owner = crate::rbac::object_owner(
         engine,
         txn,
         ast::ObjectKind::Procedure,
         &super::function::routine_key(schema, name),
     )?;
-    let path = proc.names(engine, txn)?.path;
-    let bindings = crate::analyzer::script_body_bindings(
+    let path = proc.kept_path(engine, txn)?;
+    let (bindings, reads) = crate::analyzer::script_body_bindings(
         &proc.body,
         &path,
         &super::ExecCatalog::new(engine, txn),
@@ -783,6 +849,7 @@ pub(super) fn rebind_procedure(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
+            qualified: reads.schemas,
             ..Default::default()
         },
         &owner,
@@ -796,6 +863,55 @@ pub(super) fn rebind_procedure(
         &row::encode(&values, &PROCEDURE_CATALOG_SCHEMA)?,
     )?;
     Ok(())
+}
+
+/// Give each procedure whose record is not complete its record (see [`super::legacy_records`]);
+/// returns a line for each one left frozen.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn record_legacy_procedures(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut pending = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let p = decode_procedure_row(&bytes)?;
+        if !p.complete {
+            pending.push((tid, bytes, p));
+        }
+    }
+    drop(scan);
+    let catalog = super::ExecCatalog::new(engine, txn);
+    let mut frozen = Vec::new();
+    for (tid, bytes, proc) in pending {
+        let mut values = declared_columns(&bytes, &proc)?;
+        let legacy = super::legacy_records::Legacy {
+            base: proc.record.clone(),
+            default_path: proc.kept_path(engine, txn)?,
+            text: &proc.body,
+            parses: super::legacy_records::script_parses(&proc.body),
+            label: format!(
+                "procedure {}()",
+                crate::analyzer::qualified_display(&proc.schema, &proc.name)
+            ),
+        };
+        let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
+            Ok(crate::analyzer::script_body_bindings(
+                &proc.body, path, &catalog,
+            ))
+        })?;
+        frozen.extend(line);
+        values.push(ast::Value::Text(names.encode()));
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+            row::encode(v, &PROCEDURE_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(frozen)
 }
 
 /// Remove the procedure `name` of `schema`, returning whether one was deleted.

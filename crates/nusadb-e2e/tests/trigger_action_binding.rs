@@ -242,7 +242,10 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
         &wal,
     )
     .expect("copy the fixture");
-    Arc::new(BtreeEngine::open(&wal).expect("open the engine"))
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(&wal).expect("open the engine"));
+    nusadb_sql::record_legacy_routines(&*engine).expect("record the routines");
+    engine
 }
 
 /// A trigger an earlier release made resolves its action's names as if made under the default

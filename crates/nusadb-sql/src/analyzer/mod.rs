@@ -62,7 +62,7 @@ pub(crate) use sql_function_body::{
     SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
 };
 use typecheck::*;
-pub use view_path::{NameBindings, RoutineNames, distrusted_schema};
+pub use view_path::{ABSENT_OWNER, Frozen, NameBindings, RoutineNames, distrusted_schema};
 use window::*;
 
 /// Schema-resolution port used by the analyzer.
@@ -1346,9 +1346,12 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 params,
                 names: {
                     let path = routine_creation_path(catalog);
+                    let (bindings, reads) =
+                        body_names::script_body_bindings(&cp.body, &path, catalog);
                     RoutineNames {
-                        bindings: body_names::script_body_bindings(&cp.body, &path, catalog),
+                        bindings,
                         path,
+                        qualified: reads.schemas,
                         ..Default::default()
                     }
                 },
@@ -1419,7 +1422,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
             // The body's names resolve, wherever it is called from, as they do now: through the
             // search path in force, and for a SQL function's body, to what they resolve to now.
             let path = routine_creation_path(catalog);
-            let bindings = if cf.language == ast::FunctionLanguage::Sql && !cf.returns_trigger {
+            let (bindings, reads) = if cf.language == ast::FunctionLanguage::Sql
+                && !cf.returns_trigger
+            {
                 let types: Vec<Option<ColumnType>> = cf.params.iter().map(|p| Some(p.ty)).collect();
                 let param_names: Vec<String> = cf.params.iter().map(|p| p.name.clone()).collect();
                 let (bindings, shadowed) = expr::shadowed_parameters(|| {
@@ -1452,6 +1457,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 names: RoutineNames {
                     bindings,
                     path,
+                    qualified: reads.schemas,
                     ..Default::default()
                 },
             }))
@@ -3566,8 +3572,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// What the unqualified names of a SQL function's body resolve to through `path` alone (see
-/// [`expr::sql_function_body_bindings`]).
+/// What the unqualified names of a SQL function's body resolve to through `path` alone, and what
+/// else its analysis found it reading (see [`expr::sql_function_body_bindings`]).
 pub(crate) fn sql_function_body_bindings(
     name: &str,
     body: &str,
@@ -3575,7 +3581,7 @@ pub(crate) fn sql_function_body_bindings(
     param_types: &[Option<ColumnType>],
     path: &[String],
     catalog: &dyn Catalog,
-) -> NameBindings {
+) -> (NameBindings, BodyReads) {
     expr::sql_function_body_bindings(name, body, param_names, param_types, path, catalog)
 }
 
@@ -3607,13 +3613,160 @@ fn note_shadowed_parameters(
 }
 
 /// What the unqualified names of a NusaScript body, or a procedure's SQL statements, resolve to
-/// through `path` alone (see [`body_names::script_body_bindings`]).
+/// through `path` alone, and what else its analysis found it reading (see
+/// [`body_names::script_body_bindings`]).
 pub(crate) fn script_body_bindings(
     body: &str,
     path: &[String],
     catalog: &dyn Catalog,
-) -> NameBindings {
+) -> (NameBindings, BodyReads) {
     body_names::script_body_bindings(body, path, catalog)
+}
+
+/// Whether `stmt` reads or writes rows (a query, `INSERT`, `UPDATE`, `DELETE`, `MERGE`): a name such
+/// a statement of a routine body finds nowhere is one the body reads, unlike one a statement that
+/// makes or drops an object names.
+pub(crate) const fn reads_rows(stmt: &ast::Statement) -> bool {
+    matches!(
+        stmt,
+        ast::Statement::Select(_)
+            | ast::Statement::SetOperation(_)
+            | ast::Statement::Insert(_)
+            | ast::Statement::Update(_)
+            | ast::Statement::Delete(_)
+            | ast::Statement::Merge(_)
+    )
+}
+
+/// What kind of object a routine body names, for [`BodyReads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// A table, view or materialized view.
+    Relation,
+    /// A sequence a `nextval`, `currval` or `setval` literal names.
+    Sequence,
+    /// A function it calls.
+    Function,
+}
+
+impl ReadKind {
+    /// The word a message names an object of this kind with.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Relation => "table",
+            Self::Sequence => "sequence",
+            Self::Function => "function",
+        }
+    }
+}
+
+/// What the analysis of a routine body or a trigger's action found it naming, beside the
+/// [`NameBindings`] of its unqualified names, while `recording_body_reads` runs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BodyReads {
+    /// Every schema it named qualified, each once.
+    pub schemas: Vec<String>,
+    /// Each object a statement that reads or writes rows (see `reads_rows`) named with its schema,
+    /// as `(kind, schema, name)`, each once.
+    pub qualified: Vec<(ReadKind, String, String)>,
+    /// Each unqualified name of such a statement that no schema of the path held, as
+    /// `(kind, name)`, each once.
+    pub unresolved: Vec<(ReadKind, String)>,
+}
+
+thread_local! {
+    /// What the routine body analyzed on this thread names so far ([`recording_body_reads`]).
+    static BODY_READS: std::cell::RefCell<Option<BodyReads>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether the statement of the body analyzed now reads or writes rows ([`reads_rows`]).
+    static ROW_STATEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work`, the analysis of a routine body or a trigger's action while its bindings are
+/// recorded ([`recording_bindings`]), and return with its result what else it found the body
+/// naming ([`BodyReads`]).
+pub(crate) fn recording_body_reads<R>(work: impl FnOnce() -> R) -> (R, BodyReads) {
+    /// Puts back what an enclosing call was recording, also when `work` unwinds.
+    struct Restore(Option<BodyReads>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BODY_READS.with(|cell| {
+                cell.replace(self.0.take());
+            });
+            ROW_STATEMENT.with(|cell| cell.set(self.1));
+        }
+    }
+    let outer = BODY_READS.with(|cell| cell.replace(Some(BodyReads::default())));
+    let restore = Restore(outer, ROW_STATEMENT.with(std::cell::Cell::get));
+    let result = work();
+    let reads = BODY_READS
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_default();
+    drop(restore);
+    (result, reads)
+}
+
+/// Run `work`, the analysis of one statement of a routine body, with [`BodyReads`] told whether it
+/// reads or writes rows.
+pub(crate) fn reading_rows<R>(rows: bool, work: impl FnOnce() -> R) -> R {
+    let outer = ROW_STATEMENT.with(|cell| cell.replace(rows));
+    let result = work();
+    ROW_STATEMENT.with(|cell| cell.set(outer));
+    result
+}
+
+/// Note for the routine body whose names are recorded that it names `schema` qualified.
+pub(super) fn note_body_schema(schema: &str) {
+    if !recording_bindings_now() {
+        return;
+    }
+    BODY_READS.with(|cell| {
+        if let Some(reads) = cell.borrow_mut().as_mut()
+            && !reads.schemas.iter().any(|s| s == schema)
+        {
+            reads.schemas.push(schema.to_owned());
+        }
+    });
+}
+
+/// Note for the routine body whose names are recorded that it names the object `name` of `kind`
+/// with its schema `schema`.
+pub(super) fn note_body_object(kind: ReadKind, schema: &str, name: &str) {
+    note_body_schema(schema);
+    if !recording_bindings_now() || !ROW_STATEMENT.with(std::cell::Cell::get) {
+        return;
+    }
+    BODY_READS.with(|cell| {
+        if let Some(reads) = cell.borrow_mut().as_mut()
+            && !reads
+                .qualified
+                .iter()
+                .any(|(k, s, n)| *k == kind && s == schema && n == name)
+        {
+            reads
+                .qualified
+                .push((kind, schema.to_owned(), name.to_owned()));
+        }
+    });
+}
+
+/// Note for the routine body whose names are recorded that no schema of its path holds the
+/// unqualified `name` of `kind`.
+pub(super) fn note_body_unresolved(kind: ReadKind, name: &str) {
+    if !recording_bindings_now() || !ROW_STATEMENT.with(std::cell::Cell::get) {
+        return;
+    }
+    BODY_READS.with(|cell| {
+        if let Some(reads) = cell.borrow_mut().as_mut()
+            && !reads
+                .unresolved
+                .iter()
+                .any(|(k, n)| *k == kind && n == name)
+        {
+            reads.unresolved.push((kind, name.to_owned()));
+        }
+    });
 }
 
 /// Run `work` as the analysis of a routine body whose names `names` hold, over `inner` (see

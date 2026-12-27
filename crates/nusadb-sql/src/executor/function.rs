@@ -174,6 +174,9 @@ pub(super) struct DecodedFunction {
     /// What the body's names resolve through, as kept with it; `None` for a row without the
     /// record (see the module docs).
     pub(super) record: Option<crate::analyzer::RoutineNames>,
+    /// Whether the record is of the complete form, which the database's first open by this release
+    /// leaves as it is ([`super::legacy_records`]).
+    pub(super) complete: bool,
 }
 
 impl DecodedFunction {
@@ -286,6 +289,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: decode_attributes(attributes),
             record: crate::analyzer::RoutineNames::decode(record),
+            complete: crate::analyzer::RoutineNames::is_complete(record),
         });
     }
     // Nine-column row (no `names`).
@@ -314,6 +318,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: decode_attributes(attributes),
             record: None,
+            complete: false,
         });
     }
     // Eight-column row (no `attributes`).
@@ -341,6 +346,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
             record: None,
+            complete: false,
         });
     }
     // Six-column row (no `schema`, `param_types`): `(name, param_count, param_names, body,
@@ -367,6 +373,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
             record: None,
+            complete: false,
         });
     }
     // Five-column row (no `return_type`): `(name, param_count, param_names, body, language)`.
@@ -391,6 +398,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
             record: None,
+            complete: false,
         });
     }
     // Four-column row (no `language`): `(name, param_count, param_names, body)` — an `SQL` function.
@@ -414,6 +422,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
             record: None,
+            complete: false,
         });
     }
     // Legacy three-column row: `(name, param_count, body)` with no parameter names.
@@ -436,6 +445,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             body: body.clone(),
             attributes: ast::FunctionAttributes::default(),
             record: None,
+            complete: false,
         });
     }
     Err(Error::MalformedTuple { offset: 0 })
@@ -485,6 +495,17 @@ pub(super) struct RunningBody {
     pub temporary_last: bool,
     /// The routine or trigger, as an error from one of its statements names it.
     pub label: std::sync::Arc<str>,
+}
+
+impl RunningBody {
+    /// Refuse to run it while its record keeps it frozen
+    /// ([`crate::analyzer::RoutineNames::frozen_error`]).
+    ///
+    /// # Errors
+    /// The error naming the routine or trigger and why it does not run.
+    pub(super) fn refuse_frozen(&self) -> Result<(), Error> {
+        self.names.frozen_error(&self.label).map_or(Ok(()), Err)
+    }
 }
 
 /// Run `work` with [`running`] answering `body`: the routine or trigger action whose statements
@@ -721,8 +742,9 @@ pub(super) fn run_create_function(
 /// ([`own_schema_trusted`]) is left out of the path, and so is any binding to it. A record that
 /// binds a type name outside the default schema raises the data format before it is written
 /// ([`super::object_schema::mark_schema_type_names`]). The record notes the owner of each schema
-/// it names, and of each schema `text` (the body or the action) names qualified, so that a schema
-/// dropped and made again by another role is told from it later ([`trusted_names`]).
+/// it names ([`noted_owners`]), so that a schema dropped and made again by another role is told
+/// from it later ([`trusted_names`]); a body whose text does not tokenize is kept
+/// [`Frozen::Unreadable`](crate::analyzer::Frozen::Unreadable).
 ///
 /// # Errors
 /// Propagates storage errors; `40001` while another transaction raises the data format.
@@ -754,91 +776,84 @@ pub(super) fn kept_names(
     let mut kept = crate::analyzer::RoutineNames {
         bindings,
         path,
+        qualified: names.qualified.clone(),
         ..Default::default()
     };
-    let mut schemas = kept.schemas();
-    for schema in qualifiers(text) {
-        if !schemas.contains(&schema) {
-            schemas.push(schema);
-        }
-    }
-    let mut noted = Vec::with_capacity(schemas.len());
-    for schema in schemas {
-        if !schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema_exists(engine, &schema)? {
-            noted.push(schema);
-        }
-    }
-    let objects: Vec<(ast::ObjectKind, String)> = noted
-        .iter()
-        .map(|schema| (ast::ObjectKind::Schema, schema.clone()))
-        .collect();
-    let owners = crate::rbac::decided_owners(engine, txn, &objects)?;
-    kept.owners = noted.into_iter().zip(owners).collect();
+    let (owners, frozen) = noted_owners(engine, txn, &kept, text, &[])?;
+    kept.owners = owners;
+    kept.frozen = frozen;
+    kept.qualified = Vec::new();
     // What it reads is held until the transaction ends, so a drop of it beside this one fails.
     super::drop_deps::hold_what_text_names(engine, txn, text, &kept)?;
     Ok(kept)
 }
 
-/// Every name `text` spells before a dot, as a schema of a qualified name would stand: an unquoted
-/// one folded to lower case, a quoted one as written, inside string literals too (a sequence a
-/// `nextval` literal names). Erring toward more names, of which only schemas that exist count.
-fn qualifiers(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars.get(i).copied().unwrap_or_default();
-        let (name, next) = if c == '"' {
-            let mut name = String::new();
-            let mut j = i + 1;
-            loop {
-                match (chars.get(j).copied(), chars.get(j + 1).copied()) {
-                    (Some('"'), Some('"')) => {
-                        name.push('"');
-                        j += 2;
-                    },
-                    (Some('"') | None, _) => break,
-                    (Some(ch), _) => {
-                        name.push(ch);
-                        j += 1;
-                    },
-                }
-            }
-            (name, j + 1)
-        } else if is_part(c) {
-            let mut j = i;
-            while chars.get(j).copied().is_some_and(is_part) {
-                j += 1;
-            }
-            let word: String = chars.get(i..j).unwrap_or_default().iter().collect();
-            (word.to_lowercase(), j)
-        } else {
-            i += 1;
-            continue;
-        };
-        let mut k = next;
-        while chars.get(k).copied().is_some_and(char::is_whitespace) {
-            k += 1;
+/// Each schema a record names with the owner it notes for it.
+type NotedOwners = Vec<(String, String)>;
+
+/// The owners a record notes for the schemas it names: those of `names`' path and bindings, those
+/// the analysis of the body found it naming qualified ([`RoutineNames::qualified`]), and every
+/// name `text` writes before a dot ([`crate::parser::text_qualifiers`]). A schema that exists is
+/// noted with its owner now, or the owner `noted` already holds for it; one that does not with
+/// [`ABSENT_OWNER`](crate::analyzer::ABSENT_OWNER). A temporary schema is never noted. Text that
+/// does not tokenize notes what the record names and freezes the routine
+/// ([`Frozen::Unreadable`](crate::analyzer::Frozen::Unreadable)), as what it reads is not known.
+///
+/// [`RoutineNames::qualified`]: crate::analyzer::RoutineNames::qualified
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn noted_owners(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    names: &crate::analyzer::RoutineNames,
+    text: &str,
+    noted: &[(String, String)],
+) -> Result<(NotedOwners, Option<crate::analyzer::Frozen>), Error> {
+    let mut schemas = names.schemas();
+    let written = crate::parser::text_qualifiers(text);
+    for schema in names.qualified.iter().chain(written.iter().flatten()) {
+        if !schemas.contains(schema) {
+            schemas.push(schema.clone());
         }
-        if chars.get(k).copied() == Some('.') && !name.is_empty() && !out.contains(&name) {
-            out.push(name);
-        }
-        i = next.max(i + 1);
     }
-    out
+    schemas.retain(|schema| {
+        !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+            && crate::analyzer::distrusted_schema(schema).is_none()
+    });
+    let mut present = Vec::with_capacity(schemas.len());
+    let mut owners = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        if let Some((_, owner)) = noted.iter().find(|(s, _)| *s == schema) {
+            owners.push((schema, owner.clone()));
+        } else if schema_exists(engine, &schema)? {
+            present.push(schema);
+        } else {
+            owners.push((schema, crate::analyzer::ABSENT_OWNER.to_owned()));
+        }
+    }
+    let objects: Vec<(ast::ObjectKind, String)> = present
+        .iter()
+        .map(|schema| (ast::ObjectKind::Schema, schema.clone()))
+        .collect();
+    let holders = crate::rbac::decided_owners(engine, txn, &objects)?;
+    owners.extend(present.into_iter().zip(holders));
+    let frozen = written
+        .is_none()
+        .then_some(crate::analyzer::Frozen::Unreadable);
+    Ok((owners, frozen))
 }
 
 /// `names`, the record of a routine or trigger whose owner is `owner` (the owner of the trigger's
-/// table, for a trigger) and whose body or action is `text`, with every schema it names that is
-/// not the one it was made over shut off ([`crate::analyzer::RoutineNames::distrust`]): a schema
-/// now owned by a role that is neither `owner`, a superuser nor the role the record noted as its
-/// owner when it was made. Such a schema was dropped and made again under the name by another role
-/// (or given away to one), so what is in it never answers the body; a call that needs it fails
-/// instead. The schemas judged are those of the record and every name `text` spells as a schema
-/// qualifier ([`qualifiers`]). A schema the record noted no owner for (one that did not exist when
-/// the routine was made, or any schema of a record kept before owners were, or of a routine kept
-/// without a record) is trusted only when `owner` or a superuser owns it.
+/// table, for a trigger), with every schema it names that is not the one it was made over shut off
+/// ([`crate::analyzer::RoutineNames::distrust`]): a schema now owned by a role that is neither
+/// `owner`, a superuser nor the role the record noted as its owner when it was made. Such a schema
+/// was dropped and made again under the name by another role (or given away to one), so what is in
+/// it never answers the body; a call that needs it fails instead. The schemas judged are those the
+/// record names ([`crate::analyzer::RoutineNames::schemas`]): a record notes every schema its text
+/// names. A schema the record noted as absent ([`crate::analyzer::ABSENT_OWNER`]) or noted no
+/// owner for (a record kept before owners were) is trusted only when `owner` or a superuser owns
+/// it.
 ///
 /// # Errors
 /// Propagates storage errors: a schema whose owner cannot be read is never trusted.
@@ -847,16 +862,9 @@ pub(super) fn trusted_names(
     txn: TxnId,
     names: crate::analyzer::RoutineNames,
     owner: (ast::ObjectKind, String),
-    text: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
-    let mut named = names.schemas();
-    for schema in qualifiers(text) {
-        if !named.contains(&schema) {
-            named.push(schema);
-        }
-    }
-    let mut schemas = Vec::with_capacity(named.len());
-    for schema in named {
+    let mut schemas = Vec::new();
+    for schema in names.schemas() {
         if schema != nusadb_core::PUBLIC_SCHEMA
             && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
             && crate::analyzer::distrusted_schema(&schema).is_none()
@@ -878,7 +886,10 @@ pub(super) fn trusted_names(
     let mut superusers: Vec<(String, bool)> = Vec::new();
     let mut distrusted = Vec::new();
     for (schema, holder) in schemas.into_iter().zip(holders) {
-        if holder == owner || names.noted_owner(&schema) == Some(holder.as_str()) {
+        let noted = names
+            .noted_owner(&schema)
+            .filter(|noted| *noted != crate::analyzer::ABSENT_OWNER);
+        if holder == owner || noted == Some(holder.as_str()) {
             continue;
         }
         let known = superusers
@@ -915,6 +926,17 @@ pub(super) fn own_schema_trusted(
     Ok(holder == role
         || holder == crate::BOOTSTRAP_SUPERUSER
         || crate::rbac::lookup_role(engine, txn, &holder)?.is_some_and(|r| r.superuser))
+}
+
+/// What a routine or trigger action an earlier release made resolves its names through while it
+/// has no record: nothing, as every call is refused
+/// ([`Frozen::Unchecked`](crate::analyzer::Frozen::Unchecked)) until the database's first open by
+/// this release as a primary gives it one ([`super::legacy_records`]).
+pub(super) fn unchecked_names() -> crate::analyzer::RoutineNames {
+    crate::analyzer::RoutineNames {
+        frozen: Some(crate::analyzer::Frozen::Unchecked),
+        ..Default::default()
+    }
 }
 
 /// What the body of the routine `name` of `schema` (of `kind`) resolves its names through when it
@@ -988,26 +1010,13 @@ pub(super) fn rebind_function(
     let Some((tid, bytes, f)) = found else {
         return Ok(());
     };
-    let Ok(mut values) = row::decode(&bytes, &FUNCTION_CATALOG_SCHEMA_V9) else {
-        return Ok(());
-    };
+    let mut values = declared_columns(&bytes)?;
     let path = match &f.record {
         Some(names) => names.path.clone(),
         None => default_routine_names(engine, txn, ast::ObjectKind::Function, schema, name)?.path,
     };
     let catalog = super::ExecCatalog::new(engine, txn);
-    let bindings = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
-        crate::analyzer::sql_function_body_bindings(
-            name,
-            &f.body,
-            &f.param_names,
-            &input_types(f.param_count, &f.param_types),
-            &path,
-            &catalog,
-        )
-    } else {
-        crate::analyzer::script_body_bindings(&f.body, &path, &catalog)
-    };
+    let (bindings, reads) = function_body_names(&f, &path, &catalog);
     let owner = crate::rbac::object_owner(
         engine,
         txn,
@@ -1020,6 +1029,7 @@ pub(super) fn rebind_function(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
+            qualified: reads.schemas,
             ..Default::default()
         },
         &owner,
@@ -1033,6 +1043,125 @@ pub(super) fn rebind_function(
         &row::encode(&values, &FUNCTION_CATALOG_SCHEMA)?,
     )?;
     Ok(())
+}
+
+/// Give each function whose record is not complete its record (see [`super::legacy_records`]);
+/// returns a line for each one left frozen.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn record_legacy_functions(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<String>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut pending = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let f = decode_function_row(&bytes)?;
+        if !f.complete {
+            pending.push((tid, bytes, f));
+        }
+    }
+    drop(scan);
+    let catalog = super::ExecCatalog::new(engine, txn);
+    let mut frozen = Vec::new();
+    for (tid, bytes, f) in pending {
+        let mut values = declared_columns(&bytes)?;
+        let parses = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
+            matches!(crate::parse(&f.body), Ok(ast::Statement::Select(_)))
+        } else {
+            super::legacy_records::script_parses(&f.body)
+        };
+        let legacy = super::legacy_records::Legacy {
+            base: f.record.clone(),
+            default_path: default_routine_names(
+                engine,
+                txn,
+                ast::ObjectKind::Function,
+                &f.schema,
+                &f.name,
+            )?
+            .path,
+            text: &f.body,
+            parses,
+            label: format!(
+                "function {}()",
+                crate::analyzer::qualified_display(&f.schema, &f.name)
+            ),
+        };
+        let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
+            Ok(function_body_names(&f, path, &catalog))
+        })?;
+        frozen.extend(line);
+        values.push(ast::Value::Text(names.encode()));
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+            row::encode(v, &FUNCTION_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(frozen)
+}
+
+/// The nine declared columns of the catalog row `bytes`, of whatever shape it was written in: a
+/// record it holds is left off, and a column an older row lacks is filled with what reads back as
+/// that row read (the empty text, which decodes as the column's default, and `public` for the
+/// schema), so the row can be written back with a record.
+///
+/// # Errors
+/// A row of no shape the catalog was ever written in.
+fn declared_columns(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
+    if let Ok(mut row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA) {
+        row.truncate(FUNCTION_CATALOG_SCHEMA_V9.len());
+        return Ok(row);
+    }
+    let empty = || ast::Value::Text(String::new());
+    let mut row = [
+        &FUNCTION_CATALOG_SCHEMA_V9[..],
+        &FUNCTION_CATALOG_SCHEMA_V8[..],
+        &FUNCTION_CATALOG_SCHEMA_V6[..],
+        &FUNCTION_CATALOG_SCHEMA_V5[..],
+        &FUNCTION_CATALOG_SCHEMA_V4[..],
+    ]
+    .iter()
+    .find_map(|shape| row::decode(bytes, shape).ok());
+    if row.is_none() {
+        // `(name, param_count, body)`: no parameter names.
+        let mut legacy = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA_LEGACY)?;
+        legacy.insert(2, empty());
+        row = Some(legacy);
+    }
+    let mut row = row.unwrap_or_default();
+    while row.len() < FUNCTION_CATALOG_SCHEMA_V9.len() {
+        row.push(if row.len() == 6 {
+            ast::Value::Text(nusadb_core::PUBLIC_SCHEMA.to_owned())
+        } else {
+            empty()
+        });
+    }
+    Ok(row)
+}
+
+/// What the body of `f` resolves its unqualified names to through `path`, and what else its
+/// analysis finds it naming, as `CREATE FUNCTION` records them.
+pub(super) fn function_body_names(
+    f: &DecodedFunction,
+    path: &[String],
+    catalog: &dyn crate::Catalog,
+) -> (crate::analyzer::NameBindings, crate::analyzer::BodyReads) {
+    if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
+        crate::analyzer::sql_function_body_bindings(
+            &f.name,
+            &f.body,
+            &f.param_names,
+            &input_types(f.param_count, &f.param_types),
+            path,
+            catalog,
+        )
+    } else {
+        crate::analyzer::script_body_bindings(&f.body, path, catalog)
+    }
 }
 
 /// The text a missing routine is named by: `name(types)` with the types the statement listed (none
@@ -1235,25 +1364,20 @@ fn input_types(count: usize, recorded: &[Option<ColumnType>]) -> Vec<Option<Colu
 }
 
 impl DecodedFunction {
-    /// The definition, with what its body's names resolve through: the record it keeps, or the
-    /// default path read for its owner, with the schemas it may not trust shut off
-    /// ([`trusted_names`]).
+    /// The definition, with what its body's names resolve through: the record it keeps, with the
+    /// schemas it may not trust shut off ([`trusted_names`]). A function an earlier release made
+    /// that has no record yet is [`Frozen::Unchecked`](crate::analyzer::Frozen::Unchecked).
     fn into_def(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<FunctionDef, Error> {
         let names = match self.record {
-            Some(names) => names,
-            None => default_routine_names(
-                engine,
-                txn,
-                ast::ObjectKind::Function,
-                &self.schema,
-                &self.name,
-            )?,
+            Some(names) => {
+                let owner = (
+                    ast::ObjectKind::Function,
+                    routine_key(&self.schema, &self.name),
+                );
+                trusted_names(engine, txn, names, owner)?
+            },
+            None => unchecked_names(),
         };
-        let owner = (
-            ast::ObjectKind::Function,
-            routine_key(&self.schema, &self.name),
-        );
-        let names = trusted_names(engine, txn, names, owner, &self.body)?;
         Ok(FunctionDef {
             param_types: input_types(self.param_count, &self.param_types),
             schema: self.schema,

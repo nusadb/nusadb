@@ -1938,6 +1938,67 @@ pub(crate) fn significant_tokens(sql: &str) -> Option<Vec<Token>> {
     )
 }
 
+/// Every name `sql` writes right before a dot, as the schema of a qualified name stands: an unquoted
+/// word folded to lower case, a quoted one as written. A string literal counts only where it names
+/// a sequence or a relation by text: the argument of `nextval`, `currval` or `setval`, or a literal
+/// cast to `regclass`. Comments and every other literal are passed over, as the parser passes them
+/// over. Erring toward more names (a table alias or a row variable before a dot counts too). `None`
+/// for text that does not tokenize, whose names are not known.
+pub(crate) fn text_qualifiers(sql: &str) -> Option<Vec<String>> {
+    let tokens = significant_tokens(sql)?;
+    let mut out: Vec<String> = Vec::new();
+    let word_is = |token: Option<&Token>, names: &[&str]| {
+        matches!(token, Some(Token::Word(w))
+            if w.quote_style.is_none() && names.iter().any(|n| w.value.eq_ignore_ascii_case(n)))
+    };
+    for (at, token) in tokens.iter().enumerate() {
+        let name = match token {
+            Token::Word(w) if matches!(tokens.get(at + 1), Some(Token::Period)) => {
+                if w.quote_style.is_some() {
+                    Some(w.value.clone())
+                } else {
+                    Some(w.value.to_lowercase())
+                }
+            },
+            Token::SingleQuotedString(text) => {
+                let called = at >= 2
+                    && matches!(tokens.get(at - 1), Some(Token::LParen))
+                    && word_is(tokens.get(at - 2), &["nextval", "currval", "setval"]);
+                let cast = matches!(tokens.get(at + 1), Some(Token::DoubleColon))
+                    && word_is(tokens.get(at + 2), &["regclass"]);
+                if called || cast {
+                    literal_schema(text)
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some(name) = name
+            && !name.is_empty()
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    Some(out)
+}
+
+/// The schema of the qualified name a string literal spells (`app.ids`, `"App".ids`): quoted as
+/// written, unquoted folded to lower case; `None` for an unqualified one.
+fn literal_schema(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        let (schema, after) = rest.split_once('"')?;
+        return after
+            .trim_start()
+            .starts_with('.')
+            .then(|| schema.to_owned());
+    }
+    let (schema, _) = text.split_once('.')?;
+    Some(schema.trim().to_lowercase())
+}
+
 /// `sql` with every double-quoted identifier that needs no quoting (lowercase, a plain word, not a
 /// keyword) written bare, for messages: a column renamed by `ALTER TABLE ... RENAME COLUMN` reads
 /// `period`, not `"period"`. Text that does not tokenize is returned unchanged.
@@ -5385,6 +5446,7 @@ pub(super) fn embedded_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, Error> {
     let mut tokens = Tokenizer::new(&NusaParserDialect, sql)
         .tokenize_with_location()
         .map_err(|e| Error::Syntax(e.to_string()))?;
+    reject_control_names(tokens.iter().map(|t| &t.token))?;
     unique_index::refuse_forged_markers(&tokens)?;
     fk_set_columns::refuse_forged_marker(&tokens)?;
     rewrite_exclude_constraint(&mut tokens)?;
@@ -7440,6 +7502,14 @@ fn reject_widened_lexicon(sql: &str) -> Result<(), Error> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::Syntax(e.to_string()))?;
+    // A name an earlier release let hold a control character can still be dropped.
+    let dropping = tokens
+        .iter()
+        .find(|t| !matches!(t, Token::Whitespace(_)))
+        .is_some_and(|t| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::DROP));
+    if !dropping {
+        reject_control_names(tokens.iter())?;
+    }
     for token in &tokens {
         let Token::Word(word) = token else { continue };
         match word.quote_style {
@@ -7469,6 +7539,27 @@ fn reject_widened_lexicon(sql: &str) -> Result<(), Error> {
                     word.value
                 ));
             },
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a quoted identifier among `tokens` that holds a control character (a NUL, a line break,
+/// a tab or any other): no object, role or schema is named so, as a name starting with a NUL is how
+/// the stored records of routines mark a schema that is never read.
+fn reject_control_names<'t>(tokens: impl IntoIterator<Item = &'t Token>) -> Result<(), Error> {
+    for token in tokens {
+        if let Token::Word(word) = token
+            && word.quote_style.is_some()
+            && word.value.chars().any(char::is_control)
+        {
+            return Err(Error::Coded {
+                message: format!(
+                    "invalid name {:?}: an identifier may not hold a control character",
+                    word.value
+                ),
+                sqlstate: "42602",
+            });
         }
     }
     Ok(())
@@ -8606,3 +8697,51 @@ const PUBLIC_SCHEMA: &str = "public";
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stored_text_tests {
+    use super::{parse, text_qualifiers};
+
+    #[test]
+    fn qualifiers_are_read_past_comments_and_literals() {
+        let read = |sql: &str| text_qualifiers(sql).unwrap();
+        assert_eq!(
+            read("BEGIN -- a 12\" pipe\n RETURN (SELECT open FROM qapp.flags); END"),
+            ["qapp"]
+        );
+        assert_eq!(read("SELECT open FROM capp /* x */ .flags"), ["capp"]);
+        assert_eq!(
+            read("SELECT '12\"' <> '' AND (SELECT open FROM sapp.flags)"),
+            ["sapp"]
+        );
+        // A name before a dot is noted whatever it stands for, a table here too.
+        assert_eq!(read("SELECT \"App\".t.x FROM \"App\".t"), ["App", "t"]);
+        // A literal names a schema only as a sequence or a regclass.
+        assert_eq!(read("SELECT 'lit.x', nextval('seqs.ids')"), ["seqs"]);
+        assert_eq!(
+            read("SELECT 'r.t'::regclass, currval('\"Q\".s')"),
+            ["r", "Q"]
+        );
+        assert!(read("SELECT 'a.b' -- c.d\n /* e.f */").is_empty());
+    }
+
+    #[test]
+    fn text_that_does_not_tokenize_has_no_qualifiers() {
+        assert_eq!(text_qualifiers("SELECT 'open"), None);
+    }
+
+    #[test]
+    fn a_name_may_not_hold_a_control_character_except_in_a_drop() {
+        for sql in [
+            "CREATE SCHEMA \"\u{0}app\"",
+            "CREATE TABLE \"a\u{7}b\" (i INT)",
+            "SELECT 1 AS \"a\nb\"",
+        ] {
+            let err = parse(sql).expect_err(sql);
+            assert_eq!(err.code(), "42602", "{sql}: {err}");
+        }
+        for sql in ["DROP SCHEMA \"\u{0}app\"", "DROP TABLE \"a\u{7}b\""] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+    }
+}

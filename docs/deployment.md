@@ -61,6 +61,7 @@ the database.
 | `--generate-encryption-key PATH` | none | Write a new random master key to `PATH`, readable by its owner only, and exit. An existing file is never overwritten. |
 | `--rotate-encryption-key PATH` | none | Offline: seal every database's data key under the key in `PATH` instead of the current one, in the data directory, `--wal-archive-dir` and `--backup-dir`, then exit. |
 | `--encrypt-from DIR` / `--encrypt-from-key-file` | none | Offline: copy every database of the data directory `DIR` into `--data-dir`, encrypted, then exit. |
+| `--skip-upgrade-checks` | off | Skip, for this run, the steps that check the routines, triggers and policies an earlier release left as each database opens. Only for getting at the data of a database whose checks keep failing: see [Upgrades](#upgrades). |
 | `--storage-engine` | `btree` | The only value. A data directory written by the removed `lsm` engine is refused with a migration hint. |
 
 `RUST_LOG` sets log verbosity (`tracing` filter syntax, for example `RUST_LOG=info` or
@@ -1953,30 +1954,46 @@ role owns) and search `routine_definition` of `information_schema.routines`, `ac
 
 A routine and a trigger action made by this release keep the owner of each schema they name, and
 pass over a schema of that name that another role made since or was given since (see Routines and
-triggers in [the SQL reference](sql-reference.md#routines-and-triggers)). A routine or trigger an
-earlier release made keeps no owners, and trusts only a schema owned by its owner (the owner of the
-trigger's table, for a trigger) or by a superuser. If such a routine reads a schema owned by another
-ordinary role, its calls fail with `42P01` after the upgrade; run `ALTER FUNCTION ... OWNER TO` with
-its current owner, or `CREATE OR REPLACE`, to keep the owners as they are now. Do the same after
-`ALTER SCHEMA ... OWNER TO` gives a schema that routines of other roles read to an ordinary role.
-The owners are kept in the record column the release before this one does not read, so the data
-format does not change.
+triggers in [the SQL reference](sql-reference.md#routines-and-triggers)). Run
+`ALTER FUNCTION ... OWNER TO` with its current owner, or `CREATE OR REPLACE`, to note the owners as
+they are now after `ALTER SCHEMA ... OWNER TO` gives a schema that routines of other roles read to
+an ordinary role.
 
-A policy an earlier release left reading a table or schema that no longer exists is found the first
-time this release opens the database, named in the log at `WARN`, and from then on grants no row and
-lets no row through. That is recorded in a new catalog, `nusadb_dangling_policies`, which the release
-before this one does not read: opened with that release again, such a policy reads whatever has been
-made under the name since, as it did there. Before going back, drop or redefine the policies the log
-named. If that catalog cannot be read or written as the database opens, the database is not opened,
-and the next open tries again. A standby does not search for such policies itself: it takes the
-primary's catalog through the log, so upgrade the primary first. A routine or trigger an earlier
-release made that names a schema dropped before the upgrade is covered by the owner check above: a
-schema made again under the name by a role other than its owner (the table's owner, for a trigger)
-or a superuser does not answer it, and its calls fail with `42P01` instead.
+The first time this release opens a database an earlier release wrote, as a primary, it records what
+each routine and trigger action reads and the owners of the schemas named, as `CREATE` does now (see
+[Routines and triggers an earlier release
+made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). One that reads a table,
+view, sequence or function that does not exist then, such as one in a schema dropped before the
+upgrade, or whose text cannot be read, is left frozen: it is named in the log at `WARN`, listed in
+`information_schema.nusadb_frozen_routines`, and its calls fail with `42P01` (`42601` for text that
+cannot be read) until it is replaced with `CREATE OR REPLACE`. A procedure that reads a temporary
+table its caller makes is frozen this way too. The records are kept in the column the release before
+this one does not read, so the data format does not change.
+
+A policy an earlier release left reading a table or schema that no longer exists is found at the
+same open, named in the log at `WARN`, and from then on grants no row and lets no row through. That
+is recorded in a new catalog, `nusadb_dangling_policies`, which the release before this one does not
+read: opened with that release again, such a policy reads whatever has been made under the name
+since, as it did there. Before going back, drop or redefine the policies the log named.
+
+If the routines cannot be recorded or the policies searched as the database opens, the database is
+not opened, the error is logged, and the next open tries again. To get at the data of a database
+that keeps failing so, start the server with `--skip-upgrade-checks`: both steps are skipped for
+that run, every routine and trigger an earlier release made then fails with `55000` when called or
+fired, and a policy over a dropped object is not frozen, so it reads whatever has been made under the
+name since. Use it only to dump the data or to drop or replace what fails, then start the server
+without it. A standby does neither step itself: it takes the primary's records through the log, so
+upgrade the primary first; until then its routines and triggers made by an earlier release fail with
+`55000`.
 
 A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` now holds the schemas,
 tables and views it reads until its transaction ends, so it fails with `40001` while another
-transaction drops or alters one of them, as `CREATE VIEW` already did. Retry it.
+transaction drops or alters one of them, as `CREATE VIEW` already did; a `CREATE INDEX` or
+`TRUNCATE` of such a table also fails with `40001` while that definition is not yet committed. Retry
+it.
+
+A quoted identifier may no longer hold a control character, such as a NUL (`42602`). An object an
+earlier release let have such a name can still be dropped.
 
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or

@@ -215,6 +215,7 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
     }
     let engine: Arc<dyn StorageEngine> =
         Arc::new(BtreeEngine::open(&wal).expect("open the engine"));
+    nusadb_sql::record_legacy_routines(&*engine).expect("record the routines");
     nusadb_sql::note_ambiguous_keys(&engine).expect("read the ambiguous keys");
     engine
 }

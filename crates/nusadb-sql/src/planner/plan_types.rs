@@ -92,6 +92,9 @@ pub enum InfoSchemaView {
     NusadbPolicies,
     /// `information_schema.nusadb_matviews`: one row per materialized view, with its query.
     NusadbMatviews,
+    /// `information_schema.nusadb_frozen_routines`: one row per function, procedure or trigger whose
+    /// calls are refused until it is replaced, with why.
+    NusadbFrozenRoutines,
     /// `nusadb_settings`: every configuration parameter with the value the session reads, which
     /// every role may read.
     Settings,
@@ -387,6 +390,7 @@ impl InfoSchemaView {
             Self::Triggers => "triggers",
             Self::NusadbPolicies => "nusadb_policies",
             Self::NusadbMatviews => "nusadb_matviews",
+            Self::NusadbFrozenRoutines => "nusadb_frozen_routines",
             Self::Settings => "nusadb_settings",
             Self::System(catalog) => catalog.name(),
         }
@@ -721,6 +725,17 @@ impl InfoSchemaView {
                 text("using_clause"),
                 text("check_clause"),
             ],
+            Self::NusadbFrozenRoutines => vec![
+                text("routine_catalog"),
+                text("routine_schema"),
+                // The routine's name, or the trigger's.
+                text("routine_name"),
+                // `FUNCTION`, `PROCEDURE` or `TRIGGER`.
+                text("routine_type"),
+                // The table a trigger is on; `NULL` for a routine.
+                text("table_name"),
+                text("reason"),
+            ],
         };
         TableSchema {
             schema: "public".to_owned(),
@@ -761,6 +776,7 @@ impl InfoSchemaView {
             "information_schema.triggers" => Some(Self::Triggers),
             "information_schema.nusadb_policies" => Some(Self::NusadbPolicies),
             "information_schema.nusadb_matviews" => Some(Self::NusadbMatviews),
+            "information_schema.nusadb_frozen_routines" => Some(Self::NusadbFrozenRoutines),
             "nusadb_settings" => Some(Self::Settings),
             _ => SystemCatalog::from_name(name).map(Self::System),
         }

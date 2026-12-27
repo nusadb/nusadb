@@ -372,7 +372,11 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
         &wal,
     )
     .expect("copy the fixture");
-    Arc::new(BtreeEngine::open(&wal).expect("open the engine"))
+    let engine: Arc<dyn StorageEngine> =
+        Arc::new(BtreeEngine::open(&wal).expect("open the engine"));
+    // The server records what the routines of an earlier release read before any session runs.
+    wire_session::open_as_the_server_does(&*engine);
+    engine
 }
 
 /// The functions an earlier release made run their whole body once read by this one: the policy

@@ -274,6 +274,15 @@ struct Args {
     #[arg(long, conflicts_with_all = ["restore_database", "wal_archive_dir"])]
     standby_from: Option<String>,
 
+    /// Open each database without the checks this release makes of what an earlier release left:
+    /// giving each routine and trigger a record of what it reads, and freezing the row-level
+    /// security policies that read dropped objects. Without a record, a routine or trigger refuses
+    /// to run, and an unfrozen policy reads whatever has been made under the names it read. For
+    /// opening a database whose checks fail, to dump it or to replace or drop what they fail on,
+    /// with no other clients connected; restart without the flag afterwards.
+    #[arg(long, default_value_t = false)]
+    skip_upgrade_checks: bool,
+
     /// Take a backup of every database into this directory on a schedule: each backup is a
     /// directory named for its UTC moment, laid out like a data directory, built under a
     /// `.partial-` name and renamed only once complete. Unset takes no scheduled backups.
@@ -411,6 +420,7 @@ fn durability_options(args: &Args) -> database_manager::DurabilityOptions {
         standby: standby_config(args),
         max_prepared_transactions: Some(args.max_prepared_transactions),
         master_key: None,
+        skip_upgrade_checks: args.skip_upgrade_checks,
     }
 }
 

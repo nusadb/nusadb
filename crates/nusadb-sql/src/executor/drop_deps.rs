@@ -686,8 +686,9 @@ fn routines_reading(
 /// record, which reads an unqualified name in the default schema), names the object `name` of
 /// `schema` of `kind`. The record binding the name to the schema is known; so is the name written
 /// with the schema where only a relation stands ([`Spelling::qualified_relation`]). The name written
-/// with the schema anywhere else, or (without a record) alone the way an object of `kind` is
-/// spelled, is a reading by text.
+/// with the schema anywhere else, or (without a record) alone (a relation's anywhere, another
+/// object's the way an object of `kind` is spelled), is a reading by text; so is any mention of the
+/// name in text that does not tokenize.
 fn record_reading(
     text: &str,
     tokens: Option<&[sqlparser::tokenizer::Token]>,
@@ -702,19 +703,24 @@ fn record_reading(
         return Some(Reading::Known);
     }
     let Some(tokens) = tokens else {
-        // Text that does not tokenize is read as plain text, erring toward a match.
-        let (qualified, unqualified) = super::ddl::sql_mentions_table(text, schema, name);
-        let alone = record.is_none()
-            && unqualified
-            && schema == nusadb_core::PUBLIC_SCHEMA
-            && spelled_as(text, kind, name);
-        return (qualified || alone).then_some(Reading::ByText);
+        // What text that does not tokenize reads is not known: any mention of the name holds the
+        // drop up.
+        return text
+            .to_lowercase()
+            .contains(&name.to_lowercase())
+            .then_some(Reading::ByText);
     };
     let spelling = spelling(tokens, kind, schema, name);
     if spelling.qualified_relation {
         return Some(Reading::Known);
     }
-    let alone = record.is_none() && spelling.alone && schema == nusadb_core::PUBLIC_SCHEMA;
+    // Without a record, a relation's name written alone anywhere counts, wherever it stands.
+    let written = if kind == Kind::Relation {
+        spelling.bare
+    } else {
+        spelling.alone
+    };
+    let alone = record.is_none() && written && schema == nusadb_core::PUBLIC_SCHEMA;
     (spelling.qualified || alone).then_some(Reading::ByText)
 }
 
@@ -805,7 +811,7 @@ const fn before_relation(token: Option<&sqlparser::tokenizer::Token>) -> bool {
 
 /// Whether the comma at `comma` of `tokens` separates the relations of a `FROM` (or `USING`) list:
 /// walking back over what is nested in parentheses, `FROM` or `USING` comes before any keyword
-/// that starts another clause.
+/// that starts another clause. The `ON` condition of a join is part of the list.
 fn in_from_list(tokens: &[sqlparser::tokenizer::Token], comma: usize) -> bool {
     use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::Token;
@@ -826,7 +832,6 @@ fn in_from_list(tokens: &[sqlparser::tokenizer::Token], comma: usize) -> bool {
                 | Keyword::WHERE
                 | Keyword::SET
                 | Keyword::VALUES
-                | Keyword::ON
                 | Keyword::GROUP
                 | Keyword::ORDER
                 | Keyword::HAVING

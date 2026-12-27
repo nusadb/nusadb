@@ -1943,23 +1943,27 @@ A definition reads a name when it was bound to that schema when it was made, or 
 spells the name qualified (`app.flags`); a policy, view or materialized view is also read the way a
 query reads it. The text is read as SQL tokens, so a name that only appears in a string literal or a
 comment holds nothing up, apart from a sequence, which a `nextval('app.ids')` literal names. A
-routine or trigger an earlier release made keeps no record of its bindings: an unqualified name in
-its text counts for the default schema where only a relation's name can stand (after `FROM`, `JOIN`,
-`INTO`, `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`, or in a `FROM` list).
+sequence name a body computes (`nextval('app' || '.ids')`) is looked up when the call runs, so it
+holds nothing up. A routine or trigger an earlier release made is given a record of its bindings
+the first time this release opens the database (see [Routines and triggers an earlier release
+made](#routines-and-triggers-an-earlier-release-made)). One that still has none, on a standby or
+under `--skip-upgrade-checks`, counts as reading every relation whose name appears in its text
+outside literals and comments, in any schema.
 
 `CASCADE` drops a policy or trigger only when it is known to read what is dropped: its analysis or
-the record kept with it shows so, or its text names the relation with its schema right after one of
-those keywords. One found only by its text (a qualified name elsewhere in it, or an unqualified one
-in a trigger an earlier release made) refuses the drop with `2BP01` under `CASCADE` too, and the
-message names it; replace it or drop it first. Objects of a session's temporary schema are left out:
+the record kept with it shows so, or its text names the relation with its schema right after `FROM`,
+`JOIN`, `INTO`, `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`. One found only by its text (a
+qualified name elsewhere in it, or any name in a trigger that has no record) refuses the drop with
+`2BP01` under `CASCADE` too, and the message names it; replace it or drop it first. Objects of a session's temporary schema are left out:
 they go with the session.
 
 A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` holds the schemas,
 tables and views it reads until its transaction ends, the way a view being created holds what its
 body reads. A `DROP` of one of them in another transaction at the same time fails with `40001`,
 whichever of the two comes second, so a definition is never made over an object dropped beside it.
-The same holds while one of those relations is being altered by another transaction. Retry the one
-that failed.
+The same holds while one of those relations is being altered by another transaction, and for a
+`CREATE INDEX` or `TRUNCATE` of one of them: those also fail with `40001` while a policy, routine or
+trigger being made over the table is not yet committed. Retry the one that failed.
 
 A policy an earlier release left reading a table or schema that no longer exists is found when the
 server opens the database, and is logged once at `WARN`. From then on each of its expressions reads
@@ -3018,12 +3022,39 @@ name bound to it is not found there, and a qualified name of it finds nothing, s
 reads or writes what that role put there. A call that needs it fails with `42P01`, naming the
 schema. `CREATE OR REPLACE`, or `ALTER FUNCTION ... OWNER TO` / `ALTER PROCEDURE ... OWNER TO`,
 notes the owners as they are then, which is the way to keep a routine working after a schema it
-reads changes hands. A schema a routine or trigger did not note an owner for counts only while its
-owner (the table's owner, for a trigger) or a superuser owns it: one that did not exist when the
-routine was made and was made since by another role, and every schema named by a routine or trigger
-an earlier release made, or one made before owners were kept. Such a routine that reads a schema of
-another ordinary role fails with `42P01` after an upgrade until it is replaced with
-`CREATE OR REPLACE` (a trigger: `CREATE OR REPLACE TRIGGER`), which notes the owners as they are.
+reads changes hands. A schema that did not exist when the routine or trigger was made counts only
+while its owner (the table's owner, for a trigger) or a superuser owns it, so one another role
+makes later under the name is passed over.
+
+#### Routines and triggers an earlier release made
+
+An earlier release kept no record of what a routine's body or a trigger's action reads. The first
+time this release opens such a database as a primary, before any session, it reads each of them as
+it was made: under the `search_path` an earlier release gave it (`"$user", public` for the routine's
+owner, or for the owner of the trigger's table), recording the objects its names find and the
+owners of the schemas they name, as `CREATE` does now. From then on it behaves like a routine or
+trigger made by this release, so one that reads a schema of another role keeps working while that
+role owns it.
+
+A routine or trigger whose text reads a table, view, sequence or function that does not exist at
+that moment, such as one in a schema dropped before the upgrade, is left frozen, since an object
+made later under that name may not be the one it was written for. Each call or firing of it fails
+with `42P01`, naming it and what it reads (`function allowed() reads table app.flags, which did not
+exist when this release first opened the database`). One whose text cannot be read as SQL is
+frozen the same way, with `42601`. Frozen routines and triggers are logged at `WARN` as the database
+opens and listed in `information_schema.nusadb_frozen_routines` (`routine_schema`, `routine_name`,
+`routine_type` of `FUNCTION`, `PROCEDURE` or `TRIGGER`, `table_name` for a trigger, and `reason`);
+a superuser sees every row, any other role the routines it owns and the triggers of its tables.
+`CREATE OR REPLACE` (`CREATE OR REPLACE TRIGGER` for a trigger), or `ALTER FUNCTION ... OWNER TO` /
+`ALTER PROCEDURE ... OWNER TO`, records the routine again as it is then and lets it go. A procedure
+written to read a temporary table its caller makes is frozen too, since the table does not exist as
+the database opens: replace it to use it. The record is kept in a column the release before this one
+does not read, so the data format does not change, and a second open finds nothing more to do.
+
+A standby does not do this itself: it takes the records from the primary through the log, so upgrade
+the primary first. Until a routine or trigger an earlier release made has its record, on a standby
+or under `--skip-upgrade-checks` (see the [deployment guide](deployment.md#upgrades)), each call or
+firing of it fails with `55000`.
 
 A `DO` block is the session's own text and runs with the session's rights, so it resolves its
 names through the session's `search_path` and its temporary tables first, as a statement does,
@@ -5578,7 +5609,9 @@ its text instead.
 ### Identifiers fold to lower case
 
 `Users` and `users` name the same table; `"Users"` (double-quoted) keeps its case and is a
-different name. Identifiers are ASCII letters, digits and `_`.
+different name. Identifiers are ASCII letters, digits and `_`. A quoted identifier may not hold a
+control character, such as a NUL or a line break (`42602`). A `DROP` of an object whose name holds
+one, which an earlier release allowed, is still accepted.
 
 ### Names that hold a dot
 

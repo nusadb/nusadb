@@ -154,19 +154,17 @@ async fn reserved_settings_cannot_be_shown_or_read() {
         nusadb_sql::CONNECTION_DATABASE_SETTING,
         nusadb_sql::CONNECTION_PID_SETTING,
     ] {
+        // Quoted, the key holds a control character, which no identifier may (`42602`).
         let show = format!("SHOW \"{key}\"");
+        let unknown = |out: &[String]| {
+            out.contains(&"E:42704".to_owned()) || out.contains(&"E:42602".to_owned())
+        };
         let simple = q(&mut c, &show).await;
-        assert!(
-            simple.contains(&"E:42704".to_owned()),
-            "{key:?}: {simple:?}"
-        );
+        assert!(unknown(&simple), "{key:?}: {simple:?}");
         q(&mut c, "ROLLBACK").await;
         q(&mut c, "BEGIN").await;
         let extended = ext(&mut c, &show, &[]).await;
-        assert!(
-            extended.contains(&"E:42704".to_owned()),
-            "{key:?}: {extended:?}"
-        );
+        assert!(unknown(&extended), "{key:?}: {extended:?}");
         q(&mut c, "ROLLBACK").await;
         q(&mut c, "BEGIN").await;
         q(&mut c, "SELECT now()").await;

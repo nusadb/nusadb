@@ -4416,6 +4416,7 @@ pub(super) fn run_info_schema(
         V::Triggers => super::info_rules::triggers(engine, txn),
         V::NusadbPolicies => super::info_rules::policies(engine, txn),
         V::NusadbMatviews => super::info_rules::matviews(engine, txn),
+        V::NusadbFrozenRoutines => super::legacy_records::frozen_routines(engine, txn),
         V::Settings => Ok(super::settings_rows()),
         V::System(catalog) => super::system_catalogs::rows(catalog, engine, txn),
     }?;

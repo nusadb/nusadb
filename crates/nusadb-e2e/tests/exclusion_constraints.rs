@@ -671,6 +671,8 @@ async fn legacy_marker_named_function_and_check_keep_their_meaning() {
         "UPDATE nusadb_functions SET name = '__nusadb_exclude' WHERE name = 'legacy_tmp'",
     )
     .await;
+    // The row is now one an older build left, which the server records as it opens the database.
+    nusadb_sql::record_legacy_routines(&*engine).expect("record the routines");
     assert_eq!(
         scalar(
             &mut c,

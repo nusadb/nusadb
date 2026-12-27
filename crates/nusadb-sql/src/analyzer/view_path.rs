@@ -163,6 +163,24 @@ impl NameBindings {
         }
     }
 
+    /// These bindings, with each name `other` binds that they do not added.
+    #[must_use]
+    pub fn merged(mut self, other: &Self) -> Self {
+        for (name, schema) in &other.relations {
+            self.bind_relation(name, schema);
+        }
+        for (name, schema) in &other.sequences {
+            self.bind_sequence(name, schema);
+        }
+        for (name, schema) in &other.functions {
+            self.bind_function(name, schema);
+        }
+        for (name, schema) in &other.types {
+            self.bind_type_in_body(name, schema);
+        }
+        self
+    }
+
     /// Every schema a name is bound to, each as often as it is bound.
     pub fn schemas(&self) -> impl Iterator<Item = &String> {
         self.relations
@@ -309,12 +327,32 @@ pub struct RoutineNames {
     /// The role that owned each schema the record names when it was made: the schemas of the path
     /// and of the bindings, and those the body names qualified. A schema dropped since and made
     /// again by another role is not the one the routine was made over (see
-    /// [`RoutineNames::distrust`]). Empty for a record kept before owners were.
+    /// [`RoutineNames::distrust`]). A schema the body names that did not exist then is noted with
+    /// [`ABSENT_OWNER`]. Empty for a record kept before owners were.
     pub owners: Vec<(String, String)>,
+    /// Why every call of the routine is refused, when it is (see [`Frozen`]).
+    pub frozen: Option<Frozen>,
+    /// The schemas the analysis of the body found it naming qualified, for the owners to be noted
+    /// as the record is kept. Never written.
+    pub qualified: Vec<String>,
     /// The schemas the record names that are not the ones it was made over: nothing in them
     /// answers the body, by a binding, through the path or by a qualified name. Never written;
     /// found as the routine is read (see [`RoutineNames::distrust`]).
     pub distrusted: Vec<String>,
+}
+
+/// Why every call of a routine, or every firing of a trigger's action, is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frozen {
+    /// It reads these objects (`table app.flags`, `sequence ids`), which did not exist when this
+    /// release first opened the database it was made in by an earlier release: an object made
+    /// since under the name may be anyone's.
+    Missing(Vec<String>),
+    /// Its text cannot be read as SQL tokens, so what it reads is not known.
+    Unreadable,
+    /// An earlier release made it and it has no record yet: the database has not been opened by
+    /// this release as a primary since. Never written.
+    Unchecked,
 }
 
 impl Default for RoutineNames {
@@ -324,6 +362,8 @@ impl Default for RoutineNames {
             bindings: NameBindings::default(),
             path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
             owners: Vec::new(),
+            frozen: None,
+            qualified: Vec::new(),
             distrusted: Vec::new(),
         }
     }
@@ -332,8 +372,19 @@ impl Default for RoutineNames {
 /// The mark a routine record of the first form starts with: the path and the bindings.
 const ROUTINE_RECORD: char = '1';
 
-/// The mark a routine record that keeps the owners of its schemas starts with.
+/// The mark a routine record that keeps the owners of its schemas started with before it noted
+/// the schemas its text names that did not exist; read as a record to be completed.
 const ROUTINE_RECORD_WITH_OWNERS: char = '2';
+
+/// The mark a complete routine record starts with: the path, the owners of every schema it names,
+/// why its calls are refused if they are, and the bindings.
+const ROUTINE_RECORD_COMPLETE: char = '3';
+
+/// The owner a record notes for a schema that did not exist when it was kept.
+///
+/// It is a NUL, which no role's name holds. Such a schema counts only while the routine's owner or
+/// a superuser owns it.
+pub const ABSENT_OWNER: &str = "\u{0}";
 
 /// The schema a name bound to a distrusted schema is looked up in instead: the name of the schema
 /// after a NUL, which no schema's name starts with, so nothing is found there.
@@ -363,12 +414,13 @@ fn read_parts(mut rest: &str) -> Option<(Vec<String>, &str)> {
 }
 
 impl RoutineNames {
-    /// The record as text: the mark `2`, each schema of the path written as its byte length, a
+    /// The record as text: the mark `3`, each schema of the path written as its byte length, a
     /// colon, and the bytes, then a NUL, each schema and its owner written the same way, a NUL,
-    /// and the [`NameBindings::encode`] text.
+    /// what its calls are refused for ([`Frozen::Missing`]: each object; [`Frozen::Unreadable`]:
+    /// one empty text) written the same way, a NUL, and the [`NameBindings::encode`] text.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut out = String::from(ROUTINE_RECORD_WITH_OWNERS);
+        let mut out = String::from(ROUTINE_RECORD_COMPLETE);
         push_parts(&mut out, &self.path);
         out.push('\u{0}');
         push_parts(
@@ -378,12 +430,19 @@ impl RoutineNames {
                 .flat_map(|(schema, owner)| [schema, owner]),
         );
         out.push('\u{0}');
+        let unreadable = [String::new()];
+        match &self.frozen {
+            Some(Frozen::Missing(names)) => push_parts(&mut out, names),
+            Some(Frozen::Unreadable) => push_parts(&mut out, &unreadable),
+            Some(Frozen::Unchecked) | None => {},
+        }
+        out.push('\u{0}');
         out.push_str(&self.bindings.encode());
         out
     }
 
-    /// The record [`encode`](Self::encode) wrote, or one of the first form, or `None` for text of
-    /// neither.
+    /// The record [`encode`](Self::encode) wrote, or one of an earlier form, or `None` for text of
+    /// none.
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
         if let Some(rest) = text.strip_prefix(ROUTINE_RECORD) {
@@ -392,12 +451,18 @@ impl RoutineNames {
                 bindings: NameBindings::decode(bindings)?,
                 path,
                 owners: Vec::new(),
+                frozen: None,
+                qualified: Vec::new(),
                 distrusted: Vec::new(),
             });
         }
-        let rest = text.strip_prefix(ROUTINE_RECORD_WITH_OWNERS)?;
+        let (complete, rest) = if let Some(rest) = text.strip_prefix(ROUTINE_RECORD_COMPLETE) {
+            (true, rest)
+        } else {
+            (false, text.strip_prefix(ROUTINE_RECORD_WITH_OWNERS)?)
+        };
         let (path, rest) = read_parts(rest)?;
-        let (owners, bindings) = read_parts(rest)?;
+        let (owners, rest) = read_parts(rest)?;
         if owners.len() % 2 != 0 {
             return None;
         }
@@ -408,11 +473,69 @@ impl RoutineNames {
                 _ => None,
             })
             .collect();
+        let (frozen, bindings) = if complete {
+            let (frozen, bindings) = read_parts(rest)?;
+            let frozen = match frozen.as_slice() {
+                [] => None,
+                [only] if only.is_empty() => Some(Frozen::Unreadable),
+                _ => Some(Frozen::Missing(frozen)),
+            };
+            (frozen, bindings)
+        } else {
+            (None, rest)
+        };
         Some(Self {
             bindings: NameBindings::decode(bindings)?,
             path,
             owners,
+            frozen,
+            qualified: Vec::new(),
             distrusted: Vec::new(),
+        })
+    }
+
+    /// Whether `text` is a record of the complete form, which the database's first open by this
+    /// release does not need to complete.
+    #[must_use]
+    pub fn is_complete(text: &str) -> bool {
+        text.starts_with(ROUTINE_RECORD_COMPLETE) && Self::decode(text).is_some()
+    }
+
+    /// The error every call of the routine or firing of the trigger `label` (`function f()`)
+    /// fails with while it is [`Frozen`]; `None` when it is not.
+    #[must_use]
+    pub fn frozen_error(&self, label: &str) -> Option<Error> {
+        self.frozen_message(label)
+            .map(|(message, sqlstate)| Error::Coded { message, sqlstate })
+    }
+
+    /// The message and SQLSTATE of [`Self::frozen_error`].
+    #[must_use]
+    pub fn frozen_message(&self, label: &str) -> Option<(String, &'static str)> {
+        Some(match self.frozen.as_ref()? {
+            Frozen::Missing(names) => (
+                format!(
+                    "{label} reads {}, which did not exist when this release first opened the \
+                     database; replace {label} to use it",
+                    names.join(", ")
+                ),
+                "42P01",
+            ),
+            Frozen::Unreadable => (
+                format!(
+                    "the text of {label} cannot be read as SQL, so what it reads is not known; \
+                     replace {label} to use it"
+                ),
+                "42601",
+            ),
+            Frozen::Unchecked => (
+                format!(
+                    "{label} was made by an earlier release and has not been checked yet: that is \
+                     done when the server opens the database as a primary; replace {label} to use \
+                     it"
+                ),
+                "55000",
+            ),
         })
     }
 
@@ -681,9 +804,28 @@ impl<'a> Bound<'a> {
 
     /// Whether `schema` is one the body being analyzed now may not read: a schema its record names
     /// that was dropped and made again by another role since (see [`RoutineNames::distrusted`]).
+    /// A name starting with a NUL, where a record redirects a name bound to such a schema, is never
+    /// read, by any definition: no schema is made under such a name.
     fn shut(&self, schema: &str) -> bool {
-        self.answering_body()
-            .is_some_and(|body| body.names.distrusted.iter().any(|s| s == schema))
+        distrusted_schema(schema).is_some()
+            || self
+                .answering_body()
+                .is_some_and(|body| body.names.distrusted.iter().any(|s| s == schema))
+    }
+
+    /// Note that the body whose names are recorded names the object `name` of `kind` with its
+    /// schema `schema` ([`super::BodyReads`]).
+    fn note_object(&self, kind: super::ReadKind, schema: &str, name: &str) {
+        if self.answering_body().is_some() {
+            super::note_body_object(kind, schema, name);
+        }
+    }
+
+    /// [`Self::note_object`] for the qualified name `name`; nothing for an unqualified one.
+    fn note_qualified(&self, kind: super::ReadKind, name: &str) {
+        if let (Some(schema), bare) = super::split_qualified(name) {
+            self.note_object(kind, schema, bare);
+        }
     }
 
     /// [`Self::shut`] for the schema of the qualified name `name`.
@@ -729,6 +871,7 @@ impl<'a> Bound<'a> {
             return Some(temp);
         }
         if super::recording_bindings_now() {
+            super::note_body_unresolved(super::ReadKind::Relation, name);
             return None;
         }
         body.path().first().cloned()
@@ -749,6 +892,7 @@ impl<'a> Bound<'a> {
             return Some(temp);
         }
         if super::recording_bindings_now() {
+            super::note_body_unresolved(super::ReadKind::Sequence, name);
             return None;
         }
         body.path().first().cloned()
@@ -841,6 +985,7 @@ impl Catalog for Bound<'_> {
     }
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
         if super::split_qualified(name).0.is_some() {
+            self.note_qualified(super::ReadKind::Relation, name);
             if self.shut_qualified(name) {
                 return Ok(None);
             }
@@ -849,7 +994,7 @@ impl Catalog for Bound<'_> {
         if let Some(body) = self.answering_body() {
             return self
                 .body_relation(body, name)
-                .map_or(Ok(None), |schema| self.inner.lookup_table_in(&schema, name));
+                .map_or(Ok(None), |schema| self.lookup_table_in(&schema, name));
         }
         if self.body.is_some() {
             return self.inner.lookup_table(name);
@@ -860,6 +1005,7 @@ impl Catalog for Bound<'_> {
         )
     }
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
+        self.note_object(super::ReadKind::Relation, schema, name);
         if self.shut(schema) {
             return Ok(None);
         }
@@ -905,6 +1051,7 @@ impl Catalog for Bound<'_> {
         self.type_(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        self.note_object(super::ReadKind::Function, schema, name);
         if self.shut(schema) {
             return Ok(None);
         }
@@ -924,6 +1071,11 @@ impl Catalog for Bound<'_> {
                 }
             }
             return Ok(None);
+        }
+        if let Some(schema) = schema
+            && self.answering_body().is_some()
+        {
+            super::note_body_schema(schema);
         }
         if schema.is_some_and(|schema| self.shut(schema)) {
             return Ok(None);
@@ -994,6 +1146,7 @@ impl Catalog for Bound<'_> {
         self.inner.has_instead_of_trigger(name, event)
     }
     fn lookup_view(&self, name: &str) -> Result<Option<String>, Error> {
+        self.note_qualified(super::ReadKind::Relation, name);
         if self.shut_qualified(name) {
             return Ok(None);
         }
@@ -1020,6 +1173,7 @@ impl Catalog for Bound<'_> {
         self.inner.lookup_view_bindings(key, definition)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        self.note_object(super::ReadKind::Sequence, schema, name);
         if self.shut(schema) {
             return Ok(false);
         }
@@ -1040,6 +1194,7 @@ impl Catalog for Bound<'_> {
                     return Ok(Some(found));
                 }
             }
+            super::note_body_unresolved(super::ReadKind::Function, name);
             return Ok(None);
         }
         self.inner.lookup_function(name)
@@ -1092,6 +1247,11 @@ impl Catalog for Bound<'_> {
         self.inner.domain_base_type(name)
     }
     fn type_schema(&self, key: &str) -> Result<Option<String>, Error> {
+        if self.answering_body().is_some()
+            && let (Some(schema), _) = super::split_qualified(key)
+        {
+            super::note_body_schema(schema);
+        }
         if self.shut_qualified(key) {
             return Ok(None);
         }
@@ -1179,7 +1339,7 @@ impl Catalog for Bound<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NameBindings, RoutineNames};
+    use super::{Frozen, NameBindings, RoutineNames};
 
     /// A routine's record keeps its path and bindings through text, whatever the names hold, and
     /// refuses text it did not write.
@@ -1204,11 +1364,41 @@ mod tests {
                 owners: vec![
                     ("app".to_owned(), "nusadb-root".to_owned()),
                     ("x:1\u{0}2".to_owned(), "o\u{0}:9".to_owned()),
+                    ("gone".to_owned(), super::ABSENT_OWNER.to_owned()),
                 ],
+                frozen: None,
+                qualified: Vec::new(),
                 distrusted: Vec::new(),
             };
-            assert_eq!(RoutineNames::decode(&names.encode()), Some(names));
+            assert_eq!(RoutineNames::decode(&names.encode()), Some(names.clone()));
+            assert!(RoutineNames::is_complete(&names.encode()));
+            for frozen in [
+                Frozen::Missing(vec![
+                    "table gatepub".to_owned(),
+                    "table a:1\u{0}".to_owned(),
+                ]),
+                Frozen::Unreadable,
+            ] {
+                let names = RoutineNames {
+                    frozen: Some(frozen),
+                    ..names.clone()
+                };
+                assert_eq!(RoutineNames::decode(&names.encode()), Some(names));
+            }
         }
+        // A record of the second form, which did not note absent schemas, reads but is to be
+        // completed.
+        let second = format!("23:app\u{0}3:app4:root\u{0}{}", bindings.encode());
+        let read = RoutineNames::decode(&second).unwrap();
+        assert_eq!(
+            (read.path, read.owners, read.frozen),
+            (
+                vec!["app".to_owned()],
+                vec![("app".to_owned(), "root".to_owned())],
+                None
+            )
+        );
+        assert!(!RoutineNames::is_complete(&second));
         // A record of the first form, which noted no owners, still reads.
         let first = format!("13:app\u{0}{}", bindings.encode());
         let read = RoutineNames::decode(&first).unwrap();
