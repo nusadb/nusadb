@@ -930,6 +930,54 @@ async fn a_temporary_table_the_caller_made_does_not_steer_a_policy_or_a_view() {
     assert_eq!(one(&mut db.root, "SELECT m FROM vmk").await, "true");
 }
 
+/// A write through an auto-updatable view analyzes the view's filter and check option as a read of
+/// the view does: a function they call does not read the writer's temporary table, so the writer
+/// cannot widen the rows an `UPDATE` or a `DELETE` reaches, nor pass a row the check refuses.
+#[tokio::test]
+async fn a_temporary_table_the_writer_made_does_not_steer_a_view_it_writes_through() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE vt (id INT, who TEXT, v INT)",
+        "INSERT INTO vt VALUES (1, 'root', 10), (2, 'alice', 20)",
+        "CREATE FUNCTION shown(o TEXT) RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
+         IF o = 'alice' THEN RETURN true; END IF; \
+         RETURN (SELECT count(*) FROM scr) > 0; END $$",
+        "CREATE VIEW vv AS SELECT * FROM vt WHERE shown(who)",
+        "CREATE VIEW vvc AS SELECT * FROM vt WHERE shown(who) WITH CHECK OPTION",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON vv TO alice",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON vvc TO alice",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TEMP TABLE scr (v INT)").await;
+    ok(&mut db.alice, "INSERT INTO scr VALUES (1)").await;
+    // Called directly, the function reads the session's table, as the session itself would.
+    assert_eq!(one(&mut db.alice, "SELECT shown('root')").await, "true");
+    refused(&mut db.alice, "SELECT count(*) FROM vv", "42P01").await;
+    refused(&mut db.alice, "UPDATE vv SET v = 99 WHERE id = 1", "42P01").await;
+    refused(&mut db.alice, "DELETE FROM vv WHERE id = 1", "42P01").await;
+    refused(
+        &mut db.alice,
+        "INSERT INTO vvc VALUES (3, 'root', 30)",
+        "42P01",
+    )
+    .await;
+    refused(
+        &mut db.alice,
+        "UPDATE vvc SET who = 'root' WHERE id = 2",
+        "42P01",
+    )
+    .await;
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(id || ':' || who || ':' || v, ',' ORDER BY id) FROM vt"
+        )
+        .await,
+        "1:root:10,2:alice:20"
+    );
+}
+
 /// A function the session calls itself works with the session's temporary tables as a statement
 /// of the session would, for a caller that does not own it: one that drops and makes its scratch
 /// table on each call, one that makes it only if it is missing, two that share a scratch name, and a

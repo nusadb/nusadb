@@ -2978,7 +2978,8 @@ in turn. Such a body works with a scratch table as the session would, whether it
 it on each call, makes it with `CREATE TEMP TABLE IF NOT EXISTS` and empties it, shares its name
 with another function, or reads one the function that called it made. A function that runs for
 another role is protected instead: one a row-level security policy calls, one a view calls (a
-materialized view as it is refreshed included), a trigger's action or `WHEN` and anything a
+materialized view as it is refreshed included, and the filter and `WITH CHECK OPTION` of a view a
+statement inserts, updates or deletes through), a trigger's action or `WHEN` and anything a
 function called there calls in turn, also when the statement that reaches the policy or the view
 is itself inside a body the session called directly. Such a body reads only a temporary table the
 same call made with `CREATE TEMP TABLE`, and a temporary table of a caller that runs as the

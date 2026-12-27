@@ -1193,7 +1193,7 @@ impl ViewWrite {
         let scope = super::target_named(scope, width, &self.qualifier);
         let exposed = self
             .rights
-            .on_base(|| analyze_predicate(self.filter.clone(), &scope, catalog))?;
+            .on_base(|| view_text(|| analyze_predicate(self.filter.clone(), &scope, catalog)))?;
         Ok(match (filter, exposed) {
             (Some(filter), Some(exposed)) => Some(and_exprs(filter, exposed)),
             (filter, exposed) => filter.or(exposed),
@@ -2177,6 +2177,14 @@ impl ViewRights {
     }
 }
 
+/// Run `work`, the analysis of a view's own filter or check option for a write through it, as a
+/// read of the view analyzes them: protected (see [`super::protected_context`]), so a function they
+/// call decides for the writer as it decides for a reader of the view, and the writer's temporary
+/// tables do not steer it.
+fn view_text<R>(work: impl FnOnce() -> R) -> R {
+    super::protecting(true, work)
+}
+
 /// Run `work` as the role `rights` check the base table of a write through a view with, or as the
 /// session for a write on a table.
 fn on_base<R>(rights: Option<&ViewRights>, work: impl FnOnce() -> R) -> R {
@@ -2367,7 +2375,7 @@ fn insert_through_view(
     if check_option {
         let scope = super::single_table_scope(&plan.table);
         plan.view_check = rights
-            .on_base(|| super::analyze_predicate(view_filter, &scope, catalog))?
+            .on_base(|| view_text(|| super::analyze_predicate(view_filter, &scope, catalog)))?
             .map(|predicate| crate::planner::ViewCheck {
                 predicate,
                 view: view_name,
@@ -2466,7 +2474,7 @@ fn attach_view_check(
     let scope = super::scope_of_aliased(&plan.table, &write.qualifier);
     plan.view_check = write
         .rights
-        .on_base(|| analyze_predicate(write.filter.clone(), &scope, catalog))?
+        .on_base(|| view_text(|| analyze_predicate(write.filter.clone(), &scope, catalog)))?
         .map(|predicate| crate::planner::ViewCheck {
             predicate,
             view: view_name.to_owned(),
