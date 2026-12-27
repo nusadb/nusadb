@@ -608,7 +608,16 @@ impl RoutineNames {
     /// release does not need to complete.
     #[must_use]
     pub fn is_complete(text: &str) -> bool {
-        text.starts_with(ROUTINE_RECORD_COMPLETE) && Self::decode(text).is_some()
+        Self::decode_kept(text).1
+    }
+
+    /// The record `text` holds, as [`RoutineNames::decode`] reads it, and whether it is of the
+    /// complete form ([`RoutineNames::is_complete`]), decoding it once.
+    #[must_use]
+    pub fn decode_kept(text: &str) -> (Option<Self>, bool) {
+        let names = Self::decode(text);
+        let complete = names.is_some() && text.starts_with(ROUTINE_RECORD_COMPLETE);
+        (names, complete)
     }
 
     /// The error every call of the routine or firing of the trigger `label` (`function f()`)

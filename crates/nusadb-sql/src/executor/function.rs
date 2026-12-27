@@ -253,6 +253,28 @@ fn decode_return_type(text: &str) -> ColumnType {
     crate::parser::parse_column_type(text).unwrap_or(ColumnType::Text)
 }
 
+/// The catalog row `bytes` decoded ([`decode_function_row`]) when `wanted` takes its
+/// `(schema, name)`, `None` otherwise. A row of the current shape is checked by its name before its
+/// record and its types are decoded, which a lookup of one function over every row of the catalog
+/// would otherwise pay for at each row.
+///
+/// # Errors
+/// A row of no shape the catalog was ever written in.
+fn decode_function_row_if(
+    bytes: &[u8],
+    wanted: impl Fn(&str, &str) -> bool,
+) -> Result<Option<DecodedFunction>, Error> {
+    if let Ok(row) = row::decode(bytes, &FUNCTION_CATALOG_SCHEMA)
+        && let (Some(ast::Value::Text(name)), Some(ast::Value::Text(schema))) =
+            (row.first(), row.get(6))
+        && !wanted(schema, name)
+    {
+        return Ok(None);
+    }
+    let f = decode_function_row(bytes)?;
+    Ok(wanted(&f.schema, &f.name).then_some(f))
+}
+
 /// Decode one catalog row, accepting the current six-column shape and the three older shapes (five
 /// without `return_type`, four without `language`, three without `param_names`) so rows written by any
 /// prior version still load. An older row has no return type (defaults to `TEXT`) and, before the
@@ -277,6 +299,7 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             ast::Value::Text(record),
         ] = row.as_slice()
     {
+        let (record, complete) = crate::analyzer::RoutineNames::decode_kept(record);
         return Ok(DecodedFunction {
             schema: schema.clone(),
             name: name.clone(),
@@ -288,8 +311,8 @@ fn decode_function_row(bytes: &[u8]) -> Result<DecodedFunction, Error> {
             returns_trigger: is_trigger_return(return_type),
             body: body.clone(),
             attributes: decode_attributes(attributes),
-            record: crate::analyzer::RoutineNames::decode(record),
-            complete: crate::analyzer::RoutineNames::is_complete(record),
+            record,
+            complete,
         });
     }
     // Nine-column row (no `names`).
@@ -1561,11 +1584,17 @@ pub fn lookup_function_definition_in(
     schema: &str,
     name: &str,
 ) -> Result<Option<FunctionDef>, Error> {
-    all_functions(engine, txn)?
-        .into_iter()
-        .find(|f| f.schema == schema && f.name == name)
-        .map(|f| f.into_def(engine, txn))
-        .transpose()
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(None);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let Some(f) = decode_function_row_if(&bytes, |s, n| s == schema && n == name)? {
+            drop(scan);
+            return f.into_def(engine, txn).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// The definition of function `name` resolved through `search_path`: the one in the first schema
@@ -1585,10 +1614,9 @@ pub fn resolve_function_definition(
     let mut best: Option<(usize, DecodedFunction)> = None;
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
-        let f = decode_function_row(&bytes)?;
-        if f.name != name {
+        let Some(f) = decode_function_row_if(&bytes, |_, n| n == name)? else {
             continue;
-        }
+        };
         if let Some(rank) = search_path.iter().position(|s| *s == f.schema)
             && best.as_ref().is_none_or(|(r, _)| rank < *r)
         {
@@ -1615,8 +1643,7 @@ pub(super) fn hold_function(
     };
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        let f = decode_function_row(&bytes)?;
-        if f.schema == schema && f.name == name {
+        if decode_function_row_if(&bytes, |s, n| s == schema && n == name)?.is_some() {
             drop(scan);
             let locked = engine.lock_row_current(
                 txn,
@@ -1677,8 +1704,7 @@ pub(super) fn delete_function_row(
     let mut victims = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        let f = decode_function_row(&bytes)?;
-        if f.schema == schema && f.name == name {
+        if decode_function_row_if(&bytes, |s, n| s == schema && n == name)?.is_some() {
             victims.push(tid);
         }
     }
