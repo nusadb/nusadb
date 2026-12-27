@@ -317,15 +317,21 @@ pub(super) fn run_sql_function_body(
     }
     let expr = match body {
         crate::analyzer::SqlFunctionBody::Expr(mut expr) => {
-            crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names);
+            crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names)?;
             expr
         },
         crate::analyzer::SqlFunctionBody::Query(select) => {
-            crate::analyzer::query_call(*select, &values, &def.param_names)
+            crate::analyzer::query_call(*select, &values, &def.param_names)?
         },
     };
+    // The body reads its own tables and the values of its parameters, and no other scope.
+    let params = crate::analyzer::BodyParams::here(&def.param_names, values, None);
     let value = crate::analyzer::running_sql_function_body(&def.name, || {
-        eval_value(&expr, &Env::new(), &[], engine, txn)
+        crate::analyzer::with_body_names(
+            crate::analyzer::enclosing_scopes_hidden(),
+            Some(params),
+            || eval_value(&expr, &Env::new(), &[], engine, txn),
+        )
     })?;
     super::eval::cast_value(value, def.return_type)
 }

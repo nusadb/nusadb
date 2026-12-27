@@ -165,9 +165,16 @@ pub(super) fn analyze_expr_agg(
                 ty,
             })
         },
-        ast::Expr::Column(name) => {
-            let (kind, ty) = resolve_scoped_or_outer(scope, None, name)?;
-            Ok(TypedExpr { kind, ty })
+        ast::Expr::Column(name) => match resolve_scoped_or_outer(scope, None, name) {
+            Ok((kind, ty)) => Ok(TypedExpr { kind, ty }),
+            // Inside a subquery of a SQL function body, a name no column answers is a parameter.
+            Err(missing @ (Error::ColumnNotFound { .. } | Error::UndefinedColumn(_))) => {
+                super::body_parameter(name).map_or_else(
+                    || Err(missing),
+                    |arg| analyze_expr_agg(&arg, scope, catalog, hint, aggregates),
+                )
+            },
+            Err(other) => Err(other),
         },
         // A `$n` placeholder must be replaced by `bind_parameters` before analysis (extended
         // query protocol); one reaching here was never bound.
@@ -1114,7 +1121,9 @@ thread_local! {
     /// ([`super::running_sql_function_body`]). A function met again inside its own body calls itself
     /// (directly or through others), which is refused. How deep a chain of distinct functions goes
     /// is bounded by the stack check of the analysis.
-    static FNS_INLINING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each is held with how many tables had their policies being expanded when it was met.
+    static FNS_INLINING: std::cell::RefCell<Vec<(String, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Takes the function [`analyze_sql_function`] is inlining off [`FNS_INLINING`] again.
@@ -1127,15 +1136,29 @@ impl Drop for InliningFn {
 }
 
 /// Counts the SQL function `name` as being expanded until the returned guard drops, or refuses it
-/// with `54000` when it already is: it would call itself.
+/// with `54000` when it already is: it would call itself. When the policies of a table came to be
+/// expanded in between, the function is met again through a row policy of a table its body reads,
+/// which is refused with `42P17` naming that table, as when the policy reads its own table.
 pub(super) fn expanding_sql_function(name: &str) -> Result<InliningFn, Error> {
-    if FNS_INLINING.with(|fns| fns.borrow().iter().any(|f| f == name)) {
+    let policies = super::select::policies_expanding();
+    let met = FNS_INLINING.with(|fns| {
+        fns.borrow()
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|&(_, policies)| policies)
+    });
+    if let Some(then) = met {
+        if let Some(table) = super::select::policy_expanding_at(then)
+            && policies > then
+        {
+            return Err(super::select::policy_recursion(&table));
+        }
         return Err(Error::LimitExceeded(format!(
             "function `{name}` calls itself: a SQL function cannot call itself, directly or \
              through other functions"
         )));
     }
-    FNS_INLINING.with(|fns| fns.borrow_mut().push(name.to_owned()));
+    FNS_INLINING.with(|fns| fns.borrow_mut().push((name.to_owned(), policies)));
     Ok(InliningFn)
 }
 
@@ -1184,6 +1207,14 @@ fn analyze_sql_function(
         let _expanding = expanding_sql_function(name)?;
         return call_per_row(name, func, args, scope, catalog, aggregates, true);
     };
+    // Outside its subqueries the body has no table of its own: a name there that is not a
+    // parameter could only be read from the query that calls the function, which a body never
+    // does.
+    if let Some(column) = super::name_outside_subqueries(&body, &func.param_names) {
+        return Err(Error::UndefinedColumn(format!(
+            "column \"{column}\" in the body of function `{name}` is not one of its parameters"
+        )));
+    }
     if let Some(call) =
         strict_call_per_row(name, func, args, scope, catalog, aggregates.as_deref_mut())?
     {
@@ -1191,7 +1222,12 @@ fn analyze_sql_function(
     }
     let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.
-    let caller = super::routine_body();
+    let site = std::rc::Rc::new(CallSite {
+        body: super::routine_body(),
+        hidden: super::hidden_scopes_here(),
+        depth: super::scope_depth(),
+        params: super::body_params_here(),
+    });
     let _spliced = SplicedArgs::open();
     // In a stored definition being made, the call's arguments are the definition's own text and
     // their names are bound, and the routines they call recorded, with it; the function's body
@@ -1203,40 +1239,58 @@ fn analyze_sql_function(
             let _ = analyze_expr_agg(arg, scope, catalog, None, Some(&mut aggregates_here));
         }
     }
+    let mut inlined = if func.attributes.strict {
+        strict_body(body, func.param_count)
+    } else {
+        body
+    };
+    // An argument with no type of its own (a NULL, or a parameter being described) takes the
+    // declared type of its parameter, so the body types as the signature says.
+    let typed_args =
+        args.iter().enumerate().map(
+            |(i, arg)| match func.param_types.get(i).copied().flatten() {
+                Some(target) if is_bare_null(arg) => ast::Expr::Cast {
+                    expr: Box::new(arg.clone()),
+                    target,
+                    try_cast: false,
+                },
+                _ => arg.clone(),
+            },
+        );
+    // Inside a subquery of the body an argument is read with all its names where the call is,
+    // so that no column of a table the body reads takes the place of one of the caller's.
+    let mut nested = Vec::with_capacity(args.len());
+    let mut spliced = Vec::with_capacity(args.len());
+    for mut arg in typed_args {
+        let mut inner = arg.clone();
+        splice_caller_names(&mut inner, &site, true);
+        nested.push(inner);
+        splice_caller_names(&mut arg, &site, false);
+        spliced.push(arg);
+    }
+    // A `LIMIT` or `OFFSET` in a subquery of the body that takes its count from a parameter
+    // needs the argument's value: the body runs on its own for each call instead.
+    if crate::params::substitute_param_exprs_in(
+        &mut inlined,
+        &spliced,
+        Some(&nested),
+        &func.param_names,
+    )
+    .is_err()
+    {
+        return call_per_row(name, func, args, scope, catalog, aggregates, true);
+    }
     let _body_names_are_the_functions = super::pause_bindings();
     // The body is the function's text, looked up wherever it is called.
     super::reading_stored_text(false, || {
-        let mut inlined = if func.attributes.strict {
-            strict_body(body, func.param_count)
-        } else {
-            body
-        };
-        // An argument with no type of its own (a NULL, or a parameter being described) takes the
-        // declared type of its parameter, so the body types as the signature says.
-        let args: Vec<ast::Expr> = args
-            .iter()
-            .enumerate()
-            .map(
-                |(i, arg)| match func.param_types.get(i).copied().flatten() {
-                    Some(target) if is_bare_null(arg) => ast::Expr::Cast {
-                        expr: Box::new(arg.clone()),
-                        target,
-                        try_cast: false,
-                    },
-                    _ => arg.clone(),
-                },
-            )
-            .map(|mut arg| {
-                splice_caller_names(&mut arg, caller);
-                arg
-            })
-            .collect();
-        crate::params::substitute_param_exprs(&mut inlined, &args, &func.param_names);
         // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
         // The body's own names resolve as the function's record says (`routine_body`), wherever
-        // it is called from.
+        // it is called from, and inside its subqueries it reads no scope of the caller's.
+        let params = super::BodyParams::here(&func.param_names, nested, site.params.clone());
         super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
-            analyze_expr_agg(&inlined, scope, body, None, aggregates)
+            super::with_body_names(super::body_scopes_hidden(), Some(params), || {
+                analyze_expr_agg(&inlined, scope, body, None, aggregates)
+            })
         })
         .map_err(|error| {
             let label = format!(
@@ -1280,19 +1334,24 @@ pub(super) fn sql_function_body_bindings(
     // A body that is a query binds the names of all its clauses, as each call runs them all.
     let expr = match body {
         super::SqlFunctionBody::Expr(mut expr) => {
-            crate::params::substitute_param_exprs(&mut expr, &args, param_names);
-            expr
+            crate::params::substitute_param_exprs(&mut expr, &args, param_names).map(|()| expr)
         },
         super::SqlFunctionBody::Query(select) => super::query_call(*select, &args, param_names),
+    };
+    let Ok(expr) = expr else {
+        return crate::analyzer::NameBindings::default();
     };
     let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: path.to_vec(),
     });
+    let params = super::BodyParams::here(param_names, args, None);
     let ((), bindings) = super::recording_bindings(|| {
         super::view_path::in_routine_body_of(catalog, &names, false, |body| {
-            let mut aggregates = Vec::new();
-            let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+            super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
+                let mut aggregates = Vec::new();
+                let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+            });
         });
     });
     bindings
@@ -1428,10 +1487,22 @@ fn strict_body(body: ast::Expr, param_count: usize) -> ast::Expr {
 
 thread_local! {
     /// The parts of the arguments of the SQL function calls being inlined on this thread that
-    /// resolve names, each with the mark of the routine body its caller was, if it was one; an
-    /// [`ast::Expr::Spliced`] stands for one in the body it was substituted into.
-    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, Option<u64>)>> =
+    /// resolve names, each with where its call is; an [`ast::Expr::Spliced`] stands for one in
+    /// the body it was substituted into.
+    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, std::rc::Rc<CallSite>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where a SQL function call being inlined is, as its arguments read names there.
+struct CallSite {
+    /// The mark of the routine body the call is in, if it is in one.
+    body: Option<u64>,
+    /// The scopes hidden where the call is (see [`super::HiddenScopes`]).
+    hidden: Vec<super::HiddenScopes>,
+    /// How many enclosing scopes were pushed where the call is.
+    depth: usize,
+    /// The parameters in force where the call is (see [`super::BodyParams`]).
+    params: Option<std::rc::Rc<super::BodyParams>>,
 }
 
 /// The [`SPLICED`] entries of one inlined call, taken off again when its analysis ends.
@@ -1450,12 +1521,19 @@ impl Drop for SplicedArgs {
 }
 
 /// Replace each part of `arg`, an argument of a SQL function call, that resolves a name (a
-/// function call, a subquery) with an [`ast::Expr::Spliced`] holding it, so that the body the
-/// argument is substituted into reads it with the caller's names (`caller`, the mark of the body
-/// the call is in, if any) while the body's own names resolve as the routine's. Everything else
-/// stays in place, so the body types the argument as before.
-fn splice_caller_names(arg: &mut ast::Expr, caller: Option<u64>) {
-    crate::stack::grow_if_short(move || splice_caller_names_step(arg, caller));
+/// function call, a subquery, and with `columns` a column too) with an [`ast::Expr::Spliced`]
+/// holding it, so that the body the argument is substituted into reads it with the names where
+/// the call is (`site`) while the body's own names resolve as the routine's. Everything else stays
+/// in place, so the body types the argument as before.
+fn splice_caller_names(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>, columns: bool) {
+    crate::stack::grow_if_short(move || splice_caller_names_step(arg, site, columns));
+}
+
+/// Put `arg` in [`SPLICED`] and an [`ast::Expr::Spliced`] for it in its place.
+fn splice(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>) {
+    let slot = SPLICED.with(|spliced| spliced.borrow().len());
+    let part = std::mem::replace(arg, ast::Expr::Spliced(slot));
+    SPLICED.with(|spliced| spliced.borrow_mut().push((part, std::rc::Rc::clone(site))));
 }
 
 /// [`splice_caller_names`], with the stack to go on with.
@@ -1463,18 +1541,26 @@ fn splice_caller_names(arg: &mut ast::Expr, caller: Option<u64>) {
     clippy::too_many_lines,
     reason = "one arm per expression variant; length tracks the AST"
 )]
-fn splice_caller_names_step(arg: &mut ast::Expr, caller: Option<u64>) {
-    let go = |expr: &mut ast::Expr| splice_caller_names(expr, caller);
+fn splice_caller_names_step(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>, columns: bool) {
+    let go = |expr: &mut ast::Expr| splice_caller_names(expr, site, columns);
+    if columns
+        && matches!(
+            arg,
+            ast::Expr::Column(_)
+                | ast::Expr::QualifiedColumn { .. }
+                | ast::Expr::FieldAccess { .. }
+                | ast::Expr::AllFields(_)
+        )
+    {
+        splice(arg, site);
+        return;
+    }
     match arg {
         ast::Expr::FunctionCall { .. }
         | ast::Expr::ScalarSubquery(_)
         | ast::Expr::Exists { .. }
         | ast::Expr::InSubquery { .. }
-        | ast::Expr::QuantifiedComparison { .. } => {
-            let slot = SPLICED.with(|spliced| spliced.borrow().len());
-            let part = std::mem::replace(arg, ast::Expr::Spliced(slot));
-            SPLICED.with(|spliced| spliced.borrow_mut().push((part, caller)));
-        },
+        | ast::Expr::QuantifiedComparison { .. } => splice(arg, site),
         ast::Expr::Literal(_)
         | ast::Expr::Column(_)
         | ast::Expr::QualifiedColumn { .. }
@@ -1536,12 +1622,19 @@ fn splice_caller_names_step(arg: &mut ast::Expr, caller: Option<u64>) {
         | ast::Expr::SetReturning { args: items, .. }
         | ast::Expr::Row(items)
         | ast::Expr::ArrayLiteral(items) => items.iter_mut().for_each(go),
-        ast::Expr::Aggregate { arg, filter, .. } => {
-            if let Some(arg) = arg {
-                go(arg);
+        ast::Expr::Aggregate {
+            arg,
+            filter,
+            separator,
+            arg2,
+            order_by,
+            ..
+        } => {
+            for part in [arg, filter, separator, arg2].into_iter().flatten() {
+                go(part);
             }
-            if let Some(filter) = filter {
-                go(filter);
+            for order in order_by {
+                go(&mut order.expr);
             }
         },
         ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
@@ -1582,7 +1675,7 @@ fn splice_caller_names_step(arg: &mut ast::Expr, caller: Option<u64>) {
 }
 
 /// Analyze the argument part [`splice_caller_names`] put in `slot` where its call is: with the
-/// caller's names.
+/// caller's names, and none of the scopes of the body it is in.
 fn analyze_spliced(
     slot: usize,
     scope: &[ScopedColumn],
@@ -1590,13 +1683,16 @@ fn analyze_spliced(
     hint: Option<ColumnType>,
     aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
-    let Some((part, caller)) = SPLICED.with(|spliced| spliced.borrow().get(slot).cloned()) else {
+    let Some((part, site)) = SPLICED.with(|spliced| spliced.borrow().get(slot).cloned()) else {
         return Err(Error::Internal(
             "an argument of an inlined function is out of reach".to_owned(),
         ));
     };
-    super::reading_routine_body(caller, || {
-        analyze_expr_agg(&part, scope, catalog, hint, aggregates)
+    let hidden = super::argument_scopes_hidden(&site.hidden, site.depth);
+    super::with_body_names(hidden, site.params.clone(), || {
+        super::reading_routine_body(site.body, || {
+            analyze_expr_agg(&part, scope, catalog, hint, aggregates)
+        })
     })
 }
 

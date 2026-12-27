@@ -5918,12 +5918,8 @@ fn validate_function_body(
                     "a SQL function body must be `SELECT <expr>`: a single scalar expression with no FROM",
                 );
             }
-            // Each call of a body with a `LIMIT` runs it with the arguments' values in its
-            // expressions; a row count is not an expression.
-            if select.limit_param.is_some() || select.offset_param.is_some() {
-                return unsupported(
-                    "a SQL function body cannot take its LIMIT or OFFSET from a parameter",
-                );
+            if let Some(refusal) = sql_function_body_refusal(&select) {
+                return unsupported(refusal);
             }
             if crate::params::parameter_count(&ast::Statement::Select(select)) > param_count {
                 return unsupported("a function body references more parameters than are declared");
@@ -5938,6 +5934,37 @@ fn validate_function_body(
             Ok(())
         },
     }
+}
+
+/// What the body `select` of a SQL function holds that such a body cannot, if anything.
+///
+/// A `LIMIT` or `OFFSET` that takes its count from a parameter: each call runs the body with the
+/// arguments in its expressions, and a row count is not one. A data-modifying statement in its
+/// `WITH` clause: a call of a SQL function is an expression, evaluated wherever the function is
+/// called, a row policy, a view or a `SELECT` among them, and a call does not write (a procedure
+/// does). A locking clause, and `FETCH ... WITH TIES` with no `ORDER BY`, which a body run as a
+/// scalar subquery cannot take.
+pub(crate) fn sql_function_body_refusal(select: &ast::Select) -> Option<&'static str> {
+    if select.limit_param.is_some() || select.offset_param.is_some() {
+        return Some("a SQL function body cannot take its LIMIT or OFFSET from a parameter");
+    }
+    if select
+        .with
+        .iter()
+        .any(|cte| matches!(cte.body, ast::CteBody::Modifying(_)))
+    {
+        return Some(
+            "a SQL function body cannot modify data: its WITH clause holds an INSERT, UPDATE, \
+             DELETE or MERGE (a procedure can)",
+        );
+    }
+    if select.lock.is_some() {
+        return Some("a SQL function body cannot lock rows with FOR UPDATE or FOR SHARE");
+    }
+    if select.limit_with_ties && select.order_by.is_empty() {
+        return Some("a SQL function body cannot use FETCH ... WITH TIES without ORDER BY");
+    }
+    None
 }
 
 /// Recognize `ALTER <kind> [IF EXISTS] name [(argument types)] OWNER TO role`: the statement is

@@ -26,8 +26,9 @@ pub(crate) enum SqlFunctionBody {
 /// Read the body `body` of the SQL function `name`.
 ///
 /// # Errors
-/// `0A000` when the body is not a `SELECT` of a single expression, or takes its `LIMIT` or `OFFSET`
-/// from a parameter (both refused when the function is made); a syntax error when the text does
+/// `0A000` when the body is not a `SELECT` of a single expression, or holds what a SQL function
+/// body cannot (see [`crate::parser::sql_function_body_refusal`]; both are refused when the
+/// function is made, and a body stored before is refused here); a syntax error when the text does
 /// not parse.
 pub(crate) fn sql_function_body(name: &str, body: &str) -> Result<SqlFunctionBody, Error> {
     let ast::Statement::Select(mut select) = crate::parse(body)? else {
@@ -45,11 +46,8 @@ pub(crate) fn sql_function_body(name: &str, body: &str) -> Result<SqlFunctionBod
             "function `{name}` body has no scalar expression"
         )));
     }
-    if select.limit_param.is_some() || select.offset_param.is_some() {
-        return Err(Error::Unsupported(format!(
-            "function `{name}` takes the LIMIT or OFFSET of its body from a parameter, which a SQL \
-             function body cannot do"
-        )));
+    if let Some(refusal) = crate::parser::sql_function_body_refusal(&select) {
+        return Err(Error::Unsupported(format!("function `{name}`: {refusal}")));
     }
     if is_expression_only(&select)
         && let Some(ast::SelectItem::Expr { expr, .. }) = select.projection.pop()
@@ -103,79 +101,69 @@ fn is_expression_only(select: &ast::Select) -> bool {
 }
 
 /// The expression a call runs for the query body `select`: the query, with `args` in place of the
-/// parameters (by position and by the names `param_names`) in its own clauses, as a scalar
-/// subquery. A parameter inside a subquery of the body is left as it is, as when an expression body
-/// is inlined.
+/// parameters (by position and by the names `param_names`) as
+/// [`crate::params::substitute_param_select`] puts them, as a scalar subquery.
 ///
-/// A parameter in the `ORDER BY`, `GROUP BY` or `DISTINCT ON` of the body whose argument is an
-/// integer constant is replaced with that constant cast to `BIGINT`, so that it is not read as the
-/// position of an output column. A constant key orders or groups the one row the same whatever its
-/// value.
+/// # Errors
+/// As [`crate::params::substitute_param_exprs`].
 pub(crate) fn query_call(
     mut select: ast::Select,
     args: &[ast::Expr],
     param_names: &[String],
-) -> ast::Expr {
-    let keys: Vec<ast::Expr> = args
-        .iter()
-        .map(|arg| match arg {
-            ast::Expr::Literal(ast::Value::Int(_)) => ast::Expr::Cast {
-                expr: Box::new(arg.clone()),
-                target: nusadb_core::ColumnType::BigInt,
-                try_cast: false,
-            },
-            other => other.clone(),
-        })
-        .collect();
-    let put = |expr: &mut ast::Expr| crate::params::substitute_param_exprs(expr, args, param_names);
-    let put_key = |expr: &mut ast::Expr| {
-        crate::params::substitute_param_exprs(expr, &keys, param_names);
-    };
-    for item in &mut select.projection {
-        if let ast::SelectItem::Expr { expr, .. } = item {
-            put(expr);
-        }
-    }
-    if let Some(ast::Distinct::On(on)) = &mut select.distinct {
-        on.iter_mut().for_each(put_key);
-    }
-    if let Some(filter) = &mut select.filter {
-        put(filter);
-    }
-    match &mut select.group_by {
-        ast::GroupBy::Expressions(exprs) => exprs.iter_mut().for_each(put_key),
-        ast::GroupBy::Rollup(sets)
-        | ast::GroupBy::Cube(sets)
-        | ast::GroupBy::GroupingSets(sets) => {
-            sets.iter_mut().flatten().for_each(put_key);
-        },
-    }
-    if let Some(having) = &mut select.having {
-        put(having);
-    }
-    for item in &mut select.order_by {
-        put_key(&mut item.expr);
-    }
-    ast::Expr::ScalarSubquery(Box::new(select))
+) -> Result<ast::Expr, Error> {
+    crate::params::substitute_param_select(&mut select, args, param_names)?;
+    Ok(ast::Expr::ScalarSubquery(Box::new(select)))
+}
+
+/// The first column `expr`, the expression of a body inlined in place of a call, names outside
+/// its subqueries that is not one of `param_names`. Out there the body has no table of its own, so
+/// such a name could only be read from the query that calls the function, which a body never does.
+pub(crate) fn name_outside_subqueries(expr: &ast::Expr, param_names: &[String]) -> Option<String> {
+    let found = std::cell::RefCell::new(None);
+    any_part(expr, &|part| {
+        let name = match part {
+            ast::Expr::Column(name) if !param_names.contains(name) => name.clone(),
+            ast::Expr::QualifiedColumn { table, column } => format!("{table}.{column}"),
+            _ => return false,
+        };
+        *found.borrow_mut() = Some(name);
+        true
+    });
+    found.into_inner()
 }
 
 /// Whether `expr`, outside its subqueries, holds an aggregate, a window function or a
 /// set-returning function: each makes the `SELECT` it is the expression of compute over rows
 /// rather than one value.
 fn makes_a_query(expr: &ast::Expr) -> bool {
-    crate::stack::grow_if_short(|| makes_a_query_step(expr))
+    any_part(expr, &|part| {
+        matches!(
+            part,
+            ast::Expr::Aggregate { .. }
+                | ast::Expr::WindowFunction(_)
+                | ast::Expr::WithinGroup(_)
+                | ast::Expr::SetReturning { .. }
+        )
+    })
 }
 
-/// [`makes_a_query`], with the stack to go on with.
-fn makes_a_query_step(expr: &ast::Expr) -> bool {
-    let any = |exprs: &[ast::Expr]| exprs.iter().any(makes_a_query);
-    let opt = |expr: Option<&ast::Expr>| expr.is_some_and(makes_a_query);
+/// Whether `expr` or a part of it outside its subqueries is one `is` holds for. The parts of an
+/// aggregate, a window function or a set-returning function are not looked into.
+fn any_part(expr: &ast::Expr, is: &dyn Fn(&ast::Expr) -> bool) -> bool {
+    crate::stack::grow_if_short(|| is(expr) || any_part_step(expr, is))
+}
+
+/// The parts [`any_part`] looks into, with the stack to go on with.
+fn any_part_step(expr: &ast::Expr, is: &dyn Fn(&ast::Expr) -> bool) -> bool {
+    let one = |expr: &ast::Expr| any_part(expr, is);
+    let any = |exprs: &[ast::Expr]| exprs.iter().any(one);
+    let opt = |expr: Option<&ast::Expr>| expr.is_some_and(one);
     match expr {
         ast::Expr::Aggregate { .. }
         | ast::Expr::WindowFunction(_)
         | ast::Expr::WithinGroup(_)
-        | ast::Expr::SetReturning { .. } => true,
-        ast::Expr::Literal(_)
+        | ast::Expr::SetReturning { .. }
+        | ast::Expr::Literal(_)
         | ast::Expr::Column(_)
         | ast::Expr::QualifiedColumn { .. }
         | ast::Expr::Parameter(_)
@@ -183,7 +171,7 @@ fn makes_a_query_step(expr: &ast::Expr) -> bool {
         | ast::Expr::ScalarSubquery(_)
         | ast::Expr::Exists { .. } => false,
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
-            makes_a_query(left) || makes_a_query(right)
+            one(left) || one(right)
         },
         ast::Expr::Unary { expr, .. }
         | ast::Expr::IsNull { expr, .. }
@@ -194,28 +182,22 @@ fn makes_a_query_step(expr: &ast::Expr) -> bool {
         | ast::Expr::AllFields(expr)
         | ast::Expr::CastNamed { expr, .. }
         | ast::Expr::InSubquery { expr, .. }
-        | ast::Expr::QuantifiedComparison { expr, .. } => makes_a_query(expr),
-        ast::Expr::InList { expr, list, .. } => makes_a_query(expr) || any(list),
+        | ast::Expr::QuantifiedComparison { expr, .. } => one(expr),
+        ast::Expr::InList { expr, list, .. } => one(expr) || any(list),
         ast::Expr::Between {
             expr, low, high, ..
-        } => makes_a_query(expr) || makes_a_query(low) || makes_a_query(high),
-        ast::Expr::Overlaps { s1, e1, s2, e2 } => {
-            [s1, e1, s2, e2].into_iter().any(|e| makes_a_query(e))
-        },
+        } => one(expr) || one(low) || one(high),
+        ast::Expr::Overlaps { s1, e1, s2, e2 } => [s1, e1, s2, e2].into_iter().any(|e| one(e)),
         ast::Expr::Like { expr, pattern, .. }
         | ast::Expr::SimilarTo { expr, pattern, .. }
-        | ast::Expr::RegexMatch { expr, pattern, .. } => {
-            makes_a_query(expr) || makes_a_query(pattern)
-        },
+        | ast::Expr::RegexMatch { expr, pattern, .. } => one(expr) || one(pattern),
         ast::Expr::Case {
             operand,
             branches,
             default,
         } => {
             opt(operand.as_deref())
-                || branches
-                    .iter()
-                    .any(|b| makes_a_query(&b.when) || makes_a_query(&b.then))
+                || branches.iter().any(|b| one(&b.when) || one(&b.then))
                 || opt(default.as_deref())
         },
         ast::Expr::Coalesce(args)
@@ -224,14 +206,12 @@ fn makes_a_query_step(expr: &ast::Expr) -> bool {
         | ast::Expr::Row(args)
         | ast::Expr::ArrayLiteral(args) => any(args),
         ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
-            makes_a_query(value) || makes_a_query(key)
+            one(value) || one(key)
         },
-        ast::Expr::QuantifiedArray { expr, array, .. } => {
-            makes_a_query(expr) || makes_a_query(array)
-        },
-        ast::Expr::Subscript { base, index } => makes_a_query(base) || makes_a_query(index),
+        ast::Expr::QuantifiedArray { expr, array, .. } => one(expr) || one(array),
+        ast::Expr::Subscript { base, index } => one(base) || one(index),
         ast::Expr::ArraySlice { base, lower, upper } => {
-            makes_a_query(base) || opt(lower.as_deref()) || opt(upper.as_deref())
+            one(base) || opt(lower.as_deref()) || opt(upper.as_deref())
         },
     }
 }
@@ -293,36 +273,41 @@ mod tests {
     }
 
     #[test]
-    fn a_query_call_puts_the_arguments_in_every_clause_of_its_own() {
+    fn a_query_call_puts_the_arguments_in_every_clause_and_positions_in_subqueries() {
         let SqlFunctionBody::Query(select) = sql_function_body(
             "f",
-            "SELECT x + $1 WHERE x > 0 GROUP BY x HAVING $1 > 0 ORDER BY x LIMIT 1",
+            "SELECT x + $1 WHERE EXISTS (SELECT 1 FROM t WHERE a IN (SELECT b FROM u WHERE b = $1 \
+             AND c = x)) GROUP BY x HAVING $1 > 0 ORDER BY x LIMIT 1",
         )
         .unwrap() else {
             panic!("a query");
         };
-        let call = query_call(
-            *select,
-            &[ast::Expr::Literal(ast::Value::Int(5))],
-            &["x".to_owned()],
-        );
+        let five = ast::Expr::Literal(ast::Value::Int(5));
+        let call = query_call(*select, std::slice::from_ref(&five), &["x".to_owned()]).unwrap();
         let ast::Expr::ScalarSubquery(select) = call else {
             panic!("a scalar subquery");
         };
-        let five = ast::Expr::Literal(ast::Value::Int(5));
-        let key = ast::Expr::Cast {
-            expr: Box::new(five.clone()),
-            target: nusadb_core::ColumnType::BigInt,
-            try_cast: false,
-        };
+        let key = ast::Expr::Coalesce(vec![five.clone()]);
         assert!(matches!(
             &select.projection[0],
             ast::SelectItem::Expr { expr: ast::Expr::Binary { left, right, .. }, .. }
                 if **left == five && **right == five
         ));
+        let Some(ast::Expr::Exists { subquery, .. }) = &select.filter else {
+            panic!("the EXISTS");
+        };
+        let Some(ast::Expr::InSubquery { subquery, .. }) = &subquery.filter else {
+            panic!("the IN");
+        };
+        // By position the parameter is replaced; by name it is left for the analyzer, as a
+        // column of the subquery's tables wins over it there.
+        let Some(ast::Expr::Binary { left, right, .. }) = &subquery.filter else {
+            panic!("the AND");
+        };
+        assert!(matches!(&**left, ast::Expr::Binary { right, .. } if **right == five));
         assert!(matches!(
-            select.filter,
-            Some(ast::Expr::Binary { ref left, .. }) if **left == five
+            &**right,
+            ast::Expr::Binary { right, .. } if **right == ast::Expr::Column("x".to_owned())
         ));
         assert!(matches!(
             select.having,
@@ -333,5 +318,30 @@ mod tests {
             ast::GroupBy::Expressions(vec![key.clone()])
         );
         assert_eq!(select.order_by[0].expr, key);
+    }
+
+    #[test]
+    fn a_name_outside_the_subqueries_must_be_a_parameter() {
+        let names = ["x".to_owned()];
+        let body = |text: &str| match sql_function_body("f", text).unwrap() {
+            SqlFunctionBody::Expr(expr) => expr,
+            SqlFunctionBody::Query(_) => panic!("an expression"),
+        };
+        assert_eq!(
+            name_outside_subqueries(&body("SELECT x + $1"), &names),
+            None
+        );
+        assert_eq!(
+            name_outside_subqueries(&body("SELECT EXISTS (SELECT 1 FROM t WHERE a = y)"), &names),
+            None
+        );
+        assert_eq!(
+            name_outside_subqueries(&body("SELECT x + y"), &names),
+            Some("y".to_owned())
+        );
+        assert_eq!(
+            name_outside_subqueries(&body("SELECT coalesce(t.x, 0)"), &names),
+            Some("t.x".to_owned())
+        );
     }
 }

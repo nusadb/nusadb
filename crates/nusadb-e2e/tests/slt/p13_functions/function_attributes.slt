@@ -229,15 +229,19 @@ SELECT sh_derived((SELECT 10)), sh_values((SELECT 10)), sh_series((SELECT 10)), 
 ----
 7 3 3 11 7 7 3 2 17 11 NULL
 
-# A parameter read inside a subquery is not bound, inlined or not.
+# A parameter read inside a subquery is the argument, inlined or not.
 statement ok
 CREATE FUNCTION sh_inner(x INT) RETURNS INT STRICT LANGUAGE SQL AS 'SELECT x + (SELECT x)'
 
-statement error column not found
+query I
 SELECT sh_inner(10)
+----
+20
 
-statement error column not found
+query I
 SELECT sh_inner((10 + random() * 0)::INT)
+----
+20
 
 # A subquery argument is evaluated once, so a sequence it advances advances once.
 statement ok

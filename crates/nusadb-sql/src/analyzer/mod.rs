@@ -58,7 +58,9 @@ use ddl::*;
 use dml::*;
 use expr::*;
 use select::*;
-pub(crate) use sql_function_body::{SqlFunctionBody, query_call, sql_function_body};
+pub(crate) use sql_function_body::{
+    SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
+};
 use typecheck::*;
 pub use view_path::{NameBindings, RoutineNames};
 use window::*;
@@ -4939,6 +4941,183 @@ impl Drop for OuterScopeGuard {
     }
 }
 
+thread_local! {
+    /// The scopes a name being analyzed may not read, by their place: a frame of [`OUTER_SCOPES`]
+    /// by its index, the scope being analyzed by the index one past the top (see
+    /// [`HiddenScopes`]).
+    static HIDDEN_SCOPES: std::cell::RefCell<Vec<HiddenScopes>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scopes hidden from the names being analyzed: those at the places `places`, while at least
+/// `from_depth` enclosing scopes are pushed.
+///
+/// The body of an inlined SQL function reads only its own tables and its parameters: inside a
+/// subquery of the body the scopes of the query that calls it are hidden ([`body_scopes_hidden`]).
+/// An argument of the call is read where the call is, so while one put in a subquery of the body is
+/// analyzed the scopes of the body are hidden instead ([`argument_scopes_hidden`]).
+#[derive(Debug, Clone)]
+pub(crate) struct HiddenScopes {
+    places: std::ops::Range<usize>,
+    from_depth: usize,
+}
+
+/// How many enclosing scopes are pushed: the place of the scope being analyzed.
+pub(super) fn scope_depth() -> usize {
+    OUTER_SCOPES.with(|stack| stack.borrow().len())
+}
+
+/// The scopes hidden here, as they stay hidden for what is analyzed in their place anywhere.
+pub(super) fn hidden_scopes_here() -> Vec<HiddenScopes> {
+    let depth = scope_depth();
+    HIDDEN_SCOPES.with(|hidden| {
+        hidden
+            .borrow()
+            .iter()
+            .filter(|rule| depth >= rule.from_depth)
+            .map(|rule| HiddenScopes {
+                places: rule.places.clone(),
+                from_depth: 0,
+            })
+            .collect()
+    })
+}
+
+/// What the body of a SQL function inlined here may not read, besides what is hidden here: inside
+/// its subqueries, the scope it is called in and every scope enclosing that one.
+pub(super) fn body_scopes_hidden() -> Vec<HiddenScopes> {
+    let depth = scope_depth();
+    let mut hidden = hidden_scopes_here();
+    hidden.push(HiddenScopes {
+        places: 0..depth + 1,
+        from_depth: depth + 1,
+    });
+    hidden
+}
+
+/// What an argument of a call made with `site` hidden at the place `call_depth` may not read when
+/// it is analyzed here: what was hidden at the call, and every scope from the one the call is in
+/// up to here.
+pub(super) fn argument_scopes_hidden(
+    site: &[HiddenScopes],
+    call_depth: usize,
+) -> Vec<HiddenScopes> {
+    let mut hidden = site.to_vec();
+    let depth = scope_depth();
+    if depth > call_depth {
+        hidden.push(HiddenScopes {
+            places: call_depth + 1..depth + 1,
+            from_depth: 0,
+        });
+    }
+    hidden
+}
+
+/// Every scope enclosing this place hidden: what a SQL function body run on its own reads none of.
+pub(crate) fn enclosing_scopes_hidden() -> Vec<HiddenScopes> {
+    vec![HiddenScopes {
+        places: 0..scope_depth(),
+        from_depth: 0,
+    }]
+}
+
+/// Run `analyze` with `hidden` the scopes hidden from its names and `params` the parameters a
+/// name falls back to, then put back those before.
+pub(crate) fn with_body_names<T>(
+    hidden: Vec<HiddenScopes>,
+    params: Option<std::rc::Rc<BodyParams>>,
+    analyze: impl FnOnce() -> T,
+) -> T {
+    /// Puts back the scopes hidden and the parameters before, also on an error or unwind.
+    struct Restore(Vec<HiddenScopes>, Option<std::rc::Rc<BodyParams>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HIDDEN_SCOPES.with(|hidden| *hidden.borrow_mut() = std::mem::take(&mut self.0));
+            BODY_PARAMS.with(|params| *params.borrow_mut() = self.1.take());
+        }
+    }
+    let _restore = Restore(
+        HIDDEN_SCOPES.with(|current| current.replace(hidden)),
+        BODY_PARAMS.with(|current| current.replace(params)),
+    );
+    analyze()
+}
+
+/// The parameters of a SQL function body, as a name inside a subquery of the body that no column
+/// of the body's tables answers falls back to them: a column wins over a parameter of the same
+/// name there (outside its subqueries a body has no table, and its names were replaced already).
+#[derive(Debug)]
+pub(crate) struct BodyParams {
+    names: Vec<String>,
+    args: Vec<ast::Expr>,
+    depth: usize,
+    outer: Option<std::rc::Rc<Self>>,
+}
+
+impl BodyParams {
+    /// The parameters `names` with the arguments `args` of a body analyzed here, called where
+    /// the parameters `outer` were the ones in force.
+    pub(crate) fn here(
+        names: &[String],
+        args: Vec<ast::Expr>,
+        outer: Option<std::rc::Rc<Self>>,
+    ) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            names: names.to_vec(),
+            args,
+            depth: scope_depth(),
+            outer,
+        })
+    }
+}
+
+thread_local! {
+    /// The parameters of the SQL function body whose names are being analyzed, if any (see
+    /// [`BodyParams`]).
+    static BODY_PARAMS: std::cell::RefCell<Option<std::rc::Rc<BodyParams>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The parameters in force here, to analyze an argument of a call made here with.
+pub(crate) fn body_params_here() -> Option<std::rc::Rc<BodyParams>> {
+    BODY_PARAMS.with(|params| params.borrow().clone())
+}
+
+/// The argument a name `name` that no column answers stands for here: a parameter of the body
+/// whose subquery is being analyzed. At the top of a body the names are those of where it is
+/// called, so the parameters of that place are the ones looked at.
+pub(super) fn body_parameter(name: &str) -> Option<ast::Expr> {
+    let depth = scope_depth();
+    let current = body_params_here();
+    let mut params = current.as_deref();
+    while let Some(here) = params {
+        if depth > here.depth {
+            let index = here.names.iter().position(|p| p == name)?;
+            return here.args.get(index).cloned();
+        }
+        params = here.outer.as_deref();
+    }
+    None
+}
+
+/// Whether the scope at `place` is hidden from the name being analyzed.
+fn scope_is_hidden(place: usize, depth: usize) -> bool {
+    HIDDEN_SCOPES.with(|hidden| {
+        hidden
+            .borrow()
+            .iter()
+            .any(|rule| depth >= rule.from_depth && rule.places.contains(&place))
+    })
+}
+
+/// The error for a column `name` that only a hidden scope has (see [`HiddenScopes`]).
+fn hidden_column(name: &str) -> Error {
+    Error::UndefinedColumn(format!(
+        "column \"{name}\" is not visible here: the body of a SQL function reads only its \
+         parameters and the tables it names, and an argument only the query that calls it"
+    ))
+}
+
 /// Resolve a column reference against the local `scope` first, then — for a correlated subquery
 /// — against the enclosing scopes pushed by [`push_outer_scope`]. A local hit is a
 /// [`TypedExprKind::Column`]; an enclosing hit is a [`TypedExprKind::OuterColumn`] tagged with how
@@ -4949,12 +5128,26 @@ fn resolve_scoped_or_outer(
     qualifier: Option<&str>,
     name: &str,
 ) -> Result<(TypedExprKind, ColumnType), Error> {
-    match resolve_scoped(scope, qualifier, name) {
+    let here = scope_depth();
+    let local = if scope_is_hidden(here, here) {
+        Err(Error::ColumnNotFound {
+            table: qualifier.map(str::to_owned).unwrap_or_default(),
+            column: name.to_owned(),
+        })
+    } else {
+        resolve_scoped(scope, qualifier, name)
+    };
+    match local {
         Ok((ordinal, ty)) => Ok((TypedExprKind::Column(ordinal), ty)),
         Err(not_found @ Error::ColumnNotFound { .. }) => OUTER_SCOPES.with(|stack| {
             let stack = stack.borrow();
             let barrier = OUTER_BARRIER.get();
+            let mut hidden_hit = false;
             for (depth, frame) in stack.iter().enumerate().rev() {
+                if scope_is_hidden(depth, here) {
+                    hidden_hit |= resolve_scoped(frame, qualifier, name).is_ok();
+                    continue;
+                }
                 let (ordinal, ty) = match resolve_scoped(frame, qualifier, name) {
                     Ok(found) => found,
                     // The column is there but the session may not read it: a permission error,
@@ -4978,6 +5171,11 @@ fn resolve_scoped_or_outer(
                     },
                     ty,
                 ));
+            }
+            if hidden_hit
+                || (scope_is_hidden(here, here) && resolve_scoped(scope, qualifier, name).is_ok())
+            {
+                return Err(hidden_column(name));
             }
             Err(not_found)
         }),

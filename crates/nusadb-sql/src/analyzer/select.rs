@@ -1681,17 +1681,30 @@ impl ExpandingPolicies {
         EXPANDING_POLICIES.with(|stack| {
             let mut stack = stack.borrow_mut();
             if stack.iter().any(|(s, t)| s == schema && t == table) {
-                return Err(Error::Coded {
-                    message: format!(
-                        "infinite recursion detected in policy for relation \"{table}\""
-                    ),
-                    sqlstate: "42P17",
-                });
+                return Err(policy_recursion(table));
             }
             stack.push((schema.to_owned(), table.to_owned()));
             Ok(Self)
         })
     }
+}
+
+/// The error for policies of `table` that lead back to themselves (`42P17`).
+pub(super) fn policy_recursion(table: &str) -> Error {
+    Error::Coded {
+        message: format!("infinite recursion detected in policy for relation \"{table}\""),
+        sqlstate: "42P17",
+    }
+}
+
+/// How many tables have their policies being expanded on this thread.
+pub(super) fn policies_expanding() -> usize {
+    EXPANDING_POLICIES.with(|stack| stack.borrow().len())
+}
+
+/// The table whose policies are expanded at `place` on the stack of those being expanded.
+pub(super) fn policy_expanding_at(place: usize) -> Option<String> {
+    EXPANDING_POLICIES.with(|stack| stack.borrow().get(place).map(|(_, table)| table.clone()))
 }
 
 impl Drop for ExpandingPolicies {

@@ -238,7 +238,7 @@ pub enum Error {
     },
 
     /// A referenced column is not present in its table.
-    #[error("column not found: {column} (in table {table})")]
+    #[error("column not found: {column}{}", in_table(.table))]
     ColumnNotFound {
         /// The table that was searched.
         table: String,
@@ -768,6 +768,16 @@ impl Error {
             | Self::Decryption(_)
             | Self::UdfFailed { .. } => INTERNAL_ERROR,
         }
+    }
+}
+
+/// The table part of [`Error::ColumnNotFound`]'s message: ` (in table t)`, or nothing when no
+/// table was searched.
+fn in_table(table: &str) -> String {
+    if table.is_empty() {
+        String::new()
+    } else {
+        format!(" (in table {table})")
     }
 }
 

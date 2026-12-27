@@ -328,7 +328,15 @@ async fn a_limit_from_a_parameter_is_refused_when_made() {
 ///   generate_series(1, n) ORDER BY 1 DESC LIMIT 1`; `all_of(n INT)`, `SELECT generate_series(1,
 ///   n)`; `total(x INT)`, `SELECT sum(x)`; `first_n(n INT)`, `SELECT 1 LIMIT $1`;
 /// - `nums (n INT)` holding 1, 2 and 3, and the view `picked`, `SELECT n, over_one(n) AS kept FROM
-///   nums`, both readable by `bob`.
+///   nums`, both readable by `bob`;
+/// - `docs (id INT, owner TEXT)` holding `(1, 'alice')` and `(2, 'bob')` and `allowed (who TEXT)`
+///   holding `alice`, both readable by `bob`; `granted(owner TEXT)`, `SELECT EXISTS (SELECT 1 FROM
+///   allowed WHERE who = owner)`, which that release read with the `owner` of each row of `docs`;
+///   row-level security on `docs` with the policy `pd` (`FOR SELECT USING
+///   (granted(current_user))`), which showed `bob` the row of `alice`;
+/// - `plus_id(x INT)`, `SELECT x + id`, which read `id` from the query calling it;
+/// - `victim (a INT)` holding 1, 2 and 3, and `del()`, `WITH d AS (DELETE FROM victim WHERE a = 1
+///   RETURNING a) SELECT 1`, whose delete that release never ran.
 fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
     let wal = dir.join("btree.wal");
     std::fs::copy(
@@ -342,7 +350,9 @@ fn legacy_engine(dir: &Path) -> Arc<dyn StorageEngine> {
 
 /// The functions an earlier release made run their whole body once read by this one: the policy
 /// hides the rows, each clause takes part, and a body that takes its `LIMIT` from a parameter is
-/// refused with `0A000` naming the function rather than run without it.
+/// refused with `0A000` naming the function rather than run without it. A parameter in a subquery
+/// is the argument, a body that read a column of its caller is refused with `42703`, and one that
+/// deletes in its `WITH` clause is refused with `0A000` and deletes nothing.
 #[tokio::test]
 async fn functions_an_earlier_release_made_run_their_whole_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,4 +387,328 @@ async fn functions_an_earlier_release_made_run_their_whole_body() {
     }
     ok(&mut root, "INSERT INTO grants VALUES ('bob')").await;
     assert_eq!(one(&mut bob, "SELECT count(*) FROM secrets").await, "2");
+    assert!(ok(&mut bob, "SELECT id FROM docs").await.is_empty());
+    assert_eq!(
+        column(&mut root, "SELECT granted('bob') FROM docs ORDER BY id").await,
+        some(&["false", "false"])
+    );
+    refused(&mut root, "SELECT plus_id(1) FROM docs", "42703").await;
+    refused(&mut root, "SELECT del()", "0A000").await;
+    assert_eq!(one(&mut root, "SELECT count(*) FROM victim").await, "3");
+    ok(&mut root, "INSERT INTO allowed VALUES ('bob')").await;
+    assert_eq!(
+        column(&mut bob, "SELECT id FROM docs ORDER BY id").await,
+        some(&["1", "2"])
+    );
+}
+
+/// A parameter used inside a subquery of the body is the argument of the call, never a column of
+/// the query that calls the function: a policy calling `granted(current_user)` shows `bob` none of
+/// the rows of `alice`, whose name is the only one granted, though the table holds a column named
+/// as the parameter.
+#[tokio::test]
+async fn a_parameter_inside_a_subquery_is_the_argument_not_a_column_of_the_caller() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE docs (id INT, owner TEXT)",
+        "INSERT INTO docs VALUES (1, 'alice'), (2, 'bob')",
+        "CREATE TABLE grants (who TEXT)",
+        "INSERT INTO grants VALUES ('alice')",
+        "GRANT SELECT ON docs TO bob",
+        "GRANT SELECT ON grants TO bob",
+        "CREATE FUNCTION granted(owner TEXT) RETURNS BOOLEAN AS $$ \
+         SELECT EXISTS (SELECT 1 FROM grants WHERE who = owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION granted_q(owner TEXT) RETURNS BOOLEAN AS $$ \
+         SELECT true WHERE EXISTS (SELECT 1 FROM grants WHERE who = owner) $$ LANGUAGE sql",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pd ON docs FOR SELECT USING (granted(current_user))",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(
+        ok(
+            &mut root,
+            "SELECT granted('bob'), granted('alice'), granted_q('bob')"
+        )
+        .await,
+        vec![vec![
+            Some("false".to_owned()),
+            Some("true".to_owned()),
+            None
+        ]]
+    );
+    for call in ["granted('bob')", "coalesce(granted_q('bob'), false)"] {
+        assert_eq!(
+            column(&mut root, &format!("SELECT {call} FROM docs ORDER BY id")).await,
+            some(&["false", "false"]),
+            "{call}"
+        );
+    }
+    let mut bob = open(&engine, "bob").await;
+    for extended in [false, true] {
+        let rows = run_as(&mut bob, "SELECT id FROM docs", extended)
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "extended: {extended}: {rows:?}");
+    }
+    ok(&mut root, "INSERT INTO grants VALUES ('bob')").await;
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM docs").await, "2");
+}
+
+/// Parameters by name and by position reach subqueries at any depth, in `EXISTS`, `IN`, scalar
+/// subqueries, a derived table and a common table expression of the body, inlined or run as a
+/// query; a column of a table the body reads wins over a parameter of its name there; an argument
+/// that is a column of the caller is read there even where a table of the body has a column of the
+/// same name, and a caller column named as a parameter does not take its place.
+#[tokio::test]
+async fn parameters_reach_nested_subqueries_at_any_depth() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE g (who TEXT, n INT)",
+        "INSERT INTO g VALUES ('a', 1), ('b', 2), ('b', 3)",
+        "CREATE TABLE callers (who TEXT, k TEXT)",
+        "INSERT INTO callers VALUES ('a', 'b'), ('b', 'zz')",
+        // depth 2, by name and by position, inlined
+        "CREATE FUNCTION e2(k TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM g \
+         WHERE n IN (SELECT n FROM g WHERE who = k)) $$ LANGUAGE sql",
+        "CREATE FUNCTION e2p(k TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM g \
+         WHERE n IN (SELECT n FROM g WHERE who = $1)) $$ LANGUAGE sql",
+        // depth 3 in a scalar subquery
+        "CREATE FUNCTION s3(k TEXT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM g \
+         WHERE n > (SELECT min(n) FROM g WHERE who IN (SELECT who FROM g WHERE who = k))) \
+         $$ LANGUAGE sql",
+        // a common table expression and a derived table inside a subquery
+        "CREATE FUNCTION c2(k TEXT) RETURNS BIGINT AS $$ SELECT (SELECT sum(n) FROM (SELECT n \
+         FROM g WHERE who = k AND n >= 0 * length($1)) d) $$ LANGUAGE sql",
+        // the same as queries
+        "CREATE FUNCTION e2q(k TEXT) RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS (SELECT 1 \
+         FROM g WHERE n IN (SELECT n FROM g WHERE who = k)) $$ LANGUAGE sql",
+        "CREATE FUNCTION c2q(k TEXT) RETURNS BIGINT AS $$ WITH m AS (SELECT n FROM g WHERE n IN \
+         (SELECT n FROM g WHERE who = $1 AND who = k)) SELECT (SELECT sum(n) FROM m) WHERE true \
+         $$ LANGUAGE sql",
+        // a column of the body's table named as the caller's
+        "CREATE FUNCTION same(x TEXT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM g \
+         WHERE g.who = x) $$ LANGUAGE sql",
+        // inside a subquery a column of the body's table wins over a parameter of its name
+        "CREATE FUNCTION cw(n INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM g \
+         WHERE n > 1) $$ LANGUAGE sql",
+        "CREATE FUNCTION cwp(n INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM g \
+         WHERE n > $1) $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for (call, want) in [
+        ("e2('b')", "true"),
+        ("e2('zz')", "false"),
+        ("e2p('a')", "true"),
+        ("e2p('zz')", "false"),
+        ("s3('a')", "2"),
+        ("s3('b')", "1"),
+        ("c2('b')", "5"),
+        ("e2q('b')", "true"),
+        ("c2q('b')", "5"),
+        ("same('b')", "2"),
+        ("cw(100)", "2"),
+        ("cwp(1)", "2"),
+        ("cwp(2)", "1"),
+    ] {
+        assert_eq!(
+            one(&mut root, &format!("SELECT {call}")).await,
+            want,
+            "{call}"
+        );
+    }
+    assert_eq!(value(&mut root, "SELECT e2q('zz')").await, None);
+    // The caller's `who` is the argument; `g` has a `who` of its own.
+    assert_eq!(
+        column(&mut root, "SELECT same(who) FROM callers ORDER BY who").await,
+        some(&["1", "2"])
+    );
+    assert_eq!(
+        column(&mut root, "SELECT e2(k) FROM callers ORDER BY who").await,
+        some(&["true", "false"])
+    );
+    assert_eq!(
+        column(&mut root, "SELECT c2q(k) FROM callers ORDER BY who").await,
+        vec![Some("5".to_owned()), None]
+    );
+    // The caller has a column named as the parameter: the argument is what the body reads.
+    ok(&mut root, "CREATE TABLE named (k TEXT)").await;
+    ok(&mut root, "INSERT INTO named VALUES ('b')").await;
+    assert_eq!(one(&mut root, "SELECT e2('zz') FROM named").await, "false");
+    assert_eq!(
+        one(&mut root, "SELECT count(*) FROM named WHERE e2('a')").await,
+        "1"
+    );
+    // A correlated call: the argument is a column of the enclosing query.
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT count(*) FROM callers c WHERE EXISTS (SELECT 1 FROM named WHERE e2(c.k))"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// A name in the body that is neither a parameter nor a column of a table the body reads is
+/// refused with `42703` when the function is called, wherever the caller has a column of that
+/// name, rather than read from the caller.
+#[tokio::test]
+async fn a_body_never_reads_a_column_of_the_caller() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE g (who TEXT)",
+        "INSERT INTO g VALUES ('a')",
+        "CREATE TABLE callers (id INT, owner TEXT)",
+        "INSERT INTO callers VALUES (1, 'a')",
+        "CREATE FUNCTION nested() RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM g \
+         WHERE who = owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION nested_q() RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS (SELECT 1 \
+         FROM g WHERE who = owner) $$ LANGUAGE sql",
+        "CREATE FUNCTION plus_id(x INT) RETURNS INT AS $$ SELECT x + id $$ LANGUAGE sql",
+        "CREATE FUNCTION qualified(x INT) RETURNS INT AS $$ SELECT x + callers.id $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for call in ["nested()", "nested_q()", "plus_id(1)", "qualified(1)"] {
+        refused(&mut root, &format!("SELECT {call} FROM callers"), "42703").await;
+    }
+    // As a policy it is refused when made or, if made, when the table is read.
+    ok(&mut root, "ALTER TABLE callers ENABLE ROW LEVEL SECURITY").await;
+    ok(&mut root, "GRANT SELECT ON callers TO bob").await;
+    ok(&mut root, "GRANT SELECT ON g TO bob").await;
+    let policy = "CREATE POLICY pc ON callers FOR SELECT USING (nested())";
+    if let Err(code) = run(&mut root, policy).await {
+        assert_eq!(code, "42703");
+    } else {
+        let mut bob = open(&engine, "bob").await;
+        refused(&mut bob, "SELECT count(*) FROM callers", "42703").await;
+    }
+}
+
+/// A function whose body is a query, calling a volatile function, runs for each call: two calls in
+/// a row give two values, and a common table expression written `AS NOT MATERIALIZED` that calls it
+/// is computed once, as for a volatile built-in.
+#[tokio::test]
+async fn a_volatile_query_body_runs_for_each_call() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE SEQUENCE sq",
+        "CREATE FUNCTION nx() RETURNS BIGINT AS $$ SELECT nextval('sq') WHERE true $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(one(&mut root, "SELECT nx()").await, "1");
+    assert_eq!(one(&mut root, "SELECT nx()").await, "2");
+    assert_eq!(
+        one(
+            &mut root,
+            "WITH c AS NOT MATERIALIZED (SELECT nx() AS v) SELECT a.v = b.v FROM c a, c b"
+        )
+        .await,
+        "true"
+    );
+}
+
+/// A body cannot modify data, lock rows, or use `FETCH ... WITH TIES` without `ORDER BY`: `0A000`
+/// when the function is made.
+#[tokio::test]
+async fn what_a_body_cannot_hold_is_refused_when_made() {
+    let (_engine, mut root) = fresh().await;
+    ok(&mut root, "CREATE TABLE victim (a INT)").await;
+    ok(&mut root, "INSERT INTO victim VALUES (1), (2)").await;
+    for body in [
+        "WITH d AS (DELETE FROM victim WHERE a = 1 RETURNING a) SELECT 1",
+        "WITH d AS (INSERT INTO victim VALUES (9) RETURNING a) SELECT 1",
+        "WITH d AS (UPDATE victim SET a = a + 1 RETURNING a) SELECT (SELECT count(*) FROM d)",
+        "SELECT 1 WHERE false FOR UPDATE",
+        "SELECT 1 LIMIT 0 FOR UPDATE",
+        "SELECT 1 FETCH FIRST 1 ROWS WITH TIES",
+    ] {
+        refused(
+            &mut root,
+            &format!("CREATE FUNCTION f() RETURNS BIGINT AS $$ {body} $$ LANGUAGE sql"),
+            "0A000",
+        )
+        .await;
+    }
+    ok(
+        &mut root,
+        "CREATE FUNCTION f() RETURNS INT AS $$ SELECT 1 ORDER BY 1 FETCH FIRST 1 ROWS WITH TIES \
+         $$ LANGUAGE sql",
+    )
+    .await;
+    assert_eq!(one(&mut root, "SELECT f()").await, "1");
+    assert_eq!(one(&mut root, "SELECT count(*) FROM victim").await, "2");
+}
+
+/// A parameter as a whole key of `GROUP BY`, `ORDER BY` or `DISTINCT ON`, of any type, is read as
+/// its value, and the second argument, separator and `ORDER BY` of an aggregate take parameters.
+#[tokio::test]
+async fn parameters_as_keys_and_in_every_part_of_an_aggregate() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE FUNCTION gt(k TEXT) RETURNS TEXT AS $$ SELECT k GROUP BY k ORDER BY k $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION gb(k BOOLEAN) RETURNS BIGINT AS $$ SELECT count(*) GROUP BY k $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION gn(k INT) RETURNS INT AS $$ SELECT k GROUP BY k $$ LANGUAGE sql",
+        "CREATE FUNCTION gf(k FLOAT) RETURNS FLOAT AS $$ SELECT k GROUP BY k $$ LANGUAGE sql",
+        "CREATE FUNCTION dk(k TEXT) RETURNS TEXT AS $$ SELECT DISTINCT ON (k) k $$ LANGUAGE sql",
+        "CREATE FUNCTION co(x FLOAT, y FLOAT) RETURNS FLOAT AS $$ SELECT corr(x, y) $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION sa(x TEXT, sep TEXT) RETURNS TEXT AS $$ SELECT string_agg(x, sep) $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION ao(x INT, y INT) RETURNS INT[] AS $$ SELECT array_agg(x ORDER BY y) $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION inner_key(k INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM \
+         (SELECT 1 AS one) s GROUP BY k) $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for (call, want) in [
+        ("gt('a')", "a"),
+        ("gb(true)", "1"),
+        ("gn(-1)", "-1"),
+        ("gn(2)", "2"),
+        ("gf(1.5)", "1.5"),
+        ("dk('x')", "x"),
+        ("sa('a', '-')", "a"),
+        ("ao(7, 1)::TEXT", "{7}"),
+        ("inner_key(2)", "1"),
+    ] {
+        assert_eq!(
+            one(&mut root, &format!("SELECT {call}")).await,
+            want,
+            "{call}"
+        );
+    }
+    assert_eq!(value(&mut root, "SELECT co(1, 2)").await, None);
+    assert_eq!(value(&mut root, "SELECT gt(NULL)").await, None);
+}
+
+/// A policy that reads its own table through a function whose body is a query is refused with
+/// `42P17`, as when the function is inlined.
+#[tokio::test]
+async fn a_policy_reading_its_own_table_through_a_query_body_is_refused() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE r (id INT, owner TEXT)",
+        "INSERT INTO r VALUES (1, 'bob')",
+        "GRANT SELECT ON r TO bob",
+        "CREATE FUNCTION rq() RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS (SELECT 1 FROM r \
+         WHERE owner = current_user) $$ LANGUAGE sql",
+        "CREATE FUNCTION rf() RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM r \
+         WHERE owner = current_user) $$ LANGUAGE sql",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pr ON r FOR SELECT USING (coalesce(rq(), false))",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut bob = open(&engine, "bob").await;
+    refused(&mut bob, "SELECT count(*) FROM r", "42P17").await;
+    ok(&mut root, "DROP POLICY pr ON r").await;
+    ok(&mut root, "CREATE POLICY pf ON r FOR SELECT USING (rf())").await;
+    refused(&mut bob, "SELECT count(*) FROM r", "42P17").await;
 }

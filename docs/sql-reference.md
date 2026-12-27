@@ -2755,6 +2755,13 @@ is a `BEGIN ... END` block whose `RETURN <expr>` produces the value, coerced to 
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.
 
+In a SQL body a parameter is read wherever it is named, also inside the body's subqueries, common
+table expressions and derived tables, at any depth. Inside one of those, a column of a table the
+body reads wins over a parameter of the same name; write the parameter as `$n` to read it there.
+The body reads nothing else of where it is called: a name that is neither a parameter nor a
+column of a table the body names is refused with `42703` when the function is called, also when
+the query calling it has a column of that name.
+
 After `RETURNS`, in any order with `LANGUAGE` and `AS`, a function may declare:
 
 - `IMMUTABLE`, `STABLE` or `VOLATILE` (the default): how far its result may change for the same
@@ -2991,11 +2998,17 @@ SELECT top_of(4);      -- 4
 `SELECT 1 LIMIT 0` and `SELECT 1 OFFSET 1` are `NULL`, `SELECT x GROUP BY x HAVING x > 1` is `NULL`
 for `x = 1`, and an aggregate computes over the call's one row: a body `SELECT sum(x)` returns `x`,
 and `SELECT count(*) WHERE false` returns `0`. A `STRICT` function still returns `NULL` for a `NULL`
-argument without running the body. The parameters are replaced in the body's own clauses, by name
-and as `$1..$n`, but not inside a subquery of the body, as for an inlined body; a name that is
-neither a parameter nor a column of a table the body reads fails with `42703`, as in the per-row
-call above. A `LIMIT` or `OFFSET` taken from a parameter (`LIMIT $1`) is not accepted (`0A000`),
-nor are a set operation (`UNION`, `INTERSECT`, `EXCEPT`) or `VALUES` as the body.
+argument without running the body. The parameters are replaced in all of the body, by name and as
+`$1..$n`, as described for every SQL body above. A parameter that is a whole key of `ORDER BY`,
+`GROUP BY` or `DISTINCT ON` is its value, never the position of an output column. A body that
+calls a volatile function (`random()`, `nextval`, ...) runs on each call, and a statement that
+calls a function whose body is a query is treated as volatile itself.
+
+A body is refused with `0A000` when the function is made if it takes its own `LIMIT` or `OFFSET`
+from a parameter (`LIMIT $1`; a subquery of the body may), holds an `INSERT`, `UPDATE`, `DELETE` or `MERGE` in its `WITH` clause (a
+function call does not write; a procedure can), locks rows with `FOR UPDATE` or `FOR SHARE`, or
+uses `FETCH ... WITH TIES` without `ORDER BY`. A set operation (`UNION`, `INTERSECT`, `EXCEPT`) or
+`VALUES` is not accepted as the body either.
 
 Such a call costs about as much as running its query once for each row. When the expression alone
 can give the answer, write it so and the call is inlined: `SELECT EXISTS (SELECT 1 FROM grants
@@ -3005,8 +3018,21 @@ THEN x END` instead of `SELECT x WHERE x > 0`.
 An earlier release ran only the expression of such a body and left its other clauses out, so a
 policy calling `may_read()` above showed every row. A function it made runs its whole body under
 this release, with nothing to change, and a call may now return `NULL`, or fail with `21000`, where
-it returned the expression. One it made with a `LIMIT` or `OFFSET` taken from a parameter is
-refused with `0A000` when it is called; replace it with `CREATE OR REPLACE FUNCTION`.
+it returned the expression.
+
+The same release did not put a parameter in a subquery of the body: the name was read from a
+column of the query calling the function when it had one. A policy `USING (granted(current_user))`
+on a table with an `owner` column, over `granted(owner TEXT)` with the body `SELECT EXISTS (SELECT 1
+FROM grants WHERE who = owner)`, compared each row's own `owner` and so showed rows to everyone. The
+parameter is read now. A function it made whose body reads a name from the query that calls it,
+in a subquery or outside one, is refused with `42703` when it is called, rather than read the
+caller's column.
+
+A function it made that this release refuses when made fails with `0A000` when it is called: one
+with a `LIMIT` or `OFFSET` taken from a parameter, one whose `WITH` clause holds an `INSERT`,
+`UPDATE`, `DELETE` or `MERGE` (the earlier release never ran that statement, and this one does not
+start to), and one that locks rows or uses `WITH TIES` without `ORDER BY`. Replace such a function
+with `CREATE OR REPLACE FUNCTION`, or move the writes to a procedure.
 
 ### Procedures and `CALL`
 
