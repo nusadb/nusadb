@@ -2976,7 +2976,11 @@ and sequences, except that a procedure's statements look in the session's tempor
 the kept schemas, so that a procedure can work with a temporary table its caller made before or
 after it, and a NusaScript function's statements look there for a temporary table the same call of
 the function made with `CREATE TEMP TABLE`, and for any temporary table of a caller that runs as
-the function's owner or as a superuser. A function never reads the temporary table of another
+the function's owner or as a superuser. A `CREATE TEMP TABLE IF NOT EXISTS` that finds the table
+already there makes nothing, so the call does not read that table, whether the caller made it or an
+earlier call of the function did in the same session (the caller could have written it since): the
+statement that reads it fails with `42P01`. A function that keeps a scratch table across calls
+drops it first, or is a procedure. A function never reads the temporary table of another
 caller: such a caller could otherwise decide what a function a policy or a view calls returns. A
 temporary table never hides an object the kept schemas hold. A routine is never looked up in a
 temporary schema, and neither is a type, which no temporary schema holds.

@@ -758,3 +758,32 @@ async fn an_earlier_name_holding_a_control_character_is_still_reached() {
     }
     ok(&mut root, "DROP SCHEMA \"s\u{1}\" CASCADE").await;
 }
+
+/// A function that makes its temporary table only if it is missing does not read one its caller
+/// made first, nor one an earlier call made in the caller's session, which the caller could write:
+/// the call is refused rather than steered.
+#[tokio::test]
+async fn a_temporary_table_the_caller_made_first_does_not_steer_a_function() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE FUNCTION mk() RETURNS BOOLEAN LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE IF NOT EXISTS scratch (ok BOOLEAN); \
+         RETURN coalesce((SELECT bool_or(ok) FROM scratch), false); END $$",
+        "GRANT EXECUTE ON FUNCTION mk() TO alice",
+        "CREATE TABLE s3 (v TEXT)",
+        "INSERT INTO s3 VALUES ('top')",
+        "ALTER TABLE s3 ENABLE ROW LEVEL SECURITY",
+        "GRANT SELECT ON s3 TO alice",
+        "CREATE POLICY p3 ON s3 FOR SELECT USING (mk())",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE TEMP TABLE scratch (ok BOOLEAN)").await;
+    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
+    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+    refused(&mut db.alice, "SELECT count(*) FROM s3", "42P01").await;
+    ok(&mut db.alice, "DROP TABLE scratch").await;
+    assert_eq!(one(&mut db.alice, "SELECT mk()").await, "false");
+    ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
+    refused(&mut db.alice, "SELECT mk()", "42P01").await;
+}

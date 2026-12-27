@@ -542,15 +542,27 @@ impl RunningBody {
     }
 
     /// Note that `stmt`, one of its statements about to run, makes the temporary table it names.
-    pub(super) fn note_made(&self, stmt: &crate::ast::Statement) {
-        if let crate::ast::Statement::CreateTable(create) = stmt
-            && create.temporary
-            && create.schema.is_none()
+    /// A `CREATE TEMP TABLE IF NOT EXISTS` of a name the session's temporary schema already holds
+    /// (as `catalog` reads it) makes nothing, and the call does not read the table there: its
+    /// caller made it or could write it, an earlier call of the routine in the session included.
+    pub(super) fn note_made(&self, stmt: &crate::ast::Statement, catalog: &dyn crate::Catalog) {
+        let crate::ast::Statement::CreateTable(create) = stmt else {
+            return;
+        };
+        if !create.temporary || create.schema.is_some() {
+            return;
+        }
+        if create.if_not_exists
+            && let Some(temp) = catalog.temp_schema()
         {
-            let mut made = self.made.borrow_mut();
-            if !made.contains(&create.name) {
-                made.push(create.name.clone());
+            match catalog.lookup_table_in(&temp, &create.name) {
+                Ok(None) => {},
+                Ok(Some(_)) | Err(_) => return,
             }
+        }
+        let mut made = self.made.borrow_mut();
+        if !made.contains(&create.name) {
+            made.push(create.name.clone());
         }
     }
 

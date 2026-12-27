@@ -7561,7 +7561,7 @@ fn analyze_routine_statement(
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     match function::running() {
         Some(running) => {
-            running.note_made(&stmt);
+            running.note_made(&stmt, &catalog);
             crate::analyzer::in_routine_body_of(
                 &catalog,
                 &running.names,
