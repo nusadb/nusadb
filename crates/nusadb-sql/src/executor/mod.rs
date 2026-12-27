@@ -8232,9 +8232,6 @@ impl crate::Catalog for ExecCatalog<'_> {
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
         Ok(crate::rbac::role_is_superuser(self.engine, self.txn, role))
     }
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
-        crate::rbac::schema_create_shared(self.engine, self.txn, schema, owner)
-    }
 }
 
 /// A [`Catalog`](crate::Catalog) over a [`StorageEngine`] that re-analyzes a bound `EXECUTE`
@@ -8648,9 +8645,6 @@ impl crate::Catalog for SessionCatalog<'_> {
     }
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
         Ok(crate::rbac::role_is_superuser(self.engine, self.txn, role))
-    }
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
-        crate::rbac::schema_create_shared(self.engine, self.txn, schema, owner)
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {

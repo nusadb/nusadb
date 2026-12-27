@@ -2994,17 +2994,16 @@ functions before tables. `CREATE` then raises a `NOTICE` naming each table, view
 or type the body reads that does not exist yet (`function report() reads table totals, not found
 yet: ...`). Such a name, unqualified or written with its schema, is looked up at each call, and the
 object found is read only when it is one the routine's owner can vouch for: one its owner (the
-owner of the trigger's table, for a trigger action) or a superuser owns, or one in a schema other
-than `public` that its owner owns and in which no other role may create (no role but the owner and
-the superusers holds `CREATE` on it, directly or through `PUBLIC`). A name in a schema another role
+owner of the trigger's table, for a trigger action) or a superuser owns. Who owns the schema it is
+in does not count, since a schema's owner may have let other roles create there or been given a
+schema holding their objects. A name in a schema another role
 made or was given since the routine was made is refused first, with `42P01`, as described below.
 Any other object is refused: the call fails with `42501`, naming the routine and the object
 (`function report() reads table public.totals, which mallory owns; ...`), since whoever makes an
 object of that name, in `public` say, where every role may create by default, would otherwise
 decide what the body reads for every caller. The same holds when such a role makes its object
 first: the routine's owner can no longer make one of the name there, and every call is refused
-until that object is dropped, or the routine is replaced with the name written with a schema the
-owner controls. A call writes nothing about what it found, so it adds nothing to its caller's
+until that object is dropped, or the routine is replaced once the object it should read exists. A call writes nothing about what it found, so it adds nothing to its caller's
 transaction (a `SERIALIZABLE` one commits as if the routine had been made after the object), and
 nothing found by a call holds up a `DROP` or is read on trust later: once the object is dropped,
 the next call looks the name up again. A function that a row-level security
@@ -3040,8 +3039,7 @@ schema and temporary tables never decide what the action writes: a trigger that 
 writing the `audit` it was made over, and once that table is dropped the write that fires the
 trigger fails (`42P01`). A trigger whose action reads a table or view that does not exist when it is
 made reads the one each firing finds, as a routine does, when the owner of the trigger's table or a
-superuser owns it, or it is in a schema other than `public` that this owner owns and only this
-owner may create in. An
+superuser owns it. An
 `INSTEAD OF` trigger's action is bound the same way, with `NEW` and `OLD` standing for rows of the
 view's columns. `CREATE OR REPLACE TRIGGER` keeps the path in force then
 and binds the statement again. A trigger an earlier release made keeps no record: its action

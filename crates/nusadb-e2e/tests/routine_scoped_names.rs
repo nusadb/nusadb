@@ -989,11 +989,11 @@ async fn a_function_the_session_calls_works_with_its_temporary_tables() {
     ok(&mut db.alice, "ROLLBACK").await;
 }
 
-/// A schema the routine's owner owns vouches for an object in it only while no other role may
-/// create there: once its owner grants `CREATE` on it to another role, or to `PUBLIC`, another
-/// role's object there is refused, as in the default schema.
+/// Owning a schema vouches for nothing in it: a late name of a routine reads another role's object
+/// in a schema the routine's owner owns no more than in the default schema, whoever may create
+/// there, and reads it once the routine's owner owns the object.
 #[tokio::test]
-async fn a_schema_others_may_create_in_vouches_for_nothing() {
+async fn the_owner_of_a_schema_vouches_for_nothing_in_it() {
     let mut db = Db::new().await;
     for sql in [
         "CREATE SCHEMA ops",
@@ -1013,8 +1013,8 @@ async fn a_schema_others_may_create_in_vouches_for_nothing() {
         message.contains("ops.rflags") && message.contains("alice"),
         "{message}"
     );
-    // The owner's own schema: a table of another role there is read while only the owner may
-    // create in it, and refused once the owner lets another role create there.
+    // The owner's own schema, in which only the owner may create: a table another role owns
+    // there (given to it, or left by it from a time it could create there) is refused all the same.
     for sql in [
         "CREATE FUNCTION osch.of() RETURNS BIGINT LANGUAGE sql AS \
          $$ SELECT (SELECT count(*) FROM osch.cfg) $$",
@@ -1025,19 +1025,11 @@ async fn a_schema_others_may_create_in_vouches_for_nothing() {
     }
     ok(&mut db.root, "ALTER TABLE osch.cfg OWNER TO alice").await;
     ok(&mut db.alice, "GRANT SELECT ON osch.cfg TO PUBLIC").await;
+    let message = refusal(&mut db.owner, "SELECT osch.of()", "42501").await;
+    assert!(
+        message.contains("osch.cfg") && message.contains("alice"),
+        "{message}"
+    );
+    ok(&mut db.root, "ALTER TABLE osch.cfg OWNER TO owner").await;
     assert_eq!(one(&mut db.owner, "SELECT osch.of()").await, "1");
-    for grantee in ["alice", "PUBLIC"] {
-        ok(
-            &mut db.owner,
-            &format!("GRANT CREATE ON SCHEMA osch TO {grantee}"),
-        )
-        .await;
-        refused(&mut db.owner, "SELECT osch.of()", "42501").await;
-        ok(
-            &mut db.owner,
-            &format!("REVOKE CREATE ON SCHEMA osch FROM {grantee}"),
-        )
-        .await;
-        assert_eq!(one(&mut db.owner, "SELECT osch.of()").await, "1");
-    }
 }

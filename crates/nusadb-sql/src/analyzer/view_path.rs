@@ -725,18 +725,7 @@ pub(super) fn explain_dropped(
         return Error::Coded { message, sqlstate };
     }
     if let Some(shut) = distrusted_named(&error, names) {
-        let owner = if label.starts_with("trigger ") {
-            "the owner of its table"
-        } else {
-            "the owner of the routine"
-        };
-        return Error::Coded {
-            message: format!(
-                "schema {shut} is not one {label} was created over: another role owns it now; \
-                 replace {label}, or give the schema to {owner} or to a superuser, to use it"
-            ),
-            sqlstate: "42P01",
-        };
+        return super::distrusted_refusal(label, shut);
     }
     let (kind, name, schema, sqlstate) = match &error {
         Error::TableNotFound { name } => match names.bindings.relation_schema(name) {
@@ -1069,9 +1058,9 @@ impl<'a> Bound<'a> {
     /// It may when the record binds the name to that schema, or names the object as one it
     /// reached ([`RoutineNames::reached`]); when the object is in the session's temporary schema,
     /// which only a name the path does not hold reaches and which is never recorded; and when the
-    /// routine's owner (its table's owner, for a trigger) owns it, a superuser owns it, or it is in
-    /// a schema other than the default one that the routine's owner owns and in which no other role
-    /// may create ([`Catalog::schema_create_shared`]). An object admitted so is read by this
+    /// routine's owner (its table's owner, for a trigger) or a superuser owns it. Who owns the schema
+    /// it is in does not count: a schema's owner may have let another role create there, or been
+    /// given the schema with that role's objects in it. An object admitted so is read by this
     /// analysis only; the next call checks it again. Any other object is refused with
     /// `42501`, naming the routine and the object: whoever may create in a schema of the path, or
     /// in a schema the body names, would otherwise decide what the body reads for every caller.
@@ -1099,29 +1088,11 @@ impl<'a> Bound<'a> {
         let (owner_kind, owner_schema, owner_name) = of.owner_object();
         let routine_owner = self.owner(body, owner_kind, owner_schema, owner_name)?;
         let object_owner = self.owner(body, kind.object_kind(), schema, name)?;
-        let admitted = object_owner == routine_owner
-            || self.inner.role_is_superuser(&object_owner)?
-            || (schema != nusadb_core::PUBLIC_SCHEMA
-                && self.owner(body, ObjectKind::Schema, schema, schema)? == routine_owner
-                && !self.inner.schema_create_shared(schema, &routine_owner)?);
+        let admitted =
+            object_owner == routine_owner || self.inner.role_is_superuser(&object_owner)?;
         if !admitted {
-            let label = of.label();
-            let whose = if matches!(of, RoutineOf::Trigger { .. }) {
-                "the owner of its table"
-            } else {
-                "its owner"
-            };
-            let shown = match kind {
-                ReadKind::Function | ReadKind::Procedure => format!("{schema}.{name}()"),
-                _ => format!("{schema}.{name}"),
-            };
             let refusal = (
-                format!(
-                    "{label} reads {} {shown}, which {object_owner} owns; a name not bound when \
-                     {label} was made reads only an object {whose} or a superuser owns, or one in \
-                     a schema only {whose} may create in; drop that object or qualify the name",
-                    kind.word()
-                ),
+                super::late_refusal(of, kind, schema, name, &object_owner),
                 "42501",
             );
             body.refused.replace(Some(refusal.clone()));
@@ -1712,9 +1683,6 @@ impl Catalog for Bound<'_> {
     }
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
         self.inner.role_is_superuser(role)
-    }
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
-        self.inner.schema_create_shared(schema, owner)
     }
 }
 

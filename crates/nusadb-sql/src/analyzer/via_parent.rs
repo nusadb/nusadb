@@ -321,7 +321,4 @@ impl Catalog for ViaParent<'_> {
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
         self.inner.role_is_superuser(role)
     }
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
-        self.inner.schema_create_shared(schema, owner)
-    }
 }

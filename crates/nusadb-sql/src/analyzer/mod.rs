@@ -68,6 +68,51 @@ pub use view_path::{
 };
 use window::*;
 
+/// The message refusing (`42501`) a call of the routine `of` that found the object `name` of
+/// `schema` of `kind`, which `object_owner` owns, under a name its record does not hold.
+pub(crate) fn late_refusal(
+    of: &RoutineOf,
+    kind: ReadKind,
+    schema: &str,
+    name: &str,
+    object_owner: &str,
+) -> String {
+    let label = of.label();
+    let whose = if matches!(of, RoutineOf::Trigger { .. }) {
+        "the owner of its table"
+    } else {
+        "its owner"
+    };
+    let shown = match kind {
+        ReadKind::Function | ReadKind::Procedure => format!("{schema}.{name}()"),
+        _ => format!("{schema}.{name}"),
+    };
+    format!(
+        "{label} reads {} {shown}, which {object_owner} owns; a name not bound when {label} was \
+         made reads only an object {whose} or a superuser owns; drop that object, or replace \
+         {label} once the object it should read exists",
+        kind.word()
+    )
+}
+
+/// The refusal (`42P01`) of a call of the routine labelled `label` (a trigger's when it starts
+/// `trigger `) that names an object of the schema `shut`, which another role made or was given
+/// since the routine was made.
+pub(crate) fn distrusted_refusal(label: &str, shut: &str) -> Error {
+    let owner = if label.starts_with("trigger ") {
+        "the owner of its table"
+    } else {
+        "the owner of the routine"
+    };
+    Error::Coded {
+        message: format!(
+            "schema {shut} is not one {label} was created over: another role owns it now; \
+             replace {label}, or give the schema to {owner} or to a superuser, to use it"
+        ),
+        sqlstate: "42P01",
+    }
+}
+
 /// Schema-resolution port used by the analyzer.
 ///
 /// The analyzer only needs to resolve table names to schemas; it deliberately
@@ -609,15 +654,6 @@ pub trait Catalog {
 
     /// Whether `role` is a superuser.
     fn role_is_superuser(&self, role: &str) -> Result<bool, Error>;
-
-    /// Whether a role other than `owner` and the superusers may create in the schema `schema`
-    /// (through a grant to it or to `PUBLIC`). A routine body does not take an object of such a
-    /// schema on its owner's word for owning the schema. The default answers `true`, so a catalog
-    /// that cannot tell trusts only objects the routine's owner or a superuser owns.
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, Error> {
-        let _ = (schema, owner);
-        Ok(true)
-    }
 }
 
 /// A [`Catalog`] that resolves nothing and allows nothing, for an expression that reads only the

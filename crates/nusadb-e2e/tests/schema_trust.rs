@@ -115,8 +115,8 @@ async fn plant_audit(alice: &mut wire_session::Conn, schema: &str) {
 /// A routine or trigger the earlier release made that reads a table dropped before the upgrade is
 /// not frozen, but a call or firing that finds a schema another role made under the name since is
 /// refused with `42P01`, naming the routine and the schema, so `bob` sees no row through the policy
-/// and writes nothing into the tables `alice` makes under the names. Once the schema is the
-/// routine's owner's, the table is bound. A second open finds nothing more to do.
+/// and writes nothing into the tables `alice` makes under the names. Once the schema and the table
+/// are the routine's owner's, the table is read. A second open finds nothing more to do.
 #[tokio::test]
 async fn routines_and_triggers_an_earlier_release_made_over_a_dropped_schema_bind_only_vouched_objects()
  {
@@ -164,11 +164,25 @@ async fn routines_and_triggers_an_earlier_release_made_over_a_dropped_schema_bin
     );
 
     // Given to the superuser, who owns the routines and the tables of the triggers, the schemas
-    // vouch for what is in them.
+    // are no longer refused, but owning a schema vouches for nothing in it: the tables `alice`
+    // made there are refused until the superuser owns them too.
     for schema in ["napp", "fapp", "ops"] {
         ok(
             &mut root,
             &format!("ALTER SCHEMA {schema} OWNER TO \"nusadb-root\""),
+        )
+        .await;
+    }
+    let message = refusal(&mut bob, "SELECT fallowed()", "42501").await;
+    assert!(
+        message.contains("fapp.flags") && message.contains("alice"),
+        "{message}"
+    );
+    refused(&mut bob, "INSERT INTO orders VALUES (1)", "42501").await;
+    for table in ["napp.flags", "fapp.flags", "ops.audit"] {
+        ok(
+            &mut root,
+            &format!("ALTER TABLE {table} OWNER TO \"nusadb-root\""),
         )
         .await;
     }

@@ -1972,9 +1972,8 @@ each routine and trigger action reads and the owners of the schemas named, as `C
 made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). What their names find then
 is bound and kept, whoever owns it. A name that finds nothing then, such as one of a table dropped
 before the upgrade, is looked up at each call, which reads an object the routine's owner or a
-superuser owns, or one in a schema other than `public` that the routine's owner owns and no other
-role may create in; a call that finds any other object fails with `42501`, until that object is
-dropped or the routine replaced with the name qualified. One whose text cannot be read is left frozen: it is
+superuser owns, whoever owns its schema; a call that finds any other object fails with `42501`,
+until that object is dropped or the routine is replaced once the object it should read exists. One whose text cannot be read is left frozen: it is
 named in the log at `WARN`, listed in `information_schema.nusadb_frozen_routines`, and its calls
 fail with `42601` until it is replaced with `CREATE OR REPLACE`. Routines and triggers whose
 unqualified names find objects of other roles at that moment keep reading them; the log counts

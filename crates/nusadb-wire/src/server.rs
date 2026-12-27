@@ -8445,10 +8445,6 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::rbac::owner_of(self.engine, self.txn, kind, schema, name)
     }
 
-    fn schema_create_shared(&self, schema: &str, owner: &str) -> Result<bool, nusadb_sql::Error> {
-        nusadb_sql::rbac::schema_create_shared(self.engine, self.txn, schema, owner)
-    }
-
     fn role_is_superuser(&self, role: &str) -> Result<bool, nusadb_sql::Error> {
         Ok(nusadb_sql::rbac::role_is_superuser(
             self.engine,

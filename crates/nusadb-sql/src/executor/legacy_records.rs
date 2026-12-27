@@ -159,7 +159,7 @@ pub(super) fn completed(
     if unreadable.is_some() || !legacy.parses {
         names.frozen = Some(Frozen::Unreadable);
     } else {
-        names.foreign = foreign_bindings(engine, txn, &found, &names, &legacy.owner)?;
+        names.foreign = foreign_bindings(engine, txn, &found, &legacy.owner)?;
     }
     let line = names.frozen_message(&legacy.label).map_or_else(
         || {
@@ -177,10 +177,8 @@ pub(super) fn completed(
 }
 
 /// Each object an unqualified name of the body resolves to now (`found`) that neither `owner` nor a
-/// superuser owns, in a schema other than one `owner` owns (as `names` notes each schema's owner),
-/// as a message names it (`table public.cfg`). The default schema does not count as `owner`'s even
-/// when it is, as every role may make objects in it unless that is revoked: an object another role
-/// made in it under a name the body reads would otherwise be read by every caller.
+/// superuser owns, as a message names it (`table public.cfg`), whatever schema it is in: who owns
+/// the schema does not say who made the object in it.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -188,7 +186,6 @@ fn foreign_bindings(
     engine: &dyn StorageEngine,
     txn: TxnId,
     found: &NameBindings,
-    names: &RoutineNames,
     owner: &str,
 ) -> Result<Vec<String>, Error> {
     let mut superusers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -211,12 +208,6 @@ fn foreign_bindings(
                      schema: &str,
                      name: &str|
      -> Result<(), Error> {
-        if schema != nusadb_core::PUBLIC_SCHEMA
-            && names.noted_owner(schema) == Some(owner)
-            && !crate::rbac::schema_create_shared(engine, txn, schema, owner)?
-        {
-            return Ok(());
-        }
         let object_owner = crate::rbac::object_owner(engine, txn, object_kind, &key)?;
         if !trusted(&object_owner)? {
             let shown = format!("{schema}.{name}");
