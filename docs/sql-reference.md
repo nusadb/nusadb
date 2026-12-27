@@ -3003,7 +3003,12 @@ Any other object is refused: the call fails with `42501`, naming the routine and
 object of that name, in `public` say, where every role may create by default, would otherwise
 decide what the body reads for every caller. The same holds when such a role makes its object
 first: the routine's owner can no longer make one of the name there, and every call is refused
-until that object is dropped, or the routine is replaced once the object it should read exists. A call writes nothing about what it found, so it adds nothing to its caller's
+until that object is dropped, or the routine is replaced once the object it should read exists.
+This covers a sequence named in the text of a `nextval`, `currval` or `setval` call, with its
+schema (`'app.ids'`, `'"app"."ids"'`) or without, as it does a table: one found when the routine
+is made is recorded and holds up its `DROP`, and one found only by a call is read only when the
+routine's owner or a superuser owns it. A sequence named by text computed at run time is checked
+the same way at each call. A call writes nothing about what it found, so it adds nothing to its caller's
 transaction (a `SERIALIZABLE` one commits as if the routine had been made after the object), and
 nothing found by a call holds up a `DROP` or is read on trust later: once the object is dropped,
 the next call looks the name up again. A function that a row-level security

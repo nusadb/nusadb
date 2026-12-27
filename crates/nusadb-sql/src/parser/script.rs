@@ -42,6 +42,9 @@ pub(crate) enum ScriptStmt {
     Declare {
         /// Variable name (folded).
         name: String,
+        /// The declared type as written, which the routine is analyzed against when it is made
+        /// (a type it names is bound to it as any other name of its body).
+        ty: String,
         /// Initial value expression, or `None` for `NULL`.
         default: Option<ast::Expr>,
     },
@@ -724,14 +727,15 @@ fn parse_raise_options(parser: &mut Parser) -> Result<Vec<(RaiseOption, ast::Exp
 /// `DECLARE name TYPE [DEFAULT expr]`.
 fn parse_declare(parser: &mut Parser) -> Result<ScriptStmt, Error> {
     let name = fold_ident(&parser.parse_identifier().map_err(syntax)?);
-    // The declared type is accepted but not enforced (variables are dynamically typed in v1).
-    parser.parse_data_type().map_err(syntax)?;
+    // The declared type is not enforced (variables are dynamically typed in v1), but it is kept so
+    // that a type it names is bound with the routine.
+    let ty = parser.parse_data_type().map_err(syntax)?.to_string();
     let default = if eat_word(parser, "default") {
         Some(parse_expr(parser)?)
     } else {
         None
     };
-    Ok(ScriptStmt::Declare { name, default })
+    Ok(ScriptStmt::Declare { name, ty, default })
 }
 
 /// Whether the statement at the current position is `name := ...` or `record.field := ...`.

@@ -408,7 +408,7 @@ fn exec_one(
     // The values its variables hold count against the statement that runs the body.
     crate::memory::poll()?;
     match stmt {
-        ScriptStmt::Declare { name, default } => {
+        ScriptStmt::Declare { name, default, .. } => {
             let value = match default {
                 Some(expr) => eval_value(expr, env, params, engine, txn)?,
                 None => ast::Value::Null,

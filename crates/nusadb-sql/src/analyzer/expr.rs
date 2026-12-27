@@ -1003,11 +1003,18 @@ fn analyze_sequence_function(
 /// name the schema it was bound to; while one is being made, the schema it resolves to now (the
 /// session's temporary sequence first, then the search path) is recorded. A name in double quotes
 /// is the same sequence name without them (`'"Sq"'` names `Sq`, as `'Sq'` does), bound the same
-/// way. A qualified literal, and a name computed at run time, are left as they are.
+/// way. A qualified literal (`'app.ids'`, `'"app"."ids"'`) is left as it is, but looked up in its
+/// schema as any qualified name is, so that a stored definition or a routine body records it as
+/// reached when it is made, and a call checks it as any name its record does not hold. A name
+/// computed at run time is checked as the call resolves it.
 fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
     let TypedExprKind::Literal(ast::Value::Text(text)) = &mut arg.kind else {
         return Ok(());
     };
+    if let Some([schema, name]) = super::sequence_name_parts(text).as_deref() {
+        catalog.sequence_in(schema, name)?;
+        return Ok(());
+    }
     let quoted = text.contains('"');
     let name = if quoted {
         match super::sequence_name_parts(text).as_deref() {

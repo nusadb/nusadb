@@ -1506,6 +1506,14 @@ impl Catalog for Bound<'_> {
         }
         self.note_object(super::ReadKind::Sequence, schema, name);
         if self.shut(schema) {
+            // A sequence is named by text, which the call resolves again as it runs: refuse the
+            // schema here rather than leave the text to find another role's sequence there.
+            if let Some(of) = self
+                .answering_body()
+                .and_then(|body| body.names.of.as_ref())
+            {
+                return Err(super::distrusted_refusal(&of.label(), schema));
+            }
             return Ok(false);
         }
         let found = self.inner.sequence_in(schema, name)?;
@@ -1592,10 +1600,12 @@ impl Catalog for Bound<'_> {
             return Ok(None);
         }
         let found = self.inner.type_schema(key)?;
-        if let (Some(schema), name) = super::split_qualified(key)
-            && found.as_deref() == Some(schema)
-            && self.answering_body().is_some()
-        {
+        // A default-schema type's key is its bare name (`public.mood` is keyed `mood`).
+        let (schema, name) = match super::split_qualified(key) {
+            (Some(schema), name) => (schema, name),
+            (None, name) => (nusadb_core::PUBLIC_SCHEMA, name),
+        };
+        if found.as_deref() == Some(schema) && self.answering_body().is_some() {
             self.reach(ReadKind::Type, schema, name)?;
         }
         Ok(found)

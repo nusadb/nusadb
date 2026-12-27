@@ -1297,12 +1297,13 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
     if let Some([schema, name]) = parts.as_deref() {
         let key = crate::analyzer::qualified_display(schema, name);
         // That schema's sequence of that name, never another schema's of the same key.
-        if let Some(txn) = super::eval::exec_txn()
-            && !super::filed_key_is(engine, txn, super::object_schema::SEQUENCE, &key, schema)?
-        {
-            return Err(Error::ObjectNotFound(format!(
-                "sequence \"{text}\" does not exist"
-            )));
+        if let Some(txn) = super::eval::exec_txn() {
+            if !super::filed_key_is(engine, txn, super::object_schema::SEQUENCE, &key, schema)? {
+                return Err(Error::ObjectNotFound(format!(
+                    "sequence \"{text}\" does not exist"
+                )));
+            }
+            check_body_sequence(engine, txn, schema, name)?;
         }
         return Ok(key);
     }
@@ -1312,7 +1313,7 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
             None => on_search_path(engine, quoted)?,
         });
     }
-    let Some((schema, _)) = text.split_once('.') else {
+    let Some((schema, bare)) = text.split_once('.') else {
         return Ok(match own_temporary(text)? {
             Some(key) => key,
             None => on_search_path(engine, text)?,
@@ -1321,6 +1322,7 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
     let Some(txn) = super::eval::exec_txn() else {
         return Ok(text.to_owned());
     };
+    check_body_sequence(engine, txn, schema, bare)?;
     let filed = super::object_schema::filed_in(engine, txn, super::object_schema::SEQUENCE, text)?;
     if filed.is_some_and(|filed| filed != schema) {
         return Err(Error::ObjectNotFound(format!(
@@ -1337,6 +1339,50 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
         return Ok(bare.to_owned());
     }
     Ok(text.to_owned())
+}
+
+/// For a statement of a running routine body or trigger action, whether it may use the sequence
+/// `name` of `schema`, however its text named it: not when `schema` is one another role made, or was
+/// given, since the routine was made (`42P01`, as a table there is passed over), nor, for a
+/// sequence the routine's record neither binds nor names as reached, when neither the routine's
+/// owner nor a superuser owns it (`42501`). The session's temporary sequences, and statements that
+/// are no routine's, are not checked.
+///
+/// # Errors
+/// The refusal; storage errors.
+fn check_body_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let Some(running) = super::function::running() else {
+        return Ok(());
+    };
+    let Some(of) = &running.names.of else {
+        return Ok(());
+    };
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Ok(());
+    }
+    if running.names.distrusted.iter().any(|s| s == schema) {
+        return Err(crate::analyzer::distrusted_refusal(&of.label(), schema));
+    }
+    let kept = running.names.bindings.sequence_schema(name) == Some(schema)
+        || running.names.reached.iter().any(|(kind, s, n)| {
+            *kind == crate::analyzer::ReadKind::Sequence && s == schema && n == name
+        });
+    if kept {
+        return Ok(());
+    }
+    super::vouched::check(
+        engine,
+        txn,
+        of,
+        crate::analyzer::ReadKind::Sequence,
+        schema,
+        name,
+    )
 }
 
 /// The key of the sequence `name` of the first schema of the session's search path that has one,
@@ -1356,6 +1402,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     let path = match &running {
         Some(running) => {
             if let Some(schema) = running.names.bindings.sequence_schema(name) {
+                check_body_sequence(engine, txn, schema, name)?;
                 return Ok(crate::analyzer::qualified_display(schema, name));
             }
             let mut path = running.names.path.clone();
@@ -1373,22 +1420,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     };
     for schema in path {
         if super::sequence_in(engine, txn, &schema, name)? {
-            if let Some(running) = &running
-                && let Some(of) = &running.names.of
-                && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
-                && !running.names.reached.iter().any(|(kind, s, n)| {
-                    *kind == crate::analyzer::ReadKind::Sequence && *s == schema && n == name
-                })
-            {
-                super::vouched::check(
-                    engine,
-                    txn,
-                    of,
-                    crate::analyzer::ReadKind::Sequence,
-                    &schema,
-                    name,
-                )?;
-            }
+            check_body_sequence(engine, txn, &schema, name)?;
             return Ok(crate::analyzer::qualified_display(&schema, name));
         }
     }

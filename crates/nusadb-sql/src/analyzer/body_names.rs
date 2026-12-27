@@ -182,7 +182,12 @@ fn collect(stmts: &[ScriptStmt], out: &mut Vec<ast::Statement>) {
     let expr = |e: &ast::Expr, out: &mut Vec<ast::Statement>| out.push(select_of(e.clone()));
     for stmt in stmts {
         match stmt {
-            ScriptStmt::Declare { default, .. } => {
+            ScriptStmt::Declare { ty, default, .. } => {
+                // The declared type, read as a cast would name it, so a type of the body's
+                // declarations is bound as one its expressions name.
+                if let Ok(probe) = crate::parser::parse_expression(&format!("CAST(NULL AS {ty})")) {
+                    expr(&probe, out);
+                }
                 if let Some(e) = default {
                     expr(e, out);
                 }

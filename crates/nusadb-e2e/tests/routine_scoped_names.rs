@@ -1033,3 +1033,139 @@ async fn the_owner_of_a_schema_vouches_for_nothing_in_it() {
     ok(&mut db.root, "ALTER TABLE osch.cfg OWNER TO owner").await;
     assert_eq!(one(&mut db.owner, "SELECT osch.of()").await, "1");
 }
+
+/// A sequence a `nextval`, `currval` or `setval` call names with its schema, in either spelling,
+/// is reached when the routine is made and holds up its drop, by itself or with its schema.
+#[tokio::test]
+async fn a_sequence_named_with_its_schema_holds_its_drop() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SCHEMA app").await;
+    ok(&mut db.root, "ALTER SCHEMA app OWNER TO owner").await;
+    for body in [
+        "LANGUAGE sql AS $$ SELECT nextval('app.ids') $$",
+        "LANGUAGE nusascript AS $$ BEGIN RETURN nextval('\"app\".\"ids\"'); END $$",
+        "LANGUAGE nusascript AS $$ BEGIN PERFORM nextval('app.ids'); \
+         RETURN currval('app.ids'); END $$",
+        "LANGUAGE sql AS $$ SELECT setval('app.\"ids\"', 100) $$",
+    ] {
+        ok(&mut db.owner, "CREATE SEQUENCE app.ids").await;
+        ok(
+            &mut db.owner,
+            &format!("CREATE FUNCTION rs() RETURNS BIGINT {body}"),
+        )
+        .await;
+        one(&mut db.owner, "SELECT rs()").await;
+        for drop in ["DROP SEQUENCE app.ids", "DROP SCHEMA app CASCADE"] {
+            let message = refusal(&mut db.owner, drop, "2BP01").await;
+            assert!(message.contains("function rs()"), "{body}: {message}");
+        }
+        ok(&mut db.owner, "DROP FUNCTION rs()").await;
+        ok(&mut db.owner, "DROP SEQUENCE app.ids").await;
+    }
+}
+
+/// A sequence named with its schema that does not exist when the routine is made, or whose name
+/// the body computes, is read at a call only when the routine's owner or a superuser owns it; a
+/// schema another role made since under the name the body wrote is refused.
+#[tokio::test]
+async fn a_late_sequence_named_with_its_schema_is_checked_at_each_call() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO owner",
+        "CREATE SCHEMA zz",
+        "ALTER SCHEMA zz OWNER TO owner",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE FUNCTION n3() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('app.late') $$",
+        "CREATE FUNCTION s3() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT setval('app.late', 5) $$",
+        "CREATE FUNCTION c3() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT currval('\"app\".late') $$",
+        "CREATE FUNCTION n6() RETURNS BIGINT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN nextval('app.' || 'late'); END $$",
+        "CREATE FUNCTION n5() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('zz.s') $$",
+        "CREATE FUNCTION n7() RETURNS BIGINT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN nextval('zz' || '.s'); END $$",
+        "GRANT USAGE, CREATE ON SCHEMA app TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    ok(&mut db.alice, "CREATE SEQUENCE app.late START 666").await;
+    ok(&mut db.alice, "GRANT USAGE ON SEQUENCE app.late TO PUBLIC").await;
+    for call in ["SELECT n3()", "SELECT s3()", "SELECT c3()", "SELECT n6()"] {
+        let message = refusal(&mut db.owner, call, "42501").await;
+        assert!(
+            message.contains("app.late") && message.contains("alice"),
+            "{call}: {message}"
+        );
+    }
+    ok(&mut db.root, "ALTER SEQUENCE app.late OWNER TO owner").await;
+    assert_eq!(one(&mut db.owner, "SELECT n3()").await, "666");
+    assert_eq!(one(&mut db.owner, "SELECT n6()").await, "667");
+    // The schema is dropped and another role's made under its name.
+    ok(&mut db.owner, "DROP SCHEMA zz").await;
+    ok(&mut db.root, "CREATE SCHEMA zz").await;
+    ok(&mut db.root, "ALTER SCHEMA zz OWNER TO alice").await;
+    ok(&mut db.alice, "CREATE SEQUENCE zz.s START 777").await;
+    ok(&mut db.alice, "GRANT USAGE ON SCHEMA zz TO PUBLIC").await;
+    ok(&mut db.alice, "GRANT USAGE ON SEQUENCE zz.s TO PUBLIC").await;
+    let message = refusal(&mut db.owner, "SELECT n5()", "42P01").await;
+    assert!(message.contains("schema zz"), "{message}");
+    refused(&mut db.owner, "SELECT n7()", "42501").await;
+}
+
+/// A type a NusaScript declaration names, and one a cast names with the default schema, holds up
+/// its drop as a type the body's expressions name does.
+#[tokio::test]
+async fn a_type_a_declaration_or_a_qualified_cast_names_holds_its_drop() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE SCHEMA ts",
+        "CREATE TYPE kmood AS ENUM ('a', 'b')",
+        "CREATE TYPE kpair AS (a INT, b TEXT)",
+        "CREATE TYPE ts.tm AS ENUM ('x', 'y')",
+        "CREATE DOMAIN kdom AS INT CHECK (VALUE > 0)",
+        "CREATE FUNCTION d1() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN DECLARE m kmood DEFAULT 'a'; RETURN 1; END $$",
+        "CREATE FUNCTION d2() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN DECLARE p kpair; RETURN 1; END $$",
+        "CREATE FUNCTION d3() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN DECLARE m ts.tm; RETURN 1; END $$",
+        "CREATE FUNCTION d4() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN DECLARE x kdom DEFAULT 5; RETURN 1; END $$",
+        "CREATE FUNCTION c1() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN ('a'::public.kmood) = 'a'; END $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for (drop, reader) in [
+        ("DROP TYPE kpair", "d2()"),
+        ("DROP TYPE ts.tm", "d3()"),
+        ("DROP DOMAIN kdom", "d4()"),
+    ] {
+        let message = refusal(&mut db.root, drop, "2BP01").await;
+        assert!(message.contains(reader), "{drop}: {message}");
+        ok(&mut db.root, &format!("DROP FUNCTION {reader}")).await;
+    }
+    // Both the declaration and the cast hold the enum: dropping one function leaves the other.
+    let message = refusal(&mut db.root, "DROP TYPE kmood", "2BP01").await;
+    assert!(
+        message.contains("d1()") || message.contains("c1()"),
+        "{message}"
+    );
+    ok(&mut db.root, "DROP FUNCTION d1()").await;
+    let message = refusal(&mut db.root, "DROP TYPE kmood", "2BP01").await;
+    assert!(message.contains("c1()"), "{message}");
+    ok(&mut db.root, "DROP FUNCTION c1()").await;
+    for drop in [
+        "DROP TYPE kmood",
+        "DROP TYPE kpair",
+        "DROP TYPE ts.tm",
+        "DROP DOMAIN kdom",
+    ] {
+        ok(&mut db.root, drop).await;
+    }
+}
