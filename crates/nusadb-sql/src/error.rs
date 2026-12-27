@@ -657,6 +657,11 @@ impl Error {
             Self::TableExists { .. } | Self::Core(nusadb_core::Error::IndexExists { .. }) => {
                 "42P07"
             },
+            // undefined_table, also for a table the engine no longer finds, as when another session
+            // dropped it while this statement was reading it.
+            Self::TableNotFound { .. } | Self::Core(nusadb_core::Error::TableNotFound { .. }) => {
+                "42P01"
+            },
             Self::Core(e) => e.sqlstate(),
             Self::Coded { sqlstate, .. } => sqlstate,
             Self::NotNullViolation { .. } => "23502",
@@ -674,7 +679,6 @@ impl Error {
             | Self::ArityMismatch { .. }
             | Self::SetOpArityMismatch { .. }
             | Self::InvalidStatement(_) => "42601",
-            Self::TableNotFound { .. } => "42P01", // undefined_table
             Self::SchemaNotFound { .. } => "3F000", // invalid_schema_name
             // undefined_column — a name the query used that resolves to no column.
             Self::ColumnNotFound { .. } | Self::UndefinedColumn(_) => "42703",
@@ -827,6 +831,16 @@ fn is_disk_full(e: &std::io::Error) -> bool {
 mod tests {
     use super::{Error, INTERNAL_ERROR};
     use nusadb_core::ColumnType;
+
+    /// A table the engine no longer finds, dropped by another session under a running statement,
+    /// is an undefined table, not an internal error.
+    #[test]
+    fn a_table_the_engine_no_longer_finds_is_undefined() {
+        let error = Error::Core(nusadb_core::Error::TableNotFound {
+            name: "table id 7".to_owned(),
+        });
+        assert_eq!(error.sqlstate(), "42P01");
+    }
 
     /// Every variant a query can provoke reports the class a client acts on. Asserted by code, not
     /// by message text: a driver switches on the code, and a test matching on wording would pass
