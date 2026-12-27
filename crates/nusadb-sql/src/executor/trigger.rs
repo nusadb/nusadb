@@ -1409,7 +1409,7 @@ fn trusted_action_names(
         table: trig.on.1.clone(),
         name: trig.name.clone(),
     };
-    super::function::trusted_names(engine, txn, names, of)
+    super::function::trusted_names(engine, txn, names, of, &trig.action)
 }
 
 /// The partitioned tables above `schema.table`, nearest first, as `(schema, name)`; empty for a

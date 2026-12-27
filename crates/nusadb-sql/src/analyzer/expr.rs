@@ -990,12 +990,37 @@ fn analyze_sequence_function(
         typed.push(expr);
     }
     if let Some(first) = typed.first_mut() {
-        bind_sequence_literal(first, catalog)?;
+        bind_sequence_name(first, catalog)?;
     }
     Ok(TypedExpr {
         kind: TypedExprKind::ScalarFunction { func, args: typed },
         ty: ColumnType::Int,
     })
+}
+
+/// Bind the sequence name `arg` of a `nextval` / `currval` / `setval` call the way the text it is
+/// in binds it ([`bind_sequence_literal`]). In a stored definition or a routine body, a name built
+/// from literals alone (`'app.' || 'ids'`) is that literal. In a routine body, only a name the body
+/// spells itself is its own ([`Catalog::body_spells`]): one its caller handed it, as an argument
+/// the call put in its place, resolves as the caller's own statement would resolve it, as it runs.
+fn bind_sequence_name(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
+    let (value, literal) = match &arg.kind {
+        TypedExprKind::Literal(ast::Value::Text(text)) => (text.clone(), true),
+        TypedExprKind::Literal(_) => return Ok(()),
+        _ => match crate::planner::fold_constants(arg.clone()).kind {
+            TypedExprKind::Literal(ast::Value::Text(text)) => (text, false),
+            _ => return Ok(()),
+        },
+    };
+    match catalog.body_spells(&value) {
+        Some(false) => return Ok(()),
+        None if !literal && !super::in_stored_text() && !super::recording_bindings_now() => {
+            return Ok(());
+        },
+        Some(true) | None => {},
+    }
+    arg.kind = TypedExprKind::Literal(ast::Value::Text(value));
+    bind_sequence_literal(arg, catalog)
 }
 
 /// The sequence an unqualified name in a `nextval` / `currval` / `setval` literal means, as a
@@ -1251,6 +1276,11 @@ fn analyze_sql_function(
         strict_call_per_row(name, func, args, scope, catalog, aggregates.as_deref_mut())?
     {
         return Ok(call);
+    }
+    // A sequence name the body takes from a parameter or a column is known only as the call runs,
+    // and only a running body tells the names it spells itself from those its caller hands it.
+    if super::body_text::names_sequence_by_value(&func.body) {
+        return call_per_row(name, func, args, scope, catalog, aggregates, true);
     }
     let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.

@@ -2095,7 +2095,8 @@ base table.
 A view's unqualified names are bound when it is created, or last replaced with `CREATE OR REPLACE
 VIEW`: the schema each relation name (a table, a view, a materialized view) resolved to under the
 creator's `search_path`, and the schema of each sequence a `nextval`, `currval` or `setval` literal
-names, are recorded with the view, and the name means that schema's object wherever the view is
+names (or a name built from literals alone, such as `'app.' || 'ids'`), are recorded with the view,
+and the name means that schema's object wherever the view is
 read, whoever reads it and under whatever `search_path`. A relation of the same name created later
 in another schema, by any role, is never read in its place, nor is a temporary table of the
 reader's; a relation dropped since is not found (`42P01`), even when another schema holds one of
@@ -3011,8 +3012,19 @@ until that object is dropped, or the routine is replaced once the object it shou
 This covers a sequence named in the text of a `nextval`, `currval` or `setval` call, with its
 schema (`'app.ids'`, `'"app"."ids"'`) or without, as it does a table: one found when the routine
 is made is recorded and holds up its `DROP`, and one found only by a call is read only when the
-routine's owner or a superuser owns it. A sequence named by text computed at run time is checked
-the same way at each call. A call writes nothing about what it found, so it adds nothing to its caller's
+routine's owner or a superuser owns it. A name the body builds from its own literals
+(`'app.' || 'ids'`, `lower('APP.IDS')`, `('app.' || 'ids')::regclass`), or keeps in a variable it
+set from one, is the routine's own in the same way, in a SQL function as in a NusaScript body,
+whether the call is inlined or not. A name the routine is handed instead is the caller's, and
+resolves as the caller's own statement would, through the caller's `search_path` and without
+these checks: one passed as an argument (a helper `next_for(s TEXT)` calling `nextval(s)`), one
+read from a table, and the default of a column the body writes, a `SERIAL` or identity column's
+included, which is the table's text, not the routine's. A name is taken as the body's whenever
+its value is one the body's text spells, so a body that spells a sequence name for any purpose
+also holds a call it is handed of that same name to these checks. A SQL function whose body takes
+a sequence name from a parameter or a column is run once per row rather than inlined, so that this
+is told as the call runs. A call writes nothing about
+what it found, so it adds nothing to its caller's
 transaction (a `SERIALIZABLE` one commits as if the routine had been made after the object), and
 nothing found by a call holds up a `DROP` or is read on trust later: once the object is dropped,
 the next call looks the name up again. A function that a row-level security

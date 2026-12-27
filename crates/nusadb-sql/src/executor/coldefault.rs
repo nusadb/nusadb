@@ -913,7 +913,10 @@ fn named_sequence_draw(
     else {
         return Ok(None);
     };
-    let Ok(key) = super::ops::sequence_key(engine, text) else {
+    // A column's default is the table's text, not that of a routine whose statement writes the
+    // table: its sequence resolves as the writer's own statement would resolve it.
+    let Ok(key) = super::function::running_body(None, || super::ops::sequence_key(engine, text))
+    else {
         return Ok(None);
     };
     let Some(id) = engine.lookup_sequence(&key)? else {
@@ -940,7 +943,11 @@ pub(super) fn eval_default(
     engine: &dyn StorageEngine,
 ) -> Result<ast::Value, Error> {
     let mut resolved = expr.clone();
-    super::ops::resolve_sequence_calls_only(&mut resolved, engine)?;
+    // The table's text, resolved as the writer's own statement would resolve it, also when a
+    // routine's statement writes the row.
+    super::function::running_body(None, || {
+        super::ops::resolve_sequence_calls_only(&mut resolved, engine)
+    })?;
     super::eval::eval(&resolved, &Vec::new())
 }
 

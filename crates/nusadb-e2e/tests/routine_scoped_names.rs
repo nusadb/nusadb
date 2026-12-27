@@ -1160,9 +1160,150 @@ async fn a_late_sequence_named_with_its_schema_is_checked_at_each_call() {
     ok(&mut db.alice, "CREATE SEQUENCE zz.s START 777").await;
     ok(&mut db.alice, "GRANT USAGE ON SCHEMA zz TO PUBLIC").await;
     ok(&mut db.alice, "GRANT USAGE ON SEQUENCE zz.s TO PUBLIC").await;
-    let message = refusal(&mut db.owner, "SELECT n5()", "42P01").await;
-    assert!(message.contains("schema zz"), "{message}");
-    refused(&mut db.owner, "SELECT n7()", "42501").await;
+    for call in ["SELECT n5()", "SELECT n7()"] {
+        let message = refusal(&mut db.owner, call, "42P01").await;
+        assert!(message.contains("schema zz"), "{call}: {message}");
+    }
+}
+
+/// A sequence name a routine is handed, rather than one its body spells, resolves as the caller's
+/// own statement would resolve it, as before routines kept records: a column default of a table the
+/// body writes (named with its schema or not, or a `SERIAL` column's), and a name passed as an
+/// argument, unqualified or with its schema, are not held to the routine's owner nor looked up in
+/// its path.
+#[tokio::test]
+async fn a_sequence_name_a_routine_is_handed_resolves_as_its_callers() {
+    let mut db = Db::new().await;
+    for sql in ["CREATE SCHEMA asch", "ALTER SCHEMA asch OWNER TO alice"] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE SEQUENCE aseq",
+        "CREATE TABLE ad (id BIGINT DEFAULT nextval('aseq'), v INT)",
+        "CREATE TABLE ats (id SERIAL, v INT)",
+        "CREATE SEQUENCE asch.q",
+        "CREATE TABLE aq (id BIGINT DEFAULT nextval('asch.q'), v INT)",
+        "GRANT USAGE ON SCHEMA asch TO PUBLIC",
+        "GRANT INSERT, SELECT ON ad, ats, aq TO PUBLIC",
+        "GRANT USAGE, SELECT ON SEQUENCE aseq, asch.q, ats_id_seq TO PUBLIC",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    for sql in [
+        "CREATE FUNCTION ins_d() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         INSERT INTO ad (v) VALUES (1); RETURN (SELECT max(id) FROM ad); END $$",
+        "CREATE FUNCTION ins_t() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         INSERT INTO ats (v) VALUES (1); RETURN (SELECT max(id) FROM ats); END $$",
+        "CREATE FUNCTION ins_q() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         INSERT INTO aq (v) VALUES (1); RETURN (SELECT max(id) FROM aq); END $$",
+        "CREATE PROCEDURE pq() LANGUAGE sql AS $$ INSERT INTO aq (v) VALUES (2) $$",
+        "CREATE FUNCTION next_for(s TEXT) RETURNS BIGINT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN nextval(s); END $$",
+        "CREATE FUNCTION next_for_sql(s TEXT) RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval(s) $$",
+        "GRANT EXECUTE ON FUNCTION ins_d(), ins_t(), ins_q(), next_for(TEXT), \
+         next_for_sql(TEXT) TO alice",
+        "GRANT EXECUTE ON PROCEDURE pq() TO alice",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    assert_eq!(one(&mut db.owner, "SELECT ins_d()").await, "1");
+    assert_eq!(one(&mut db.alice, "SELECT ins_d()").await, "2");
+    assert_eq!(one(&mut db.owner, "SELECT ins_t()").await, "1");
+    assert_eq!(one(&mut db.owner, "SELECT ins_q()").await, "1");
+    ok(&mut db.alice, "CALL pq()").await;
+    assert_eq!(one(&mut db.alice, "SELECT ins_q()").await, "3");
+    assert_eq!(one(&mut db.alice, "SELECT next_for('asch.q')").await, "4");
+    assert_eq!(
+        one(&mut db.alice, "SELECT next_for_sql('asch.q')").await,
+        "5"
+    );
+    ok(&mut db.alice, "SET search_path = asch, public").await;
+    assert_eq!(one(&mut db.alice, "SELECT next_for('q')").await, "6");
+    assert_eq!(one(&mut db.alice, "SELECT next_for_sql('q')").await, "7");
+}
+
+/// A sequence name the body of a SQL function builds from its own literals (joined, put through a
+/// built-in function, cast to `regclass`, or picked by a parameter) is the function's own, whether
+/// the call is inlined or run once per row: it resolves through the function's record and path,
+/// never the caller's, and a schema another role made since under the name it wrote is refused, for
+/// `nextval`, `setval` and `currval` alike.
+#[tokio::test]
+async fn a_sequence_name_a_sql_function_builds_is_its_own() {
+    let mut db = Db::new().await;
+    for sql in ["CREATE SCHEMA app", "ALTER SCHEMA app OWNER TO owner"] {
+        ok(&mut db.root, sql).await;
+    }
+    let calls = [
+        "SELECT s_comp()",
+        "SELECT s_low()",
+        "SELECT s_regc()",
+        "SELECT s_set()",
+        "SELECT s_cur()",
+        "SELECT p_comp((random() * 0)::INT)",
+        "SELECT pick(1)",
+    ];
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE FUNCTION s_comp() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval('app.' || 'late') $$",
+        "CREATE FUNCTION s_low() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval(lower('APP.LATE')) $$",
+        "CREATE FUNCTION s_regc() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval(('app.' || 'late')::regclass) $$",
+        "CREATE FUNCTION s_set() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT setval('app.' || 'late', 50) $$",
+        "CREATE FUNCTION s_cur() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT currval('app' || '.late') $$",
+        "CREATE FUNCTION p_comp(x INT) RETURNS BIGINT LANGUAGE sql STRICT AS \
+         $$ SELECT nextval('app.' || 'late') + x - x $$",
+        "CREATE FUNCTION pick(x INT) RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval(CASE WHEN x > 0 THEN 'app.late' ELSE 'app.none' END) $$",
+        "CREATE SEQUENCE ids START 100",
+        "GRANT USAGE ON SEQUENCE ids TO PUBLIC",
+        "CREATE FUNCTION nx() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('i' || 'ds') $$",
+        "CREATE FUNCTION px(x INT) RETURNS BIGINT LANGUAGE sql STRICT AS \
+         $$ SELECT nextval('i' || 'ds') + x - x $$",
+        "CREATE SEQUENCE app.late START 10",
+        "GRANT USAGE, UPDATE ON SEQUENCE app.late TO PUBLIC",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    // Made after the functions, by their owner: read.
+    for (call, value) in calls.iter().zip(["10", "11", "12", "50", "50", "51", "52"]) {
+        assert_eq!(one(&mut db.alice, call).await, value, "{call}");
+    }
+    // The caller's own schema first on its path changes nothing.
+    for sql in ["CREATE SCHEMA alice", "ALTER SCHEMA alice OWNER TO alice"] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.alice, "CREATE SEQUENCE alice.ids START 777").await;
+    assert_eq!(one(&mut db.alice, "SELECT nx()").await, "100");
+    assert_eq!(
+        one(&mut db.alice, "SELECT px((random() * 0)::INT)").await,
+        "101"
+    );
+    // The schema is dropped and another role's is made under its name.
+    ok(&mut db.owner, "DROP SEQUENCE app.late").await;
+    ok(&mut db.owner, "DROP SCHEMA app").await;
+    for sql in ["CREATE SCHEMA app", "ALTER SCHEMA app OWNER TO alice"] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "CREATE SEQUENCE app.late START 666",
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "GRANT ALL ON SEQUENCE app.late TO PUBLIC",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    for call in calls {
+        let message = refusal(&mut db.alice, call, "42P01").await;
+        assert!(message.contains("schema app"), "{call}: {message}");
+    }
+    assert_eq!(
+        one(&mut db.alice, "SELECT nextval('app.late')").await,
+        "666"
+    );
 }
 
 /// A type a NusaScript declaration names, and one a cast names with the default schema, holds up

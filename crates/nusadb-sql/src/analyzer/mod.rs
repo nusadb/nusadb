@@ -43,6 +43,7 @@ use crate::planner::{
 
 mod body_names;
 mod body_relations;
+mod body_text;
 mod cte_refs;
 mod dcl;
 mod ddl;
@@ -55,6 +56,7 @@ mod typecheck;
 mod via_parent;
 mod view_path;
 mod window;
+pub use body_text::BodyText;
 use ddl::*;
 use dml::*;
 use expr::*;
@@ -321,6 +323,14 @@ pub trait Catalog {
     /// `setval` literal names.
     fn bound_sequence(&self, name: &str) -> Option<String> {
         let _ = name;
+        None
+    }
+
+    /// While the names of a routine body are analyzed, whether the body spells the sequence name
+    /// `text` itself (see [`BodyText::spells`]), rather than being handed it by its caller as an
+    /// argument; `None` outside a routine body. Default `None`.
+    fn body_spells(&self, text: &str) -> Option<bool> {
+        let _ = text;
         None
     }
 

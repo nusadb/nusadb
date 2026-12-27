@@ -450,6 +450,9 @@ impl Catalog for RecordingCatalog<'_> {
     fn bound_sequence(&self, name: &str) -> Option<String> {
         self.inner.bound_sequence(name)
     }
+    fn body_spells(&self, text: &str) -> Option<bool> {
+        self.inner.body_spells(text)
+    }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         self.inner.sequence_in(schema, name)
     }

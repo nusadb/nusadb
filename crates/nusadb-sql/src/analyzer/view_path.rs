@@ -368,6 +368,11 @@ pub struct RoutineNames {
     pub of: Option<RoutineOf>,
     /// What the analysis of the body found it naming when it was made. Never written.
     pub reads: BodyReads,
+    /// The body's text, which tells the sequence names it spells from those a call hands it
+    /// ([`BodyText::spells`]). Never written; set as the routine is read.
+    ///
+    /// [`BodyText::spells`]: crate::analyzer::BodyText::spells
+    pub text: super::BodyText,
 }
 
 /// The routine or trigger a [`RoutineNames`] is of.
@@ -456,6 +461,7 @@ impl Default for RoutineNames {
             foreign: Vec::new(),
             of: None,
             reads: BodyReads::default(),
+            text: super::BodyText::default(),
         }
     }
 }
@@ -1322,6 +1328,12 @@ impl Catalog for Bound<'_> {
             return self.inner.bound_relation(name);
         }
         self.relation(name).map(str::to_owned)
+    }
+    fn body_spells(&self, text: &str) -> Option<bool> {
+        self.answering_body().map_or_else(
+            || self.inner.body_spells(text),
+            |body| Some(body.names.text.spells(text)),
+        )
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {
         if let Some(body) = self.answering_body() {
