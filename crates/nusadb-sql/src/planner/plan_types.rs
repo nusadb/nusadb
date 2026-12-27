@@ -95,6 +95,9 @@ pub enum InfoSchemaView {
     /// `information_schema.nusadb_frozen_routines`: one row per function, procedure or trigger whose
     /// calls are refused until it is replaced, with why.
     NusadbFrozenRoutines,
+    /// `information_schema.nusadb_routine_foreign_reads`: one row per function, procedure or
+    /// trigger an earlier release made that reads objects of other roles by unqualified names.
+    NusadbRoutineForeignReads,
     /// `nusadb_settings`: every configuration parameter with the value the session reads, which
     /// every role may read.
     Settings,
@@ -391,6 +394,7 @@ impl InfoSchemaView {
             Self::NusadbPolicies => "nusadb_policies",
             Self::NusadbMatviews => "nusadb_matviews",
             Self::NusadbFrozenRoutines => "nusadb_frozen_routines",
+            Self::NusadbRoutineForeignReads => "nusadb_routine_foreign_reads",
             Self::Settings => "nusadb_settings",
             Self::System(catalog) => catalog.name(),
         }
@@ -736,6 +740,15 @@ impl InfoSchemaView {
                 text("table_name"),
                 text("reason"),
             ],
+            Self::NusadbRoutineForeignReads => vec![
+                text("routine_catalog"),
+                text("routine_schema"),
+                text("routine_name"),
+                text("routine_type"),
+                text("table_name"),
+                // The objects of other roles it reads (`table public.cfg`).
+                text("reads"),
+            ],
         };
         TableSchema {
             schema: "public".to_owned(),
@@ -777,6 +790,9 @@ impl InfoSchemaView {
             "information_schema.nusadb_policies" => Some(Self::NusadbPolicies),
             "information_schema.nusadb_matviews" => Some(Self::NusadbMatviews),
             "information_schema.nusadb_frozen_routines" => Some(Self::NusadbFrozenRoutines),
+            "information_schema.nusadb_routine_foreign_reads" => {
+                Some(Self::NusadbRoutineForeignReads)
+            },
             "nusadb_settings" => Some(Self::Settings),
             _ => SystemCatalog::from_name(name).map(Self::System),
         }

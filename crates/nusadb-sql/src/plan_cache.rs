@@ -553,6 +553,17 @@ impl Catalog for RecordingCatalog<'_> {
             .push((kind, object.to_owned(), owns));
         Ok(owns)
     }
+    fn object_owner(
+        &self,
+        kind: crate::ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error> {
+        self.inner.object_owner(kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        self.inner.role_is_superuser(role)
+    }
     fn may_grant_object(
         &self,
         kind: crate::ast::ObjectKind,

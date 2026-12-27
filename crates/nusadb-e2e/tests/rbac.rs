@@ -170,6 +170,17 @@ impl Catalog for RbacCatalog<'_> {
             nusadb_sql::rbac::owns_object(self.engine, txn, self.user, kind, object)
         })
     }
+    fn object_owner(
+        &self,
+        _kind: nusadb_sql::ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, nusadb_sql::Error> {
+        Ok("nusadb-root".to_owned())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, nusadb_sql::Error> {
+        Ok(true)
+    }
 
     fn lookup_view(&self, name: &str) -> Result<Option<String>, nusadb_sql::Error> {
         self.with_txn(|txn| nusadb_sql::lookup_view_definition(self.engine, txn, name))

@@ -684,13 +684,14 @@ fn routines_reading(
 /// Whether, and how surely, the routine body or trigger action `text` (its significant `tokens`,
 /// `None` when it does not tokenize), whose names resolve by `record` (`None`: one kept without a
 /// record, which reads an unqualified name in the default schema), names the object `name` of
-/// `schema` of `kind`. The record binding the name to the schema is known; so is the name written
-/// with the schema where only a relation stands ([`Spelling::qualified_relation`]). The name written
-/// with the schema anywhere else, or (without a record) alone (a relation's anywhere, another
-/// object's the way an object of `kind` is spelled), is a reading by text; so is a relation's name
-/// written alone where a relation stands that a record of a routine still called binds to nothing,
-/// when `schema` is on its path, where the call would look for it; and so is any mention of the
-/// name in text that does not tokenize.
+/// `schema` of `kind`. With a record, only the record decides: the object it binds a name to, or
+/// names as one the body reached ([`crate::analyzer::RoutineNames::reached`]), whether written
+/// with its schema or not, is known, and a name it binds to nothing holds no drop, as a call binds
+/// such a name later only to an object the routine's owner may vouch for. Without a record, the
+/// name written with the schema where only a relation stands ([`Spelling::qualified_relation`]) is
+/// known; written with the schema anywhere else, or alone (a relation's anywhere, another object's
+/// the way an object of `kind` is spelled), it is a reading by text. Any mention of the name in
+/// text that does not tokenize is a reading by text.
 fn record_reading(
     text: &str,
     tokens: Option<&[sqlparser::tokenizer::Token]>,
@@ -699,8 +700,13 @@ fn record_reading(
     schema: &str,
     name: &str,
 ) -> Option<Reading> {
+    let wanted = Some(kind);
+    let reached = |(read, s, n): &(crate::analyzer::ReadKind, String, String)| {
+        s == schema && n == name && reached_kind(*read) == wanted
+    };
     if let Some(record) = record
-        && bound_schema(&record.bindings, kind, name) == Some(schema)
+        && (bound_schema(&record.bindings, kind, name) == Some(schema)
+            || record.reached.iter().any(reached))
     {
         return Some(Reading::Known);
     }
@@ -712,6 +718,9 @@ fn record_reading(
             .contains(&name.to_lowercase())
             .then_some(Reading::ByText);
     };
+    if record.is_some() {
+        return None;
+    }
     let spelling = spelling(tokens, kind, schema, name);
     if spelling.qualified_relation {
         return Some(Reading::Known);
@@ -722,16 +731,20 @@ fn record_reading(
     } else {
         spelling.alone
     };
-    let alone = record.is_none() && written && schema == nusadb_core::PUBLIC_SCHEMA;
-    let unbound = kind == Kind::Relation
-        && spelling.alone
-        && record.is_some_and(|record| {
-            record.frozen.is_none()
-                && bound_schema(&record.bindings, kind, name).is_none()
-                && (record.path.iter().any(|s| s == schema)
-                    || (record.path.is_empty() && schema == nusadb_core::PUBLIC_SCHEMA))
-        });
-    (spelling.qualified || alone || unbound).then_some(Reading::ByText)
+    let alone = written && schema == nusadb_core::PUBLIC_SCHEMA;
+    (spelling.qualified || alone).then_some(Reading::ByText)
+}
+
+/// The [`Kind`] a kind of object a record names as reached is dropped as.
+const fn reached_kind(kind: crate::analyzer::ReadKind) -> Option<Kind> {
+    use crate::analyzer::ReadKind;
+    match kind {
+        ReadKind::Relation => Some(Kind::Relation),
+        ReadKind::Sequence => Some(Kind::Sequence),
+        ReadKind::Function => Some(Kind::Function),
+        ReadKind::Type => Some(Kind::Type),
+        ReadKind::Procedure => None,
+    }
 }
 
 /// Whether the text `sql` of a view, materialized view or policy, whose unqualified names were

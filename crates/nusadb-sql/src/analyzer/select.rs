@@ -4177,6 +4177,17 @@ impl Catalog for CteCatalog<'_> {
     fn owns_object(&self, kind: ast::ObjectKind, object: &str) -> Result<bool, Error> {
         self.inner.owns_object(kind, object)
     }
+    fn object_owner(
+        &self,
+        kind: ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error> {
+        self.inner.object_owner(kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        self.inner.role_is_superuser(role)
+    }
 }
 
 /// Build a CTE's output [`TableSchema`] from its planned projection plus an optional explicit

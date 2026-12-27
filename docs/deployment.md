@@ -1963,13 +1963,19 @@ an ordinary role.
 The first time this release opens a database an earlier release wrote, as a primary, it records what
 each routine and trigger action reads and the owners of the schemas named, as `CREATE` does now (see
 [Routines and triggers an earlier release
-made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). One that reads a table,
-view, sequence or function that does not exist then, such as one in a schema dropped before the
-upgrade, or whose text cannot be read, is left frozen: it is named in the log at `WARN`, listed in
-`information_schema.nusadb_frozen_routines`, and its calls fail with `42P01` (`42601` for text that
-cannot be read) until it is replaced with `CREATE OR REPLACE`. A procedure that reads a temporary
-table its caller makes is frozen this way too. The records are kept in the column the release before
-this one does not read, so the data format does not change.
+made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). What their names find then
+is bound and kept, whoever owns it. A name that finds nothing then, such as one of a table dropped
+before the upgrade, is bound at the first call that finds an object the routine's owner or a
+superuser owns, or one in a schema other than `public` that the routine's owner owns; a call that
+finds any other object fails with `42501`. One whose text cannot be read is left frozen: it is
+named in the log at `WARN`, listed in `information_schema.nusadb_frozen_routines`, and its calls
+fail with `42601` until it is replaced with `CREATE OR REPLACE`. Routines and triggers whose
+unqualified names find objects of other roles at that moment keep reading them; the log counts
+them in one `WARN` line and `information_schema.nusadb_routine_foreign_reads` lists them. An object
+another role made under such a name before the upgrade is read too, so review that list after the
+upgrade. Upgrading leaves this exposure in place for routines made before it; a routine made or
+replaced after it is never bound to another role's object that way. The records are kept in the
+column the release before this one does not read, so the data format does not change.
 
 A policy an earlier release left reading a table or schema that no longer exists is found at the
 same open, named in the log at `WARN`, and from then on grants no row and lets no row through. That
@@ -2003,7 +2009,7 @@ is refused until it is renamed.
 
 **Going back to the release before this one.** That release ignores the records this one keeps,
 so on it every routine and trigger resolves its names through the caller's path again, frozen ones
-included, and a table dropped and made again under the name there is read by them once this
+included, and the bindings calls recorded here are not used, and a table dropped and made again under the name there is read by them once this
 release opens the directory again, since their records only name the schema. Before going back,
 replace or drop the routines and triggers listed in `information_schema.nusadb_frozen_routines`,
 and while on that release do not drop a table, view or schema a routine or trigger reads; if one

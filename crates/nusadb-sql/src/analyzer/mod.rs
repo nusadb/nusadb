@@ -64,7 +64,7 @@ pub(crate) use sql_function_body::{
 };
 use typecheck::*;
 pub use view_path::{
-    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, Temporary, distrusted_schema,
+    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, RoutineOf, Temporary, distrusted_schema,
 };
 use window::*;
 
@@ -595,6 +595,20 @@ pub trait Catalog {
     /// Whether the session owns an object: the check `DROP` / `ALTER` needs, which no `GRANT` can
     /// satisfy.
     fn owns_object(&self, kind: crate::ast::ObjectKind, object: &str) -> Result<bool, Error>;
+
+    /// The role that owns the object `name` of `schema` of `kind` (for a schema, `name` is the
+    /// schema and `schema` is passed over); an object with no recorded owner is the bootstrap
+    /// superuser's. A routine body is checked by it before it reads an object its record does not
+    /// hold.
+    fn object_owner(
+        &self,
+        kind: crate::ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error>;
+
+    /// Whether `role` is a superuser.
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error>;
 }
 
 /// A [`Catalog`] that resolves nothing and allows nothing, for an expression that reads only the
@@ -681,6 +695,17 @@ impl Catalog for EmptyCatalog {
         Ok(false)
     }
     fn owns_object(&self, _kind: ast::ObjectKind, _object: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn object_owner(
+        &self,
+        _kind: ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, Error> {
         Ok(false)
     }
 }
@@ -1355,8 +1380,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                     RoutineNames {
                         bindings,
                         path,
-                        frozen: reads.missing_now(),
-                        qualified: reads.schemas,
+                        qualified: reads.schemas.clone(),
+                        reads,
                         ..Default::default()
                     }
                 },
@@ -1463,8 +1488,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 names: RoutineNames {
                     bindings,
                     path,
-                    frozen: reads.missing_now(),
-                    qualified: reads.schemas,
+                    qualified: reads.schemas.clone(),
+                    reads,
                     ..Default::default()
                 },
             }))
@@ -3654,19 +3679,42 @@ pub(crate) fn settled_action_bindings(
     body_names::settled(bindings, reads, &[])
 }
 
-/// Whether `stmt` reads or writes rows (a query, `INSERT`, `UPDATE`, `DELETE`, `MERGE`): a name such
-/// a statement of a routine body finds nowhere is one the body reads, unlike one a statement that
-/// makes or drops an object names.
-pub(crate) const fn reads_rows(stmt: &ast::Statement) -> bool {
-    matches!(
-        stmt,
-        ast::Statement::Select(_)
-            | ast::Statement::SetOperation(_)
-            | ast::Statement::Insert(_)
-            | ast::Statement::Update(_)
-            | ast::Statement::Delete(_)
-            | ast::Statement::Merge(_)
-    )
+/// Whether `stmt` reads or writes rows, or makes something over rows it reads (a query, `INSERT`,
+/// `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY` of a query, a view, a table made from a query,
+/// like another or referencing another, a cursor, and an `EXPLAIN` or `PREPARE` of such a
+/// statement): a name such a statement of a routine body finds nowhere is one the body reads,
+/// unlike one a statement that makes or drops an object names.
+pub(crate) fn reads_rows(stmt: &ast::Statement) -> bool {
+    match stmt {
+        ast::Statement::Explain(inner, _)
+        | ast::Statement::Prepare {
+            statement: inner, ..
+        } => reads_rows(inner),
+        ast::Statement::Batch(statements) => statements.iter().any(reads_rows),
+        ast::Statement::Copy(copy) => copy.query.is_some(),
+        ast::Statement::CreateTable(create) => {
+            create.like_source.is_some()
+                || create
+                    .constraints
+                    .iter()
+                    .any(|c| matches!(c, ast::TableConstraint::ForeignKey { .. }))
+        },
+        _ => matches!(
+            stmt,
+            ast::Statement::Select(_)
+                | ast::Statement::SetOperation(_)
+                | ast::Statement::Insert(_)
+                | ast::Statement::Update(_)
+                | ast::Statement::Delete(_)
+                | ast::Statement::Merge(_)
+                | ast::Statement::CreateTableAs(_)
+                | ast::Statement::CreateView(_)
+                | ast::Statement::Truncate(_)
+                | ast::Statement::RefreshMaterializedView { .. }
+                | ast::Statement::LockTable { .. }
+                | ast::Statement::DeclareCursor(_)
+        ),
+    }
 }
 
 /// What kind of object a routine body names, for [`BodyReads`].
@@ -3678,6 +3726,10 @@ pub enum ReadKind {
     Sequence,
     /// A function it calls.
     Function,
+    /// A user-defined type it names.
+    Type,
+    /// A procedure it calls.
+    Procedure,
 }
 
 impl ReadKind {
@@ -3688,8 +3740,100 @@ impl ReadKind {
             Self::Relation => "table",
             Self::Sequence => "sequence",
             Self::Function => "function",
+            Self::Type => "type",
+            Self::Procedure => "procedure",
         }
     }
+
+    /// The letter a routine record writes the kind as.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            Self::Relation => 'r',
+            Self::Sequence => 's',
+            Self::Function => 'f',
+            Self::Type => 't',
+            Self::Procedure => 'p',
+        }
+    }
+
+    /// The kind [`Self::letter`] wrote as `letter`.
+    #[must_use]
+    pub const fn from_letter(letter: char) -> Option<Self> {
+        Some(match letter {
+            'r' => Self::Relation,
+            's' => Self::Sequence,
+            'f' => Self::Function,
+            't' => Self::Type,
+            'p' => Self::Procedure,
+            _ => return None,
+        })
+    }
+
+    /// The kind of object its owner is recorded under.
+    #[must_use]
+    pub const fn object_kind(self) -> ast::ObjectKind {
+        match self {
+            Self::Relation => ast::ObjectKind::Table,
+            Self::Sequence => ast::ObjectKind::Sequence,
+            Self::Function => ast::ObjectKind::Function,
+            Self::Type => ast::ObjectKind::Type,
+            Self::Procedure => ast::ObjectKind::Procedure,
+        }
+    }
+
+    /// The object `name` of `schema` of this kind as a message names it (`table app.flags`,
+    /// `function app.helper()`).
+    #[must_use]
+    pub fn shown(self, schema: &str, name: &str) -> String {
+        match self {
+            Self::Function | Self::Procedure => format!("{} {schema}.{name}()", self.word()),
+            _ => format!("{} {schema}.{name}", self.word()),
+        }
+    }
+}
+
+/// An object a call of a routine reached that its record did not hold, admitted because the
+/// routine's owner can vouch for it, and to be recorded with it, so later calls read it without
+/// the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateBinding {
+    /// The routine or trigger.
+    pub of: RoutineOf,
+    /// The kind of object.
+    pub kind: ReadKind,
+    /// Its schema.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+    /// Whether the body named it without its schema, through its path.
+    pub unqualified: bool,
+}
+
+thread_local! {
+    /// The late bindings admitted on this thread and not recorded yet ([`take_late_bindings`]).
+    static LATE_BINDINGS: std::cell::RefCell<Vec<LateBinding>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The most late bindings kept waiting to be recorded on one thread; more are checked again at
+/// the next call instead.
+const LATE_BINDINGS_HELD: usize = 256;
+
+/// Keep `binding` to be recorded with its routine ([`take_late_bindings`]).
+pub(super) fn note_late_binding(binding: LateBinding) {
+    LATE_BINDINGS.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if held.len() < LATE_BINDINGS_HELD && !held.contains(&binding) {
+            held.push(binding);
+        }
+    });
+}
+
+/// The late bindings admitted on this thread since the last call, to be recorded with their
+/// routines.
+pub fn take_late_bindings() -> Vec<LateBinding> {
+    LATE_BINDINGS.with(std::cell::RefCell::take)
 }
 
 /// What the analysis of a routine body or a trigger's action found it naming, beside the
@@ -3704,23 +3848,42 @@ pub struct BodyReads {
     /// Each unqualified name of such a statement that no schema of the path held, as
     /// `(kind, name)`, each once.
     pub unresolved: Vec<(ReadKind, String)>,
+    /// Each object any statement reached, by a qualified name or through the path, that exists,
+    /// as `(kind, schema, name)`, each once.
+    pub found: Vec<(ReadKind, String, String)>,
 }
 
 impl BodyReads {
-    /// What a routine or trigger made now with these reads is refused for: each table or view it
-    /// reads by an unqualified name that no schema of its path holds now. Such a name would be
-    /// looked up in the path when it runs, where a table made later under it may be anyone's, so it
-    /// is refused until it is replaced ([`Frozen::Missing`]). A function it calls, or a sequence
-    /// it names, that does not exist yet is looked up when it runs.
+    /// Each object these reads name that is not bound yet, as a message names it (`table totals`,
+    /// `table app.flags`, `function helper()`): an unqualified name no schema of the path held, or
+    /// a qualified one of an object that did not exist. A temporary schema's object is left out.
     #[must_use]
-    pub fn missing_now(&self) -> Option<Frozen> {
-        let missing: Vec<String> = self
+    pub fn unbound(&self) -> Vec<String> {
+        let shown = |kind: ReadKind, name: String| match kind {
+            ReadKind::Function | ReadKind::Procedure => format!("{} {name}()", kind.word()),
+            _ => format!("{} {name}", kind.word()),
+        };
+        let mut out: Vec<String> = self
             .unresolved
             .iter()
-            .filter(|(kind, _)| *kind == ReadKind::Relation)
-            .map(|(kind, name)| format!("{} {name}", kind.word()))
+            .map(|(kind, name)| shown(*kind, name.clone()))
             .collect();
-        (!missing.is_empty()).then_some(Frozen::Missing(missing))
+        for (kind, schema, name) in &self.qualified {
+            if schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+                || self.unresolved.iter().any(|(k, n)| k == kind && n == name)
+                || self
+                    .found
+                    .iter()
+                    .any(|(k, s, n)| k == kind && s == schema && n == name)
+            {
+                continue;
+            }
+            let entry = shown(*kind, format!("{schema}.{name}"));
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        out
     }
 }
 
@@ -3796,6 +3959,24 @@ pub(super) fn note_body_object(kind: ReadKind, schema: &str, name: &str) {
             reads
                 .qualified
                 .push((kind, schema.to_owned(), name.to_owned()));
+        }
+    });
+}
+
+/// Note for the routine body whose names are recorded that it reached the object `name` of `kind`
+/// of `schema`, which exists.
+pub(super) fn note_body_found(kind: ReadKind, schema: &str, name: &str) {
+    if !recording_body_now() {
+        return;
+    }
+    BODY_READS.with(|cell| {
+        if let Some(reads) = cell.borrow_mut().as_mut()
+            && !reads
+                .found
+                .iter()
+                .any(|(k, s, n)| *k == kind && s == schema && n == name)
+        {
+            reads.found.push((kind, schema.to_owned(), name.to_owned()));
         }
     });
 }
@@ -4150,6 +4331,13 @@ pub(super) fn note_call(name: &str, func: &FunctionDef, by_name: bool) {
 /// Whether the bindings of a definition being made are being recorded on this thread now.
 pub(super) fn recording_bindings_now() -> bool {
     BINDINGS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))
+}
+
+/// Whether the names of a routine body or a trigger's action are being recorded now, as it is made
+/// or as this release first opens a database an earlier release made it in, rather than those of a
+/// definition a running body makes.
+pub(super) fn recording_body_now() -> bool {
+    recording_bindings_now() && BODY_READS.with(|cell| cell.borrow().is_some())
 }
 
 /// Record a binding of the definition being made, if one is being recorded and not paused.

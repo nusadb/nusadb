@@ -502,18 +502,20 @@ pub(super) struct RunningBody {
 
 impl RunningBody {
     /// Which tables of the session's temporary schema its statements read by a name its record and
-    /// its path do not hold: any for a procedure, those it made for a function, none for a
-    /// trigger's action (which makes none).
+    /// its path do not hold: any for a procedure; for a function, those its call made, or any when
+    /// its caller runs as its owner or as a superuser; none for a trigger's action, which runs for
+    /// whoever writes the table.
     pub(super) fn temporary(&self) -> crate::analyzer::Temporary {
         if self.temporary_last {
             return crate::analyzer::Temporary::Any;
         }
-        let made = self.made.borrow();
-        if made.is_empty() {
-            crate::analyzer::Temporary::None
-        } else {
-            crate::analyzer::Temporary::Made(made.clone())
+        if matches!(
+            self.names.of,
+            Some(crate::analyzer::RoutineOf::Trigger { .. })
+        ) {
+            return crate::analyzer::Temporary::None;
         }
+        crate::analyzer::Temporary::Made(self.made.borrow().clone())
     }
 
     /// Note that `stmt`, one of its statements about to run, makes the temporary table it names.
@@ -754,6 +756,10 @@ pub(super) fn run_create_function(
                 &plan.names,
                 &super::session_ctx::current_user(),
                 &plan.body,
+                Some(&format!(
+                    "function {}()",
+                    crate::analyzer::qualified_display(&plan.schema, &plan.name)
+                )),
             )?
             .encode(),
         ),
@@ -785,6 +791,7 @@ pub(super) fn kept_names(
     names: &crate::analyzer::RoutineNames,
     role: &str,
     text: &str,
+    made: Option<&str>,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let foreign =
         names.path.iter().any(|schema| schema == role) && !own_schema_trusted(engine, txn, role)?;
@@ -804,19 +811,66 @@ pub(super) fn kept_names(
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
     }
+    let reached = reached_unbound(&names.reads.found, &bindings, |schema| {
+        foreign && schema == role
+    });
     let mut kept = crate::analyzer::RoutineNames {
         bindings,
         path,
         qualified: names.qualified.clone(),
+        reached,
         ..Default::default()
     };
     let (owners, frozen) = noted_owners(engine, txn, &kept, text, &[])?;
     kept.owners = owners;
     kept.frozen = frozen.or_else(|| names.frozen.clone());
     kept.qualified = Vec::new();
+    if let Some(label) = made {
+        let unbound = names.reads.unbound();
+        if !unbound.is_empty() && kept.frozen.is_none() {
+            let whose = if label.starts_with("trigger ") {
+                "the owner of its table"
+            } else {
+                "its owner"
+            };
+            crate::notice::notice(format!(
+                "{label} reads {}, not found yet: the first call that finds one binds it, if \
+                 {whose} or a superuser owns it, or it is in a schema {whose} owns",
+                unbound.join(", ")
+            ));
+        }
+    }
     // What it reads is held until the transaction ends, so a drop of it beside this one fails.
     super::drop_deps::hold_what_text_names(engine, txn, text, &kept)?;
     Ok(kept)
+}
+
+/// Each object of `found`, what the analysis of a body found it reaching, that `bindings` do not
+/// hold, outside a temporary schema and the schemas `left_out` says: the objects a record keeps as
+/// reached ([`crate::analyzer::RoutineNames::reached`]).
+pub(super) fn reached_unbound(
+    found: &[(crate::analyzer::ReadKind, String, String)],
+    bindings: &crate::analyzer::NameBindings,
+    left_out: impl Fn(&str) -> bool,
+) -> Vec<(crate::analyzer::ReadKind, String, String)> {
+    use crate::analyzer::ReadKind;
+    found
+        .iter()
+        .filter(|(kind, schema, name)| {
+            let bound = match kind {
+                ReadKind::Relation => bindings.relation_schema(name),
+                ReadKind::Sequence => bindings.sequence_schema(name),
+                ReadKind::Function => bindings.function_schema(name),
+                ReadKind::Type => bindings.type_schema(name),
+                ReadKind::Procedure => None,
+            };
+            !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+                && crate::analyzer::distrusted_schema(schema).is_none()
+                && !left_out(schema)
+                && bound != Some(schema.as_str())
+        })
+        .cloned()
+        .collect()
 }
 
 /// Each schema a record names with the owner it notes for it.
@@ -891,9 +945,18 @@ pub(super) fn noted_owners(
 pub(super) fn trusted_names(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    names: crate::analyzer::RoutineNames,
-    owner: (ast::ObjectKind, String),
+    mut names: crate::analyzer::RoutineNames,
+    of: crate::analyzer::RoutineOf,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
+    let (owner_kind, owner_schema, owner_name) = of.owner_object();
+    let owner = (
+        owner_kind,
+        match owner_kind {
+            ast::ObjectKind::Table => format!("{owner_schema}.{owner_name}"),
+            _ => routine_key(owner_schema, owner_name),
+        },
+    );
+    names.of = Some(of);
     let mut schemas = Vec::new();
     for schema in names.schemas() {
         if schema != nusadb_core::PUBLIC_SCHEMA
@@ -1060,12 +1123,13 @@ pub(super) fn rebind_function(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
-            frozen: reads.missing_now(),
-            qualified: reads.schemas,
+            qualified: reads.schemas.clone(),
+            reads,
             ..Default::default()
         },
         &owner,
         &f.body,
+        None,
     )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
@@ -1100,7 +1164,9 @@ pub(super) fn record_legacy_functions(
     drop(scan);
     let catalog = super::ExecCatalog::new(engine, txn);
     let mut frozen = Vec::new();
-    for (tid, bytes, f) in pending {
+    let total = pending.len();
+    for (done, (tid, bytes, f)) in pending.into_iter().enumerate() {
+        super::legacy_records::note_progress("functions", done, total);
         let mut values = declared_columns(&bytes)?;
         let parses = if f.language == ast::FunctionLanguage::Sql && !f.returns_trigger {
             matches!(crate::parse(&f.body), Ok(ast::Statement::Select(_)))
@@ -1140,6 +1206,48 @@ pub(super) fn record_legacy_functions(
         })?;
     }
     Ok(frozen)
+}
+
+/// Apply `update` to the complete record of the function `name` of `schema` and write it back when
+/// `update` says it changed it; whether it was written.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rerecord_function(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
+) -> Result<bool, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(false);
+    };
+    let mut found = None;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let f = decode_function_row(&bytes)?;
+        if f.complete && f.schema == schema && f.name == name {
+            found = Some((tid, bytes, f));
+            break;
+        }
+    }
+    drop(scan);
+    let Some((tid, bytes, f)) = found else {
+        return Ok(false);
+    };
+    let Some(mut names) = f.record else {
+        return Ok(false);
+    };
+    if !update(&mut names) {
+        return Ok(false);
+    }
+    let mut values = declared_columns(&bytes)?;
+    values.push(ast::Value::Text(names.encode()));
+    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+        row::encode(v, &FUNCTION_CATALOG_SCHEMA)
+    })?;
+    Ok(true)
 }
 
 /// The nine declared columns of the catalog row `bytes`, of whatever shape it was written in: a
@@ -1408,11 +1516,11 @@ impl DecodedFunction {
     fn into_def(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<FunctionDef, Error> {
         let names = match self.record {
             Some(names) => {
-                let owner = (
-                    ast::ObjectKind::Function,
-                    routine_key(&self.schema, &self.name),
-                );
-                trusted_names(engine, txn, names, owner)?
+                let of = crate::analyzer::RoutineOf::Function {
+                    schema: self.schema.clone(),
+                    name: self.name.clone(),
+                };
+                trusted_names(engine, txn, names, of)?
             },
             None => unchecked_names(),
         };

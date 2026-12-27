@@ -1904,6 +1904,95 @@ pub fn object_owner(
         .unwrap_or_else(|| crate::BOOTSTRAP_SUPERUSER.to_owned()))
 }
 
+/// [`object_owner`] of the object `name` of `schema` of `kind`.
+///
+/// Its key is built as its kind keeps it: `schema.name` for a table, view or materialized view,
+/// the name alone for a schema, and the name, qualified outside the default schema, for anything
+/// else.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn owner_of(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ObjectKind,
+    schema: &str,
+    name: &str,
+) -> Result<String, Error> {
+    let key = match kind {
+        ObjectKind::Table => format!("{schema}.{name}"),
+        ObjectKind::Schema | ObjectKind::Database => name.to_owned(),
+        _ => crate::analyzer::qualified_display(schema, name),
+    };
+    object_owner(engine, txn, kind, &key)
+}
+
+/// Whether `role` is a superuser, directly or through a membership; `false` when its row cannot be
+/// read.
+#[must_use]
+pub fn role_is_superuser(engine: &dyn StorageEngine, txn: TxnId, role: &str) -> bool {
+    principal(engine, txn, role).is_ok_and(|p| p.superuser)
+}
+
+/// The owners of every object as `txn` reads them, by kind and key, while
+/// [`with_owner_snapshot`] runs; the bootstrap superuser for an object with two owner rows.
+type OwnerSnapshot = (TxnId, HashMap<(&'static str, String), String>);
+
+thread_local! {
+    static OWNER_SNAPSHOT: std::cell::RefCell<Option<OwnerSnapshot>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the owner catalog read once, under `txn`.
+///
+/// Every [`recorded_owner`] `f` asks on this thread under `txn` reads that copy instead of the
+/// catalog. Only for work that writes no owner row while it runs, such as completing the records
+/// of routines as a database opens.
+///
+/// # Errors
+/// Storage errors reading the catalog, and whatever `f` returns.
+pub fn with_owner_snapshot<T>(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    f: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            OWNER_SNAPSHOT.with(|cell| cell.borrow_mut().take());
+        }
+    }
+    let mut owners: HashMap<(&'static str, String), String> = HashMap::new();
+    if let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? {
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            let row = row::decode(&bytes, &OWNER_SCHEMA)?;
+            let [
+                ast::Value::Text(k),
+                ast::Value::Text(object),
+                ast::Value::Text(owner),
+            ] = row.as_slice()
+            else {
+                continue;
+            };
+            let Some(kind) = ObjectKind::from_catalog(k) else {
+                continue;
+            };
+            owners
+                .entry((kind.as_str(), object.clone()))
+                .and_modify(|seen| {
+                    if seen != owner {
+                        crate::BOOTSTRAP_SUPERUSER.clone_into(seen);
+                    }
+                })
+                .or_insert_with(|| owner.clone());
+        }
+    }
+    OWNER_SNAPSHOT.with(|cell| *cell.borrow_mut() = Some((txn, owners)));
+    let _clear = Clear;
+    f()
+}
+
 /// The owner the catalog records for an object, or `None` for an object with no row.
 ///
 /// An object has one owner row. Should the catalog hold rows naming two owners for it (an earlier
@@ -1921,6 +2010,13 @@ pub fn recorded_owner(
 ) -> Result<Option<String>, Error> {
     if is_ambiguous(engine, kind, object) {
         return Ok(Some(crate::BOOTSTRAP_SUPERUSER.to_owned()));
+    }
+    if let Some(found) = OWNER_SNAPSHOT.with(|cell| {
+        cell.borrow().as_ref().and_then(|(of, owners)| {
+            (*of == txn).then(|| owners.get(&(kind.as_str(), object.to_owned())).cloned())
+        })
+    }) {
+        return Ok(found);
     }
     let Some(cat) = engine.lookup_table_as_of(txn, OWNER_CATALOG)? else {
         return Ok(None);

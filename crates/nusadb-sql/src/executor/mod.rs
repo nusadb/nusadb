@@ -180,6 +180,7 @@ mod index_key;
 mod inheritance;
 mod instrument;
 mod ivm;
+mod late_bindings;
 mod legacy_records;
 mod routine_deps;
 pub use ivm::{SettledViews, settle_incremental_views};
@@ -3507,6 +3508,7 @@ fn run_statement_atomically<T>(
     match outcome {
         Ok(value) => {
             deferred::release_savepoint(engine, txn, STATEMENT_SAVEPOINT)?;
+            late_bindings::record(engine, txn);
             Ok(value)
         },
         Err(error) => {
@@ -8218,6 +8220,17 @@ impl crate::Catalog for ExecCatalog<'_> {
         self.session_for(kind)?
             .owns_object(self.engine, self.txn, kind, object)
     }
+    fn object_owner(
+        &self,
+        kind: crate::ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error> {
+        crate::rbac::owner_of(self.engine, self.txn, kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        Ok(crate::rbac::role_is_superuser(self.engine, self.txn, role))
+    }
 }
 
 /// A [`Catalog`](crate::Catalog) over a [`StorageEngine`] that re-analyzes a bound `EXECUTE`
@@ -8620,6 +8633,17 @@ impl crate::Catalog for SessionCatalog<'_> {
     fn owns_object(&self, kind: crate::ast::ObjectKind, object: &str) -> Result<bool, Error> {
         self.session_for(kind)?
             .owns_object(self.engine, self.txn, kind, object)
+    }
+    fn object_owner(
+        &self,
+        kind: crate::ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error> {
+        crate::rbac::owner_of(self.engine, self.txn, kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        Ok(crate::rbac::role_is_superuser(self.engine, self.txn, role))
     }
 
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, Error> {

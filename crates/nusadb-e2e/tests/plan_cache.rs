@@ -453,6 +453,17 @@ impl Catalog for ToggleCatalog<'_> {
     ) -> Result<bool, nusadb_sql::Error> {
         Ok(false)
     }
+    fn object_owner(
+        &self,
+        _kind: nusadb_sql::ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, nusadb_sql::Error> {
+        Ok("nusadb-root".to_owned())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, nusadb_sql::Error> {
+        Ok(true)
+    }
     fn catalog_for_stored_sql(&self) -> &dyn nusadb_sql::Catalog {
         self
     }

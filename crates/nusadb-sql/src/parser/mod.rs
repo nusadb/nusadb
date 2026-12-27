@@ -7539,39 +7539,90 @@ fn reject_widened_lexicon(sql: &str) -> Result<(), Error> {
 
 /// Refuse a quoted identifier among `tokens` that holds a control character (a NUL, a line break,
 /// a tab or any other) where it may name something new: anywhere in a statement from its `CREATE`
-/// on, and in an `ALTER` statement after its `ADD`, or after the `TO` of its `RENAME`. No object,
-/// role or schema is named so from now on, as a name starting with a NUL is how the stored records
-/// of routines mark a schema that is never read. A name an earlier release let hold one can still
-/// be read, written, renamed and dropped; a definition that names it is refused until it is
-/// renamed.
+/// on, in an `ALTER` statement after its `ADD`, or after the `TO` of its `RENAME`, and as the table
+/// a `SELECT ... INTO` makes. No object, role or schema is named so from now on, as a name starting
+/// with a NUL is how the stored records of routines mark a schema that is never read. A name an
+/// earlier release let hold one can still be read, written, renamed and dropped; a definition that
+/// names it is refused until it is renamed.
 fn reject_control_names<'t>(tokens: impl IntoIterator<Item = &'t Token>) -> Result<(), Error> {
+    /// Where a `SELECT ... INTO` statement is in naming the table it makes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Into {
+        /// Not at its target.
+        No,
+        /// Past `INTO`, before the next part of the target's name.
+        Part,
+        /// Past a part of the target's name.
+        Named,
+    }
+    let refuse = |value: &str| -> Result<(), Error> {
+        if value.chars().any(char::is_control) {
+            return Err(Error::Coded {
+                message: format!(
+                    "invalid name {value:?}: an identifier may not hold a control character"
+                ),
+                sqlstate: "42602",
+            });
+        }
+        Ok(())
+    };
     let (mut creating, mut altering, mut renaming, mut naming) = (false, false, false, false);
+    let (mut start, mut selecting, mut into) = (true, false, Into::No);
+    let mut previous: Option<Keyword> = None;
     for token in tokens {
         let Token::Word(word) = token else {
-            if matches!(token, Token::SemiColon) {
-                (creating, altering, renaming, naming) = (false, false, false, false);
+            match token {
+                Token::SemiColon => {
+                    (creating, altering, renaming, naming) = (false, false, false, false);
+                    (start, selecting, into) = (true, false, Into::No);
+                    previous = None;
+                },
+                Token::Period if into == Into::Named => into = Into::Part,
+                Token::Whitespace(_) => {},
+                _ if into == Into::Named => into = Into::No,
+                _ => {},
             }
             continue;
         };
-        if word.quote_style.is_none() {
-            match word.keyword {
+        let keyword = word.quote_style.is_none().then_some(word.keyword);
+        if start {
+            selecting = matches!(keyword, Some(Keyword::SELECT | Keyword::WITH));
+            start = false;
+        }
+        match into {
+            Into::Part
+                if !matches!(
+                    keyword,
+                    Some(Keyword::TEMP | Keyword::TEMPORARY | Keyword::TABLE | Keyword::UNLOGGED)
+                ) =>
+            {
+                refuse(&word.value)?;
+                into = Into::Named;
+                continue;
+            },
+            Into::Named => into = Into::No,
+            _ => {},
+        }
+        if let Some(keyword) = keyword {
+            match keyword {
                 Keyword::CREATE => creating = true,
                 Keyword::ALTER => altering = true,
                 Keyword::RENAME if altering => renaming = true,
                 Keyword::TO if renaming => naming = true,
                 Keyword::ADD if altering => naming = true,
+                Keyword::INTO
+                    if selecting && !matches!(previous, Some(Keyword::INSERT | Keyword::MERGE)) =>
+                {
+                    into = Into::Part;
+                },
                 _ => {},
             }
+            previous = Some(keyword);
             continue;
         }
-        if (creating || naming) && word.value.chars().any(char::is_control) {
-            return Err(Error::Coded {
-                message: format!(
-                    "invalid name {:?}: an identifier may not hold a control character",
-                    word.value
-                ),
-                sqlstate: "42602",
-            });
+        previous = None;
+        if creating || naming {
+            refuse(&word.value)?;
         }
     }
     Ok(())
@@ -8754,6 +8805,10 @@ mod stored_text_tests {
             "ALTER TABLE t ADD COLUMN \"a\nb\" INT",
             "ALTER SCHEMA app RENAME TO \"\u{0}app\"",
             "SELECT 1; CREATE TABLE \"a\u{7}b\" (i INT)",
+            "SELECT 1 AS v INTO \"\u{0}nul\"",
+            "SELECT 1 AS v INTO TEMP TABLE \"a\nb\"",
+            "SELECT 1 AS v INTO app.\"a\tb\"",
+            "WITH c AS (SELECT 1 AS v) SELECT v INTO \"a\u{1}b\" FROM c",
         ] {
             let err = crate::parser::parse_statements(sql).expect_err(sql);
             assert_eq!(err.code(), "42602", "{sql}: {err}");
@@ -8773,6 +8828,8 @@ mod stored_text_tests {
             "ALTER TABLE t RENAME COLUMN \"c\nd\" TO cd",
             "ALTER TABLE \"tab\tx\" ADD COLUMN z INT",
             "CREATE TABLE t (i INT); SELECT * FROM \"tab\tx\"",
+            "SELECT \"c\nd\" INTO copied FROM \"tab\tx\"",
+            "WITH c AS (SELECT 1 AS v) INSERT INTO \"tab\tx\" SELECT v FROM c",
         ] {
             // A statement list is parsed as a routine body is, which takes fewer statements.
             let parsed = if sql.contains(';') {

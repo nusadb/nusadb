@@ -1020,6 +1020,11 @@ fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(
         text.clone()
     };
     if let Some(schema) = catalog.bound_sequence(&name) {
+        if super::view_path::refused_schema(&schema) {
+            // The lookup in it gives the refusal of the object the body found.
+            catalog.sequence_in(&schema, &name)?;
+            return Ok(());
+        }
         super::note_binding(|names| names.bind_sequence(&name, &schema));
         *text = if quoted {
             format!(
@@ -1287,13 +1292,18 @@ fn analyze_sql_function(
         // it is called from, and inside its subqueries it reads no scope of the caller's.
         // Nor does it read a common table expression of the caller's in place of a table.
         let params = super::BodyParams::here(name, &func.param_names, nested, site.params.clone());
-        super::view_path::in_routine_body_of(catalog, &func.names, super::Temporary::None, |body| {
-            super::with_body_names(super::body_scopes_hidden(), Some(params), || {
-                super::with_cte_frame(&super::no_cte_frame(), || {
-                    analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
+        super::view_path::in_routine_body_of(
+            catalog,
+            &func.names,
+            super::Temporary::Made(Vec::new()),
+            |body| {
+                super::with_body_names(super::body_scopes_hidden(), Some(params), || {
+                    super::with_cte_frame(&super::no_cte_frame(), || {
+                        analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
+                    })
                 })
-            })
-        })
+            },
+        )
         .map_err(|error| {
             let label = format!(
                 "function {}()",
@@ -1618,13 +1628,18 @@ fn prepared_sql_body(
     let mut aggregates = Vec::new();
     let typed = super::reading_stored_text(false, || {
         let params = super::BodyParams::here(name, &func.param_names, args.clone(), None);
-        super::view_path::in_routine_body_of(catalog, &func.names, super::Temporary::None, |body| {
-            super::with_body_names(hidden, Some(params), || {
-                super::with_cte_frame(&super::no_cte_frame(), || {
-                    analyze_expr_agg(&expr, &scope, body, None, Some(&mut aggregates))
+        super::view_path::in_routine_body_of(
+            catalog,
+            &func.names,
+            super::Temporary::Made(Vec::new()),
+            |body| {
+                super::with_body_names(hidden, Some(params), || {
+                    super::with_cte_frame(&super::no_cte_frame(), || {
+                        analyze_expr_agg(&expr, &scope, body, None, Some(&mut aggregates))
+                    })
                 })
-            })
-        })
+            },
+        )
     })
     .ok()?;
     // A sequence or advisory lock built-in outside a subquery is resolved only where an expression

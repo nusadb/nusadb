@@ -255,7 +255,8 @@ async fn every_call_site_reads_what_the_function_was_made_over() {
 }
 
 /// A procedure's body writes where it was made to, whoever calls it; it can still work with a
-/// temporary table it makes, which it looks in after its path.
+/// temporary table of its caller, which it looks in after its path, whether the table was made
+/// before the procedure, after it, or by another procedure.
 #[tokio::test]
 async fn a_procedure_body_resolves_through_its_path() {
     let mut db = Db::new().await;
@@ -281,9 +282,21 @@ async fn a_procedure_body_resolves_through_its_path() {
     assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "2");
     ok(alice, "CALL scratch()").await;
     assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "1");
-    // A procedure reading a temporary table another one makes was made over a table that did not
-    // exist: it is frozen, so a table of the name another role makes is never read either.
-    refused(alice, "CALL more(NULL)", "42P01").await;
+    ok(alice, "CALL more(NULL)").await;
+    assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "2");
+    // Made before its caller's temporary table, or made again while one exists.
+    let root = &mut db.root;
+    for sql in [
+        "CREATE PROCEDURE load_staging() LANGUAGE sql AS $$ INSERT INTO staging VALUES (9) $$",
+        "CREATE TEMP TABLE staging (x INT)",
+        "CALL load_staging()",
+        "CREATE OR REPLACE PROCEDURE load_staging() LANGUAGE sql AS \
+         $$ INSERT INTO staging VALUES (9) $$",
+        "CALL load_staging()",
+    ] {
+        ok(root, sql).await;
+    }
+    assert_eq!(one(root, "SELECT count(*) FROM staging").await, "2");
 }
 
 /// A NusaScript function reads a temporary table its own call makes, whichever statement of the
@@ -306,6 +319,47 @@ async fn a_function_reads_a_temporary_table_its_call_makes() {
     assert_eq!(one(&mut db.root, "SELECT count(*) FROM tt").await, "2");
     assert_eq!(one(&mut db.root, "SELECT mkdrop()").await, "1");
     assert_eq!(one(&mut db.root, "SELECT mkdrop()").await, "1");
+}
+
+/// What a call binds is kept with the routine: after a restart the routine still reads the same
+/// table, and the table's drop is still refused. A call in a read-only transaction binds nothing,
+/// and its next call checks the table again.
+#[tokio::test]
+async fn a_late_binding_is_kept_with_the_routine() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = durable_engine(dir.path());
+        let (mut root, task) = open_held(&engine, ROOT).await;
+        for sql in [
+            "CREATE FUNCTION kept() RETURNS BIGINT LANGUAGE sql AS \
+             $$ SELECT (SELECT count(*) FROM keptt) $$",
+            "CREATE FUNCTION ro() RETURNS BIGINT LANGUAGE sql AS \
+             $$ SELECT (SELECT count(*) FROM rot) $$",
+            "CREATE TABLE keptt (v INT)",
+            "CREATE TABLE rot (v INT)",
+            "INSERT INTO keptt VALUES (1)",
+        ] {
+            ok(&mut root, sql).await;
+        }
+        assert_eq!(one(&mut root, "SELECT kept()").await, "1");
+        ok(&mut root, "BEGIN READ ONLY").await;
+        assert_eq!(one(&mut root, "SELECT ro()").await, "0");
+        ok(&mut root, "COMMIT").await;
+        drop(root);
+        task.await.unwrap().unwrap();
+    }
+    let engine = durable_engine(dir.path());
+    let mut root = open(&engine, ROOT).await;
+    refused(&mut root, "DROP TABLE keptt", "2BP01").await;
+    ok(&mut root, "DROP TABLE rot").await;
+    let mut alice = {
+        ok(&mut root, "CREATE ROLE alice LOGIN").await;
+        ok(&mut root, "GRANT CREATE ON SCHEMA public TO alice").await;
+        open(&engine, "alice").await
+    };
+    ok(&mut alice, "CREATE TABLE public.rot (v INT)").await;
+    refused(&mut root, "SELECT ro()", "42501").await;
+    assert_eq!(one(&mut root, "SELECT kept()").await, "1");
 }
 
 /// A table the body was bound to holds up its drop, though another schema on the caller's or the
@@ -553,10 +607,11 @@ fn durable_engine(dir: &Path) -> Arc<dyn StorageEngine> {
 }
 
 /// A temporary table the body reads when the routine is made is not bound: a temporary schema's
-/// name is another session's once this one ends, or the server restarts. The routine was made over
-/// no other table of the name, so it is frozen: another session's temporary table of the name,
-/// while its maker is still connected, the caller's own after a restart, and a table of the name
-/// made later are never read, until it is replaced.
+/// name is another session's once this one ends, or the server restarts. A function reads its
+/// caller's temporary table only when the caller runs as its owner or as a superuser: another
+/// session's temporary table of the name is never read, and neither is that of a caller whose
+/// own table would decide what the function returns. A table of the name made later by a
+/// superuser is bound at the first call that finds it.
 #[tokio::test]
 async fn a_body_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -568,12 +623,18 @@ async fn a_body_never_binds_a_temporary_table() {
             "CREATE TEMP TABLE tt (v TEXT)",
             "INSERT INTO tt VALUES ('root-temp')",
             "CREATE FUNCTION readtt() RETURNS TEXT LANGUAGE sql AS $$ SELECT (SELECT v FROM tt) $$",
+            "CREATE FUNCTION readtt_ns() RETURNS TEXT LANGUAGE nusascript AS \
+             $$ BEGIN RETURN (SELECT v FROM tt); END $$",
         ] {
             ok(&mut root, sql).await;
         }
         let (mut alice, alice_task) = open_held(&engine, "alice").await;
+        ok(&mut alice, "CREATE TEMP TABLE tt (v TEXT)").await;
+        ok(&mut alice, "INSERT INTO tt VALUES ('alice-temp')").await;
         refused(&mut alice, "SELECT readtt()", "42P01").await;
-        refused(&mut root, "SELECT readtt()", "42P01").await;
+        refused(&mut alice, "SELECT readtt_ns()", "42P01").await;
+        assert_eq!(one(&mut root, "SELECT readtt()").await, "root-temp");
+        assert_eq!(one(&mut root, "SELECT readtt_ns()").await, "root-temp");
         drop((root, alice));
         root_task.await.unwrap().unwrap();
         alice_task.await.unwrap().unwrap();
@@ -587,15 +648,8 @@ async fn a_body_never_binds_a_temporary_table() {
     ok(&mut root, "CREATE TABLE public.tt (v TEXT)").await;
     ok(&mut root, "INSERT INTO public.tt VALUES ('public')").await;
     ok(&mut root, "GRANT SELECT ON public.tt TO alice").await;
-    // It was made over no table but a temporary one: it stays frozen until it is replaced.
-    refused(&mut alice, "SELECT readtt()", "42P01").await;
-    ok(
-        &mut root,
-        "CREATE OR REPLACE FUNCTION readtt() RETURNS TEXT LANGUAGE sql AS \
-         $$ SELECT (SELECT v FROM tt) $$",
-    )
-    .await;
     assert_eq!(one(&mut alice, "SELECT readtt()").await, "public");
+    assert_eq!(one(&mut root, "SELECT readtt_ns()").await, "public");
 }
 
 /// A routine an earlier release made reads `"$user"` as its owner's schema only when the owner, or

@@ -2969,28 +2969,39 @@ is not bound: that schema's name is another session's once this one ends. When t
 bound name means that schema's object and nothing else: if the object has been dropped since, the
 call fails, naming the routine (`table app.gate bound by function allowed() when it was created no
 longer exists`, `42P01` for a table or view, `42883` for a function, `42704` for a type), and
-another schema's object of the name never stands in for it. A function, type or sequence name that
-named nothing when the routine was made is looked up in the kept schemas, in order, when it runs.
-The `search_path` of the calling session plays no part, and neither do its temporary tables and
-sequences, except that a procedure's statements look in the session's temporary schema after the
-kept schemas, so that a procedure can work with a temporary table it makes, and a NusaScript
-function's statements look there for a temporary table the same call of the function made with
-`CREATE TEMP TABLE`; a temporary table never hides an object the kept schemas hold. A routine is never looked up in a temporary schema, and neither is a type, which no
-temporary schema holds.
+another schema's object of the name never stands in for it. A name that named nothing when the
+routine was made is looked up in the kept schemas, in order, when it runs, and bound as described
+below. The `search_path` of the calling session plays no part, and neither do its temporary tables
+and sequences, except that a procedure's statements look in the session's temporary schema after
+the kept schemas, so that a procedure can work with a temporary table its caller made before or
+after it, and a NusaScript function's statements look there for a temporary table the same call of
+the function made with `CREATE TEMP TABLE`, and for any temporary table of a caller that runs as
+the function's owner or as a superuser. A function never reads the temporary table of another
+caller: such a caller could otherwise decide what a function a policy or a view calls returns. A
+temporary table never hides an object the kept schemas hold. A routine is never looked up in a
+temporary schema, and neither is a type, which no temporary schema holds.
 
-A routine whose body reads an unqualified table or view that no kept schema holds when it is made
-(one created later, or a temporary table its caller makes) is made frozen: each call
-fails with `42P01`, naming it and what it reads (`function report() reads table totals, which did
-not exist when function report() was made or when this release first opened the database`), since
-whoever makes an object of that name later, in `public` say, where every role may create by
-default, would otherwise decide what the body reads for every caller. Create the objects first and
-then the routine, or replace the routine once they exist; a table the body creates itself before it
-reads it does not count. Frozen routines are listed in `information_schema.nusadb_frozen_routines`.
-A function that a row-level security policy, or a view running with its owner's rights, calls
-should still qualify every name it reads (`app.gate`), and the role making it should leave out of
-the path in force any schema it does not trust others not to create in. A `DROP` of a table refuses
-while a routine that is not frozen names a table of that name, unbound, where only a table stands,
-and the table's schema is on the routine's kept path. A body cannot pick a schema at run time:
+A routine may be made before the objects its body reads, as a dump that writes
+functions before tables. `CREATE` then raises a `NOTICE` naming each table, view, sequence, function
+or type the body reads that does not exist yet (`function report() reads table totals, not found
+yet: ...`). Such a name, unqualified or written with its schema, is bound at the first call that
+finds the object, but only when the object is one the routine's owner can vouch for: one its owner
+(the owner of the trigger's table, for a trigger action) or a superuser owns, or one in a schema
+other than `public` that its owner owns. A name in a schema another role made or was given since
+the routine was made is refused first, with `42P01`, as described below. Any other object is
+refused: the call fails with `42501`, naming the routine and the object (`function report() reads table public.totals, which mallory
+owns; ...`), since whoever makes an object of that name, in `public` say, where every role may
+create by default, would otherwise decide what the body reads for every caller. The binding a call
+makes is written into the routine's record when the statement that made the call ends, in a
+transaction of its own (not for a caller in a read-only transaction, whose later calls check the
+object again), so later calls read the same object and a `DROP` of it is refused as for a binding
+made with the routine. A table the body creates itself before it reads it, and a temporary table
+the body reads as described above, are never recorded. A function that a row-level security
+policy, or a view running with its owner's rights, calls should still qualify every name it reads
+(`app.gate`), and the role making it should leave out of the path in force any schema it does not
+trust others not to create in. A `DROP` refuses only for an object a routine's record binds or
+records as reached; a name the record binds to nothing leaves the drop free. A body cannot pick a
+schema at run time:
 there is no statement built from text in a body, so a routine meant to work on each tenant's schema
 is made once per schema, under that schema's path, or the work is done by a view per tenant, a
 plain statement or a `DO` block, which resolve through the session's path. Inside a body, `current_schema()` reports the first kept schema, where
@@ -3017,7 +3028,8 @@ outside a temporary schema, with `NEW` and `OLD` standing for rows of nulls. A w
 schema and temporary tables never decide what the action writes: a trigger that writes `audit` keeps
 writing the `audit` it was made over, and once that table is dropped the write that fires the
 trigger fails (`42P01`). A trigger whose action reads a table or view that does not exist when it is
-made is frozen the way a routine is, until `CREATE OR REPLACE TRIGGER` makes it again. An
+made binds it at the first firing that finds it, as a routine does, when the owner of the trigger's
+table or a superuser owns it, or it is in a schema other than `public` that this owner owns. An
 `INSTEAD OF` trigger's action is bound the same way, with `NEW` and `OLD` standing for rows of the
 view's columns. `CREATE OR REPLACE TRIGGER` keeps the path in force then
 and binds the statement again. A trigger an earlier release made keeps no record: its action
@@ -3049,26 +3061,33 @@ owners of the schemas they name, as `CREATE` does now. From then on it behaves l
 trigger made by this release, so one that reads a schema of another role keeps working while that
 role owns it.
 
-A routine or trigger whose text reads a table, view, sequence or function that does not exist at
-that moment, such as one in a schema dropped before the upgrade, is left frozen, since an object
-made later under that name may not be the one it was written for. Each call or firing of it fails
-with `42P01`, naming it and what it reads (`function allowed() reads table app.flags, which did not
-exist when function allowed() was made or when this release first opened the database`). One whose
-text cannot be read as SQL is frozen the same way, with `42601`. So is one whose unqualified name
-resolves then to an object that neither its owner (the owner of the trigger's table, for a trigger)
-nor a superuser owns, outside a schema other than `public` that its owner owns: such an object may
-have been made under the name by another role, so that every caller would read it. Its calls fail
-with `42501`, naming the object (`function getcfg() reads table public.cfg, which a role other than
-its owner made under a name it reads ...`). A name the body writes with its schema
-(`app2.items`) is not checked this way: the role that owns the schema decides what is in it. Frozen routines and triggers are logged at `WARN` as the database
-opens and listed in `information_schema.nusadb_frozen_routines` (`routine_schema`, `routine_name`,
-`routine_type` of `FUNCTION`, `PROCEDURE` or `TRIGGER`, `table_name` for a trigger, and `reason`);
-a superuser sees every row, any other role the routines it owns and the triggers of its tables.
-`CREATE OR REPLACE` (`CREATE OR REPLACE TRIGGER` for a trigger), or `ALTER FUNCTION ... OWNER TO` /
-`ALTER PROCEDURE ... OWNER TO`, records the routine again as it is then and lets it go. A procedure
-written to read a temporary table its caller makes is frozen too, since the table does not exist as
-the database opens: replace it to use it. The record is kept in a column the release before this one
-does not read, so the data format does not change, and a second open finds nothing more to do.
+What the names of a routine or trigger find at that moment is trusted and bound, as for one made
+now, whoever owns it: the upgrade keeps every routine reading what it read before. A name that
+finds nothing then, such as one of a table dropped before the upgrade, is bound later, at the first
+call that finds an object the routine's owner can vouch for, and refused with `42501` otherwise, as
+for a routine made now. A routine or trigger whose text cannot be read as SQL is left frozen: each
+call or firing fails with `42601`, naming it. Frozen routines and triggers are logged at `WARN` as
+the database opens and listed in `information_schema.nusadb_frozen_routines` (`routine_schema`,
+`routine_name`, `routine_type` of `FUNCTION`, `PROCEDURE` or `TRIGGER`, `table_name` for a trigger,
+and `reason`); a superuser sees every row, any other role the routines it owns and the triggers of
+its tables. `CREATE OR REPLACE` (`CREATE OR REPLACE TRIGGER` for a trigger), or
+`ALTER FUNCTION ... OWNER TO` / `ALTER PROCEDURE ... OWNER TO`, records the routine again as it is
+then and lets it go.
+
+An unqualified name that resolves at the upgrade to an object that neither the routine's owner (the
+owner of the trigger's table, for a trigger) nor a superuser owns, outside a schema other than
+`public` that its owner owns, is bound all the same, since a routine reading another role's table
+by design is common. Such an object may also have been made under the name by another role before
+the upgrade, so that every caller reads it; that cannot be told apart from a table made for the
+routine, and it is not refused. These routines and triggers are listed for review in
+`information_schema.nusadb_routine_foreign_reads` (`routine_catalog`, `routine_schema`,
+`routine_name`, `routine_type`, `table_name` for a trigger, and `reads`, naming the objects, such as
+`table public.cfg`), visible as `nusadb_frozen_routines` is, and the open logs one `WARN` line
+counting them. Review each one: if it should read another object, replace it under the path it is
+meant to use, which records it again and takes it off the list. A name the body writes with its
+schema (`app2.items`) is not listed: the role that owns the schema decides what is in it. The
+record is kept in a column the release before this one does not read, so the data format does not
+change, and a second open finds nothing more to do.
 
 A standby does not do this itself: it takes the records from the primary through the log, so upgrade
 the primary first. Until a routine or trigger an earlier release made has its record, on a standby

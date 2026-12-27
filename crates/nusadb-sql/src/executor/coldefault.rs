@@ -1579,6 +1579,17 @@ impl crate::Catalog for StoredExprCatalog<'_> {
     fn owns_object(&self, _kind: ast::ObjectKind, _object: &str) -> Result<bool, Error> {
         Ok(false)
     }
+    fn object_owner(
+        &self,
+        _kind: ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
     fn lookup_composite(
         &self,
         name: &str,

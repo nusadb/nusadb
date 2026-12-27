@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use nusadb_core::TableSchema;
 
-use super::{Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint};
+use super::{BodyReads, Catalog, FunctionDef, IndexInfo, PolicyDef, PruneConstraint, ReadKind};
 use crate::ast::{ObjectKind, Privilege, TriggerEvent};
 use crate::error::Error;
 
@@ -352,20 +352,89 @@ pub struct RoutineNames {
     /// answers the body, by a binding, through the path or by a qualified name. Never written;
     /// found as the routine is read (see [`RoutineNames::distrust`]).
     pub distrusted: Vec<String>,
+    /// The objects the body reached when the record was kept that its bindings do not hold (one it
+    /// names qualified, a procedure it calls), and those a call has bound since by a qualified
+    /// name, as `(kind, schema, name)`. Each is read as it is, whoever owns it. Any other object
+    /// a call reaches, through the path or by a qualified name, is bound only when the routine's
+    /// owner can vouch for it.
+    pub reached: Vec<(ReadKind, String, String)>,
+    /// The objects an unqualified name of the body resolved to when this release first opened the
+    /// database an earlier release made it in, that neither its owner nor a superuser owns, in a
+    /// schema its owner does not own (`table public.cfg`). They stay bound, as the body read them
+    /// before, and are listed for review in `information_schema.nusadb_routine_foreign_reads`.
+    pub foreign: Vec<String>,
+    /// The routine or trigger the record is of, whose owner (its table's owner, for a trigger) an
+    /// object a call reaches is checked against. Never written; set as the routine is read.
+    pub of: Option<RoutineOf>,
+    /// What the analysis of the body found it naming when it was made. Never written.
+    pub reads: BodyReads,
+}
+
+/// The routine or trigger a [`RoutineNames`] is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineOf {
+    /// The function `name` of `schema`.
+    Function {
+        /// Its schema.
+        schema: String,
+        /// Its name.
+        name: String,
+    },
+    /// The procedure `name` of `schema`.
+    Procedure {
+        /// Its schema.
+        schema: String,
+        /// Its name.
+        name: String,
+    },
+    /// The trigger `name` of the table `table` of `schema`.
+    Trigger {
+        /// The schema of its table.
+        schema: String,
+        /// Its table.
+        table: String,
+        /// Its name.
+        name: String,
+    },
+}
+
+impl RoutineOf {
+    /// It as a message names it (`function app.f()`, `trigger t on app.items`).
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Function { schema, name } => {
+                format!("function {}()", super::qualified_display(schema, name))
+            },
+            Self::Procedure { schema, name } => {
+                format!("procedure {}()", super::qualified_display(schema, name))
+            },
+            Self::Trigger {
+                schema,
+                table,
+                name,
+            } => format!(
+                "trigger {name} on {}",
+                super::qualified_display(schema, table)
+            ),
+        }
+    }
+
+    /// The object whose owner an object a call reaches is checked against: the routine, or the
+    /// trigger's table.
+    #[must_use]
+    pub fn owner_object(&self) -> (ObjectKind, &str, &str) {
+        match self {
+            Self::Function { schema, name } => (ObjectKind::Function, schema, name),
+            Self::Procedure { schema, name } => (ObjectKind::Procedure, schema, name),
+            Self::Trigger { schema, table, .. } => (ObjectKind::Table, schema, table),
+        }
+    }
 }
 
 /// Why every call of a routine, or every firing of a trigger's action, is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frozen {
-    /// It reads these objects (`table app.flags`, `sequence ids`), which did not exist when this
-    /// release first opened the database it was made in by an earlier release: an object made
-    /// since under the name may be anyone's.
-    Missing(Vec<String>),
-    /// It reads these objects (`table public.cfg`) by unqualified names, and when this release
-    /// first opened the database the names resolved to objects that neither its owner nor a
-    /// superuser owns, in a schema its owner does not own: an object another role made under a
-    /// name it reads.
-    Foreign(Vec<String>),
     /// Its text cannot be read as SQL tokens, so what it reads is not known.
     Unreadable,
     /// An earlier release made it and it has no record yet: the database has not been opened by
@@ -383,6 +452,10 @@ impl Default for RoutineNames {
             frozen: None,
             qualified: Vec::new(),
             distrusted: Vec::new(),
+            reached: Vec::new(),
+            foreign: Vec::new(),
+            of: None,
+            reads: BodyReads::default(),
         }
     }
 }
@@ -395,7 +468,8 @@ const ROUTINE_RECORD: char = '1';
 const ROUTINE_RECORD_WITH_OWNERS: char = '2';
 
 /// The mark a complete routine record starts with: the path, the owners of every schema it names,
-/// why its calls are refused if they are, and the bindings.
+/// why its calls are refused if they are, the objects it reached, those of other roles it was
+/// bound to as an earlier release left it, and the bindings.
 const ROUTINE_RECORD_COMPLETE: char = '3';
 
 /// The owner a record notes for a schema that did not exist when it was kept.
@@ -403,10 +477,6 @@ const ROUTINE_RECORD_COMPLETE: char = '3';
 /// It is a NUL, which no role's name holds. Such a schema counts only while the routine's owner or
 /// a superuser owns it.
 pub const ABSENT_OWNER: &str = "\u{0}";
-
-/// The first text of the objects a [`Frozen::Foreign`] record names, which no object is named
-/// by: no name holds a control character.
-const FOREIGN_MARK: &str = "\u{1}foreign";
 
 /// The schema a name bound to a distrusted schema is looked up in instead: the name of the schema
 /// after a NUL, which no schema's name starts with, so nothing is found there.
@@ -438,9 +508,10 @@ fn read_parts(mut rest: &str) -> Option<(Vec<String>, &str)> {
 impl RoutineNames {
     /// The record as text: the mark `3`, each schema of the path written as its byte length, a
     /// colon, and the bytes, then a NUL, each schema and its owner written the same way, a NUL,
-    /// what its calls are refused for ([`Frozen::Missing`]: each object; [`Frozen::Foreign`]: the
-    /// text `FOREIGN_MARK`, then each object; [`Frozen::Unreadable`]: one empty text) written the
-    /// same way, a NUL, and the [`NameBindings::encode`] text.
+    /// what its calls are refused for ([`Frozen::Unreadable`]: one empty text) written the same
+    /// way, a NUL, each object it reached (its kind's letter, its schema, a NUL and its name) the
+    /// same way, a NUL, each object of [`Self::foreign`] the same way, a NUL, and the
+    /// [`NameBindings::encode`] text.
     #[must_use]
     pub fn encode(&self) -> String {
         let mut out = String::from(ROUTINE_RECORD_COMPLETE);
@@ -454,13 +525,18 @@ impl RoutineNames {
         );
         out.push('\u{0}');
         let unreadable = [String::new()];
-        let foreign = [FOREIGN_MARK.to_owned()];
-        match &self.frozen {
-            Some(Frozen::Missing(names)) => push_parts(&mut out, names),
-            Some(Frozen::Foreign(names)) => push_parts(&mut out, foreign.iter().chain(names)),
-            Some(Frozen::Unreadable) => push_parts(&mut out, &unreadable),
-            Some(Frozen::Unchecked) | None => {},
+        if matches!(self.frozen, Some(Frozen::Unreadable)) {
+            push_parts(&mut out, &unreadable);
         }
+        out.push('\u{0}');
+        let reached: Vec<String> = self
+            .reached
+            .iter()
+            .map(|(kind, schema, name)| format!("{}{schema}\u{0}{name}", kind.letter()))
+            .collect();
+        push_parts(&mut out, &reached);
+        out.push('\u{0}');
+        push_parts(&mut out, &self.foreign);
         out.push('\u{0}');
         out.push_str(&self.bindings.encode());
         out
@@ -475,10 +551,7 @@ impl RoutineNames {
             return Some(Self {
                 bindings: NameBindings::decode(bindings)?,
                 path,
-                owners: Vec::new(),
-                frozen: None,
-                qualified: Vec::new(),
-                distrusted: Vec::new(),
+                ..Self::default()
             });
         }
         let (complete, rest) = if let Some(rest) = text.strip_prefix(ROUTINE_RECORD_COMPLETE) {
@@ -498,25 +571,36 @@ impl RoutineNames {
                 _ => None,
             })
             .collect();
-        let (frozen, bindings) = if complete {
-            let (frozen, bindings) = read_parts(rest)?;
+        let (frozen, reached, foreign, bindings) = if complete {
+            let (frozen, rest) = read_parts(rest)?;
             let frozen = match frozen.as_slice() {
                 [] => None,
                 [only] if only.is_empty() => Some(Frozen::Unreadable),
-                [mark, names @ ..] if mark == FOREIGN_MARK => Some(Frozen::Foreign(names.to_vec())),
-                _ => Some(Frozen::Missing(frozen)),
+                _ => return None,
             };
-            (frozen, bindings)
+            let (reached, rest) = read_parts(rest)?;
+            let reached = reached
+                .iter()
+                .map(|part| {
+                    let mut chars = part.chars();
+                    let kind = ReadKind::from_letter(chars.next()?)?;
+                    let (schema, name) = chars.as_str().split_once('\u{0}')?;
+                    Some((kind, schema.to_owned(), name.to_owned()))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let (foreign, bindings) = read_parts(rest)?;
+            (frozen, reached, foreign, bindings)
         } else {
-            (None, rest)
+            (None, Vec::new(), Vec::new(), rest)
         };
         Some(Self {
             bindings: NameBindings::decode(bindings)?,
             path,
             owners,
             frozen,
-            qualified: Vec::new(),
-            distrusted: Vec::new(),
+            reached,
+            foreign,
+            ..Self::default()
         })
     }
 
@@ -539,23 +623,6 @@ impl RoutineNames {
     #[must_use]
     pub fn frozen_message(&self, label: &str) -> Option<(String, &'static str)> {
         Some(match self.frozen.as_ref()? {
-            Frozen::Missing(names) => (
-                format!(
-                    "{label} reads {}, which did not exist when {label} was made or when this \
-                     release first opened the database; replace {label} to use it",
-                    names.join(", ")
-                ),
-                "42P01",
-            ),
-            Frozen::Foreign(names) => (
-                format!(
-                    "{label} reads {}, which a role other than its owner made under a name it \
-                     reads before this release first opened the database; replace {label} to use \
-                     it",
-                    names.join(", ")
-                ),
-                "42501",
-            ),
             Frozen::Unreadable => (
                 format!(
                     "the text of {label} cannot be read as SQL, so what it reads is not known; \
@@ -626,6 +693,7 @@ pub(super) fn in_routine_body_of<R>(
     work: impl FnOnce(&dyn Catalog) -> R,
 ) -> R {
     let mark = super::new_body_mark();
+    LAST_REFUSAL.with(|cell| cell.replace(None));
     let bound = Bound::routine_body(inner, Arc::clone(names), mark, temporary);
     super::reading_routine_body(Some(mark), || work(&bound))
 }
@@ -643,6 +711,9 @@ pub(super) fn explain_dropped(
 ) -> Error {
     if super::recording_bindings_now() {
         return error;
+    }
+    if let Some((message, sqlstate)) = LAST_REFUSAL.with(std::cell::RefCell::take) {
+        return Error::Coded { message, sqlstate };
     }
     if let Some(shut) = distrusted_named(&error, names) {
         let owner = if label.starts_with("trigger ") {
@@ -772,6 +843,26 @@ impl Temporary {
     }
 }
 
+thread_local! {
+    /// The refusal of the object the routine body analyzed last on this thread reached and may not
+    /// read ([`Bound::admit`]), for [`explain_dropped`] to give when the analysis fails without it.
+    static LAST_REFUSAL: std::cell::RefCell<Option<(String, &'static str)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The schema a name a routine body may not read is looked up in ([`Bound::admit`]): two NULs,
+/// which no schema's name starts with.
+const REFUSED_SCHEMA: &str = "\u{0}\u{0}";
+
+/// Whether `schema` is the one a routine body's lookup of a refused object answers
+/// ([`REFUSED_SCHEMA`]); a lookup in it gives the refusal.
+pub(super) fn refused_schema(schema: &str) -> bool {
+    schema == REFUSED_SCHEMA
+}
+
+/// An object whose owner a [`Body`] looked up: its kind, schema and name.
+type OwnedObject = (ObjectKind, String, String);
+
 /// What a [`Bound`] made for a routine body resolves through.
 struct Body {
     /// The mark of the body (see [`super::routine_body`]): the catalog answers for the body's own
@@ -781,6 +872,12 @@ struct Body {
     names: Arc<RoutineNames>,
     /// Which tables of the session's temporary schema are looked in after the path.
     temporary: Temporary,
+    /// The objects this analysis admitted ([`Bound::admit`]).
+    admitted: std::cell::RefCell<Vec<(ReadKind, String, String)>>,
+    /// The owners this analysis looked up, by kind, schema and name.
+    owners: std::cell::RefCell<Vec<(OwnedObject, String)>>,
+    /// The refusal of the last object this analysis may not read.
+    refused: std::cell::RefCell<Option<(String, &'static str)>>,
 }
 
 impl Body {
@@ -849,6 +946,9 @@ impl<'a> Bound<'a> {
                 mark,
                 names,
                 temporary,
+                admitted: std::cell::RefCell::default(),
+                owners: std::cell::RefCell::default(),
+                refused: std::cell::RefCell::default(),
             }),
         }
     }
@@ -893,13 +993,185 @@ impl<'a> Bound<'a> {
             .is_some_and(|schema| self.shut(schema))
     }
 
-    /// The session's temporary schema, when the body looks in it after its path for `name`.
+    /// The session's temporary schema, when the body looks in it after its path for `name`: a
+    /// procedure's for any name, a function's for a table its running call made, or for any name
+    /// when the session calling it runs as the function's owner or as a superuser.
     fn temporary_after(&self, body: &Body, name: &str) -> Option<String> {
-        if body.temporary.reaches(name) {
+        let reaches = body.temporary.reaches(name)
+            || (matches!(body.temporary, Temporary::Made(_)) && self.called_by_owner(body));
+        if reaches {
             self.inner.temp_schema()
         } else {
             None
         }
+    }
+
+    /// Whether the session running the body runs as the routine's owner or as a superuser.
+    fn called_by_owner(&self, body: &Body) -> bool {
+        let Some(of) = &body.names.of else {
+            return false;
+        };
+        if self.inner.is_superuser() {
+            return true;
+        }
+        let (kind, schema, name) = of.owner_object();
+        self.owner(body, kind, schema, name)
+            .is_ok_and(|owner| owner == self.inner.current_user())
+    }
+
+    /// The owner of the object `name` of `schema` of `kind`, looked up once per analysis.
+    fn owner(
+        &self,
+        body: &Body,
+        kind: ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, Error> {
+        if let Some((_, owner)) = body
+            .owners
+            .borrow()
+            .iter()
+            .find(|((k, s, n), _)| *k == kind && s == schema && n == name)
+        {
+            return Ok(owner.clone());
+        }
+        let owner = self.inner.object_owner(kind, schema, name)?;
+        body.owners
+            .borrow_mut()
+            .push(((kind, schema.to_owned(), name.to_owned()), owner.clone()));
+        Ok(owner)
+    }
+
+    /// Note that the body reached the object `name` of `schema` of `kind`, which exists: while its
+    /// names are recorded, as one it reached ([`RoutineNames::reached`]); as it runs, admitted
+    /// ([`Self::admit`]). `unqualified` says the body named it without its schema.
+    fn reach(
+        &self,
+        kind: ReadKind,
+        schema: &str,
+        name: &str,
+        unqualified: bool,
+    ) -> Result<(), Error> {
+        let Some(body) = self.answering_body() else {
+            return Ok(());
+        };
+        if super::recording_body_now() {
+            super::note_body_found(kind, schema, name);
+            return Ok(());
+        }
+        self.admit(body, kind, schema, name, unqualified)
+    }
+
+    /// Whether a call of the body may read the object `name` of `schema` of `kind` that it reached.
+    /// It may when the record binds the name to that schema, or names the object as one it
+    /// reached ([`RoutineNames::reached`]); when the object is in the session's temporary schema,
+    /// which only a name the path does not hold reaches and which is never recorded; and when the
+    /// routine's owner (its table's owner, for a trigger) owns it, a superuser owns it, or it is in
+    /// a schema other than the default one that the routine's owner owns. An object admitted so is
+    /// bound for later calls ([`super::note_late_binding`]). Any other object is refused with
+    /// `42501`, naming the routine and the object: whoever may create in a schema of the path, or
+    /// in a schema the body names, would otherwise decide what the body reads for every caller.
+    fn admit(
+        &self,
+        body: &Body,
+        kind: ReadKind,
+        schema: &str,
+        name: &str,
+        unqualified: bool,
+    ) -> Result<(), Error> {
+        let Some(of) = &body.names.of else {
+            return Ok(());
+        };
+        if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+            return Ok(());
+        }
+        let bound = match kind {
+            ReadKind::Relation => body.names.bindings.relation_schema(name),
+            ReadKind::Sequence => body.names.bindings.sequence_schema(name),
+            ReadKind::Function => body.names.bindings.function_schema(name),
+            ReadKind::Type => body.names.bindings.type_schema(name),
+            ReadKind::Procedure => None,
+        };
+        let same = |(k, s, n): &(ReadKind, String, String)| *k == kind && s == schema && n == name;
+        if bound == Some(schema)
+            || body.names.reached.iter().any(same)
+            || body.admitted.borrow().iter().any(same)
+        {
+            return Ok(());
+        }
+        let (owner_kind, owner_schema, owner_name) = of.owner_object();
+        let routine_owner = self.owner(body, owner_kind, owner_schema, owner_name)?;
+        let object_owner = self.owner(body, kind.object_kind(), schema, name)?;
+        let admitted = object_owner == routine_owner
+            || self.inner.role_is_superuser(&object_owner)?
+            || (schema != nusadb_core::PUBLIC_SCHEMA
+                && self.owner(body, ObjectKind::Schema, schema, schema)? == routine_owner);
+        if !admitted {
+            let label = of.label();
+            let whose = if matches!(of, RoutineOf::Trigger { .. }) {
+                "the owner of its table"
+            } else {
+                "its owner"
+            };
+            let shown = match kind {
+                ReadKind::Function | ReadKind::Procedure => format!("{schema}.{name}()"),
+                _ => format!("{schema}.{name}"),
+            };
+            let refusal = (
+                format!(
+                    "{label} reads {} {shown}, which {object_owner} owns; a name not bound when \
+                     {label} was made binds only to an object {whose} or a superuser owns, or one \
+                     in a schema {whose} owns",
+                    kind.word()
+                ),
+                "42501",
+            );
+            body.refused.replace(Some(refusal.clone()));
+            LAST_REFUSAL.with(|cell| cell.replace(Some(refusal.clone())));
+            return Err(Error::Coded {
+                message: refusal.0,
+                sqlstate: refusal.1,
+            });
+        }
+        body.admitted
+            .borrow_mut()
+            .push((kind, schema.to_owned(), name.to_owned()));
+        super::note_late_binding(super::LateBinding {
+            of: of.clone(),
+            kind,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            unqualified,
+        });
+        Ok(())
+    }
+
+    /// The schema a name of the body resolved to through its path at `schema` means: `schema`
+    /// when the call may read the object ([`Self::admit`]), else one where nothing is found and
+    /// whose lookup gives the refusal.
+    fn admitted_at(&self, body: &Body, kind: ReadKind, schema: String, name: &str) -> String {
+        if super::recording_body_now() {
+            return schema;
+        }
+        match self.admit(body, kind, &schema, name, true) {
+            Ok(()) => schema,
+            Err(_) => REFUSED_SCHEMA.to_owned(),
+        }
+    }
+
+    /// The refusal a lookup in [`REFUSED_SCHEMA`] gives.
+    fn refusal(&self) -> Error {
+        let refused = self
+            .body
+            .as_ref()
+            .and_then(|body| body.refused.borrow().clone());
+        refused.map_or_else(
+            || Error::Coded {
+                message: "the object is not one the routine may read".to_owned(),
+                sqlstate: "42501",
+            },
+            |(message, sqlstate)| Error::Coded { message, sqlstate },
+        )
     }
 
     /// The schema the unqualified relation `name` of a routine body means: the one the record
@@ -921,7 +1193,7 @@ impl<'a> Bound<'a> {
                 && super::select::view_filed_here(self.inner, &key, schema).unwrap_or(true)
         };
         if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
-            return Some(schema.clone());
+            return Some(self.admitted_at(body, ReadKind::Relation, schema.clone(), name));
         }
         if let Some(temp) = self.temporary_after(body, name)
             && !matches!(self.inner.lookup_table_in(&temp, name), Ok(None))
@@ -942,7 +1214,7 @@ impl<'a> Bound<'a> {
         }
         let holds = |schema: &str| !matches!(self.inner.sequence_in(schema, name), Ok(false));
         if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
-            return Some(schema.clone());
+            return Some(self.admitted_at(body, ReadKind::Sequence, schema.clone(), name));
         }
         if let Some(temp) = self.temporary_after(body, name)
             && holds(&temp)
@@ -972,7 +1244,7 @@ impl<'a> Bound<'a> {
         };
         if let Some(schema) = Self::routine_schemas(body).find(|schema| holds(schema)) {
             super::note_binding(|names| names.bind_type_in_body(name, schema));
-            return Some(schema.clone());
+            return Some(self.admitted_at(body, ReadKind::Type, schema.clone(), name));
         }
         if super::recording_bindings_now() {
             return None;
@@ -1042,12 +1314,16 @@ impl Catalog for Bound<'_> {
         self.inner.catalog_for_stored_sql()
     }
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
-        if super::split_qualified(name).0.is_some() {
+        if let (Some(schema), bare) = super::split_qualified(name) {
             self.note_qualified(super::ReadKind::Relation, name);
             if self.shut_qualified(name) {
                 return Ok(None);
             }
-            return self.inner.lookup_table(name);
+            let found = self.inner.lookup_table(name)?;
+            if found.is_some() {
+                self.reach(ReadKind::Relation, schema, bare, false)?;
+            }
+            return Ok(found);
         }
         if let Some(body) = self.answering_body() {
             return self
@@ -1063,11 +1339,18 @@ impl Catalog for Bound<'_> {
         )
     }
     fn lookup_table_in(&self, schema: &str, name: &str) -> Result<Option<TableSchema>, Error> {
+        if schema == REFUSED_SCHEMA {
+            return Err(self.refusal());
+        }
         self.note_object(super::ReadKind::Relation, schema, name);
         if self.shut(schema) {
             return Ok(None);
         }
-        self.inner.lookup_table_in(schema, name)
+        let found = self.inner.lookup_table_in(schema, name)?;
+        if found.is_some() {
+            self.reach(ReadKind::Relation, schema, name, false)?;
+        }
+        Ok(found)
     }
     fn bound_relation(&self, name: &str) -> Option<String> {
         if let Some(body) = self.answering_body() {
@@ -1109,11 +1392,18 @@ impl Catalog for Bound<'_> {
         self.type_(name).map(str::to_owned)
     }
     fn lookup_function_in(&self, schema: &str, name: &str) -> Result<Option<FunctionDef>, Error> {
+        if schema == REFUSED_SCHEMA {
+            return Err(self.refusal());
+        }
         self.note_object(super::ReadKind::Function, schema, name);
         if self.shut(schema) {
             return Ok(None);
         }
-        self.inner.lookup_function_in(schema, name)
+        let found = self.inner.lookup_function_in(schema, name)?;
+        if found.is_some() {
+            self.reach(ReadKind::Function, schema, name, false)?;
+        }
+        Ok(found)
     }
     fn lookup_procedure(
         &self,
@@ -1125,6 +1415,7 @@ impl Catalog for Bound<'_> {
         {
             for schema in Self::routine_schemas(body) {
                 if let Some(found) = self.inner.lookup_procedure(Some(schema), name)? {
+                    self.reach(ReadKind::Procedure, schema, name, false)?;
                     return Ok(Some(found));
                 }
             }
@@ -1138,7 +1429,13 @@ impl Catalog for Bound<'_> {
         if schema.is_some_and(|schema| self.shut(schema)) {
             return Ok(None);
         }
-        self.inner.lookup_procedure(schema, name)
+        let found = self.inner.lookup_procedure(schema, name)?;
+        if let Some(schema) = schema
+            && found.is_some()
+        {
+            self.reach(ReadKind::Procedure, schema, name, false)?;
+        }
+        Ok(found)
     }
     // For a definition, a name the record does not hold resolves as the reader resolves it (see
     // `in_default_schema`); for a routine body, through the path it keeps.
@@ -1210,7 +1507,17 @@ impl Catalog for Bound<'_> {
         if self.shut_qualified(name) {
             return Ok(None);
         }
-        self.inner.lookup_view(name)
+        let found = self.inner.lookup_view(name)?;
+        if found.is_some() {
+            let (schema, bare) = super::split_qualified(name);
+            self.reach(
+                ReadKind::Relation,
+                schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA),
+                bare,
+                false,
+            )?;
+        }
+        Ok(found)
     }
 
     fn view_filed_in(&self, key: &str) -> Result<Option<String>, Error> {
@@ -1233,11 +1540,18 @@ impl Catalog for Bound<'_> {
         self.inner.lookup_view_bindings(key, definition)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
+        if schema == REFUSED_SCHEMA {
+            return Err(self.refusal());
+        }
         self.note_object(super::ReadKind::Sequence, schema, name);
         if self.shut(schema) {
             return Ok(false);
         }
-        self.inner.sequence_in(schema, name)
+        let found = self.inner.sequence_in(schema, name)?;
+        if found {
+            self.reach(ReadKind::Sequence, schema, name, false)?;
+        }
+        Ok(found)
     }
     fn lookup_policy_bindings(
         &self,
@@ -1251,6 +1565,7 @@ impl Catalog for Bound<'_> {
         if let Some(body) = self.answering_body() {
             for schema in Self::routine_schemas(body) {
                 if let Some(found) = self.inner.lookup_function_in(schema, name)? {
+                    self.reach(ReadKind::Function, schema, name, true)?;
                     return Ok(Some(found));
                 }
             }
@@ -1315,7 +1630,14 @@ impl Catalog for Bound<'_> {
         if self.shut_qualified(key) {
             return Ok(None);
         }
-        self.inner.type_schema(key)
+        let found = self.inner.type_schema(key)?;
+        if let (Some(schema), name) = super::split_qualified(key)
+            && found.as_deref() == Some(schema)
+            && self.answering_body().is_some()
+        {
+            self.reach(ReadKind::Type, schema, name, false)?;
+        }
+        Ok(found)
     }
     fn type_identity(&self, key: &str) -> Result<Option<(String, String)>, Error> {
         if self.shut_qualified(key) {
@@ -1395,11 +1717,17 @@ impl Catalog for Bound<'_> {
     fn owns_object(&self, kind: ObjectKind, object: &str) -> Result<bool, Error> {
         self.inner.owns_object(kind, object)
     }
+    fn object_owner(&self, kind: ObjectKind, schema: &str, name: &str) -> Result<String, Error> {
+        self.inner.object_owner(kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        self.inner.role_is_superuser(role)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Frozen, NameBindings, RoutineNames};
+    use super::{Frozen, NameBindings, ReadKind, RoutineNames};
 
     /// A routine's record keeps its path and bindings through text, whatever the names hold, and
     /// refuses text it did not write.
@@ -1426,25 +1754,20 @@ mod tests {
                     ("x:1\u{0}2".to_owned(), "o\u{0}:9".to_owned()),
                     ("gone".to_owned(), super::ABSENT_OWNER.to_owned()),
                 ],
-                frozen: None,
-                qualified: Vec::new(),
-                distrusted: Vec::new(),
+                reached: vec![
+                    (ReadKind::Relation, "app".to_owned(), "t\u{0}:1".to_owned()),
+                    (ReadKind::Procedure, "s:2".to_owned(), "load".to_owned()),
+                ],
+                foreign: vec!["table public.cfg".to_owned(), "a:1\u{0}".to_owned()],
+                ..RoutineNames::default()
             };
             assert_eq!(RoutineNames::decode(&names.encode()), Some(names.clone()));
             assert!(RoutineNames::is_complete(&names.encode()));
-            for frozen in [
-                Frozen::Missing(vec![
-                    "table gatepub".to_owned(),
-                    "table a:1\u{0}".to_owned(),
-                ]),
-                Frozen::Unreadable,
-            ] {
-                let names = RoutineNames {
-                    frozen: Some(frozen),
-                    ..names.clone()
-                };
-                assert_eq!(RoutineNames::decode(&names.encode()), Some(names));
-            }
+            let unreadable = RoutineNames {
+                frozen: Some(Frozen::Unreadable),
+                ..names.clone()
+            };
+            assert_eq!(RoutineNames::decode(&unreadable.encode()), Some(unreadable));
         }
         // A record of the second form, which did not note absent schemas, reads but is to be
         // completed.
@@ -1475,6 +1798,7 @@ mod tests {
             "1\u{0}q1:a1:b",
             "2\u{0}3:app\u{0}",
             "3\u{0}\u{0}",
+            "3\u{0}\u{0}\u{0}4:xa\u{0}b\u{0}\u{0}\u{0}",
         ] {
             assert_eq!(RoutineNames::decode(bad), None, "{bad:?}");
         }

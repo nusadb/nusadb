@@ -315,4 +315,10 @@ impl Catalog for ViaParent<'_> {
     fn owns_object(&self, kind: ObjectKind, object: &str) -> Result<bool, Error> {
         self.inner.owns_object(kind, object)
     }
+    fn object_owner(&self, kind: ObjectKind, schema: &str, name: &str) -> Result<String, Error> {
+        self.inner.object_owner(kind, schema, name)
+    }
+    fn role_is_superuser(&self, role: &str) -> Result<bool, Error> {
+        self.inner.role_is_superuser(role)
+    }
 }

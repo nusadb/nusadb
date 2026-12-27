@@ -185,6 +185,10 @@ pub(super) fn run_create_procedure(
                 &plan.names,
                 &super::session_ctx::current_user(),
                 &plan.body,
+                Some(&format!(
+                    "procedure {}()",
+                    crate::analyzer::qualified_display(&plan.schema, &plan.name)
+                )),
             )?
             .encode(),
         ),
@@ -535,11 +539,11 @@ impl DecodedProc {
         let Some(names) = &self.record else {
             return Ok(super::function::unchecked_names());
         };
-        let owner = (
-            ast::ObjectKind::Procedure,
-            super::function::routine_key(&self.schema, &self.name),
-        );
-        super::function::trusted_names(engine, txn, names.clone(), owner)
+        let of = crate::analyzer::RoutineOf::Procedure {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+        };
+        super::function::trusted_names(engine, txn, names.clone(), of)
     }
 
     /// The path the body's names are looked up in: the one the record keeps, or for a procedure an
@@ -856,12 +860,13 @@ pub(super) fn rebind_procedure(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
-            frozen: reads.missing_now(),
-            qualified: reads.schemas,
+            qualified: reads.schemas.clone(),
+            reads,
             ..Default::default()
         },
         &owner,
         &proc.body,
+        None,
     )?;
     values.push(ast::Value::Text(names.encode()));
     engine.delete(txn, cat.id, tid)?;
@@ -896,7 +901,9 @@ pub(super) fn record_legacy_procedures(
     drop(scan);
     let catalog = super::ExecCatalog::new(engine, txn);
     let mut frozen = Vec::new();
-    for (tid, bytes, proc) in pending {
+    let total = pending.len();
+    for (done, (tid, bytes, proc)) in pending.into_iter().enumerate() {
+        super::legacy_records::note_progress("procedures", done, total);
         let mut values = declared_columns(&bytes, &proc)?;
         let legacy = super::legacy_records::Legacy {
             base: proc.record.clone(),
@@ -929,6 +936,48 @@ pub(super) fn record_legacy_procedures(
         })?;
     }
     Ok(frozen)
+}
+
+/// Apply `update` to the complete record of the procedure `name` of `schema` and write it back
+/// when `update` says it changed it; whether it was written.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rerecord_procedure(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
+) -> Result<bool, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+        return Ok(false);
+    };
+    let mut found = None;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let p = decode_procedure_row(&bytes)?;
+        if p.complete && p.schema == schema && p.name == name {
+            found = Some((tid, bytes, p));
+            break;
+        }
+    }
+    drop(scan);
+    let Some((tid, bytes, proc)) = found else {
+        return Ok(false);
+    };
+    let Some(mut names) = proc.record.clone() else {
+        return Ok(false);
+    };
+    if !update(&mut names) {
+        return Ok(false);
+    }
+    let mut values = declared_columns(&bytes, &proc)?;
+    values.push(ast::Value::Text(names.encode()));
+    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+        row::encode(v, &PROCEDURE_CATALOG_SCHEMA)
+    })?;
+    Ok(true)
 }
 
 /// Remove the procedure `name` of `schema`, returning whether one was deleted.

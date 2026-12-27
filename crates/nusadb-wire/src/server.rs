@@ -8436,6 +8436,23 @@ impl Catalog for EngineCatalog<'_> {
             .owns_object(self.engine, self.txn, kind, object)
     }
 
+    fn object_owner(
+        &self,
+        kind: nusadb_sql::ast::ObjectKind,
+        schema: &str,
+        name: &str,
+    ) -> Result<String, nusadb_sql::Error> {
+        nusadb_sql::rbac::owner_of(self.engine, self.txn, kind, schema, name)
+    }
+
+    fn role_is_superuser(&self, role: &str) -> Result<bool, nusadb_sql::Error> {
+        Ok(nusadb_sql::rbac::role_is_superuser(
+            self.engine,
+            self.txn,
+            role,
+        ))
+    }
+
     fn current_user(&self) -> String {
         self.user.to_owned()
     }

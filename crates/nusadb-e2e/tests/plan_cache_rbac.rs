@@ -105,6 +105,17 @@ impl Catalog for RbacCatalog<'_> {
             nusadb_sql::rbac::owns_object(self.engine, txn, self.user, kind, object)
         })
     }
+    fn object_owner(
+        &self,
+        _kind: nusadb_sql::ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, nusadb_sql::Error> {
+        Ok("nusadb-root".to_owned())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, nusadb_sql::Error> {
+        Ok(true)
+    }
     fn rls_enabled(&self, schema: &str, name: &str) -> Result<bool, nusadb_sql::Error> {
         self.with_txn(|txn| nusadb_sql::rls_table_enabled(self.engine, txn, schema, name))
     }
@@ -226,6 +237,17 @@ fn root(engine: &BtreeEngine, sql: &str) {
             _kind: nusadb_sql::ast::ObjectKind,
             _object: &str,
         ) -> Result<bool, nusadb_sql::Error> {
+            Ok(true)
+        }
+        fn object_owner(
+            &self,
+            _kind: nusadb_sql::ast::ObjectKind,
+            _schema: &str,
+            _name: &str,
+        ) -> Result<String, nusadb_sql::Error> {
+            Ok("nusadb-root".to_owned())
+        }
+        fn role_is_superuser(&self, _role: &str) -> Result<bool, nusadb_sql::Error> {
             Ok(true)
         }
     }

@@ -188,7 +188,12 @@ pub(super) fn run_create_trigger(
         load_trigger_function(&key, engine, txn)?;
         (format!("EXECUTE FUNCTION {key}()"), String::new())
     } else {
-        let names = action_names(engine, txn, &plan.schema, &plan.table, &plan.action)?;
+        let label = format!(
+            "trigger {} on {}",
+            plan.name,
+            crate::analyzer::qualified_display(&plan.schema, &plan.table)
+        );
+        let names = action_names(engine, txn, &plan.schema, &plan.table, &plan.action, &label)?;
         (plan.action.clone(), names.encode())
     };
     // A type the `WHEN` condition names by name alone is found through the search path of the
@@ -253,6 +258,7 @@ fn action_names(
     schema: &str,
     table: &str,
     action: &str,
+    label: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let path = super::function::session_routine_path();
     let (bindings, reads) = action_body_names(engine, txn, schema, table, action, &path)?;
@@ -262,12 +268,13 @@ fn action_names(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
-            frozen: reads.missing_now(),
-            qualified: reads.schemas,
+            qualified: reads.schemas.clone(),
+            reads,
             ..Default::default()
         },
         &super::session_ctx::current_user(),
         action,
+        Some(label),
     )
 }
 
@@ -370,7 +377,11 @@ pub(super) fn record_legacy_triggers(
     }
     drop(scan);
     let mut frozen = Vec::new();
-    for (tid, mut row, (name, schema, table, action, base)) in pending {
+    let total = pending.len();
+    for (done, (tid, mut row, (name, schema, table, action, base))) in
+        pending.into_iter().enumerate()
+    {
+        super::legacy_records::note_progress("triggers", done, total);
         let on = (schema.clone(), table.clone());
         let legacy = super::legacy_records::Legacy {
             base,
@@ -400,6 +411,56 @@ pub(super) fn record_legacy_triggers(
         })?;
     }
     Ok(frozen)
+}
+
+/// Apply `update` to the complete record of the trigger `name` on the table `table` of `schema`
+/// and write it back when `update` says it changed it; whether it was written.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rerecord_trigger(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    (schema, table, name): (&str, &str, &str),
+    update: impl FnOnce(&mut crate::analyzer::RoutineNames) -> bool,
+) -> Result<bool, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
+        return Ok(false);
+    };
+    let mut found = None;
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = decode_catalog_row(&bytes)?;
+        if let (
+            Some(ast::Value::Text(n)),
+            Some(ast::Value::Text(t)),
+            Some(ast::Value::Text(s)),
+            Some(ast::Value::Text(record)),
+        ) = (row.first(), row.get(1), row.get(8), row.get(9))
+            && n == name
+            && t == table
+            && s == schema
+            && crate::analyzer::RoutineNames::is_complete(record)
+        {
+            let names = crate::analyzer::RoutineNames::decode(record);
+            found = Some((tid, row, names));
+            break;
+        }
+    }
+    drop(scan);
+    let Some((tid, mut row, Some(mut names))) = found else {
+        return Ok(false);
+    };
+    if !update(&mut names) {
+        return Ok(false);
+    }
+    if let Some(slot) = row.get_mut(9) {
+        *slot = ast::Value::Text(names.encode());
+    }
+    super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &row, |v| {
+        row::encode(v, &TRIGGER_CATALOG_SCHEMA)
+    })?;
+    Ok(true)
 }
 
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
@@ -1393,11 +1454,12 @@ fn trusted_action_names(
     trig: &StoredTrigger,
     names: crate::analyzer::RoutineNames,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
-    let owner = (
-        ast::ObjectKind::Table,
-        format!("{}.{}", trig.on.0, trig.on.1),
-    );
-    super::function::trusted_names(engine, txn, names, owner)
+    let of = crate::analyzer::RoutineOf::Trigger {
+        schema: trig.on.0.clone(),
+        table: trig.on.1.clone(),
+        name: trig.name.clone(),
+    };
+    super::function::trusted_names(engine, txn, names, of)
 }
 
 /// The partitioned tables above `schema.table`, nearest first, as `(schema, name)`; empty for a

@@ -8,11 +8,15 @@
 //! body is analyzed under the path it resolves through (the default path, `"$user", public`, read
 //! for its owner, or the table's owner for a trigger), each name is bound to what it resolves to
 //! then, and the owner of each schema it names is noted. What exists at that moment is trusted, as
-//! it was there before the upgrade. An object the body reads that does not exist then (dropped
-//! under it by the earlier release) leaves it frozen: every call is refused, naming it, until it
-//! is replaced, whatever is made under the name later. So does a body that does not read as SQL.
-//! A record of an earlier form this release wrote (one that did not note every schema its text
-//! names) is completed the same way, keeping what it holds.
+//! the body read it before the upgrade, whoever made it. A binding of an unqualified name to an
+//! object that neither the routine's owner nor a superuser owns, in a schema the owner does not
+//! own, is kept and listed in `information_schema.nusadb_routine_foreign_reads` for review: it may
+//! be an object another role made under a name the body reads, which callers read before the
+//! upgrade too. A name that resolves to nothing then is bound, as any name a routine made now
+//! leaves unbound, at the first call that finds an object its owner may vouch for (see
+//! [`crate::analyzer::RoutineNames::reached`]). A body that does not read as SQL is frozen: every
+//! call is refused until it is replaced. A record of an earlier form this release wrote (one that
+//! did not note every schema its text names) is completed the same way, keeping what it holds.
 
 use nusadb_core::{StorageEngine, TxnId};
 
@@ -20,24 +24,22 @@ use crate::analyzer::{BodyReads, Frozen, NameBindings, ReadKind, RoutineNames};
 use crate::ast;
 use crate::error::Error;
 
-use super::{ExecCatalog, session_ctx};
+use super::session_ctx;
 
 /// Give every routine and trigger action an earlier release made a record of what it reads.
 ///
 /// Every record of an earlier form is completed the same way (see the module docs). Run as a
-/// database opens, before any session; returns a line for each routine or trigger left frozen now
-/// (`function f() reads table t, ...`), the ones handled at an earlier open left out. Opening again
-/// finds nothing left to do.
+/// database opens, before any session; returns a line for each routine or trigger left frozen now,
+/// and one line counting those given bindings to objects of other roles, the ones handled at an
+/// earlier open left out. Opening again finds nothing left to do.
 ///
 /// # Errors
 /// Storage errors; the transaction is rolled back and nothing is recorded.
 pub fn record_legacy_routines(engine: &dyn StorageEngine) -> Result<Vec<String>, Error> {
     let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    // No owner row is written while the records are completed: the owner catalog is read once.
     let outcome = session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
-        let mut frozen = super::function::record_legacy_functions(engine, txn)?;
-        frozen.extend(super::procedure::record_legacy_procedures(engine, txn)?);
-        frozen.extend(super::trigger::record_legacy_triggers(engine, txn)?);
-        Ok(frozen)
+        crate::rbac::with_owner_snapshot(engine, txn, || record_all(engine, txn))
     });
     match outcome {
         Ok(frozen) => {
@@ -50,6 +52,50 @@ pub fn record_legacy_routines(engine: &dyn StorageEngine) -> Result<Vec<String>,
         },
     }
 }
+
+/// The work of [`record_legacy_routines`] under `txn`.
+///
+/// # Errors
+/// Propagates storage errors.
+fn record_all(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<String>, Error> {
+    {
+        let mut lines = super::function::record_legacy_functions(engine, txn)?;
+        lines.extend(super::procedure::record_legacy_procedures(engine, txn)?);
+        lines.extend(super::trigger::record_legacy_triggers(engine, txn)?);
+        let foreign = lines
+            .iter()
+            .filter(|line| line.starts_with(FOREIGN_LINE))
+            .count();
+        lines.retain(|line| !line.starts_with(FOREIGN_LINE));
+        if foreign > 0 {
+            lines.push(format!(
+                "{foreign} routines and triggers an earlier release made read objects of other \
+                 roles by unqualified names, kept as they were read before; review them in \
+                 information_schema.nusadb_routine_foreign_reads"
+            ));
+        }
+        Ok(lines)
+    }
+}
+
+/// How many records of a kind a pass completes between two progress lines.
+const REPORT_EVERY: usize = 1000;
+
+/// Log, every [`REPORT_EVERY`] records, how many of the `total` records of `kind` (`functions`)
+/// the pass has completed before the one at `done`, so an open over many routines is seen working.
+pub(super) fn note_progress(kind: &str, done: usize, total: usize) {
+    if done > 0 && done.is_multiple_of(REPORT_EVERY) {
+        tracing::info!(
+            done,
+            total,
+            "recorded what {done} of {total} {kind} of an earlier release read"
+        );
+    }
+}
+
+/// The start of the line [`completed`] gives for a routine bound to objects of other roles, counted
+/// by [`record_legacy_routines`]: a NUL, which no message starts with.
+const FOREIGN_LINE: &str = "\u{0}foreign";
 
 /// A routine body or trigger action to be given its record.
 pub(super) struct Legacy<'a> {
@@ -69,7 +115,8 @@ pub(super) struct Legacy<'a> {
 }
 
 /// The record `legacy` keeps from now on, its body analyzed by `analyze` under the path given to
-/// it, as its kind's `CREATE` analyzes it; with it, the line naming it when it is frozen.
+/// it, as its kind's `CREATE` analyzes it; with it, the line naming it when it is frozen, or a line
+/// starting with `FOREIGN_LINE` when it is bound to objects of other roles.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -97,30 +144,35 @@ pub(super) fn completed(
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
     }
+    let reached = super::function::reached_unbound(&reads.found, &bindings, |_| false);
     let mut names = RoutineNames {
         bindings,
         path: kept_path,
-        qualified: reads.schemas.clone(),
+        qualified: reads.schemas,
+        reached,
         ..Default::default()
     };
     let (owners, unreadable) =
         super::function::noted_owners(engine, txn, &names, legacy.text, &noted)?;
     names.owners = owners;
     names.qualified = Vec::new();
-    names.frozen = if unreadable.is_some() || !legacy.parses {
-        Some(Frozen::Unreadable)
+    if unreadable.is_some() || !legacy.parses {
+        names.frozen = Some(Frozen::Unreadable);
     } else {
-        let missing = missing_reads(engine, txn, &reads)?;
-        let foreign = foreign_bindings(engine, txn, &found, &names, &legacy.owner)?;
-        if missing.is_empty() {
-            (!foreign.is_empty()).then_some(Frozen::Foreign(foreign))
-        } else {
-            Some(Frozen::Missing(missing))
-        }
-    };
-    let line = names
-        .frozen_message(&legacy.label)
-        .map(|(message, _)| message);
+        names.foreign = foreign_bindings(engine, txn, &found, &names, &legacy.owner)?;
+    }
+    let line = names.frozen_message(&legacy.label).map_or_else(
+        || {
+            (!names.foreign.is_empty()).then(|| {
+                format!(
+                    "{FOREIGN_LINE}{} reads {}",
+                    legacy.label,
+                    names.foreign.join(", ")
+                )
+            })
+        },
+        |(message, _)| Some(message),
+    );
     Ok((names, line))
 }
 
@@ -166,8 +218,8 @@ fn foreign_bindings(
         if !trusted(&object_owner)? {
             let shown = format!("{schema}.{name}");
             foreign.push(match kind {
-                ReadKind::Function => format!("function {shown}()"),
-                ReadKind::Relation | ReadKind::Sequence => format!("{} {shown}", kind.word()),
+                ReadKind::Function | ReadKind::Procedure => format!("{} {shown}()", kind.word()),
+                _ => format!("{} {shown}", kind.word()),
             });
         }
         Ok(())
@@ -202,56 +254,6 @@ fn foreign_bindings(
     Ok(foreign)
 }
 
-/// Each object `reads` names that does not exist now, as a message names it (`table gatepub`,
-/// `table app.flags`, `function helper()`): an unqualified name no schema of the path held, or a
-/// qualified one that is not there. An object of a temporary schema is left out.
-///
-/// # Errors
-/// Propagates storage errors.
-fn missing_reads(
-    engine: &dyn StorageEngine,
-    txn: TxnId,
-    reads: &BodyReads,
-) -> Result<Vec<String>, Error> {
-    let shown = |kind: ReadKind, name: String| match kind {
-        ReadKind::Function => format!("function {name}()"),
-        ReadKind::Relation | ReadKind::Sequence => format!("{} {name}", kind.word()),
-    };
-    let mut missing: Vec<String> = reads
-        .unresolved
-        .iter()
-        .map(|(kind, name)| shown(*kind, name.clone()))
-        .collect();
-    let catalog = ExecCatalog::new(engine, txn);
-    for (kind, schema, name) in &reads.qualified {
-        // A name looked for along the path is already shown unqualified.
-        if schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
-            || reads.unresolved.iter().any(|(k, n)| k == kind && n == name)
-        {
-            continue;
-        }
-        let exists = match kind {
-            ReadKind::Relation => {
-                crate::Catalog::lookup_table_in(&catalog, schema, name)?.is_some()
-                    || crate::Catalog::lookup_view(
-                        &catalog,
-                        &crate::analyzer::qualified_display(schema, name),
-                    )?
-                    .is_some()
-            },
-            ReadKind::Sequence => crate::Catalog::sequence_in(&catalog, schema, name)?,
-            ReadKind::Function => {
-                crate::Catalog::lookup_function_in(&catalog, schema, name)?.is_some()
-            },
-        };
-        let entry = shown(*kind, format!("{schema}.{name}"));
-        if !exists && !missing.contains(&entry) {
-            missing.push(entry);
-        }
-    }
-    Ok(missing)
-}
-
 /// Whether `body`, a NusaScript block or a list of SQL statements, parses.
 pub(super) fn script_parses(body: &str) -> bool {
     if crate::parser::is_script(body) {
@@ -267,13 +269,6 @@ fn frozen_reason(names: Option<&RoutineNames>) -> Option<String> {
     match names {
         None => Some("not checked yet".to_owned()),
         Some(names) => match names.frozen.as_ref()? {
-            Frozen::Missing(objects) => {
-                Some(format!("reads {}, which did not exist", objects.join(", ")))
-            },
-            Frozen::Foreign(objects) => Some(format!(
-                "reads {}, which another role made under a name it reads",
-                objects.join(", ")
-            )),
             Frozen::Unreadable => Some("its text does not read as SQL".to_owned()),
             Frozen::Unchecked => Some("not checked yet".to_owned()),
         },
@@ -290,6 +285,43 @@ pub(super) fn frozen_routines(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<super::Row>, Error> {
+    routine_rows(engine, txn, frozen_reason)
+}
+
+/// What a routine or trigger whose record is `names` reads of other roles by unqualified names, as
+/// `information_schema.nusadb_routine_foreign_reads` gives it; `None` when it reads none.
+fn foreign_reason(names: Option<&RoutineNames>) -> Option<String> {
+    let names = names?;
+    (!names.foreign.is_empty()).then(|| names.foreign.join(", "))
+}
+
+/// `information_schema.nusadb_routine_foreign_reads`: one row per function, procedure or trigger an
+/// earlier release made whose unqualified names were bound, as this release first opened the
+/// database, to objects that neither its owner nor a superuser owns, in a schema its owner does
+/// not own, with those objects. Each was read so before the upgrade and stays bound; an operator
+/// reviews them, and replaces a routine that should read another object. Who sees which row is as
+/// for [`frozen_routines`].
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn foreign_reads(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<super::Row>, Error> {
+    routine_rows(engine, txn, foreign_reason)
+}
+
+/// One row per function, procedure or trigger (with an action statement) the session may see for
+/// which `reason` gives a text, with it.
+///
+/// # Errors
+/// Propagates storage errors.
+fn routine_rows(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    reason: fn(Option<&RoutineNames>) -> Option<String>,
+) -> Result<Vec<super::Row>, Error> {
+    let frozen_reason = reason;
     let book = super::info_access::book(engine, txn)?;
     let mut keys = super::info_access::ObjectKeys::new(&book);
     let mut definitions = book.definitions(engine, txn);

@@ -1352,8 +1352,12 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     let own = super::session_ctx::current_temp_schema();
     // A statement of a running routine body looks in the path the routine keeps (and a procedure's
     // in the session's temporary schema after it), never in the session's path.
-    let path = match super::function::running() {
+    let running = super::function::running();
+    let path = match &running {
         Some(running) => {
+            if let Some(schema) = running.names.bindings.sequence_schema(name) {
+                return Ok(crate::analyzer::qualified_display(schema, name));
+            }
             let mut path = running.names.path.clone();
             if running.temporary_last {
                 path.extend(own);
@@ -1369,6 +1373,30 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     };
     for schema in path {
         if super::sequence_in(engine, txn, &schema, name)? {
+            if let Some(running) = &running
+                && let Some(of) = &running.names.of
+                && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+                && !running.names.reached.iter().any(|(kind, s, n)| {
+                    *kind == crate::analyzer::ReadKind::Sequence && *s == schema && n == name
+                })
+                && !super::late_bindings::admitted(
+                    engine,
+                    txn,
+                    of,
+                    crate::analyzer::ReadKind::Sequence,
+                    &schema,
+                    name,
+                )?
+            {
+                return Err(Error::Coded {
+                    message: format!(
+                        "{} reads sequence {schema}.{name}, which neither its owner nor a \
+                         superuser owns, in a schema its owner does not own",
+                        of.label()
+                    ),
+                    sqlstate: "42501",
+                });
+            }
             return Ok(crate::analyzer::qualified_display(&schema, name));
         }
     }
@@ -4417,6 +4445,7 @@ pub(super) fn run_info_schema(
         V::NusadbPolicies => super::info_rules::policies(engine, txn),
         V::NusadbMatviews => super::info_rules::matviews(engine, txn),
         V::NusadbFrozenRoutines => super::legacy_records::frozen_routines(engine, txn),
+        V::NusadbRoutineForeignReads => super::legacy_records::foreign_reads(engine, txn),
         V::Settings => Ok(super::settings_rows()),
         V::System(catalog) => super::system_catalogs::rows(catalog, engine, txn),
     }?;

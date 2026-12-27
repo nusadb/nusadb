@@ -1,6 +1,7 @@
 //! A routine or a trigger never reads or writes a schema that another role made under a name it
 //! names, whether it was made by this release or an earlier one; one an earlier release made that
-//! reads an object dropped before the upgrade stays frozen; a `DROP` never drops a definition it
+//! reads an object dropped before the upgrade binds a new object of the name only when its owner
+//! can vouch for it; a `DROP` never drops a definition it
 //! only finds by text; and a definition being made and a drop of what it reads never both commit.
 //!
 //! Each engine over a fixture is first given what the server does as it opens a database
@@ -112,22 +113,17 @@ async fn plant_audit(alice: &mut wire_session::Conn, schema: &str) {
 }
 
 /// A routine or trigger the earlier release made that reads a table dropped before the upgrade is
-/// found as the server opens the database and stays frozen: each call or firing is refused with
-/// `42P01` naming it and what it reads, so `bob` sees no row through the policy and writes nothing
-/// into the tables `alice` makes under the names. They are listed in
-/// `information_schema.nusadb_frozen_routines`, a second open finds nothing more to do, and
-/// replacing a routine lets it go.
+/// not frozen, but a call or firing that finds a schema another role made under the name since is
+/// refused with `42P01`, naming the routine and the schema, so `bob` sees no row through the policy
+/// and writes nothing into the tables `alice` makes under the names. Once the schema is the
+/// routine's owner's, the table is bound. A second open finds nothing more to do.
 #[tokio::test]
-async fn routines_and_triggers_an_earlier_release_made_over_a_dropped_schema_stay_frozen() {
+async fn routines_and_triggers_an_earlier_release_made_over_a_dropped_schema_bind_only_vouched_objects()
+ {
     let dir = tempfile::tempdir().unwrap();
     let (engine, lines) = fixture_engine(dir.path(), "dropped_schema_readers.wal");
-    for expected in [
-        "function nallowed() reads table napp.flags",
-        "function fallowed() reads table fapp.flags",
-        "trigger t_audit on orders reads table ops.audit",
-        "trigger t_clog on calls reads table clog.audit",
-    ] {
-        assert!(lines.iter().any(|l| l.contains(expected)), "{lines:?}");
+    for routine in ["nallowed()", "fallowed()", "t_audit", "t_clog"] {
+        assert!(!lines.iter().any(|l| l.contains(routine)), "{lines:?}");
     }
     assert!(open_as_the_server_does(&*engine).is_empty());
     let mut root = open(&engine, "nusadb-root").await;
@@ -142,67 +138,45 @@ async fn routines_and_triggers_an_earlier_release_made_over_a_dropped_schema_sta
 
     let message = refusal(&mut bob, "SELECT count(*) FROM secn", "42P01").await;
     assert!(
-        message.contains("function nallowed() reads table napp.flags"),
+        message.contains("schema napp is not one function nallowed() was created over"),
         "{message}"
     );
     let message = refusal(&mut bob, "SELECT fallowed()", "42P01").await;
-    assert!(message.contains("replace function fallowed()"), "{message}");
+    assert!(message.contains("schema fapp"), "{message}");
     let message = refusal(&mut bob, "INSERT INTO orders VALUES (1)", "42P01").await;
-    assert!(message.contains("trigger t_audit on orders"), "{message}");
+    assert!(
+        message.contains("schema ops") && message.contains("trigger t_audit on orders"),
+        "{message}"
+    );
     refused(&mut bob, "INSERT INTO calls VALUES (1)", "42P01").await;
     assert_eq!(one(&mut alice, "SELECT count(*) FROM ops.audit").await, "0");
     assert_eq!(
         one(&mut alice, "SELECT count(*) FROM clog.audit").await,
         "0"
     );
-    assert_eq!(
-        ok(
-            &mut root,
-            "SELECT routine_name, routine_type FROM information_schema.nusadb_frozen_routines \
-             ORDER BY 1"
-        )
-        .await,
-        [
-            ["fallowed", "FUNCTION"],
-            ["nallowed", "FUNCTION"],
-            ["t_audit", "TRIGGER"],
-            ["t_clog", "TRIGGER"],
-        ]
-        .map(|row| row.map(|v| Some(v.to_owned())).to_vec())
-    );
-    // `bob` owns none of them.
     assert!(
         ok(
-            &mut bob,
+            &mut root,
             "SELECT routine_name FROM information_schema.nusadb_frozen_routines"
         )
         .await
         .is_empty()
     );
 
-    // The superuser replaces the function over the schema as it is now.
-    ok(
-        &mut root,
-        "CREATE OR REPLACE FUNCTION public.fallowed() RETURNS BOOLEAN LANGUAGE sql AS \
-         $$ SELECT coalesce((SELECT bool_or(on_) FROM fapp.flags), false) $$",
-    )
-    .await;
-    assert_eq!(one(&mut bob, "SELECT fallowed()").await, "true");
-    // Giving it an owner records it again the same way.
-    ok(
-        &mut root,
-        "ALTER FUNCTION nallowed() OWNER TO \"nusadb-root\"",
-    )
-    .await;
-    assert_eq!(one(&mut bob, "SELECT count(*) FROM secn").await, "2");
-    assert_eq!(
-        one(
+    // Given to the superuser, who owns the routines and the tables of the triggers, the schemas
+    // vouch for what is in them.
+    for schema in ["napp", "fapp", "ops"] {
+        ok(
             &mut root,
-            "SELECT count(*) FROM information_schema.nusadb_frozen_routines"
+            &format!("ALTER SCHEMA {schema} OWNER TO \"nusadb-root\""),
         )
-        .await,
-        "2"
-    );
+        .await;
+    }
+    assert_eq!(one(&mut bob, "SELECT count(*) FROM secn").await, "2");
+    assert_eq!(one(&mut bob, "SELECT fallowed()").await, "true");
+    ok(&mut bob, "INSERT INTO orders VALUES (1)").await;
+    assert_eq!(one(&mut root, "SELECT count(*) FROM ops.audit").await, "1");
+    refused(&mut bob, "INSERT INTO calls VALUES (1)", "42P01").await;
 }
 
 /// Text that only spells a table's name, in a string literal or as a column, holds nothing up. A
@@ -410,20 +384,14 @@ fn earlier_engine(dir: &Path) -> (Arc<dyn StorageEngine>, Vec<String>) {
 
 /// A routine or trigger the earlier release made whose qualified name hides behind a comment, a
 /// string literal holding a double quote, or a comment between the schema and the dot reads the
-/// schema dropped before the upgrade, and stays frozen: what `alice` makes under the name later is
-/// never read or written.
+/// schema dropped before the upgrade: what `alice` makes under the name later is never read or
+/// written, each call or firing refused with `42P01` naming the schema.
 #[tokio::test]
 async fn names_an_earlier_release_hid_behind_comments_and_quotes_read_nothing_made_later() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, lines) = earlier_engine(dir.path());
-    for expected in [
-        "function qallowed() reads table qapp.flags",
-        "function callowed() reads table capp.flags",
-        "function sallowed() reads table sapp.flags",
-        "function nc() reads table ncs.flags",
-        "trigger t_audit on orders reads table ops.audit",
-    ] {
-        assert!(lines.iter().any(|l| l.contains(expected)), "{lines:?}");
+    for routine in ["qallowed()", "callowed()", "sallowed()", "nc()", "t_audit"] {
+        assert!(!lines.iter().any(|l| l.contains(routine)), "{lines:?}");
     }
     let mut root = open(&engine, "nusadb-root").await;
     let mut alice = open(&engine, "alice").await;
@@ -432,12 +400,16 @@ async fn names_an_earlier_release_hid_behind_comments_and_quotes_read_nothing_ma
         plant_flags_open(&mut alice, schema).await;
     }
     plant_audit(&mut alice, "ops").await;
-    for (table, function) in [
-        ("secq", "qallowed"),
-        ("secc", "callowed"),
-        ("secs", "sallowed"),
-    ] {
-        let message = refusal(&mut bob, &format!("SELECT count(*) FROM {table}"), "42P01").await;
+    let message = refusal(&mut bob, "SELECT count(*) FROM secq", "42P01").await;
+    assert!(message.contains("function qallowed()"), "{message}");
+    // The policies over the SQL functions were found reading a dropped schema as the database
+    // opened, and grant no row; called directly, the functions are refused.
+    for (table, function) in [("secc", "callowed"), ("secs", "sallowed")] {
+        assert_eq!(
+            one(&mut bob, &format!("SELECT count(*) FROM {table}")).await,
+            "0"
+        );
+        let message = refusal(&mut root, &format!("SELECT {function}()"), "42P01").await;
         assert!(
             message.contains(&format!("function {function}()")),
             "{message}"
@@ -462,18 +434,13 @@ async fn plant_flags_open(alice: &mut wire_session::Conn, schema: &str) {
 }
 
 /// A routine the earlier release made that reads a table of the default schema dropped before the
-/// upgrade stays frozen, though any role may make a table there: `carol`'s table of the name is
-/// never read through the policy that calls it.
+/// upgrade never binds `carol`'s table of the name, though any role may make a table there: the
+/// policy that calls it is refused with `42501`.
 #[tokio::test]
 async fn a_default_schema_table_dropped_before_the_upgrade_is_not_read_when_made_again() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, lines) = earlier_engine(dir.path());
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("function pallowed() reads table gatepub")),
-        "{lines:?}"
-    );
+    assert!(!lines.iter().any(|l| l.contains("pallowed")), "{lines:?}");
     let mut root = open(&engine, "nusadb-root").await;
     let mut carol = open(&engine, "carol").await;
     let mut bob = open(&engine, "bob").await;
@@ -484,12 +451,12 @@ async fn a_default_schema_table_dropped_before_the_upgrade_is_not_read_when_made
     ] {
         ok(&mut carol, sql).await;
     }
-    let message = refusal(&mut bob, "SELECT count(*) FROM secp", "42P01").await;
+    let message = refusal(&mut bob, "SELECT count(*) FROM secp", "42501").await;
     assert!(
-        message.contains("function pallowed() reads table gatepub"),
+        message.contains("function pallowed() reads table public.gatepub, which carol owns"),
         "{message}"
     );
-    refused(&mut root, "SELECT pallowed()", "42P01").await;
+    refused(&mut root, "SELECT pallowed()", "42501").await;
 }
 
 /// A table the earlier release's routine reads after a join condition in its `FROM` list is bound

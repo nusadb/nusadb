@@ -2436,12 +2436,13 @@ fn sync_routine_dependencies(engine: &BtreeEngine, db: &str) {
 
 /// Give every routine and trigger action an earlier release made a record of what it reads (see
 /// [`record_legacy_routines`](nusadb_sql::record_legacy_routines)), before any session can make an
-/// object under a name it reads. Each one left frozen now is logged as a warning. A failure fails
+/// object under a name it reads. Each one left frozen now is logged as a warning, and so is, once,
+/// how many were bound to objects of other roles, for review. A failure fails
 /// the open, as such a routine would run with no record at all; the next open tries again, and
 /// `--skip-upgrade-checks` opens the database without it. A standby takes the primary's records
 /// through the log.
 fn record_legacy_routines(engine: &BtreeEngine, db: &str) -> io::Result<()> {
-    let frozen = nusadb_sql::record_legacy_routines(engine).map_err(|e| {
+    let lines = nusadb_sql::record_legacy_routines(engine).map_err(|e| {
         tracing::error!(
             db,
             error = %e,
@@ -2452,7 +2453,7 @@ fn record_legacy_routines(engine: &BtreeEngine, db: &str) -> io::Result<()> {
              (--skip-upgrade-checks opens it without this check)"
         ))
     })?;
-    for line in &frozen {
+    for line in &lines {
         tracing::warn!(db, "{line}");
     }
     Ok(())

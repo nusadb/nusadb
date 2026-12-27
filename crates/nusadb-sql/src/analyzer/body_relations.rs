@@ -54,6 +54,10 @@ impl<'a> Scrub<'a> {
     }
 
     /// [`Self::statement`], with the stack to go on with.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive match over every statement kind, so a new kind is walked or named"
+    )]
     fn statement_step(&mut self, stmt: &mut ast::Statement) {
         match stmt {
             ast::Statement::Select(select) => self.select(select),
@@ -132,8 +136,125 @@ impl<'a> Scrub<'a> {
                     self.expr(arg);
                 }
             },
-            _ => {},
+            ast::Statement::CreateView(view) => self.select(&mut view.query),
+            ast::Statement::CreateTable(create) => {
+                if let Some(source) = &create.like_source {
+                    self.written_relation(&source.clone());
+                }
+                for constraint in &create.constraints {
+                    if let ast::TableConstraint::ForeignKey { foreign_table, .. } = constraint {
+                        self.written_relation(&foreign_table.clone());
+                    }
+                }
+            },
+            ast::Statement::Truncate(truncate) => {
+                self.relation(truncate.schema.as_ref(), &truncate.name);
+            },
+            ast::Statement::Copy(copy) => match &mut copy.query {
+                Some(query) => self.select(query),
+                None => self.relation(copy.schema.as_ref(), &copy.table),
+            },
+            ast::Statement::RefreshMaterializedView { schema, name } => {
+                self.relation(schema.as_ref(), name);
+            },
+            ast::Statement::LockTable { tables, .. } => {
+                for table in tables.clone() {
+                    self.written_relation(&table);
+                }
+            },
+            ast::Statement::DeclareCursor(cursor) => self.select(&mut cursor.query),
+            ast::Statement::Explain(inner, _)
+            | ast::Statement::Prepare {
+                statement: inner, ..
+            } => {
+                self.statement(inner);
+            },
+            ast::Statement::Batch(statements) => {
+                for inner in statements {
+                    self.statement(inner);
+                }
+            },
+            // Each kind below names no relation a call reads or writes rows of, or names one only
+            // as what it defines, alters or drops. Listing every kind keeps a new one from being
+            // passed over unseen.
+            ast::Statement::DropTable(_)
+            | ast::Statement::CreateIndex(_)
+            | ast::Statement::DropIndex(_)
+            | ast::Statement::AlterTable(_)
+            | ast::Statement::DropView(_)
+            | ast::Statement::CreateEnum(_)
+            | ast::Statement::DropType(_)
+            | ast::Statement::CreateComposite(_)
+            | ast::Statement::CreateDomain(_)
+            | ast::Statement::DropDomain(_)
+            | ast::Statement::AlterOwner(_)
+            | ast::Statement::CreateTrigger(_)
+            | ast::Statement::DropTrigger(_)
+            | ast::Statement::AlterTrigger(_)
+            | ast::Statement::CreateProcedure(_)
+            | ast::Statement::DropProcedure(_)
+            | ast::Statement::Do(_)
+            | ast::Statement::CreateFunction(_)
+            | ast::Statement::DropFunction(_)
+            | ast::Statement::CreatePolicy(_)
+            | ast::Statement::DropPolicy(_)
+            | ast::Statement::AlterPolicy(_)
+            | ast::Statement::RenamePolicy(_)
+            | ast::Statement::Grant(_)
+            | ast::Statement::Revoke(_)
+            | ast::Statement::GrantRole(_)
+            | ast::Statement::RevokeRole(_)
+            | ast::Statement::CreateRole(_)
+            | ast::Statement::DropRole(_)
+            | ast::Statement::AlterRole(_)
+            | ast::Statement::RenameRole(_)
+            | ast::Statement::SetRole(_)
+            | ast::Statement::CreateSchema(_)
+            | ast::Statement::DropSchema(_)
+            | ast::Statement::CreateDatabase(_)
+            | ast::Statement::DropDatabase(_)
+            | ast::Statement::AlterDatabase(_)
+            | ast::Statement::CreateExtension { .. }
+            | ast::Statement::CreateSequence(_)
+            | ast::Statement::AlterSequence(_)
+            | ast::Statement::DropSequence(_)
+            | ast::Statement::BeginTransaction(_)
+            | ast::Statement::Commit { .. }
+            | ast::Statement::Rollback { .. }
+            | ast::Statement::Savepoint(_)
+            | ast::Statement::RollbackToSavepoint(_)
+            | ast::Statement::ReleaseSavepoint(_)
+            | ast::Statement::PrepareTransaction(_)
+            | ast::Statement::CommitPrepared(_)
+            | ast::Statement::RollbackPrepared(_)
+            | ast::Statement::SetTransaction(_)
+            | ast::Statement::SetSessionCharacteristics(_)
+            | ast::Statement::Listen(_)
+            | ast::Statement::Unlisten(_)
+            | ast::Statement::Notify { .. }
+            | ast::Statement::SetVariable(_)
+            | ast::Statement::Show(_)
+            | ast::Statement::ShowTables
+            | ast::Statement::ShowColumns(..)
+            | ast::Statement::Vacuum { .. }
+            | ast::Statement::Reindex(_)
+            | ast::Statement::Cluster
+            | ast::Statement::Checkpoint
+            | ast::Statement::Analyze(_)
+            | ast::Statement::Execute { .. }
+            | ast::Statement::Deallocate(_)
+            | ast::Statement::CommentOn(_)
+            | ast::Statement::AlterViewSecurity(_)
+            | ast::Statement::FetchCursor(_)
+            | ast::Statement::CloseCursor(_)
+            | ast::Statement::SetConstraints(_) => {},
         }
+    }
+
+    /// [`Self::relation`] for a relation name kept as written text, qualified or not.
+    fn written_relation(&mut self, text: &str) {
+        let (schema, name) = super::split_qualified(text);
+        self.relation(schema.map(str::to_owned).as_ref(), name);
     }
 
     /// Bring the common table expressions `with` into scope, walking each body; the caller drops
@@ -335,9 +456,21 @@ impl<'a> Scrub<'a> {
                     self.expr(arg);
                 }
             },
-            ast::Expr::Aggregate { arg, filter, .. } => {
+            ast::Expr::Aggregate {
+                arg,
+                filter,
+                separator,
+                arg2,
+                order_by,
+                ..
+            } => {
                 self.opt(arg.as_deref_mut());
                 self.opt(filter.as_deref_mut());
+                self.opt(separator.as_deref_mut());
+                self.opt(arg2.as_deref_mut());
+                for order in order_by {
+                    self.expr(&mut order.expr);
+                }
             },
             ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
                 self.expr(value);
@@ -375,6 +508,15 @@ impl<'a> Scrub<'a> {
                 }
                 for order in &mut wf.order {
                     self.expr(&mut order.expr);
+                }
+                if let Some(frame) = &mut wf.frame {
+                    for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+                        if let ast::WindowFrameBound::Preceding(offset)
+                        | ast::WindowFrameBound::Following(offset) = bound
+                        {
+                            self.expr(offset);
+                        }
+                    }
                 }
                 self.opt(wf.filter.as_deref_mut());
             },

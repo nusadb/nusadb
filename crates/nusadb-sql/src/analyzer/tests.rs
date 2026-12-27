@@ -112,6 +112,17 @@ impl Catalog for MockCatalog {
     ) -> Result<bool, crate::Error> {
         Ok(true)
     }
+    fn object_owner(
+        &self,
+        _kind: crate::ast::ObjectKind,
+        _schema: &str,
+        _name: &str,
+    ) -> Result<String, crate::Error> {
+        Ok(crate::BOOTSTRAP_SUPERUSER.to_owned())
+    }
+    fn role_is_superuser(&self, _role: &str) -> Result<bool, crate::Error> {
+        Ok(true)
+    }
 }
 
 fn col(name: &str, ty: ColumnType, nullable: bool) -> ColumnDef {

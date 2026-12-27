@@ -28,6 +28,17 @@ macro_rules! catalog_answers_as_superuser {
         fn catalog_for_stored_sql(&self) -> &dyn $sql::Catalog {
             self
         }
+        fn object_owner(
+            &self,
+            _kind: $sql::ast::ObjectKind,
+            _schema: &str,
+            _name: &str,
+        ) -> ::core::result::Result<::std::string::String, $sql::Error> {
+            ::core::result::Result::Ok("nusadb-root".to_owned())
+        }
+        fn role_is_superuser(&self, _role: &str) -> ::core::result::Result<bool, $sql::Error> {
+            ::core::result::Result::Ok(true)
+        }
         fn view_definer(
             &self,
             _key: &str,
