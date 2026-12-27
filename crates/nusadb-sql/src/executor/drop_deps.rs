@@ -518,10 +518,19 @@ struct RoutineText {
     lower: String,
     /// The body's tokens, read the first time they are needed.
     tokens: std::cell::OnceCell<Option<Vec<sqlparser::tokenizer::Token>>>,
-    record: Option<crate::analyzer::RoutineNames>,
+    /// The record as the catalog keeps it, decoded the first time it is needed: most bodies do not
+    /// spell a dropped object's name, and theirs is never read.
+    record_text: super::function::RecordText,
+    record: std::cell::OnceCell<Option<crate::analyzer::RoutineNames>>,
 }
 
 impl RoutineText {
+    fn record(&self) -> Option<&crate::analyzer::RoutineNames> {
+        self.record
+            .get_or_init(|| self.record_text.decode())
+            .as_ref()
+    }
+
     fn tokens(&self) -> Option<&[sqlparser::tokenizer::Token]> {
         self.tokens
             .get_or_init(|| crate::parser::significant_tokens(&self.body))
@@ -566,27 +575,22 @@ fn routine_texts(
         return Ok(kept);
     }
     let mut all = Vec::new();
-    for f in super::function::all_functions(engine, txn)? {
+    let functions = super::function::all_function_sources(engine, txn)?;
+    let procedures = super::procedure::all_procedure_sources(engine, txn)?;
+    let sources = functions
+        .into_iter()
+        .map(|f| ("function", f))
+        .chain(procedures.into_iter().map(|p| ("procedure", p)));
+    for (kind, source) in sources {
         all.push(RoutineText {
-            kind: "function",
-            lower: f.body.to_lowercase(),
-            schema: f.schema,
-            name: f.name,
-            body: f.body,
+            kind,
+            lower: source.body.to_lowercase(),
+            schema: source.schema,
+            name: source.name,
+            body: source.body,
             tokens: std::cell::OnceCell::new(),
-            record: f.record,
-        });
-    }
-    for p in super::procedure::all_procedures(engine, txn)? {
-        let record = p.record().cloned();
-        all.push(RoutineText {
-            kind: "procedure",
-            lower: p.body.to_lowercase(),
-            schema: p.schema,
-            name: p.name,
-            body: p.body,
-            tokens: std::cell::OnceCell::new(),
-            record,
+            record_text: source.record,
+            record: std::cell::OnceCell::new(),
         });
     }
     let by_word = dropping_schema.then(|| {
@@ -672,7 +676,7 @@ fn routines_reading(
                 && record_reading(
                     &routine.body,
                     routine.tokens(),
-                    routine.record.as_ref(),
+                    routine.record(),
                     *kind,
                     schema,
                     name,

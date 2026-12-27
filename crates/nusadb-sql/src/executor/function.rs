@@ -203,6 +203,74 @@ pub(super) fn all_functions(
     Ok(out)
 }
 
+/// A routine's schema, name and body, with its record still as the catalog keeps it, for a scan
+/// that reads the record of only the few routines whose text could name what it looks for.
+pub(super) struct RoutineSource {
+    pub schema: String,
+    pub name: String,
+    pub body: String,
+    pub record: RecordText,
+}
+
+/// A routine's record, as text the catalog row holds, or as read from a row of an older shape.
+pub(super) enum RecordText {
+    /// The text of the record column, not decoded yet.
+    Text(String),
+    /// What a row of an older shape gave.
+    Decoded(Option<Box<crate::analyzer::RoutineNames>>),
+}
+
+impl RecordText {
+    /// The record, decoded.
+    pub(super) fn decode(&self) -> Option<crate::analyzer::RoutineNames> {
+        match self {
+            Self::Text(text) => crate::analyzer::RoutineNames::decode(text),
+            Self::Decoded(record) => record.as_deref().cloned(),
+        }
+    }
+}
+
+/// Every function as a [`RoutineSource`].
+///
+/// # Errors
+/// Propagates storage and decode errors.
+pub(super) fn all_function_sources(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<RoutineSource>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let Ok(mut row) = row::decode(&bytes, &FUNCTION_CATALOG_SCHEMA)
+            && row.len() == 10
+            && row.iter().all(|v| matches!(v, ast::Value::Text(_)))
+        {
+            let mut take = |at: usize| match row.get_mut(at) {
+                Some(ast::Value::Text(text)) => std::mem::take(text),
+                _ => String::new(),
+            };
+            out.push(RoutineSource {
+                name: take(0),
+                body: take(3),
+                schema: take(6),
+                record: RecordText::Text(take(9)),
+            });
+            continue;
+        }
+        let f = decode_function_row(&bytes)?;
+        out.push(RoutineSource {
+            schema: f.schema,
+            name: f.name,
+            body: f.body,
+            record: RecordText::Decoded(f.record.map(Box::new)),
+        });
+    }
+    Ok(out)
+}
+
 /// The functions some trigger runs (`EXECUTE FUNCTION`), as `(schema, name)`.
 pub(super) fn functions_run_by_triggers(
     engine: &dyn StorageEngine,

@@ -729,6 +729,49 @@ pub(super) fn all_procedures(
     Ok(out)
 }
 
+/// Every procedure as a [`super::function::RoutineSource`].
+///
+/// # Errors
+/// Propagates storage and decode errors.
+pub(super) fn all_procedure_sources(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<super::function::RoutineSource>, Error> {
+    use super::function::{RecordText, RoutineSource};
+    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if let Ok(mut row) = row::decode(&bytes, &PROCEDURE_CATALOG_SCHEMA)
+            && row.len() == 8
+            && row.iter().all(|v| matches!(v, ast::Value::Text(_)))
+        {
+            let mut take = |at: usize| match row.get_mut(at) {
+                Some(ast::Value::Text(text)) => std::mem::take(text),
+                _ => String::new(),
+            };
+            out.push(RoutineSource {
+                name: take(0),
+                body: take(4),
+                schema: take(5),
+                record: RecordText::Text(take(7)),
+            });
+            continue;
+        }
+        let p = decode_procedure_row(&bytes)?;
+        let record = p.record().cloned().map(Box::new);
+        out.push(RoutineSource {
+            schema: p.schema,
+            name: p.name,
+            body: p.body,
+            record: RecordText::Decoded(record),
+        });
+    }
+    Ok(out)
+}
+
 /// Whether a procedure with routine key `key` exists.
 pub(super) fn procedure_exists(
     engine: &dyn StorageEngine,
