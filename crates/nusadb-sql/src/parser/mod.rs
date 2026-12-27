@@ -5892,9 +5892,10 @@ fn expect_words(parser: &mut Parser, words: &[&str]) -> Result<(), Error> {
 }
 
 /// Validate a `CREATE FUNCTION` body against its language at creation time, so a malformed body is a
-/// CREATE-time error rather than one surfacing only at the first call. A `SQL` body must be a single
-/// scalar `SELECT <expr>` with no `FROM` that references at most the declared parameters (it is inlined
-/// at the call site); a NusaScript body must be a `BEGIN … END` block that parses.
+/// CREATE-time error rather than one surfacing only at the first call. A `SQL` body must be a
+/// `SELECT` of a single scalar expression with no `FROM` that references at most the declared
+/// parameters and takes no `LIMIT` or `OFFSET` from one; a NusaScript body must be a
+/// `BEGIN ... END` block that parses.
 fn validate_function_body(
     language: ast::FunctionLanguage,
     body: &str,
@@ -5914,6 +5915,13 @@ fn validate_function_body(
             {
                 return unsupported(
                     "a SQL function body must be `SELECT <expr>`: a single scalar expression with no FROM",
+                );
+            }
+            // Each call of a body with a `LIMIT` runs it with the arguments' values in its
+            // expressions; a row count is not an expression.
+            if select.limit_param.is_some() || select.offset_param.is_some() {
+                return unsupported(
+                    "a SQL function body cannot take its LIMIT or OFFSET from a parameter",
                 );
             }
             if crate::params::parameter_count(&ast::Statement::Select(select)) > param_count {

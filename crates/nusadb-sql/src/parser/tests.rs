@@ -7418,3 +7418,27 @@ fn alter_role_rename_parse() {
         Ok(ast::Statement::AlterRole(_))
     ));
 }
+
+#[test]
+fn a_sql_function_body_cannot_take_its_limit_from_a_parameter() {
+    let create = |head: &str, body: &str| {
+        format!("{head} FUNCTION f(n INT) RETURNS INT LANGUAGE sql AS '{body}'")
+    };
+    for body in [
+        "SELECT 1 LIMIT $1",
+        "SELECT 1 OFFSET $1",
+        "SELECT n LIMIT 1 OFFSET $1",
+    ] {
+        for head in ["CREATE", "CREATE OR REPLACE"] {
+            let sql = create(head, body);
+            assert!(matches!(parse(&sql), Err(Error::Unsupported(_))), "{sql}");
+        }
+    }
+    for body in ["SELECT 1 LIMIT 0", "SELECT n WHERE n > 0 OFFSET 1"] {
+        let sql = create("CREATE", body);
+        assert!(
+            matches!(parse(&sql), Ok(ast::Statement::CreateFunction(_))),
+            "{sql}"
+        );
+    }
+}
