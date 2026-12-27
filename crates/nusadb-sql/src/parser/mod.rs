@@ -776,8 +776,8 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     if let Some(result) = recognize_call(sql) {
         return result;
     }
-    // `CREATE [OR REPLACE] FUNCTION ...` / `DROP FUNCTION ...` — a SQL scalar function whose
-    // `SELECT <expr>` body is captured verbatim and inlined at call sites.
+    // `CREATE [OR REPLACE] FUNCTION ...` / `DROP FUNCTION ...`: a SQL scalar function whose
+    // `SELECT` body is captured verbatim.
     if let Some(result) = recognize_create_function(sql) {
         return result;
     }
@@ -5640,8 +5640,9 @@ fn parse_do(sql: &str) -> Result<ast::Statement, Error> {
 }
 
 /// Drive `CREATE [OR REPLACE] FUNCTION name(p type, ...) RETURNS type [LANGUAGE SQL] AS <body>`.
-/// The body must be a `SELECT <expr>` with a single scalar projection and no `FROM`; its
-/// expression is inlined (with `$1..$n` replaced by the call arguments) at each call site.
+/// The body must be a `SELECT` with a single scalar projection and no `FROM`. When that expression
+/// is all it holds, it is inlined (with `$1..$n` replaced by the call arguments) at each call site;
+/// a body with other clauses runs in full for each call.
 fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     use sqlparser::keywords::Keyword;
     use sqlparser::parser::ParserError;

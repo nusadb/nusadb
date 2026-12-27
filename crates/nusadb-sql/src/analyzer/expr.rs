@@ -1143,7 +1143,8 @@ pub(super) fn expanding_sql_function(name: &str) -> Result<InliningFn, Error> {
 /// `$1..$n` and analyze the resulting expression in place of the call, against the caller's scope.
 /// A function that calls itself, directly or through others, is refused: inlining it would not end.
 /// A `STRICT` call whose arguments must each be evaluated once runs per row instead
-/// ([`strict_call_per_row`]).
+/// ([`strict_call_per_row`]), and so does any call of a function whose body is a query rather than
+/// an expression alone ([`super::SqlFunctionBody`]).
 fn analyze_sql_function(
     name: &str,
     func: &crate::analyzer::FunctionDef,
@@ -1175,6 +1176,14 @@ fn analyze_sql_function(
     }
     // Expanding nested calls can take long; a statement timeout or a cancel ends it here.
     crate::cancel::check()?;
+    // A body that is a query rather than an expression alone (`SELECT <expr> WHERE ...`, `... LIMIT
+    // n`, an aggregate, ...) decides by its clauses whether it yields a row, which no expression in
+    // place of the call can say: each call runs the whole of it, as a scalar subquery, over its
+    // arguments' values.
+    let super::SqlFunctionBody::Expr(body) = super::sql_function_body(name, &func.body)? else {
+        let _expanding = expanding_sql_function(name)?;
+        return call_per_row(name, func, args, scope, catalog, aggregates, true);
+    };
     if let Some(call) =
         strict_call_per_row(name, func, args, scope, catalog, aggregates.as_deref_mut())?
     {
@@ -1197,21 +1206,10 @@ fn analyze_sql_function(
     let _body_names_are_the_functions = super::pause_bindings();
     // The body is the function's text, looked up wherever it is called.
     super::reading_stored_text(false, || {
-        // The body parsed + validated to `SELECT <expr>` at creation; extract its expression.
-        let ast::Statement::Select(select) = crate::parse(&func.body)? else {
-            return Err(Error::Unsupported(format!(
-                "function `{name}` body is not a SELECT"
-            )));
-        };
-        let Some(ast::SelectItem::Expr { expr, .. }) = select.projection.into_iter().next() else {
-            return Err(Error::Unsupported(format!(
-                "function `{name}` body has no scalar expression"
-            )));
-        };
         let mut inlined = if func.attributes.strict {
-            strict_body(expr, func.param_count)
+            strict_body(body, func.param_count)
         } else {
-            expr
+            body
         };
         // An argument with no type of its own (a NULL, or a parameter being described) takes the
         // declared type of its parameter, so the body types as the signature says.
@@ -1264,10 +1262,7 @@ pub(super) fn sql_function_body_bindings(
     path: &[String],
     catalog: &dyn Catalog,
 ) -> crate::analyzer::NameBindings {
-    let Ok(ast::Statement::Select(select)) = crate::parse(body) else {
-        return crate::analyzer::NameBindings::default();
-    };
-    let Some(ast::SelectItem::Expr { mut expr, .. }) = select.projection.into_iter().next() else {
+    let Ok(body) = super::sql_function_body("", body) else {
         return crate::analyzer::NameBindings::default();
     };
     let args: Vec<ast::Expr> = param_types
@@ -1282,7 +1277,14 @@ pub(super) fn sql_function_body_bindings(
             })
         })
         .collect();
-    crate::params::substitute_param_exprs(&mut expr, &args, param_names);
+    // A body that is a query binds the names of all its clauses, as each call runs them all.
+    let expr = match body {
+        super::SqlFunctionBody::Expr(mut expr) => {
+            crate::params::substitute_param_exprs(&mut expr, &args, param_names);
+            expr
+        },
+        super::SqlFunctionBody::Query(select) => super::query_call(*select, &args, param_names),
+    };
     let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
         bindings: crate::analyzer::NameBindings::default(),
         path: path.to_vec(),

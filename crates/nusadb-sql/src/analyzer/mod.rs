@@ -49,6 +49,7 @@ mod describe_mode;
 mod dml;
 mod expr;
 mod select;
+mod sql_function_body;
 mod typecheck;
 mod via_parent;
 mod view_path;
@@ -57,6 +58,7 @@ use ddl::*;
 use dml::*;
 use expr::*;
 use select::*;
+pub(crate) use sql_function_body::{SqlFunctionBody, query_call, sql_function_body};
 use typecheck::*;
 pub use view_path::{NameBindings, RoutineNames};
 use window::*;
@@ -888,10 +890,11 @@ pub struct PolicyDef {
 
 /// A SQL scalar function as the [`Catalog`] reports it for inlining.
 ///
-/// The body is the canonical SQL of a `SELECT <expr>` (a single scalar projection, no `FROM`). When a
-/// call `name(args)` is analyzed, the body's projection expression is extracted, its `$1..$n`
-/// placeholders are replaced with the call's argument expressions, and the result is analyzed in
-/// place of the call — so a SQL function composes exactly like a built-in.
+/// The body is the canonical SQL of a `SELECT` of a single scalar projection with no `FROM`. When a
+/// call `name(args)` of a body that is `SELECT <expr>` alone is analyzed, the expression is
+/// extracted, its `$1..$n` placeholders are replaced with the call's argument expressions, and the
+/// result is analyzed in place of the call, so a SQL function composes exactly like a built-in. A
+/// body with any other clause runs in full for each call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDef {
     /// The schema the function lives in.

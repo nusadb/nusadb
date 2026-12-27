@@ -3183,15 +3183,16 @@ pub struct NusaCallDef {
     /// Declared parameter names (folded), bound to the arguments positionally (`$1`..`$n`) and by name.
     pub param_names: Vec<String>,
     /// The body text, parsed on invocation: a NusaScript `BEGIN … END` block, or a SQL function's
-    /// `SELECT <expr>` (see `sql_body`).
+    /// `SELECT` (see `sql_body`).
     pub body: String,
     /// The declared return type; the `RETURN` value is coerced to it and it is the call's `ty`.
     pub return_type: ColumnType,
     /// Whether the function is `STRICT`: a call with a `NULL` argument is `NULL` and the body
     /// does not run.
     pub strict: bool,
-    /// Whether `body` is a SQL function's `SELECT <expr>` rather than a NusaScript block: a SQL
-    /// function whose call is not inlined, so that each argument is evaluated once.
+    /// Whether `body` is a SQL function's `SELECT` rather than a NusaScript block: a SQL function
+    /// whose call is not inlined, so that each argument is evaluated once or because its body is a
+    /// query that runs in full.
     pub sql_body: bool,
     /// What the body's names resolve through (see [`crate::analyzer::RoutineNames`]).
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,

@@ -147,9 +147,9 @@ fn invoke_nusa_function(
     )
 }
 
-/// Run the body of the SQL function `def` (`SELECT <expr>`) over the evaluated `arg_values`, of the
-/// types `arg_types`, for a call that is not inlined so that each argument is evaluated once; the
-/// result is coerced to the declared return type.
+/// Run the body of the SQL function `def` over the evaluated `arg_values`, of the types `arg_types`,
+/// for a call that is not inlined: so that each argument is evaluated once, or because the body is a
+/// query that runs in full; the result is coerced to the declared return type.
 fn invoke_sql_function(
     def: &crate::planner::NusaCallDef,
     arg_values: &[ast::Value],
@@ -157,8 +157,7 @@ fn invoke_sql_function(
 ) -> Result<ast::Value, Error> {
     let Some(ctx) = EXEC_CONTEXT.with(Cell::get) else {
         return Err(Error::Unsupported(format!(
-            "function `{}` cannot be called in this context with an argument that must be \
-             evaluated once",
+            "function `{}` cannot be called in this context",
             def.name
         )));
     };

@@ -2743,8 +2743,13 @@ For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` 
 ### Functions
 
 A function is `LANGUAGE SQL` (the default) or NusaScript (`LANGUAGE nusascript`; `plpgsql` is
-accepted as an alias). A SQL body is a single `SELECT <expression>` without `FROM`, inlined at
-each call site (a `STRICT` function's call may run per row instead, see below). A NusaScript body
+accepted as an alias). A SQL body is a `SELECT` of a single expression without `FROM`. A body that
+is the expression alone, `SELECT <expression>`, is inlined at each call site (a `STRICT` function's
+call may run per row instead, see below). A body may also have `WHERE`, `GROUP BY`, `HAVING`,
+`ORDER BY`, `LIMIT`, `FETCH FIRST`, `OFFSET`, `DISTINCT` and a `WITH` clause, and its expression may
+aggregate, compute over a window or return a set; such a body is a query, and each call runs all
+of it (see [SQL function bodies that are queries](#sql-function-bodies-that-are-queries)). A
+NusaScript body
 is a `BEGIN ... END` block whose `RETURN <expr>` produces the value, coerced to the declared
 `RETURNS` type; it may run several statements, branch, loop, and
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
@@ -2959,6 +2964,49 @@ describe step of the extended protocol, which drivers send before running a stat
 parameters, is stopped by neither, nor by closing the connection: the expansion keeps one server
 thread busy until it ends, without slowing other sessions. An earlier release stopped the expansion
 in neither protocol.
+
+#### SQL function bodies that are queries
+
+A SQL function whose body is more than `SELECT <expression>` is never inlined. Each call evaluates
+its arguments once, then runs the whole body with their values in place of the parameters, as a
+scalar subquery: no row gives `NULL`, one row gives its value converted to the declared `RETURNS`
+type, and more than one row is `21000`. A call runs once for each row it is called for, wherever it
+is: the select list, `WHERE`, `GROUP BY`, `RETURNING`, a view, a policy or an aggregate's argument.
+
+```sql
+CREATE FUNCTION may_read() RETURNS BOOLEAN AS $$
+  SELECT true WHERE EXISTS (SELECT 1 FROM grants WHERE who = current_user)
+$$;
+SELECT may_read();     -- NULL while grants holds no row for the caller
+
+CREATE FUNCTION positive(x INT) RETURNS INT AS $$ SELECT x WHERE x > 0 $$;
+SELECT positive(5), positive(-5);   -- 5, NULL
+
+CREATE FUNCTION top_of(n INT) RETURNS INT AS $$
+  SELECT generate_series(1, n) ORDER BY 1 DESC LIMIT 1
+$$;
+SELECT top_of(4);      -- 4
+```
+
+`SELECT 1 LIMIT 0` and `SELECT 1 OFFSET 1` are `NULL`, `SELECT x GROUP BY x HAVING x > 1` is `NULL`
+for `x = 1`, and an aggregate computes over the call's one row: a body `SELECT sum(x)` returns `x`,
+and `SELECT count(*) WHERE false` returns `0`. A `STRICT` function still returns `NULL` for a `NULL`
+argument without running the body. The parameters are replaced in the body's own clauses, by name
+and as `$1..$n`, but not inside a subquery of the body, as for an inlined body; a name that is
+neither a parameter nor a column of a table the body reads fails with `42703`, as in the per-row
+call above. A `LIMIT` or `OFFSET` taken from a parameter (`LIMIT $1`) is not accepted (`0A000`),
+nor are a set operation (`UNION`, `INTERSECT`, `EXCEPT`) or `VALUES` as the body.
+
+Such a call costs about as much as running its query once for each row. When the expression alone
+can give the answer, write it so and the call is inlined: `SELECT EXISTS (SELECT 1 FROM grants
+WHERE who = current_user)` instead of `SELECT true WHERE EXISTS (...)`, and `SELECT CASE WHEN x > 0
+THEN x END` instead of `SELECT x WHERE x > 0`.
+
+An earlier release ran only the expression of such a body and left its other clauses out, so a
+policy calling `may_read()` above showed every row. A function it made runs its whole body under
+this release, with nothing to change, and a call may now return `NULL`, or fail with `21000`, where
+it returned the expression. One it made with a `LIMIT` or `OFFSET` taken from a parameter is
+refused with `0A000` when it is called; replace it with `CREATE OR REPLACE FUNCTION`.
 
 ### Procedures and `CALL`
 
