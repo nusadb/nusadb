@@ -55,7 +55,7 @@ pub(super) fn script_body_bindings(
     });
     let (((), mut reads), bindings) = super::recording_bindings(|| {
         super::recording_body_reads(|| {
-            super::view_path::in_routine_body_of(catalog, &names, false, |body| {
+            super::view_path::in_routine_body_of(catalog, &names, super::Temporary::None, |body| {
                 for mut statement in statements {
                     let mut scrub = super::body_relations::Scrub::new(&vars, true);
                     scrub.statement(&mut statement);

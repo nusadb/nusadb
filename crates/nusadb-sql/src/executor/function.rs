@@ -495,9 +495,40 @@ pub(super) struct RunningBody {
     pub temporary_last: bool,
     /// The routine or trigger, as an error from one of its statements names it.
     pub label: std::sync::Arc<str>,
+    /// The temporary tables this run of a function's body made, which its statements read after
+    /// its path.
+    pub made: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 impl RunningBody {
+    /// Which tables of the session's temporary schema its statements read by a name its record and
+    /// its path do not hold: any for a procedure, those it made for a function, none for a
+    /// trigger's action (which makes none).
+    pub(super) fn temporary(&self) -> crate::analyzer::Temporary {
+        if self.temporary_last {
+            return crate::analyzer::Temporary::Any;
+        }
+        let made = self.made.borrow();
+        if made.is_empty() {
+            crate::analyzer::Temporary::None
+        } else {
+            crate::analyzer::Temporary::Made(made.clone())
+        }
+    }
+
+    /// Note that `stmt`, one of its statements about to run, makes the temporary table it names.
+    pub(super) fn note_made(&self, stmt: &crate::ast::Statement) {
+        if let crate::ast::Statement::CreateTable(create) = stmt
+            && create.temporary
+            && create.schema.is_none()
+        {
+            let mut made = self.made.borrow_mut();
+            if !made.contains(&create.name) {
+                made.push(create.name.clone());
+            }
+        }
+    }
+
     /// Refuse to run it while its record keeps it frozen
     /// ([`crate::analyzer::RoutineNames::frozen_error`]).
     ///

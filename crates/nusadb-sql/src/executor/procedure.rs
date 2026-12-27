@@ -304,6 +304,7 @@ pub(super) fn run_call(
             crate::analyzer::qualified_display(&proc.schema, &proc.name)
         )
         .into(),
+        made: std::rc::Rc::default(),
     };
     body.refuse_frozen()?;
     let values = super::function::running_body(Some(body), || {

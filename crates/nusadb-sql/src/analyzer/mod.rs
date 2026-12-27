@@ -63,7 +63,9 @@ pub(crate) use sql_function_body::{
     SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
 };
 use typecheck::*;
-pub use view_path::{ABSENT_OWNER, Frozen, NameBindings, RoutineNames, distrusted_schema};
+pub use view_path::{
+    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, Temporary, distrusted_schema,
+};
 use window::*;
 
 /// Schema-resolution port used by the analyzer.
@@ -3821,10 +3823,10 @@ pub(super) fn note_body_unresolved(kind: ReadKind, name: &str) {
 pub(crate) fn in_routine_body_of<R>(
     inner: &dyn Catalog,
     names: &std::sync::Arc<RoutineNames>,
-    temporary_last: bool,
+    temporary: Temporary,
     work: impl FnOnce(&dyn Catalog) -> R,
 ) -> R {
-    view_path::in_routine_body_of(inner, names, temporary_last, work)
+    view_path::in_routine_body_of(inner, names, temporary, work)
 }
 
 /// `error`, from a statement of the routine or trigger `label`, naming it when what failed to

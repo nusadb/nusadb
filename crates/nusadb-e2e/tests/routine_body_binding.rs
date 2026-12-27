@@ -286,6 +286,28 @@ async fn a_procedure_body_resolves_through_its_path() {
     refused(alice, "CALL more(NULL)", "42P01").await;
 }
 
+/// A NusaScript function reads a temporary table its own call makes, whichever statement of the
+/// body reads or writes it, and another call makes and reads it again.
+#[tokio::test]
+async fn a_function_reads_a_temporary_table_its_call_makes() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE FUNCTION mktemp() RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
+         CREATE TEMP TABLE tt (x INT); INSERT INTO tt VALUES (1), (2); \
+         UPDATE tt SET x = x + 1; RETURN (SELECT sum(x) FROM tt); END $$",
+        "CREATE FUNCTION mkdrop() RETURNS BIGINT LANGUAGE nusascript AS $$ \
+         BEGIN DECLARE n BIGINT; CREATE TEMP TABLE scratch (x INT); \
+         INSERT INTO scratch VALUES (7); SELECT count(*) INTO n FROM scratch; \
+         DROP TABLE scratch; RETURN n; END $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    assert_eq!(one(&mut db.root, "SELECT mktemp()").await, "5");
+    assert_eq!(one(&mut db.root, "SELECT count(*) FROM tt").await, "2");
+    assert_eq!(one(&mut db.root, "SELECT mkdrop()").await, "1");
+    assert_eq!(one(&mut db.root, "SELECT mkdrop()").await, "1");
+}
+
 /// A table the body was bound to holds up its drop, though another schema on the caller's or the
 /// routine's path holds one of the name; `CREATE OR REPLACE` and `ALTER FUNCTION ... OWNER TO` bind
 /// the body again, to what its names resolve to then, and what it no longer reads drops.

@@ -617,17 +617,16 @@ impl RoutineNames {
 }
 
 /// Run `work` as the analysis of a routine body whose names `names` hold, over `inner`, with the
-/// catalog that resolves them (see [`Bound::routine_body`]). `temporary_last` lets a name the
-/// record and the path do not hold be found in the session's temporary schema (a procedure's
-/// body).
+/// catalog that resolves them (see [`Bound::routine_body`]). `temporary` says which tables of the
+/// session's temporary schema a name the record and the path do not hold may be found in.
 pub(super) fn in_routine_body_of<R>(
     inner: &dyn Catalog,
     names: &Arc<RoutineNames>,
-    temporary_last: bool,
+    temporary: Temporary,
     work: impl FnOnce(&dyn Catalog) -> R,
 ) -> R {
     let mark = super::new_body_mark();
-    let bound = Bound::routine_body(inner, Arc::clone(names), mark, temporary_last);
+    let bound = Bound::routine_body(inner, Arc::clone(names), mark, temporary);
     super::reading_routine_body(Some(mark), || work(&bound))
 }
 
@@ -749,6 +748,30 @@ fn missing_type_name(message: &str) -> Option<&str> {
     (!name.contains('.')).then_some(name)
 }
 
+/// Which tables of the session's temporary schema a routine body reads by a name its record and
+/// its path do not hold.
+#[derive(Debug, Clone, Default)]
+pub enum Temporary {
+    /// None: the body of a trigger's action, or a function's while its names are recorded.
+    #[default]
+    None,
+    /// Any (a procedure's body).
+    Any,
+    /// Those of these names: the temporary tables the running call of a function made.
+    Made(Vec<String>),
+}
+
+impl Temporary {
+    /// Whether the body may read the session's temporary table `name`.
+    fn reaches(&self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Made(names) => names.iter().any(|made| made == name),
+        }
+    }
+}
+
 /// What a [`Bound`] made for a routine body resolves through.
 struct Body {
     /// The mark of the body (see [`super::routine_body`]): the catalog answers for the body's own
@@ -756,8 +779,8 @@ struct Body {
     mark: u64,
     /// The record: the bindings and the schemas a name the bindings do not hold is looked up in.
     names: Arc<RoutineNames>,
-    /// Whether the session's temporary schema is looked in after the path.
-    temporary_last: bool,
+    /// Which tables of the session's temporary schema are looked in after the path.
+    temporary: Temporary,
 }
 
 impl Body {
@@ -816,7 +839,7 @@ impl<'a> Bound<'a> {
         inner: &'a dyn Catalog,
         names: Arc<RoutineNames>,
         mark: u64,
-        temporary_last: bool,
+        temporary: Temporary,
     ) -> Self {
         Self {
             inner,
@@ -825,7 +848,7 @@ impl<'a> Bound<'a> {
             body: Some(Body {
                 mark,
                 names,
-                temporary_last,
+                temporary,
             }),
         }
     }
@@ -870,9 +893,9 @@ impl<'a> Bound<'a> {
             .is_some_and(|schema| self.shut(schema))
     }
 
-    /// The session's temporary schema, when the body looks in it after its path.
-    fn temporary_after(&self, body: &Body) -> Option<String> {
-        if body.temporary_last {
+    /// The session's temporary schema, when the body looks in it after its path for `name`.
+    fn temporary_after(&self, body: &Body, name: &str) -> Option<String> {
+        if body.temporary.reaches(name) {
             self.inner.temp_schema()
         } else {
             None
@@ -900,7 +923,7 @@ impl<'a> Bound<'a> {
         if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
             return Some(schema.clone());
         }
-        if let Some(temp) = self.temporary_after(body)
+        if let Some(temp) = self.temporary_after(body, name)
             && !matches!(self.inner.lookup_table_in(&temp, name), Ok(None))
         {
             return Some(temp);
@@ -921,7 +944,7 @@ impl<'a> Bound<'a> {
         if let Some(schema) = body.path().iter().find(|schema| holds(schema)) {
             return Some(schema.clone());
         }
-        if let Some(temp) = self.temporary_after(body)
+        if let Some(temp) = self.temporary_after(body, name)
             && holds(&temp)
         {
             return Some(temp);
@@ -1122,7 +1145,9 @@ impl Catalog for Bound<'_> {
     fn search_path(&self) -> Vec<String> {
         if let Some(body) = self.answering_body() {
             let mut path = body.path().to_vec();
-            path.extend(self.temporary_after(body));
+            if matches!(body.temporary, Temporary::Any) {
+                path.extend(self.inner.temp_schema());
+            }
             return path;
         }
         self.inner.search_path()

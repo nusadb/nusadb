@@ -313,9 +313,14 @@ pub(super) fn action_body_names(
     let _ = substitute_row_refs(&mut stmt, &refs);
     let (((), mut reads), bindings) = crate::analyzer::recording_bindings(|| {
         crate::analyzer::recording_body_reads(|| {
-            crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
-                crate::analyzer::analyze_action_in(stmt, body);
-            });
+            crate::analyzer::in_routine_body_of(
+                &catalog,
+                &names,
+                crate::analyzer::Temporary::None,
+                |body| {
+                    crate::analyzer::analyze_action_in(stmt, body);
+                },
+            );
         })
     });
     let bindings = crate::analyzer::settled_action_bindings(bindings, &mut reads);
@@ -1702,6 +1707,7 @@ fn fire_one(
             crate::analyzer::qualified_display(&trig.on.0, &trig.on.1)
         )
         .into(),
+        made: std::rc::Rc::default(),
     };
     body.refuse_frozen()?;
     super::function::running_body(Some(body), || {
@@ -1778,6 +1784,7 @@ fn fire_trigger_function(
             crate::analyzer::qualified_display(&def.schema, func_name)
         )
         .into(),
+        made: std::rc::Rc::default(),
     };
     body.refuse_frozen()?;
     let (env, returned) = super::function::running_body(Some(body), || {

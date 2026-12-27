@@ -7558,15 +7558,18 @@ fn analyze_routine_statement(
 ) -> Result<crate::planner::LogicalPlan, Error> {
     let catalog = ExecCatalog::for_routine_body(engine, txn);
     match function::running() {
-        Some(running) => crate::analyzer::in_routine_body_of(
-            &catalog,
-            &running.names,
-            running.temporary_last,
-            |body| crate::analyze(stmt, body),
-        )
-        .map_err(|error| {
-            crate::analyzer::explain_dropped(error, &catalog, &running.names, &running.label)
-        }),
+        Some(running) => {
+            running.note_made(&stmt);
+            crate::analyzer::in_routine_body_of(
+                &catalog,
+                &running.names,
+                running.temporary(),
+                |body| crate::analyze(stmt, body),
+            )
+            .map_err(|error| {
+                crate::analyzer::explain_dropped(error, &catalog, &running.names, &running.label)
+            })
+        },
         None => crate::analyze(stmt, &catalog),
     }
 }
@@ -7588,7 +7591,7 @@ fn routine_unqualified_table(
         Some(running) => crate::analyzer::in_routine_body_of(
             &catalog,
             &running.names,
-            running.temporary_last,
+            running.temporary(),
             |body| body.lookup_table(name),
         ),
         None => crate::analyzer::unqualified_table(name, &catalog),

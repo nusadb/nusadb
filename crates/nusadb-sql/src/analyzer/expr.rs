@@ -1287,7 +1287,7 @@ fn analyze_sql_function(
         // it is called from, and inside its subqueries it reads no scope of the caller's.
         // Nor does it read a common table expression of the caller's in place of a table.
         let params = super::BodyParams::here(name, &func.param_names, nested, site.params.clone());
-        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
+        super::view_path::in_routine_body_of(catalog, &func.names, super::Temporary::None, |body| {
             super::with_body_names(super::body_scopes_hidden(), Some(params), || {
                 super::with_cte_frame(&super::no_cte_frame(), || {
                     analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
@@ -1406,18 +1406,28 @@ pub(super) fn sql_function_body_bindings(
     let (((), reads), bindings) = super::recording_bindings(|| {
         super::recording_body_reads(|| {
             super::reading_rows(true, || {
-                super::view_path::in_routine_body_of(catalog, &names, false, |body| {
-                    let vars = std::collections::HashSet::new();
-                    let mut scrub = super::body_relations::Scrub::new(&vars, true);
-                    scrub.expr(&mut expr);
-                    super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
-                        let mut aggregates = Vec::new();
-                        let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
-                    });
-                    for (schema, name) in &scrub.relations {
-                        super::body_relations::touch(schema.as_deref(), name, body);
-                    }
-                });
+                super::view_path::in_routine_body_of(
+                    catalog,
+                    &names,
+                    super::Temporary::None,
+                    |body| {
+                        let vars = std::collections::HashSet::new();
+                        let mut scrub = super::body_relations::Scrub::new(&vars, true);
+                        scrub.expr(&mut expr);
+                        super::with_body_names(
+                            super::enclosing_scopes_hidden(),
+                            Some(params),
+                            || {
+                                let mut aggregates = Vec::new();
+                                let _ =
+                                    analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
+                            },
+                        );
+                        for (schema, name) in &scrub.relations {
+                            super::body_relations::touch(schema.as_deref(), name, body);
+                        }
+                    },
+                );
             });
         })
     });
@@ -1608,7 +1618,7 @@ fn prepared_sql_body(
     let mut aggregates = Vec::new();
     let typed = super::reading_stored_text(false, || {
         let params = super::BodyParams::here(name, &func.param_names, args.clone(), None);
-        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
+        super::view_path::in_routine_body_of(catalog, &func.names, super::Temporary::None, |body| {
             super::with_body_names(hidden, Some(params), || {
                 super::with_cte_frame(&super::no_cte_frame(), || {
                     analyze_expr_agg(&expr, &scope, body, None, Some(&mut aggregates))

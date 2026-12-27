@@ -2973,8 +2973,9 @@ another schema's object of the name never stands in for it. A function, type or 
 named nothing when the routine was made is looked up in the kept schemas, in order, when it runs.
 The `search_path` of the calling session plays no part, and neither do its temporary tables and
 sequences, except that a procedure's statements look in the session's temporary schema after the
-kept schemas, so that a procedure can work with a temporary table it makes; a temporary table never
-hides an object the kept schemas hold. A routine is never looked up in a temporary schema, and neither is a type, which no
+kept schemas, so that a procedure can work with a temporary table it makes, and a NusaScript
+function's statements look there for a temporary table the same call of the function made with
+`CREATE TEMP TABLE`; a temporary table never hides an object the kept schemas hold. A routine is never looked up in a temporary schema, and neither is a type, which no
 temporary schema holds.
 
 A routine whose body reads an unqualified table or view that no kept schema holds when it is made
