@@ -177,19 +177,22 @@ async fn a_function_a_policy_calls_holds_up_the_drop_of_what_it_reads() {
 
 /// A function made under the default path keeps the schema named after its owner in its path. Once
 /// that schema is dropped and `alice`, who may make schemas, makes one of the name, the function
-/// passes over it: a name its body did not bind when it was made is not answered by her table.
+/// passes over it: a function name its body did not bind when it was made (one made later) is not
+/// answered by hers.
 #[tokio::test]
 async fn a_routine_passes_over_a_schema_another_role_made_under_a_kept_name() {
     let mut db = Db::new().await;
     let mut bob = readers(&mut db).await;
     for sql in [
         "CREATE SCHEMA \"nusadb-root\"",
-        // Made before the table it reads exists, so the name is looked up in the kept path.
-        "CREATE FUNCTION public.late() RETURNS BOOLEAN LANGUAGE nusascript AS \
-         $$ BEGIN RETURN (SELECT bool_or(open) FROM gate_late); END $$",
         "CREATE TABLE public.gate_late (open BOOLEAN)",
         "INSERT INTO public.gate_late VALUES (false)",
         "GRANT SELECT ON public.gate_late TO bob",
+        // Made before the function it calls exists, so the name is looked up in the kept path.
+        "CREATE FUNCTION public.late() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN gate_late_open(); END $$",
+        "CREATE FUNCTION public.gate_late_open() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT (SELECT bool_or(open) FROM gate_late) $$",
     ] {
         ok(&mut db.root, sql).await;
     }
@@ -204,10 +207,16 @@ async fn a_routine_passes_over_a_schema_another_role_made_under_a_kept_name() {
 
     ok(&mut db.root, "DROP SCHEMA \"nusadb-root\"").await;
     plant(&mut db.alice, "\"nusadb-root\"", "gate_late").await;
+    ok(
+        &mut db.alice,
+        "CREATE FUNCTION \"nusadb-root\".gate_late_open() RETURNS BOOLEAN LANGUAGE sql AS \
+         $$ SELECT true $$",
+    )
+    .await;
     assert_eq!(one(&mut bob, COUNT).await, "0");
     assert_eq!(one(&mut db.root, "SELECT late()").await, "false");
 
-    // It reads the default schema's table, which goes on deciding.
+    // It calls the default schema's function, which goes on deciding.
     ok(&mut db.root, "UPDATE public.gate_late SET open = true").await;
     assert_eq!(one(&mut bob, COUNT).await, "2");
 }

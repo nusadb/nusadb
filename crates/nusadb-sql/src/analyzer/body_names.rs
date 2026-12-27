@@ -5,10 +5,16 @@
 //!
 //! Each statement of the body is analyzed under the routine's path while the bindings are
 //! recorded, and each expression a script evaluates (a `DECLARE` default, an assignment, a
-//! condition, a `RETURN` value) as a `SELECT` of it. Variables and parameters are not known yet, so
-//! an analysis stops at the first name it cannot resolve; what it reached is bound, and the rest is
-//! looked up in the path when the routine runs, as before.
+//! condition, a `RETURN` value) as a `SELECT` of it. A reference to a name the routine scopes (a
+//! parameter, a variable, a loop variable, a `SELECT ... INTO` target, a field of `NEW` or `OLD`,
+//! a trigger variable) is read as `NULL` first, as the routine binds it to a value when it runs.
+//! Every relation the statement names is then resolved as well, whether or not its analysis
+//! reached it ([`super::body_relations`]), so each is bound to what it finds now, or noted as found
+//! nowhere ([`BodyReads::unresolved`]): a routine that reads a relation found nowhere is kept
+//! frozen until it is replaced ([`super::Frozen::Missing`]), as a relation made later under the
+//! name may be anyone's.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{BodyReads, Catalog, NameBindings, RoutineNames};
@@ -22,15 +28,19 @@ use crate::parser::{RaiseText, ScriptBlock, ScriptStmt};
 /// not parse binds nothing.
 pub(super) fn script_body_bindings(
     body: &str,
+    params: &[String],
     path: &[String],
     catalog: &dyn Catalog,
 ) -> (NameBindings, BodyReads) {
     let mut statements = Vec::new();
+    let mut vars: HashSet<String> = params.iter().cloned().collect();
+    vars.extend(ROUTINE_SCOPED.iter().map(|&name| name.to_owned()));
     if crate::parser::is_script(body) {
         let Ok(block) = crate::parser::parse_script(body) else {
             return (NameBindings::default(), BodyReads::default());
         };
         collect_block(&block, &mut statements);
+        scoped_block(&block, &mut vars);
     } else if let Ok(list) = crate::parser::parse_statements(body) {
         statements = list;
     }
@@ -46,22 +56,103 @@ pub(super) fn script_body_bindings(
     let (((), mut reads), bindings) = super::recording_bindings(|| {
         super::recording_body_reads(|| {
             super::view_path::in_routine_body_of(catalog, &names, false, |body| {
-                for statement in statements {
+                for mut statement in statements {
+                    let mut scrub = super::body_relations::Scrub::new(&vars, true);
+                    scrub.statement(&mut statement);
                     let rows = super::reads_rows(&statement);
                     let _ = super::reading_rows(rows, || crate::analyze(statement, body));
+                    for (schema, name) in &scrub.relations {
+                        if !is_made(&made, schema.as_deref(), name) {
+                            super::body_relations::touch(schema.as_deref(), name, body);
+                        }
+                    }
                 }
             });
         })
     });
+    let bindings = settled(bindings, &mut reads, &made);
+    (bindings, reads)
+}
+
+/// The names a NusaScript body scopes whatever it declares: the rows and variables of a trigger
+/// function.
+const ROUTINE_SCOPED: &[&str] = &[
+    "new",
+    "old",
+    "tg_op",
+    "tg_name",
+    "tg_when",
+    "tg_level",
+    "tg_table_name",
+    "tg_table_schema",
+    "tg_relname",
+    "tg_nargs",
+    "tg_argv",
+];
+
+/// Whether the relation `name` (of `schema` when one is written) is one `made` holds: a body reads
+/// what it makes itself as it makes it, wherever its path puts it.
+fn is_made(made: &[(Option<String>, String)], schema: Option<&str>, name: &str) -> bool {
+    made.iter().any(|(made_schema, made_name)| {
+        made_name == name
+            && (made_schema.is_none() || schema.is_none() || made_schema.as_deref() == schema)
+    })
+}
+
+/// `bindings`, and `reads` with what the body makes left out.
+pub(super) fn settled(
+    bindings: NameBindings,
+    reads: &mut BodyReads,
+    made: &[(Option<String>, String)],
+) -> NameBindings {
     reads
         .unresolved
-        .retain(|(_, name)| !made.iter().any(|(_, made)| made == name));
-    reads.qualified.retain(|(_, schema, name)| {
-        !made
-            .iter()
-            .any(|(s, made)| made == name && s.as_deref() == Some(schema.as_str()))
-    });
-    (bindings, reads)
+        .retain(|(_, name)| !is_made(made, None, name));
+    reads
+        .qualified
+        .retain(|(_, schema, name)| !is_made(made, Some(schema), name));
+    bindings
+}
+
+/// The names `block` scopes, into `vars`: each variable it declares, each loop variable, each
+/// `SELECT ... INTO` target and each name it assigns to.
+fn scoped_block(block: &ScriptBlock, vars: &mut HashSet<String>) {
+    scoped(&block.body, vars);
+    if let Some(handler) = &block.handler {
+        scoped(handler, vars);
+    }
+}
+
+/// [`scoped_block`] for a list of statements.
+fn scoped(stmts: &[ScriptStmt], vars: &mut HashSet<String>) {
+    fn add(vars: &mut HashSet<String>, name: &str) {
+        vars.insert(name.split('.').next().unwrap_or(name).to_owned());
+    }
+    for stmt in stmts {
+        match stmt {
+            ScriptStmt::Declare { name, .. } | ScriptStmt::Assign { name, .. } => add(vars, name),
+            ScriptStmt::SelectInto { targets, .. } => {
+                for target in targets {
+                    add(vars, target);
+                }
+            },
+            ScriptStmt::For { var, body, .. } => {
+                add(vars, var);
+                scoped(body, vars);
+            },
+            ScriptStmt::If { arms, els } => {
+                for (_, body) in arms {
+                    scoped(body, vars);
+                }
+                if let Some(body) = els {
+                    scoped(body, vars);
+                }
+            },
+            ScriptStmt::While { body, .. } => scoped(body, vars),
+            ScriptStmt::Block(block) => scoped_block(block, vars),
+            _ => {},
+        }
+    }
 }
 
 /// The relations and sequences `statements` make, as `(schema written, name)`.

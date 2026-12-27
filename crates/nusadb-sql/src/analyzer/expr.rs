@@ -1394,7 +1394,7 @@ pub(super) fn sql_function_body_bindings(
         },
         super::SqlFunctionBody::Query(select) => super::query_call(*select, &args, param_names),
     };
-    let Ok(expr) = expr else {
+    let Ok(mut expr) = expr else {
         return Default::default();
     };
     let names = std::sync::Arc::new(crate::analyzer::RoutineNames {
@@ -1407,10 +1407,16 @@ pub(super) fn sql_function_body_bindings(
         super::recording_body_reads(|| {
             super::reading_rows(true, || {
                 super::view_path::in_routine_body_of(catalog, &names, false, |body| {
+                    let vars = std::collections::HashSet::new();
+                    let mut scrub = super::body_relations::Scrub::new(&vars, true);
+                    scrub.expr(&mut expr);
                     super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
                         let mut aggregates = Vec::new();
                         let _ = analyze_expr_agg(&expr, &[], body, None, Some(&mut aggregates));
                     });
+                    for (schema, name) in &scrub.relations {
+                        super::body_relations::touch(schema.as_deref(), name, body);
+                    }
                 });
             });
         })

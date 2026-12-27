@@ -42,6 +42,7 @@ use crate::planner::{
 };
 
 mod body_names;
+mod body_relations;
 mod cte_refs;
 mod dcl;
 mod ddl;
@@ -1327,6 +1328,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 .filter(|p| p.mode.is_output())
                 .map(|p| p.name.clone())
                 .collect();
+            let every_param: Vec<String> = cp.params.iter().map(|p| p.name.clone()).collect();
             let params = cp
                 .params
                 .into_iter()
@@ -1347,10 +1349,11 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 names: {
                     let path = routine_creation_path(catalog);
                     let (bindings, reads) =
-                        body_names::script_body_bindings(&cp.body, &path, catalog);
+                        body_names::script_body_bindings(&cp.body, &every_param, &path, catalog);
                     RoutineNames {
                         bindings,
                         path,
+                        frozen: reads.missing_now(),
                         qualified: reads.schemas,
                         ..Default::default()
                     }
@@ -1440,7 +1443,8 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 note_shadowed_parameters(&cf.name, &param_names, &shadowed);
                 bindings
             } else {
-                body_names::script_body_bindings(&cf.body, &path, catalog)
+                let param_names: Vec<String> = cf.params.iter().map(|p| p.name.clone()).collect();
+                body_names::script_body_bindings(&cf.body, &param_names, &path, catalog)
             };
             Ok(LogicalPlan::CreateFunction(CreateFunctionPlan {
                 schema,
@@ -1457,6 +1461,7 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
                 names: RoutineNames {
                     bindings,
                     path,
+                    frozen: reads.missing_now(),
                     qualified: reads.schemas,
                     ..Default::default()
                 },
@@ -3617,10 +3622,34 @@ fn note_shadowed_parameters(
 /// [`body_names::script_body_bindings`]).
 pub(crate) fn script_body_bindings(
     body: &str,
+    params: &[String],
     path: &[String],
     catalog: &dyn Catalog,
 ) -> (NameBindings, BodyReads) {
-    body_names::script_body_bindings(body, path, catalog)
+    body_names::script_body_bindings(body, params, path, catalog)
+}
+
+/// Analyze the action statement `stmt` of a trigger, its `NEW` and `OLD` read as `NULL` already,
+/// in `body`, the routine body its names are recorded in, then resolve every relation it names,
+/// whether or not the analysis reached it (see [`body_names`]).
+pub(crate) fn analyze_action_in(mut stmt: ast::Statement, body: &dyn Catalog) {
+    let vars: HashSet<String> = ["new", "old"].map(str::to_owned).into();
+    let mut scrub = body_relations::Scrub::new(&vars, false);
+    scrub.statement(&mut stmt);
+    let rows = reads_rows(&stmt);
+    let _ = reading_rows(rows, || crate::analyze(stmt, body));
+    for (schema, name) in &scrub.relations {
+        body_relations::touch(schema.as_deref(), name, body);
+    }
+}
+
+/// The bindings recorded for a trigger action ([`analyze_action_in`]), and what it reads with what
+/// it makes left out.
+pub(crate) fn settled_action_bindings(
+    bindings: NameBindings,
+    reads: &mut BodyReads,
+) -> NameBindings {
+    body_names::settled(bindings, reads, &[])
 }
 
 /// Whether `stmt` reads or writes rows (a query, `INSERT`, `UPDATE`, `DELETE`, `MERGE`): a name such
@@ -3673,6 +3702,24 @@ pub struct BodyReads {
     /// Each unqualified name of such a statement that no schema of the path held, as
     /// `(kind, name)`, each once.
     pub unresolved: Vec<(ReadKind, String)>,
+}
+
+impl BodyReads {
+    /// What a routine or trigger made now with these reads is refused for: each table or view it
+    /// reads by an unqualified name that no schema of its path holds now. Such a name would be
+    /// looked up in the path when it runs, where a table made later under it may be anyone's, so it
+    /// is refused until it is replaced ([`Frozen::Missing`]). A function it calls, or a sequence
+    /// it names, that does not exist yet is looked up when it runs.
+    #[must_use]
+    pub fn missing_now(&self) -> Option<Frozen> {
+        let missing: Vec<String> = self
+            .unresolved
+            .iter()
+            .filter(|(kind, _)| *kind == ReadKind::Relation)
+            .map(|(kind, name)| format!("{} {name}", kind.word()))
+            .collect();
+        (!missing.is_empty()).then_some(Frozen::Missing(missing))
+    }
 }
 
 thread_local! {

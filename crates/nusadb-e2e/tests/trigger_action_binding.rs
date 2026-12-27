@@ -318,7 +318,8 @@ async fn open_held(
 
 /// A temporary table the action writes when the trigger is made is not bound: another session's
 /// temporary table of the name, while its maker is still connected, and the writer's own after a
-/// restart, are never written; the name resolves through the kept path alone.
+/// restart, are never written. Made over no other table of the name, the trigger is frozen, so a
+/// table made later under it is not written either until the trigger is made again.
 #[tokio::test]
 async fn a_trigger_action_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -350,7 +351,15 @@ async fn a_trigger_action_never_binds_a_temporary_table() {
     let mut root = open(&engine, ROOT).await;
     ok(&mut root, "CREATE TABLE public.tt (v INT)").await;
     ok(&mut root, "GRANT INSERT ON public.tt TO alice").await;
-    ok(&mut alice, "INSERT INTO src VALUES (3)").await;
+    // Made over no table but a temporary one, the trigger stays frozen until it is made again.
+    refused(&mut alice, "INSERT INTO src VALUES (3)", "42P01").await;
+    ok(
+        &mut root,
+        "CREATE OR REPLACE TRIGGER t_src AFTER INSERT ON src FOR EACH ROW \
+         INSERT INTO tt VALUES (NEW.id)",
+    )
+    .await;
+    ok(&mut alice, "INSERT INTO src VALUES (4)").await;
     assert_eq!(one(&mut root, "SELECT count(*) FROM public.tt").await, "1");
     assert_eq!(one(&mut alice, "SELECT count(*) FROM tt").await, "0");
 }

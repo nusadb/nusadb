@@ -262,6 +262,7 @@ fn action_names(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
+            frozen: reads.missing_now(),
             qualified: reads.schemas,
             ..Default::default()
         },
@@ -307,19 +308,17 @@ pub(super) fn action_body_names(
         new: Some(&nulls),
         function_body: false,
     };
-    if substitute_row_refs(&mut stmt, &refs).is_err() {
-        return Ok(Default::default());
-    }
-    let rows = crate::analyzer::reads_rows(&stmt);
-    let (((), reads), bindings) = crate::analyzer::recording_bindings(|| {
+    // A reference to a column the row lacks is read as `NULL` by the analysis below, so the
+    // relations it names are still found.
+    let _ = substitute_row_refs(&mut stmt, &refs);
+    let (((), mut reads), bindings) = crate::analyzer::recording_bindings(|| {
         crate::analyzer::recording_body_reads(|| {
-            crate::analyzer::reading_rows(rows, || {
-                crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
-                    let _ = crate::analyze(stmt, body);
-                });
+            crate::analyzer::in_routine_body_of(&catalog, &names, false, |body| {
+                crate::analyzer::analyze_action_in(stmt, body);
             });
         })
     });
+    let bindings = crate::analyzer::settled_action_bindings(bindings, &mut reads);
     Ok((bindings, reads))
 }
 
@@ -377,6 +376,12 @@ pub(super) fn record_legacy_triggers(
                 "trigger {name} on {}",
                 crate::analyzer::qualified_display(&schema, &table)
             ),
+            owner: crate::rbac::object_owner(
+                engine,
+                txn,
+                ast::ObjectKind::Table,
+                &format!("{schema}.{table}"),
+            )?,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             action_body_names(engine, txn, &schema, &table, &action, path)

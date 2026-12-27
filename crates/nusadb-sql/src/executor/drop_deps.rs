@@ -687,7 +687,9 @@ fn routines_reading(
 /// `schema` of `kind`. The record binding the name to the schema is known; so is the name written
 /// with the schema where only a relation stands ([`Spelling::qualified_relation`]). The name written
 /// with the schema anywhere else, or (without a record) alone (a relation's anywhere, another
-/// object's the way an object of `kind` is spelled), is a reading by text; so is any mention of the
+/// object's the way an object of `kind` is spelled), is a reading by text; so is a relation's name
+/// written alone where a relation stands that a record of a routine still called binds to nothing,
+/// when `schema` is on its path, where the call would look for it; and so is any mention of the
 /// name in text that does not tokenize.
 fn record_reading(
     text: &str,
@@ -721,7 +723,15 @@ fn record_reading(
         spelling.alone
     };
     let alone = record.is_none() && written && schema == nusadb_core::PUBLIC_SCHEMA;
-    (spelling.qualified || alone).then_some(Reading::ByText)
+    let unbound = kind == Kind::Relation
+        && spelling.alone
+        && record.is_some_and(|record| {
+            record.frozen.is_none()
+                && bound_schema(&record.bindings, kind, name).is_none()
+                && (record.path.iter().any(|s| s == schema)
+                    || (record.path.is_empty() && schema == nusadb_core::PUBLIC_SCHEMA))
+        });
+    (spelling.qualified || alone || unbound).then_some(Reading::ByText)
 }
 
 /// Whether the text `sql` of a view, materialized view or policy, whose unqualified names were

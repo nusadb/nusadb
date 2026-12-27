@@ -58,6 +58,19 @@ impl NameBindings {
         &self.relations
     }
 
+    /// Each unqualified sequence name bound, with the schema it was bound to, as `(name, schema)`.
+    #[must_use]
+    pub fn sequences(&self) -> &[(String, String)] {
+        &self.sequences
+    }
+
+    /// Each unqualified function name bound, with the schema it was bound to, as
+    /// `(name, schema)`.
+    #[must_use]
+    pub fn functions(&self) -> &[(String, String)] {
+        &self.functions
+    }
+
     /// The schema the unqualified relation `name` was bound to, if it was.
     #[must_use]
     pub fn relation_schema(&self, name: &str) -> Option<&str> {
@@ -348,6 +361,11 @@ pub enum Frozen {
     /// release first opened the database it was made in by an earlier release: an object made
     /// since under the name may be anyone's.
     Missing(Vec<String>),
+    /// It reads these objects (`table public.cfg`) by unqualified names, and when this release
+    /// first opened the database the names resolved to objects that neither its owner nor a
+    /// superuser owns, in a schema its owner does not own: an object another role made under a
+    /// name it reads.
+    Foreign(Vec<String>),
     /// Its text cannot be read as SQL tokens, so what it reads is not known.
     Unreadable,
     /// An earlier release made it and it has no record yet: the database has not been opened by
@@ -386,6 +404,10 @@ const ROUTINE_RECORD_COMPLETE: char = '3';
 /// a superuser owns it.
 pub const ABSENT_OWNER: &str = "\u{0}";
 
+/// The first text of the objects a [`Frozen::Foreign`] record names, which no object is named
+/// by: no name holds a control character.
+const FOREIGN_MARK: &str = "\u{1}foreign";
+
 /// The schema a name bound to a distrusted schema is looked up in instead: the name of the schema
 /// after a NUL, which no schema's name starts with, so nothing is found there.
 const DISTRUSTED_PREFIX: char = '\u{0}';
@@ -416,8 +438,9 @@ fn read_parts(mut rest: &str) -> Option<(Vec<String>, &str)> {
 impl RoutineNames {
     /// The record as text: the mark `3`, each schema of the path written as its byte length, a
     /// colon, and the bytes, then a NUL, each schema and its owner written the same way, a NUL,
-    /// what its calls are refused for ([`Frozen::Missing`]: each object; [`Frozen::Unreadable`]:
-    /// one empty text) written the same way, a NUL, and the [`NameBindings::encode`] text.
+    /// what its calls are refused for ([`Frozen::Missing`]: each object; [`Frozen::Foreign`]: the
+    /// text `FOREIGN_MARK`, then each object; [`Frozen::Unreadable`]: one empty text) written the
+    /// same way, a NUL, and the [`NameBindings::encode`] text.
     #[must_use]
     pub fn encode(&self) -> String {
         let mut out = String::from(ROUTINE_RECORD_COMPLETE);
@@ -431,8 +454,10 @@ impl RoutineNames {
         );
         out.push('\u{0}');
         let unreadable = [String::new()];
+        let foreign = [FOREIGN_MARK.to_owned()];
         match &self.frozen {
             Some(Frozen::Missing(names)) => push_parts(&mut out, names),
+            Some(Frozen::Foreign(names)) => push_parts(&mut out, foreign.iter().chain(names)),
             Some(Frozen::Unreadable) => push_parts(&mut out, &unreadable),
             Some(Frozen::Unchecked) | None => {},
         }
@@ -478,6 +503,7 @@ impl RoutineNames {
             let frozen = match frozen.as_slice() {
                 [] => None,
                 [only] if only.is_empty() => Some(Frozen::Unreadable),
+                [mark, names @ ..] if mark == FOREIGN_MARK => Some(Frozen::Foreign(names.to_vec())),
                 _ => Some(Frozen::Missing(frozen)),
             };
             (frozen, bindings)
@@ -515,11 +541,20 @@ impl RoutineNames {
         Some(match self.frozen.as_ref()? {
             Frozen::Missing(names) => (
                 format!(
-                    "{label} reads {}, which did not exist when this release first opened the \
-                     database; replace {label} to use it",
+                    "{label} reads {}, which did not exist when {label} was made or when this \
+                     release first opened the database; replace {label} to use it",
                     names.join(", ")
                 ),
                 "42P01",
+            ),
+            Frozen::Foreign(names) => (
+                format!(
+                    "{label} reads {}, which a role other than its owner made under a name it \
+                     reads before this release first opened the database; replace {label} to use \
+                     it",
+                    names.join(", ")
+                ),
+                "42501",
             ),
             Frozen::Unreadable => (
                 format!(

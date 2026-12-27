@@ -255,7 +255,7 @@ async fn every_call_site_reads_what_the_function_was_made_over() {
 }
 
 /// A procedure's body writes where it was made to, whoever calls it; it can still work with a
-/// temporary table, which it looks in after its path.
+/// temporary table it makes, which it looks in after its path.
 #[tokio::test]
 async fn a_procedure_body_resolves_through_its_path() {
     let mut db = Db::new().await;
@@ -280,8 +280,10 @@ async fn a_procedure_body_resolves_through_its_path() {
     ok(alice, "CALL note_it()").await;
     assert_eq!(one(alice, "SELECT count(*) FROM public.log").await, "2");
     ok(alice, "CALL scratch()").await;
-    assert_eq!(one(alice, "CALL more(NULL)").await, "2");
-    assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "2");
+    assert_eq!(one(alice, "SELECT count(*) FROM scratch_rows").await, "1");
+    // A procedure reading a temporary table another one makes was made over a table that did not
+    // exist: it is frozen, so a table of the name another role makes is never read either.
+    refused(alice, "CALL more(NULL)", "42P01").await;
 }
 
 /// A table the body was bound to holds up its drop, though another schema on the caller's or the
@@ -529,9 +531,10 @@ fn durable_engine(dir: &Path) -> Arc<dyn StorageEngine> {
 }
 
 /// A temporary table the body reads when the routine is made is not bound: a temporary schema's
-/// name is another session's once this one ends, or the server restarts. Another session's
-/// temporary table of the name, while its maker is still connected, and the caller's own after a
-/// restart, are never read; the name resolves through the kept path alone.
+/// name is another session's once this one ends, or the server restarts. The routine was made over
+/// no other table of the name, so it is frozen: another session's temporary table of the name,
+/// while its maker is still connected, the caller's own after a restart, and a table of the name
+/// made later are never read, until it is replaced.
 #[tokio::test]
 async fn a_body_never_binds_a_temporary_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -562,6 +565,14 @@ async fn a_body_never_binds_a_temporary_table() {
     ok(&mut root, "CREATE TABLE public.tt (v TEXT)").await;
     ok(&mut root, "INSERT INTO public.tt VALUES ('public')").await;
     ok(&mut root, "GRANT SELECT ON public.tt TO alice").await;
+    // It was made over no table but a temporary one: it stays frozen until it is replaced.
+    refused(&mut alice, "SELECT readtt()", "42P01").await;
+    ok(
+        &mut root,
+        "CREATE OR REPLACE FUNCTION readtt() RETURNS TEXT LANGUAGE sql AS \
+         $$ SELECT (SELECT v FROM tt) $$",
+    )
+    .await;
     assert_eq!(one(&mut alice, "SELECT readtt()").await, "public");
 }
 

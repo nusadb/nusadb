@@ -781,7 +781,7 @@ pub(super) fn kept_names(
     };
     let (owners, frozen) = noted_owners(engine, txn, &kept, text, &[])?;
     kept.owners = owners;
-    kept.frozen = frozen;
+    kept.frozen = frozen.or_else(|| names.frozen.clone());
     kept.qualified = Vec::new();
     // What it reads is held until the transaction ends, so a drop of it beside this one fails.
     super::drop_deps::hold_what_text_names(engine, txn, text, &kept)?;
@@ -1029,6 +1029,7 @@ pub(super) fn rebind_function(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
+            frozen: reads.missing_now(),
             qualified: reads.schemas,
             ..Default::default()
         },
@@ -1091,6 +1092,12 @@ pub(super) fn record_legacy_functions(
                 "function {}()",
                 crate::analyzer::qualified_display(&f.schema, &f.name)
             ),
+            owner: crate::rbac::object_owner(
+                engine,
+                txn,
+                ast::ObjectKind::Function,
+                &routine_key(&f.schema, &f.name),
+            )?,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(function_body_names(&f, path, &catalog))
@@ -1160,7 +1167,7 @@ pub(super) fn function_body_names(
             catalog,
         )
     } else {
-        crate::analyzer::script_body_bindings(&f.body, path, catalog)
+        crate::analyzer::script_body_bindings(&f.body, &f.param_names, path, catalog)
     }
 }
 

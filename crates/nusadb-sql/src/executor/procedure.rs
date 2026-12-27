@@ -521,6 +521,11 @@ impl DecodedProc {
     ///
     /// # Errors
     /// Propagates storage errors.
+    /// The names of its parameters, as its body reads them.
+    pub(super) fn param_names(&self) -> Vec<String> {
+        self.params.iter().map(|p| p.name.clone()).collect()
+    }
+
     pub(super) fn names(
         &self,
         engine: &dyn StorageEngine,
@@ -840,6 +845,7 @@ pub(super) fn rebind_procedure(
     let path = proc.kept_path(engine, txn)?;
     let (bindings, reads) = crate::analyzer::script_body_bindings(
         &proc.body,
+        &proc.param_names(),
         &path,
         &super::ExecCatalog::new(engine, txn),
     );
@@ -849,6 +855,7 @@ pub(super) fn rebind_procedure(
         &crate::analyzer::RoutineNames {
             bindings,
             path,
+            frozen: reads.missing_now(),
             qualified: reads.schemas,
             ..Default::default()
         },
@@ -899,10 +906,19 @@ pub(super) fn record_legacy_procedures(
                 "procedure {}()",
                 crate::analyzer::qualified_display(&proc.schema, &proc.name)
             ),
+            owner: crate::rbac::object_owner(
+                engine,
+                txn,
+                ast::ObjectKind::Procedure,
+                &super::function::routine_key(&proc.schema, &proc.name),
+            )?,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(crate::analyzer::script_body_bindings(
-                &proc.body, path, &catalog,
+                &proc.body,
+                &proc.param_names(),
+                path,
+                &catalog,
             ))
         })?;
         frozen.extend(line);

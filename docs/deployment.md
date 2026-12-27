@@ -61,7 +61,7 @@ the database.
 | `--generate-encryption-key PATH` | none | Write a new random master key to `PATH`, readable by its owner only, and exit. An existing file is never overwritten. |
 | `--rotate-encryption-key PATH` | none | Offline: seal every database's data key under the key in `PATH` instead of the current one, in the data directory, `--wal-archive-dir` and `--backup-dir`, then exit. |
 | `--encrypt-from DIR` / `--encrypt-from-key-file` | none | Offline: copy every database of the data directory `DIR` into `--data-dir`, encrypted, then exit. |
-| `--skip-upgrade-checks` | off | Skip, for this run, the steps that check the routines, triggers and policies an earlier release left as each database opens. Only for getting at the data of a database whose checks keep failing: see [Upgrades](#upgrades). |
+| `--skip-upgrade-checks` | off | Skip, for this run, the steps that check the routines, triggers and policies an earlier release left as each database opens. Only superusers may connect while it is set; any other role is refused with `57P03`. Only for getting at the data of a database whose checks keep failing: see [Upgrades](#upgrades). |
 | `--storage-engine` | `btree` | The only value. A data directory written by the removed `lsm` engine is refused with a migration hint. |
 
 `RUST_LOG` sets log verbosity (`tracing` filter syntax, for example `RUST_LOG=info` or
@@ -1379,14 +1379,15 @@ the session's own text and still resolves through the session's path. `ALTER FUN
 also gives a routine a record, through the default path read for its new owner.
 
 A routine an earlier release made whose objects live in neither the owner's schema nor `public` (one
-made under `app, public` that reads `appflags`, say) now looks for them in `public` only. The call
-fails (`42P01`) until a table of the name appears there, and any role that may create in `public`
-can make one, which the routine then reads for every caller. On the earlier release any caller could
-already redirect such a routine through its own path, so nothing is exposed that was not before; but
-the routine is only safe once it has a record. Re-create with `CREATE OR REPLACE`, under the path it
-is meant to use, every routine and trigger an earlier release made that a row-level security policy,
-a view or another role calls, and take the right to create in `public` away where the application
-allows (`REVOKE CREATE ON SCHEMA public FROM PUBLIC`).
+made under `app, public` that reads `appflags`, say) finds nothing under that name in its default
+path when the database is first opened by this release, so it is left frozen: every call fails with
+`42P01`, naming what it reads, and a table of the name made in `public` afterwards is not read by it.
+One whose unqualified name resolves at that open to an object that neither its owner nor a superuser
+owns (a table another role made in `public` under the name, say) is left frozen as well, with
+`42501`, so it does not read or write that role's table for every caller. Re-create with
+`CREATE OR REPLACE`, under the path it is meant to use, every routine and trigger the log names,
+and take the right to create in `public` away where the application allows
+(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`).
 
 In that default path, `"$user"` is the owner's schema only when the owner, or a superuser, owns
 it. A role with `CREATEDB` may make a schema of any free name, `nusadb-root` included, so a schema
@@ -1981,8 +1982,10 @@ not opened, the error is logged, and the next open tries again. To get at the da
 that keeps failing so, start the server with `--skip-upgrade-checks`: both steps are skipped for
 that run, every routine and trigger an earlier release made then fails with `55000` when called or
 fired, and a policy over a dropped object is not frozen, so it reads whatever has been made under the
-name since. Use it only to dump the data or to drop or replace what fails, then start the server
-without it. A standby does neither step itself: it takes the primary's records through the log, so
+name since. While the flag is set only superusers may connect: any other role is refused with
+`57P03`, so no one else makes an object under a name an unchecked routine reads, which the next
+open without the flag would then record as trusted. Use it only to dump the data or to drop or
+replace what fails, then start the server without it. A standby does neither step itself: it takes the primary's records through the log, so
 upgrade the primary first; until then its routines and triggers made by an earlier release fail with
 `55000`.
 
@@ -1992,8 +1995,20 @@ transaction drops or alters one of them, as `CREATE VIEW` already did; a `CREATE
 `TRUNCATE` of such a table also fails with `40001` while that definition is not yet committed. Retry
 it.
 
-A quoted identifier may no longer hold a control character, such as a NUL (`42602`). An object an
-earlier release let have such a name can still be dropped.
+A new name may no longer hold a control character, such as a NUL or a line break (`42602`): one
+written anywhere in a `CREATE` statement, after `RENAME ... TO`, or after `ADD` in an `ALTER`
+statement is refused. An object an earlier release let have such a name can still be read,
+written, copied, renamed and dropped by that name; a definition that names it (a view over it, say)
+is refused until it is renamed.
+
+**Going back to the release before this one.** That release ignores the records this one keeps,
+so on it every routine and trigger resolves its names through the caller's path again, frozen ones
+included, and a table dropped and made again under the name there is read by them once this
+release opens the directory again, since their records only name the schema. Before going back,
+replace or drop the routines and triggers listed in `information_schema.nusadb_frozen_routines`,
+and while on that release do not drop a table, view or schema a routine or trigger reads; if one
+was dropped and made again there, replace the routines and triggers that read it after coming back
+to this release.
 
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or

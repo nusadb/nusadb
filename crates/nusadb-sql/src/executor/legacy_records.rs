@@ -64,6 +64,8 @@ pub(super) struct Legacy<'a> {
     pub parses: bool,
     /// The routine or trigger as a message names it (`function f()`).
     pub label: String,
+    /// The role it runs its body for: the routine's owner, or the owner of the trigger's table.
+    pub owner: String,
 }
 
 /// The record `legacy` keeps from now on, its body analyzed by `analyze` under the path given to
@@ -90,6 +92,7 @@ pub(super) fn completed(
         }
     }
     let (found, reads) = analyze(&kept_path)?;
+    let found = found.without_temporary();
     let bindings = base_bindings.merged(&found).without_temporary();
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
@@ -108,12 +111,95 @@ pub(super) fn completed(
         Some(Frozen::Unreadable)
     } else {
         let missing = missing_reads(engine, txn, &reads)?;
-        (!missing.is_empty()).then_some(Frozen::Missing(missing))
+        let foreign = foreign_bindings(engine, txn, &found, &names, &legacy.owner)?;
+        if missing.is_empty() {
+            (!foreign.is_empty()).then_some(Frozen::Foreign(foreign))
+        } else {
+            Some(Frozen::Missing(missing))
+        }
     };
     let line = names
         .frozen_message(&legacy.label)
         .map(|(message, _)| message);
     Ok((names, line))
+}
+
+/// Each object an unqualified name of the body resolves to now (`found`) that neither `owner` nor a
+/// superuser owns, in a schema other than one `owner` owns (as `names` notes each schema's owner),
+/// as a message names it (`table public.cfg`). The default schema does not count as `owner`'s even
+/// when it is, as every role may make objects in it unless that is revoked: an object another role
+/// made in it under a name the body reads would otherwise be read by every caller.
+///
+/// # Errors
+/// Propagates storage errors.
+fn foreign_bindings(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    found: &NameBindings,
+    names: &RoutineNames,
+    owner: &str,
+) -> Result<Vec<String>, Error> {
+    let mut superusers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut trusted = |role: &str| -> Result<bool, Error> {
+        if role == owner {
+            return Ok(true);
+        }
+        if let Some(known) = superusers.get(role) {
+            return Ok(*known);
+        }
+        let superuser = crate::rbac::ResolvedSession::resolve(engine, txn, role)?.is_superuser();
+        superusers.insert(role.to_owned(), superuser);
+        Ok(superuser)
+    };
+    let routine_key = super::function::routine_key;
+    let mut foreign = Vec::new();
+    let mut check = |kind: ReadKind,
+                     object_kind: ast::ObjectKind,
+                     key: String,
+                     schema: &str,
+                     name: &str|
+     -> Result<(), Error> {
+        if schema != nusadb_core::PUBLIC_SCHEMA && names.noted_owner(schema) == Some(owner) {
+            return Ok(());
+        }
+        let object_owner = crate::rbac::object_owner(engine, txn, object_kind, &key)?;
+        if !trusted(&object_owner)? {
+            let shown = format!("{schema}.{name}");
+            foreign.push(match kind {
+                ReadKind::Function => format!("function {shown}()"),
+                ReadKind::Relation | ReadKind::Sequence => format!("{} {shown}", kind.word()),
+            });
+        }
+        Ok(())
+    };
+    for (name, schema) in found.relations() {
+        check(
+            ReadKind::Relation,
+            ast::ObjectKind::Table,
+            format!("{schema}.{name}"),
+            schema,
+            name,
+        )?;
+    }
+    for (name, schema) in found.sequences() {
+        check(
+            ReadKind::Sequence,
+            ast::ObjectKind::Sequence,
+            routine_key(schema, name),
+            schema,
+            name,
+        )?;
+    }
+    for (name, schema) in found.functions() {
+        check(
+            ReadKind::Function,
+            ast::ObjectKind::Function,
+            routine_key(schema, name),
+            schema,
+            name,
+        )?;
+    }
+    Ok(foreign)
 }
 
 /// Each object `reads` names that does not exist now, as a message names it (`table gatepub`,
@@ -184,6 +270,10 @@ fn frozen_reason(names: Option<&RoutineNames>) -> Option<String> {
             Frozen::Missing(objects) => {
                 Some(format!("reads {}, which did not exist", objects.join(", ")))
             },
+            Frozen::Foreign(objects) => Some(format!(
+                "reads {}, which another role made under a name it reads",
+                objects.join(", ")
+            )),
             Frozen::Unreadable => Some("its text does not read as SQL".to_owned()),
             Frozen::Unchecked => Some("not checked yet".to_owned()),
         },
