@@ -3,8 +3,8 @@
 //! `SELECT ... INTO` target, a name it assigns to, a field of `NEW` or `OLD`, a trigger variable,
 //! or a statement of an exception handler. A name that resolves to nothing then is looked up at
 //! each call, which reads the object it finds only when the routine's owner may vouch for it (its
-//! owner or a superuser owns it, or it is in a schema its owner owns and no other role may create
-//! in), and is refused with `42501` when another role's object answers it. A call writes nothing
+//! owner or a superuser owns it, whoever owns its schema), and is refused with `42501` when another
+//! role's object answers it. A call writes nothing
 //! about what it found, so it never conflicts with its caller's transaction, and every kind of
 //! object a routine was bound to when it was made holds up its drop.
 //!

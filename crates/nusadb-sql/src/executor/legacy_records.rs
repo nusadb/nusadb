@@ -9,8 +9,8 @@
 //! for its owner, or the table's owner for a trigger), each name is bound to what it resolves to
 //! then, and the owner of each schema it names is noted. What exists at that moment is trusted, as
 //! the body read it before the upgrade, whoever made it. A binding of an unqualified name to an
-//! object that neither the routine's owner nor a superuser owns, in a schema the owner does not
-//! own, is kept and listed in `information_schema.nusadb_routine_foreign_reads` for review: it may
+//! object that neither the routine's owner nor a superuser owns, in whatever schema, is kept and
+//! listed in `information_schema.nusadb_routine_foreign_reads` for review: it may
 //! be an object another role made under a name the body reads, which callers read before the
 //! upgrade too. A name that resolves to nothing then is looked up at each call, as any name a
 //! routine made now leaves unbound, and read only when its owner may vouch for the object found

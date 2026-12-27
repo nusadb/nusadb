@@ -3083,7 +3083,8 @@ role owns it.
 What the names of a routine or trigger find at that moment is trusted and bound, as for one made
 now, whoever owns it: the upgrade keeps every routine reading what it read before. A name that
 finds nothing then, such as one of a table dropped before the upgrade, is looked up at each call,
-which reads an object the routine's owner can vouch for and is refused with `42501` otherwise, as
+which reads the object found only when the routine's owner (the owner of the trigger's table, for a
+trigger) or a superuser owns it, whoever owns its schema, and is refused with `42501` otherwise, as
 for a routine made now. A routine or trigger whose text cannot be read as SQL is left frozen: each
 call or firing fails with `42601`, naming it. Frozen routines and triggers are logged at `WARN` as
 the database opens and listed in `information_schema.nusadb_frozen_routines` (`routine_schema`,
@@ -3094,9 +3095,8 @@ its tables. `CREATE OR REPLACE` (`CREATE OR REPLACE TRIGGER` for a trigger), or
 then and lets it go.
 
 An unqualified name that resolves at the upgrade to an object that neither the routine's owner (the
-owner of the trigger's table, for a trigger) nor a superuser owns, outside a schema other than
-`public` that its owner owns, is bound all the same, since a routine reading another role's table
-by design is common. Such an object may also have been made under the name by another role before
+owner of the trigger's table, for a trigger) nor a superuser owns, in whatever schema, is bound all
+the same, since a routine reading another role's table by design is common. Such an object may also have been made under the name by another role before
 the upgrade, so that every caller reads it; that cannot be told apart from a table made for the
 routine, and it is not refused. These routines and triggers are listed for review in
 `information_schema.nusadb_routine_foreign_reads` (`routine_catalog`, `routine_schema`,
@@ -3104,7 +3104,8 @@ routine, and it is not refused. These routines and triggers are listed for revie
 `table public.cfg`), visible as `nusadb_frozen_routines` is, and the open logs one `WARN` line
 counting them. Review each one: if it should read another object, replace it under the path it is
 meant to use, which records it again and takes it off the list. A name the body writes with its
-schema (`app2.items`) is not listed: the role that owns the schema decides what is in it. The
+schema (`app2.items`) is not listed: as for a routine made now, the object it finds when the
+record is made is recorded and read as it is, whoever owns it. The
 record is kept in a column the release before this one does not read, so the data format does not
 change, and a second open finds nothing more to do.
 
