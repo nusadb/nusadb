@@ -340,7 +340,7 @@ pub(super) fn run_sql_function_body(
             _ => expr,
         })
         .collect();
-    let params = crate::analyzer::BodyParams::here(&def.param_names, named, None);
+    let params = crate::analyzer::BodyParams::here(&def.name, &def.param_names, named, None);
     let value = crate::analyzer::running_sql_function_body(&def.name, || {
         crate::analyzer::with_body_names(
             crate::analyzer::enclosing_scopes_hidden(),

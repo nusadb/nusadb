@@ -59,7 +59,7 @@ use dml::*;
 use expr::*;
 use select::*;
 pub(crate) use sql_function_body::{
-    SqlFunctionBody, holds_a_subquery, name_outside_subqueries, query_call, sql_function_body,
+    SqlFunctionBody, name_outside_subqueries, query_call, sql_function_body,
 };
 use typecheck::*;
 pub use view_path::{NameBindings, RoutineNames};
@@ -3573,16 +3573,26 @@ pub(crate) fn sql_function_body_bindings(
 /// Raise a notice, as the SQL function `function` is made, for each of its parameters whose name
 /// `shadowed` lists: inside a subquery of the body a column of a table the body reads has that
 /// name, and is read there instead of the parameter.
-fn note_shadowed_parameters(function: &str, param_names: &[String], shadowed: &[String]) {
-    for name in shadowed {
+fn note_shadowed_parameters(
+    function: &str,
+    param_names: &[String],
+    shadowed: &[expr::ShadowedParameter],
+) {
+    for expr::ShadowedParameter { name, qualifies } in shadowed {
         let position = param_names
             .iter()
             .position(|p| p == name)
             .map_or(0, |i| i + 1);
+        // Where a relation or alias has the function's name, `function.name` reads it instead.
+        let qualified = if *qualifies {
+            format!(" or {function}.{name}")
+        } else {
+            String::new()
+        };
         crate::notice::notice(format!(
             "in the body of function {function}(), \"{name}\" inside a subquery reads the column \
-             of that name, not the parameter: write ${position} or {function}.{name} to read the \
-             parameter, or rename it"
+             of that name, not the parameter: write ${position}{qualified} to read the parameter, \
+             or rename it"
         ));
     }
 }
@@ -5077,6 +5087,7 @@ pub(crate) fn with_body_names<T>(
 /// name there (outside its subqueries a body has no table, and its names were replaced already).
 #[derive(Debug)]
 pub(crate) struct BodyParams {
+    function: String,
     names: Vec<String>,
     args: Vec<ast::Expr>,
     depth: usize,
@@ -5084,14 +5095,16 @@ pub(crate) struct BodyParams {
 }
 
 impl BodyParams {
-    /// The parameters `names` with the arguments `args` of a body analyzed here, called where
-    /// the parameters `outer` were the ones in force.
+    /// The parameters `names` with the arguments `args` of the body of the function `function`
+    /// analyzed here, called where the parameters `outer` were the ones in force.
     pub(crate) fn here(
+        function: &str,
         names: &[String],
         args: Vec<ast::Expr>,
         outer: Option<std::rc::Rc<Self>>,
     ) -> std::rc::Rc<Self> {
         std::rc::Rc::new(Self {
+            function: function.to_owned(),
             names: names.to_vec(),
             args,
             depth: scope_depth(),
@@ -5116,17 +5129,71 @@ pub(crate) fn body_params_here() -> Option<std::rc::Rc<BodyParams>> {
 /// whose subquery is being analyzed. At the top of a body the names are those of where it is
 /// called, so the parameters of that place are the ones looked at.
 pub(super) fn body_parameter(name: &str) -> Option<ast::Expr> {
+    answering_params(|here| {
+        let index = here.names.iter().position(|p| p == name)?;
+        here.args.get(index).cloned()
+    })
+}
+
+/// Apply `answer` to the parameters of the body whose subquery is being analyzed here, if any.
+fn answering_params<T>(answer: impl FnOnce(&BodyParams) -> Option<T>) -> Option<T> {
     let depth = scope_depth();
     let current = body_params_here();
     let mut params = current.as_deref();
     while let Some(here) = params {
         if depth > here.depth {
-            let index = here.names.iter().position(|p| p == name)?;
-            return here.args.get(index).cloned();
+            return answer(here);
         }
         params = here.outer.as_deref();
     }
     None
+}
+
+/// The argument of the parameter `table.column` names inside a subquery of a SQL function body:
+/// `table` is the function's name, `column` one of its parameters, and no relation or alias of
+/// that name is in scope here (a relation wins, as a column wins over an unqualified name).
+pub(super) fn qualified_body_parameter(
+    scope: &[ScopedColumn],
+    table: &str,
+    column: &str,
+) -> Option<ast::Expr> {
+    if relation_in_scope(scope, table) {
+        return None;
+    }
+    answering_params(|here| {
+        if here.function != table {
+            return None;
+        }
+        let index = here.names.iter().position(|p| p == column)?;
+        here.args.get(index).cloned()
+    })
+}
+
+/// Whether a relation or alias `qualifier` is visible here, in `scope` or an enclosing scope that
+/// is not hidden.
+fn relation_in_scope(scope: &[ScopedColumn], qualifier: &str) -> bool {
+    let here = scope_depth();
+    let names = |columns: &[ScopedColumn]| columns.iter().any(|c| c.qualifier == qualifier);
+    if !scope_is_hidden(here, here) && names(scope) {
+        return true;
+    }
+    OUTER_SCOPES.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .enumerate()
+            .any(|(depth, frame)| !scope_is_hidden(depth, here) && names(frame))
+    })
+}
+
+/// The function whose parameter `name` a column took the place of, if that parameter belongs to
+/// the body that is not itself inlined into another being analyzed: the body of a function being
+/// made, not of one it calls.
+pub(super) fn outermost_body_function(name: &str) -> Option<String> {
+    answering_params(|here| {
+        (here.outer.is_none() && here.names.iter().any(|p| p == name))
+            .then(|| here.function.clone())
+    })
 }
 
 /// Whether the scope at `place` is hidden from the name being analyzed.

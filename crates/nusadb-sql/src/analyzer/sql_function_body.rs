@@ -24,8 +24,8 @@ pub(crate) enum SqlFunctionBody {
 }
 
 /// Read the body `body` of the SQL function `name`, whose parameters are `param_names`. A name
-/// qualified with the function's name that names one of them (`name.x`) is read as that
-/// parameter's position ([`crate::params::qualified_parameters`]).
+/// qualified with the function's name that names one of them (`name.x`) outside the subqueries of
+/// the body is read as that parameter's position ([`crate::params::qualified_parameters`]).
 ///
 /// # Errors
 /// `0A000` when the body is not a `SELECT` of a single expression, or holds what a SQL function
@@ -55,7 +55,7 @@ pub(crate) fn sql_function_body(
     if let Some(refusal) = crate::parser::sql_function_body_refusal(&select) {
         return Err(Error::Unsupported(format!("function `{name}`: {refusal}")));
     }
-    if !name.is_empty() && body.to_ascii_lowercase().contains(&format!("{name}.")) {
+    if !name.is_empty() {
         crate::params::qualified_parameters(&mut select, name, param_names)?;
     }
     if is_expression_only(&select)
@@ -139,19 +139,6 @@ pub(crate) fn name_outside_subqueries(expr: &ast::Expr, param_names: &[String]) 
         true
     });
     found.into_inner()
-}
-
-/// Whether `expr`, the expression of a body inlined in place of a call, holds a subquery.
-pub(crate) fn holds_a_subquery(expr: &ast::Expr) -> bool {
-    any_part(expr, &|part| {
-        matches!(
-            part,
-            ast::Expr::ScalarSubquery(_)
-                | ast::Expr::Exists { .. }
-                | ast::Expr::InSubquery { .. }
-                | ast::Expr::QuantifiedComparison { .. }
-        )
-    })
 }
 
 /// Whether `expr`, outside its subqueries, holds an aggregate, a window function or a

@@ -167,7 +167,7 @@ pub(super) fn analyze_expr_agg(
         },
         ast::Expr::Column(name) => match resolve_scoped_or_outer(scope, None, name) {
             Ok((kind, ty)) => {
-                note_shadowed_parameter(name);
+                note_shadowed_parameter(name, scope);
                 Ok(TypedExpr { kind, ty })
             },
             // Inside a subquery of a SQL function body, a name no column answers is a parameter.
@@ -193,8 +193,18 @@ pub(super) fn analyze_expr_agg(
                 ))
             }),
         ast::Expr::QualifiedColumn { table, column } => {
-            let (kind, ty) = resolve_scoped_or_outer(scope, Some(table), column)?;
-            Ok(TypedExpr { kind, ty })
+            match resolve_scoped_or_outer(scope, Some(table), column) {
+                Ok((kind, ty)) => Ok(TypedExpr { kind, ty }),
+                // Inside a subquery of a SQL function body, `f.x` with no relation `f` in scope is
+                // the parameter `x` of the function `f`.
+                Err(missing @ (Error::ColumnNotFound { .. } | Error::UndefinedColumn(_))) => {
+                    super::qualified_body_parameter(scope, table, column).map_or_else(
+                        || Err(missing),
+                        |arg| analyze_expr_agg(&arg, scope, catalog, hint, aggregates),
+                    )
+                },
+                Err(other) => Err(other),
+            }
         },
         ast::Expr::Binary { left, op, right } => {
             analyze_binary(left, *op, right, scope, catalog, aggregates)
@@ -1218,14 +1228,6 @@ fn analyze_sql_function(
     {
         return Ok(call);
     }
-    // An argument inside a subquery of the body would be computed there, over the subquery's
-    // rows: an aggregate over them instead of the caller's, a volatile call once per row of them.
-    // An argument that is more than a value read where the call is (see [`is_plain_argument`])
-    // is evaluated once, where the call is, and the body runs over its value.
-    if super::holds_a_subquery(&body) && !args.iter().all(is_plain_argument) {
-        let _expanding = expanding_sql_function(name)?;
-        return call_per_row(name, func, args, scope, catalog, aggregates, true);
-    }
     let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.
     let site = std::rc::Rc::new(CallSite {
@@ -1235,7 +1237,7 @@ fn analyze_sql_function(
         params: super::body_params_here(),
         ctes: super::cte_frame_here(),
     });
-    let _spliced = SplicedArgs::open();
+    let spliced_args = SplicedArgs::open();
     // In a stored definition being made, the call's arguments are the definition's own text and
     // their names are bound, and the routines they call recorded, with it; the function's body
     // resolves its own names by the function's record wherever it is called, so they are left
@@ -1251,6 +1253,61 @@ fn analyze_sql_function(
     } else {
         body
     };
+    let (spliced, nested) = call_arguments(func, args, &site, catalog);
+    // A `LIMIT` or `OFFSET` in a subquery of the body that takes its count from a parameter
+    // needs the argument's value: the body runs on its own for each call instead.
+    if crate::params::substitute_param_exprs_in(
+        &mut inlined,
+        &spliced,
+        Some(&nested),
+        &func.param_names,
+    )
+    .is_err()
+    {
+        return call_per_row(name, func, args, scope, catalog, aggregates, true);
+    }
+    let body_names_are_the_functions = super::pause_bindings();
+    let aggregates_before = aggregates.as_deref().map_or(0, Vec::len);
+    // The body is the function's text, looked up wherever it is called.
+    let analyzed = super::reading_stored_text(false, || {
+        // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
+        // The body's own names resolve as the function's record says (`routine_body`), wherever
+        // it is called from, and inside its subqueries it reads no scope of the caller's.
+        // Nor does it read a common table expression of the caller's in place of a table.
+        let params = super::BodyParams::here(name, &func.param_names, nested, site.params.clone());
+        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
+            super::with_body_names(super::body_scopes_hidden(), Some(params), || {
+                super::with_cte_frame(&super::no_cte_frame(), || {
+                    analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
+                })
+            })
+        })
+        .map_err(|error| {
+            let label = format!(
+                "function {}()",
+                super::qualified_display(&func.schema, name)
+            );
+            super::view_path::explain_dropped(error, catalog, &func.names, &label)
+        })
+    });
+    if routes_per_row(spliced_args.0) {
+        if let Some(aggregates) = aggregates.as_deref_mut() {
+            aggregates.truncate(aggregates_before);
+        }
+        drop(body_names_are_the_functions);
+        return call_per_row(name, func, args, scope, catalog, aggregates, true);
+    }
+    analyzed
+}
+
+/// The arguments of a call of `func` being inlined at `site`, as the body reads them outside its
+/// subqueries and inside them.
+fn call_arguments(
+    func: &crate::analyzer::FunctionDef,
+    args: &[ast::Expr],
+    site: &std::rc::Rc<CallSite>,
+    catalog: &dyn Catalog,
+) -> (Vec<ast::Expr>, Vec<ast::Expr>) {
     // An argument with no type of its own (a NULL, or a parameter being described) takes the
     // declared type of its parameter, so the body types as the signature says.
     let typed_args =
@@ -1265,51 +1322,25 @@ fn analyze_sql_function(
             },
         );
     // Inside a subquery of the body an argument is read with all its names where the call is,
-    // so that no column of a table the body reads takes the place of one of the caller's.
+    // so that no column of a table the body reads takes the place of one of the caller's. An
+    // argument that is more than a value read there (see [`plain_argument`]) would be computed
+    // over the subquery's rows instead: an aggregate over them rather than the caller's, a
+    // volatile call once for each of them. If the body reads one inside a subquery, the call runs
+    // per row over the argument values instead ([`routes_per_row`]).
     let mut nested = Vec::with_capacity(args.len());
     let mut spliced = Vec::with_capacity(args.len());
     for mut arg in typed_args {
         let mut inner = arg.clone();
-        splice_caller_names(&mut inner, &site, true);
+        if plain_argument(&inner, catalog, false, 0) {
+            splice_caller_names(&mut inner, site, true);
+        } else {
+            splice_as(&mut inner, site, true);
+        }
         nested.push(inner);
-        splice_caller_names(&mut arg, &site, false);
+        splice_caller_names(&mut arg, site, false);
         spliced.push(arg);
     }
-    // A `LIMIT` or `OFFSET` in a subquery of the body that takes its count from a parameter
-    // needs the argument's value: the body runs on its own for each call instead.
-    if crate::params::substitute_param_exprs_in(
-        &mut inlined,
-        &spliced,
-        Some(&nested),
-        &func.param_names,
-    )
-    .is_err()
-    {
-        return call_per_row(name, func, args, scope, catalog, aggregates, true);
-    }
-    let _body_names_are_the_functions = super::pause_bindings();
-    // The body is the function's text, looked up wherever it is called.
-    super::reading_stored_text(false, || {
-        // The result type is the inlined body's type; the declared RETURNS is not re-checked here.
-        // The body's own names resolve as the function's record says (`routine_body`), wherever
-        // it is called from, and inside its subqueries it reads no scope of the caller's.
-        // Nor does it read a common table expression of the caller's in place of a table.
-        let params = super::BodyParams::here(&func.param_names, nested, site.params.clone());
-        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
-            super::with_body_names(super::body_scopes_hidden(), Some(params), || {
-                super::with_cte_frame(&super::no_cte_frame(), || {
-                    analyze_expr_agg(&inlined, scope, body, None, aggregates)
-                })
-            })
-        })
-        .map_err(|error| {
-            let label = format!(
-                "function {}()",
-                super::qualified_display(&func.schema, name)
-            );
-            super::view_path::explain_dropped(error, catalog, &func.names, &label)
-        })
-    })
+    (spliced, nested)
 }
 
 /// What the unqualified names of the body of a SQL function resolve to now, through `path` alone,
@@ -1356,7 +1387,7 @@ pub(super) fn sql_function_body_bindings(
         bindings: crate::analyzer::NameBindings::default(),
         path: path.to_vec(),
     });
-    let params = super::BodyParams::here(param_names, args, None);
+    let params = super::BodyParams::here(name, param_names, args, None);
     let ((), bindings) = super::recording_bindings(|| {
         super::view_path::in_routine_body_of(catalog, &names, false, |body| {
             super::with_body_names(super::enclosing_scopes_hidden(), Some(params), || {
@@ -1403,7 +1434,7 @@ fn strict_call_per_row(
         )?);
     }
     if typed_args.iter().any(super::expr_must_run_once) {
-        return Ok(Some(per_row_call(name, func, typed_args, true)));
+        return Ok(Some(per_row_call(name, func, typed_args, true, catalog)));
     }
     // Inlined: the arguments are analyzed again in the body, and the aggregates they hold are
     // collected there.
@@ -1438,16 +1469,23 @@ fn call_per_row(
             aggregates.as_deref_mut(),
         )?);
     }
-    Ok(per_row_call(name, func, typed_args, sql_body))
+    Ok(per_row_call(name, func, typed_args, sql_body, catalog))
 }
 
-/// The per-row call of `func` over its typed arguments (see [`call_per_row`]).
+/// The per-row call of `func` over its typed arguments (see [`call_per_row`]). A SQL function's
+/// body is analyzed here once ([`prepared_sql_body`]), so each call only runs it.
 fn per_row_call(
     name: &str,
     func: &crate::analyzer::FunctionDef,
     typed_args: Vec<TypedExpr>,
     sql_body: bool,
+    catalog: &dyn Catalog,
 ) -> TypedExpr {
+    let prepared = if sql_body {
+        prepared_sql_body(name, func, &typed_args, catalog)
+    } else {
+        None
+    };
     TypedExpr {
         kind: TypedExprKind::NusaCall {
             args: typed_args,
@@ -1458,6 +1496,7 @@ fn per_row_call(
                 return_type: func.return_type,
                 strict: func.attributes.strict,
                 sql_body,
+                prepared,
                 names: std::sync::Arc::clone(&func.names),
                 label: format!(
                     "function {}()",
@@ -1468,6 +1507,94 @@ fn per_row_call(
         },
         ty: super::expr_type(func.return_type),
     }
+}
+
+/// The body of the SQL function `func` analyzed once for a call run per row over arguments typed as
+/// `typed_args`: each parameter reads a column of a row of the argument values, which the executor
+/// evaluates the body over for each call. The body reads only its parameters and the relations it
+/// names, as when it is inlined. `None` when it cannot be analyzed here (a body that calls itself,
+/// for one), or in a stored definition being made; the body is then read when each call runs.
+fn prepared_sql_body(
+    name: &str,
+    func: &crate::analyzer::FunctionDef,
+    typed_args: &[TypedExpr],
+    catalog: &dyn Catalog,
+) -> Option<crate::planner::PreparedBody> {
+    if super::recording_bindings_now() || super::recording_calls_now() {
+        return None;
+    }
+    let body = super::sql_function_body(name, &func.body, &func.param_names).ok()?;
+    // The row of the argument values is a scope of its own, read only through the arguments put
+    // in the body: each is a part analyzed where the call is (see [`analyze_spliced`]), so no
+    // name in the body, a column of a table it reads among them, reaches that row.
+    let site = std::rc::Rc::new(CallSite {
+        body: super::routine_body(),
+        hidden: super::enclosing_scopes_hidden(),
+        depth: super::scope_depth(),
+        params: None,
+        ctes: super::no_cte_frame(),
+    });
+    let _spliced_args = SplicedArgs::open();
+    let args: Vec<ast::Expr> = (1..=typed_args.len())
+        .map(|i| {
+            let mut arg = ast::Expr::Column(format!("${i}"));
+            splice(&mut arg, &site);
+            arg
+        })
+        .collect();
+    let expr = match body {
+        super::SqlFunctionBody::Expr(mut expr) => {
+            crate::params::substitute_param_exprs(&mut expr, &args, &func.param_names).ok()?;
+            expr
+        },
+        // A common table expression cannot read a row enclosing the query it is part of, as
+        // the parameters would be read here: such a body is read as each call runs.
+        super::SqlFunctionBody::Query(select) if select.with.is_empty() => {
+            super::query_call(*select, &args, &func.param_names).ok()?
+        },
+        super::SqlFunctionBody::Query(_) => return None,
+    };
+    let scope: Vec<ScopedColumn> = typed_args
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| ScopedColumn {
+            table: None,
+            qualifier: String::new(),
+            def: nusadb_core::ColumnDef {
+                name: format!("${}", i + 1),
+                ty: arg.ty,
+                nullable: true,
+            },
+            qualified_only: false,
+            composite_type: None,
+            enum_type: None,
+            select_granted: true,
+            whole_row_rank: super::IN_SCOPE_ORDER,
+            view: None,
+        })
+        .collect();
+    // The body's own names see neither the scopes enclosing the call nor the argument row.
+    let hidden = vec![super::HiddenScopes {
+        places: 0..site.depth + 1,
+        from_depth: 0,
+    }];
+    // The caller counts the function as being expanded, so a body that calls it is not analyzed.
+    let _body_names_are_the_functions = super::pause_bindings();
+    let mut aggregates = Vec::new();
+    let typed = super::reading_stored_text(false, || {
+        let params = super::BodyParams::here(name, &func.param_names, args.clone(), None);
+        super::view_path::in_routine_body_of(catalog, &func.names, false, |body| {
+            super::with_body_names(hidden, Some(params), || {
+                super::with_cte_frame(&super::no_cte_frame(), || {
+                    analyze_expr_agg(&expr, &scope, body, None, Some(&mut aggregates))
+                })
+            })
+        })
+    })
+    .ok()?;
+    aggregates
+        .is_empty()
+        .then(|| crate::planner::PreparedBody(std::sync::Arc::new(typed)))
 }
 
 /// The body of a `STRICT` SQL function, `body`, made to give `NULL` without being evaluated when any
@@ -1500,8 +1627,35 @@ thread_local! {
     /// The parts of the arguments of the SQL function calls being inlined on this thread that
     /// resolve names, each with where its call is; an [`ast::Expr::Spliced`] stands for one in
     /// the body it was substituted into.
-    static SPLICED: std::cell::RefCell<Vec<(ast::Expr, std::rc::Rc<CallSite>)>> =
+    static SPLICED: std::cell::RefCell<Vec<SplicedPart>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The first [`SPLICED`] slot whose argument needs its call run per row that the analysis of a
+    /// body reached, if any (see [`routes_per_row`]).
+    static PER_ROW_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A part of an argument of a SQL function call being inlined (see [`SPLICED`]).
+#[derive(Clone)]
+struct SplicedPart {
+    /// The part, as the caller wrote it.
+    part: ast::Expr,
+    /// Where the call is.
+    site: std::rc::Rc<CallSite>,
+    /// Whether a body that reads it inside a subquery cannot be inlined: the call runs per row.
+    per_row: bool,
+}
+
+/// Whether the analysis of the inlined body of the call whose [`SPLICED`] slots start at `first`
+/// read one of them that needs the call run per row (see [`splice_as`]); that call then runs per
+/// row. A slot of an enclosing call is left for that call to see.
+fn routes_per_row(first: usize) -> bool {
+    PER_ROW_SLOT.with(|reached| match reached.get() {
+        Some(slot) if slot >= first => {
+            reached.set(None);
+            true
+        },
+        _ => false,
+    })
 }
 
 /// Where a SQL function call being inlined is, as its arguments read names there.
@@ -1544,9 +1698,21 @@ fn splice_caller_names(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>, column
 
 /// Put `arg` in [`SPLICED`] and an [`ast::Expr::Spliced`] for it in its place.
 fn splice(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>) {
+    splice_as(arg, site, false);
+}
+
+/// [`splice`], with `per_row` saying whether reading it inside a subquery of the body makes the
+/// call run per row.
+fn splice_as(arg: &mut ast::Expr, site: &std::rc::Rc<CallSite>, per_row: bool) {
     let slot = SPLICED.with(|spliced| spliced.borrow().len());
     let part = std::mem::replace(arg, ast::Expr::Spliced(slot));
-    SPLICED.with(|spliced| spliced.borrow_mut().push((part, std::rc::Rc::clone(site))));
+    SPLICED.with(|spliced| {
+        spliced.borrow_mut().push(SplicedPart {
+            part,
+            site: std::rc::Rc::clone(site),
+            per_row,
+        });
+    });
 }
 
 /// [`splice_caller_names`], with the stack to go on with.
@@ -1696,11 +1862,22 @@ fn analyze_spliced(
     hint: Option<ColumnType>,
     aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
-    let Some((part, site)) = SPLICED.with(|spliced| spliced.borrow().get(slot).cloned()) else {
+    let Some(SplicedPart {
+        part,
+        site,
+        per_row,
+    }) = SPLICED.with(|spliced| spliced.borrow().get(slot).cloned())
+    else {
         return Err(Error::Internal(
             "an argument of an inlined function is out of reach".to_owned(),
         ));
     };
+    if per_row {
+        PER_ROW_SLOT.with(|reached| reached.set(Some(reached.get().map_or(slot, |s| s.min(slot)))));
+        return Err(Error::Internal(
+            "an argument of an inlined function is read where it must run once".to_owned(),
+        ));
+    }
     let hidden = super::argument_scopes_hidden(&site.hidden, site.depth);
     super::with_body_names(hidden, site.params.clone(), || {
         super::reading_routine_body(site.body, || {
@@ -1712,16 +1889,24 @@ fn analyze_spliced(
 }
 
 /// Whether `arg`, an argument of a SQL function call, is a value read where the call is, the same
-/// wherever in the body it is read: built of constants, columns and parameters with operators and
-/// built-ins that are not volatile. An aggregate, a window function, a set-returning function, a
-/// subquery, a call of a user-defined function or a volatile built-in is not.
-fn is_plain_argument(arg: &ast::Expr) -> bool {
-    crate::stack::grow_if_short(|| is_plain_argument_step(arg))
+/// wherever in the body it is read: built of constants, columns and parameters with operators,
+/// built-ins that are not volatile, and calls of SQL functions inlined over such arguments whose
+/// bodies are such values too. A subquery, a volatile built-in or another call is not, nor, unless
+/// `aggregates_ok`, an aggregate, a window function or a set-returning function. `depth` bounds
+/// the bodies looked into.
+fn plain_argument(arg: &ast::Expr, catalog: &dyn Catalog, aggregates_ok: bool, depth: u8) -> bool {
+    crate::stack::grow_if_short(|| plain_argument_step(arg, catalog, aggregates_ok, depth))
 }
 
-/// [`is_plain_argument`], with the stack to go on with.
-fn is_plain_argument_step(arg: &ast::Expr) -> bool {
-    let all = |items: &[ast::Expr]| items.iter().all(is_plain_argument);
+/// [`plain_argument`], with the stack to go on with.
+fn plain_argument_step(
+    arg: &ast::Expr,
+    catalog: &dyn Catalog,
+    aggregates_ok: bool,
+    depth: u8,
+) -> bool {
+    let plain = |expr: &ast::Expr| plain_argument(expr, catalog, aggregates_ok, depth);
+    let all = |items: &[ast::Expr]| items.iter().all(&plain);
     match arg {
         ast::Expr::Literal(_)
         | ast::Expr::Column(_)
@@ -1732,24 +1917,26 @@ fn is_plain_argument_step(arg: &ast::Expr) -> bool {
             spliced
                 .borrow()
                 .get(*slot)
-                .is_some_and(|(part, _)| is_plain_argument(part))
+                .is_some_and(|entry| !entry.per_row && plain(&entry.part))
         }),
         ast::Expr::Aggregate { .. }
         | ast::Expr::WindowFunction(_)
         | ast::Expr::WithinGroup(_)
-        | ast::Expr::SetReturning { .. }
-        | ast::Expr::FunctionCall { .. }
-        | ast::Expr::ScalarSubquery(_)
+        | ast::Expr::SetReturning { .. } => aggregates_ok,
+        ast::Expr::ScalarSubquery(_)
         | ast::Expr::Exists { .. }
         | ast::Expr::InSubquery { .. }
         | ast::Expr::QuantifiedComparison { .. }
         | ast::Expr::Encrypt { .. } => false,
+        ast::Expr::FunctionCall { schema, name, args } => {
+            all(args) && inlined_as_a_value(schema.as_deref(), name, catalog, depth)
+        },
         ast::Expr::ScalarFunction { func, args } => {
             super::scalar_func_volatility(*func, args.len()) != super::Volatility::Volatile
                 && all(args)
         },
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
-            is_plain_argument(left) && is_plain_argument(right)
+            plain(left) && plain(right)
         },
         ast::Expr::Unary { expr, .. }
         | ast::Expr::IsNull { expr, .. }
@@ -1758,71 +1945,107 @@ fn is_plain_argument_step(arg: &ast::Expr) -> bool {
         | ast::Expr::Cast { expr, .. }
         | ast::Expr::FieldAccess { base: expr, .. }
         | ast::Expr::AllFields(expr)
-        | ast::Expr::CastNamed { expr, .. } => is_plain_argument(expr),
-        ast::Expr::InList { expr, list, .. } => is_plain_argument(expr) && all(list),
+        | ast::Expr::CastNamed { expr, .. } => plain(expr),
+        ast::Expr::InList { expr, list, .. } => plain(expr) && all(list),
         ast::Expr::Between {
             expr, low, high, ..
-        } => is_plain_argument(expr) && is_plain_argument(low) && is_plain_argument(high),
-        ast::Expr::Overlaps { s1, e1, s2, e2 } => {
-            [s1, e1, s2, e2].into_iter().all(|e| is_plain_argument(e))
-        },
+        } => plain(expr) && plain(low) && plain(high),
+        ast::Expr::Overlaps { s1, e1, s2, e2 } => [s1, e1, s2, e2].into_iter().all(|e| plain(e)),
         ast::Expr::Like { expr, pattern, .. }
         | ast::Expr::SimilarTo { expr, pattern, .. }
-        | ast::Expr::RegexMatch { expr, pattern, .. } => {
-            is_plain_argument(expr) && is_plain_argument(pattern)
-        },
+        | ast::Expr::RegexMatch { expr, pattern, .. } => plain(expr) && plain(pattern),
         ast::Expr::Case {
             operand,
             branches,
             default,
         } => {
-            operand.as_deref().is_none_or(is_plain_argument)
-                && branches
-                    .iter()
-                    .all(|b| is_plain_argument(&b.when) && is_plain_argument(&b.then))
-                && default.as_deref().is_none_or(is_plain_argument)
+            operand.as_deref().is_none_or(plain)
+                && branches.iter().all(|b| plain(&b.when) && plain(&b.then))
+                && default.as_deref().is_none_or(plain)
         },
         ast::Expr::Coalesce(items) | ast::Expr::Row(items) | ast::Expr::ArrayLiteral(items) => {
             all(items)
         },
-        ast::Expr::Decrypt { value, key } => is_plain_argument(value) && is_plain_argument(key),
-        ast::Expr::Subscript { base, index } => is_plain_argument(base) && is_plain_argument(index),
+        ast::Expr::Decrypt { value, key } => plain(value) && plain(key),
+        ast::Expr::Subscript { base, index } => plain(base) && plain(index),
         ast::Expr::ArraySlice { base, lower, upper } => {
-            is_plain_argument(base)
-                && lower.as_deref().is_none_or(is_plain_argument)
-                && upper.as_deref().is_none_or(is_plain_argument)
+            plain(base) && lower.as_deref().is_none_or(plain) && upper.as_deref().is_none_or(plain)
         },
-        ast::Expr::QuantifiedArray { expr, array, .. } => {
-            is_plain_argument(expr) && is_plain_argument(array)
-        },
+        ast::Expr::QuantifiedArray { expr, array, .. } => plain(expr) && plain(array),
     }
+}
+
+/// Whether a call of the function `schema.name` over plain arguments is inlined as a plain value
+/// (see [`plain_argument`]): a SQL function whose body is an expression alone that is one.
+fn inlined_as_a_value(schema: Option<&str>, name: &str, catalog: &dyn Catalog, depth: u8) -> bool {
+    /// How many bodies deep a call is looked into.
+    const DEEPEST: u8 = 8;
+    if depth >= DEEPEST
+        || sequence_func_by_name(name).is_some()
+        || advisory_func_by_name(name).is_some()
+        || crate::udf::scalar_udf_signature(name).is_some()
+    {
+        return false;
+    }
+    let Ok(Some(func)) = resolve_function(schema, name, catalog) else {
+        return false;
+    };
+    if !matches!(func.language, crate::ast::FunctionLanguage::Sql) {
+        return false;
+    }
+    matches!(
+        super::sql_function_body(name, &func.body, &func.param_names),
+        Ok(super::SqlFunctionBody::Expr(body)) if plain_argument(&body, catalog, false, depth + 1)
+    )
 }
 
 thread_local! {
     /// The parameter names that a column of the same name took the place of inside a subquery of
-    /// the body of a SQL function being made, while they are collected ([`shadowed_parameters`]).
-    static SHADOWED: std::cell::RefCell<Option<Vec<String>>> =
+    /// the body of a SQL function being made, while they are collected ([`shadowed_parameters`]),
+    /// each with whether the function's name could qualify it there.
+    static SHADOWED: std::cell::RefCell<Option<Vec<ShadowedParameter>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Note that the column `name` was read where the parameter of that name would have been, if it
-/// is one and the names are being collected.
-fn note_shadowed_parameter(name: &str) {
+/// A parameter of a SQL function being made that a column took the place of in its body (see
+/// [`shadowed_parameters`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ShadowedParameter {
+    /// The parameter's name.
+    pub(super) name: String,
+    /// Whether `function.name` reads the parameter everywhere the column took its place: no
+    /// relation or alias with the function's name is in scope there.
+    pub(super) qualifies: bool,
+}
+
+/// Note that the column `name` was read, in `scope`, where the parameter of that name would have
+/// been, if it is one and the names are being collected.
+fn note_shadowed_parameter(name: &str, scope: &[ScopedColumn]) {
+    if SHADOWED.with(|shadowed| shadowed.borrow().is_none()) {
+        return;
+    }
+    let Some(function) = super::outermost_body_function(name) else {
+        return;
+    };
+    let qualifies = !super::relation_in_scope(scope, &function);
     SHADOWED.with(|shadowed| {
-        if let Some(names) = shadowed.borrow_mut().as_mut()
-            && !names.iter().any(|n| n == name)
-            && super::body_parameter(name).is_some()
-        {
-            names.push(name.to_owned());
+        if let Some(names) = shadowed.borrow_mut().as_mut() {
+            match names.iter_mut().find(|n| n.name == name) {
+                Some(noted) => noted.qualifies &= qualifies,
+                None => names.push(ShadowedParameter {
+                    name: name.to_owned(),
+                    qualifies,
+                }),
+            }
         }
     });
 }
 
-/// Run `analyze`, the analysis of the body of a SQL function, and give the names of its parameters
-/// that a column of the same name took the place of inside one of its subqueries.
-pub(super) fn shadowed_parameters<T>(analyze: impl FnOnce() -> T) -> (T, Vec<String>) {
+/// Run `analyze`, the analysis of the body of a SQL function, and give the parameters that a
+/// column of the same name took the place of inside one of its subqueries.
+pub(super) fn shadowed_parameters<T>(analyze: impl FnOnce() -> T) -> (T, Vec<ShadowedParameter>) {
     /// Ends the collection, also on an error or unwind.
-    struct Stop(Option<Vec<String>>);
+    struct Stop(Option<Vec<ShadowedParameter>>);
     impl Drop for Stop {
         fn drop(&mut self) {
             SHADOWED.with(|shadowed| *shadowed.borrow_mut() = self.0.take());

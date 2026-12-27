@@ -3176,7 +3176,7 @@ impl TypedExpr {
 /// That is a NusaScript function, or a SQL function whose arguments must each be evaluated once. It
 /// is carried (boxed) by a [`TypedExprKind::NusaCall`] so the call node stays small, and is identical
 /// for every call to the function.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NusaCallDef {
     /// The function name (folded), for error messages and recursion accounting.
     pub name: String,
@@ -3194,11 +3194,19 @@ pub struct NusaCallDef {
     /// whose call is not inlined, so that each argument is evaluated once or because its body is a
     /// query that runs in full.
     pub sql_body: bool,
+    /// A SQL function's body analyzed once where the call is, if it could be: each call then only
+    /// evaluates it over the row of its argument values. `None` reads the body as each call runs.
+    pub prepared: Option<PreparedBody>,
     /// What the body's names resolve through (see [`crate::analyzer::RoutineNames`]).
     pub names: std::sync::Arc<crate::analyzer::RoutineNames>,
     /// The function as an error from its body names it (`function f()`).
     pub label: std::sync::Arc<str>,
 }
+
+/// The body of a SQL function analyzed for a call run per row: an expression over a row holding
+/// the call's argument values, column `i` the `i`-th (see [`NusaCallDef::prepared`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedBody(pub std::sync::Arc<TypedExpr>);
 
 /// The shape of a [`TypedExpr`].
 #[derive(Debug, Clone, PartialEq)]

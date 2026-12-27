@@ -768,8 +768,10 @@ fn in_body_mode(
 
 /// Read each identifier in `select`, the body of the SQL function `function`, that is qualified
 /// with the function's name and names one of its parameters (`function.x`) as that parameter's
-/// position (`$n`), at any depth: such a name says which it is, so it is the parameter even where
-/// a column of a table the body reads has the same name.
+/// position (`$n`), outside the subqueries of the body, where the body has no relation of its own.
+/// Inside a subquery a relation or an alias of the function's name may be in scope, so the name is
+/// left to the analyzer there, which reads it as the parameter only when none is
+/// (`crate::analyzer::BodyParams`).
 ///
 /// # Errors
 /// [`Error::UndefinedParameter`] for a position past the last parameter.
@@ -841,7 +843,8 @@ fn in_subquery(
     params: &[ast::Expr],
     substitute: impl FnOnce(&[ast::Expr]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if !KEYS_AS_VALUES.get() {
+    let qualifying = QUALIFIER.with(|qualifier| qualifier.borrow().is_some());
+    if !KEYS_AS_VALUES.get() && !qualifying {
         return substitute(params);
     }
     let outside = IN_SUBQUERY.replace(true);
@@ -1117,6 +1120,11 @@ fn substitute_expr(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Err
 fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
     match expr {
         ast::Expr::Parameter(n) => {
+            // Reading names as positions leaves every position as it is, also one past the
+            // parameters, which the body is refused for where it is read.
+            if QUALIFIER.with(|qualifier| qualifier.borrow().is_some()) {
+                return Ok(());
+            }
             let value = params.get(*n).cloned().ok_or_else(|| {
                 Error::UndefinedParameter(format!("parameter ${} was not bound", *n + 1))
             })?;
@@ -1133,7 +1141,9 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             Ok(())
         },
         ast::Expr::QualifiedColumn { table, column } => {
-            if let Some(index) = qualified_parameter(table, column) {
+            if !IN_SUBQUERY.get()
+                && let Some(index) = qualified_parameter(table, column)
+            {
                 *expr = ast::Expr::Parameter(index);
             }
             Ok(())

@@ -971,7 +971,8 @@ async fn a_body_does_not_read_a_common_table_expression_of_the_caller() {
 }
 
 /// A name qualified with the function's own name (`f.x`) is the parameter `x`, also inside a
-/// subquery where a column has the same name, in either form of body.
+/// subquery where a column has the same name, in either form of body, unless a relation or an
+/// alias named `f` is in scope there: the relation wins.
 #[tokio::test]
 async fn a_parameter_qualified_with_the_function_name_is_the_parameter() {
     let (_engine, mut root) = fresh().await;
@@ -1004,6 +1005,308 @@ async fn a_parameter_qualified_with_the_function_name_is_the_parameter() {
     );
     // Unqualified, the column of the same name is read.
     assert_eq!(one(&mut root, "SELECT may('bob')").await, "true");
+
+    // A relation or an alias named like the function is the relation, at depth 1 and 2, and a
+    // quoted name keeps its case.
+    for sql in [
+        "CREATE TABLE orders (id INT, customer INT)",
+        "INSERT INTO orders VALUES (1, 1), (2, 1), (3, 2)",
+        "CREATE FUNCTION o(customer INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM \
+         orders o WHERE o.customer = $1) $$ LANGUAGE sql",
+        "CREATE FUNCTION o2(customer INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM one \
+         WHERE EXISTS (SELECT 1 FROM orders o2 WHERE o2.customer = $1)) $$ LANGUAGE sql",
+        "CREATE FUNCTION orders(customer INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM \
+         orders WHERE orders.customer = $1) $$ LANGUAGE sql",
+        "CREATE FUNCTION \"CntFor\"(c INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM \
+         orders WHERE customer = \"CntFor\".c) + \"CntFor\".c - c $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    assert_eq!(
+        ok(
+            &mut root,
+            "SELECT o(1), o(2), o(3), o2(1), o2(3), orders(1), orders(2), orders(3), \
+             \"CntFor\"(1), \"CntFor\"(3)"
+        )
+        .await,
+        vec![some(&["2", "1", "0", "1", "0", "2", "1", "0", "2", "0"])]
+    );
+}
+
+/// A policy calling a function that reads a table under an alias named like the function reads
+/// the table, not the parameter: a role sees only the rows the table grants it.
+#[tokio::test]
+async fn an_alias_named_like_the_function_is_the_alias_in_a_policy() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE members (team INT, usr TEXT)",
+        "INSERT INTO members VALUES (1, 'bob'), (2, 'alice')",
+        "CREATE TABLE team_docs (team INT, body TEXT)",
+        "INSERT INTO team_docs VALUES (1, 'bob team doc'), (2, 'alice team secret')",
+        "GRANT SELECT ON members TO bob",
+        "GRANT SELECT ON team_docs TO bob",
+        "CREATE FUNCTION member2(team INT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         members member2 WHERE member2.team = $1 AND member2.usr = current_user) $$ \
+         LANGUAGE sql",
+        "ALTER TABLE team_docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON team_docs FOR SELECT USING (member2(team))",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(
+        column(&mut bob, "SELECT body FROM team_docs ORDER BY team").await,
+        some(&["bob team doc"])
+    );
+    assert_eq!(
+        ok(&mut bob, "SELECT member2(1), member2(2)").await,
+        vec![some(&["true", "false"])]
+    );
+}
+
+/// A recursive common table expression of the calling query, named like a table the body reads,
+/// does not take its place, in either form of body and at depth 1 and 2, nor through a policy.
+#[tokio::test]
+async fn a_recursive_common_table_expression_of_the_caller_is_not_read_by_a_body() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE r (n INT)",
+        "INSERT INTO r VALUES (100)",
+        "CREATE FUNCTION mr(x INT) RETURNS INT AS $$ SELECT (SELECT max(n) FROM r) + x - x $$ \
+         LANGUAGE sql",
+        "CREATE FUNCTION mr0() RETURNS INT AS $$ SELECT (SELECT max(n) FROM r) $$ LANGUAGE sql",
+        "CREATE FUNCTION mr2() RETURNS INT AS $$ SELECT (SELECT (SELECT max(n) FROM r) WHERE \
+         EXISTS (SELECT 1 FROM r)) $$ LANGUAGE sql",
+        "CREATE FUNCTION mrq(x INT) RETURNS INT AS $$ SELECT x + (SELECT max(n) FROM r) - x \
+         WHERE true $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for call in [
+        "mr(n)",
+        "mr0()",
+        "mr2()",
+        "mrq(n)",
+        "(SELECT mr0())",
+        "(SELECT mr2())",
+    ] {
+        assert_eq!(
+            column(
+                &mut root,
+                &format!(
+                    "WITH RECURSIVE r(n, m) AS (SELECT 1, 100 UNION ALL SELECT n + 1, {call} \
+                     FROM r WHERE n < 3) SELECT m FROM r ORDER BY n"
+                )
+            )
+            .await,
+            some(&["100", "100", "100"]),
+            "{call}"
+        );
+    }
+    // The query's own reference to its working table is still the working table.
+    assert_eq!(
+        column(
+            &mut root,
+            "WITH RECURSIVE r(n, m) AS (SELECT 1, 0 UNION ALL SELECT n + 1, (SELECT max(n) FROM \
+             r) FROM r WHERE n < 3) SELECT m FROM r ORDER BY n"
+        )
+        .await,
+        some(&["0", "1", "2"])
+    );
+    for sql in [
+        "CREATE TABLE grants (who TEXT)",
+        "INSERT INTO grants VALUES ('alice')",
+        "CREATE TABLE docs (id INT, secret TEXT)",
+        "INSERT INTO docs VALUES (1, 's1'), (2, 's2')",
+        "GRANT SELECT ON grants TO bob",
+        "GRANT SELECT ON docs TO bob",
+        "CREATE FUNCTION granted(w TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         grants WHERE who = w) $$ LANGUAGE sql",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON docs FOR SELECT USING (granted(current_user))",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(
+        column(
+            &mut bob,
+            "WITH RECURSIVE grants(who) AS (SELECT 'bob'::TEXT UNION SELECT d.secret FROM docs d, \
+             grants g) SELECT who FROM grants"
+        )
+        .await,
+        some(&["bob"])
+    );
+}
+
+/// A call whose argument is a call of an inlined function over a column is inlined too, and a
+/// body that reads a parameter only outside its subqueries is inlined whatever the argument; a
+/// call run per row gives what the inlined call would, also for a body that is a query.
+#[tokio::test]
+async fn calls_inlined_or_run_per_row_give_the_same_values() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE grants (who TEXT)",
+        "INSERT INTO grants VALUES ('bob')",
+        "CREATE TABLE t (id INT, owner TEXT)",
+        "INSERT INTO t VALUES (1, 'bob'), (2, 'alice'), (3, 'bob')",
+        "CREATE FUNCTION ident(x TEXT) RETURNS TEXT AS $$ SELECT x $$ LANGUAGE sql",
+        "CREATE FUNCTION allowed_o(o TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
+         grants WHERE who = o) $$ LANGUAGE sql",
+        "CREATE FUNCTION allowed_q(o TEXT) RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS \
+         (SELECT 1 FROM grants WHERE who = o) $$ LANGUAGE sql",
+        "CREATE FUNCTION outside(o TEXT) RETURNS BOOLEAN AS $$ SELECT o = 'bob' OR EXISTS \
+         (SELECT 1 FROM grants WHERE who = 'nobody') $$ LANGUAGE sql",
+        "CREATE FUNCTION fact(n INT) RETURNS INT AS $$ SELECT CASE WHEN n <= 1 THEN 1 ELSE n * \
+         fact(n - 1) END WHERE true $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for filter in [
+        "allowed_o(owner)",
+        "allowed_o(ident(owner))",
+        "allowed_o(CASE WHEN id > 0 THEN owner END)",
+        "allowed_o(CASE WHEN id > 0 THEN (SELECT owner) END)",
+        "coalesce(allowed_q(owner), false)",
+        "coalesce(allowed_q(ident(owner)), false)",
+        "outside(ident(owner))",
+        "outside((SELECT max(who) FROM grants WHERE who = owner))",
+    ] {
+        assert_eq!(
+            column(
+                &mut root,
+                &format!("SELECT id FROM t WHERE {filter} ORDER BY id")
+            )
+            .await,
+            some(&["1", "3"]),
+            "{filter}"
+        );
+    }
+    // A body that calls its own function is refused, as when it is inlined.
+    refused(&mut root, "SELECT fact(5)", "54000").await;
+}
+
+/// A column of a table the body reads named like a position (`"$1"`) is that column, never the
+/// argument, whichever way the call runs: inlined, per row over its argument values, as a query,
+/// or through a common table expression; a body naming such a column that no table has is
+/// refused. A policy over such a function grants what its table says.
+#[tokio::test]
+async fn a_column_named_like_a_position_is_never_the_argument() {
+    let (engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE TABLE cap (\"$1\" INT, v INT)",
+        "INSERT INTO cap VALUES (5, 1), (5, 2), (7, 2)",
+        "CREATE TABLE cap2 (\"$2\" INT, v INT)",
+        "INSERT INTO cap2 VALUES (9, 1)",
+        "CREATE TABLE nocap (v INT)",
+        "INSERT INTO nocap VALUES (1)",
+        "CREATE FUNCTION idi(x INT) RETURNS INT AS $$ SELECT x $$ LANGUAGE sql",
+        "CREATE FUNCTION gcap(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM cap WHERE \
+         v = a) $$ LANGUAGE sql",
+        "CREATE FUNCTION gcap1(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM cap \
+         WHERE v = $1) $$ LANGUAGE sql",
+        "CREATE FUNCTION gcapq(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM cap \
+         WHERE v = a) WHERE true $$ LANGUAGE sql",
+        "CREATE FUNCTION gcapw(a INT) RETURNS BIGINT AS $$ WITH c AS (SELECT 1 AS k) SELECT \
+         (SELECT count(*) FROM cap WHERE v = a) $$ LANGUAGE sql",
+        "CREATE FUNCTION gcap5(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM cap \
+         WHERE \"$1\" = 5 AND v = a) $$ LANGUAGE sql",
+        "CREATE FUNCTION g2(a INT, b INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM cap2 \
+         WHERE v = b) $$ LANGUAGE sql",
+        "CREATE FUNCTION ncap(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM nocap \
+         WHERE \"$1\" = a) $$ LANGUAGE sql",
+        "CREATE FUNCTION ncapq(a INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) FROM nocap \
+         WHERE \"$1\" = a) WHERE true $$ LANGUAGE sql",
+        "CREATE FUNCTION ncapw(a INT) RETURNS BIGINT AS $$ WITH c AS (SELECT 1 AS k) SELECT \
+         (SELECT count(*) FROM nocap WHERE \"$1\" = a) $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for (sql, want) in [
+        (
+            "SELECT gcap(2), gcap((SELECT 2)), gcap(idi(2)), gcap(max(v)) FROM cap",
+            ["2", "2", "2", "2"],
+        ),
+        (
+            "SELECT gcap1(2), gcap1((SELECT 2)), gcapq(2), gcapq((SELECT 2)) FROM cap LIMIT 1",
+            ["2", "2", "2", "2"],
+        ),
+        (
+            "SELECT gcapw(2), gcapw((SELECT 2)), gcap5((SELECT 2)), gcap5(max(v)) FROM cap",
+            ["2", "2", "1", "1"],
+        ),
+        (
+            "SELECT g2(0, 1), g2((SELECT 0), 1), g2((SELECT 0), (SELECT 1)), g2(0, (SELECT 9))",
+            ["1", "1", "1", "0"],
+        ),
+    ] {
+        assert_eq!(ok(&mut root, sql).await, vec![some(&want)], "{sql}");
+    }
+    for sql in [
+        "SELECT ncap(1)",
+        "SELECT ncap((SELECT 1))",
+        "SELECT ncap(max(v)) FROM nocap",
+        "SELECT ncapq(1)",
+        "SELECT ncapq((SELECT 1))",
+        "SELECT ncapw(1)",
+    ] {
+        refused(&mut root, sql, "42703").await;
+    }
+    for sql in [
+        "CREATE TABLE secrets (id INT, owner TEXT, body TEXT)",
+        "INSERT INTO secrets VALUES (1, 'bob', 'bob note'), (2, 'alice', 'alice secret'), \
+         (3, 'carol', 'carol secret')",
+        "GRANT SELECT ON secrets TO bob",
+        "CREATE TABLE shared_with (owner TEXT, reader TEXT)",
+        "INSERT INTO shared_with VALUES ('bob', 'bob')",
+        "GRANT SELECT ON shared_with TO bob",
+        "CREATE FUNCTION may_read(o TEXT) RETURNS BOOLEAN AS $$ SELECT true WHERE EXISTS \
+         (SELECT 1 FROM shared_with s WHERE s.owner = o AND s.reader = current_user) $$ \
+         LANGUAGE sql",
+        "ALTER TABLE secrets ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON secrets FOR SELECT USING (coalesce(may_read(owner), false))",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut bob = open(&engine, "bob").await;
+    let bobs = some(&["bob note"]);
+    assert_eq!(
+        column(&mut bob, "SELECT body FROM secrets ORDER BY id").await,
+        bobs
+    );
+    ok(&mut root, "ALTER TABLE shared_with ADD COLUMN \"$1\" TEXT").await;
+    for reader in ["bob", "carol"] {
+        ok(
+            &mut root,
+            &format!("UPDATE shared_with SET \"$1\" = '{reader}'"),
+        )
+        .await;
+        assert_eq!(
+            column(&mut bob, "SELECT body FROM secrets ORDER BY id").await,
+            bobs,
+            "{reader}"
+        );
+    }
+}
+
+/// The notices `sql` raises on `conn`, which must not refuse it.
+async fn notices_of(conn: &mut wire_session::Conn, sql: &str) -> Vec<String> {
+    wire_session::send(
+        conn,
+        nusadb_wire::FrontendMessage::Query {
+            sql: sql.to_owned(),
+        },
+    )
+    .await;
+    let mut raised = Vec::new();
+    loop {
+        match wire_session::next(conn).await {
+            nusadb_wire::BackendMessage::NoticeResponse { message, .. } => raised.push(message),
+            nusadb_wire::BackendMessage::Error { code, .. } => panic!("`{sql}`: {code}"),
+            nusadb_wire::BackendMessage::ReadyForQuery(_) => return raised,
+            _ => {},
+        }
+    }
 }
 
 /// Making a function whose body reads, inside a subquery, a column named like one of its
@@ -1030,57 +1333,74 @@ async fn making_a_function_says_when_a_column_takes_the_place_of_a_parameter() {
         nusadb_wire::BackendMessage::ReadyForQuery(_)
     ) {}
     ok(&mut root, "CREATE TABLE grants (who TEXT, owner TEXT)").await;
+    ok(&mut root, "CREATE TABLE orders (id INT, customer INT)").await;
+    // What a notice must name: the parameter, how to read it, and whether `function.parameter`
+    // is offered, which it is not where a relation has the function's name.
+    let may = Some(("\"owner\"", "$1", Some("may.owner")));
     for (sql, warned) in [
         (
             "CREATE FUNCTION may(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
              grants WHERE who = owner) $$ LANGUAGE sql",
-            true,
+            may,
         ),
         (
             "CREATE FUNCTION may1(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
              FROM grants WHERE who = $1) $$ LANGUAGE sql",
-            false,
+            None,
         ),
         (
             "CREATE FUNCTION mayq(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 \
              FROM grants WHERE who = mayq.owner) $$ LANGUAGE sql",
-            false,
+            None,
         ),
         (
             "CREATE FUNCTION other(z TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS (SELECT 1 FROM \
              grants WHERE who = z) $$ LANGUAGE sql",
-            false,
+            None,
+        ),
+        // A function calling one whose parameter a column takes the place of is not warned.
+        (
+            "CREATE FUNCTION caller1(x TEXT) RETURNS BOOLEAN AS $$ SELECT may(x) $$ LANGUAGE sql",
+            None,
+        ),
+        (
+            "CREATE FUNCTION caller2(id INT) RETURNS BOOLEAN AS $$ SELECT may('a') AND id > 0 $$ \
+             LANGUAGE sql",
+            None,
+        ),
+        (
+            "CREATE FUNCTION caller3(z INT, owner TEXT) RETURNS BOOLEAN AS $$ SELECT may(owner) \
+             $$ LANGUAGE sql",
+            None,
+        ),
+        (
+            "CREATE OR REPLACE FUNCTION may(owner TEXT) RETURNS BOOLEAN AS $$ SELECT EXISTS \
+             (SELECT 1 FROM grants WHERE who = owner) $$ LANGUAGE sql",
+            may,
+        ),
+        // `orders.customer` would read the table here: only the position or a rename is offered.
+        (
+            "CREATE FUNCTION orders(customer INT) RETURNS BIGINT AS $$ SELECT (SELECT count(*) \
+             FROM orders WHERE orders.customer = customer) $$ LANGUAGE sql",
+            Some(("\"customer\"", "$1", None)),
         ),
     ] {
-        wire_session::send(
-            &mut root,
-            nusadb_wire::FrontendMessage::Query {
-                sql: sql.to_owned(),
-            },
-        )
-        .await;
-        let mut raised = Vec::new();
-        loop {
-            match wire_session::next(&mut root).await {
-                nusadb_wire::BackendMessage::NoticeResponse { message, .. } => {
-                    raised.push(message);
-                },
-                nusadb_wire::BackendMessage::Error { code, .. } => panic!("`{sql}`: {code}"),
-                nusadb_wire::BackendMessage::ReadyForQuery(_) => break,
-                _ => {},
-            }
-        }
-        if warned {
-            assert_eq!(raised.len(), 1, "{sql}: {raised:?}");
-            let message = &raised[0];
-            assert!(
-                message.contains("\"owner\" inside a subquery reads the column")
-                    && message.contains("$1")
-                    && message.contains("may.owner"),
-                "{message}"
-            );
-        } else {
+        let raised = notices_of(&mut root, sql).await;
+        let Some((name, position, qualified)) = warned else {
             assert!(raised.is_empty(), "{sql}: {raised:?}");
+            continue;
+        };
+        assert_eq!(raised.len(), 1, "{sql}: {raised:?}");
+        let message = &raised[0];
+        assert!(
+            message.contains(&format!("{name} inside a subquery reads the column"))
+                && message.contains(&format!("write {position}"))
+                && message.contains("or rename it"),
+            "{message}"
+        );
+        match qualified {
+            Some(qualified) => assert!(message.contains(qualified), "{message}"),
+            None => assert!(!message.contains("orders.customer"), "{message}"),
         }
     }
 }

@@ -3627,6 +3627,7 @@ fn analyze_recursive_cte(
         inner: catalog,
         name: &cte.name,
         schema: &schema,
+        body: super::routine_body(),
     };
     let mut recursive_plan = analyze_select(rec_owned, &cte_catalog)?;
     if recursive_plan.projection.len() != base_plan.projection.len() {
@@ -3757,14 +3758,24 @@ struct CteCatalog<'a> {
     inner: &'a dyn Catalog,
     name: &'a str,
     schema: &'a TableSchema,
+    /// The routine body the query declaring the CTE is in (see [`super::routine_body`]): the
+    /// CTE's name means the working table only in that text, not in the body of a SQL function
+    /// inlined into it, which names the database's relations.
+    body: Option<u64>,
 }
 
 impl CteCatalog<'_> {
+    /// Whether the text analyzed now is the query that declares the CTE.
+    fn in_declaring_text(&self) -> bool {
+        super::routine_body() == self.body
+    }
+
     /// Whether `(schema, name)` denotes the synthetic recursive-CTE table rather than a real
     /// object: the CTE's unqualified name, reached through the `public` probe or the session's
     /// temp-schema probe. A genuine other-schema qualifier still denotes a real base table.
     fn shadows(&self, schema: &str, name: &str) -> bool {
         name == self.name
+            && self.in_declaring_text()
             && (schema == nusadb_core::PUBLIC_SCHEMA
                 || self.inner.temp_schema().as_deref() == Some(schema))
     }
@@ -3794,7 +3805,7 @@ impl Catalog for CteCatalog<'_> {
     }
 
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
-        if name == self.name {
+        if name == self.name && self.in_declaring_text() {
             return Ok(Some(self.schema.clone()));
         }
         self.inner.lookup_table(name)
@@ -3839,21 +3850,21 @@ impl Catalog for CteCatalog<'_> {
 
     fn list_indexes(&self, table: &str) -> Result<Vec<IndexInfo>, Error> {
         // The synthetic CTE table carries no indexes; everything else delegates.
-        if table == self.name {
+        if table == self.name && self.in_declaring_text() {
             return Ok(Vec::new());
         }
         self.inner.list_indexes(table)
     }
 
     fn table_stats(&self, table: &str) -> Result<Option<nusadb_core::TableStats>, Error> {
-        if table == self.name {
+        if table == self.name && self.in_declaring_text() {
             return Ok(None);
         }
         self.inner.table_stats(table)
     }
 
     fn approx_row_count(&self, table: &str) -> Result<u64, Error> {
-        if table == self.name {
+        if table == self.name && self.in_declaring_text() {
             return Ok(0);
         }
         self.inner.approx_row_count(table)
@@ -3927,7 +3938,7 @@ impl Catalog for CteCatalog<'_> {
     // The CTE's own name is never bound elsewhere: it means the working table, which the probes
     // of an unqualified name reach (see `shadows`).
     fn bound_relation(&self, name: &str) -> Option<String> {
-        if name == self.name {
+        if name == self.name && self.in_declaring_text() {
             return None;
         }
         self.inner.bound_relation(name)

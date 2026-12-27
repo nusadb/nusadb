@@ -152,7 +152,7 @@ fn invoke_nusa_function(
 /// query that runs in full; the result is coerced to the declared return type.
 fn invoke_sql_function(
     def: &crate::planner::NusaCallDef,
-    arg_values: &[ast::Value],
+    arg_values: &Row,
     arg_types: &[ColumnType],
 ) -> Result<ast::Value, Error> {
     let Some(ctx) = EXEC_CONTEXT.with(Cell::get) else {
@@ -166,6 +166,12 @@ fn invoke_sql_function(
     // pinned for the whole of the statement's execution on this thread, and this is reached only
     // from within that execution.
     let engine: &dyn StorageEngine = unsafe { &*ctx.engine };
+    // A body analyzed where the call is only runs, over the row of the argument values; its
+    // subqueries read that row as the row enclosing them.
+    if let Some(prepared) = &def.prepared {
+        let value = super::ops::eval_correlated(&prepared.0, arg_values, engine, ctx.txn)?;
+        return cast_value(value, def.return_type);
+    }
     super::script::run_sql_function_body(def, arg_values, arg_types, engine, ctx.txn)
 }
 
