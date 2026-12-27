@@ -555,9 +555,9 @@ async fn roles_reading_each_others_schemas_keep_working_after_the_upgrade() {
     assert!(message.contains("schema audit"), "{message}");
 }
 
-/// No name may hold a control character: a schema named with a NUL first, which is how a routine's
-/// record marks a schema it never reads, is refused, so it cannot stand in for one. A name an
-/// earlier release let hold one can still be dropped.
+/// No new name may hold a control character: a schema named with a NUL first, which is how a
+/// routine's record marks a schema it never reads, is refused, so it cannot stand in for one. A
+/// name an earlier release let hold one can still be dropped.
 #[tokio::test]
 async fn a_name_holding_a_control_character_is_refused_and_an_old_one_can_be_dropped() {
     let dir = tempfile::tempdir().unwrap();
@@ -567,7 +567,7 @@ async fn a_name_holding_a_control_character_is_refused_and_an_old_one_can_be_dro
         "CREATE SCHEMA \"\u{0}app5\"",
         "CREATE TABLE \"\u{1}t\" (i INT)",
         "CREATE TABLE \"\u{0}old\".t (i INT)",
-        "SELECT 1 AS \"a\nb\"",
+        "CREATE TABLE ab AS SELECT 1 AS \"a\nb\"",
     ] {
         refused(&mut root, sql, "42602").await;
     }

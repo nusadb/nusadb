@@ -7502,14 +7502,7 @@ fn reject_widened_lexicon(sql: &str) -> Result<(), Error> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::Syntax(e.to_string()))?;
-    // A name an earlier release let hold a control character can still be dropped.
-    let dropping = tokens
-        .iter()
-        .find(|t| !matches!(t, Token::Whitespace(_)))
-        .is_some_and(|t| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::DROP));
-    if !dropping {
-        reject_control_names(tokens.iter())?;
-    }
+    reject_control_names(tokens.iter())?;
     for token in &tokens {
         let Token::Word(word) = token else { continue };
         match word.quote_style {
@@ -7545,14 +7538,33 @@ fn reject_widened_lexicon(sql: &str) -> Result<(), Error> {
 }
 
 /// Refuse a quoted identifier among `tokens` that holds a control character (a NUL, a line break,
-/// a tab or any other): no object, role or schema is named so, as a name starting with a NUL is how
-/// the stored records of routines mark a schema that is never read.
+/// a tab or any other) where it may name something new: anywhere in a statement from its `CREATE`
+/// on, and in an `ALTER` statement after its `ADD`, or after the `TO` of its `RENAME`. No object,
+/// role or schema is named so from now on, as a name starting with a NUL is how the stored records
+/// of routines mark a schema that is never read. A name an earlier release let hold one can still
+/// be read, written, renamed and dropped; a definition that names it is refused until it is
+/// renamed.
 fn reject_control_names<'t>(tokens: impl IntoIterator<Item = &'t Token>) -> Result<(), Error> {
+    let (mut creating, mut altering, mut renaming, mut naming) = (false, false, false, false);
     for token in tokens {
-        if let Token::Word(word) = token
-            && word.quote_style.is_some()
-            && word.value.chars().any(char::is_control)
-        {
+        let Token::Word(word) = token else {
+            if matches!(token, Token::SemiColon) {
+                (creating, altering, renaming, naming) = (false, false, false, false);
+            }
+            continue;
+        };
+        if word.quote_style.is_none() {
+            match word.keyword {
+                Keyword::CREATE => creating = true,
+                Keyword::ALTER => altering = true,
+                Keyword::RENAME if altering => renaming = true,
+                Keyword::TO if renaming => naming = true,
+                Keyword::ADD if altering => naming = true,
+                _ => {},
+            }
+            continue;
+        }
+        if (creating || naming) && word.value.chars().any(char::is_control) {
             return Err(Error::Coded {
                 message: format!(
                     "invalid name {:?}: an identifier may not hold a control character",
@@ -8731,17 +8743,46 @@ mod stored_text_tests {
     }
 
     #[test]
-    fn a_name_may_not_hold_a_control_character_except_in_a_drop() {
+    fn a_new_name_may_not_hold_a_control_character_and_an_old_one_is_still_reached() {
         for sql in [
             "CREATE SCHEMA \"\u{0}app\"",
             "CREATE TABLE \"a\u{7}b\" (i INT)",
-            "SELECT 1 AS \"a\nb\"",
+            "CREATE TABLE t AS SELECT 1 AS \"a\nb\"",
+            "CREATE VIEW v (\"a\tb\") AS SELECT 1",
+            "ALTER TABLE t RENAME TO \"a\u{1}b\"",
+            "ALTER TABLE t RENAME COLUMN c TO \"a\nb\"",
+            "ALTER TABLE t ADD COLUMN \"a\nb\" INT",
+            "ALTER SCHEMA app RENAME TO \"\u{0}app\"",
+            "SELECT 1; CREATE TABLE \"a\u{7}b\" (i INT)",
         ] {
-            let err = parse(sql).expect_err(sql);
+            let err = crate::parser::parse_statements(sql).expect_err(sql);
             assert_eq!(err.code(), "42602", "{sql}: {err}");
+            if !sql.contains(';') {
+                let err = parse(sql).expect_err(sql);
+                assert_eq!(err.code(), "42602", "{sql}: {err}");
+            }
         }
-        for sql in ["DROP SCHEMA \"\u{0}app\"", "DROP TABLE \"a\u{7}b\""] {
-            assert!(parse(sql).is_ok(), "{sql}");
+        for sql in [
+            "DROP SCHEMA \"\u{0}app\"",
+            "DROP TABLE \"a\u{7}b\"",
+            "SELECT 1 AS \"a\nb\"",
+            "SELECT \"c\nd\" FROM \"tab\tx\"",
+            "INSERT INTO \"tab\tx\" (\"c\nd\") VALUES (1)",
+            "UPDATE \"\u{1}s\".t SET \"c\nd\" = 2",
+            "ALTER TABLE \"tab\tx\" RENAME TO tabx",
+            "ALTER TABLE t RENAME COLUMN \"c\nd\" TO cd",
+            "ALTER TABLE \"tab\tx\" ADD COLUMN z INT",
+            "CREATE TABLE t (i INT); SELECT * FROM \"tab\tx\"",
+        ] {
+            // A statement list is parsed as a routine body is, which takes fewer statements.
+            let parsed = if sql.contains(';') {
+                crate::parser::parse_statements(sql).map(drop)
+            } else {
+                parse(sql).map(drop)
+            };
+            if let Err(e) = parsed {
+                panic!("{sql:?}: {e}");
+            }
         }
     }
 }
