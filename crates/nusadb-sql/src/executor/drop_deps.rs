@@ -475,6 +475,14 @@ pub(super) enum Kind {
     Sequence,
     Type,
     Function,
+    Procedure,
+}
+
+impl Kind {
+    /// Whether it is a function or a procedure, which a body names before `(`.
+    const fn is_routine(self) -> bool {
+        matches!(self, Self::Function | Self::Procedure)
+    }
 }
 
 /// What a `DROP` takes away, for [`routines_reading`].
@@ -653,9 +661,10 @@ fn routines_reading(
             continue;
         }
         // A routine does not depend on itself.
-        if objects.iter().any(|(kind, s, n)| {
-            *kind == Kind::Function && *s == routine.schema && *n == routine.name
-        }) {
+        if objects
+            .iter()
+            .any(|(kind, s, n)| kind.is_routine() && *s == routine.schema && *n == routine.name)
+        {
             continue;
         }
         let reads = objects.iter().any(|(kind, schema, name)| {
@@ -700,9 +709,8 @@ fn record_reading(
     schema: &str,
     name: &str,
 ) -> Option<Reading> {
-    let wanted = Some(kind);
     let reached = |(read, s, n): &(crate::analyzer::ReadKind, String, String)| {
-        s == schema && n == name && reached_kind(*read) == wanted
+        s == schema && n == name && reached_kind(*read) == kind
     };
     if let Some(record) = record
         && (bound_schema(&record.bindings, kind, name) == Some(schema)
@@ -735,15 +743,16 @@ fn record_reading(
     (spelling.qualified || alone).then_some(Reading::ByText)
 }
 
-/// The [`Kind`] a kind of object a record names as reached is dropped as.
-const fn reached_kind(kind: crate::analyzer::ReadKind) -> Option<Kind> {
+/// The [`Kind`] a kind of object a record names as reached is dropped as: every kind a record
+/// names holds up the drop of its object.
+const fn reached_kind(kind: crate::analyzer::ReadKind) -> Kind {
     use crate::analyzer::ReadKind;
     match kind {
-        ReadKind::Relation => Some(Kind::Relation),
-        ReadKind::Sequence => Some(Kind::Sequence),
-        ReadKind::Function => Some(Kind::Function),
-        ReadKind::Type => Some(Kind::Type),
-        ReadKind::Procedure => None,
+        ReadKind::Relation => Kind::Relation,
+        ReadKind::Sequence => Kind::Sequence,
+        ReadKind::Function => Kind::Function,
+        ReadKind::Type => Kind::Type,
+        ReadKind::Procedure => Kind::Procedure,
     }
 }
 
@@ -922,7 +931,7 @@ fn spelling(
         if matches!(token_back(1), Some(Token::Period)) {
             if word_is(token_back(2), schema)
                 && !matches!(token_back(3), Some(Token::Period))
-                && (kind != Kind::Function || matches!(next, Some(Token::LParen)))
+                && (!kind.is_routine() || matches!(next, Some(Token::LParen)))
             {
                 out.qualified = true;
                 out.qualified_relation |= kind == Kind::Relation && relation_place(tokens, back(3));
@@ -938,7 +947,7 @@ fn spelling(
                     || matches!(token_back(1), Some(Token::Word(w))
                         if w.quote_style.is_none() && w.keyword == Keyword::AS)
             },
-            Kind::Function => matches!(next, Some(Token::LParen)),
+            Kind::Function | Kind::Procedure => matches!(next, Some(Token::LParen)),
         };
     }
     out
@@ -956,10 +965,15 @@ pub(super) fn refuse_member_routine(
     schema: &str,
     name: &str,
 ) -> Result<(), Error> {
+    let of = if kind == "procedure" {
+        Kind::Procedure
+    } else {
+        Kind::Function
+    };
     refuse_if_named(
         engine,
         txn,
-        Kind::Function,
+        of,
         schema,
         name,
         &format!("{kind} {schema}.{name}()"),
@@ -977,6 +991,7 @@ fn bound_schema<'b>(
         Kind::Sequence => bindings.sequence_schema(name),
         Kind::Type => bindings.type_schema(name),
         Kind::Function => bindings.function_schema(name),
+        Kind::Procedure => None,
     }
 }
 
@@ -1007,7 +1022,7 @@ fn spelled_as(sql: &str, kind: Kind, name: &str) -> bool {
                             .strip_suffix("as")
                             .is_some_and(|rest| !rest.chars().next_back().is_some_and(is_part))
                 },
-                Kind::Function => tail.starts_with('('),
+                Kind::Function | Kind::Procedure => tail.starts_with('('),
                 Kind::Relation => true,
             };
             if hit {
@@ -1062,7 +1077,7 @@ fn definition_naming(
 ) -> Result<Option<Dependent>, Error> {
     let lower = name.to_lowercase();
     let spelled = |text: &str| text.to_lowercase().contains(&lower);
-    if kind == Kind::Function {
+    if kind.is_routine() {
         for trig in super::trigger::triggers_with_records(engine, txn)? {
             if !being_dropped(&trig.schema)
                 && super::trigger::execute_function_target(&trig.action).is_none()

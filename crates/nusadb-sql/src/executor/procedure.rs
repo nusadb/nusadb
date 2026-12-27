@@ -240,7 +240,7 @@ pub(super) fn run_drop_procedure(
         super::drop_deps::refuse_if_named(
             engine,
             txn,
-            super::drop_deps::Kind::Function,
+            super::drop_deps::Kind::Procedure,
             &found.schema,
             &found.name,
             &format!("procedure {key}()"),

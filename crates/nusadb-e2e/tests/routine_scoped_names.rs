@@ -787,3 +787,58 @@ async fn a_temporary_table_the_caller_made_first_does_not_steer_a_function() {
     ok(&mut db.alice, "INSERT INTO scratch VALUES (true)").await;
     refused(&mut db.alice, "SELECT mk()", "42P01").await;
 }
+
+/// Each kind of object a routine reads when it is made holds up its drop, with or without
+/// `CASCADE`: a table, a view, a materialized view, a sequence, a type, a domain, a function, and a
+/// procedure, called from a procedure or a function, by its bare or its qualified name.
+#[tokio::test]
+async fn every_kind_a_routine_reads_holds_its_drop() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE TABLE kt (v INT)",
+        "CREATE VIEW kv AS SELECT v FROM kt",
+        "CREATE MATERIALIZED VIEW kmv AS SELECT v FROM kt",
+        "CREATE SEQUENCE ks",
+        "CREATE TYPE kmood AS ENUM ('a', 'b')",
+        "CREATE DOMAIN kdom AS INT CHECK (VALUE > 0)",
+        "CREATE FUNCTION kfn() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$",
+        "CREATE PROCEDURE kpr() LANGUAGE sql AS $$ SELECT 1 $$",
+        "CREATE PROCEDURE kpq() LANGUAGE sql AS $$ SELECT 1 $$",
+        "CREATE FUNCTION r_t() RETURNS BIGINT LANGUAGE sql AS $$ SELECT (SELECT count(*) FROM kt) $$",
+        "CREATE FUNCTION r_v() RETURNS BIGINT LANGUAGE sql AS $$ SELECT (SELECT count(*) FROM kv) $$",
+        "CREATE FUNCTION r_mv() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT (SELECT count(*) FROM kmv) $$",
+        "CREATE FUNCTION r_s() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('ks') $$",
+        "CREATE FUNCTION r_ty() RETURNS TEXT LANGUAGE sql AS $$ SELECT ('a'::kmood)::text $$",
+        "CREATE FUNCTION r_dom() RETURNS INT LANGUAGE sql AS $$ SELECT (5::kdom)::int $$",
+        "CREATE FUNCTION r_fn() RETURNS INT LANGUAGE sql AS $$ SELECT kfn() $$",
+        "CREATE PROCEDURE r_pr() LANGUAGE sql AS $$ CALL kpr() $$",
+        "CREATE FUNCTION r_prn() RETURNS INT LANGUAGE nusascript AS \
+         $$ BEGIN CALL kpr(); RETURN 1; END $$",
+        "CREATE PROCEDURE r_pq() LANGUAGE sql AS $$ CALL public.kpq() $$",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    ok(&mut db.root, "CALL r_pr()").await;
+    ok(&mut db.root, "CALL r_pq()").await;
+    assert_eq!(one(&mut db.root, "SELECT r_prn()").await, "1");
+    for (drop, reader) in [
+        ("DROP VIEW kv", "function r_v()"),
+        ("DROP MATERIALIZED VIEW kmv", "function r_mv()"),
+        ("DROP SEQUENCE ks", "function r_s()"),
+        ("DROP TYPE kmood", "function r_ty()"),
+        ("DROP DOMAIN kdom", "function r_dom()"),
+        ("DROP FUNCTION kfn()", "function r_fn()"),
+        ("DROP PROCEDURE kpr()", "function r_prn()"),
+        ("DROP PROCEDURE kpq()", "procedure r_pq()"),
+        ("DROP TABLE kt CASCADE", "function r_t()"),
+    ] {
+        let message = refusal(&mut db.root, drop, "2BP01").await;
+        assert!(message.contains(reader), "{drop}: {message}");
+    }
+    ok(&mut db.root, "DROP FUNCTION r_prn()").await;
+    let message = refusal(&mut db.root, "DROP PROCEDURE kpr()", "2BP01").await;
+    assert!(message.contains("procedure r_pr()"), "{message}");
+    ok(&mut db.root, "DROP PROCEDURE r_pr()").await;
+    ok(&mut db.root, "DROP PROCEDURE kpr()").await;
+}
