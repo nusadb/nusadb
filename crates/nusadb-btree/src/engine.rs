@@ -37,7 +37,7 @@ use std::fs::File;
 use std::io::Seek;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,9 @@ use crate::store::{PageFile, PagedStore};
 use crate::tree::{ClusteredTree, PageWalk};
 use crate::wal::{self, LoggedOp};
 
+use gate::ReclaimGate;
+
+mod gate;
 mod prepared;
 mod uncommitted;
 
@@ -197,11 +200,7 @@ pub struct BtreeEngine {
     seqs: Mutex<SeqDomain>,
     /// Rank 8: the undo arena behind the reclamation gate (see the struct docs). Shared with every
     /// open streaming scan, which takes the gate for each batch it reads.
-    reclaim: Arc<RwLock<UndoDomain>>,
-    /// Threads waiting for the write side of `reclaim` (see [`BtreeEngine::reclaim_write`]): a
-    /// reader that takes the gate again and again, such as a page count's walk, lets them in
-    /// first, since the lock itself does not stop a returning reader from overtaking a writer.
-    reclaim_writers: AtomicUsize,
+    reclaim: Arc<ReclaimGate>,
     /// The read views of the streaming scans open right now. Purge treats each as pinned, so a
     /// version, an overflow chain or a dropped tree a scan may still reach is never freed under it,
     /// even after its transaction moved on to a fresh statement view. Taken after `txns`.
@@ -615,8 +614,8 @@ impl SeqDomain {
 }
 
 /// The undo arena (rank 8): superseded row versions addressed by [`RowMeta::undo`]; `None` =
-/// slot freed by purge, freed indices recycled through `free`. The `RwLock` around it is
-/// the reclamation gate (see [`BtreeEngine`]'s latching docs).
+/// slot freed by purge, freed indices recycled through `free`. The [`ReclaimGate`] around it
+/// is the reclamation gate (see [`BtreeEngine`]'s latching docs).
 #[derive(Debug, Default)]
 struct UndoDomain {
     arena: Vec<Option<UndoVersion>>,
@@ -5117,11 +5116,6 @@ const FREE_AT_OPEN_CHUNK: usize = 8192;
 /// milliseconds of reads from disk at most, which is what a writer may wait for.
 const PAGE_COUNT_BATCH: u64 = 256;
 
-/// How many times a piecewise walk yields its thread, at most, between two pieces while a writer
-/// waits for the reclamation gate: long enough for a woken writer to take it, short enough that
-/// a stream of writers cannot hold the walk up for long.
-const GATE_HANDOFF_YIELDS: u32 = 1000;
-
 #[cfg(test)]
 thread_local! {
     /// The gate holds [`BtreeEngine::table_page_count`] took on this thread, for tests.
@@ -6847,7 +6841,8 @@ impl BtreeEngine {
     /// goes in pieces of 256 pages, each under the reclamation gate and none
     /// under the catalog, so writers and scans wait at most for one piece, not for the table. The
     /// count is approximate: a table written while it is counted gives a count from somewhere in
-    /// between, and a table truncated meanwhile is counted again from its new tree. Between pieces
+    /// between. A table dropped meanwhile gives `None`, and so does one truncated meanwhile, since
+    /// truncation drops the table and creates it again under a new id. Between pieces
     /// the walk gives way to a checkpoint: once the engine holds new transactions back for one
     /// ([`admission_paused`](nusadb_core::StorageEngine::admission_paused)) it stops and returns
     /// `None`, so the caller's transaction can end and let the checkpoint run.
@@ -6867,9 +6862,11 @@ impl BtreeEngine {
                 return Ok(None);
             };
             let root = t.root_id();
-            // A tree's own pages are freed only with the whole tree, after it stopped being the
-            // table's: a walk on the table's current root resumes safely, one on an older root
-            // (the table was truncated) starts again.
+            // A tree's own pages are freed only with the whole tree, once its table is dropped,
+            // and table ids are never reused, so the pages a paused walk points at are still this
+            // table's while the id resolves: no generation is needed to tell an old tree from a
+            // new one. The root moves only when it splits; the walk then starts again from the new
+            // root rather than reason about which pages it has already counted.
             let mut walk = match walked {
                 Some((walked_root, walk)) if walked_root == root => walk,
                 _ => {
@@ -6880,42 +6877,18 @@ impl BtreeEngine {
             // Taken before the catalog is let go: purge frees a dropped tree's pages and retired
             // overflow chains only under the gate's write side, so nothing this piece reads is
             // freed under it.
-            let gate = self.reclaim.read().map_err(|_| poisoned())?;
+            let gate = self.reclaim.read()?;
             drop(cat);
             total +=
                 ClusteredTree::open(&*self.store, root).count_pages(&mut walk, PAGE_COUNT_BATCH)?;
             drop(gate);
             #[cfg(test)]
             PAGE_COUNT_PIECES.with(|n| n.set(n.get() + 1));
-            self.let_gate_writers_in();
+            self.reclaim.let_writers_in();
             if walk.is_done() {
                 return Ok(Some(total));
             }
             walked = Some((root, walk));
-        }
-    }
-
-    /// The reclamation gate's write side, taken after announcing the wait in `reclaim_writers` so a
-    /// reader walking in pieces lets this writer in between them (see
-    /// [`let_gate_writers_in`](Self::let_gate_writers_in)).
-    fn reclaim_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, UndoDomain>> {
-        self.reclaim_writers.fetch_add(1, Ordering::AcqRel);
-        let gate = self.reclaim.write();
-        self.reclaim_writers.fetch_sub(1, Ordering::AcqRel);
-        gate.map_err(|_| poisoned())
-    }
-
-    /// Between two pieces of a walk that takes the reclamation gate's read side again and again:
-    /// while a writer waits for the gate, yield (a bounded number of times) instead of taking it
-    /// back at once. The lock lets a returning reader overtake a waiting writer, so without this a
-    /// walk of a large table would hold every writer, and the scans queued behind it, for its
-    /// whole length.
-    fn let_gate_writers_in(&self) {
-        for _ in 0..GATE_HANDOFF_YIELDS {
-            if self.reclaim_writers.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            std::thread::yield_now();
         }
     }
 
@@ -8887,7 +8860,7 @@ struct StreamScan {
 /// A streaming scan's position and buffered rows.
 struct StreamState {
     store: Arc<PagedStore>,
-    reclaim: Arc<RwLock<UndoDomain>>,
+    reclaim: Arc<ReclaimGate>,
     view: ReadView,
     root: nusadb_core::PageId,
     /// The first row id the scan does not read: the table's next row id when it opened.
@@ -8928,7 +8901,7 @@ impl StreamState {
         if self.index.is_some() {
             return self.fill_from_index();
         }
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         let tree = ClusteredTree::open(&*self.store, self.root);
         let mut scratch = Vec::new();
         let mut last = None;
@@ -8979,7 +8952,7 @@ impl StreamState {
         };
         let data = Arc::clone(&range.data);
         let data = data.read().map_err(|_| poisoned())?;
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         let tree = ClusteredTree::open(&*self.store, self.root);
         let resume = range.resume.take();
         let view = &self.view;
@@ -10284,7 +10257,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             tuple: old_tuple.to_vec(),
         };
         let undo_idx = {
-            let mut undo = self.reclaim_write()?;
+            let mut undo = self.reclaim.write()?;
             if let Some(i) = undo.free.pop() {
                 if let Some(slot) = undo.arena.get_mut(usize::try_from(i).unwrap_or(usize::MAX)) {
                     *slot = Some(parked);
@@ -10484,7 +10457,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         let mut rows: Vec<(Tid, SharedTuple)> = Vec::new();
         let mut read_ids: Vec<u64> = Vec::new();
         {
-            let undo = self.reclaim.read().map_err(|_| poisoned())?;
+            let undo = self.reclaim.read()?;
             let tree = ClusteredTree::open(&*self.store, t.root_id());
             let mut scratch = Vec::new();
             tree.scan_stored_with(|row_id, stored, overflow| {
@@ -10545,7 +10518,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
             }
             txns.fresh_view(txn.0)
         };
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         let tree = ClusteredTree::open(&*self.store, t.root_id());
         // Visitor walk (single-copy), same as `scan`.
         let mut rows: Vec<(Tid, SharedTuple)> = Vec::new();
@@ -11209,7 +11182,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         let mut rows: Vec<(Tid, SharedTuple)> = Vec::new();
         {
             let data = idx.data.read().map_err(|_| poisoned())?;
-            let undo = self.reclaim.read().map_err(|_| poisoned())?;
+            let undo = self.reclaim.read()?;
             let tree = ClusteredTree::open(&*self.store, t.root_id());
             if !index_range_is_empty(&lo, &hi) {
                 data.scan(
@@ -11920,7 +11893,7 @@ impl BtreeEngine {
         let mut stopped_at: Option<Vec<u8>> = None;
         {
             let data = idx.data.read().map_err(|_| poisoned())?;
-            let undo = self.reclaim.read().map_err(|_| poisoned())?;
+            let undo = self.reclaim.read()?;
             let tree = ClusteredTree::open(&*self.store, t.root_id());
             // A range that can hold no key is answered empty rather than walked. Each entry
             // is resolved to its row as the walk goes; returning `false` stops it (a `LIMIT`-capped
@@ -12506,7 +12479,7 @@ impl BtreeEngine {
         )? {
             return Ok(true);
         }
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         for &(table, row_id) in &reads {
             let Some(t) = cat.tables.get(&table) else {
                 continue; // the table was dropped; nothing left to conflict on
@@ -12606,7 +12579,7 @@ impl BtreeEngine {
             }
             returned.sort_unstable();
             returned.dedup();
-            let undo = self.reclaim.read().map_err(|_| poisoned())?;
+            let undo = self.reclaim.read()?;
             let tree = ClusteredTree::open(&*self.store, t.root_id());
             for row_id in returned {
                 if let Some((stored, _)) = tree.get_stored(row_id)?
@@ -12642,7 +12615,7 @@ impl BtreeEngine {
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         let tree = ClusteredTree::open(&*self.store, t.root_id());
         let mut out = Vec::new();
         for (row_id, metas) in row_ids {
@@ -12703,11 +12676,7 @@ impl BtreeEngine {
                     // chain. Queue it for purge to free once the abort settles — freeing here
                     // would race a reader mid-walk from the pre-rollback leaf (the leak this
                     // closes was accidentally shielding that walk).
-                    self.reclaim
-                        .write()
-                        .map_err(|_| poisoned())?
-                        .orphans
-                        .push((undo_idx, txn));
+                    self.reclaim.write()?.orphans.push((undo_idx, txn));
                 },
                 UndoOp::Deleted { table, row_id, old } => {
                     if let Some(t) = cat.get().tables.get(&table) {
@@ -13081,7 +13050,7 @@ impl BtreeEngine {
                 let mut last_key = None;
                 {
                     let _w = t.write.lock().map_err(|_| poisoned())?;
-                    let mut undo = self.reclaim_write()?;
+                    let mut undo = self.reclaim.write()?;
                     // The root cannot move within a batch: `delete` never merges/shrinks (underfull
                     // leaves stay chained here) and the `undo=NO_UNDO` rewrite is byte-identical in
                     // size (never splits). Read the batch's rows first, then reclaim under the same
@@ -13165,7 +13134,7 @@ impl BtreeEngine {
         // the aborting transaction is settled — no view concurrent with it remains, so no reader
         // can still be walking a chain through the pre-rollback leaf into the slot.
         {
-            let mut undo = self.reclaim_write()?;
+            let mut undo = self.reclaim.write()?;
             let orphans = std::mem::take(&mut undo.orphans);
             for (slot, txn) in orphans {
                 if settled(txn) {
@@ -13200,7 +13169,7 @@ impl BtreeEngine {
         // (so no in-flight scan of a just-dropped table can touch a deallocated page).
         {
             let mut dropped = self.dropped.lock().map_err(|_| poisoned())?;
-            let _gate = self.reclaim_write()?;
+            let _gate = self.reclaim.write()?;
             // An entry leaves the queue only once its pages are known: a tree that cannot be
             // walked stays queued for a later pass, rather than being forgotten and its pages
             // leaked. After any failure every later entry stays queued untouched. An entry whose
@@ -13234,7 +13203,7 @@ impl BtreeEngine {
         // Retired overflow chains: same gate, same settlement rule as a dropped tree.
         {
             let mut retired = self.retired.lock().map_err(|_| poisoned())?;
-            let _gate = self.reclaim_write()?;
+            let _gate = self.reclaim.write()?;
             let mut keep: Vec<RetiredPages> = Vec::with_capacity(retired.len());
             let mut failure = None;
             for entry in std::mem::take(&mut *retired) {
@@ -13313,7 +13282,7 @@ impl BtreeEngine {
         let cat = self.catalog.read().map_err(|_| poisoned())?;
         // The reclamation gate pins every arena slot this walk can reach (the DST oracle runs
         // this on quiesced engines, but the guard keeps it honest under concurrency too).
-        let undo = self.reclaim.read().map_err(|_| poisoned())?;
+        let undo = self.reclaim.read()?;
         let mut out = Vec::new();
         for (&table_id, t) in &cat.tables {
             let tree = ClusteredTree::open(&*self.store, t.root_id());
@@ -13477,7 +13446,7 @@ mod tests {
         let mut longest = std::time::Duration::ZERO;
         while !walks.is_finished() {
             let asked = std::time::Instant::now();
-            drop(engine.reclaim_write().unwrap());
+            drop(engine.reclaim.write().unwrap());
             longest = longest.max(asked.elapsed());
         }
         let walked = walks.join().unwrap();
@@ -13485,6 +13454,49 @@ mod tests {
         assert!(
             longest * 10 < walked,
             "a write waited {longest:?} during {walked:?} of walks"
+        );
+    }
+
+    /// Rolling back an update takes the reclamation gate's write side to queue the parked version
+    /// for purge. That write waits its turn between the pieces of a page count like every other,
+    /// so a rollback is not held for a whole walk of a large table.
+    #[test]
+    fn a_rollback_gets_the_gate_between_the_pieces_of_a_page_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
+        let large = table_with_pages(&engine, 400_000, 0);
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        let small = TableDef {
+            name: "small".to_owned(),
+            ..t_def()
+        };
+        let small = engine.create_table(txn, &small).unwrap();
+        let tid = engine.insert(txn, small, b"before").unwrap();
+        engine.commit(txn).unwrap();
+        let counter = Arc::clone(&engine);
+        let started = std::time::Instant::now();
+        let walks = std::thread::spawn(move || {
+            for _ in 0..100 {
+                assert!(counter.table_page_count(large).unwrap().is_some());
+            }
+            started.elapsed()
+        });
+        let mut longest = std::time::Duration::ZERO;
+        let mut rollbacks = 0_u32;
+        while !walks.is_finished() {
+            let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+            engine.update(txn, small, tid, b"after").unwrap();
+            let asked = std::time::Instant::now();
+            engine.rollback(txn).unwrap();
+            longest = longest.max(asked.elapsed());
+            rollbacks += 1;
+        }
+        let walked = walks.join().unwrap();
+        assert!(rollbacks > 0);
+        // Without the handoff one rollback waits for most of the walks.
+        assert!(
+            longest * 10 < walked,
+            "a rollback waited {longest:?} during {walked:?} of walks"
         );
     }
 
