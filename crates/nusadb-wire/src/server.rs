@@ -1071,6 +1071,16 @@ where
         },
     };
     deferred::connection_bound(&*engine);
+    if let Some(reason) = cluster.superusers_only() {
+        // An unreadable role catalog admits no one but the bootstrap superuser.
+        let superuser = nusadb_sql::rbac::is_superuser_now(&*engine, &user).unwrap_or(false);
+        if !superuser {
+            conn.write_frame(&error_response_coded(&reason, "57P03").encode()?)
+                .await?;
+            conn.flush_now().await?;
+            return Ok(());
+        }
+    }
     // Effective protocol minor for this connection: the lower of what the client asked for and what
     // this server supports. `typed >= 1` opts the client into the typed `RowDescriptionTyped`
     // metadata; `minor = 0` keeps the byte-identical 1.0 surface.

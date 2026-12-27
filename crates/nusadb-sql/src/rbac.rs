@@ -773,6 +773,18 @@ fn membership_closure_from(memberships: &[MembershipRecord], user: &str) -> BTre
     seen
 }
 
+/// Whether the role `user` is a superuser, or a member of one, read in a short transaction of its
+/// own.
+///
+/// # Errors
+/// Propagates storage errors.
+pub fn is_superuser_now(engine: &dyn StorageEngine, user: &str) -> Result<bool, Error> {
+    let txn = engine.begin(nusadb_core::IsolationLevel::ReadCommitted)?;
+    let resolved = ResolvedSession::resolve(engine, txn, user);
+    let _ = crate::executor::deferred::rollback(engine, txn);
+    Ok(resolved?.is_superuser())
+}
+
 /// The membership closure a session effectively holds, and whether it is a superuser.
 ///
 /// Both facts come from the same two catalogs (roles and memberships), so resolving them together

@@ -275,6 +275,14 @@ pub trait DatabaseCluster: Send + Sync {
     fn default_database(&self) -> String {
         DEFAULT_DATABASE.to_owned()
     }
+
+    /// Why a role that is not a superuser may not connect now, or `None` when every role may: a
+    /// server that opened its databases without checking what an earlier release left admits
+    /// superusers only, so no one else makes an object under a name an unchecked routine reads.
+    /// The default admits every role.
+    fn superusers_only(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The trivial single-database cluster: one engine, no `CREATE`/`DROP DATABASE`.

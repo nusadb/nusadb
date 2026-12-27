@@ -521,8 +521,9 @@ impl DatabaseManager {
                     db = name,
                     "opened without checking the routines, triggers and policies an earlier \
                      release left (--skip-upgrade-checks): routines and triggers without a record \
-                     refuse to run, and policies that read dropped objects are not frozen; restart \
-                     without the flag once the database is repaired"
+                     refuse to run, policies that read dropped objects are not frozen, and only \
+                     superusers may connect; restart without the flag once the database is \
+                     repaired"
                 );
             } else {
                 record_legacy_routines(&engine, name)?;
@@ -1236,6 +1237,15 @@ impl DatabaseCluster for DatabaseManager {
 
     fn default_database(&self) -> String {
         self.default_name.clone()
+    }
+
+    fn superusers_only(&self) -> Option<String> {
+        self.skip_upgrade_checks.then(|| {
+            "the server was started with --skip-upgrade-checks, which admits superusers only \
+             while what an earlier release left is unchecked; connect as a superuser, or restart \
+             the server without the flag"
+                .to_owned()
+        })
     }
 }
 

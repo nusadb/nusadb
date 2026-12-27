@@ -278,8 +278,8 @@ struct Args {
     /// giving each routine and trigger a record of what it reads, and freezing the row-level
     /// security policies that read dropped objects. Without a record, a routine or trigger refuses
     /// to run, and an unfrozen policy reads whatever has been made under the names it read. For
-    /// opening a database whose checks fail, to dump it or to replace or drop what they fail on,
-    /// with no other clients connected; restart without the flag afterwards.
+    /// opening a database whose checks fail, to dump it or to replace or drop what they fail on;
+    /// only superusers may connect while it is set. Restart without the flag afterwards.
     #[arg(long, default_value_t = false)]
     skip_upgrade_checks: bool,
 

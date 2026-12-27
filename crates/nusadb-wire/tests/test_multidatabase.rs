@@ -34,6 +34,8 @@ struct MockCluster {
     /// Each database `CREATE DATABASE` made, with its owner and the owner of `public` it was
     /// asked to record.
     public_owners: Mutex<Vec<(String, String, Option<String>)>>,
+    /// Why a role that is not a superuser may not connect, when only superusers may.
+    superusers_only: Option<String>,
 }
 
 impl MockCluster {
@@ -44,6 +46,7 @@ impl MockCluster {
             engines: Mutex::new(engines),
             owners: Mutex::new(HashMap::new()),
             public_owners: Mutex::new(Vec::new()),
+            superusers_only: None,
         }
     }
 }
@@ -155,6 +158,10 @@ impl DatabaseCluster for MockCluster {
         let mut names: Vec<String> = self.engines.lock().unwrap().keys().cloned().collect();
         names.sort();
         names
+    }
+
+    fn superusers_only(&self) -> Option<String> {
+        self.superusers_only.clone()
     }
 }
 
@@ -3382,5 +3389,39 @@ async fn sql_level_prepare_execute_deallocate_work_over_a_connection() {
         "a deallocated statement no longer exists"
     );
 
+    server.abort();
+}
+
+/// A cluster that admits superusers only refuses any other role at startup with `57P03` and its
+/// reason, and lets a superuser in, the bootstrap one or one made so.
+#[tokio::test]
+async fn a_cluster_admitting_superusers_only_refuses_other_roles() {
+    let mut cluster = MockCluster::new();
+    cluster.superusers_only = Some("only superusers now".to_owned());
+    let cluster: Arc<dyn DatabaseCluster> = Arc::new(cluster);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_cluster_with_shutdown(
+        listener,
+        cluster,
+        ServerConfig::default(),
+        std::future::pending::<()>(),
+    ));
+    let mut root = connect_as(addr, "nusadb", "nusadb-root").await.unwrap();
+    for sql in ["CREATE ROLE pat LOGIN", "CREATE ROLE sam LOGIN SUPERUSER"] {
+        assert!(
+            matches!(run(&mut root, sql).await, Outcome::Done(_)),
+            "{sql}"
+        );
+    }
+    for user in ["pat", "nobody"] {
+        assert_eq!(
+            connect_as(addr, "nusadb", user).await.err().as_deref(),
+            Some("57P03"),
+            "{user}"
+        );
+    }
+    let mut sam = connect_as(addr, "nusadb", "sam").await.unwrap();
+    assert_eq!(run(&mut sam, "SELECT 1").await, Outcome::Rows(1));
     server.abort();
 }

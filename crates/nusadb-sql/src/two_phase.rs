@@ -19,7 +19,7 @@
 //! | prepared transactions disabled (a limit of 0) | `55000` |
 //! | the limit on waiting prepared transactions reached | `53400` |
 
-use nusadb_core::{IsolationLevel, PreparedTransaction, StorageEngine, TxnId};
+use nusadb_core::{PreparedTransaction, StorageEngine, TxnId};
 
 use crate::analyzer::Catalog;
 use crate::ast;
@@ -138,10 +138,7 @@ pub fn finish(
 
 /// Whether `user` is a superuser, read in a short transaction of its own.
 fn is_superuser(engine: &dyn StorageEngine, user: &str) -> Result<bool, Error> {
-    let txn = engine.begin(IsolationLevel::ReadCommitted)?;
-    let resolved = crate::rbac::ResolvedSession::resolve(engine, txn, user);
-    let _ = crate::executor::deferred::rollback(engine, txn);
-    Ok(resolved?.is_superuser())
+    crate::rbac::is_superuser_now(engine, user)
 }
 
 /// The rows of [`PREPARED_XACTS_VIEW`] a session may read: every prepared transaction for a
