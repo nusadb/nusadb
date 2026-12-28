@@ -3025,8 +3025,9 @@ could not get by calling `nextval` itself, while a third role's sequence is refu
 a SQL function whose body is inlined into the calling statement, and for a sequence name a view or
 a row-level security policy computes, or names as a literal without a schema that no sequence had
 when the view or policy was made, which is held to the owner of the view or of the policy's table;
-a view or a policy keeps no path, so such a name means the default schema's sequence. Such a call
-in an inlined body, a view or a policy runs once for each
+a view or a policy keeps no path, so such a name means the default schema's sequence. The
+condition of a trigger's `WHEN` is held the same way, to the owner of the trigger's table (see
+Triggers). Such a call in an inlined body, a view or a policy runs once for each
 row that reaches it, as a call of a NusaScript function does, also in a query over a table, where a
 sequence call written in the statement itself is refused (`0A000`). The default of a column the
 body writes, a `SERIAL` or identity column's included, is the table's text, not the routine's: it
@@ -3523,7 +3524,16 @@ trigger has: a trigger that fires on `INSERT` has no `OLD` row, one that fires o
 row, and a statement-level trigger has neither, so a condition naming one is refused (`42P17`); an
 `UPDATE` row trigger has both. A database an earlier release wrote keeps any trigger it holds with
 such a condition. The trigger calls the functions its condition names whenever it fires, whatever the `search_path` of the statement that fires it; the body of such a
-function resolves its own names as they were when the function was made. The action is one `INSERT`,
+function resolves its own names as they were when the function was made. A sequence the condition
+names as a literal in a `nextval`, `currval` or `setval` call must exist when the trigger is made
+(`42704`): it is found through the `search_path` of the session creating the trigger and stored with
+its schema, as a column default's is (`nextval('ids')` is kept as `nextval('app.ids')`, which
+`information_schema.triggers` shows), so the condition reads that sequence whoever writes the table.
+A sequence name the condition computes as it runs means the default schema's sequence without a
+schema, and the sequence found is read only when the owner of the trigger's table, a superuser or
+the role writing owns it, else the write fails with `42501`; so does a sequence name without a
+schema in a condition an earlier release stored. The writer's `search_path` never decides which
+sequence the condition reads. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body. The action's statement and the function's body
 resolve their unqualified names as they were when the trigger or the function was made, whoever's

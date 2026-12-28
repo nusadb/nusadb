@@ -1170,7 +1170,7 @@ fn quoted_part(part: &str) -> String {
 
 /// The text naming sequence `name` of `schema` as a bound default stores it: a part in double
 /// quotes only when it needs them (`public.s`, `app."MixedCase"`).
-fn bound_sequence_text(schema: &str, name: &str) -> String {
+pub(super) fn bound_sequence_text(schema: &str, name: &str) -> String {
     let part = |p: &str| {
         let plain = p
             .chars()
@@ -1187,7 +1187,7 @@ fn bound_sequence_text(schema: &str, name: &str) -> String {
 ///
 /// # Errors
 /// Storage errors.
-fn sequence_key_parts(
+pub(super) fn sequence_key_parts(
     key: &str,
     engine: &dyn StorageEngine,
     txn: TxnId,

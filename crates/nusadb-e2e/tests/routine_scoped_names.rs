@@ -1484,3 +1484,103 @@ async fn a_sequence_a_definition_names_before_it_exists_is_held_to_its_owner() {
     assert_eq!(one(&mut db.owner, "SELECT count(*) FROM app.p").await, "1");
     assert_eq!(one(&mut db.owner, "SELECT app.nx()").await, "9");
 }
+
+/// A trigger's `WHEN` condition reads the sequences it names as the trigger's, whoever writes the
+/// table. A name it writes as a literal is found when the trigger is made, through the search path
+/// of the session making it, and stored with its schema (`42704` for one that does not exist then),
+/// so the writer's search path and a sequence of the name in her schema play no part. A name it
+/// computes is looked up in the default schema and read only when the table's owner, a superuser
+/// or the role writing owns the sequence found; a third role's is refused (`42501`).
+#[tokio::test]
+async fn a_trigger_condition_reads_its_sequences_as_the_triggers() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE mallory LOGIN").await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO alice",
+        "CREATE SCHEMA os",
+        "ALTER SCHEMA os OWNER TO owner",
+        "GRANT CREATE ON SCHEMA public TO mallory",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE SEQUENCE app.wseq START 10",
+        "GRANT ALL ON SEQUENCE app.wseq TO PUBLIC",
+        "CREATE TABLE app.log (m TEXT)",
+        "GRANT INSERT ON app.log TO PUBLIC",
+        "CREATE FUNCTION app.note() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO app.log VALUES (TG_NAME || ':' || NEW.id::text); RETURN NEW; END $$",
+        "CREATE TABLE app.t (id INT)",
+        "GRANT INSERT ON app.t TO PUBLIC",
+        "SET search_path = app, public",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    refused(
+        &mut db.alice,
+        "CREATE TRIGGER late BEFORE INSERT ON app.t FOR EACH ROW \
+         WHEN (nextval('nowhere') > 0) EXECUTE FUNCTION app.note()",
+        "42704",
+    )
+    .await;
+    ok(
+        &mut db.alice,
+        "CREATE TRIGGER lit BEFORE INSERT ON app.t FOR EACH ROW \
+         WHEN (nextval('wseq') > 0) EXECUTE FUNCTION app.note()",
+    )
+    .await;
+    assert_eq!(
+        one(
+            &mut db.alice,
+            "SELECT action_condition FROM information_schema.triggers WHERE trigger_name = 'lit'"
+        )
+        .await,
+        "nextval('app.wseq') > 0"
+    );
+    for sql in [
+        "CREATE SEQUENCE os.wseq START 5000",
+        "SET search_path = os, app, public",
+        "INSERT INTO app.t VALUES (1)",
+    ] {
+        ok(&mut db.owner, sql).await;
+    }
+    assert_eq!(
+        one(&mut db.owner, "SELECT nextval('os.wseq')").await,
+        "5000"
+    );
+    assert_eq!(one(&mut db.alice, "SELECT nextval('app.wseq')").await, "11");
+    ok(&mut db.alice, "DROP TRIGGER lit ON app.t").await;
+    // A computed name: the default schema's sequence, read on the trigger's terms.
+    ok(
+        &mut db.alice,
+        "CREATE TRIGGER comp BEFORE INSERT ON app.t FOR EACH ROW \
+         WHEN (nextval(lower('CSEQ')) > 0) EXECUTE FUNCTION app.note()",
+    )
+    .await;
+    let mut mallory = open(&db.engine, "mallory").await;
+    for sql in [
+        "CREATE SEQUENCE public.cseq START 900",
+        "GRANT ALL ON SEQUENCE public.cseq TO PUBLIC",
+    ] {
+        ok(&mut mallory, sql).await;
+    }
+    ok(&mut db.owner, "CREATE SEQUENCE os.cseq").await;
+    let message = refusal(&mut db.owner, "INSERT INTO app.t VALUES (2)", "42501").await;
+    assert!(message.contains("which mallory owns"), "{message}");
+    // The role owning the sequence may write.
+    ok(&mut mallory, "INSERT INTO app.t VALUES (3)").await;
+    // Once the table's owner owns it, every writer may.
+    ok(&mut db.root, "ALTER SEQUENCE public.cseq OWNER TO alice").await;
+    ok(&mut db.owner, "INSERT INTO app.t VALUES (4)").await;
+    assert_eq!(one(&mut db.owner, "SELECT nextval('os.cseq')").await, "1");
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "comp:3,comp:4,lit:1"
+    );
+}

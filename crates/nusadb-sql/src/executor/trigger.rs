@@ -109,9 +109,11 @@ struct StoredTrigger {
     /// The table the trigger is declared on, as `(schema, name)`: the one it fires for, or a
     /// partitioned table above it.
     on: (String, String),
-    /// For a trigger with a `WHEN` condition, the functions the condition was recorded calling
-    /// when it was made (see [`super::routine_deps`]); filled as the triggers are loaded.
-    when_names: Option<crate::analyzer::NameBindings>,
+    /// For a trigger with a `WHEN` condition, what the condition resolves its names through as the
+    /// trigger fires ([`when_record`]): the functions it was recorded calling when it was made (see
+    /// [`super::routine_deps`]), the sequences it names, and the default schema; filled as the
+    /// triggers are loaded.
+    when_record: Option<std::sync::Arc<crate::analyzer::RoutineNames>>,
     /// What the names of the action statement resolve through, as kept with the trigger. A trigger
     /// kept without it gets the default path read for its table's owner as the triggers are loaded
     /// ([`default_action_names`]), once per statement rather than per row it fires for; `None`
@@ -196,8 +198,8 @@ pub(super) fn run_create_trigger(
         let names = action_names(engine, txn, &plan.schema, &plan.table, &plan.action, &label)?;
         (plan.action.clone(), names.encode())
     };
-    // A type the `WHEN` condition names by name alone is found through the search path of the
-    // session making the trigger, and stored with its schema.
+    // A type the `WHEN` condition names by name alone, and a sequence it names as a literal, is
+    // found through the search path of the session making the trigger, and stored with its schema.
     let when = plan
         .when
         .as_deref()
@@ -880,9 +882,10 @@ pub(super) fn when_calls(
 /// default schema written with that schema, since the condition is read with the default schema as
 /// its search path when the trigger fires ([`crate::analyzer::binding_stored_types`]). A condition
 /// that does not analyze is kept as written, for [`super::routine_deps::make_trigger`] to refuse.
+/// Each sequence it names as a literal is then bound too ([`bind_when_sequences`]).
 ///
 /// # Errors
-/// Storage errors.
+/// What [`bind_when_sequences`] returns; storage errors.
 fn bind_when_types(
     when: &str,
     plan: &CreateTriggerPlan,
@@ -912,7 +915,8 @@ fn bind_when_types(
             crate::analyze(stmt, &catalog).map(drop)
         })
     });
-    Ok(analyzed.map_or_else(|_| when.to_owned(), |((), bound)| bound))
+    let bound = analyzed.map_or_else(|_| when.to_owned(), |((), bound)| bound);
+    bind_when_sequences(&bound, &plan.schema, engine, txn)
 }
 
 /// Remove every trigger declared on `schema.table`, for when the table is dropped.
@@ -1349,14 +1353,15 @@ pub(super) fn load_table_triggers(
         .chain(&mut set.instead_row)
         .filter(|t| t.when.is_some())
     {
-        trig.when_names = Some(super::routine_deps::recorded_names(
+        let calls = super::routine_deps::recorded_names(
             engine,
             txn,
             super::routine_deps::Kind::Trigger,
             &trig.on.0,
             &trig.on.1,
             &trig.name,
-        )?);
+        )?;
+        trig.when_record = Some(std::sync::Arc::new(when_record(engine, txn, trig, calls)?));
     }
     fill_default_action_names(&mut set, engine, txn)?;
     Ok(set)
@@ -1651,7 +1656,7 @@ fn decode_trigger(
         // enabled); anything but the explicit "f" counts as enabled.
         enabled: text(7)? != "f",
         on: (schema.to_owned(), table.to_owned()),
-        when_names: None,
+        when_record: None,
         action_record: crate::analyzer::RoutineNames::decode(&text(9)?).map(std::sync::Arc::new),
     }))
 }
@@ -1691,7 +1696,7 @@ fn fire_one(
         function_body: false,
     };
     if let Some(when) = &trig.when
-        && !eval_when(when, trig.when_names.clone(), &refs, engine, txn)?
+        && !eval_when(trig, when, &refs, engine, txn)?
     {
         return Ok(Fired::Proceed);
     }
@@ -1877,30 +1882,130 @@ fn trigger_variables(
     ])
 }
 
-/// Evaluate a `WHEN (cond)` guard against the bound row: `SELECT (cond)` after substitution. A `TRUE`
-/// result fires the trigger; `FALSE`/`NULL` skip it (SQL three-valued semantics).
+/// Evaluate a `WHEN (cond)` guard of `trig` against the bound row: `SELECT (cond)` after
+/// substitution. A `TRUE` result fires the trigger; `FALSE`/`NULL` skip it (SQL three-valued
+/// semantics). The condition runs as the trigger's, whoever writes the table: through its record
+/// ([`when_record`]), never the writer's search path or temporary schema, and a sequence it reaches
+/// by a name the record does not hold is checked as one a trigger action reaches.
 fn eval_when(
+    trig: &StoredTrigger,
     when: &str,
-    names: Option<crate::analyzer::NameBindings>,
     refs: &RowRefs<'_>,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<bool, Error> {
     let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
     substitute_row_refs(&mut stmt, refs)?;
-    let catalog = ExecCatalog::new(engine, txn);
-    let catalog = match names {
-        Some(names) => catalog.binding(names),
-        None => catalog,
+    let names = trig.when_record.clone().unwrap_or_else(|| {
+        std::sync::Arc::new(crate::analyzer::RoutineNames {
+            path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+            ..Default::default()
+        })
+    });
+    let body = super::function::RunningBody {
+        names,
+        label: format!(
+            "trigger {} on {}",
+            trig.name,
+            crate::analyzer::qualified_display(&trig.on.0, &trig.on.1)
+        )
+        .into(),
+        made: std::rc::Rc::default(),
+        protected: true,
     };
-    let logical = crate::analyzer::reading_stored_text(true, || crate::analyze(stmt, &catalog))?;
-    match super::dispatch(crate::plan(logical), engine, txn)? {
+    let result = super::function::running_body(Some(body), || {
+        let logical = crate::analyzer::reading_stored_text(true, || {
+            super::analyze_routine_statement(stmt, engine, txn)
+        })?;
+        super::dispatch(crate::plan(logical), engine, txn)
+    })?;
+    match result {
         ExecutionResult::Rows { rows, .. } => Ok(matches!(
             rows.first().and_then(|r| r.first()),
             Some(ast::Value::Bool(true))
         )),
         _ => Ok(false),
     }
+}
+
+/// What the `WHEN` condition of `trig` resolves its names through as the trigger fires: the
+/// functions `calls` binds (those it was recorded calling when it was made), the default schema for
+/// any other name, as a trigger's condition has always been read, and, as names its record holds,
+/// the sequences it names with their schema (each one it named was bound so when it was made, see
+/// [`bind_when_sequences`]). Its schemas are judged as a trigger action's are
+/// ([`trusted_action_names`]), and a sequence reached by any other name is admitted only when the
+/// table's owner, a superuser or the role writing the table owns it.
+///
+/// # Errors
+/// Propagates storage errors.
+fn when_record(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    trig: &StoredTrigger,
+    calls: crate::analyzer::NameBindings,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let mut reached = Vec::new();
+    if let Some(when) = &trig.when {
+        // A condition that does not tokenize names nothing to hold.
+        let _ = crate::parser::rewrite_sequence_names(when, &mut |text| {
+            if let Some([schema, name]) = crate::analyzer::sequence_name_parts(text).as_deref() {
+                reached.push((
+                    crate::analyzer::ReadKind::Sequence,
+                    schema.clone(),
+                    name.clone(),
+                ));
+            }
+            Ok(text.to_owned())
+        });
+    }
+    let names = crate::analyzer::RoutineNames {
+        bindings: calls,
+        path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+        reached,
+        ..Default::default()
+    };
+    trusted_action_names(engine, txn, trig, names)
+}
+
+/// The `WHEN` condition `when` of a trigger on a table of `table_schema` with the name of each
+/// sequence it calls `nextval`, `currval` or `setval` with as a literal written with the schema it
+/// finds now, as a column default binds its sequences: a qualified name in its schema, an
+/// unqualified one through the session's temporary schema and search path. The condition reads
+/// that sequence whoever writes the table. A computed name is left to be checked as the trigger
+/// fires ([`when_record`]).
+///
+/// # Errors
+/// `42704` for a sequence that does not exist; `0A000` for a temporary sequence named by a trigger
+/// on a table that is not temporary; storage errors.
+fn bind_when_sequences(
+    when: &str,
+    table_schema: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<String, Error> {
+    let lower = when.to_ascii_lowercase();
+    if !["nextval", "currval", "setval"]
+        .iter()
+        .any(|name| lower.contains(name))
+    {
+        return Ok(when.to_owned());
+    }
+    crate::parser::rewrite_sequence_names(when, &mut |text| {
+        let key = super::ops::sequence_key(engine, text)?;
+        if engine.lookup_sequence(&key)?.is_none() {
+            return Err(Error::ObjectNotFound(format!(
+                "sequence \"{text}\" does not exist"
+            )));
+        }
+        let (schema, name) = super::coldefault::sequence_key_parts(&key, engine, txn)?;
+        if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) && schema != table_schema {
+            return Err(Error::Unsupported(format!(
+                "the WHEN condition of a trigger on a table that is not temporary cannot use the \
+                 temporary sequence \"{text}\""
+            )));
+        }
+        Ok(super::coldefault::bound_sequence_text(&schema, &name))
+    })
 }
 
 // === NEW/OLD substitution =================================================
