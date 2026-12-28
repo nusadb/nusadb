@@ -39,11 +39,11 @@ async fn format_after(wal: &Path, script: &[&str]) -> u32 {
 /// End the session and wait for its server task to let go of the engine, then close it.
 async fn close(conn: wire_session::Conn, engine: Arc<dyn StorageEngine>) {
     drop(conn);
-    for _ in 0..100_000 {
+    for _ in 0..1000 {
         if Arc::strong_count(&engine) == 1 {
             return;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("the session did not end");
 }
