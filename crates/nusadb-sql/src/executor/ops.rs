@@ -1303,7 +1303,7 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
                     "sequence \"{text}\" does not exist"
                 )));
             }
-            check_body_sequence(engine, txn, text, schema, name)?;
+            check_body_sequence(engine, txn, schema, name)?;
         }
         return Ok(key);
     }
@@ -1322,7 +1322,7 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
     let Some(txn) = super::eval::exec_txn() else {
         return Ok(text.to_owned());
     };
-    check_body_sequence(engine, txn, text, schema, bare)?;
+    check_body_sequence(engine, txn, schema, bare)?;
     let filed = super::object_schema::filed_in(engine, txn, super::object_schema::SEQUENCE, text)?;
     if filed.is_some_and(|filed| filed != schema) {
         return Err(Error::ObjectNotFound(format!(
@@ -1342,23 +1342,24 @@ pub(super) fn sequence_key(engine: &dyn StorageEngine, text: &str) -> Result<Str
 }
 
 /// For a statement of a running routine body or trigger action, whether it may use the sequence
-/// `name` of `schema` that the text `text` named: not when `schema` is one another role made, or
-/// was given, since the routine was made (`42P01`, as a table there is passed over), nor, for a
+/// `name` of `schema`, however its text named it: not when `schema` is one another role made, or was
+/// given, since the routine was made (`42P01`, as a table there is passed over), nor, for a
 /// sequence the routine's record neither binds nor names as reached, when neither the routine's
-/// owner nor a superuser owns it (`42501`). Only a name the body spells itself is checked
-/// ([`spelled_by_body`]); one the call was handed, and the session's temporary sequences, and
-/// statements that are no routine's, are not.
+/// owner, a superuser nor the role calling it owns it (`42501`). This holds for a name the body was
+/// handed or computed as for one it spells, and for the view, policy or inlined SQL function a
+/// sequence call is made to run under (see [`crate::analyzer::answering_for_sequences`]). The
+/// session's temporary sequences, a column's default (resolved outside any body), and statements
+/// that are no routine's, are not checked.
 ///
 /// # Errors
 /// The refusal; storage errors.
 fn check_body_sequence(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    text: &str,
     schema: &str,
     name: &str,
 ) -> Result<(), Error> {
-    let Some(running) = spelled_by_body(text, name) else {
+    let Some(running) = super::function::running() else {
         return Ok(());
     };
     let Some(of) = &running.names.of else {
@@ -1387,20 +1388,9 @@ fn check_body_sequence(
     )
 }
 
-/// The running routine body or trigger action, when its text spells the sequence name `text`, or
-/// the bare `name` it holds, itself ([`crate::analyzer::BodyText::spells`]): a name its statements
-/// resolve through its record and check. A name the call was handed (an argument, a value read
-/// from a table, a column's default) is the caller's, and resolves as the caller's own statement
-/// would.
-fn spelled_by_body(text: &str, name: &str) -> Option<super::function::RunningBody> {
-    super::function::running()
-        .filter(|body| body.names.text.spells(text) || body.names.text.spells(name))
-}
-
 /// The key of the sequence `name` of the first schema of the session's search path that has one,
-/// as an unqualified relation name finds its table, or of the path a running routine keeps for a
-/// name its body spells ([`spelled_by_body`]). Another session's temporary schema is passed over.
-/// Outside a statement the name is the default schema's key.
+/// as an unqualified relation name finds its table. Another session's temporary schema is passed
+/// over. Outside a statement the name is the default schema's key.
 ///
 /// # Errors
 /// `42704` when no schema of the path has the sequence; storage errors.
@@ -1409,14 +1399,13 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
         return Ok(name.to_owned());
     };
     let own = super::session_ctx::current_temp_schema();
-    // A name a running routine body spells itself is looked up in the path the routine keeps (and
-    // a procedure's in the session's temporary schema after it), never in the session's path; a
-    // name the call was handed is looked up as the caller's statement would look it up.
-    let running = spelled_by_body(name, name);
+    // A statement of a running routine body looks in the path the routine keeps (and a procedure's
+    // in the session's temporary schema after it), never in the session's path.
+    let running = super::function::running();
     let path = match &running {
         Some(running) => {
             if let Some(schema) = running.names.bindings.sequence_schema(name) {
-                check_body_sequence(engine, txn, name, schema, name)?;
+                check_body_sequence(engine, txn, schema, name)?;
                 return Ok(crate::analyzer::qualified_display(schema, name));
             }
             let mut path = running.names.path.clone();
@@ -1434,7 +1423,7 @@ fn on_search_path(engine: &dyn StorageEngine, name: &str) -> Result<String, Erro
     };
     for schema in path {
         if super::sequence_in(engine, txn, &schema, name)? {
-            check_body_sequence(engine, txn, name, &schema, name)?;
+            check_body_sequence(engine, txn, &schema, name)?;
             return Ok(crate::analyzer::qualified_display(&schema, name));
         }
     }

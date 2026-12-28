@@ -368,14 +368,10 @@ pub struct RoutineNames {
     pub of: Option<RoutineOf>,
     /// What the analysis of the body found it naming when it was made. Never written.
     pub reads: BodyReads,
-    /// The body's text, which tells the sequence names it spells from those a call hands it
-    /// ([`BodyText::spells`]). Never written; set as the routine is read.
-    ///
-    /// [`BodyText::spells`]: crate::analyzer::BodyText::spells
-    pub text: super::BodyText,
 }
 
-/// The routine or trigger a [`RoutineNames`] is of.
+/// The routine or trigger a [`RoutineNames`] is of, or the view or row-level security policy that
+/// answers for a sequence its text names by a value it computes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutineOf {
     /// The function `name` of `schema`.
@@ -394,6 +390,22 @@ pub enum RoutineOf {
     },
     /// The trigger `name` of the table `table` of `schema`.
     Trigger {
+        /// The schema of its table.
+        schema: String,
+        /// Its table.
+        table: String,
+        /// Its name.
+        name: String,
+    },
+    /// The view `name` of `schema`.
+    View {
+        /// Its schema.
+        schema: String,
+        /// Its name.
+        name: String,
+    },
+    /// The row-level security policy `name` of the table `table` of `schema`.
+    Policy {
         /// The schema of its table.
         schema: String,
         /// Its table.
@@ -422,18 +434,38 @@ impl RoutineOf {
                 "trigger {name} on {}",
                 super::qualified_display(schema, table)
             ),
+            Self::View { schema, name } => {
+                format!("view {}", super::qualified_display(schema, name))
+            },
+            Self::Policy {
+                schema,
+                table,
+                name,
+            } => format!(
+                "policy {name} on {}",
+                super::qualified_display(schema, table)
+            ),
         }
     }
 
-    /// The object whose owner an object a call reaches is checked against: the routine, or the
-    /// trigger's table.
+    /// The object whose owner an object a call reaches is checked against: the routine or the
+    /// view, or the table of a trigger or a policy.
     #[must_use]
     pub fn owner_object(&self) -> (ObjectKind, &str, &str) {
         match self {
             Self::Function { schema, name } => (ObjectKind::Function, schema, name),
             Self::Procedure { schema, name } => (ObjectKind::Procedure, schema, name),
-            Self::Trigger { schema, table, .. } => (ObjectKind::Table, schema, table),
+            Self::Trigger { schema, table, .. } | Self::Policy { schema, table, .. } => {
+                (ObjectKind::Table, schema, table)
+            },
+            Self::View { schema, name } => (ObjectKind::Table, schema, name),
         }
+    }
+
+    /// Whether the owner it answers to is that of a table, not its own: a trigger's or a policy's.
+    #[must_use]
+    pub const fn answers_for_its_table(&self) -> bool {
+        matches!(self, Self::Trigger { .. } | Self::Policy { .. })
     }
 }
 
@@ -461,7 +493,6 @@ impl Default for RoutineNames {
             foreign: Vec::new(),
             of: None,
             reads: BodyReads::default(),
-            text: super::BodyText::default(),
         }
     }
 }
@@ -1094,8 +1125,10 @@ impl<'a> Bound<'a> {
         let (owner_kind, owner_schema, owner_name) = of.owner_object();
         let routine_owner = self.owner(body, owner_kind, owner_schema, owner_name)?;
         let object_owner = self.owner(body, kind.object_kind(), schema, name)?;
-        let admitted =
-            object_owner == routine_owner || self.inner.role_is_superuser(&object_owner)?;
+        // A sequence the session's own role owns gains it nothing it could not do itself.
+        let admitted = object_owner == routine_owner
+            || (kind == ReadKind::Sequence && object_owner == self.inner.current_user())
+            || self.inner.role_is_superuser(&object_owner)?;
         if !admitted {
             let refusal = (
                 super::late_refusal(of, kind, schema, name, &object_owner),
@@ -1328,12 +1361,6 @@ impl Catalog for Bound<'_> {
             return self.inner.bound_relation(name);
         }
         self.relation(name).map(str::to_owned)
-    }
-    fn body_spells(&self, text: &str) -> Option<bool> {
-        self.answering_body().map_or_else(
-            || self.inner.body_spells(text),
-            |body| Some(body.names.text.spells(text)),
-        )
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {
         if let Some(body) = self.answering_body() {

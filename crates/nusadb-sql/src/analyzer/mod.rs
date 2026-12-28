@@ -43,7 +43,6 @@ use crate::planner::{
 
 mod body_names;
 mod body_relations;
-mod body_text;
 mod cte_refs;
 mod dcl;
 mod ddl;
@@ -56,7 +55,6 @@ mod typecheck;
 mod via_parent;
 mod view_path;
 mod window;
-pub use body_text::BodyText;
 use ddl::*;
 use dml::*;
 use expr::*;
@@ -80,10 +78,15 @@ pub(crate) fn late_refusal(
     object_owner: &str,
 ) -> String {
     let label = of.label();
-    let whose = if matches!(of, RoutineOf::Trigger { .. }) {
+    let whose = if of.answers_for_its_table() {
         "the owner of its table"
     } else {
         "its owner"
+    };
+    let whose = if kind == ReadKind::Sequence {
+        format!("{whose}, a superuser or the role calling it")
+    } else {
+        format!("{whose} or a superuser")
     };
     let shown = match kind {
         ReadKind::Function | ReadKind::Procedure => format!("{schema}.{name}()"),
@@ -91,7 +94,7 @@ pub(crate) fn late_refusal(
     };
     format!(
         "{label} reads {} {shown}, which {object_owner} owns; a name not bound when {label} was \
-         made reads only an object {whose} or a superuser owns; drop that object, or replace \
+         made reads only an object {whose} owns; drop that object, or replace \
          {label} once the object it should read exists",
         kind.word()
     )
@@ -323,14 +326,6 @@ pub trait Catalog {
     /// `setval` literal names.
     fn bound_sequence(&self, name: &str) -> Option<String> {
         let _ = name;
-        None
-    }
-
-    /// While the names of a routine body are analyzed, whether the body spells the sequence name
-    /// `text` itself (see [`BodyText::spells`]), rather than being handed it by its caller as an
-    /// argument; `None` outside a routine body. Default `None`.
-    fn body_spells(&self, text: &str) -> Option<bool> {
-        let _ = text;
         None
     }
 
@@ -4192,6 +4187,54 @@ pub(crate) fn routine_body() -> Option<u64> {
 /// Whether the names analyzed now are those of a routine body (see [`routine_body`]).
 pub(crate) fn in_routine_body() -> bool {
     routine_body().is_some()
+}
+
+thread_local! {
+    /// The texts being analyzed whose sequence calls no routine body runs as they are evaluated,
+    /// innermost last, each with the [`routine_body`] its own names are analyzed under (see
+    /// [`answering_for_sequences`]).
+    static SEQUENCE_ANSWERERS: std::cell::RefCell<Vec<(Option<u64>, std::sync::Arc<RoutineNames>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `work`, the analysis of a text whose sequence calls are evaluated where no routine body
+/// runs (the body of a SQL function inlined into its caller, a view's query, a policy's
+/// predicate), with `names` (whose [`RoutineNames::of`] is the function, view or policy) answering
+/// for a sequence the text names by a value it computes. Such a call is made to run under `names`
+/// as a routine body's statement does: its name is resolved through their path, and the sequence
+/// it finds is checked against their owner (see [`sequence_answerer`]).
+pub(crate) fn answering_for_sequences<R>(
+    names: std::sync::Arc<RoutineNames>,
+    work: impl FnOnce() -> R,
+) -> R {
+    /// Takes the entry off again.
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            SEQUENCE_ANSWERERS.with(|answerers| {
+                answerers.borrow_mut().pop();
+            });
+        }
+    }
+    SEQUENCE_ANSWERERS.with(|answerers| answerers.borrow_mut().push((routine_body(), names)));
+    let _pop = Pop;
+    work()
+}
+
+/// Who answers for a sequence named by a computed value in the text analyzed now (see
+/// [`answering_for_sequences`]): the innermost such text whose names are the ones analyzed now.
+/// `None` in a routine body whose statements run as its own (a NusaScript block, a SQL function
+/// called once per row), and in a statement's own text.
+pub(crate) fn sequence_answerer() -> Option<std::sync::Arc<RoutineNames>> {
+    let body = routine_body();
+    SEQUENCE_ANSWERERS.with(|answerers| {
+        answerers
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(at, _)| *at == body)
+            .map(|(_, names)| std::sync::Arc::clone(names))
+    })
 }
 
 /// Whether the expression analyzed now is a stored definition's own text (see

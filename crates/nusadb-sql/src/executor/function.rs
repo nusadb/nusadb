@@ -1050,8 +1050,7 @@ pub(super) fn noted_owners(
 /// record names ([`crate::analyzer::RoutineNames::schemas`]): a record notes every schema its text
 /// names. A schema the record noted as absent ([`crate::analyzer::ABSENT_OWNER`]) or noted no
 /// owner for (a record kept before owners were) is trusted only when `owner` or a superuser owns
-/// it. It is read with `body`, the routine's text (the trigger's action), which tells the
-/// sequence names the body spells from those a call hands it ([`crate::analyzer::BodyText`]).
+/// it.
 ///
 /// # Errors
 /// Propagates storage errors: a schema whose owner cannot be read is never trusted.
@@ -1060,7 +1059,6 @@ pub(super) fn trusted_names(
     txn: TxnId,
     mut names: crate::analyzer::RoutineNames,
     of: crate::analyzer::RoutineOf,
-    body: &str,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
     let (owner_kind, owner_schema, owner_name) = of.owner_object();
     let owner = (
@@ -1071,7 +1069,6 @@ pub(super) fn trusted_names(
         },
     );
     names.of = Some(of);
-    names.text = crate::analyzer::BodyText::of(body);
     let mut schemas = Vec::new();
     for schema in names.schemas() {
         if schema != nusadb_core::PUBLIC_SCHEMA
@@ -1593,7 +1590,7 @@ impl DecodedFunction {
                     schema: self.schema.clone(),
                     name: self.name.clone(),
                 };
-                trusted_names(engine, txn, names, of, &self.body)?
+                trusted_names(engine, txn, names, of)?
             },
             None => unchecked_names(),
         };

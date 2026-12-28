@@ -1166,13 +1166,14 @@ async fn a_late_sequence_named_with_its_schema_is_checked_at_each_call() {
     }
 }
 
-/// A sequence name a routine is handed, rather than one its body spells, resolves as the caller's
-/// own statement would resolve it, as before routines kept records: a column default of a table the
-/// body writes (named with its schema or not, or a `SERIAL` column's), and a name passed as an
-/// argument, unqualified or with its schema, are not held to the routine's owner nor looked up in
-/// its path.
+/// The default of a column a routine body writes (named with its schema or not, or a `SERIAL`
+/// column's) is the table's text: it resolves as the writer's own statement would, and is not held
+/// to the routine's owner. A sequence name the routine is handed is the routine's to resolve: one
+/// without a schema is looked up in the routine's path, not the caller's, and the sequence found is
+/// read when the routine's owner, a superuser or the role calling owns it; a third role's is
+/// refused (`42501`), in a NusaScript body as in an inlined SQL function.
 #[tokio::test]
-async fn a_sequence_name_a_routine_is_handed_resolves_as_its_callers() {
+async fn a_sequence_name_a_routine_is_handed_is_read_on_its_owners_or_callers_terms() {
     let mut db = Db::new().await;
     for sql in ["CREATE SCHEMA asch", "ALTER SCHEMA asch OWNER TO alice"] {
         ok(&mut db.root, sql).await;
@@ -1218,16 +1219,44 @@ async fn a_sequence_name_a_routine_is_handed_resolves_as_its_callers() {
         one(&mut db.alice, "SELECT next_for_sql('asch.q')").await,
         "5"
     );
+    // Without a schema, the name is looked up in the routine's path: the caller's is passed over.
     ok(&mut db.alice, "SET search_path = asch, public").await;
-    assert_eq!(one(&mut db.alice, "SELECT next_for('q')").await, "6");
-    assert_eq!(one(&mut db.alice, "SELECT next_for_sql('q')").await, "7");
+    refused(&mut db.alice, "SELECT next_for('q')", "42704").await;
+    refused(&mut db.alice, "SELECT next_for_sql('q')", "42704").await;
+    // A third role's sequence is refused to every caller but that role.
+    ok(&mut db.root, "CREATE ROLE mallory LOGIN").await;
+    for sql in ["CREATE SCHEMA msch", "ALTER SCHEMA msch OWNER TO mallory"] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut mallory = open(&db.engine, "mallory").await;
+    for sql in [
+        "CREATE SEQUENCE msch.q START 900",
+        "GRANT USAGE ON SCHEMA msch TO PUBLIC",
+        "GRANT ALL ON SEQUENCE msch.q TO PUBLIC",
+    ] {
+        ok(&mut mallory, sql).await;
+    }
+    for call in ["SELECT next_for('msch.q')", "SELECT next_for_sql('msch.q')"] {
+        for conn in [&mut db.alice, &mut db.owner] {
+            let message = refusal(conn, call, "42501").await;
+            assert!(message.contains("which mallory owns"), "{call}: {message}");
+        }
+    }
+    ok(
+        &mut db.owner,
+        "GRANT EXECUTE ON FUNCTION next_for(TEXT) TO mallory",
+    )
+    .await;
+    assert_eq!(one(&mut mallory, "SELECT next_for('msch.q')").await, "900");
 }
 
-/// A sequence name the body of a SQL function builds from its own literals (joined, put through a
-/// built-in function, cast to `regclass`, or picked by a parameter) is the function's own, whether
-/// the call is inlined or run once per row: it resolves through the function's record and path,
-/// never the caller's, and a schema another role made since under the name it wrote is refused, for
-/// `nextval`, `setval` and `currval` alike.
+/// A sequence name the body of a SQL function builds (joined from literals, put through a built-in
+/// function, cast to `regclass`, picked by a parameter, or built by `concat()`, which is not folded)
+/// is the function's to resolve, whether the call is inlined or run once per row: it resolves
+/// through the function's record and path, never the caller's. Once the schema is dropped and a
+/// third role makes one under its name, a name the record holds is refused with `42P01`, and one
+/// computed as the call runs with `42501`, for `nextval`, `setval` and `currval` alike. A view and
+/// a policy that compute a sequence name are held to their owner the same way.
 #[tokio::test]
 async fn a_sequence_name_a_sql_function_builds_is_its_own() {
     let mut db = Db::new().await;
@@ -1242,6 +1271,11 @@ async fn a_sequence_name_a_sql_function_builds_is_its_own() {
         "SELECT s_cur()",
         "SELECT p_comp((random() * 0)::INT)",
         "SELECT pick(1)",
+    ];
+    let computed = [
+        "SELECT s_cat()",
+        "SELECT n FROM vcat",
+        "SELECT count(*) FROM pt",
     ];
     for sql in [
         "GRANT USAGE ON SCHEMA app TO PUBLIC",
@@ -1264,13 +1298,25 @@ async fn a_sequence_name_a_sql_function_builds_is_its_own() {
         "CREATE FUNCTION nx() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('i' || 'ds') $$",
         "CREATE FUNCTION px(x INT) RETURNS BIGINT LANGUAGE sql STRICT AS \
          $$ SELECT nextval('i' || 'ds') + x - x $$",
+        "CREATE FUNCTION s_cat() RETURNS BIGINT LANGUAGE sql AS \
+         $$ SELECT nextval(concat('app.', 'late')) $$",
+        "CREATE VIEW vcat AS SELECT nextval(concat('app.', 'late')) AS n",
+        "CREATE TABLE pt (id INT)",
+        "INSERT INTO pt VALUES (1)",
+        "ALTER TABLE pt ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pp ON pt FOR SELECT USING (nextval(concat('app.', 'late')) > 0)",
+        "GRANT SELECT ON vcat, pt TO PUBLIC",
         "CREATE SEQUENCE app.late START 10",
         "GRANT USAGE, UPDATE ON SEQUENCE app.late TO PUBLIC",
     ] {
         ok(&mut db.owner, sql).await;
     }
     // Made after the functions, by their owner: read.
-    for (call, value) in calls.iter().zip(["10", "11", "12", "50", "50", "51", "52"]) {
+    for (call, value) in calls
+        .iter()
+        .chain(&computed)
+        .zip(["10", "11", "12", "50", "50", "51", "52", "53", "54", "1"])
+    {
         assert_eq!(one(&mut db.alice, call).await, value, "{call}");
     }
     // The caller's own schema first on its path changes nothing.
@@ -1283,22 +1329,28 @@ async fn a_sequence_name_a_sql_function_builds_is_its_own() {
         one(&mut db.alice, "SELECT px((random() * 0)::INT)").await,
         "101"
     );
-    // The schema is dropped and another role's is made under its name.
+    // The schema is dropped and a third role's is made under its name.
     ok(&mut db.owner, "DROP SEQUENCE app.late").await;
     ok(&mut db.owner, "DROP SCHEMA app").await;
-    for sql in ["CREATE SCHEMA app", "ALTER SCHEMA app OWNER TO alice"] {
+    ok(&mut db.root, "CREATE ROLE mallory LOGIN").await;
+    for sql in ["CREATE SCHEMA app", "ALTER SCHEMA app OWNER TO mallory"] {
         ok(&mut db.root, sql).await;
     }
+    let mut mallory = open(&db.engine, "mallory").await;
     for sql in [
         "CREATE SEQUENCE app.late START 666",
         "GRANT USAGE ON SCHEMA app TO PUBLIC",
         "GRANT ALL ON SEQUENCE app.late TO PUBLIC",
     ] {
-        ok(&mut db.alice, sql).await;
+        ok(&mut mallory, sql).await;
     }
     for call in calls {
         let message = refusal(&mut db.alice, call, "42P01").await;
         assert!(message.contains("schema app"), "{call}: {message}");
+    }
+    for call in computed {
+        let message = refusal(&mut db.alice, call, "42501").await;
+        assert!(message.contains("which mallory owns"), "{call}: {message}");
     }
     assert_eq!(
         one(&mut db.alice, "SELECT nextval('app.late')").await,

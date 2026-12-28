@@ -1651,8 +1651,20 @@ fn combine_rls_policies(
                 || super::view_path::Bound::in_default_schema(catalog),
                 |names| super::view_path::Bound::new(catalog, names),
             );
-        let Some(typed) =
-            super::reading_stored_text(true, || analyze_predicate(Some(expr), scope, &bound))?
+        // The policy answers for a sequence its predicate names by a computed value.
+        let answerer = std::sync::Arc::new(super::RoutineNames {
+            of: Some(super::RoutineOf::Policy {
+                schema: schema.to_owned(),
+                table: table.to_owned(),
+                name: policy.name.clone(),
+            }),
+            ..super::RoutineNames::default()
+        });
+        let Some(typed) = super::reading_stored_text(true, || {
+            super::answering_for_sequences(answerer, || {
+                analyze_predicate(Some(expr), scope, &bound)
+            })
+        })?
         else {
             continue;
         };
@@ -2378,6 +2390,20 @@ pub(super) fn view_result_schema(
     Ok(Some(view))
 }
 
+/// What answers for a sequence the query of the view `key` names by a computed value (see
+/// [`super::answering_for_sequences`]): the view, whose owner the sequence is checked against, and
+/// the default schema, where a name without a schema is looked up. A view keeps no search path.
+fn view_answerer(key: &str) -> std::sync::Arc<super::RoutineNames> {
+    let (schema, name) = super::split_qualified(key);
+    std::sync::Arc::new(super::RoutineNames {
+        of: Some(super::RoutineOf::View {
+            schema: schema.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned(),
+            name: name.to_owned(),
+        }),
+        ..super::RoutineNames::default()
+    })
+}
+
 /// Resolve a non-materialized view name to its analyzed body by parsing + analyzing its stored SQL,
 /// so it can be inlined in place of a `FROM` base. Errors with `TableNotFound` if `name` is
 /// neither a base table nor a view, or `42P17` if the view reads itself through its own body.
@@ -2412,13 +2438,16 @@ pub(super) fn resolve_view(name: &str, catalog: &dyn Catalog) -> Result<SelectPl
         // it always did, and calls the default schema's functions, the only ones there were when
         // it was made.
         Ok(ast::Statement::Select(sel)) => super::reading_stored_text(true, || {
-            analyze_select(
-                sel,
-                &super::view_path::Bound::new(
-                    catalog.catalog_for_stored_sql(),
-                    bindings.unwrap_or_default(),
-                ),
-            )
+            // The view answers for a sequence its query names by a computed value.
+            super::answering_for_sequences(view_answerer(name), || {
+                analyze_select(
+                    sel,
+                    &super::view_path::Bound::new(
+                        catalog.catalog_for_stored_sql(),
+                        bindings.unwrap_or_default(),
+                    ),
+                )
+            })
         }),
         Ok(_) => Err(Error::Internal(format!(
             "view `{name}` definition is not a SELECT"
@@ -3951,9 +3980,6 @@ impl Catalog for CteCatalog<'_> {
     }
     fn bound_sequence(&self, name: &str) -> Option<String> {
         self.inner.bound_sequence(name)
-    }
-    fn body_spells(&self, text: &str) -> Option<bool> {
-        self.inner.body_spells(text)
     }
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         self.inner.sequence_in(schema, name)

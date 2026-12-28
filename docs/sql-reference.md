@@ -2960,7 +2960,7 @@ the schemas of the `search_path` in force, with `"$user"` read for the role maki
 temporary schema and any schema that does not exist then. `"$user"` names the schema called after
 that role only when the role, or a superuser, owns it: a role with `CREATEDB` may make a schema of
 any free name, so one called after another role is left out of the record. The body is also analyzed
-then, a SQL function's expression, each statement of a NusaScript body or of a procedure, and each
+then, every clause of a SQL function's body, each statement of a NusaScript body or of a procedure, and each
 expression a NusaScript body evaluates, and each unqualified table, view, sequence (the name a
 `nextval`, `currval` or `setval` literal gives), function and type it resolves is bound to the
 schema it was found in, `public` included. A parameter, a variable a body declares, a loop
@@ -3012,18 +3012,24 @@ until that object is dropped, or the routine is replaced once the object it shou
 This covers a sequence named in the text of a `nextval`, `currval` or `setval` call, with its
 schema (`'app.ids'`, `'"app"."ids"'`) or without, as it does a table: one found when the routine
 is made is recorded and holds up its `DROP`, and one found only by a call is read only when the
-routine's owner or a superuser owns it. A name the body builds from its own literals
-(`'app.' || 'ids'`, `lower('APP.IDS')`, `('app.' || 'ids')::regclass`), or keeps in a variable it
-set from one, is the routine's own in the same way, in a SQL function as in a NusaScript body,
-whether the call is inlined or not. A name the routine is handed instead is the caller's, and
-resolves as the caller's own statement would, through the caller's `search_path` and without
-these checks: one passed as an argument (a helper `next_for(s TEXT)` calling `nextval(s)`), one
-read from a table, and the default of a column the body writes, a `SERIAL` or identity column's
-included, which is the table's text, not the routine's. A name is taken as the body's whenever
-its value is one the body's text spells, so a body that spells a sequence name for any purpose
-also holds a call it is handed of that same name to these checks. A SQL function whose body takes
-a sequence name from a parameter or a column is run once per row rather than inlined, so that this
-is told as the call runs. A call writes nothing about
+routine's owner, a superuser or the role calling the routine owns it. A name the body builds from
+its own literals (`'app.' || 'ids'`, `lower('APP.IDS')`, `('app.' || 'ids')::regclass`) is bound
+and recorded as a literal would be, in a SQL function as in a NusaScript body. Any other name a
+`nextval`, `currval` or `setval` call is given while a routine body runs, however it was produced
+(a parameter, a variable, a value read from a table, `concat()` or `format()`), is the routine's to
+resolve too: one without a schema is looked up in the routine's path, never the caller's
+`search_path`, and the sequence found is read only when the routine's owner (the owner of the
+table, for a trigger action), a superuser or the role calling the routine owns it, else the call
+fails with `42501`. A caller that hands a routine the name of its own sequence gets nothing it
+could not get by calling `nextval` itself, while a third role's sequence is refused. This holds for
+a SQL function whose body is inlined into the calling statement, and for a sequence name a view or
+a row-level security policy computes, which is held to the owner of the view or of the policy's
+table; a view or a policy keeps no path, so a computed name without a schema there means the
+default schema's sequence. Such a call in an inlined body, a view or a policy runs once for each
+row that reaches it, as a call of a NusaScript function does, also in a query over a table, where a
+sequence call written in the statement itself is refused (`0A000`). The default of a column the
+body writes, a `SERIAL` or identity column's included, is the table's text, not the routine's: it
+resolves as the writer's own statement would, without these checks. A call writes nothing about
 what it found, so it adds nothing to its caller's
 transaction (a `SERIALIZABLE` one commits as if the routine had been made after the object), and
 nothing found by a call holds up a `DROP` or is read on trust later: once the object is dropped,

@@ -35,7 +35,11 @@ pub(super) fn check(
     let (owner_kind, owner_schema, owner_name) = of.owner_object();
     let routine_owner = owner_of(owner_kind, owner_schema, owner_name)?;
     let object_owner = owner_of(kind.object_kind(), schema, name)?;
-    if object_owner == routine_owner || crate::rbac::role_is_superuser(engine, txn, &object_owner) {
+    // A sequence the session's own role owns gains it nothing it could not do itself.
+    if object_owner == routine_owner
+        || (kind == ReadKind::Sequence && object_owner == super::session_ctx::current_user())
+        || crate::rbac::role_is_superuser(engine, txn, &object_owner)
+    {
         return Ok(());
     }
     Err(Error::Coded {

@@ -989,8 +989,12 @@ fn analyze_sequence_function(
         }
         typed.push(expr);
     }
-    if let Some(first) = typed.first_mut() {
-        bind_sequence_name(first, catalog)?;
+    let named = match typed.first_mut() {
+        Some(first) => bind_sequence_name(first, catalog)?,
+        None => true,
+    };
+    if !named && let Some(names) = super::sequence_answerer() {
+        return Ok(sequence_call_answered_by(func, typed, names));
     }
     Ok(TypedExpr {
         kind: TypedExprKind::ScalarFunction { func, args: typed },
@@ -1000,27 +1004,70 @@ fn analyze_sequence_function(
 
 /// Bind the sequence name `arg` of a `nextval` / `currval` / `setval` call the way the text it is
 /// in binds it ([`bind_sequence_literal`]). In a stored definition or a routine body, a name built
-/// from literals alone (`'app.' || 'ids'`) is that literal. In a routine body, only a name the body
-/// spells itself is its own ([`Catalog::body_spells`]): one its caller handed it, as an argument
-/// the call put in its place, resolves as the caller's own statement would resolve it, as it runs.
-fn bind_sequence_name(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
-    let (value, literal) = match &arg.kind {
-        TypedExprKind::Literal(ast::Value::Text(text)) => (text.clone(), true),
-        TypedExprKind::Literal(_) => return Ok(()),
+/// from literals alone (`'app.' || 'ids'`) is that literal. Whether the name is known before the
+/// call runs: a literal, or one built from literals alone; not one computed as it runs.
+fn bind_sequence_name(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<bool, Error> {
+    let folded = match &arg.kind {
+        TypedExprKind::Literal(ast::Value::Text(_)) => None,
+        TypedExprKind::Literal(_) => return Ok(true),
         _ => match crate::planner::fold_constants(arg.clone()).kind {
-            TypedExprKind::Literal(ast::Value::Text(text)) => (text, false),
-            _ => return Ok(()),
+            TypedExprKind::Literal(ast::Value::Text(text)) => Some(text),
+            _ => return Ok(false),
         },
     };
-    match catalog.body_spells(&value) {
-        Some(false) => return Ok(()),
-        None if !literal && !super::in_stored_text() && !super::recording_bindings_now() => {
-            return Ok(());
-        },
-        Some(true) | None => {},
+    if let Some(value) = folded {
+        if !super::in_routine_body() && !super::in_stored_text() && !super::recording_bindings_now()
+        {
+            return Ok(true);
+        }
+        arg.kind = TypedExprKind::Literal(ast::Value::Text(value));
     }
-    arg.kind = TypedExprKind::Literal(ast::Value::Text(value));
-    bind_sequence_literal(arg, catalog)
+    bind_sequence_literal(arg, catalog)?;
+    Ok(true)
+}
+
+/// The sequence call `func(args)`, whose name is computed as it runs, made to run as a statement of
+/// a body whose names are `names`: the body of a SQL function inlined into its caller, or the text
+/// of a view or a policy (see [`super::answering_for_sequences`]). No body of theirs runs as the
+/// call is evaluated, so the call is evaluated once for each row it is reached for, as a call of a
+/// SQL function whose body is the bare sequence call: its arguments are evaluated where the call
+/// is, and the sequence call runs under `names`, which resolve a name without a schema through
+/// their path and admit only a sequence their owner, a superuser or the role calling owns.
+fn sequence_call_answered_by(
+    func: ast::ScalarFunc,
+    args: Vec<TypedExpr>,
+    names: std::sync::Arc<super::RoutineNames>,
+) -> TypedExpr {
+    const PARAMS: [&str; 3] = ["seq_name", "seq_value", "seq_is_called"];
+    let param_names: Vec<String> = PARAMS
+        .iter()
+        .take(args.len())
+        .map(|p| (*p).to_owned())
+        .collect();
+    let body = format!("SELECT {}({})", func.name(), param_names.join(", "));
+    let label: std::sync::Arc<str> = names
+        .of
+        .as_ref()
+        .map_or_else(|| func.name().to_owned(), super::RoutineOf::label)
+        .into();
+    TypedExpr {
+        kind: TypedExprKind::NusaCall {
+            args,
+            def: Box::new(crate::planner::NusaCallDef {
+                name: func.name().to_owned(),
+                param_names,
+                body,
+                return_type: ColumnType::Int,
+                strict: false,
+                sql_body: true,
+                prepared: None,
+                names,
+                label,
+                protected: super::protected_context(),
+            }),
+        },
+        ty: ColumnType::Int,
+    }
 }
 
 /// The sequence an unqualified name in a `nextval` / `currval` / `setval` literal means, as a
@@ -1212,6 +1259,20 @@ pub(super) fn expanding_sql_function(name: &str) -> Result<InliningFn, Error> {
     Ok(InliningFn)
 }
 
+/// Refuse a call of `func` when its record keeps it frozen: such a routine is never called. While
+/// the names of a definition are recorded, the call is analyzed for what the definition itself
+/// names, and the routine's body is not reached, so nothing is refused then.
+fn refuse_frozen_function(name: &str, func: &crate::analyzer::FunctionDef) -> Result<(), Error> {
+    if super::recording_bindings_now() {
+        return Ok(());
+    }
+    let label = format!(
+        "function {}()",
+        super::qualified_display(&func.schema, name)
+    );
+    func.names.frozen_error(&label).map_or(Ok(()), Err)
+}
+
 /// Inline a SQL scalar function: substitute the call's argument expressions for the body's
 /// `$1..$n` and analyze the resulting expression in place of the call, against the caller's scope.
 /// A function that calls itself, directly or through others, is refused: inlining it would not end.
@@ -1227,18 +1288,7 @@ fn analyze_sql_function(
     mut aggregates: Option<&mut Vec<AggregateCall>>,
 ) -> Result<TypedExpr, Error> {
     super::note_user_call(name, func.attributes.volatility);
-    // A routine whose record keeps it frozen is never called; while the names of a definition are
-    // recorded, the call is analyzed for what the definition itself names, and the routine's
-    // body is not reached.
-    if !super::recording_bindings_now() {
-        let label = format!(
-            "function {}()",
-            super::qualified_display(&func.schema, name)
-        );
-        if let Some(error) = func.names.frozen_error(&label) {
-            return Err(error);
-        }
-    }
+    refuse_frozen_function(name, func)?;
     if args.len() != func.param_count {
         return Err(Error::ArityMismatch {
             context: format!("function `{name}`"),
@@ -1276,11 +1326,6 @@ fn analyze_sql_function(
         strict_call_per_row(name, func, args, scope, catalog, aggregates.as_deref_mut())?
     {
         return Ok(call);
-    }
-    // A sequence name the body takes from a parameter or a column is known only as the call runs,
-    // and only a running body tells the names it spells itself from those its caller hands it.
-    if super::body_text::names_sequence_by_value(&func.body) {
-        return call_per_row(name, func, args, scope, catalog, aggregates, true);
     }
     let _inlining = expanding_sql_function(name)?;
     // Where the call is: its arguments resolve their names there, whatever the body resolves.
@@ -1337,7 +1382,11 @@ fn analyze_sql_function(
         super::view_path::in_routine_body_of(catalog, &func.names, temporary, |body| {
             super::with_body_names(super::body_scopes_hidden(), Some(params), || {
                 super::with_cte_frame(&super::no_cte_frame(), || {
-                    analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
+                    // No body runs as the inlined text is evaluated: the function answers for a
+                    // sequence it names by a computed value.
+                    super::answering_for_sequences(std::sync::Arc::clone(&func.names), || {
+                        analyze_expr_agg(&inlined, scope, body, None, aggregates.as_deref_mut())
+                    })
                 })
             })
         })

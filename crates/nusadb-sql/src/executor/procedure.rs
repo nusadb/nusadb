@@ -543,7 +543,7 @@ impl DecodedProc {
             schema: self.schema.clone(),
             name: self.name.clone(),
         };
-        super::function::trusted_names(engine, txn, names.clone(), of, &self.body)
+        super::function::trusted_names(engine, txn, names.clone(), of)
     }
 
     /// The path the body's names are looked up in: the one the record keeps, or for a procedure an
