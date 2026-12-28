@@ -251,6 +251,33 @@ async fn a_strict_query_body_skips_a_null_argument() {
     }
 }
 
+/// A body that is an expression calling `nextval` takes one value for each call that runs it per
+/// row: a `STRICT` call over a volatile argument and a call whose aggregate argument the body reads
+/// inside a subquery, both evaluated once in the caller's scope first.
+#[tokio::test]
+async fn a_sequence_call_in_a_body_run_per_row_takes_a_value_each_call() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE SEQUENCE ids START 100",
+        "CREATE TABLE nums (n BIGINT)",
+        "INSERT INTO nums VALUES (1), (2), (3)",
+        "CREATE FUNCTION px(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT nextval('ids') + x - x $$ LANGUAGE sql",
+        "CREATE FUNCTION pa(x BIGINT) RETURNS BIGINT AS \
+         $$ SELECT nextval('ids') + (SELECT x) - x $$ LANGUAGE sql",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for (sql, want) in [
+        ("SELECT px((random() * 0)::INT)", "100"),
+        ("SELECT px((random() * 0)::INT)", "101"),
+        ("SELECT pa(max(n)) FROM nums", "102"),
+        ("SELECT pa(count(*)) FROM nums", "103"),
+    ] {
+        assert_eq!(one(&mut root, sql).await, want, "{sql}");
+    }
+}
+
 /// `CREATE OR REPLACE` between an expression body and a query body changes how the next call
 /// runs, plans already made included.
 #[tokio::test]

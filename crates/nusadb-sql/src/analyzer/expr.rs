@@ -1592,8 +1592,10 @@ fn prepared_sql_body(
         })
     })
     .ok()?;
-    aggregates
-        .is_empty()
+    // A sequence or advisory lock built-in outside a subquery is resolved only where an expression
+    // is evaluated once, which evaluating the body over the argument row is not: such a body is
+    // read as each call runs, which resolves it for that call.
+    (aggregates.is_empty() && !crate::executor::ops::contains_sequence_call(&typed))
         .then(|| crate::planner::PreparedBody(std::sync::Arc::new(typed)))
 }
 
