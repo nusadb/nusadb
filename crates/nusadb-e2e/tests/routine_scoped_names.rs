@@ -55,6 +55,19 @@
 //! - `app.z (id)` with the trigger `lz`, `WHEN (nextval('zseq') > 0)`, naming a sequence that does
 //!   not exist;
 //! - `app.f()` (SQL) returning `nextval('ids')`, made under the path `app, public`.
+//!
+//! The fixture `earlier_release_foreign_sequences.wal` is the log of another data directory that
+//! release wrote, with the roles `alice` (`CREATEDB`), `bob` and `mallory`, and:
+//!
+//! - `alice`'s schema `app`, in which `mallory` made the sequences `mapp` (from 7000) and `ids`
+//!   (from 7100) while she could, and `alice` made `own` (from 9000), all usable by every role;
+//! - `app.log (m)`, the trigger function `note()` writing `TG_NAME:NEW.id` into it, and `app.t
+//!   (id)` with the triggers `ta` (`WHEN (nextval('mapp') < 7050)`) and `tb` (`WHEN
+//!   (nextval('own') > 0)`), both running `note()`;
+//! - `alice`'s `app.f()` (SQL) and `app.h()` (NusaScript) returning `nextval('ids')` and `app.o()`
+//!   (SQL) returning `nextval('own')`, all callable by every role;
+//! - `alice`'s insert of `1` under the path `app, public`, which both triggers logged, and her call
+//!   of the three functions, which took `7100`, `7101` and `9001`.
 
 #![allow(
     clippy::unwrap_used,
@@ -1936,5 +1949,85 @@ async fn a_renamed_owner_is_still_the_owner_a_record_noted() {
         )
         .await,
         "wf,wf,wf,wf,wf,ws,ws,ws,ws,ws"
+    );
+}
+
+/// A routine body or trigger condition an earlier release made whose unqualified sequence the
+/// upgrade binds to one of the table's or routine's own schema that another role made is listed in
+/// `information_schema.nusadb_routine_foreign_reads`, with the kind of object it is, and the line
+/// logged for it names that role. It keeps reading the sequence, as it did before the upgrade; one
+/// its owner made is neither listed nor named.
+#[tokio::test]
+async fn an_upgrade_binding_to_another_roles_sequence_is_listed_for_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, lines) = earlier(dir.path(), "earlier_release_foreign_sequences.wal");
+    for want in [
+        "trigger ta on app.t: its WHEN condition reads the sequence mapp as app.mapp, which \
+         mallory owns, not the owner of the table",
+        "function app.f() reads the sequence ids it names without a schema as app.ids, the one of \
+         its own schema, which mallory owns",
+        "function app.h() reads the sequence ids it names without a schema as app.ids, the one of \
+         its own schema, which mallory owns",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(want)),
+            "{want}: {lines:?}"
+        );
+    }
+    for quiet in ["trigger tb ", "function app.o()"] {
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains(quiet) && line.contains("owns")),
+            "{quiet}: {lines:?}"
+        );
+    }
+    let mut root = open(&engine, wire_session::ROOT).await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(routine_type || ' ' || routine_name || ' ' || \
+             coalesce(table_name, '-') || ' ' || reads, '; ' ORDER BY routine_name) \
+             FROM information_schema.nusadb_routine_foreign_reads"
+        )
+        .await,
+        "FUNCTION f - sequence app.ids; FUNCTION h - sequence app.ids; \
+         TRIGGER ta t sequence app.mapp"
+    );
+    let mut alice = open(&engine, "alice").await;
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(
+        one(
+            &mut alice,
+            "SELECT count(*) FROM information_schema.nusadb_routine_foreign_reads"
+        )
+        .await,
+        "3"
+    );
+    assert_eq!(
+        one(
+            &mut bob,
+            "SELECT count(*) FROM information_schema.nusadb_routine_foreign_reads"
+        )
+        .await,
+        "0"
+    );
+    ok(&mut bob, "INSERT INTO app.t VALUES (2)").await;
+    assert_eq!(
+        one(
+            &mut bob,
+            "SELECT app.f() || ',' || app.h() || ',' || app.o()"
+        )
+        .await,
+        // A sequence goes on past the values the earlier release had set aside.
+        "7132,7133,9033"
+    );
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "ta:1,ta:2,tb:1,tb:2"
     );
 }

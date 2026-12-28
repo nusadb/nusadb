@@ -3147,7 +3147,10 @@ routine, and it is not refused. These routines and triggers are listed for revie
 `information_schema.nusadb_routine_foreign_reads` (`routine_catalog`, `routine_schema`,
 `routine_name`, `routine_type`, `table_name` for a trigger, and `reads`, naming the objects, such as
 `table public.cfg`), visible as `nusadb_frozen_routines` is, and the open logs one `WARN` line
-counting them. Review each one: if it should read another object, replace it under the path it is
+counting them. The sequence a routine body is bound to in the routine's own schema, and the one a
+trigger's `WHEN` is bound to in the table's schema or the default schema, are listed the same way
+when another role made it (a `TRIGGER` row of a condition names `sequence app.ids`), and the `WARN`
+line logged for that binding names the role that owns the sequence. Review each one: if it should read another object, replace it under the path it is
 meant to use, which records it again and takes it off the list. A name the body writes with its
 schema (`app2.items`) is not listed: as for a routine made now, the object it finds when the
 record is made is recorded and read as it is, whoever owns it. The

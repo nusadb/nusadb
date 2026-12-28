@@ -130,13 +130,17 @@ pub(super) struct Legacy<'a> {
 pub(super) fn completed(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    legacy: Legacy<'_>,
+    mut legacy: Legacy<'_>,
     analyze: impl FnOnce(&[String]) -> Result<(NameBindings, BodyReads), Error>,
 ) -> Result<(RoutineNames, Vec<String>), Error> {
     let made_earlier = legacy.base.is_none();
-    let (path, base_bindings, noted) = match legacy.base {
+    let (path, base_bindings, noted) = match legacy.base.take() {
         Some(base) => (base.path, base.bindings, base.owners),
-        None => (legacy.default_path, NameBindings::default(), Vec::new()),
+        None => (
+            std::mem::take(&mut legacy.default_path),
+            NameBindings::default(),
+            Vec::new(),
+        ),
     };
     let mut kept_path = Vec::with_capacity(path.len());
     for schema in &path {
@@ -147,19 +151,12 @@ pub(super) fn completed(
         }
     }
     let (found, reads) = analyze(&kept_path)?;
-    let found = found.without_temporary();
+    let mut found = found.without_temporary();
     let mut bindings = base_bindings.merged(&found).without_temporary();
     let mut lines = Vec::new();
     if made_earlier && let Some(home) = legacy.home {
-        bind_home_sequences(
-            engine,
-            txn,
-            legacy.text,
-            home,
-            &legacy.label,
-            &mut bindings,
-            &mut lines,
-        )?;
+        let at_home = bind_home_sequences(engine, txn, &legacy, home, &mut bindings, &mut lines)?;
+        found = found.merged(&at_home);
     }
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
@@ -197,27 +194,30 @@ pub(super) fn completed(
     Ok((names, lines))
 }
 
-/// Bind in `bindings` each sequence the body `text` of a routine of the schema `home` names without
-/// a schema that `bindings` do not bind, to the sequence of the name in `home`, when there is one
-/// (see [`completed`]), noting a line in `lines` for each.
+/// Bind in `bindings` each sequence the body of the routine `legacy` of the schema `home` names
+/// without a schema that `bindings` do not bind, to the sequence of the name in `home`, when there
+/// is one (see [`completed`]), noting a line in `lines` for each, which names the sequence's owner
+/// when neither the routine's owner nor a superuser owns it. Gives what it bound, so that such a
+/// sequence is listed for review as one of another role.
 ///
 /// # Errors
 /// Propagates storage errors.
 fn bind_home_sequences(
     engine: &dyn StorageEngine,
     txn: TxnId,
-    text: &str,
+    legacy: &Legacy<'_>,
     home: &str,
-    label: &str,
     bindings: &mut NameBindings,
     lines: &mut Vec<String>,
-) -> Result<(), Error> {
+) -> Result<NameBindings, Error> {
+    let mut bound = NameBindings::default();
     if home == nusadb_core::PUBLIC_SCHEMA || home.starts_with(crate::TEMP_SCHEMA_PREFIX) {
-        return Ok(());
+        return Ok(bound);
     }
+    let label = &legacy.label;
     let mut names = Vec::new();
     // A body that does not tokenize names nothing to bind.
-    let _ = crate::parser::rewrite_sequence_names(text, &mut |written| {
+    let _ = crate::parser::rewrite_sequence_names(legacy.text, &mut |written| {
         if let Some([name]) = super::coldefault::sequence_text_parts(written).as_deref()
             && !names.contains(name)
         {
@@ -230,13 +230,49 @@ fn bind_home_sequences(
             && super::sequence_in(engine, txn, home, &name)?
         {
             bindings.bind_sequence(&name, home);
+            bound.bind_sequence(&name, home);
+            let whose = foreign_owner(
+                engine,
+                txn,
+                ast::ObjectKind::Sequence,
+                &super::function::routine_key(home, &name),
+                &legacy.owner,
+            )?
+            .map(|owner| {
+                format!(
+                    ", which {owner} owns, not the routine's owner; it is listed in \
+                     information_schema.nusadb_routine_foreign_reads"
+                )
+            })
+            .unwrap_or_default();
             lines.push(format!(
                 "{label} reads the sequence {name} it names without a schema as {home}.{name}, the \
-                 one of its own schema"
+                 one of its own schema{whose}"
             ));
         }
     }
-    Ok(())
+    Ok(bound)
+}
+
+/// The owner of the object `key` of `kind` when neither `owner` nor a superuser is it: a role whose
+/// object a routine or trigger of `owner` was bound to as the database was upgraded.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn foreign_owner(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    kind: ast::ObjectKind,
+    key: &str,
+    owner: &str,
+) -> Result<Option<String>, Error> {
+    let object_owner = crate::rbac::object_owner(engine, txn, kind, key)?;
+    if object_owner == owner
+        || crate::rbac::ResolvedSession::resolve(engine, txn, &object_owner)?.is_superuser()
+    {
+        return Ok(None);
+    }
+    Ok(Some(object_owner))
 }
 
 /// Each object an unqualified name of the body resolves to now (`found`) that neither `owner` nor a
@@ -342,7 +378,7 @@ pub(super) fn frozen_routines(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<super::Row>, Error> {
-    routine_rows(engine, txn, frozen_reason)
+    routine_rows(engine, txn, frozen_reason, None)
 }
 
 /// What a routine or trigger whose record is `names` reads of other roles by unqualified names, as
@@ -354,8 +390,9 @@ fn foreign_reason(names: Option<&RoutineNames>) -> Option<String> {
 
 /// `information_schema.nusadb_routine_foreign_reads`: one row per function, procedure or trigger an
 /// earlier release made whose unqualified names were bound, as this release first opened the
-/// database, to objects that neither its owner nor a superuser owns, in a schema its owner does
-/// not own, with those objects. Each was read so before the upgrade and stays bound; an operator
+/// database, to objects that neither its owner nor a superuser owns, with those objects: the names
+/// of a routine body or trigger action found through its path, a sequence a routine body was bound
+/// to in its own schema, and a sequence a trigger's `WHEN` condition was bound to. Each was read so before the upgrade and stays bound; an operator
 /// reviews them, and replaces a routine that should read another object. Who sees which row is as
 /// for [`frozen_routines`].
 ///
@@ -365,11 +402,17 @@ pub(super) fn foreign_reads(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<super::Row>, Error> {
-    routine_rows(engine, txn, foreign_reason)
+    routine_rows(
+        engine,
+        txn,
+        foreign_reason,
+        Some(|kept| foreign_reason(Some(kept))),
+    )
 }
 
-/// One row per function, procedure or trigger (with an action statement) the session may see for
-/// which `reason` gives a text, with it.
+/// One row per function, procedure or trigger the session may see for which `reason` gives a text
+/// for its record (a trigger's, when it has an action statement), or `condition_reason` for the
+/// record of its `WHEN` condition, with them.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -377,6 +420,7 @@ fn routine_rows(
     engine: &dyn StorageEngine,
     txn: TxnId,
     reason: fn(Option<&RoutineNames>) -> Option<String>,
+    condition_reason: Option<fn(&RoutineNames) -> Option<String>>,
 ) -> Result<Vec<super::Row>, Error> {
     let frozen_reason = reason;
     let book = super::info_access::book(engine, txn)?;
@@ -418,11 +462,16 @@ fn routine_rows(
         push("PROCEDURE", &p.schema, &p.name, None, reason);
     }
     for t in super::trigger::triggers_with_records(engine, txn)? {
-        if super::trigger::execute_function_target(&t.action).is_some() {
-            continue;
-        }
-        let Some(reason) = frozen_reason(t.record.as_ref()) else {
-            continue;
+        // The action of a trigger running a function keeps no record of its own; its `WHEN`
+        // condition's record is read for what it reads of other roles, and is never frozen.
+        let action = (super::trigger::execute_function_target(&t.action).is_none())
+            .then(|| frozen_reason(t.record.as_ref()))
+            .flatten();
+        let when = condition_reason.and_then(|reason| t.when_kept.as_ref().and_then(reason));
+        let reason = match (action, when) {
+            (Some(action), Some(when)) => format!("{action}, {when}"),
+            (Some(reason), None) | (None, Some(reason)) => reason,
+            (None, None) => continue,
         };
         if let Some(key) = keys.table(&t.schema, &t.table)
             && !definitions.owns(ast::ObjectKind::Table, key)?

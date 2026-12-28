@@ -473,6 +473,13 @@ fn record_legacy_conditions(
             "trigger {name} on {}",
             crate::analyzer::qualified_display(&schema, &table)
         );
+        let table_owner = crate::rbac::object_owner(
+            engine,
+            txn,
+            ast::ObjectKind::Table,
+            &format!("{schema}.{table}"),
+        )?;
+        let mut foreign = Vec::new();
         let bound = crate::parser::rewrite_sequence_names(&when, &mut |text| {
             if super::coldefault::sequence_text_parts(text).is_none_or(|parts| parts.len() != 1) {
                 return Ok(text.to_owned());
@@ -488,7 +495,21 @@ fn record_legacy_conditions(
                 ));
                 return Ok(text.to_owned());
             };
-            if found != nusadb_core::PUBLIC_SCHEMA {
+            let owner = super::legacy_records::foreign_owner(
+                engine,
+                txn,
+                ast::ObjectKind::Sequence,
+                &super::function::routine_key(&found, &seq),
+                &table_owner,
+            )?;
+            if let Some(owner) = &owner {
+                foreign.push(format!("sequence {found}.{seq}"));
+                lines.push(format!(
+                    "{label}: its WHEN condition reads the sequence {text} as {found}.{seq}, which \
+                     {owner} owns, not the owner of the table; it is listed in \
+                     information_schema.nusadb_routine_foreign_reads"
+                ));
+            } else if found != nusadb_core::PUBLIC_SCHEMA {
                 lines.push(format!(
                     "{label}: its WHEN condition reads the sequence {text} as {found}.{seq}, the \
                      one of the table's schema, and is kept naming it so"
@@ -506,7 +527,8 @@ fn record_legacy_conditions(
             &table,
             &name,
         )?;
-        let kept = made_when_record(engine, txn, calls, &when)?;
+        let mut kept = made_when_record(engine, txn, calls, &when)?;
+        kept.foreign = foreign;
         if let Some(slot) = row.get_mut(5) {
             *slot = ast::Value::Text(when);
         }
@@ -896,6 +918,8 @@ pub(super) struct RecordedTrigger {
     /// What the action's names resolve through, as kept with it; `None` for a trigger kept without
     /// it (see [`default_action_names`]).
     pub(super) record: Option<crate::analyzer::RoutineNames>,
+    /// The record of the `WHEN` condition, if it keeps one (see [`made_when_record`]).
+    pub(super) when_kept: Option<crate::analyzer::RoutineNames>,
 }
 
 /// Every trigger, with the record its action keeps.
@@ -926,6 +950,7 @@ pub(super) fn triggers_with_records(
                 when: trig.when,
                 action: trig.action,
                 record: trig.action_record.map(|names| (*names).clone()),
+                when_kept: trig.when_kept,
             });
         }
     }
