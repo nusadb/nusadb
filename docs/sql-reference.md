@@ -2211,7 +2211,10 @@ session's `search_path` finds, so dropping a sequence of the same name in anothe
 role, leaves the default alone. Sequence functions take the sequence
 name as a text literal, which may be cast to `regclass` (`nextval('s'::regclass)`, `CAST('s' AS
 regclass)`); `regclass` is accepted nowhere else (`0A000`). In a query they may only appear where
-they are evaluated exactly once: a `SELECT` without `FROM` or a `VALUES` row. A column default is
+they are evaluated exactly once: the select list of a `SELECT` without `FROM` or a `VALUES` row. The
+body of a SQL function follows the same rule: a body that is an expression may call them, and so may
+the select list of a body query without `FROM`, while a call in its `WHERE`, `HAVING` or `ORDER BY`,
+or in a query over a table, is refused (`0A000`), as it is in a statement. A column default is
 evaluated for each row that takes it (see
 [Column defaults that draw from a sequence](#column-defaults-that-draw-from-a-sequence)).
 

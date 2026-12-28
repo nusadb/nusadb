@@ -278,6 +278,79 @@ async fn a_sequence_call_in_a_body_run_per_row_takes_a_value_each_call() {
     }
 }
 
+/// A sequence or advisory lock call in a body query is allowed where the same query written as a
+/// statement allows it: in the select list of a query without `FROM`, and anywhere in a body that
+/// is an expression. In its `WHERE`, `HAVING` or `ORDER BY` it is refused (`0A000`), inlined or run
+/// per row, as the statement is, and the refused call takes no value of the sequence.
+#[tokio::test]
+async fn a_sequence_call_in_a_clause_of_a_query_body_is_refused_as_in_a_statement() {
+    let (_engine, mut root) = fresh().await;
+    for sql in [
+        "CREATE SEQUENCE ids START 100",
+        "CREATE TABLE t (v INT)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "CREATE FUNCTION w1(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT x WHERE nextval('ids') > 0 $$",
+        "CREATE FUNCTION w2(x INT) RETURNS BIGINT AS $$ SELECT x WHERE nextval('ids') > 0 $$",
+        "CREATE FUNCTION w3(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT x WHERE nusadb_try_advisory_lock(7) $$",
+        "CREATE FUNCTION w4(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT x + nextval('ids') ORDER BY 1 $$",
+        "CREATE FUNCTION w5(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT max(x) HAVING nextval('ids') > 0 $$",
+        "CREATE FUNCTION w9(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT x WHERE currval('ids') > 0 $$",
+        "CREATE FUNCTION w12(x BIGINT) RETURNS BIGINT AS \
+         $$ SELECT x WHERE nextval('ids') > (SELECT x) - x $$",
+        "CREATE FUNCTION w13(x INT) RETURNS BIGINT AS \
+         $$ SELECT x ORDER BY nusadb_try_advisory_lock(9) $$",
+        "CREATE FUNCTION w8(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT CASE WHEN nextval('ids') > 0 THEN x END $$",
+        "CREATE FUNCTION w11(x INT) RETURNS BIGINT STRICT AS \
+         $$ SELECT setval('ids', 1000 + x) $$",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    for sql in [
+        "SELECT w1(1)",
+        "SELECT w1((random() * 0)::INT)",
+        "SELECT w1(v) FROM t",
+        "SELECT w2(1)",
+        "SELECT w2((random() * 0)::INT)",
+        "SELECT w3((random() * 0)::INT)",
+        "SELECT w4((random() * 0)::INT)",
+        "SELECT w5((random() * 0)::INT)",
+        "SELECT w9((random() * 0)::INT)",
+        "SELECT w12(sum(v)) FROM t",
+        "SELECT w13(1)",
+        "SELECT w13((random() * 0)::INT)",
+        // The same clauses written as statements.
+        "SELECT 1 WHERE nextval('ids') > 0",
+        "SELECT max(v) FROM t HAVING nextval('ids') > 0",
+        "SELECT 1 + nextval('ids') ORDER BY 1",
+        "SELECT 1 ORDER BY nusadb_try_advisory_lock(9)",
+        "SELECT setval('ids', max(v)) FROM t",
+    ] {
+        refused(&mut root, sql, "0A000").await;
+    }
+    // No refused call took a value or a lock.
+    assert_eq!(one(&mut root, "SELECT nextval('ids')").await, "100");
+    for key in [7, 9] {
+        let sql = format!("SELECT nusadb_advisory_unlock({key})");
+        assert_eq!(one(&mut root, &sql).await, "false", "{sql}");
+    }
+    // A call in the select list of a query without `FROM` takes one value per call.
+    assert_eq!(
+        value(&mut root, "SELECT w8((random() * 0)::INT)").await,
+        Some("0".into())
+    );
+    assert_eq!(
+        value(&mut root, "SELECT w11((random() * 0)::INT)").await,
+        Some("1000".into())
+    );
+    assert_eq!(one(&mut root, "SELECT nextval('ids')").await, "1001");
+}
+
 /// `CREATE OR REPLACE` between an expression body and a query body changes how the next call
 /// runs, plans already made included.
 #[tokio::test]
