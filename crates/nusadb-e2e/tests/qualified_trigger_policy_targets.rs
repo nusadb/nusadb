@@ -389,7 +389,7 @@ async fn qualified_triggers_and_policies_survive_a_reopen() {
             if Arc::strong_count(&engine) == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(Arc::strong_count(&engine), 1, "the session did not end");
     }
