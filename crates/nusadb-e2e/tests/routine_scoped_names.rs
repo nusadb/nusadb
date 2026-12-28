@@ -250,6 +250,12 @@ async fn a_routine_made_before_its_table_binds_it_at_the_first_call() {
             .any(|n| n.contains("function later()") && n.contains("table latert")),
         "{raised:?}"
     );
+    // It names who may own what a call reads, not who may create in its schema.
+    assert!(
+        raised.iter().all(|n| !n.contains("may create in")
+            && (!n.contains("table latert") || n.contains("its owner, a superuser or"))),
+        "{raised:?}"
+    );
     for sql in [
         "CREATE FUNCTION later_ns(p INT) RETURNS BIGINT LANGUAGE nusascript AS $$ BEGIN \
          RETURN p + (SELECT count(*) FROM latert); END $$",

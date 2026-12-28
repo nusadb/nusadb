@@ -946,8 +946,8 @@ pub(super) fn kept_names(
                 "its owner"
             };
             crate::notice::notice(format!(
-                "{label} reads {}, not found yet: each call reads one only if {whose} or a \
-                 superuser owns it, or it is in a schema only {whose} may create in",
+                "{label} reads {}, not found yet: each call reads one only if {whose}, a \
+                 superuser or, for a sequence, the role calling owns it",
                 unbound.join(", ")
             ));
         }
