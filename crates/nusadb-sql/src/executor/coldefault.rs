@@ -1114,7 +1114,7 @@ fn qualify_stored_sequences(
 
 /// The parts of the sequence name `text` as a sequence function reads it: `[schema, name]` for a
 /// qualified name, `[name]` for an unqualified one. `None` for text that is no such name.
-fn sequence_text_parts(text: &str) -> Option<Vec<String>> {
+pub(super) fn sequence_text_parts(text: &str) -> Option<Vec<String>> {
     if text.contains('"') {
         return crate::analyzer::sequence_name_parts(text);
     }
@@ -1132,7 +1132,7 @@ fn sequence_text_parts(text: &str) -> Option<Vec<String>> {
 ///
 /// # Errors
 /// Storage errors.
-fn stored_sequence(
+pub(super) fn stored_sequence(
     text: &str,
     table_schema: &str,
     engine: &dyn StorageEngine,

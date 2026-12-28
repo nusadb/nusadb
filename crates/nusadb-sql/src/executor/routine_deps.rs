@@ -1017,6 +1017,21 @@ pub(super) fn make_trigger(
 }
 
 impl MadeTrigger {
+    /// The functions the trigger's `WHEN` condition calls, as [`recorded_names`] reads them once
+    /// [`Self::record`] has stored them.
+    pub(super) fn bindings(&self) -> crate::analyzer::NameBindings {
+        let mut names = crate::analyzer::NameBindings::default();
+        for call in self
+            .calls
+            .iter()
+            .filter(|call| call.by_name)
+            .chain(self.calls.iter().filter(|call| !call.by_name))
+        {
+            names.bind_function(&call.name, &call.schema);
+        }
+        names
+    }
+
     /// Record what the trigger calls, once its row is stored.
     ///
     /// # Errors

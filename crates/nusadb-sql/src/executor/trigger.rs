@@ -28,14 +28,20 @@ use crate::planner::{AlterTriggerPlan, CreateTriggerPlan, DropTriggerPlan};
 // `pub(super)` so the rename guard can scan for triggers whose WHEN/body name a column.
 pub(super) const TRIGGER_CATALOG: &str = "nusadb_triggers";
 
-/// The ten-text-column shape a [`TRIGGER_CATALOG`] row is written in: the nine declared columns,
-/// then the record of what the names of the trigger's action statement resolve through
-/// ([`crate::analyzer::RoutineNames`], see [`action_names`]). The record is not a declared column
-/// of the catalog: a reader of the nine (an earlier release, a `SELECT` of the catalog) passes over
-/// it, and a row such a reader writes back without it resolves its action through the default path
-/// read for the table's owner ([`default_action_names`]). Empty for an `EXECUTE FUNCTION` action,
-/// whose function keeps its own record.
-const TRIGGER_CATALOG_SCHEMA: [ColumnType; 10] = [ColumnType::Text; 10];
+/// The eleven-text-column shape a [`TRIGGER_CATALOG`] row is written in: the nine declared
+/// columns, then the record of what the names of the trigger's action statement resolve through
+/// ([`crate::analyzer::RoutineNames`], see [`action_names`]), then the record of the `WHEN`
+/// condition ([`made_when_record`]). The records are not declared columns of the catalog: a reader
+/// of the nine (an earlier release, a `SELECT` of the catalog) passes over them, and a row such a
+/// reader writes back without them resolves its action through the default path read for the
+/// table's owner ([`default_action_names`]), and its condition as a trigger an earlier release made
+/// does. The action record is empty for an `EXECUTE FUNCTION` action, whose function keeps its own
+/// record, and the condition record for a trigger without a `WHEN`.
+const TRIGGER_CATALOG_SCHEMA: [ColumnType; 11] = [ColumnType::Text; 11];
+
+/// The nine declared columns and the action record, kept for reading rows written without the
+/// record of the `WHEN` condition.
+const TRIGGER_CATALOG_SCHEMA_V10: [ColumnType; 10] = [ColumnType::Text; 10];
 
 /// The nine declared columns, kept for reading rows written without the record.
 const TRIGGER_CATALOG_SCHEMA_V9: [ColumnType; 9] = [ColumnType::Text; 9];
@@ -67,10 +73,15 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
     if let Ok(row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA) {
         return Ok(row);
     }
-    // A row without the record reads with an empty one: its action resolves as a trigger an
-    // earlier release made does.
+    // A row without the records reads with empty ones: its action and its condition resolve as
+    // those of a trigger an earlier release made do.
     let no_record = || ast::Value::Text(String::new());
+    if let Ok(mut row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_V10) {
+        row.push(no_record());
+        return Ok(row);
+    }
     if let Ok(mut row) = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_V9) {
+        row.push(no_record());
         row.push(no_record());
         return Ok(row);
     }
@@ -79,6 +90,7 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
             nusadb_core::engine::PUBLIC_SCHEMA.to_owned(),
         ));
         row.push(no_record());
+        row.push(no_record());
         return Ok(row);
     }
     let mut row = row::decode(bytes, &TRIGGER_CATALOG_SCHEMA_LEGACY)?;
@@ -86,6 +98,7 @@ fn decode_catalog_row(bytes: &[u8]) -> Result<Vec<ast::Value>, Error> {
     row.push(ast::Value::Text(
         nusadb_core::engine::PUBLIC_SCHEMA.to_owned(),
     ));
+    row.push(no_record());
     row.push(no_record());
     Ok(row)
 }
@@ -114,6 +127,11 @@ struct StoredTrigger {
     /// [`super::routine_deps`]), the sequences it names, and the default schema; filled as the
     /// triggers are loaded.
     when_record: Option<std::sync::Arc<crate::analyzer::RoutineNames>>,
+    /// The record the `WHEN` condition kept when the trigger was made, or the upgrade pass gave it
+    /// ([`made_when_record`]): the owners it noted for the schemas it names and the sequences it
+    /// names. `None` for a trigger without a condition, or one an earlier release made and no pass
+    /// has completed.
+    when_kept: Option<crate::analyzer::RoutineNames>,
     /// What the names of the action statement resolve through, as kept with the trigger. A trigger
     /// kept without it gets the default path read for its table's owner as the triggers are loaded
     /// ([`default_action_names`]), once per statement rather than per row it fires for; `None`
@@ -219,25 +237,22 @@ pub(super) fn run_create_trigger(
     if let Some(when) = when.as_deref() {
         check_when_rows(plan, when, engine, txn)?;
     }
+    let when_kept = when_kept_text(engine, txn, &made, when.as_deref())?;
     let cat = ensure_trigger_catalog(engine, txn)?;
     delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
-    let events = plan
-        .events
-        .iter()
-        .map(|e| e.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
+    let events: Vec<&str> = plan.events.iter().map(|e| e.as_str()).collect();
     let row = [
         ast::Value::Text(plan.name.clone()),
         ast::Value::Text(plan.table.clone()),
         ast::Value::Text(plan.timing.as_str().to_owned()),
-        ast::Value::Text(events),
+        ast::Value::Text(events.join(",")),
         ast::Value::Text(plan.for_each.as_str().to_owned()),
         ast::Value::Text(when.unwrap_or_default()),
         ast::Value::Text(action),
         ast::Value::Text("t".to_owned()),
         ast::Value::Text(plan.schema.clone()),
         ast::Value::Text(record),
+        ast::Value::Text(when_kept),
     ];
     engine.insert(txn, cat, &row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?)?;
     made.record(engine, txn)?;
@@ -412,7 +427,96 @@ pub(super) fn record_legacy_triggers(
             row::encode(v, &TRIGGER_CATALOG_SCHEMA)
         })?;
     }
+    frozen.extend(record_legacy_conditions(engine, txn, cat.id)?);
     Ok(frozen)
+}
+
+/// Give the `WHEN` condition of every trigger an earlier release made the record a condition this
+/// release makes keeps ([`made_when_record`]), as the database opens. A sequence the condition
+/// names without a schema is bound the way an earlier release read it for a column default of the
+/// table: the sequence of the table's own schema, else of the default schema, and the condition is
+/// stored naming it with its schema. Returns a line for each such name bound outside the default
+/// schema, and for each found in neither, which is left as written and read in the default schema.
+///
+/// # Errors
+/// Propagates storage errors.
+fn record_legacy_conditions(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    cat: nusadb_core::TableId,
+) -> Result<Vec<String>, Error> {
+    let mut pending = Vec::new();
+    let mut scan = engine.scan(txn, cat)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let row = decode_catalog_row(&bytes)?;
+        let (
+            Some(ast::Value::Text(name)),
+            Some(ast::Value::Text(table)),
+            Some(ast::Value::Text(when)),
+            Some(ast::Value::Text(schema)),
+            Some(ast::Value::Text(kept)),
+        ) = (row.first(), row.get(1), row.get(5), row.get(8), row.get(10))
+        else {
+            continue;
+        };
+        if when.is_empty() || crate::analyzer::RoutineNames::is_complete(kept) {
+            continue;
+        }
+        let what = (name.clone(), table.clone(), when.clone(), schema.clone());
+        pending.push((tid, row, what));
+    }
+    drop(scan);
+    let mut lines = Vec::new();
+    for (tid, mut row, (name, table, when, schema)) in pending {
+        let label = format!(
+            "trigger {name} on {}",
+            crate::analyzer::qualified_display(&schema, &table)
+        );
+        let bound = crate::parser::rewrite_sequence_names(&when, &mut |text| {
+            if super::coldefault::sequence_text_parts(text).is_none_or(|parts| parts.len() != 1) {
+                return Ok(text.to_owned());
+            }
+            let Some((found, seq)) =
+                super::coldefault::stored_sequence(text, &schema, engine, txn)?
+            else {
+                lines.push(format!(
+                    "{label}: its WHEN condition names the sequence {text}, found in neither \
+                     {schema} nor {}; it reads the default schema's sequence of that name once one \
+                     exists",
+                    nusadb_core::PUBLIC_SCHEMA
+                ));
+                return Ok(text.to_owned());
+            };
+            if found != nusadb_core::PUBLIC_SCHEMA {
+                lines.push(format!(
+                    "{label}: its WHEN condition reads the sequence {text} as {found}.{seq}, the \
+                     one of the table's schema, and is kept naming it so"
+                ));
+            }
+            Ok(super::coldefault::bound_sequence_text(&found, &seq))
+        });
+        // A condition that does not tokenize is kept as written.
+        let when = bound.unwrap_or(when);
+        let calls = super::routine_deps::recorded_names(
+            engine,
+            txn,
+            super::routine_deps::Kind::Trigger,
+            &schema,
+            &table,
+            &name,
+        )?;
+        let kept = made_when_record(engine, txn, calls, &when)?;
+        if let Some(slot) = row.get_mut(5) {
+            *slot = ast::Value::Text(when);
+        }
+        if let Some(slot) = row.get_mut(10) {
+            *slot = ast::Value::Text(kept.encode());
+        }
+        super::legacy_records::rewrite_row(engine, txn, cat, tid, &row, |v| {
+            row::encode(v, &TRIGGER_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(lines)
 }
 
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
@@ -1657,6 +1761,7 @@ fn decode_trigger(
         enabled: text(7)? != "f",
         on: (schema.to_owned(), table.to_owned()),
         when_record: None,
+        when_kept: crate::analyzer::RoutineNames::decode(&text(10)?),
         action_record: crate::analyzer::RoutineNames::decode(&text(9)?).map(std::sync::Arc::new),
     }))
 }
@@ -1929,11 +2034,13 @@ fn eval_when(
 }
 
 /// What the `WHEN` condition of `trig` resolves its names through as the trigger fires: the
-/// functions `calls` binds (those it was recorded calling when it was made), the default schema for
-/// any other name, as a trigger's condition has always been read, and, as names its record holds,
-/// the sequences it names with their schema (each one it named was bound so when it was made, see
+/// functions `calls` binds (those it was recorded calling), the default schema for any other name,
+/// as a trigger's condition has always been read, and, as names its record holds, the sequences it
+/// names with their schema (each one it named was bound so when it was made, see
 /// [`bind_when_sequences`]). Its schemas are judged as a trigger action's are
-/// ([`trusted_action_names`]), and a sequence reached by any other name is admitted only when the
+/// ([`trusted_action_names`]): one the record noted an owner for when the trigger was made, or when
+/// the upgrade pass completed it ([`made_when_record`]), is trusted while that role, the table's
+/// owner or a superuser owns it, and a sequence reached by any other name is admitted only when the
 /// table's owner, a superuser or the role writing the table owns it.
 ///
 /// # Errors
@@ -1944,27 +2051,79 @@ fn when_record(
     trig: &StoredTrigger,
     calls: crate::analyzer::NameBindings,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
+    let mut names = trig.when_kept.as_ref().map_or_else(
+        || crate::analyzer::RoutineNames {
+            reached: trig.when.as_deref().map(when_sequences).unwrap_or_default(),
+            ..Default::default()
+        },
+        |kept| crate::analyzer::RoutineNames {
+            owners: kept.owners.clone(),
+            reached: kept.reached.clone(),
+            ..Default::default()
+        },
+    );
+    names.bindings = calls;
+    names.path = vec![nusadb_core::PUBLIC_SCHEMA.to_owned()];
+    trusted_action_names(engine, txn, trig, names)
+}
+
+/// The sequences the `WHEN` condition `when` names as whole literals with their schema, as names a
+/// record holds.
+fn when_sequences(when: &str) -> Vec<(crate::analyzer::ReadKind, String, String)> {
     let mut reached = Vec::new();
-    if let Some(when) = &trig.when {
-        // A condition that does not tokenize names nothing to hold.
-        let _ = crate::parser::rewrite_sequence_names(when, &mut |text| {
-            if let Some([schema, name]) = crate::analyzer::sequence_name_parts(text).as_deref() {
-                reached.push((
-                    crate::analyzer::ReadKind::Sequence,
-                    schema.clone(),
-                    name.clone(),
-                ));
-            }
-            Ok(text.to_owned())
-        });
-    }
-    let names = crate::analyzer::RoutineNames {
+    // A condition that does not tokenize names nothing to hold.
+    let _ = crate::parser::rewrite_sequence_names(when, &mut |text| {
+        if let Some([schema, name]) = crate::analyzer::sequence_name_parts(text).as_deref() {
+            reached.push((
+                crate::analyzer::ReadKind::Sequence,
+                schema.clone(),
+                name.clone(),
+            ));
+        }
+        Ok(text.to_owned())
+    });
+    reached
+}
+
+/// The text of the record the `WHEN` condition `when` of the trigger `made` keeps
+/// ([`made_when_record`]), empty for a trigger without a condition.
+///
+/// # Errors
+/// Propagates storage errors.
+fn when_kept_text(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    made: &super::routine_deps::MadeTrigger,
+    when: Option<&str>,
+) -> Result<String, Error> {
+    when.map(|when| made_when_record(engine, txn, made.bindings(), when))
+        .transpose()
+        .map(|names| names.map(|names| names.encode()).unwrap_or_default())
+}
+
+/// The record the `WHEN` condition `when` of a trigger keeps as the trigger is made, or as the
+/// upgrade pass completes one an earlier release made: the functions `calls` binds, the sequences
+/// it names with their schema, and the owner of each schema it names now, so a schema of another
+/// role it was made over (a function of a shared schema it calls) is read as long as that role
+/// owns it, and one dropped and made again by someone else is not.
+///
+/// # Errors
+/// Propagates storage errors.
+fn made_when_record(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    calls: crate::analyzer::NameBindings,
+    when: &str,
+) -> Result<crate::analyzer::RoutineNames, Error> {
+    let mut names = crate::analyzer::RoutineNames {
         bindings: calls,
         path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
-        reached,
+        reached: when_sequences(when),
         ..Default::default()
     };
-    trusted_action_names(engine, txn, trig, names)
+    let (owners, _) = super::function::noted_owners(engine, txn, &names, when, &[])?;
+    names.owners = owners;
+    Ok(names)
 }
 
 /// The `WHEN` condition `when` of a trigger on a table of `table_schema` with the name of each
@@ -1975,8 +2134,9 @@ fn when_record(
 /// fires ([`when_record`]).
 ///
 /// # Errors
-/// `42704` for a sequence that does not exist; `0A000` for a temporary sequence named by a trigger
-/// on a table that is not temporary; storage errors.
+/// `42704` for a sequence that does not exist; `0A000` for a literal that is only part of the name
+/// (`nextval('app.' || 'ids')`), or a temporary sequence named by a trigger on a table that is not
+/// temporary; storage errors.
 fn bind_when_sequences(
     when: &str,
     table_schema: &str,
@@ -1989,6 +2149,16 @@ fn bind_when_sequences(
         .any(|name| lower.contains(name))
     {
         return Ok(when.to_owned());
+    }
+    // A literal joined to more text is only part of the name: binding it alone would read another
+    // sequence than the condition computes, so it is refused, as in a column default.
+    if crate::parser::names_sequence_in_part(when)? {
+        return Err(Error::Unsupported(
+            "a sequence function in the WHEN condition of a trigger must name its sequence as one \
+             quoted string literal right inside the call, optionally cast to regclass, as in \
+             nextval('<sequence>'), not a literal joined to more text"
+                .to_owned(),
+        ));
     }
     crate::parser::rewrite_sequence_names(when, &mut |text| {
         let key = super::ops::sequence_key(engine, text)?;
@@ -2491,9 +2661,9 @@ mod tests {
         ast::Value::Text(v.to_owned())
     }
 
-    /// Every row shape reads at the ten-column width: a row with the record keeps it, a row
-    /// without it reads with an empty one, and a reader of the nine declared columns passes over
-    /// the record.
+    /// Every row shape reads at the eleven-column width: a row with the records keeps them, a row
+    /// without them reads with empty ones, and a reader of the nine declared columns, or of the
+    /// ten an earlier build wrote, passes over what follows them.
     #[test]
     fn every_row_shape_reads_with_or_without_the_record() {
         let nine = [
@@ -2513,30 +2683,45 @@ mod tests {
             path: vec!["app".to_owned(), "public".to_owned()],
             ..Default::default()
         };
+        let when = crate::analyzer::RoutineNames {
+            owners: vec![("shared".to_owned(), "carol".to_owned())],
+            ..Default::default()
+        };
         let mut ten = nine.to_vec();
         ten.push(text(&names.encode()));
-        let bytes = row::encode(&ten, &TRIGGER_CATALOG_SCHEMA).expect("ten");
-        let row = decode_catalog_row(&bytes).expect("decode ten");
+        let mut eleven = ten.clone();
+        eleven.push(text(&when.encode()));
+        let bytes = row::encode(&eleven, &TRIGGER_CATALOG_SCHEMA).expect("eleven");
+        let row = decode_catalog_row(&bytes).expect("decode eleven");
         let trig = decode_trigger(&row, "app", "orders")
             .expect("decode")
             .expect("for orders");
         assert_eq!(trig.action_record.as_deref(), Some(&names));
-        assert_eq!(
-            row::decode(&bytes, &TRIGGER_CATALOG_SCHEMA_V9)
-                .map(|r| r.len())
-                .ok(),
-            Some(9)
-        );
+        assert_eq!(trig.when_kept.as_ref(), Some(&when));
+        for (width, read) in [
+            (9, &TRIGGER_CATALOG_SCHEMA_V9[..]),
+            (10, &TRIGGER_CATALOG_SCHEMA_V10[..]),
+        ] {
+            assert_eq!(row::decode(&bytes, read).map(|r| r.len()).ok(), Some(width));
+        }
+        let bytes = row::encode(&ten, &TRIGGER_CATALOG_SCHEMA_V10).expect("ten");
+        let row = decode_catalog_row(&bytes).expect("decode ten");
+        assert_eq!(row.len(), 11);
+        let trig = decode_trigger(&row, "app", "orders")
+            .expect("decode")
+            .expect("for orders");
+        assert_eq!(trig.action_record.as_deref(), Some(&names));
+        assert_eq!(trig.when_kept, None);
         let bytes = row::encode(&nine, &TRIGGER_CATALOG_SCHEMA_V9).expect("nine");
         let row = decode_catalog_row(&bytes).expect("decode nine");
-        assert_eq!(row.len(), 10);
+        assert_eq!(row.len(), 11);
         let trig = decode_trigger(&row, "app", "orders")
             .expect("decode")
             .expect("for orders");
         assert_eq!(trig.action_record, None);
         let bytes = row::encode(&nine[..7], &TRIGGER_CATALOG_SCHEMA_LEGACY).expect("seven");
         let row = decode_catalog_row(&bytes).expect("decode seven");
-        assert_eq!(row.len(), 10);
+        assert_eq!(row.len(), 11);
         assert!(
             decode_trigger(&row, "public", "orders")
                 .expect("decode")

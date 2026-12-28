@@ -893,9 +893,36 @@ fn relation_place(tokens: &[sqlparser::tokenizer::Token], at: Option<usize>) -> 
         || (matches!(token, Some(sqlparser::tokenizer::Token::Comma)) && in_from_list(tokens, at))
 }
 
+/// Whether the string literal at `at` of `tokens` is the whole sequence name a `nextval`,
+/// `currval` or `setval` call is given: right after the call's opening parenthesis, or right inside
+/// a `CAST` there, and followed by the call's end or next argument, or by `::` or `AS` casting it.
+/// A literal anywhere else (`new.s = 'ids'`, a part of `'app.' || 'ids'`) names no sequence.
+fn sequence_name_place(tokens: &[sqlparser::tokenizer::Token], at: usize) -> bool {
+    use sqlparser::tokenizer::Token;
+    let get = |n: usize| at.checked_sub(n).and_then(|i| tokens.get(i));
+    let word = |t: Option<&Token>, w: &str| {
+        matches!(t, Some(Token::Word(word)) if word.quote_style.is_none()
+            && word.value.eq_ignore_ascii_case(w))
+    };
+    let function_at = |n: usize| {
+        ["nextval", "currval", "setval"]
+            .iter()
+            .any(|f| word(get(n), f))
+            && !matches!(get(n + 1), Some(Token::Period))
+    };
+    let open = |n: usize| matches!(get(n), Some(Token::LParen));
+    let placed = open(1) && (function_at(2) || (word(get(2), "cast") && open(3) && function_at(4)));
+    let next = tokens.get(at + 1);
+    placed
+        && (matches!(
+            next,
+            Some(Token::RParen | Token::Comma | Token::DoubleColon)
+        ) || word(next, "as"))
+}
+
 /// What `tokens` spell of the object `name` of `schema` of `kind`. String literals, comments and
 /// the words of other names are passed over: only a sequence is looked for in a literal, the way
-/// `nextval('name')` names it.
+/// `nextval('name')` names it ([`sequence_name_place`]).
 fn spelling(
     tokens: &[sqlparser::tokenizer::Token],
     kind: Kind,
@@ -922,6 +949,9 @@ fn spelling(
         if kind == Kind::Sequence
             && let Token::SingleQuotedString(text) = token
         {
+            if !sequence_name_place(tokens, at) {
+                continue;
+            }
             match text.split('.').collect::<Vec<_>>().as_slice() {
                 [n] if same(n, name) => out.alone = true,
                 [s, n] if same(s, schema) && same(n, name) => out.qualified = true,
@@ -1357,5 +1387,32 @@ mod tests {
             "helper"
         ));
         assert!(spelled_as("SELECT flags", Kind::Relation, "flags"));
+    }
+
+    /// Only a literal that is the whole name a sequence function is given names a sequence.
+    #[test]
+    fn a_sequence_is_named_by_the_literal_a_sequence_function_is_given() {
+        let names = |sql: &str| {
+            let tokens = crate::parser::significant_tokens(sql).expect("tokens");
+            let found = super::spelling(&tokens, Kind::Sequence, "app", "ids");
+            found.alone || found.qualified
+        };
+        for sql in [
+            "nextval('ids')",
+            "setval('app.ids', 5)",
+            "nextval('ids'::regclass)",
+            "nextval(CAST('app.ids' AS regclass))",
+        ] {
+            assert!(names(sql), "{sql}");
+        }
+        for sql in [
+            "NEW.s = 'ids'",
+            "lower('IDS') <> 'app.ids'",
+            "nextval('ids' || 'x')",
+            "x.nextval('ids')",
+            "nextval(lower('ids'))",
+        ] {
+            assert!(!names(sql), "{sql}");
+        }
     }
 }

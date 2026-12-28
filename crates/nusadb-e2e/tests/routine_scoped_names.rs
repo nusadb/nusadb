@@ -39,6 +39,22 @@
 //! - the superuser's `lv()` and `lm()` (NusaScript), making a view and a materialized view over
 //!   `lx1` and `lx3` and counting their rows, and `lq()` (SQL) counting `public.lx2`; none of the
 //!   three tables exists.
+//!
+//! The fixture `earlier_release_conditions.wal` is the log of another data directory that release
+//! wrote, with the roles `alice` and `carol` (`CREATEDB`) and `bob`, and:
+//!
+//! - `carol`'s schema `shared` with the sequence `ids` (from 100) and the function `okf(x)`
+//!   (`x > 0`), both usable by every role;
+//! - `alice`'s schema `app` with the sequences `aseq` (from 300) and `ids` (from 500), her
+//!   `public.pseq` (from 400), the table `log (m)` and the trigger function `note()` writing
+//!   `TG_NAME:NEW.id` into it;
+//! - `app.t (id)`, writable by every role, with the triggers `wf` (`WHEN (shared.okf(new.id))`),
+//!   `ws` (`WHEN (nextval('shared.ids') > 0)`), and `la` and `lp`, made under the path `app, public`
+//!   with `WHEN (nextval('aseq') > 0)` and `WHEN (nextval('pseq') > 0)`, all running `note()`;
+//!   `bob`'s insert of `1` failed there, as `aseq` was not on his path;
+//! - `app.z (id)` with the trigger `lz`, `WHEN (nextval('zseq') > 0)`, naming a sequence that does
+//!   not exist;
+//! - `app.f()` (SQL) returning `nextval('ids')`, made under the path `app, public`.
 
 #![allow(
     clippy::unwrap_used,
@@ -1487,7 +1503,8 @@ async fn a_sequence_a_definition_names_before_it_exists_is_held_to_its_owner() {
 
 /// A trigger's `WHEN` condition reads the sequences it names as the trigger's, whoever writes the
 /// table. A name it writes as a literal is found when the trigger is made, through the search path
-/// of the session making it, and stored with its schema (`42704` for one that does not exist then),
+/// of the session making it, and stored with its schema (`42704` for one that does not exist then,
+/// `0A000` for a literal joined to more text),
 /// so the writer's search path and a sequence of the name in her schema play no part. A name it
 /// computes is looked up in the default schema and read only when the table's owner, a superuser
 /// or the role writing owns the sequence found; a third role's is refused (`42501`).
@@ -1523,6 +1540,14 @@ async fn a_trigger_condition_reads_its_sequences_as_the_triggers() {
         "CREATE TRIGGER late BEFORE INSERT ON app.t FOR EACH ROW \
          WHEN (nextval('nowhere') > 0) EXECUTE FUNCTION app.note()",
         "42704",
+    )
+    .await;
+    // A literal that is only part of the name is refused rather than bound alone.
+    refused(
+        &mut db.alice,
+        "CREATE TRIGGER part BEFORE INSERT ON app.t FOR EACH ROW \
+         WHEN (nextval('ws' || 'eq') > 0) EXECUTE FUNCTION app.note()",
+        "0A000",
     )
     .await;
     ok(
@@ -1583,4 +1608,134 @@ async fn a_trigger_condition_reads_its_sequences_as_the_triggers() {
         .await,
         "comp:3,comp:4,lit:1"
     );
+}
+
+/// A trigger's `WHEN` condition that calls a function or reads a sequence of a schema another role
+/// owns runs for every writer while that role owns the schema: the owner it had when the trigger
+/// was made is noted with the condition. Once the schema is given to a third role, the condition
+/// no longer reads it: its sequence is refused with `42P01`, and its function is not found
+/// (`42883`), as for a routine. A `DROP` of what the condition reads is refused while the trigger
+/// stands, and a literal elsewhere in the condition that spells a sequence's name holds nothing.
+#[tokio::test]
+async fn a_trigger_condition_reads_another_roles_schema_while_that_role_owns_it() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE carol LOGIN",
+        "CREATE ROLE mallory LOGIN",
+        "CREATE SCHEMA shared",
+        "ALTER SCHEMA shared OWNER TO carol",
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO alice",
+        "CREATE SEQUENCE public.aseq2",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut carol = open(&db.engine, "carol").await;
+    for sql in [
+        "GRANT USAGE ON SCHEMA shared TO PUBLIC",
+        "CREATE SEQUENCE shared.ids START 100",
+        "GRANT ALL ON SEQUENCE shared.ids TO PUBLIC",
+        "CREATE FUNCTION shared.okf(x INT) RETURNS BOOLEAN AS $$ SELECT x > 0 $$",
+        "GRANT EXECUTE ON FUNCTION shared.okf(INT) TO PUBLIC",
+    ] {
+        ok(&mut carol, sql).await;
+    }
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE TABLE app.log (m TEXT)",
+        "GRANT INSERT, SELECT ON app.log TO PUBLIC",
+        "CREATE FUNCTION app.note() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO app.log VALUES (TG_NAME || ':' || NEW.id::text); RETURN NEW; END $$",
+        "CREATE TABLE app.f (id INT, s TEXT)",
+        "CREATE TABLE app.s (id INT)",
+        "GRANT INSERT ON app.f, app.s TO PUBLIC",
+        "CREATE TRIGGER wf BEFORE INSERT ON app.f FOR EACH ROW \
+         WHEN (shared.okf(new.id) AND new.s <> 'aseq2') EXECUTE FUNCTION app.note()",
+        "CREATE TRIGGER ws BEFORE INSERT ON app.s FOR EACH ROW \
+         WHEN (nextval('shared.ids') > 0) EXECUTE FUNCTION app.note()",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    for (n, conn) in [&mut db.owner, &mut db.alice, &mut db.root]
+        .into_iter()
+        .enumerate()
+    {
+        ok(conn, &format!("INSERT INTO app.f VALUES ({}, 'x')", n + 1)).await;
+        ok(conn, &format!("INSERT INTO app.s VALUES ({})", n + 1)).await;
+    }
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "wf:1,wf:2,wf:3,ws:1,ws:2,ws:3"
+    );
+    // What the conditions read is held; a literal that only spells a sequence's name is not.
+    refused(&mut carol, "DROP FUNCTION shared.okf(INT)", "2BP01").await;
+    refused(&mut carol, "DROP SEQUENCE shared.ids", "2BP01").await;
+    ok(&mut db.root, "DROP SEQUENCE public.aseq2").await;
+    ok(&mut db.root, "ALTER SCHEMA shared OWNER TO mallory").await;
+    for conn in [&mut db.owner, &mut db.alice, &mut db.root] {
+        let message = refusal(conn, "INSERT INTO app.s VALUES (9)", "42P01").await;
+        assert!(message.contains("schema shared"), "{message}");
+        refused(conn, "INSERT INTO app.f VALUES (9, 'x')", "42883").await;
+    }
+}
+
+/// The `WHEN` conditions of triggers an earlier release made are completed as the database opens.
+/// A sequence a condition names without a schema is bound to the sequence of the table's schema,
+/// else the default schema's, and the condition is stored naming it with its schema; one found in
+/// neither is left and logged. A condition calling a function or reading a sequence of another role's schema
+/// keeps working for every writer, as that role still owns the schema.
+#[tokio::test]
+async fn conditions_an_earlier_release_made_keep_what_they_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, lines) = earlier(dir.path(), "earlier_release_conditions.wal");
+    for want in [
+        "trigger la on app.t: its WHEN condition reads the sequence aseq as app.aseq",
+        "trigger lz on app.z: its WHEN condition names the sequence zseq, found in neither app nor \
+         public",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(want)),
+            "{want}: {lines:?}"
+        );
+    }
+    assert!(
+        !lines.iter().any(|line| line.contains("trigger lp ")),
+        "{lines:?}"
+    );
+    let mut root = open(&engine, wire_session::ROOT).await;
+    let mut alice = open(&engine, "alice").await;
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(trigger_name || '=' || action_condition, ';' ORDER BY trigger_name) \
+             FROM information_schema.triggers WHERE event_object_schema = 'app'"
+        )
+        .await,
+        "la=nextval('app.aseq') > 0;lp=nextval('public.pseq') > 0;lz=nextval('zseq') > 0;\
+         wf=shared.okf(new.id);ws=nextval('shared.ids') > 0"
+    );
+    for (n, conn) in [&mut bob, &mut alice, &mut root].into_iter().enumerate() {
+        ok(conn, &format!("INSERT INTO app.t VALUES ({})", n + 2)).await;
+    }
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "la:2,la:3,la:4,lp:2,lp:3,lp:4,wf:2,wf:3,wf:4,ws:2,ws:3,ws:4"
+    );
+    assert_eq!(one(&mut alice, "SELECT nextval('app.aseq')").await, "303");
+    // The sequence `lz` names does not exist: the default schema's is read once the table's owner
+    // makes it.
+    refused(&mut bob, "INSERT INTO app.z VALUES (1)", "42704").await;
+    ok(&mut root, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&mut alice, "CREATE SEQUENCE public.zseq").await;
+    ok(&mut alice, "GRANT ALL ON SEQUENCE public.zseq TO PUBLIC").await;
+    ok(&mut bob, "INSERT INTO app.z VALUES (1)").await;
 }

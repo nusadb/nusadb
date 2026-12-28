@@ -4865,49 +4865,10 @@ pub(crate) fn rewrite_sequence_names(
     sql: &str,
     bind: &mut dyn FnMut(&str) -> Result<String, Error>,
 ) -> Result<String, Error> {
-    let tokens = Tokenizer::new(&NusaParserDialect, sql)
-        .tokenize_with_location()
-        .map_err(|e| Error::Syntax(e.to_string()))?;
-    let significant: Vec<&TokenWithSpan> = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .collect();
     let mut edits = Vec::new();
-    for (at, call) in significant.iter().enumerate() {
-        let Token::Word(word) = &call.token else {
-            continue;
-        };
-        let names_function = word.quote_style.is_none()
-            && ["nextval", "currval", "setval"]
-                .iter()
-                .any(|f| word.value.eq_ignore_ascii_case(f));
-        // `x.nextval(...)` is a function of that name somewhere else.
-        let qualified = at
-            .checked_sub(1)
-            .and_then(|before| significant.get(before))
-            .is_some_and(|before| matches!(before.token, Token::Period));
-        if !names_function || qualified {
-            continue;
-        }
-        let is_cast = |t: Option<&&TokenWithSpan>| {
-            t.is_some_and(|t| {
-                matches!(&t.token, Token::Word(w) if w.quote_style.is_none()
-                    && w.value.eq_ignore_ascii_case("cast"))
-            })
-        };
-        let is_open = |t: Option<&&TokenWithSpan>| t.is_some_and(|t| t.token == Token::LParen);
-        if !is_open(significant.get(at + 1)) {
-            continue;
-        }
-        let name_at = if is_cast(significant.get(at + 2)) && is_open(significant.get(at + 3)) {
-            at + 4
-        } else {
-            at + 2
-        };
-        if let Some(name) = significant.get(name_at)
-            && let Token::SingleQuotedString(text) = &name.token
-        {
-            edits.push((name.span, bind(text)?));
+    for (span, text, whole) in sequence_name_literals(sql)? {
+        if whole {
+            edits.push((span, bind(&text)?));
         }
     }
     if edits.is_empty() {
@@ -4939,6 +4900,80 @@ pub(crate) fn rewrite_sequence_names(
     }
     out.push_str(sql.get(copied..).unwrap_or_default());
     Ok(out)
+}
+
+/// Whether a `nextval`, `currval` or `setval` call of `sql` names its sequence with a string literal
+/// that is only part of the name (`nextval('app.' || 'ids')`): [`rewrite_sequence_names`] binds no
+/// such literal, as it is not a sequence name.
+///
+/// # Errors
+/// `42601` for text that does not tokenize.
+pub(crate) fn names_sequence_in_part(sql: &str) -> Result<bool, Error> {
+    Ok(sequence_name_literals(sql)?
+        .iter()
+        .any(|(_, _, whole)| !*whole))
+}
+
+/// The string literal right after the opening parenthesis of each `nextval`, `currval` and `setval`
+/// call of `sql`, or right inside a `CAST` there, with where it lies and whether it is the whole
+/// sequence name: followed by the call's end or next argument, or by `::` or `AS` casting it.
+///
+/// # Errors
+/// `42601` for text that does not tokenize.
+fn sequence_name_literals(
+    sql: &str,
+) -> Result<Vec<(sqlparser::tokenizer::Span, String, bool)>, Error> {
+    let tokens = Tokenizer::new(&NusaParserDialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| Error::Syntax(e.to_string()))?;
+    let significant: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let mut found = Vec::new();
+    for (at, call) in significant.iter().enumerate() {
+        let Token::Word(word) = &call.token else {
+            continue;
+        };
+        let names_function = word.quote_style.is_none()
+            && ["nextval", "currval", "setval"]
+                .iter()
+                .any(|f| word.value.eq_ignore_ascii_case(f));
+        // `x.nextval(...)` is a function of that name somewhere else.
+        let qualified = at
+            .checked_sub(1)
+            .and_then(|before| significant.get(before))
+            .is_some_and(|before| matches!(before.token, Token::Period));
+        if !names_function || qualified {
+            continue;
+        }
+        let is_word = |t: Option<&&TokenWithSpan>, w: &str| {
+            t.is_some_and(|t| {
+                matches!(&t.token, Token::Word(word) if word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case(w))
+            })
+        };
+        let is_open = |t: Option<&&TokenWithSpan>| t.is_some_and(|t| t.token == Token::LParen);
+        if !is_open(significant.get(at + 1)) {
+            continue;
+        }
+        let name_at =
+            if is_word(significant.get(at + 2), "cast") && is_open(significant.get(at + 3)) {
+                at + 4
+            } else {
+                at + 2
+            };
+        if let Some(name) = significant.get(name_at)
+            && let Token::SingleQuotedString(text) = &name.token
+        {
+            let after = significant.get(name_at + 1);
+            let whole = after.is_some_and(|t| {
+                matches!(t.token, Token::RParen | Token::Comma | Token::DoubleColon)
+            }) || is_word(after, "as");
+            found.push((name.span, text.clone(), whole));
+        }
+    }
+    Ok(found)
 }
 
 /// The byte offset in `sql` of the tokenizer location `at` (lines and columns counted in
@@ -5118,6 +5153,18 @@ mod sequence_name_tests {
         );
         assert_eq!(qualify("nextval('it''s')"), "nextval('app.it''s')");
         assert_eq!(qualify("1 + 2"), "1 + 2");
+        assert_eq!(qualify("nextval('a' || 'pp.s')"), "nextval('a' || 'pp.s')");
+    }
+
+    #[test]
+    fn a_literal_joined_to_more_text_names_a_sequence_in_part() {
+        use super::names_sequence_in_part;
+        assert!(names_sequence_in_part("nextval('a' || 'pp.s') > 0").unwrap());
+        assert!(names_sequence_in_part("currval('s' || '') > 0").unwrap());
+        assert!(!names_sequence_in_part("nextval('app.s') > 0").unwrap());
+        assert!(!names_sequence_in_part("nextval('s'::regclass) > 0").unwrap());
+        assert!(!names_sequence_in_part("nextval(concat('a', 'b')) > 0").unwrap());
+        assert!(!names_sequence_in_part("'x' || 'y' = new.s").unwrap());
     }
 }
 

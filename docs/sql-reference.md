@@ -1942,9 +1942,10 @@ whose object is gone:
 A definition reads a name when it was bound to that schema when it was made, or when its text
 spells the name qualified (`app.flags`); a policy, view or materialized view is also read the way a
 query reads it. The text is read as SQL tokens, so a name that only appears in a string literal or a
-comment holds nothing up, apart from a sequence, which a `nextval('app.ids')` literal names. A
-sequence name a body computes (`nextval('app' || '.ids')`) is looked up when the call runs, so it
-holds nothing up. A routine or trigger an earlier release made is given a record of its bindings
+comment holds nothing up, apart from a sequence, which a `nextval('app.ids')` literal names: only a
+literal that is the whole name a `nextval`, `currval` or `setval` call is given counts, so a
+condition such as `WHEN (NEW.s = 'ids')` holds no sequence up. A sequence name a body computes
+(`nextval('app' || '.ids')`) is looked up when the call runs, so it holds nothing up. A routine or trigger an earlier release made is given a record of its bindings
 the first time this release opens the database (see [Routines and triggers an earlier release
 made](#routines-and-triggers-an-earlier-release-made)). One that still has none, on a standby or
 under `--skip-upgrade-checks`, counts as reading every relation whose name appears in its text
@@ -3103,6 +3104,16 @@ owners of the schemas they name, as `CREATE` does now. From then on it behaves l
 trigger made by this release, so one that reads a schema of another role keeps working while that
 role owns it.
 
+A trigger's `WHEN` condition is given its record the same way: the owners of the schemas it names,
+so a condition calling a function or reading a sequence of another role's schema keeps working for
+every writer while that role owns the schema. A sequence the condition names without a schema,
+which an earlier release looked up through the `search_path` of the role writing the table, is
+bound to the sequence of that name in the table's schema, else in the default schema, the way an
+earlier release reads a column default's, and the condition is stored naming it with its schema
+(`nextval('aseq')` becomes `nextval('app.aseq')`). Each one bound outside the default schema is
+logged at `WARN` as the database opens, naming the trigger, and so is each found in neither schema,
+which is left as written and reads the default schema's sequence of the name once one exists.
+
 What the names of a routine or trigger find at that moment is trusted and bound, as for one made
 now, whoever owns it: the upgrade keeps every routine reading what it read before. A name that
 finds nothing then, such as one of a table dropped before the upgrade, is looked up at each call,
@@ -3532,11 +3543,17 @@ names as a literal in a `nextval`, `currval` or `setval` call must exist when th
 (`42704`): it is found through the `search_path` of the session creating the trigger and stored with
 its schema, as a column default's is (`nextval('ids')` is kept as `nextval('app.ids')`, which
 `information_schema.triggers` shows), so the condition reads that sequence whoever writes the table.
+A literal joined to more text (`nextval('app.' || 'ids')`) is refused (`0A000`), as in a column
+default. The condition keeps the owner of each schema it names when the trigger is made: one of
+another role (a function of a shared schema it calls) is read for every writer while that role, the
+owner of the trigger's table or a superuser owns it; once another role owns it, a sequence there is
+refused with `42P01` and a function there is not found (`42883`), as for a routine.
 A sequence name the condition computes as it runs means the default schema's sequence without a
 schema, and the sequence found is read only when the owner of the trigger's table, a superuser or
-the role writing owns it, else the write fails with `42501`; so does a sequence name without a
-schema in a condition an earlier release stored. The writer's `search_path` never decides which
-sequence the condition reads. The action is one `INSERT`,
+the role writing owns it, else the write fails with `42501`. A condition an earlier release stored
+is completed as the database opens (see [Routines and triggers an earlier release
+made](#routines-and-triggers-an-earlier-release-made)). The writer's `search_path` never decides
+which sequence the condition reads. The action is one `INSERT`,
 `UPDATE`, `DELETE` or `SELECT` statement, or `EXECUTE FUNCTION name()` naming a NusaScript
 function, so several triggers can share one body. The action's statement and the function's body
 resolve their unqualified names as they were when the trigger or the function was made, whoever's
