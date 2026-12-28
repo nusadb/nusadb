@@ -112,11 +112,18 @@ pub(super) struct Legacy<'a> {
     pub label: String,
     /// The role it runs its body for: the routine's owner, or the owner of the trigger's table.
     pub owner: String,
+    /// The schema of a routine an earlier release made, where a sequence its body names without a
+    /// schema is looked for when its path does not find one ([`completed`]); `None` for a trigger.
+    pub home: Option<&'a str>,
 }
 
 /// The record `legacy` keeps from now on, its body analyzed by `analyze` under the path given to
 /// it, as its kind's `CREATE` analyzes it; with it, the line naming it when it is frozen, or a line
-/// starting with `FOREIGN_LINE` when it is bound to objects of other roles.
+/// starting with `FOREIGN_LINE` when it is bound to objects of other roles, and a line for each
+/// sequence bound in its own schema. A routine an earlier release made read a sequence its body
+/// names without a schema through the search path of whoever called it; when its path now finds
+/// none of the name, the sequence of the routine's own schema is bound, where an earlier release
+/// read one for a column default of a table in that schema.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -125,7 +132,8 @@ pub(super) fn completed(
     txn: TxnId,
     legacy: Legacy<'_>,
     analyze: impl FnOnce(&[String]) -> Result<(NameBindings, BodyReads), Error>,
-) -> Result<(RoutineNames, Option<String>), Error> {
+) -> Result<(RoutineNames, Vec<String>), Error> {
+    let made_earlier = legacy.base.is_none();
     let (path, base_bindings, noted) = match legacy.base {
         Some(base) => (base.path, base.bindings, base.owners),
         None => (legacy.default_path, NameBindings::default(), Vec::new()),
@@ -140,7 +148,19 @@ pub(super) fn completed(
     }
     let (found, reads) = analyze(&kept_path)?;
     let found = found.without_temporary();
-    let bindings = base_bindings.merged(&found).without_temporary();
+    let mut bindings = base_bindings.merged(&found).without_temporary();
+    let mut lines = Vec::new();
+    if made_earlier && let Some(home) = legacy.home {
+        bind_home_sequences(
+            engine,
+            txn,
+            legacy.text,
+            home,
+            &legacy.label,
+            &mut bindings,
+            &mut lines,
+        )?;
+    }
     if bindings.binds_types_outside_default() {
         super::object_schema::mark_schema_type_names(engine, txn)?;
     }
@@ -173,7 +193,50 @@ pub(super) fn completed(
         },
         |(message, _)| Some(message),
     );
-    Ok((names, line))
+    lines.extend(line);
+    Ok((names, lines))
+}
+
+/// Bind in `bindings` each sequence the body `text` of a routine of the schema `home` names without
+/// a schema that `bindings` do not bind, to the sequence of the name in `home`, when there is one
+/// (see [`completed`]), noting a line in `lines` for each.
+///
+/// # Errors
+/// Propagates storage errors.
+fn bind_home_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    text: &str,
+    home: &str,
+    label: &str,
+    bindings: &mut NameBindings,
+    lines: &mut Vec<String>,
+) -> Result<(), Error> {
+    if home == nusadb_core::PUBLIC_SCHEMA || home.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    // A body that does not tokenize names nothing to bind.
+    let _ = crate::parser::rewrite_sequence_names(text, &mut |written| {
+        if let Some([name]) = super::coldefault::sequence_text_parts(written).as_deref()
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+        Ok(written.to_owned())
+    });
+    for name in names {
+        if bindings.sequence_schema(&name).is_none()
+            && super::sequence_in(engine, txn, home, &name)?
+        {
+            bindings.bind_sequence(&name, home);
+            lines.push(format!(
+                "{label} reads the sequence {name} it names without a schema as {home}.{name}, the \
+                 one of its own schema"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Each object an unqualified name of the body resolves to now (`found`) that neither `owner` nor a

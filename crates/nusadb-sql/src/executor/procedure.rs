@@ -963,6 +963,7 @@ pub(super) fn record_legacy_procedures(
                 ast::ObjectKind::Procedure,
                 &super::function::routine_key(&proc.schema, &proc.name),
             )?,
+            home: Some(&proc.schema),
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(crate::analyzer::script_body_bindings(

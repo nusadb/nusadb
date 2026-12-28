@@ -1307,6 +1307,7 @@ pub(super) fn record_legacy_functions(
                 ast::ObjectKind::Function,
                 &routine_key(&f.schema, &f.name),
             )?,
+            home: Some(&f.schema),
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(function_body_names(&f, path, &catalog))

@@ -415,6 +415,7 @@ pub(super) fn record_legacy_triggers(
                 ast::ObjectKind::Table,
                 &format!("{schema}.{table}"),
             )?,
+            home: None,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             action_body_names(engine, txn, &schema, &table, &action, path)

@@ -3112,7 +3112,10 @@ bound to the sequence of that name in the table's schema, else in the default sc
 earlier release reads a column default's, and the condition is stored naming it with its schema
 (`nextval('aseq')` becomes `nextval('app.aseq')`). Each one bound outside the default schema is
 logged at `WARN` as the database opens, naming the trigger, and so is each found in neither schema,
-which is left as written and reads the default schema's sequence of the name once one exists.
+which is left as written and reads the default schema's sequence of the name once one exists. A
+function or procedure made by an earlier release whose body names a sequence without a schema that
+its path does not find reads the sequence of that name in the routine's own schema, when there is
+one, and the open logs a `WARN` line naming the routine and the sequence.
 
 What the names of a routine or trigger find at that moment is trusted and bound, as for one made
 now, whoever owns it: the upgrade keeps every routine reading what it read before. A name that

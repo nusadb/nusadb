@@ -1683,10 +1683,12 @@ async fn a_trigger_condition_reads_another_roles_schema_while_that_role_owns_it(
     }
 }
 
-/// The `WHEN` conditions of triggers an earlier release made are completed as the database opens.
-/// A sequence a condition names without a schema is bound to the sequence of the table's schema,
-/// else the default schema's, and the condition is stored naming it with its schema; one found in
-/// neither is left and logged. A condition calling a function or reading a sequence of another role's schema
+/// The `WHEN` conditions of triggers an earlier release made, and a SQL function it made, are
+/// completed as the database opens. A sequence a condition names without a schema is bound to the
+/// sequence of the table's schema, else the default schema's, and the condition is stored naming it
+/// with its schema; one found in neither is left and logged. A function's body sequence named
+/// without a schema that its path does not find is bound to the sequence of the function's own
+/// schema, and logged. A condition calling a function or reading a sequence of another role's schema
 /// keeps working for every writer, as that role still owns the schema.
 #[tokio::test]
 async fn conditions_an_earlier_release_made_keep_what_they_read() {
@@ -1696,6 +1698,7 @@ async fn conditions_an_earlier_release_made_keep_what_they_read() {
         "trigger la on app.t: its WHEN condition reads the sequence aseq as app.aseq",
         "trigger lz on app.z: its WHEN condition names the sequence zseq, found in neither app nor \
          public",
+        "function app.f() reads the sequence ids it names without a schema as app.ids",
     ] {
         assert!(
             lines.iter().any(|line| line.starts_with(want)),
@@ -1730,6 +1733,7 @@ async fn conditions_an_earlier_release_made_keep_what_they_read() {
         .await,
         "la:2,la:3,la:4,lp:2,lp:3,lp:4,wf:2,wf:3,wf:4,ws:2,ws:3,ws:4"
     );
+    assert_eq!(one(&mut bob, "SELECT app.f()").await, "500");
     assert_eq!(one(&mut alice, "SELECT nextval('app.aseq')").await, "303");
     // The sequence `lz` names does not exist: the default schema's is read once the table's owner
     // makes it.
