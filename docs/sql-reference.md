@@ -3026,14 +3026,20 @@ resolve too: one without a schema is looked up in the routine's path, never the 
 table, for a trigger action), a superuser or the role calling the routine owns it, else the call
 fails with `42501`. A caller that hands a routine the name of its own sequence gets nothing it
 could not get by calling `nextval` itself, while a third role's sequence is refused. This holds for
-a SQL function whose body is inlined into the calling statement, and for a sequence name a view or
-a row-level security policy computes, or names as a literal without a schema that no sequence had
-when the view or policy was made, which is held to the owner of the view or of the policy's table;
-a view or a policy keeps no path, so such a name means the default schema's sequence. The
-condition of a trigger's `WHEN` is held the same way, to the owner of the trigger's table (see
-Triggers). Such a call in an inlined body, a view or a policy runs once for each
-row that reaches it, as a call of a NusaScript function does, also in a query over a table, where a
-sequence call written in the statement itself is refused (`0A000`). The default of a column the
+a SQL function whose body is inlined into the calling statement, wherever the call is reached from
+(a statement, a trigger's `WHEN`, a NusaScript function or a trigger function): every sequence call
+of the body is judged by the function's own record, never by the routine or trigger it was reached
+from, so a helper of another role reading the sequence of its own schema works for every caller,
+as it does when it is not inlined. It holds too for a sequence name a view or a row-level security
+policy computes, or names as a literal without a schema that no sequence had when the view or
+policy was made, which is held to the owner of the view or of the policy's table; a view or a
+policy keeps no path, so such a name means the default schema's sequence. The condition of a
+trigger's `WHEN` is held the same way, to the owner of the trigger's table (see Triggers). A call
+in an inlined body that names its sequence by a literal runs where the same call written in the
+statement would, once, before the rows are read, and is refused where that call is (`0A000`, in a
+query over a table, say). Any other such call in an inlined body, a view or a policy runs once for
+each row that reaches it, as a call of a NusaScript function does, also in a query over a table.
+The default of a column the
 body writes, a `SERIAL` or identity column's included, is the table's text, not the routine's: it
 resolves as the writer's own statement would, without these checks. A call writes nothing about
 what it found, so it adds nothing to its caller's

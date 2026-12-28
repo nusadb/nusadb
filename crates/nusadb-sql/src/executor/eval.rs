@@ -438,6 +438,12 @@ pub(crate) fn eval(expr: &TypedExpr, row: &Row) -> Result<ast::Value, Error> {
         // execution context (which supplies the engine + transaction). A nested `NusaCall` in an
         // argument recurses through this same arm, reading the same pinned context.
         TypedExprKind::NusaCall { args, def } => {
+            // The sequence call of an inlined function body by a literal name is resolved before
+            // the rows are read where it is evaluated once; reaching it here, it would run per
+            // row, which the built-in it stands for is refused.
+            if let Some(func) = def.sequence_once {
+                return Err(sequence_per_row(func));
+            }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
                 values.push(eval(arg, row)?);
@@ -1137,6 +1143,16 @@ fn eval_set_config(args: &[TypedExpr], row: &Row) -> Result<ast::Value, Error> {
     super::session_ctx::set_config(&name, value.as_deref(), local).map(ast::Value::Text)
 }
 
+/// The refusal of the sequence built-in `func` where it would run once for each row, which would
+/// advance its sequence by one value for the whole statement.
+fn sequence_per_row(func: ast::ScalarFunc) -> Error {
+    Error::Unsupported(format!(
+        "{}() is only supported where it is evaluated once, in a SELECT without FROM or a VALUES \
+         row; it cannot be used in a per-row query (scan, WHERE, or UPDATE)",
+        func.name()
+    ))
+}
+
 /// Evaluate a scalar built-in function. Most functions are NULL-strict: every
 /// argument is evaluated and a `NULL` in any of them yields `NULL`. The variadic `CONCAT`/`CONCAT_WS`
 /// are the exception — they skip `NULL` arguments and are dispatched first. The analyzer guarantees
@@ -1249,11 +1265,7 @@ fn eval_scalar_function(
         // that evaluates it per row (a scan projection, WHERE, UPDATE assignment) — which would
         // silently under-advance the sequence — so reject it loudly rather than return a wrong value.
         F::SequenceNext | F::SequenceCurrent | F::SequenceSet => {
-            return Err(Error::Unsupported(format!(
-                "{}() is only supported where it is evaluated once, in a SELECT without FROM or a \
-                 VALUES row; it cannot be used in a per-row query (scan, WHERE, or UPDATE)",
-                func.name()
-            )));
+            return Err(sequence_per_row(func));
         },
         // Advisory-lock built-ins are side-effecting and session-scoped, resolved once before the
         // per-row loop (`resolve_sequence_calls`) exactly like the sequence built-ins. Reaching the

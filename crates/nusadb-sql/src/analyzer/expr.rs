@@ -995,10 +995,15 @@ fn analyze_sequence_function(
     };
     // Where no body runs as the call is evaluated, a name computed as it runs, or one without a
     // schema that nothing bound, would be read through the path of whoever runs the statement: the
-    // text answering for it resolves it instead (see `sequence_call_answered_by`).
-    let answered = !named || typed.first().is_some_and(names_sequence_without_schema);
-    if answered && let Some(names) = super::sequence_answerer() {
-        return Ok(sequence_call_answered_by(func, typed, names));
+    // text answering for it resolves it instead (see `sequence_call_answered_by`). The body of a SQL
+    // function inlined into its caller answers for every sequence it calls, named or not: a routine
+    // body or trigger condition the call is reached from would otherwise judge the sequence against
+    // its own record, not the function's.
+    if let Some(names) = super::sequence_answerer() {
+        let per_row = !named || typed.first().is_some_and(names_sequence_without_schema);
+        if per_row || matches!(names.of, Some(super::RoutineOf::Function { .. })) {
+            return Ok(sequence_call_answered_by(func, typed, names, !per_row));
+        }
     }
     Ok(TypedExpr {
         kind: TypedExprKind::ScalarFunction { func, args: typed },
@@ -1041,17 +1046,21 @@ fn names_sequence_without_schema(arg: &TypedExpr) -> bool {
     }
 }
 
-/// The sequence call `func(args)`, whose name is computed as it runs, made to run as a statement of
-/// a body whose names are `names`: the body of a SQL function inlined into its caller, or the text
-/// of a view or a policy (see [`super::answering_for_sequences`]). No body of theirs runs as the
-/// call is evaluated, so the call is evaluated once for each row it is reached for, as a call of a
-/// SQL function whose body is the bare sequence call: its arguments are evaluated where the call
-/// is, and the sequence call runs under `names`, which resolve a name without a schema through
-/// their path and admit only a sequence their owner, a superuser or the role calling owns.
+/// The sequence call `func(args)` made to run as a statement of a body whose names are `names`: the
+/// body of a SQL function inlined into its caller, or the text of a view or a policy (see
+/// [`super::answering_for_sequences`]). No body of theirs runs as the call is evaluated, so the
+/// call runs under `names`, which resolve a name without a schema through their path and admit only
+/// a sequence their record keeps, or that their owner, a superuser or the role calling owns. A call
+/// whose name is computed as it runs is evaluated once for each row it is reached for, as a call of
+/// a SQL function whose body is the bare sequence call. With `once`, for a call of an inlined
+/// function body by a name known now, it is resolved once where the built-in would be and refused
+/// where it would run per row, as the built-in is (see
+/// [`crate::planner::NusaCallDef::sequence_once`]).
 fn sequence_call_answered_by(
     func: ast::ScalarFunc,
     args: Vec<TypedExpr>,
     names: std::sync::Arc<super::RoutineNames>,
+    once: bool,
 ) -> TypedExpr {
     const PARAMS: [&str; 3] = ["seq_name", "seq_value", "seq_is_called"];
     let param_names: Vec<String> = PARAMS
@@ -1079,6 +1088,7 @@ fn sequence_call_answered_by(
                 names,
                 label,
                 protected: super::protected_context(),
+                sequence_once: once.then_some(func),
             }),
         },
         ty: ColumnType::Int,
@@ -1650,6 +1660,7 @@ fn per_row_call(
                 )
                 .into(),
                 protected: super::protected_context(),
+                sequence_once: None,
             }),
         },
         ty: super::expr_type(func.return_type),

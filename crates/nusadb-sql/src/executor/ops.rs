@@ -937,6 +937,11 @@ fn any_scalar_call_step(
         K::ScalarFunction { func, args } => {
             found(*func, args) || args.iter().any(|arg| any_scalar_call(arg, found))
         },
+        // A sequence call an inlined function body makes by a literal name is that built-in here.
+        K::NusaCall { args, def } if def.sequence_once.is_some() => {
+            def.sequence_once.is_some_and(|func| found(func, args))
+                || args.iter().any(|arg| any_scalar_call(arg, found))
+        },
         K::Binary { left, right, .. } | K::IsDistinctFrom { left, right, .. } => {
             any_scalar_call(left, found) || any_scalar_call(right, found)
         },
@@ -1041,7 +1046,9 @@ pub(super) fn resolve_sequence_calls(
     // Resolve each sequence or advisory built-in: both are side-effecting and must be evaluated
     // exactly once, which this pre-pass (run only in a single-evaluation context) guarantees.
     visit_scalar_calls(expr, &mut |call| {
-        if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind {
+        if let Some(value) = answered_sequence_call(call, engine)? {
+            call.kind = crate::planner::TypedExprKind::Literal(ast::Value::Int(value));
+        } else if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind {
             if func.is_sequence() {
                 let value = eval_sequence_call(*func, args, engine)?;
                 call.kind = crate::planner::TypedExprKind::Literal(ast::Value::Int(value));
@@ -1062,7 +1069,9 @@ pub(super) fn resolve_sequence_calls_only(
     engine: &dyn StorageEngine,
 ) -> Result<(), Error> {
     visit_scalar_calls(expr, &mut |call| {
-        if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind
+        if let Some(value) = answered_sequence_call(call, engine)? {
+            call.kind = crate::planner::TypedExprKind::Literal(ast::Value::Int(value));
+        } else if let crate::planner::TypedExprKind::ScalarFunction { func, args } = &call.kind
             && func.is_sequence()
         {
             let value = eval_sequence_call(*func, args, engine)?;
@@ -1070,6 +1079,33 @@ pub(super) fn resolve_sequence_calls_only(
         }
         Ok(())
     })
+}
+
+/// The value of `call` when it is the sequence call of an inlined function body by a literal name
+/// ([`crate::planner::NusaCallDef::sequence_once`]), made as a statement of that body: the sequence
+/// it names is judged by the function's record, not by that of a body or trigger condition the
+/// call is reached from. `None` for any other node.
+///
+/// # Errors
+/// The sequence call's errors.
+fn answered_sequence_call(
+    call: &TypedExpr,
+    engine: &dyn StorageEngine,
+) -> Result<Option<i64>, Error> {
+    let crate::planner::TypedExprKind::NusaCall { args, def } = &call.kind else {
+        return Ok(None);
+    };
+    let Some(func) = def.sequence_once else {
+        return Ok(None);
+    };
+    let body = super::function::RunningBody {
+        names: std::sync::Arc::clone(&def.names),
+        label: std::sync::Arc::clone(&def.label),
+        made: std::rc::Rc::default(),
+        protected: super::function::RunningBody::call_is_protected(def.protected),
+    };
+    body.refuse_frozen()?;
+    super::function::running_body(Some(body), || eval_sequence_call(func, args, engine)).map(Some)
 }
 
 /// Call `visit` on every built-in scalar call in `expr` outside any subquery, children before
@@ -1204,7 +1240,8 @@ fn visit_scalar_calls_step(
         | K::OuterColumn { .. }
         | K::AggregateRef(_) => {},
     }
-    if matches!(expr.kind, K::ScalarFunction { .. }) {
+    let once = matches!(&expr.kind, K::NusaCall { def, .. } if def.sequence_once.is_some());
+    if once || matches!(expr.kind, K::ScalarFunction { .. }) {
         visit(expr)?;
     }
     Ok(())

@@ -3237,6 +3237,12 @@ pub struct NusaCallDef {
     /// view, a trigger, or a body called from one): its body then reads only the temporary tables
     /// the call makes.
     pub protected: bool,
+    /// For the sequence built-in `nextval`, `currval` or `setval` called by a literal name in the
+    /// body of a SQL function inlined into its caller, the built-in: the call is resolved once
+    /// where the built-in would be, before the rows are read, as a statement of a body whose names
+    /// are [`names`](Self::names), and is refused where it would run per row, as the built-in is.
+    /// `None` for any other call, which runs where it is evaluated.
+    pub sequence_once: Option<ast::ScalarFunc>,
 }
 
 /// The body of a SQL function analyzed for a call run per row: an expression over a row holding

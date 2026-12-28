@@ -1743,3 +1743,101 @@ async fn conditions_an_earlier_release_made_keep_what_they_read() {
     ok(&mut alice, "GRANT ALL ON SEQUENCE public.zseq TO PUBLIC").await;
     ok(&mut bob, "INSERT INTO app.z VALUES (1)").await;
 }
+
+/// A SQL function inlined into its caller judges the sequences it calls by its own record, wherever
+/// the call is reached from: a trigger condition, a NusaScript function, a trigger function or a
+/// statement. So another role's helper reading the sequence of its own schema works for every
+/// role, as the same helper does when it is not inlined, while a sequence a third role makes later
+/// under a name the helper left unbound is still refused. A call by a literal name runs once where
+/// a sequence call may, and is refused where it would run once for each row.
+#[tokio::test]
+async fn an_inlined_function_answers_for_its_sequences_where_it_is_reached() {
+    let mut db = Db::new().await;
+    for sql in [
+        "CREATE ROLE carol LOGIN",
+        "CREATE ROLE mallory LOGIN",
+        "CREATE SCHEMA shared",
+        "ALTER SCHEMA shared OWNER TO carol",
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO alice",
+        "GRANT CREATE ON SCHEMA public TO carol, mallory",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    let mut carol = open(&db.engine, "carol").await;
+    let mut mallory = open(&db.engine, "mallory").await;
+    for sql in [
+        "GRANT USAGE ON SCHEMA shared TO PUBLIC",
+        "CREATE SEQUENCE shared.ids START 100",
+        "GRANT ALL ON SEQUENCE shared.ids TO PUBLIC",
+        "CREATE FUNCTION shared.next_id() RETURNS BIGINT AS $$ SELECT nextval('shared.ids') $$",
+        "SET search_path = shared, public",
+        "CREATE FUNCTION shared.gate(x INT) RETURNS BOOLEAN AS $$ SELECT nextval('ids') > x $$",
+        "RESET search_path",
+        "CREATE FUNCTION shared.late() RETURNS BIGINT AS $$ SELECT nextval('late') $$",
+        "GRANT EXECUTE ON FUNCTION shared.next_id(), shared.gate(INT), shared.late() TO PUBLIC",
+    ] {
+        ok(&mut carol, sql).await;
+    }
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE TABLE app.log (m TEXT)",
+        "GRANT INSERT, SELECT ON app.log TO PUBLIC",
+        "CREATE FUNCTION app.note() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO app.log VALUES (TG_NAME || ':' || NEW.id::text); RETURN NEW; END $$",
+        "CREATE FUNCTION app.sn() RETURNS BIGINT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN shared.next_id(); END $$",
+        "CREATE FUNCTION app.sl() RETURNS BIGINT LANGUAGE nusascript AS \
+         $$ BEGIN RETURN shared.late(); END $$",
+        "CREATE FUNCTION app.setid() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN NEW.id := NEW.id + 0 * shared.next_id(); RETURN NEW; END $$",
+        "GRANT EXECUTE ON FUNCTION app.sn(), app.sl() TO PUBLIC",
+        "CREATE TABLE app.w (id INT)",
+        "CREATE TABLE app.g (id INT)",
+        "CREATE TABLE app.a (id INT)",
+        "GRANT INSERT ON app.w, app.g, app.a TO PUBLIC",
+        "CREATE TRIGGER w BEFORE INSERT ON app.w FOR EACH ROW WHEN (shared.next_id() > 0) \
+         EXECUTE FUNCTION app.note()",
+        "CREATE TRIGGER g BEFORE INSERT ON app.g FOR EACH ROW WHEN (shared.gate(new.id)) \
+         EXECUTE FUNCTION app.note()",
+        "CREATE TRIGGER a BEFORE INSERT ON app.a FOR EACH ROW EXECUTE FUNCTION app.setid()",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    for (n, conn) in [&mut db.owner, &mut db.alice, &mut db.root]
+        .into_iter()
+        .enumerate()
+    {
+        for table in ["w", "g", "a"] {
+            ok(conn, &format!("INSERT INTO app.{table} VALUES ({})", n + 1)).await;
+        }
+        let value: i64 = one(conn, "SELECT app.sn()").await.parse().unwrap();
+        assert!(value >= 100, "{value}");
+    }
+    assert_eq!(
+        one(
+            &mut db.root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "g:1,g:2,g:3,w:1,w:2,w:3"
+    );
+    // Each call took one value: three writes to each of three tables and three calls.
+    assert_eq!(one(&mut carol, "SELECT nextval('shared.ids')").await, "112");
+    // A sequence made later under the name the helper left unbound is not one its record keeps.
+    ok(&mut mallory, "CREATE SEQUENCE public.late START 9000").await;
+    ok(&mut mallory, "GRANT ALL ON SEQUENCE public.late TO PUBLIC").await;
+    for conn in [&mut db.owner, &mut db.alice] {
+        let message = refusal(conn, "SELECT app.sl()", "42501").await;
+        assert!(message.contains("public.late"), "{message}");
+    }
+    // A call by a literal name is still refused where it would run for each row.
+    ok(&mut db.alice, "CREATE TABLE app.r (v INT)").await;
+    ok(&mut db.alice, "INSERT INTO app.r VALUES (1), (2)").await;
+    refused(
+        &mut db.alice,
+        "SELECT shared.next_id() + v FROM app.r",
+        "0A000",
+    )
+    .await;
+}

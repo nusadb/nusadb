@@ -601,6 +601,7 @@ mod tests {
                     names: std::sync::Arc::default(),
                     label: "function f()".into(),
                     protected: false,
+                    sequence_once: None,
                 }),
             },
             ty: ColumnType::BigInt,
