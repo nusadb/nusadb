@@ -1065,6 +1065,11 @@ pub(super) fn run_rename_role(
     refuse_recorded_under(engine, txn, old, new)?;
     rbac::rename_role(engine, txn, old, new)?;
     super::rename_role_in_policies(engine, txn, old, new)?;
+    // The routines and triggers that noted the role as the owner of a schema they read still read
+    // it while the role owns it, under its new name.
+    super::function::rename_owner_in_records(engine, txn, old, new)?;
+    super::procedure::rename_owner_in_records(engine, txn, old, new)?;
+    super::trigger::rename_owner_in_records(engine, txn, old, new)?;
     crate::notice::notice(format!(
         "a session that logs in as \"{old}\" no longer acts as this role, and a server that \
          authenticates its users lets \"{new}\" log in only once it is given credentials for \

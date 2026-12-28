@@ -1841,3 +1841,100 @@ async fn an_inlined_function_answers_for_its_sequences_where_it_is_reached() {
     )
     .await;
 }
+
+/// The engine over `path`, opened as the server opens it.
+fn reopened(path: &Path) -> Arc<dyn StorageEngine> {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(path).expect("open"));
+    open_as_the_server_does(&*engine);
+    engine
+}
+
+/// Wait for the sessions over `engine` to let go of it, so that it can be opened again.
+async fn let_go(engine: Arc<dyn StorageEngine>) {
+    for _ in 0..500 {
+        if Arc::strong_count(&engine) == 1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("a session did not end");
+}
+
+/// A routine or trigger that noted a role as the owner of a schema it reads still reads it once the
+/// role is renamed, also after a restart: the record notes the role under its new name. A new role
+/// given the old name is another role, so a schema given to it is read no more.
+#[tokio::test]
+async fn a_renamed_owner_is_still_the_owner_a_record_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let engine = reopened(&path);
+    let mut root = open(&engine, wire_session::ROOT).await;
+    for sql in [
+        "CREATE ROLE alice LOGIN",
+        "CREATE ROLE bob LOGIN",
+        "CREATE ROLE carol LOGIN",
+        "CREATE SCHEMA shared",
+        "ALTER SCHEMA shared OWNER TO carol",
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO alice",
+    ] {
+        ok(&mut root, sql).await;
+    }
+    let mut carol = open(&engine, "carol").await;
+    for sql in [
+        "GRANT USAGE ON SCHEMA shared TO PUBLIC",
+        "CREATE SEQUENCE shared.ids",
+        "GRANT ALL ON SEQUENCE shared.ids TO PUBLIC",
+        "CREATE FUNCTION shared.okf(x INT) RETURNS BOOLEAN AS $$ SELECT x > 0 $$",
+        "GRANT EXECUTE ON FUNCTION shared.okf(INT) TO PUBLIC",
+    ] {
+        ok(&mut carol, sql).await;
+    }
+    let mut alice = open(&engine, "alice").await;
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE TABLE app.log (m TEXT)",
+        "GRANT INSERT ON app.log TO PUBLIC",
+        "CREATE FUNCTION app.note() RETURNS trigger LANGUAGE nusascript AS \
+         $$ BEGIN INSERT INTO app.log VALUES (TG_NAME); RETURN NEW; END $$",
+        "CREATE FUNCTION app.r() RETURNS BOOLEAN LANGUAGE nusascript AS \
+         $$ BEGIN RETURN shared.okf(1) AND nextval('shared.ids') > 0; END $$",
+        "GRANT EXECUTE ON FUNCTION app.r() TO PUBLIC",
+        "CREATE TABLE app.t (id INT)",
+        "GRANT INSERT ON app.t TO PUBLIC",
+        "CREATE TRIGGER wf BEFORE INSERT ON app.t FOR EACH ROW WHEN (shared.okf(new.id)) \
+         EXECUTE FUNCTION app.note()",
+        "CREATE TRIGGER ws BEFORE INSERT ON app.t FOR EACH ROW WHEN (nextval('shared.ids') > 0) \
+         EXECUTE FUNCTION app.note()",
+    ] {
+        ok(&mut alice, sql).await;
+    }
+    let mut bob = open(&engine, "bob").await;
+    ok(&mut bob, "INSERT INTO app.t VALUES (1)").await;
+    ok(&mut root, "ALTER ROLE carol RENAME TO carol2").await;
+    for conn in [&mut bob, &mut alice, &mut root] {
+        assert_eq!(one(conn, "SELECT app.r()").await, "true");
+        ok(conn, "INSERT INTO app.t VALUES (2)").await;
+    }
+    // A new role of the old name is not the one the records noted.
+    ok(&mut root, "CREATE ROLE carol LOGIN").await;
+    ok(&mut root, "ALTER SCHEMA shared OWNER TO carol").await;
+    refused(&mut bob, "SELECT app.r()", "42883").await;
+    refused(&mut bob, "INSERT INTO app.t VALUES (3)", "42883").await;
+    ok(&mut root, "ALTER SCHEMA shared OWNER TO carol2").await;
+    drop((root, carol, alice, bob));
+    let_go(engine).await;
+    let engine = reopened(&path);
+    let mut bob = open(&engine, "bob").await;
+    assert_eq!(one(&mut bob, "SELECT app.r()").await, "true");
+    ok(&mut bob, "INSERT INTO app.t VALUES (4)").await;
+    let mut root = open(&engine, wire_session::ROOT).await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(m, ',' ORDER BY m) FROM app.log"
+        )
+        .await,
+        "wf,wf,wf,wf,wf,ws,ws,ws,ws,ws"
+    );
+}

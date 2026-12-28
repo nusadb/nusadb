@@ -434,6 +434,25 @@ fn routine_rows(
     Ok(rows)
 }
 
+/// The record `text` with the role `old` it noted as the owner of a schema noted as owned by `new`
+/// instead, as `ALTER ROLE ... RENAME TO` leaves the role; `None` when it notes no such owner, and
+/// for a record not yet of the complete form, which the upgrade completes from the catalog as it
+/// is then.
+#[must_use]
+pub(super) fn renamed_owner_record(text: &str, old: &str, new: &str) -> Option<String> {
+    let (Some(mut names), true) = crate::analyzer::RoutineNames::decode_kept(text) else {
+        return None;
+    };
+    let mut renamed = false;
+    for (_, owner) in &mut names.owners {
+        if owner == old {
+            new.clone_into(owner);
+            renamed = true;
+        }
+    }
+    renamed.then(|| names.encode())
+}
+
 /// Replace the catalog row at `tid` of `table` with `values`, which carry its new record, in the
 /// shape `encode` writes.
 ///

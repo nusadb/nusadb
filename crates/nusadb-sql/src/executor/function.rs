@@ -1321,6 +1321,41 @@ pub(super) fn record_legacy_functions(
     Ok(frozen)
 }
 
+/// Note `new` instead of `old` as the owner of each schema the record of a function noted `old`
+/// for, as `ALTER ROLE old RENAME TO new` leaves the role owning what it owned.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rename_owner_in_records(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
+        return Ok(());
+    };
+    let mut renamed = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let Ok(row) = row::decode(&bytes, &FUNCTION_CATALOG_SCHEMA)
+            && let Some(ast::Value::Text(record)) = row.get(FUNCTION_CATALOG_SCHEMA_V9.len())
+            && let Some(record) = super::legacy_records::renamed_owner_record(record, old, new)
+        {
+            renamed.push((tid, row, record));
+        }
+    }
+    drop(scan);
+    for (tid, mut values, record) in renamed {
+        values.truncate(FUNCTION_CATALOG_SCHEMA_V9.len());
+        values.push(ast::Value::Text(record));
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+            row::encode(v, &FUNCTION_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(())
+}
+
 /// The nine declared columns of the catalog row `bytes`, of whatever shape it was written in: a
 /// record it holds is left off, and a column an older row lacks is filled with what reads back as
 /// that row read (the empty text, which decodes as the column's default, and `public` for the

@@ -3096,9 +3096,11 @@ name bound to it is not found there, and a qualified name of it finds nothing, s
 reads or writes what that role put there. A call that needs it fails with `42P01`, naming the
 schema. `CREATE OR REPLACE`, or `ALTER FUNCTION ... OWNER TO` / `ALTER PROCEDURE ... OWNER TO`,
 notes the owners as they are then, which is the way to keep a routine working after a schema it
-reads changes hands. A schema that did not exist when the routine or trigger was made counts only
-while its owner (the table's owner, for a trigger) or a superuser owns it, so one another role
-makes later under the name is passed over.
+reads changes hands. Renaming the role that owns the schema (`ALTER ROLE ... RENAME TO`) changes
+no hands: the routines and triggers that noted it note its new name, and keep reading the schema,
+while a new role given the old name is another role. A schema that did not exist when the routine
+or trigger was made counts only while its owner (the table's owner, for a trigger) or a superuser
+owns it, so one another role makes later under the name is passed over.
 
 #### Routines and triggers an earlier release made
 

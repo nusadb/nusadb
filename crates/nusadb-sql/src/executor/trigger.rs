@@ -520,6 +520,47 @@ fn record_legacy_conditions(
     Ok(lines)
 }
 
+/// Note `new` instead of `old` as the owner of each schema the action record or the `WHEN` record of
+/// a trigger noted `old` for (see [`super::function::rename_owner_in_records`]).
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rename_owner_in_records(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
+        return Ok(());
+    };
+    let mut renamed = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        let mut row = decode_catalog_row(&bytes)?;
+        let mut changed = false;
+        for at in [9, 10] {
+            if let Some(slot) = row.get_mut(at)
+                && let ast::Value::Text(record) = slot
+                && let Some(record) = super::legacy_records::renamed_owner_record(record, old, new)
+            {
+                *slot = ast::Value::Text(record);
+                changed = true;
+            }
+        }
+        if changed {
+            renamed.push((tid, row));
+        }
+    }
+    drop(scan);
+    for (tid, row) in renamed {
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &row, |v| {
+            row::encode(v, &TRIGGER_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(())
+}
+
 /// What the action statement of a trigger on `on` that keeps no record resolves its names through
 /// (an earlier release made it, or one wrote its row back): the default path, `"$user", public`,
 /// with the owner of the table as `$user`.

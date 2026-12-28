@@ -982,6 +982,41 @@ pub(super) fn record_legacy_procedures(
     Ok(frozen)
 }
 
+/// Note `new` instead of `old` as the owner of each schema the record of a procedure noted `old`
+/// for (see [`super::function::rename_owner_in_records`]).
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn rename_owner_in_records(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    old: &str,
+    new: &str,
+) -> Result<(), Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
+        return Ok(());
+    };
+    let mut renamed = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let Ok(row) = row::decode(&bytes, &PROCEDURE_CATALOG_SCHEMA)
+            && let Some(ast::Value::Text(record)) = row.get(PROCEDURE_CATALOG_SCHEMA_V7.len())
+            && let Some(record) = super::legacy_records::renamed_owner_record(record, old, new)
+        {
+            renamed.push((tid, row, record));
+        }
+    }
+    drop(scan);
+    for (tid, mut values, record) in renamed {
+        values.truncate(PROCEDURE_CATALOG_SCHEMA_V7.len());
+        values.push(ast::Value::Text(record));
+        super::legacy_records::rewrite_row(engine, txn, cat.id, tid, &values, |v| {
+            row::encode(v, &PROCEDURE_CATALOG_SCHEMA)
+        })?;
+    }
+    Ok(())
+}
+
 /// Remove the procedure `name` of `schema`, returning whether one was deleted.
 pub(super) fn delete_procedure_row(
     engine: &dyn StorageEngine,
