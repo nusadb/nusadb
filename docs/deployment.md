@@ -1938,20 +1938,21 @@ nothing an earlier release would misread, and the next open raises it. Nothing i
 values written before the upgrade keep reading back as they did.
 
 **Dropping what policies, triggers and routines read.** Earlier releases let a table, view,
-sequence, type, function or schema be dropped while a row-level security policy of another table,
-a trigger or a routine still read it by name, and an object made later under that name, by any role
+sequence, type, function or schema be dropped while a row-level security policy of another table, a
+trigger or a routine still read it by name, and an object made later under that name, by any role
 allowed to make it, was then what the definition read. This release refuses such a drop (`2BP01`)
 or, for policies and triggers under `CASCADE`, drops them with it (see [Policies, triggers and
-routines that read what is dropped](sql-reference.md#policies-triggers-and-routines-that-read-what-is-dropped)).
-A routine is never dropped by `CASCADE`, so a migration script that drops and re-creates a table a
-function reads now fails at the drop: drop the function first and create it again after the table,
-or use `CREATE OR REPLACE FUNCTION` with a body that no longer reads the table. A script that
-creates objects in the order they depend on each other (tables first, then the routines, views and
-policies over them) and drops them in the reverse order is not affected. The refusal names what
-holds up a drop. To look ahead, run as a superuser (the columns are `NULL` for an object another
-role owns) and search `routine_definition` of `information_schema.routines`, `action_statement` and
-`action_condition` of `information_schema.triggers`, and the expressions of
-`information_schema.nusadb_policies` for the name.
+routines that read what is
+dropped](sql-reference.md#policies-triggers-and-routines-that-read-what-is-dropped)). A routine is
+never dropped by `CASCADE`, so a migration script that drops and re-creates a table a function reads
+now fails at the drop: drop the function first and create it again after the table, or use `CREATE
+OR REPLACE FUNCTION` with a body that no longer reads the table. A script that creates objects in
+the order they depend on each other (tables first, then the routines, views and policies over them)
+and drops them in the reverse order is not affected. The refusal names what holds up a drop. To look
+ahead, run as a superuser (the columns are `NULL` for an object another role owns) and search
+`routine_definition` of `information_schema.routines`, `action_statement` and `action_condition` of
+`information_schema.triggers`, and the expressions of `information_schema.nusadb_policies` for the
+name.
 
 A function that a row-level security policy, a view or a trigger calls no longer reads the
 temporary tables of the session it runs for, unless that session runs as the function's owner or as
@@ -1973,15 +1974,16 @@ made](sql-reference.md#routines-and-triggers-an-earlier-release-made)). What the
 is bound and kept, whoever owns it. A name that finds nothing then, such as one of a table dropped
 before the upgrade, is looked up at each call, which reads an object the routine's owner or a
 superuser owns, whoever owns its schema; a call that finds any other object fails with `42501`,
-until that object is dropped or the routine is replaced once the object it should read exists. One whose text cannot be read is left frozen: it is
-named in the log at `WARN`, listed in `information_schema.nusadb_frozen_routines`, and its calls
-fail with `42601` until it is replaced with `CREATE OR REPLACE`. Routines and triggers whose
-unqualified names find objects of other roles at that moment keep reading them; the log counts
-them in one `WARN` line and `information_schema.nusadb_routine_foreign_reads` lists them. An object
-another role made under such a name before the upgrade is read too, so review that list after the
-upgrade. Upgrading leaves this exposure in place for routines made before it; a routine made or
-replaced after it is never bound to another role's object that way. The records are kept in the
-column the release before this one does not read, so the data format does not change.
+until that object is dropped or the routine is replaced once the object it should read exists. One
+whose text cannot be read is left frozen: it is named in the log at `WARN`, listed in
+`information_schema.nusadb_frozen_routines`, and its calls fail with `42601` until it is replaced
+with `CREATE OR REPLACE`. Routines and triggers whose unqualified names find objects of other roles
+at that moment keep reading them; the log counts them in one `WARN` line and
+`information_schema.nusadb_routine_foreign_reads` lists them. An object another role made under such
+a name before the upgrade is read too, so review that list after the upgrade. Upgrading leaves this
+exposure in place for routines made before it; a routine made or replaced after it is never bound to
+another role's object that way. The records are kept in the column the release before this one does
+not read, so the data format does not change.
 
 A policy an earlier release left reading a table or schema that no longer exists is found at the
 same open, named in the log at `WARN`, and from then on grants no row and lets no row through. That
@@ -1993,13 +1995,13 @@ If the routines cannot be recorded or the policies searched as the database open
 not opened, the error is logged, and the next open tries again. To get at the data of a database
 that keeps failing so, start the server with `--skip-upgrade-checks`: both steps are skipped for
 that run, every routine and trigger an earlier release made then fails with `55000` when called or
-fired, and a policy over a dropped object is not frozen, so it reads whatever has been made under the
-name since. While the flag is set only superusers may connect: any other role is refused with
-`57P03`, so no one else makes an object under a name an unchecked routine reads, which the next
-open without the flag would then record as trusted. Use it only to dump the data or to drop or
-replace what fails, then start the server without it. A standby does neither step itself: it takes the primary's records through the log, so
-upgrade the primary first; until then its routines and triggers made by an earlier release fail with
-`55000`.
+fired, and a policy over a dropped object is not frozen, so it reads whatever has been made under
+the name since. While the flag is set only superusers may connect: any other role is refused with
+`57P03`, so no one else makes an object under a name an unchecked routine reads, which the next open
+without the flag would then record as trusted. Use it only to dump the data or to drop or replace
+what fails, then start the server without it. A standby does neither step itself: it takes the
+primary's records through the log, so upgrade the primary first; until then its routines and
+triggers made by an earlier release fail with `55000`.
 
 A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` now holds the schemas,
 tables and views it reads until its transaction ends, so it fails with `40001` while another
@@ -2013,14 +2015,18 @@ statement is refused. An object an earlier release let have such a name can stil
 written, copied, renamed and dropped by that name; a definition that names it (a view over it, say)
 is refused until it is renamed.
 
-**Going back to the release before this one.** That release ignores the records this one keeps,
-so on it every routine and trigger resolves its names through the caller's path again, frozen ones
-included, and the bindings calls recorded here are not used, and a table dropped and made again under the name there is read by them once this
-release opens the directory again, since their records only name the schema. Before going back,
-replace or drop the routines and triggers listed in `information_schema.nusadb_frozen_routines`,
-and while on that release do not drop a table, view or schema a routine or trigger reads; if one
-was dropped and made again there, replace the routines and triggers that read it after coming back
-to this release.
+**Going back to the release before this one.** That release ignores the records this one keeps, so
+on it every routine and trigger resolves its names through the caller's path again, frozen ones
+included, and the bindings calls recorded here are not used, and a table dropped and made again
+under the name there is read by them once this release opens the directory again, since their
+records only name the schema. Before going back, replace or drop the routines and triggers listed in
+`information_schema.nusadb_frozen_routines`, and while on that release do not drop a table, view or
+schema a routine or trigger reads; if one was dropped and made again there, replace the routines and
+triggers that read it after coming back to this release. A role renamed there is not renamed in
+those records, which note the owner of each schema a routine or trigger reads by the role's name:
+once back on this release, the routines and triggers that read a schema the renamed role owns fail
+as if the schema had been given to another role (`42P01`, or `42883` for a function of it), until
+each is replaced with `CREATE OR REPLACE` or the role is renamed back.
 
 **Types, domains and materialized views outside `public`.** A type, a domain or a materialized view
 can be created in any schema, and an unqualified `CREATE TYPE`, `CREATE DOMAIN` or

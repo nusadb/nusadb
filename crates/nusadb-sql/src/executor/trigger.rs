@@ -1144,7 +1144,7 @@ pub(super) fn rename_triggers_for_table(
             *table = ast::Value::Text(new.to_owned());
         }
         // `decode_catalog_row` pads a legacy row to the current width, so every row re-encodes at
-        // the ten-column shape, its record kept.
+        // the eleven-column shape, its records kept.
         let bytes = row::encode(&row, &TRIGGER_CATALOG_SCHEMA)?;
         engine.insert(txn, cat.id, &bytes)?;
     }

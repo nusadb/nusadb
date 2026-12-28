@@ -1939,14 +1939,15 @@ whose object is gone:
   its relations, and refuses while a routine outside the schema reads one of its objects. A routine
   inside the schema goes with it, so it holds nothing up.
 
-A definition reads a name when it was bound to that schema when it was made, or when its text
-spells the name qualified (`app.flags`); a policy, view or materialized view is also read the way a
-query reads it. The text is read as SQL tokens, so a name that only appears in a string literal or a
+A definition reads a name when it was bound to that schema when it was made, or when its text spells
+the name qualified (`app.flags`); a policy, view or materialized view is also read the way a query
+reads it. The text is read as SQL tokens, so a name that only appears in a string literal or a
 comment holds nothing up, apart from a sequence, which a `nextval('app.ids')` literal names: only a
 literal that is the whole name a `nextval`, `currval` or `setval` call is given counts, so a
 condition such as `WHEN (NEW.s = 'ids')` holds no sequence up. A sequence name a body computes
-(`nextval('app' || '.ids')`) is looked up when the call runs, so it holds nothing up. A routine or trigger an earlier release made is given a record of its bindings
-the first time this release opens the database (see [Routines and triggers an earlier release
+(`nextval('app' || '.ids')`) is looked up when the call runs, so it holds nothing up. A routine or
+trigger an earlier release made is given a record of its bindings the first time this release opens
+the database (see [Routines and triggers an earlier release
 made](#routines-and-triggers-an-earlier-release-made)). One that still has none, on a standby or
 under `--skip-upgrade-checks`, counts as reading every relation whose name appears in its text
 outside literals and comments, in any schema.
@@ -1955,8 +1956,8 @@ outside literals and comments, in any schema.
 the record kept with it shows so, or its text names the relation with its schema right after `FROM`,
 `JOIN`, `INTO`, `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`. One found only by its text (a
 qualified name elsewhere in it, or any name in a trigger that has no record) refuses the drop with
-`2BP01` under `CASCADE` too, and the message names it; replace it or drop it first. Objects of a session's temporary schema are left out:
-they go with the session.
+`2BP01` under `CASCADE` too, and the message names it; replace it or drop it first. Objects of a
+session's temporary schema are left out: they go with the session.
 
 A `CREATE POLICY`, `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE TRIGGER` holds the schemas,
 tables and views it reads until its transaction ends, the way a view being created holds what its
@@ -2964,96 +2965,93 @@ the schemas of the `search_path` in force, with `"$user"` read for the role maki
 temporary schema and any schema that does not exist then. `"$user"` names the schema called after
 that role only when the role, or a superuser, owns it: a role with `CREATEDB` may make a schema of
 any free name, so one called after another role is left out of the record. The body is also analyzed
-then, every clause of a SQL function's body, each statement of a NusaScript body or of a procedure, and each
-expression a NusaScript body evaluates, and each unqualified table, view, sequence (the name a
-`nextval`, `currval` or `setval` literal gives), function and type it resolves is bound to the
-schema it was found in, `public` included. A parameter, a variable a body declares, a loop
+then, every clause of a SQL function's body, each statement of a NusaScript body or of a procedure,
+and each expression a NusaScript body evaluates, and each unqualified table, view, sequence (the
+name a `nextval`, `currval` or `setval` literal gives), function and type it resolves is bound to
+the schema it was found in, `public` included. A parameter, a variable a body declares, a loop
 variable, a `SELECT ... INTO` target, a field of `NEW`, `OLD` or of a record variable, and the
 variables of a trigger function (`TG_OP` and the rest) are read as values there, as they are when
 the routine runs, and every table and view a statement names is looked up, in each subquery and
 after a name the analysis could not resolve as well, so no table name of the body is left unbound
-because something before it was not understood. A table the body finds in the session's temporary schema
-is not bound: that schema's name is another session's once this one ends. When the routine runs, a
-bound name means that schema's object and nothing else: if the object has been dropped since, the
-call fails, naming the routine (`table app.gate bound by function allowed() when it was created no
-longer exists`, `42P01` for a table or view, `42883` for a function, `42704` for a type), and
-another schema's object of the name never stands in for it. A name that named nothing when the
+because something before it was not understood. A table the body finds in the session's temporary
+schema is not bound: that schema's name is another session's once this one ends. When the routine
+runs, a bound name means that schema's object and nothing else: if the object has been dropped
+since, the call fails, naming the routine (`table app.gate bound by function allowed() when it was
+created no longer exists`, `42P01` for a table or view, `42883` for a function, `42704` for a type),
+and another schema's object of the name never stands in for it. A name that named nothing when the
 routine was made is looked up in the kept schemas, in order, at each call, and read as described
 below. The `search_path` of the calling session plays no part. Its temporary tables and sequences
-are looked in after the kept schemas when the session calls the routine itself: a procedure a
-`CALL` runs, a function a statement of the session calls directly, and a routine such a body calls
-in turn. Such a body works with a scratch table as the session would, whether it drops and makes
-it on each call, makes it with `CREATE TEMP TABLE IF NOT EXISTS` and empties it, shares its name
-with another function, or reads one the function that called it made. A function that runs for
-another role is protected instead: one a row-level security policy calls, one a view calls (a
-materialized view as it is refreshed included, and the filter and `WITH CHECK OPTION` of a view a
-statement inserts, updates or deletes through), a trigger's action or `WHEN` and anything a
-function called there calls in turn, also when the statement that reaches the policy or the view
-is itself inside a body the session called directly. Such a body reads only a temporary table the
-same call made with `CREATE TEMP TABLE`, and a temporary table of a caller that runs as the
-function's owner or as a superuser: a `CREATE TEMP TABLE IF NOT EXISTS` that finds the table
-already there makes nothing, so the call does not read it (`42P01`), and a `DROP TABLE` of a bare
-name drops only a table the call made, never the caller's. The statement `CREATE TRIGGER` keeps as
-a trigger's action reads no temporary table at all. Without this, a caller's temporary table could decide what a policy or a view
-returns to that caller. A temporary table never hides an object the kept schemas hold. A routine
-is never looked up in a temporary schema, and neither is a type, which no temporary schema holds.
+are looked in after the kept schemas when the session calls the routine itself: a procedure a `CALL`
+runs, a function a statement of the session calls directly, and a routine such a body calls in turn.
+Such a body works with a scratch table as the session would, whether it drops and makes it on each
+call, makes it with `CREATE TEMP TABLE IF NOT EXISTS` and empties it, shares its name with another
+function, or reads one the function that called it made. A function that runs for another role is
+protected instead: one a row-level security policy calls, one a view calls (a materialized view as
+it is refreshed included, and the filter and `WITH CHECK OPTION` of a view a statement inserts,
+updates or deletes through), a trigger's action or `WHEN` and anything a function called there calls
+in turn, also when the statement that reaches the policy or the view is itself inside a body the
+session called directly. Such a body reads only a temporary table the same call made with `CREATE
+TEMP TABLE`, and a temporary table of a caller that runs as the function's owner or as a superuser:
+a `CREATE TEMP TABLE IF NOT EXISTS` that finds the table already there makes nothing, so the call
+does not read it (`42P01`), and a `DROP TABLE` of a bare name drops only a table the call made,
+never the caller's. The statement `CREATE TRIGGER` keeps as a trigger's action reads no temporary
+table at all. Without this, a caller's temporary table could decide what a policy or a view returns
+to that caller. A temporary table never hides an object the kept schemas hold. A routine is never
+looked up in a temporary schema, and neither is a type, which no temporary schema holds.
 
-A routine may be made before the objects its body reads, as a dump that writes
-functions before tables. `CREATE` then raises a `NOTICE` naming each table, view, sequence, function
-or type the body reads that does not exist yet (`function report() reads table totals, not found
-yet: ...`). Such a name, unqualified or written with its schema, is looked up at each call, and the
-object found is read only when it is one the routine's owner can vouch for: one its owner (the
-owner of the trigger's table, for a trigger action) or a superuser owns. Who owns the schema it is
-in does not count, since a schema's owner may have let other roles create there or been given a
-schema holding their objects. A name in a schema another role
-made or was given since the routine was made is refused first, with `42P01`, as described below.
-Any other object is refused: the call fails with `42501`, naming the routine and the object
-(`function report() reads table public.totals, which mallory owns; ...`), since whoever makes an
-object of that name, in `public` say, where every role may create by default, would otherwise
-decide what the body reads for every caller. The same holds when such a role makes its object
-first: the routine's owner can no longer make one of the name there, and every call is refused
-until that object is dropped, or the routine is replaced once the object it should read exists.
-This covers a sequence named in the text of a `nextval`, `currval` or `setval` call, with its
-schema (`'app.ids'`, `'"app"."ids"'`) or without, as it does a table: one found when the routine
-is made is recorded and holds up its `DROP`, and one found only by a call is read only when the
-routine's owner, a superuser or the role calling the routine owns it. A name the body builds from
-its own literals (`'app.' || 'ids'`, `lower('APP.IDS')`, `('app.' || 'ids')::regclass`) is bound
-and recorded as a literal would be, in a SQL function as in a NusaScript body. Any other name a
-`nextval`, `currval` or `setval` call is given while a routine body runs, however it was produced
-(a parameter, a variable, a value read from a table, `concat()` or `format()`), is the routine's to
-resolve too: one without a schema is looked up in the routine's path, never the caller's
-`search_path`, and the sequence found is read only when the routine's owner (the owner of the
-table, for a trigger action), a superuser or the role calling the routine owns it, else the call
-fails with `42501`. A caller that hands a routine the name of its own sequence gets nothing it
-could not get by calling `nextval` itself, while a third role's sequence is refused. This holds for
-a SQL function whose body is inlined into the calling statement, wherever the call is reached from
-(a statement, a trigger's `WHEN`, a NusaScript function or a trigger function): every sequence call
-of the body is judged by the function's own record, never by the routine or trigger it was reached
-from, so a helper of another role reading the sequence of its own schema works for every caller,
-as it does when it is not inlined. It holds too for a sequence name a view or a row-level security
-policy computes, or names as a literal without a schema that no sequence had when the view or
-policy was made, which is held to the owner of the view or of the policy's table; a view or a
+A routine may be made before the objects its body reads, as a dump that writes functions before
+tables. `CREATE` then raises a `NOTICE` naming each table, view, sequence, function or type the body
+reads that does not exist yet (`function report() reads table totals, not found yet: ...`). Such a
+name, unqualified or written with its schema, is looked up at each call, and the object found is
+read only when it is one the routine's owner can vouch for: one its owner (the owner of the
+trigger's table, for a trigger action) or a superuser owns. Who owns the schema it is in does not
+count, since a schema's owner may have let other roles create there or been given a schema holding
+their objects. A name in a schema another role made or was given since the routine was made is
+refused first, with `42P01`, as described below. Any other object is refused: the call fails with
+`42501`, naming the routine and the object (`function report() reads table public.totals, which
+mallory owns; ...`), since whoever makes an object of that name, in `public` say, where every role
+may create by default, would otherwise decide what the body reads for every caller. The same holds
+when such a role makes its object first: the routine's owner can no longer make one of the name
+there, and every call is refused until that object is dropped, or the routine is replaced once the
+object it should read exists. This covers a sequence named in the text of a `nextval`, `currval` or
+`setval` call, with its schema (`'app.ids'`, `'"app"."ids"'`) or without, as it does a table: one
+found when the routine is made is recorded and holds up its `DROP`, and one found only by a call is
+read only when the routine's owner, a superuser or the role calling the routine owns it. A name the
+body builds from its own literals (`'app.' || 'ids'`, `lower('APP.IDS')`, `('app.' ||
+'ids')::regclass`) is bound and recorded as a literal would be, in a SQL function as in a NusaScript
+body. Any other name a `nextval`, `currval` or `setval` call is given while a routine body runs,
+however it was produced (a parameter, a variable, a value read from a table, `concat()` or
+`format()`), is the routine's to resolve too: one without a schema is looked up in the routine's
+path, never the caller's `search_path`, and the sequence found is read only when the routine's owner
+(the owner of the table, for a trigger action), a superuser or the role calling the routine owns it,
+else the call fails with `42501`. A caller that hands a routine the name of its own sequence gets
+nothing it could not get by calling `nextval` itself, while a third role's sequence is refused. This
+holds for a SQL function whose body is inlined into the calling statement, wherever the call is
+reached from (a statement, a trigger's `WHEN`, a NusaScript function or a trigger function): every
+sequence call of the body is judged by the function's own record, never by the routine or trigger it
+was reached from, so a helper of another role reading the sequence of its own schema works for every
+caller, as it does when it is not inlined. It holds too for a sequence name a view or a row-level
+security policy computes, or names as a literal without a schema that no sequence had when the view
+or policy was made, which is held to the owner of the view or of the policy's table; a view or a
 policy keeps no path, so such a name means the default schema's sequence. The condition of a
-trigger's `WHEN` is held the same way, to the owner of the trigger's table (see Triggers). A call
-in an inlined body that names its sequence by a literal runs where the same call written in the
+trigger's `WHEN` is held the same way, to the owner of the trigger's table (see Triggers). A call in
+an inlined body that names its sequence by a literal runs where the same call written in the
 statement would, once, before the rows are read, and is refused where that call is (`0A000`, in a
 query over a table, say). Any other such call in an inlined body, a view or a policy runs once for
-each row that reaches it, as a call of a NusaScript function does, also in a query over a table.
-The default of a column the
-body writes, a `SERIAL` or identity column's included, is the table's text, not the routine's: it
-resolves as the writer's own statement would, without these checks. A call writes nothing about
-what it found, so it adds nothing to its caller's
-transaction (a `SERIALIZABLE` one commits as if the routine had been made after the object), and
-nothing found by a call holds up a `DROP` or is read on trust later: once the object is dropped,
-the next call looks the name up again. A function that a row-level security
-policy, or a view running with its owner's rights, calls should still qualify every name it reads
-(`app.gate`), and the role making it should leave out of the path in force any schema it does not
-trust others not to create in. A `DROP` refuses only for an object a routine's record binds or
-records as reached; a name the record binds to nothing leaves the drop free. A body cannot pick a
-schema at run time:
-there is no statement built from text in a body, so a routine meant to work on each tenant's schema
-is made once per schema, under that schema's path, or the work is done by a view per tenant, a
-plain statement or a `DO` block, which resolve through the session's path. Inside a body, `current_schema()` reports the first kept schema, where
+each row that reaches it, as a call of a NusaScript function does, also in a query over a table. The
+default of a column the body writes, a `SERIAL` or identity column's included, is the table's text,
+not the routine's: it resolves as the writer's own statement would, without these checks. A call
+writes nothing about what it found, so it adds nothing to its caller's transaction (a `SERIALIZABLE`
+one commits as if the routine had been made after the object), and nothing found by a call holds up
+a `DROP` or is read on trust later: once the object is dropped, the next call looks the name up
+again. A function that a row-level security policy, or a view running with its owner's rights, calls
+should still qualify every name it reads (`app.gate`), and the role making it should leave out of
+the path in force any schema it does not trust others not to create in. A `DROP` refuses only for an
+object a routine's record binds or records as reached; a name the record binds to nothing leaves the
+drop free. A body cannot pick a schema at run time: there is no statement built from text in a body,
+so a routine meant to work on each tenant's schema is made once per schema, under that schema's
+path, or the work is done by a view per tenant, a plain statement or a `DO` block, which resolve
+through the session's path. Inside a body, `current_schema()` reports the first kept schema, where
 an unqualified `CREATE` in the body creates, and `current_setting('search_path')` reports the kept
 schemas, not the caller's path.
 
@@ -3141,21 +3139,22 @@ then and lets it go.
 
 An unqualified name that resolves at the upgrade to an object that neither the routine's owner (the
 owner of the trigger's table, for a trigger) nor a superuser owns, in whatever schema, is bound all
-the same, since a routine reading another role's table by design is common. Such an object may also have been made under the name by another role before
-the upgrade, so that every caller reads it; that cannot be told apart from a table made for the
-routine, and it is not refused. These routines and triggers are listed for review in
-`information_schema.nusadb_routine_foreign_reads` (`routine_catalog`, `routine_schema`,
-`routine_name`, `routine_type`, `table_name` for a trigger, and `reads`, naming the objects, such as
-`table public.cfg`), visible as `nusadb_frozen_routines` is, and the open logs one `WARN` line
-counting them. The sequence a routine body is bound to in the routine's own schema, and the one a
-trigger's `WHEN` is bound to in the table's schema or the default schema, are listed the same way
-when another role made it (a `TRIGGER` row of a condition names `sequence app.ids`), and the `WARN`
-line logged for that binding names the role that owns the sequence. Review each one: if it should read another object, replace it under the path it is
-meant to use, which records it again and takes it off the list. A name the body writes with its
-schema (`app2.items`) is not listed: as for a routine made now, the object it finds when the
-record is made is recorded and read as it is, whoever owns it. The
-record is kept in a column the release before this one does not read, so the data format does not
-change, and a second open finds nothing more to do.
+the same, since a routine reading another role's table by design is common. Such an object may also
+have been made under the name by another role before the upgrade, so that every caller reads it;
+that cannot be told apart from a table made for the routine, and it is not refused. These routines
+and triggers are listed for review in `information_schema.nusadb_routine_foreign_reads`
+(`routine_catalog`, `routine_schema`, `routine_name`, `routine_type`, `table_name` for a trigger,
+and `reads`, naming the objects, such as `table public.cfg`), visible as `nusadb_frozen_routines`
+is, and the open logs one `WARN` line counting them. The sequence a routine body is bound to in the
+routine's own schema, and the one a trigger's `WHEN` is bound to in the table's schema or the
+default schema, are listed the same way when another role made it (a `TRIGGER` row of a condition
+names `sequence app.ids`), and the `WARN` line logged for that binding names the role that owns the
+sequence. Review each one: if it should read another object, replace it under the path it is meant
+to use, which records it again and takes it off the list. A name the body writes with its schema
+(`app2.items`) is not listed: as for a routine made now, the object it finds when the record is made
+is recorded and read as it is, whoever owns it. The record is kept in a column the release before
+this one does not read, so the data format does not change, and a second open finds nothing more to
+do.
 
 A standby does not do this itself: it takes the records from the primary through the log, so upgrade
 the primary first. Until a routine or trigger an earlier release made has its record, on a standby
