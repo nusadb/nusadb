@@ -2743,12 +2743,36 @@ For hybrid search over a vector index and a text match, `rrf_score(rank [, k])` 
 ### Functions
 
 A function is `LANGUAGE SQL` (the default) or NusaScript (`LANGUAGE nusascript`; `plpgsql` is
-accepted as an alias). A SQL body is a single `SELECT <expression>` without `FROM`, inlined at
-each call site (a `STRICT` function's call may run per row instead, see below). A NusaScript body
+accepted as an alias). A SQL body is a `SELECT` of a single expression without `FROM`. A body that
+is the expression alone, `SELECT <expression>`, is inlined at each call site (a `STRICT` function's
+call may run per row instead, see below). A body may also have `WHERE`, `GROUP BY`, `HAVING`,
+`ORDER BY`, `LIMIT`, `FETCH FIRST`, `OFFSET`, `DISTINCT` and a `WITH` clause, and its expression may
+aggregate, compute over a window or return a set; such a body is a query, and each call runs all
+of it (see [SQL function bodies that are queries](#sql-function-bodies-that-are-queries)). A
+NusaScript body
 is a `BEGIN ... END` block whose `RETURN <expr>` produces the value, coerced to the declared
 `RETURNS` type; it may run several statements, branch, loop, and
 recurse. In an expression the result behaves as a column of that type would: a `REAL` result
 meets an integer (`f() > 0`), a `CHAR(n)` result a text literal. Parameters are available by name and as `$1..$n`.
+
+In a SQL body a parameter is read wherever it is named, also inside the body's subqueries, common
+table expressions and derived tables, at any depth. Inside one of those, a column of a table the
+body reads wins over a parameter of the same name, as a sort, grouping or `DISTINCT ON` key and
+as an output name too. To read the parameter there, write it as `$n` or qualify it with the
+function's name (`granted.owner` in a function `granted(owner TEXT)`). A table or an alias with
+the function's name that is in scope there wins over the parameter, as a column does.
+`CREATE FUNCTION` raises a notice for each parameter a column takes the place of in this way.
+
+The body reads nothing else of where it is called. A name that is neither a parameter nor a
+column of a table the body names is refused with `42703` when the function is called, also when
+the query calling it has a column of that name, and a table the body names is the table of the
+database even when the query calling it has a common table expression of that name, recursive
+or not. An argument is read where the call is. When the body reads a parameter inside a subquery
+and its argument is more than a value read there (an aggregate such as `max(v)`, a window
+function, a subquery, a call of a volatile function such as `random()`, or of a user-defined
+function other than a SQL function inlined as such a value), the argument is computed once,
+where the call is, and the body runs over its value: `f(count(*))` counts the caller's rows, and
+`f(random())` is one value for the whole call.
 
 After `RETURNS`, in any order with `LANGUAGE` and `AS`, a function may declare:
 
@@ -2959,6 +2983,68 @@ describe step of the extended protocol, which drivers send before running a stat
 parameters, is stopped by neither, nor by closing the connection: the expansion keeps one server
 thread busy until it ends, without slowing other sessions. An earlier release stopped the expansion
 in neither protocol.
+
+#### SQL function bodies that are queries
+
+A SQL function whose body is more than `SELECT <expression>` is never inlined. Each call evaluates
+its arguments once, then runs the whole body with their values in place of the parameters, as a
+scalar subquery: no row gives `NULL`, one row gives its value converted to the declared `RETURNS`
+type, and more than one row is `21000`. A call runs once for each row it is called for, wherever it
+is: the select list, `WHERE`, `GROUP BY`, `RETURNING`, a view, a policy or an aggregate's argument.
+
+```sql
+CREATE FUNCTION may_read() RETURNS BOOLEAN AS $$
+  SELECT true WHERE EXISTS (SELECT 1 FROM grants WHERE who = current_user)
+$$;
+SELECT may_read();     -- NULL while grants holds no row for the caller
+
+CREATE FUNCTION positive(x INT) RETURNS INT AS $$ SELECT x WHERE x > 0 $$;
+SELECT positive(5), positive(-5);   -- 5, NULL
+
+CREATE FUNCTION top_of(n INT) RETURNS INT AS $$
+  SELECT generate_series(1, n) ORDER BY 1 DESC LIMIT 1
+$$;
+SELECT top_of(4);      -- 4
+```
+
+`SELECT 1 LIMIT 0` and `SELECT 1 OFFSET 1` are `NULL`, `SELECT x GROUP BY x HAVING x > 1` is `NULL`
+for `x = 1`, and an aggregate computes over the call's one row: a body `SELECT sum(x)` returns `x`,
+and `SELECT count(*) WHERE false` returns `0`. A `STRICT` function still returns `NULL` for a `NULL`
+argument without running the body. The parameters are replaced in all of the body, by name and as
+`$1..$n`, as described for every SQL body above. A parameter that is a whole key of `ORDER BY`,
+`GROUP BY` or `DISTINCT ON` is its value, never the position of an output column. A body that
+calls a volatile function (`random()`, `nextval`, ...) runs on each call, and a statement that
+calls a function whose body is a query is treated as volatile itself.
+
+A body is refused with `0A000` when the function is made if it takes its own `LIMIT` or `OFFSET`
+from a parameter (`LIMIT $1`; a subquery of the body may), holds an `INSERT`, `UPDATE`, `DELETE` or `MERGE` in its `WITH` clause (a
+function call does not write; a procedure can), locks rows with `FOR UPDATE` or `FOR SHARE`, or
+uses `FETCH ... WITH TIES` without `ORDER BY`. A set operation (`UNION`, `INTERSECT`, `EXCEPT`) or
+`VALUES` is not accepted as the body either.
+
+Such a call costs about as much as running its query once for each row. When the expression alone
+can give the answer, write it so and the call is inlined: `SELECT EXISTS (SELECT 1 FROM grants
+WHERE who = current_user)` instead of `SELECT true WHERE EXISTS (...)`, and `SELECT CASE WHEN x > 0
+THEN x END` instead of `SELECT x WHERE x > 0`.
+
+An earlier release ran only the expression of such a body and left its other clauses out, so a
+policy calling `may_read()` above showed every row. A function it made runs its whole body under
+this release, with nothing to change, and a call may now return `NULL`, or fail with `21000`, where
+it returned the expression.
+
+The same release did not put a parameter in a subquery of the body: the name was read from a
+column of the query calling the function when it had one. A policy `USING (granted(current_user))`
+on a table with an `owner` column, over `granted(owner TEXT)` with the body `SELECT EXISTS (SELECT 1
+FROM grants WHERE who = owner)`, compared each row's own `owner` and so showed rows to everyone. The
+parameter is read now. A function it made whose body reads a name from the query that calls it,
+in a subquery or outside one, is refused with `42703` when it is called, rather than read the
+caller's column.
+
+A function it made that this release refuses when made fails with `0A000` when it is called: one
+with a `LIMIT` or `OFFSET` taken from a parameter, one whose `WITH` clause holds an `INSERT`,
+`UPDATE`, `DELETE` or `MERGE` (the earlier release never ran that statement, and this one does not
+start to), and one that locks rows or uses `WITH TIES` without `ORDER BY`. Replace such a function
+with `CREATE OR REPLACE FUNCTION`, or move the writes to a procedure.
 
 ### Procedures and `CALL`
 

@@ -2202,8 +2202,12 @@ const MAX_CACHE_ENTRIES: usize = 256;
 /// `ScalarUdf`, so a genuine volatile call is never missed; an incidental match (e.g. a quoted
 /// identifier) only skips caching, which is always safe. Keep in step with the analyzer's
 /// `is_volatile_scalar_func`.
-const VOLATILE_PLAN_MARKERS: [&str; 30] = [
+const VOLATILE_PLAN_MARKERS: [&str; 31] = [
     "ScalarUdf",
+    // A routine run on each call (a NusaScript function, or a SQL function whose body is a query)
+    // holds its body as source text, where the markers here cannot see a volatile call; the plan
+    // that calls one is treated as volatile itself.
+    "NusaCall",
     // Sequence built-ins advance / read engine + session state per call, so a memoized result would
     // hand out a stale (or duplicate) value — never cache a plan that mentions one.
     "SequenceNext",
@@ -2281,10 +2285,10 @@ pub(crate) fn rendered_plan_varies_per_call(rendered: &str) -> bool {
         .any(|marker| rendered.contains(marker))
 }
 
-/// Whether a plan's `Debug` rendering names any volatile scalar function: also what keeps a CTE
-/// written `AS NOT MATERIALIZED` computed once when its body is volatile. The rendering names every
-/// `ScalarFunc` the plan holds, so a false positive only computes a CTE once that could have been
-/// inlined (the same rows); there are no false negatives.
+/// Whether a plan's `Debug` rendering names any volatile scalar function, or a routine run on each
+/// call: also what keeps a CTE written `AS NOT MATERIALIZED` computed once when its body is
+/// volatile. The rendering names every `ScalarFunc` the plan holds, so a false positive only
+/// computes a CTE once that could have been inlined (the same rows); there are no false negatives.
 pub(crate) fn rendered_plan_is_volatile(rendered: &str) -> bool {
     plan_is_volatile(rendered)
 }

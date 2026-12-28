@@ -174,8 +174,8 @@ pub fn substitute_values(
 }
 
 thread_local! {
-    /// The parameter names [`substitute_named_values`] binds, each with its index into the values;
-    /// empty outside it.
+    /// The parameter names [`substitute_named_values`] or [`substitute_param_exprs`] binds, each
+    /// with its index into the values; empty outside them.
     static NAMED: std::cell::RefCell<Vec<(String, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -207,8 +207,12 @@ pub fn substitute_named_values(
     Ok(stmt)
 }
 
-/// The value index an unqualified identifier binds to under [`substitute_named_values`].
+/// The value index an unqualified identifier binds to under [`substitute_named_values`], or
+/// under [`substitute_param_exprs`] outside the subqueries of the body.
 fn named_parameter(name: &str) -> Option<usize> {
+    if IN_SUBQUERY.get() {
+        return None;
+    }
     NAMED.with(|named| {
         let named = named.borrow();
         named
@@ -412,6 +416,10 @@ fn bind_row_count(
     let Some(n) = *param else {
         return Ok(());
     };
+    // Reading names as positions leaves a count from a position as it is.
+    if QUALIFIER.with(|qualifier| qualifier.borrow().is_some()) {
+        return Ok(());
+    }
     let value = params
         .get(n)
         .ok_or_else(|| Error::UndefinedParameter(format!("parameter ${} was not bound", n + 1)))?;
@@ -575,8 +583,20 @@ fn count_expr_step(expr: &ast::Expr, max: &mut usize) {
                 count_expr(arg, max);
             }
         },
-        ast::Expr::Aggregate { arg, filter, .. } => {
+        ast::Expr::Aggregate {
+            arg,
+            filter,
+            separator,
+            arg2,
+            order_by,
+            ..
+        } => {
             count_opt(arg.as_deref(), max);
+            count_opt(arg2.as_deref(), max);
+            count_opt(separator.as_deref(), max);
+            for order in order_by {
+                count_expr(&order.expr, max);
+            }
             count_opt(filter.as_deref(), max);
         },
         ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
@@ -663,171 +683,217 @@ fn count_frame_bound(bound: &ast::WindowFrameBound, max: &mut usize) {
     }
 }
 
-/// Replace each call-parameter reference in `expr` with the call argument expression — SQL-function
-/// inlining. A parameter is referenced either **positionally** as `$n` (→ `args[n-1]`,
-/// parsed to [`ast::Expr::Parameter`]) **or by name** — the declared parameter name as an unqualified
-/// identifier (→ `args[i]` for the `i`-th name in `param_names`). Both forms are bound here, so
-/// `CREATE FUNCTION f(x INT) AS 'SELECT x+1'` is callable as `f(5)`, exactly like the
-/// `$1` form. A *qualified* identifier (`t.x`) is never a parameter, so it is left as a column.
+/// Replace each parameter reference in `expr`, the body of a SQL function, with the argument of the
+/// call, as the function is inlined or its body run. A parameter is referenced by position as `$n`
+/// (`args[n-1]`, parsed to [`ast::Expr::Parameter`]) or by name, as an unqualified identifier that
+/// is the `i`-th of `param_names` (`args[i]`). A qualified identifier (`t.x`) is not a parameter
+/// here (one qualified with the function's own name is read as `$n` first, see
+/// [`qualified_parameters`]).
 ///
-/// Unlike [`substitute_values`] (which substitutes literal values), this splices whole argument
-/// expressions, so a function call composes like a macro. Placeholders nested inside a subquery are
-/// left untouched (a function body should keep its parameters at the top level).
+/// A reference by position is replaced everywhere, also inside the subqueries, common table
+/// expressions and derived tables of the body at any depth. A reference by name is replaced
+/// outside them only: inside one, a column of a table the body reads wins over a parameter of the
+/// same name, which the analyzer decides (`crate::analyzer::BodyParams`), so the name is left
+/// there. Unlike [`substitute_values`], this splices whole argument expressions. An argument in
+/// place of a whole `ORDER BY`, `GROUP BY` or `DISTINCT ON` key is wrapped so that it is read as a
+/// value, not as the position of an output column or as a constant key (see [`value_key`]), and so
+/// is a parameter's name that is such a key outside the subqueries.
+///
+/// # Errors
+/// [`Error::UndefinedParameter`] for a reference with no argument, and the errors of a `LIMIT` or
+/// `OFFSET` that takes its count from a parameter whose argument is not an integer constant.
 pub(crate) fn substitute_param_exprs(
     expr: &mut ast::Expr,
     args: &[ast::Expr],
     param_names: &[String],
-) {
-    crate::stack::grow_if_short(move || substitute_param_exprs_step(expr, args, param_names));
+) -> Result<(), Error> {
+    in_body_mode(None, param_names, || substitute_expr(expr, args))
 }
 
-/// [`substitute_param_exprs`], with the stack to go on with.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one exhaustive arm per Expr variant; mirrors substitute_expr"
-)]
-fn substitute_param_exprs_step(expr: &mut ast::Expr, args: &[ast::Expr], param_names: &[String]) {
-    match expr {
-        ast::Expr::Parameter(n) => {
-            if let Some(arg) = args.get(*n) {
-                *expr = arg.clone();
-            }
-        },
-        // An unqualified identifier that names a declared parameter binds to the matching argument
-        // (named-parameter call). Names were folded to lowercase at both `CREATE FUNCTION` and parse
-        // time, so a plain match is correct. A non-parameter identifier stays a column.
-        ast::Expr::Column(name) => {
-            if let Some(idx) = param_names.iter().position(|p| p == name)
-                && let Some(arg) = args.get(idx)
-            {
-                *expr = arg.clone();
-            }
-        },
-        // Leaves carry no placeholder; a bare subquery body keeps its own placeholders (not
-        // substituted in v1).
-        ast::Expr::Literal(_)
-        | ast::Expr::QualifiedColumn { .. }
-        | ast::Expr::ScalarSubquery(_)
-        | ast::Expr::Exists { .. }
-        | ast::Expr::Spliced(_) => {},
-        ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
-            substitute_param_exprs(left, args, param_names);
-            substitute_param_exprs(right, args, param_names);
-        },
-        ast::Expr::Unary { expr, .. }
-        | ast::Expr::IsNull { expr, .. }
-        | ast::Expr::IsJson { operand: expr, .. }
-        | ast::Expr::IsBool { expr, .. }
-        | ast::Expr::Cast { expr, .. } => substitute_param_exprs(expr, args, param_names),
-        ast::Expr::InList { expr, list, .. } => {
-            substitute_param_exprs(expr, args, param_names);
-            for item in list {
-                substitute_param_exprs(item, args, param_names);
-            }
-        },
-        ast::Expr::Between {
-            expr, low, high, ..
-        } => {
-            substitute_param_exprs(expr, args, param_names);
-            substitute_param_exprs(low, args, param_names);
-            substitute_param_exprs(high, args, param_names);
-        },
-        ast::Expr::Overlaps { s1, e1, s2, e2 } => {
-            substitute_param_exprs(s1, args, param_names);
-            substitute_param_exprs(e1, args, param_names);
-            substitute_param_exprs(s2, args, param_names);
-            substitute_param_exprs(e2, args, param_names);
-        },
-        ast::Expr::Like { expr, pattern, .. }
-        | ast::Expr::SimilarTo { expr, pattern, .. }
-        | ast::Expr::RegexMatch { expr, pattern, .. } => {
-            substitute_param_exprs(expr, args, param_names);
-            substitute_param_exprs(pattern, args, param_names);
-        },
-        ast::Expr::Case {
-            operand,
-            branches,
-            default,
-        } => {
-            if let Some(operand) = operand {
-                substitute_param_exprs(operand, args, param_names);
-            }
-            for branch in branches {
-                substitute_param_exprs(&mut branch.when, args, param_names);
-                substitute_param_exprs(&mut branch.then, args, param_names);
-            }
-            if let Some(default) = default {
-                substitute_param_exprs(default, args, param_names);
-            }
-        },
-        ast::Expr::Coalesce(items)
-        | ast::Expr::ScalarFunction { args: items, .. }
-        | ast::Expr::FunctionCall { args: items, .. }
-        | ast::Expr::SetReturning { args: items, .. }
-        | ast::Expr::Row(items)
-        | ast::Expr::ArrayLiteral(items) => {
-            for item in items {
-                substitute_param_exprs(item, args, param_names);
-            }
-        },
-        ast::Expr::Aggregate { arg, filter, .. } => {
-            if let Some(arg) = arg {
-                substitute_param_exprs(arg, args, param_names);
-            }
-            if let Some(filter) = filter {
-                substitute_param_exprs(filter, args, param_names);
-            }
-        },
-        ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
-            substitute_param_exprs(value, args, param_names);
-            substitute_param_exprs(key, args, param_names);
-        },
-        ast::Expr::Subscript { base, index } => {
-            substitute_param_exprs(base, args, param_names);
-            substitute_param_exprs(index, args, param_names);
-        },
-        ast::Expr::FieldAccess { base: inner, .. }
-        | ast::Expr::AllFields(inner)
-        | ast::Expr::CastNamed { expr: inner, .. } => {
-            substitute_param_exprs(inner, args, param_names);
-        },
-        ast::Expr::ArraySlice { base, lower, upper } => {
-            substitute_param_exprs(base, args, param_names);
-            for bound in [lower, upper].into_iter().flatten() {
-                substitute_param_exprs(bound, args, param_names);
-            }
-        },
-        ast::Expr::WindowFunction(wf) => {
-            for arg in &mut wf.args {
-                substitute_param_exprs(arg, args, param_names);
-            }
-            for partition in &mut wf.partition {
-                substitute_param_exprs(partition, args, param_names);
-            }
-            for order in &mut wf.order {
-                substitute_param_exprs(&mut order.expr, args, param_names);
-            }
-            if let Some(filter) = wf.filter.as_mut() {
-                substitute_param_exprs(filter, args, param_names);
-            }
-        },
-        ast::Expr::WithinGroup(wg) => {
-            for arg in &mut wg.args {
-                substitute_param_exprs(arg, args, param_names);
-            }
-            for order in &mut wg.order_by {
-                substitute_param_exprs(&mut order.expr, args, param_names);
-            }
-        },
-        // Probe of a subquery: substitute the probe, but not inside the subquery body.
-        ast::Expr::InSubquery { expr, .. } | ast::Expr::QuantifiedComparison { expr, .. } => {
-            substitute_param_exprs(expr, args, param_names);
-        },
-        ast::Expr::QuantifiedArray { expr, array, .. } => {
-            substitute_param_exprs(expr, args, param_names);
-            substitute_param_exprs(array, args, param_names);
-        },
+/// [`substitute_param_exprs`] over the body `select` of a SQL function that is a query: its own
+/// clauses are outside its subqueries.
+///
+/// # Errors
+/// As [`substitute_param_exprs`].
+pub(crate) fn substitute_param_select(
+    select: &mut ast::Select,
+    args: &[ast::Expr],
+    param_names: &[String],
+) -> Result<(), Error> {
+    in_body_mode(None, param_names, || substitute_select(select, args))
+}
+
+/// [`substitute_param_exprs`], with `nested` in place of `args` inside the subqueries of `expr`:
+/// an inlined body reads an argument there with the names of the call made explicit.
+pub(crate) fn substitute_param_exprs_in(
+    expr: &mut ast::Expr,
+    args: &[ast::Expr],
+    nested: Option<&[ast::Expr]>,
+    param_names: &[String],
+) -> Result<(), Error> {
+    in_body_mode(nested, param_names, || substitute_expr(expr, args))
+}
+
+/// Run `substitute` with the names `param_names` bound as the parameters of a SQL function body
+/// (to the values it is given, or to `nested` inside a subquery), then put back what was bound before, also
+/// when substitution fails.
+fn in_body_mode(
+    nested: Option<&[ast::Expr]>,
+    param_names: &[String],
+    substitute: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    /// Puts back the names, modes and subquery arguments in place before.
+    struct Restore(Vec<(String, usize)>, bool, bool, Option<Vec<ast::Expr>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMED.with(|named| *named.borrow_mut() = std::mem::take(&mut self.0));
+            KEYS_AS_VALUES.set(self.1);
+            IN_SUBQUERY.set(self.2);
+            SUBQUERY_ARGS.with(|nested| *nested.borrow_mut() = self.3.take());
+        }
     }
+    let names = param_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), index))
+        .collect();
+    let _restore = Restore(
+        NAMED.with(|named| std::mem::replace(&mut *named.borrow_mut(), names)),
+        KEYS_AS_VALUES.replace(true),
+        IN_SUBQUERY.replace(false),
+        SUBQUERY_ARGS.with(|args| args.replace(nested.map(<[ast::Expr]>::to_vec))),
+    );
+    substitute()
+}
+
+/// Read each identifier in `select`, the body of the SQL function `function`, that is qualified
+/// with the function's name and names one of its parameters (`function.x`) as that parameter's
+/// position (`$n`), outside the subqueries of the body, where the body has no relation of its own.
+/// Inside a subquery a relation or an alias of the function's name may be in scope, so the name is
+/// left to the analyzer there, which reads it as the parameter only when none is
+/// (`crate::analyzer::BodyParams`).
+///
+/// # Errors
+/// [`Error::UndefinedParameter`] for a position past the last parameter.
+pub(crate) fn qualified_parameters(
+    select: &mut ast::Select,
+    function: &str,
+    param_names: &[String],
+) -> Result<(), Error> {
+    /// Puts back what was in force before, also when the walk fails.
+    struct Restore(
+        Vec<(String, usize)>,
+        bool,
+        bool,
+        Option<(String, Vec<String>)>,
+    );
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMED.with(|named| *named.borrow_mut() = std::mem::take(&mut self.0));
+            KEYS_AS_VALUES.set(self.1);
+            IN_SUBQUERY.set(self.2);
+            QUALIFIER.with(|qualifier| *qualifier.borrow_mut() = self.3.take());
+        }
+    }
+    let _restore = Restore(
+        NAMED.with(|named| std::mem::take(&mut *named.borrow_mut())),
+        KEYS_AS_VALUES.replace(false),
+        IN_SUBQUERY.replace(false),
+        QUALIFIER
+            .with(|qualifier| qualifier.replace(Some((function.to_owned(), param_names.to_vec())))),
+    );
+    // Each position stands for itself, so the walk changes nothing else.
+    let positions: Vec<ast::Expr> = (0..param_names.len()).map(ast::Expr::Parameter).collect();
+    substitute_select(select, &positions)
+}
+
+/// The position [`qualified_parameters`] reads `table.column` as, if it is one.
+fn qualified_parameter(table: &str, column: &str) -> Option<usize> {
+    QUALIFIER.with(|qualifier| {
+        let qualifier = qualifier.borrow();
+        let (function, names) = qualifier.as_ref()?;
+        if function != table {
+            return None;
+        }
+        names.iter().position(|name| name == column)
+    })
+}
+
+thread_local! {
+    /// Whether [`substitute_select`] wraps an argument put in place of a whole sort, grouping or
+    /// `DISTINCT ON` key with [`value_key`]: set by [`substitute_param_exprs`] only.
+    static KEYS_AS_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The arguments [`substitute_param_exprs_in`] puts inside a subquery, when they differ from
+    /// those outside it.
+    static SUBQUERY_ARGS: std::cell::RefCell<Option<Vec<ast::Expr>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether the body of a SQL function is being substituted inside one of its subqueries,
+    /// where a parameter's name is left to the analyzer (see [`substitute_param_exprs`]).
+    static IN_SUBQUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The function and its parameter names while [`qualified_parameters`] runs.
+    static QUALIFIER: std::cell::RefCell<Option<(String, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `substitute` on a subquery, a common table expression or a derived table with the values
+/// its parameters take. In the body of a SQL function that is those given to
+/// [`substitute_param_exprs_in`] for subqueries, and a parameter's name is left as it is; anywhere
+/// else it is `params`, and names bind as outside.
+fn in_subquery(
+    params: &[ast::Expr],
+    substitute: impl FnOnce(&[ast::Expr]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let qualifying = QUALIFIER.with(|qualifier| qualifier.borrow().is_some());
+    if !KEYS_AS_VALUES.get() && !qualifying {
+        return substitute(params);
+    }
+    let outside = IN_SUBQUERY.replace(true);
+    let result = match SUBQUERY_ARGS.with(|nested| nested.borrow().clone()) {
+        Some(nested) => substitute(&nested),
+        None => substitute(params),
+    };
+    IN_SUBQUERY.set(outside);
+    result
+}
+
+/// Substitute a whole `ORDER BY`, `GROUP BY` or `DISTINCT ON` key, as [`substitute_expr`] does. A
+/// key that is a parameter of a SQL function (see [`substitute_param_exprs`]) is wrapped by
+/// [`value_key`].
+fn substitute_key(key: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
+    // Inside a subquery of a body a name is left to the analyzer, where a column of the same name
+    // wins: only a position is surely a parameter there.
+    let is_parameter = match key {
+        ast::Expr::Parameter(_) => true,
+        ast::Expr::Column(name) => !IN_SUBQUERY.get() && is_bound_name(name),
+        _ => false,
+    };
+    substitute_expr(key, params)?;
+    if is_parameter && KEYS_AS_VALUES.get() {
+        let arg = std::mem::replace(key, ast::Expr::Literal(ast::Value::Null));
+        *key = value_key(arg);
+    }
+    Ok(())
+}
+
+/// Whether `name` is one of the names bound to a value.
+fn is_bound_name(name: &str) -> bool {
+    NAMED.with(|named| named.borrow().iter().any(|(bound, _)| bound == name))
+}
+
+/// The argument `arg` as a key that is read as its value. An integer constant alone would be read
+/// as the position of an output column, and another constant is refused as a grouping key; a
+/// parameter of a function is neither, so its argument is wrapped in a one-argument `COALESCE`
+/// (a `NULL` is given the type `TEXT` first). It orders or groups the rows the same.
+fn value_key(arg: ast::Expr) -> ast::Expr {
+    let arg = match arg {
+        ast::Expr::Literal(ast::Value::Null) => ast::Expr::Cast {
+            expr: Box::new(arg),
+            target: nusadb_core::ColumnType::Text,
+            try_cast: false,
+        },
+        other => other,
+    };
+    ast::Expr::Coalesce(vec![arg])
 }
 
 fn substitute_stmt(stmt: &mut ast::Statement, params: &[ast::Expr]) -> Result<(), Error> {
@@ -948,13 +1014,13 @@ fn substitute_set_body_step(body: &mut ast::SelectBody, params: &[ast::Expr]) ->
 fn substitute_select(select: &mut ast::Select, params: &[ast::Expr]) -> Result<(), Error> {
     for cte in &mut select.with {
         match &mut cte.body {
-            ast::CteBody::Query(q) => substitute_set_body(q, params)?,
+            ast::CteBody::Query(q) => in_subquery(params, |params| substitute_set_body(q, params))?,
             ast::CteBody::Modifying(stmt) => substitute_stmt(stmt, params)?,
         }
     }
     if let Some(ast::Distinct::On(exprs)) = &mut select.distinct {
         for expr in exprs {
-            substitute_expr(expr, params)?;
+            substitute_key(expr, params)?;
         }
     }
     for item in &mut select.projection {
@@ -967,7 +1033,7 @@ fn substitute_select(select: &mut ast::Select, params: &[ast::Expr]) -> Result<(
     substitute_group_by(&mut select.group_by, params)?;
     substitute_opt(select.having.as_mut(), params)?;
     for order in &mut select.order_by {
-        substitute_expr(&mut order.expr, params)?;
+        substitute_key(&mut order.expr, params)?;
     }
     bind_row_count(&mut select.limit, &mut select.limit_param, params, "LIMIT")?;
     bind_row_count(
@@ -979,18 +1045,20 @@ fn substitute_select(select: &mut ast::Select, params: &[ast::Expr]) -> Result<(
 }
 
 fn substitute_table_ref(table: &mut ast::TableRef, params: &[ast::Expr]) -> Result<(), Error> {
-    if let Some(subquery) = &mut table.subquery {
-        substitute_select(subquery, params)?;
-    }
-    if let Some(values) = &mut table.values {
-        for cell in values.iter_mut().flatten() {
-            substitute_expr(cell, params)?;
+    in_subquery(params, |params| {
+        if let Some(subquery) = &mut table.subquery {
+            substitute_select(subquery, params)?;
         }
-    }
-    if let Some(set_op) = &mut table.set_op {
-        substitute_set_body(&mut set_op.body, params)?;
-    }
-    Ok(())
+        if let Some(values) = &mut table.values {
+            for cell in values.iter_mut().flatten() {
+                substitute_expr(cell, params)?;
+            }
+        }
+        if let Some(set_op) = &mut table.set_op {
+            substitute_set_body(&mut set_op.body, params)?;
+        }
+        Ok(())
+    })
 }
 
 fn substitute_from(from: Option<&mut ast::FromClause>, params: &[ast::Expr]) -> Result<(), Error> {
@@ -1019,7 +1087,7 @@ fn substitute_group_by(group_by: &mut ast::GroupBy, params: &[ast::Expr]) -> Res
     match group_by {
         ast::GroupBy::Expressions(keys) => {
             for key in keys {
-                substitute_expr(key, params)?;
+                substitute_key(key, params)?;
             }
             Ok(())
         },
@@ -1028,7 +1096,7 @@ fn substitute_group_by(group_by: &mut ast::GroupBy, params: &[ast::Expr]) -> Res
         | ast::GroupBy::GroupingSets(sets) => {
             for group in sets {
                 for expr in group {
-                    substitute_expr(expr, params)?;
+                    substitute_key(expr, params)?;
                 }
             }
             Ok(())
@@ -1052,6 +1120,11 @@ fn substitute_expr(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Err
 fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<(), Error> {
     match expr {
         ast::Expr::Parameter(n) => {
+            // Reading names as positions leaves every position as it is, also one past the
+            // parameters, which the body is refused for where it is read.
+            if QUALIFIER.with(|qualifier| qualifier.borrow().is_some()) {
+                return Ok(());
+            }
             let value = params.get(*n).cloned().ok_or_else(|| {
                 Error::UndefinedParameter(format!("parameter ${} was not bound", *n + 1))
             })?;
@@ -1067,7 +1140,15 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             }
             Ok(())
         },
-        ast::Expr::Literal(_) | ast::Expr::QualifiedColumn { .. } | ast::Expr::Spliced(_) => Ok(()),
+        ast::Expr::QualifiedColumn { table, column } => {
+            if !IN_SUBQUERY.get()
+                && let Some(index) = qualified_parameter(table, column)
+            {
+                *expr = ast::Expr::Parameter(index);
+            }
+            Ok(())
+        },
+        ast::Expr::Literal(_) | ast::Expr::Spliced(_) => Ok(()),
         ast::Expr::Binary { left, right, .. } | ast::Expr::IsDistinctFrom { left, right, .. } => {
             substitute_expr(left, params)?;
             substitute_expr(right, params)
@@ -1124,8 +1205,20 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
             }
             Ok(())
         },
-        ast::Expr::Aggregate { arg, filter, .. } => {
+        ast::Expr::Aggregate {
+            arg,
+            filter,
+            separator,
+            arg2,
+            order_by,
+            ..
+        } => {
             substitute_opt(arg.as_deref_mut(), params)?;
+            substitute_opt(arg2.as_deref_mut(), params)?;
+            substitute_opt(separator.as_deref_mut(), params)?;
+            for order in order_by {
+                substitute_expr(&mut order.expr, params)?;
+            }
             substitute_opt(filter.as_deref_mut(), params)
         },
         ast::Expr::Encrypt { value, key } | ast::Expr::Decrypt { value, key } => {
@@ -1135,11 +1228,11 @@ fn substitute_expr_step(expr: &mut ast::Expr, params: &[ast::Expr]) -> Result<()
         ast::Expr::ScalarSubquery(select)
         | ast::Expr::Exists {
             subquery: select, ..
-        } => substitute_select(select, params),
+        } => in_subquery(params, |params| substitute_select(select, params)),
         ast::Expr::InSubquery { expr, subquery, .. }
         | ast::Expr::QuantifiedComparison { expr, subquery, .. } => {
             substitute_expr(expr, params)?;
-            substitute_select(subquery, params)
+            in_subquery(params, |params| substitute_select(subquery, params))
         },
         ast::Expr::QuantifiedArray { expr, array, .. } => {
             substitute_expr(expr, params)?;

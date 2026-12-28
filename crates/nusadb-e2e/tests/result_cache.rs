@@ -9,9 +9,9 @@
 )]
 
 use nusadb_btree::BtreeEngine;
-use nusadb_core::{StorageEngine, TableSchema};
+use nusadb_core::{IsolationLevel, StorageEngine, TableSchema};
 use nusadb_sql::ast::Value;
-use nusadb_sql::{Catalog, Error, ExecutionResult, Session, analyze, parse, plan};
+use nusadb_sql::{Catalog, Error, ExecutionResult, FunctionDef, Session, analyze, parse, plan};
 
 struct EngineCatalog<'a>(&'a dyn StorageEngine);
 
@@ -19,6 +19,12 @@ impl Catalog for EngineCatalog<'_> {
     nusadb_test_utils::catalog_answers_as_superuser!(nusadb_sql);
     fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
         self.0.lookup_table(name).map_err(Into::into)
+    }
+    fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
+        let txn = self.0.begin(IsolationLevel::default())?;
+        let found = nusadb_sql::lookup_function_definition(self.0, txn, name);
+        self.0.commit(txn)?;
+        found
     }
 }
 
@@ -123,6 +129,35 @@ fn cacheable_selects_populate_but_volatile_ones_do_not() {
         "SELECT age(TIMESTAMP '2020-01-01 00:00:00') FROM t",
     );
     assert_eq!(s.result_cache_len(), 1, "AGE() must not be cached");
+}
+
+#[test]
+fn a_function_whose_body_is_a_query_is_never_cached() {
+    // Such a body runs on each call and the plan shows it only as text, so a volatile call inside it
+    // (`nextval`, `random()`) must keep the plan out of the cache like the call itself would.
+    let engine = BtreeEngine::new();
+    let mut s = Session::new(&engine);
+    exec(&mut s, &engine, "CREATE SEQUENCE sq");
+    exec(
+        &mut s,
+        &engine,
+        "CREATE FUNCTION nx() RETURNS BIGINT AS $$ SELECT nextval('sq') WHERE true $$",
+    );
+    exec(
+        &mut s,
+        &engine,
+        "CREATE FUNCTION rnd() RETURNS FLOAT AS $$ SELECT random() WHERE true $$",
+    );
+    assert_eq!(ints(exec(&mut s, &engine, "SELECT nx()")), vec![1]);
+    assert_eq!(ints(exec(&mut s, &engine, "SELECT nx()")), vec![2]);
+    let float = |result: ExecutionResult| match result {
+        ExecutionResult::Rows { rows, .. } => rows.first().and_then(|r| r.first()).cloned(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let first = float(exec(&mut s, &engine, "SELECT rnd()"));
+    let second = float(exec(&mut s, &engine, "SELECT rnd()"));
+    assert_ne!(first, second, "a random() body must run on each call");
+    assert_eq!(s.result_cache_len(), 0, "neither call may be cached");
 }
 
 #[test]

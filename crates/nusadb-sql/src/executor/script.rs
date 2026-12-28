@@ -291,15 +291,17 @@ pub(super) fn run_function_block(
     }
 }
 
-/// Evaluate the body of the SQL function `def` (`SELECT <expr>`, as validated at `CREATE FUNCTION`)
-/// for a call that evaluated its arguments first, and coerce the value to its return type.
+/// Evaluate the body of the SQL function `def` for a call that evaluated its arguments first, and
+/// coerce the value to its return type.
 ///
 /// The arguments' values, `params`, of the types `param_tys` the argument expressions have, take the
 /// place of the parameters exactly where inlining the call would put the argument expressions (by
 /// position and by name, outside subqueries; see [`crate::params::substitute_param_exprs`]), so a
-/// name resolves as in the inlined call: a column of a subquery's `FROM` keeps its name. A call of
-/// the function inside its own body, directly or through others, is refused with `54000`, as when it
-/// is inlined.
+/// name resolves as in the inlined call: a column of a subquery's `FROM` keeps its name. A body that
+/// is a query rather than an expression alone (see [`crate::analyzer::SqlFunctionBody`]) runs in
+/// full as a scalar subquery, with the values in each of its own clauses: no row gives `NULL`, and
+/// more than one is `21000`. A call of the function inside its own body, directly or through others,
+/// is refused with `54000`, as when it is inlined.
 pub(super) fn run_sql_function_body(
     def: &crate::planner::NusaCallDef,
     params: &[ast::Value],
@@ -307,24 +309,44 @@ pub(super) fn run_sql_function_body(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<ast::Value, Error> {
-    let ast::Statement::Select(select) = crate::parse(&def.body)? else {
-        return Err(Error::Unsupported(
-            "a SQL function body is not a SELECT".to_owned(),
-        ));
-    };
-    let Some(ast::SelectItem::Expr { mut expr, .. }) = select.projection.into_iter().next() else {
-        return Err(Error::Unsupported(
-            "a SQL function body has no scalar expression".to_owned(),
-        ));
-    };
+    let body = crate::analyzer::sql_function_body(&def.name, &def.body, &def.param_names)?;
     let mut values = Vec::with_capacity(params.len());
     for (value, &ty) in params.iter().zip(param_tys) {
         super::eval::room_for_copy(value)?;
         values.push(column_value(value, ty));
     }
-    crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names);
+    let expr = match body {
+        crate::analyzer::SqlFunctionBody::Expr(mut expr) => {
+            crate::params::substitute_param_exprs(&mut expr, &values, &def.param_names)?;
+            expr
+        },
+        crate::analyzer::SqlFunctionBody::Query(select) => {
+            crate::analyzer::query_call(*select, &values, &def.param_names)?
+        },
+    };
+    // The body reads its own tables and the values of its parameters, and no other scope. A name
+    // inside a subquery that falls back to a parameter is read with no operand next to it to type
+    // a `NULL`, so a `NULL` there keeps the type of its argument.
+    let named = params
+        .iter()
+        .zip(param_tys)
+        .zip(values)
+        .map(|((value, &ty), expr)| match value {
+            ast::Value::Null => ast::Expr::Cast {
+                expr: Box::new(expr),
+                target: ty,
+                try_cast: false,
+            },
+            _ => expr,
+        })
+        .collect();
+    let params = crate::analyzer::BodyParams::here(&def.name, &def.param_names, named, None);
     let value = crate::analyzer::running_sql_function_body(&def.name, || {
-        eval_value(&expr, &Env::new(), &[], engine, txn)
+        crate::analyzer::with_body_names(
+            crate::analyzer::enclosing_scopes_hidden(),
+            Some(params),
+            || eval_value(&expr, &Env::new(), &[], engine, txn),
+        )
     })?;
     super::eval::cast_value(value, def.return_type)
 }

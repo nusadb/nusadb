@@ -476,16 +476,6 @@ mod tests {
     fn the_worker_bounds_the_log_and_stops_when_asked() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(BtreeEngine::open(dir.path().join("btree.wal")).unwrap());
-        let worker = spawn_checkpoint_worker(
-            &engine,
-            "t",
-            CheckpointPolicy {
-                threshold_bytes: 64 * 1024,
-                interval: Duration::from_millis(10),
-                max_pause: None,
-            },
-        )
-        .unwrap();
         let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
         let table = engine
             .create_table(
@@ -507,8 +497,20 @@ mod tests {
             engine.insert(txn, table, &row).unwrap();
         }
         engine.commit(txn).unwrap();
+        // Grow the log past the threshold first, then start the worker, so a
+        // slow runner cannot let it checkpoint before the growth is seen.
         let grown = engine.wal_len().unwrap().unwrap();
         assert!(grown > 64 * 1024);
+        let worker = spawn_checkpoint_worker(
+            &engine,
+            "t",
+            CheckpointPolicy {
+                threshold_bytes: 64 * 1024,
+                interval: Duration::from_millis(10),
+                max_pause: None,
+            },
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while engine.wal_len().unwrap().unwrap() >= 64 * 1024 {
             assert!(

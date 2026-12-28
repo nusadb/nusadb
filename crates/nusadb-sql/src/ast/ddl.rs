@@ -674,7 +674,8 @@ pub struct Call {
 /// The implementation language of a [`CreateFunction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionLanguage {
-    /// `LANGUAGE SQL` — the body is a `SELECT <expr>` inlined at the call site.
+    /// `LANGUAGE SQL`: the body is a `SELECT` of one expression, inlined at the call site when it
+    /// is that expression alone and run for each call otherwise.
     Sql,
     /// A NusaScript procedural body (`BEGIN … RETURN expr … END`), run by the interpreter. The
     /// `plpgsql` spelling is accepted as a surface alias for compatibility and maps here.
@@ -718,9 +719,10 @@ pub struct FunctionAttributes {
 
 /// `CREATE [OR REPLACE] FUNCTION name(p type, ...) RETURNS type [LANGUAGE lang] AS <body>`.
 ///
-/// A `LANGUAGE SQL` body is a `SELECT <expr>` whose single scalar projection references the parameters
-/// as `$1`..`$n`, inlined at the call site. A NusaScript body is a `BEGIN … END` block executed by the
-/// interpreter, which yields the value of its `RETURN expr`.
+/// A `LANGUAGE SQL` body is a `SELECT` whose single scalar projection references the parameters as
+/// `$1`..`$n` (or by name), inlined at the call site when the body has no other clause. A
+/// NusaScript body is a `BEGIN … END` block executed by the interpreter, which yields the value of
+/// its `RETURN expr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateFunction {
     /// Explicit schema qualifier; `None` creates it in the current schema.

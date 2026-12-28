@@ -776,8 +776,8 @@ fn parse_statement(sql: &str) -> Result<ast::Statement, Error> {
     if let Some(result) = recognize_call(sql) {
         return result;
     }
-    // `CREATE [OR REPLACE] FUNCTION ...` / `DROP FUNCTION ...` — a SQL scalar function whose
-    // `SELECT <expr>` body is captured verbatim and inlined at call sites.
+    // `CREATE [OR REPLACE] FUNCTION ...` / `DROP FUNCTION ...`: a SQL scalar function whose
+    // `SELECT` body is captured verbatim.
     if let Some(result) = recognize_create_function(sql) {
         return result;
     }
@@ -5640,8 +5640,9 @@ fn parse_do(sql: &str) -> Result<ast::Statement, Error> {
 }
 
 /// Drive `CREATE [OR REPLACE] FUNCTION name(p type, ...) RETURNS type [LANGUAGE SQL] AS <body>`.
-/// The body must be a `SELECT <expr>` with a single scalar projection and no `FROM`; its
-/// expression is inlined (with `$1..$n` replaced by the call arguments) at each call site.
+/// The body must be a `SELECT` with a single scalar projection and no `FROM`. When that expression
+/// is all it holds, it is inlined (with `$1..$n` replaced by the call arguments) at each call site;
+/// a body with other clauses runs in full for each call.
 fn parse_create_function(sql: &str) -> Result<ast::Statement, Error> {
     use sqlparser::keywords::Keyword;
     use sqlparser::parser::ParserError;
@@ -5892,9 +5893,10 @@ fn expect_words(parser: &mut Parser, words: &[&str]) -> Result<(), Error> {
 }
 
 /// Validate a `CREATE FUNCTION` body against its language at creation time, so a malformed body is a
-/// CREATE-time error rather than one surfacing only at the first call. A `SQL` body must be a single
-/// scalar `SELECT <expr>` with no `FROM` that references at most the declared parameters (it is inlined
-/// at the call site); a NusaScript body must be a `BEGIN … END` block that parses.
+/// CREATE-time error rather than one surfacing only at the first call. A `SQL` body must be a
+/// `SELECT` of a single scalar expression with no `FROM` that references at most the declared
+/// parameters and takes no `LIMIT` or `OFFSET` from one; a NusaScript body must be a
+/// `BEGIN ... END` block that parses.
 fn validate_function_body(
     language: ast::FunctionLanguage,
     body: &str,
@@ -5916,6 +5918,9 @@ fn validate_function_body(
                     "a SQL function body must be `SELECT <expr>`: a single scalar expression with no FROM",
                 );
             }
+            if let Some(refusal) = sql_function_body_refusal(&select) {
+                return unsupported(refusal);
+            }
             if crate::params::parameter_count(&ast::Statement::Select(select)) > param_count {
                 return unsupported("a function body references more parameters than are declared");
             }
@@ -5929,6 +5934,37 @@ fn validate_function_body(
             Ok(())
         },
     }
+}
+
+/// What the body `select` of a SQL function holds that such a body cannot, if anything.
+///
+/// A `LIMIT` or `OFFSET` that takes its count from a parameter: each call runs the body with the
+/// arguments in its expressions, and a row count is not one. A data-modifying statement in its
+/// `WITH` clause: a call of a SQL function is an expression, evaluated wherever the function is
+/// called, a row policy, a view or a `SELECT` among them, and a call does not write (a procedure
+/// does). A locking clause, and `FETCH ... WITH TIES` with no `ORDER BY`, which a body run as a
+/// scalar subquery cannot take.
+pub(crate) fn sql_function_body_refusal(select: &ast::Select) -> Option<&'static str> {
+    if select.limit_param.is_some() || select.offset_param.is_some() {
+        return Some("a SQL function body cannot take its LIMIT or OFFSET from a parameter");
+    }
+    if select
+        .with
+        .iter()
+        .any(|cte| matches!(cte.body, ast::CteBody::Modifying(_)))
+    {
+        return Some(
+            "a SQL function body cannot modify data: its WITH clause holds an INSERT, UPDATE, \
+             DELETE or MERGE (a procedure can)",
+        );
+    }
+    if select.lock.is_some() {
+        return Some("a SQL function body cannot lock rows with FOR UPDATE or FOR SHARE");
+    }
+    if select.limit_with_ties && select.order_by.is_empty() {
+        return Some("a SQL function body cannot use FETCH ... WITH TIES without ORDER BY");
+    }
+    None
 }
 
 /// Recognize `ALTER <kind> [IF EXISTS] name [(argument types)] OWNER TO role`: the statement is
