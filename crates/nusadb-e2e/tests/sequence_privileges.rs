@@ -778,3 +778,14 @@ async fn only_a_superuser_creates_a_sequence_under_the_reserved_prefix() {
         "1"
     );
 }
+
+/// `currval` of a sequence that has handed out no value yet is refused as an object not in the
+/// state the call needs (`55000`), not as an internal error; once `nextval` has run, it reads.
+#[tokio::test]
+async fn currval_before_any_nextval_is_refused_as_not_yet_defined() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE SEQUENCE fresh").await;
+    refused(&mut db.root, "SELECT currval('fresh')", "55000").await;
+    ok(&mut db.root, "SELECT nextval('fresh')").await;
+    assert_eq!(one(&mut db.root, "SELECT currval('fresh')").await, "1");
+}

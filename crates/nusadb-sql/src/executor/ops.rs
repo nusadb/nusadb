@@ -1307,6 +1307,23 @@ fn advisory_key(func: ast::ScalarFunc, args: &[TypedExpr]) -> Result<i64, Error>
     }
 }
 
+/// The error of `currval` on the sequence `name` for the storage error `e`: a sequence that has
+/// handed out no value yet (the engine refuses it as invalid input) is not in the state `currval`
+/// needs (`55000`); any other error is the storage error.
+fn currval_error(e: nusadb_core::Error, name: &str) -> Error {
+    match e {
+        nusadb_core::Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
+            Error::Coded {
+                message: format!(
+                    "currval of sequence \"{name}\" is not yet defined (call nextval first)"
+                ),
+                sqlstate: "55000",
+            }
+        },
+        e => e.into(),
+    }
+}
+
 /// The sequence key a `nextval`/`currval`/`setval` argument names. `'"app.q"'` names the sequence
 /// whose own name is `app.q`, filed in the default schema under that key; `'app.q'` names sequence
 /// `q` of schema `app`, so a default-schema sequence whose name merely holds that dot is not it.
@@ -1521,7 +1538,9 @@ fn eval_sequence_call(
     super::seqcatalog::require_use(engine, &name, using)?;
     match func {
         ast::ScalarFunc::SequenceNext => super::seqcatalog::next_value(engine, id, &name),
-        ast::ScalarFunc::SequenceCurrent => Ok(engine.sequence_current(id)?),
+        ast::ScalarFunc::SequenceCurrent => engine
+            .sequence_current(id)
+            .map_err(|e| currval_error(e, &name)),
         ast::ScalarFunc::SequenceSet => {
             let value = match args.get(1).map(|a| eval::eval(a, &empty)).transpose()? {
                 Some(ast::Value::Int(v)) => v,
