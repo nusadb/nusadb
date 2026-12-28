@@ -993,7 +993,11 @@ fn analyze_sequence_function(
         Some(first) => bind_sequence_name(first, catalog)?,
         None => true,
     };
-    if !named && let Some(names) = super::sequence_answerer() {
+    // Where no body runs as the call is evaluated, a name computed as it runs, or one without a
+    // schema that nothing bound, would be read through the path of whoever runs the statement: the
+    // text answering for it resolves it instead (see `sequence_call_answered_by`).
+    let answered = !named || typed.first().is_some_and(names_sequence_without_schema);
+    if answered && let Some(names) = super::sequence_answerer() {
         return Ok(sequence_call_answered_by(func, typed, names));
     }
     Ok(TypedExpr {
@@ -1024,6 +1028,17 @@ fn bind_sequence_name(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<bool
     }
     bind_sequence_literal(arg, catalog)?;
     Ok(true)
+}
+
+/// Whether the sequence name `arg` is a literal without a schema, as one is left when nothing bound
+/// it ([`bind_sequence_literal`]): its sequence is found by a search path as the call runs.
+fn names_sequence_without_schema(arg: &TypedExpr) -> bool {
+    match &arg.kind {
+        TypedExprKind::Literal(ast::Value::Text(text)) => {
+            super::sequence_name_parts(text).is_none_or(|parts| parts.len() < 2)
+        },
+        _ => false,
+    }
 }
 
 /// The sequence call `func(args)`, whose name is computed as it runs, made to run as a statement of

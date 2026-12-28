@@ -1410,3 +1410,71 @@ async fn a_type_a_declaration_or_a_qualified_cast_names_holds_its_drop() {
         ok(&mut db.root, drop).await;
     }
 }
+
+/// A sequence a view, a row-level security policy or an inlined SQL function names as a literal
+/// without a schema, before any sequence of the name exists, is the definition's to resolve: once
+/// one exists it is read only when the definition's owner, a superuser or the role reading owns it.
+/// A third role's sequence of the name in the default schema is refused (`42501`), and the reader's
+/// own of the name, first on her path, is passed over.
+#[tokio::test]
+async fn a_sequence_a_definition_names_before_it_exists_is_held_to_its_owner() {
+    let mut db = Db::new().await;
+    ok(&mut db.root, "CREATE ROLE mallory LOGIN").await;
+    for sql in [
+        "CREATE SCHEMA app",
+        "ALTER SCHEMA app OWNER TO alice",
+        "CREATE SCHEMA os",
+        "ALTER SCHEMA os OWNER TO owner",
+        "GRANT CREATE ON SCHEMA public TO alice, mallory",
+    ] {
+        ok(&mut db.root, sql).await;
+    }
+    for sql in [
+        "GRANT USAGE ON SCHEMA app TO PUBLIC",
+        "CREATE VIEW app.v AS SELECT nextval('lseq') AS n",
+        "GRANT SELECT ON app.v TO PUBLIC",
+        "CREATE TABLE app.p (v INT)",
+        "INSERT INTO app.p VALUES (1)",
+        "ALTER TABLE app.p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pp ON app.p FOR SELECT USING (nextval('lseq') > 0)",
+        "GRANT SELECT ON app.p TO PUBLIC",
+        "CREATE FUNCTION app.nx() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('lseq') $$",
+        "GRANT EXECUTE ON FUNCTION app.nx() TO PUBLIC",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    let mut mallory = open(&db.engine, "mallory").await;
+    for sql in [
+        "CREATE SEQUENCE public.lseq START -50 MINVALUE -1000",
+        "GRANT ALL ON SEQUENCE public.lseq TO PUBLIC",
+    ] {
+        ok(&mut mallory, sql).await;
+    }
+    ok(&mut db.owner, "CREATE SEQUENCE os.lseq START 7000").await;
+    let reads = [
+        "SELECT n FROM app.v",
+        "SELECT count(*) FROM app.p",
+        "SELECT app.nx()",
+    ];
+    for path in ["\"$user\", public", "os, public"] {
+        ok(&mut db.owner, &format!("SET search_path = {path}")).await;
+        for sql in reads {
+            let message = refusal(&mut db.owner, sql, "42501").await;
+            assert!(message.contains("which mallory owns"), "{sql}: {message}");
+        }
+    }
+    assert_eq!(
+        one(&mut db.owner, "SELECT nextval('os.lseq')").await,
+        "7000"
+    );
+    ok(&mut mallory, "DROP SEQUENCE public.lseq").await;
+    for sql in [
+        "CREATE SEQUENCE public.lseq START 7",
+        "GRANT ALL ON SEQUENCE public.lseq TO PUBLIC",
+    ] {
+        ok(&mut db.alice, sql).await;
+    }
+    assert_eq!(one(&mut db.owner, "SELECT n FROM app.v").await, "7");
+    assert_eq!(one(&mut db.owner, "SELECT count(*) FROM app.p").await, "1");
+    assert_eq!(one(&mut db.owner, "SELECT app.nx()").await, "9");
+}
