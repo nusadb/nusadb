@@ -368,7 +368,7 @@ pub(super) fn upkeep(
         "",
         &view.name,
     )?
-    .with_types_of(&super::matview_types(engine, txn, &view.name)?);
+    .with_types_of(&super::matview_names(engine, txn, &view.name)?);
     // The body of a function the definition calls resolves its names by the function's own record,
     // never through the path of the session writing the base table.
     let catalog = ExecCatalog::for_stored_definition(

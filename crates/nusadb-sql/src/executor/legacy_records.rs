@@ -62,6 +62,7 @@ fn record_all(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<String>, Err
         let mut lines = super::function::record_legacy_functions(engine, txn)?;
         lines.extend(super::procedure::record_legacy_procedures(engine, txn)?);
         lines.extend(super::trigger::record_legacy_triggers(engine, txn)?);
+        lines.extend(super::seq_identity::record_legacy_definitions(engine, txn)?);
         let foreign = lines
             .iter()
             .filter(|line| line.starts_with(FOREIGN_LINE))
@@ -392,7 +393,9 @@ fn foreign_reason(names: Option<&RoutineNames>) -> Option<String> {
 /// earlier release made whose unqualified names were bound, as this release first opened the
 /// database, to objects that neither its owner nor a superuser owns, with those objects: the names
 /// of a routine body or trigger action found through its path, a sequence a routine body was bound
-/// to in its own schema, and a sequence a trigger's `WHEN` condition was bound to. Each was read so before the upgrade and stays bound; an operator
+/// to in its own schema, and a sequence a trigger's `WHEN` condition was bound to; and one per
+/// view, materialized view, policy and column default an earlier release made that names such a
+/// sequence by its name alone ([`super::seq_identity`]). Each was read so before the upgrade and stays bound; an operator
 /// reviews them, and replaces a routine that should read another object. Who sees which row is as
 /// for [`frozen_routines`].
 ///
@@ -402,12 +405,33 @@ pub(super) fn foreign_reads(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<super::Row>, Error> {
-    routine_rows(
+    let mut rows = routine_rows(
         engine,
         txn,
         foreign_reason,
         Some(|kept| foreign_reason(Some(kept))),
-    )
+    )?;
+    // The views, materialized views, policies and column defaults bound the same way, each shown
+    // to a role that owns it (the table of a policy or a default).
+    let book = super::info_access::book(engine, txn)?;
+    let mut keys = super::info_access::ObjectKeys::new(&book);
+    let mut definitions = book.definitions(engine, txn);
+    let catalog = ast::Value::Text(session_ctx::current_database());
+    for read in super::seq_identity::foreign_reads(engine, txn)? {
+        let owned = read.table.as_deref().unwrap_or(&read.name);
+        if !keys.owns_definition(&mut definitions, &read.schema, owned)? {
+            continue;
+        }
+        rows.push(vec![
+            catalog.clone(),
+            ast::Value::Text(read.schema),
+            ast::Value::Text(read.name),
+            ast::Value::Text(read.kind.to_owned()),
+            read.table.map_or(ast::Value::Null, ast::Value::Text),
+            ast::Value::Text(read.reads),
+        ]);
+    }
+    Ok(rows)
 }
 
 /// One row per function, procedure or trigger the session may see for which `reason` gives a text

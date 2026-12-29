@@ -1952,6 +1952,17 @@ made](#routines-and-triggers-an-earlier-release-made)). One that still has none,
 under `--skip-upgrade-checks`, counts as reading every relation whose name appears in its text
 outside literals and comments, in any schema.
 
+A view, a materialized view, a policy, a trigger's `WHEN` condition and a column default note each
+sequence they name with a constant (`nextval('ids')`, `nextval('app.ids'::regclass)`,
+`"nextval"(('ids'))`, and any other spelling of the same call) when they are made, as that sequence
+itself, not as its name: an unqualified name is resolved through the path of the role making the
+definition. `DROP SEQUENCE` and `DROP SCHEMA`, with or without `CASCADE`, are refused with `2BP01`
+while such a definition reads the sequence, however its text spells it. A definition only ever reads
+the sequence it noted. Should that sequence be gone and another made under its name since, which only
+a database an earlier release opened in between can hold, the definition fails with `42P01`
+(`sequence app.ids that this definition was made over no longer exists`) instead of reading the new
+one; replace the definition to read it.
+
 `CASCADE` drops a policy or trigger only when it is known to read what is dropped: its analysis or
 the record kept with it shows so, or its text names the relation with its schema right after `FROM`,
 `JOIN`, `INTO`, `UPDATE`, `TABLE`, `ONLY`, `USING` or `TRUNCATE`. One found only by its text (a

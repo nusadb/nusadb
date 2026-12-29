@@ -420,7 +420,7 @@ fn rows_where(
 
 /// The digest a row keeps of the text it was recorded from: the hex of the first 16 bytes of the
 /// text's SHA-256.
-fn digest(parts: &[&str]) -> String {
+pub(super) fn digest(parts: &[&str]) -> String {
     let joined = parts.join("\u{0}");
     let mut out = String::with_capacity(32);
     for byte in super::crypto::sha256(joined.as_bytes()).iter().take(16) {

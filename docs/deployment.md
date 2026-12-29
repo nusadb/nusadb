@@ -1991,6 +1991,23 @@ is recorded in a new catalog, `nusadb_dangling_policies`, which the release befo
 read: opened with that release again, such a policy reads whatever has been made under the name
 since, as it did there. Before going back, drop or redefine the policies the log named.
 
+The views, materialized views, policies, trigger `WHEN` conditions and column defaults an earlier
+release made are read again at the same open, under the bindings recorded for them and the path they
+were made under, and each sequence they call by a constant name is noted as that sequence, so that
+dropping it, or its schema, is refused while they read it (see [Views, sequences, domains, schemas,
+databases](sql-reference.md#views-sequences-domains-schemas-databases)). A definition that names, by its
+name alone, a sequence that neither its owner (the owner of the table, for a policy or a default) nor
+a superuser owns keeps reading it; the log names each in a `WARN` line (`view app.v reads the sequence
+app.ids, which mallory owns, not the owner of the view; it is listed in
+information_schema.nusadb_routine_foreign_reads`) and that listing shows it with the type `VIEW`,
+`MATERIALIZED VIEW`, `POLICY` or `COLUMN DEFAULT`. A sequence name such a definition computes is
+looked up at each use, as before. The notes are kept as rows the release before this one does not
+read, so the data format does not change. Opened with that release again, those definitions read
+their sequences by name, as they did there; a definition it replaced loses its note, and the next
+open with this release notes it again. A definition whose sequence that release let be dropped and
+made again by another role fails with `42P01` once this release opens the database, instead of
+reading the new sequence.
+
 If the routines cannot be recorded or the policies searched as the database opens, the database is
 not opened, the error is logged, and the next open tries again. To get at the data of a database
 that keeps failing so, start the server with `--skip-upgrade-checks`: both steps are skipped for

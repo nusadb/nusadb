@@ -1104,12 +1104,19 @@ fn sequence_call_answered_by(
 /// schema as any qualified name is, so that a stored definition or a routine body records it as
 /// reached when it is made, and a call checks it as any name its record does not hold. A name
 /// computed at run time is checked as the call resolves it.
+///
+/// Whatever its spelling, the sequence such a name finds is noted with its identity while a
+/// definition is being made ([`super::NameBindings::identities`]), and under a definition whose
+/// record noted one for it, the sequence found must still be that one: one made since under the
+/// name is refused (`42P01`), never read.
 fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(), Error> {
     let TypedExprKind::Literal(ast::Value::Text(text)) = &mut arg.kind else {
         return Ok(());
     };
     if let Some([schema, name]) = super::sequence_name_parts(text).as_deref() {
-        catalog.sequence_in(schema, name)?;
+        if catalog.sequence_in(schema, name)? {
+            sequence_identity(catalog, schema, name)?;
+        }
         return Ok(());
     }
     let quoted = text.contains('"');
@@ -1139,6 +1146,7 @@ fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(
         } else {
             format!("{schema}.{name}")
         };
+        sequence_identity(catalog, &schema, &name)?;
         return Ok(());
     }
     if !super::recording_bindings_now() {
@@ -1151,8 +1159,40 @@ fn bind_sequence_literal(arg: &mut TypedExpr, catalog: &dyn Catalog) -> Result<(
     for schema in schemas {
         if catalog.sequence_in(&schema, &name)? {
             super::note_binding(|names| names.bind_sequence(&name, &schema));
+            sequence_identity(catalog, &schema, &name)?;
             break;
         }
+    }
+    Ok(())
+}
+
+/// For the sequence `name` of `schema` a sequence function is called on by a name known now: note
+/// it with its identity while a definition is being made, and under a definition whose record noted
+/// an identity for it, refuse (`42P01`) a sequence that is not that one, which was made since the
+/// one the definition was made over was dropped or renamed away. A temporary sequence is neither
+/// noted nor checked: no definition that outlives the session keeps one. Nor is one a routine body
+/// names while it is recorded: a routine keeps the sequences it reached by name, and is judged by
+/// them as it runs.
+fn sequence_identity(catalog: &dyn Catalog, schema: &str, name: &str) -> Result<(), Error> {
+    if schema.starts_with(crate::TEMP_SCHEMA_PREFIX) {
+        return Ok(());
+    }
+    let recorded = catalog.recorded_sequence_id(schema, name);
+    let recording = super::recording_bindings_now() && !super::in_routine_body();
+    if recorded.is_none() && !recording {
+        return Ok(());
+    }
+    let found = catalog.sequence_id(schema, name)?;
+    if let Some(recorded) = recorded
+        && found != Some(recorded)
+    {
+        return Err(super::replaced_sequence_error(
+            &super::qualified_display(schema, name),
+            found.is_some(),
+        ));
+    }
+    if recording && let Some(id) = found {
+        super::note_binding(|names| names.note_identity(schema, name, id));
     }
     Ok(())
 }

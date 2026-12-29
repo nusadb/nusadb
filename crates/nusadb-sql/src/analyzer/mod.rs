@@ -64,7 +64,8 @@ pub(crate) use sql_function_body::{
 };
 use typecheck::*;
 pub use view_path::{
-    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, RoutineOf, Temporary, distrusted_schema,
+    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, RoutineOf, SequenceIdentity, Temporary,
+    decode_identities, distrusted_schema, encode_identities,
 };
 use window::*;
 
@@ -98,6 +99,27 @@ pub(crate) fn late_refusal(
          {label} once the object it should read exists",
         kind.word()
     )
+}
+
+/// The error a definition that noted the sequence `display` fails with once that sequence is gone:
+/// `made_again` when another sequence holds its name now.
+#[must_use]
+pub(crate) fn replaced_sequence_error(display: &str, made_again: bool) -> Error {
+    let message = if made_again {
+        format!(
+            "sequence {display} that this definition was made over no longer exists: a sequence \
+             made since under its name is another one; replace the definition to read it"
+        )
+    } else {
+        format!(
+            "sequence {display} that this definition was made over no longer exists; replace the \
+             definition once the sequence it should read exists"
+        )
+    };
+    Error::Coded {
+        message,
+        sqlstate: "42P01",
+    }
 }
 
 /// The refusal (`42P01`) of a call of the routine labelled `label` (a trigger's when it starts
@@ -334,6 +356,22 @@ pub trait Catalog {
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         let _ = (schema, name);
         Ok(false)
+    }
+
+    /// The identity the engine gave the sequence `name` of `schema`, or `None` when there is no
+    /// such sequence ([`SequenceIdentity`]). Default `None`; the production adapter asks the
+    /// engine.
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+        let _ = (schema, name);
+        Ok(None)
+    }
+
+    /// Under a stored definition whose record notes the sequences it names by identity
+    /// ([`NameBindings::identities`]), the identity it noted for the sequence `name` of `schema`;
+    /// `None` when it noted none for it. Default `None`.
+    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+        let _ = (schema, name);
+        None
     }
 
     /// The definition of a SQL scalar function named `name`, or `None` if no such function exists.
@@ -3314,15 +3352,28 @@ pub(crate) fn binding_stored_types<T>(
     sql: &str,
     analyze: impl FnOnce() -> Result<T, Error>,
 ) -> Result<(T, String), Error> {
+    binding_stored_names(sql, analyze).map(|(result, bound, _)| (result, bound))
+}
+
+/// [`binding_stored_types`], with the sequences the analysis found the text naming: each name it
+/// bound and each sequence it noted by identity ([`NameBindings::sequences_only`]).
+///
+/// # Errors
+/// What `analyze` returns; `sql` does not tokenize.
+pub(crate) fn binding_stored_names<T>(
+    sql: &str,
+    analyze: impl FnOnce() -> Result<T, Error>,
+) -> Result<(T, String, NameBindings), Error> {
     let (result, names) = recording_bindings(|| types_in_default_schema(analyze));
     let result = result?;
+    let sequences = names.sequences_only();
     if !names.binds_types() {
-        return Ok((result, sql.to_owned()));
+        return Ok((result, sql.to_owned(), sequences));
     }
     let bound = crate::parser::rewrite_type_names(sql, &mut |name| {
         names.type_schema(name).map(str::to_owned)
     })?;
-    Ok((result, bound))
+    Ok((result, bound, sequences))
 }
 
 /// The type reference that names the type filed under the key `key`, for a cast built from a
@@ -4330,6 +4381,19 @@ pub(crate) enum StoredText<'a> {
         /// The base type.
         ty: ColumnType,
     },
+}
+
+/// Analyze the text of a stored definition the way it is analyzed where it is used, and return the
+/// sequences it names by a name known now, whatever the spelling: each unqualified name bound, and
+/// each sequence with its identity ([`NameBindings::sequences_only`]). `None` when the text does
+/// not analyze.
+pub(crate) fn stored_sequences(
+    text: StoredText<'_>,
+    catalog: &dyn Catalog,
+) -> Option<NameBindings> {
+    let ((outcome, _), names) =
+        recording_bindings(|| reading_stored_text(true, || stored_calls(text, catalog)));
+    outcome.ok().map(|()| names.sequences_only())
 }
 
 /// Analyze the text of a stored definition the way it is analyzed where it is used, and return

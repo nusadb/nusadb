@@ -764,6 +764,9 @@ const fn reached_kind(kind: crate::analyzer::ReadKind) -> Kind {
 /// bound as `names` records (`None`: kept without a record), names the object `name` of `schema`
 /// of `kind`: qualified with its schema, bound to it, or (a name the record does not hold) as one of
 /// the default schema, where such a name of a type or of a definition without a record resolves.
+/// A sequence is named by a definition whose record notes the sequences it names by identity
+/// ([`crate::analyzer::NameBindings::identities_noted`]) when the note lists it, whatever the text
+/// spells; the text is read only for a definition without such a note.
 fn definition_names(
     sql: &str,
     names: Option<&crate::analyzer::NameBindings>,
@@ -771,6 +774,11 @@ fn definition_names(
     schema: &str,
     name: &str,
 ) -> bool {
+    if kind == Kind::Sequence
+        && let Some(names) = names.filter(|names| names.identities_noted())
+    {
+        return names.identity_of(schema, name).is_some();
+    }
     let bound = names.and_then(|names| bound_schema(names, kind, name));
     let default_named = bound.is_none()
         && schema == nusadb_core::PUBLIC_SCHEMA
@@ -785,10 +793,16 @@ fn definition_names(
                 ));
     };
     let spelling = spelling(&tokens, kind, schema, name);
+    // A sequence's name alone is a string literal a sequence function is given, never a word.
+    let alone_where_bound = if kind == Kind::Sequence {
+        spelling.alone
+    } else {
+        spelling.bare
+    };
     spelling.qualified
         || bound.map_or_else(
             || default_named && spelling.alone,
-            |b| b == schema && spelling.bare,
+            |b| b == schema && alone_where_bound,
         )
 }
 
@@ -1102,6 +1116,10 @@ pub(super) fn refuse_if_named(
 /// The first view, materialized view, policy or trigger outside the schemas being dropped that
 /// names the sequence or type (`kind`) `name` of `schema`; for a function, the first trigger whose
 /// action calls it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass per kind of definition, each a few lines, read in the order a drop names them"
+)]
 fn definition_naming(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -1137,9 +1155,11 @@ fn definition_naming(
             let (written, _) = crate::analyzer::split_qualified(key);
             let home = object_schema::filed_in(engine, txn, object_schema::VIEW, key)?
                 .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
+            let names = bindings.get(key);
             if !being_dropped(&home)
-                && spelled(def)
-                && definition_names(def, bindings.get(key), kind, schema, name)
+                && (spelled(def)
+                    || names.is_some_and(crate::analyzer::NameBindings::identities_noted))
+                && definition_names(def, names, kind, schema, name)
             {
                 return Ok(Some(Dependent::View(key.clone())));
             }
@@ -1148,10 +1168,10 @@ fn definition_naming(
     for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])? {
         if let [key, def] = row.as_slice() {
             let (home, _) = matview_parts(engine, txn, key)?;
-            if being_dropped(&home) || !spelled(def) {
+            if being_dropped(&home) || (kind != Kind::Sequence && !spelled(def)) {
                 continue;
             }
-            let types = super::matview_types(engine, txn, key)?;
+            let types = super::matview_names(engine, txn, key)?;
             if definition_names(def, Some(&types), kind, schema, name) {
                 return Ok(Some(Dependent::MaterializedView(key.clone())));
             }
@@ -1165,7 +1185,13 @@ fn definition_naming(
         let hit = [policy.using.as_deref(), policy.check.as_deref()]
             .into_iter()
             .flatten()
-            .any(|sql| spelled(sql) && definition_names(sql, names.as_ref(), kind, schema, name));
+            .any(|sql| {
+                (spelled(sql)
+                    || names
+                        .as_ref()
+                        .is_some_and(crate::analyzer::NameBindings::identities_noted))
+                    && definition_names(sql, names.as_ref(), kind, schema, name)
+            });
         if hit {
             return Ok(Some(Dependent::Policy(on_schema, table, policy.name)));
         }
@@ -1175,11 +1201,22 @@ fn definition_naming(
             continue;
         }
         // A `WHEN` reads no relation and binds no type: a type it names by name alone is the
-        // default schema's.
-        let when_hit = trig
-            .when
-            .as_deref()
-            .is_some_and(|when| spelled(when) && definition_names(when, None, kind, schema, name));
+        // default schema's. A sequence is named by one whose record is complete when the record
+        // holds it among what it reached, found by the analysis of the condition whatever the
+        // spelling; by the text of one without a record.
+        let when_hit = trig.when.as_deref().is_some_and(|when| {
+            trig.when_kept
+                .as_ref()
+                .filter(|_| kind == Kind::Sequence)
+                .map_or_else(
+                    || spelled(when) && definition_names(when, None, kind, schema, name),
+                    |kept| {
+                        kept.reached.iter().any(|(read, s, n)| {
+                            *read == crate::analyzer::ReadKind::Sequence && s == schema && n == name
+                        })
+                    },
+                )
+        });
         let action_hit = super::trigger::execute_function_target(&trig.action).is_none()
             && spelled(&trig.action)
             && record_reading(

@@ -200,6 +200,7 @@ mod recursive;
 mod rename;
 pub mod scan;
 mod script;
+mod seq_identity;
 mod seqcatalog;
 mod spill_grouping;
 mod spill_setop;
@@ -5870,7 +5871,8 @@ pub fn lookup_view_bindings(
     // release made again since (dropping and making it, or replacing it) has another row, since
     // the engine never gives a row's place to another, and is read as that release reads it.
     let _ = definition;
-    let Some(record) = load_view_def(engine, txn, VIEW_PATH_CATALOG, key)? else {
+    let (Some(record), note) = seq_identity::load_with_record(engine, txn, VIEW_PATH_CATALOG, key)?
+    else {
         return Ok(None);
     };
     let Some((made_at, bindings)) = split_binding_record(&record) else {
@@ -5885,7 +5887,15 @@ pub fn lookup_view_bindings(
         Some(tid) => Some(tid),
         None => view_def_tid(engine, txn, VIEW_CATALOG, key)?,
     };
-    Ok((at.map(tid_text).as_deref() == Some(made_at)).then_some(bindings))
+    if at.map(tid_text).as_deref() != Some(made_at) {
+        return Ok(None);
+    }
+    // The sequences it names, by identity, when it has a note written for the same row.
+    let noted = note.and_then(|text| seq_identity::read(&text, at));
+    Ok(Some(match noted {
+        Some(noted) => bindings.with_identities(noted.identities),
+        None => bindings,
+    }))
 }
 
 /// [`lookup_view_bindings`] for every plain view at once, by view key, in one pass over the view
@@ -5909,14 +5919,28 @@ pub(super) fn view_bindings(
             rows.insert(name.clone(), tid_text(tid));
         }
     }
+    let mut notes = std::collections::HashMap::new();
     let mut scan = engine.scan(txn, records.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
         if let [ast::Value::Text(name), ast::Value::Text(record)] =
             row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
-            && let Some((made_at, bindings)) = split_binding_record(record)
-            && rows.get(name).is_some_and(|at| at == made_at)
         {
-            out.insert(name.clone(), bindings);
+            if let Some(view) = seq_identity::noted_key(name) {
+                notes.insert(view.to_owned(), record.clone());
+            } else if let Some((made_at, bindings)) = split_binding_record(record)
+                && rows.get(name).is_some_and(|at| at == made_at)
+            {
+                out.insert(name.clone(), bindings);
+            }
+        }
+    }
+    // The sequences each one names, by identity, from a note written for the same row.
+    for (view, bindings) in &mut out {
+        if let Some(noted) = notes
+            .get(view)
+            .and_then(|text| seq_identity::read_at(text, rows.get(view).map(String::as_str)))
+        {
+            *bindings = std::mem::take(bindings).with_identities(noted.identities);
         }
     }
     Ok(out)
@@ -5958,13 +5982,26 @@ fn move_policy_records(
     old: &str,
     new: &str,
 ) -> Result<(), Error> {
-    for catalog in [POLICY_BINDINGS_CATALOG, DANGLING_POLICIES_CATALOG] {
-        let record = load_view_def(engine, txn, catalog, old)?;
-        delete_view_def(engine, txn, catalog, new)?;
-        if let Some(record) = record {
-            delete_view_def(engine, txn, catalog, old)?;
-            store_view_def(engine, txn, catalog, new, &record)?;
+    let (record, note) =
+        seq_identity::load_with_record_at(engine, txn, POLICY_BINDINGS_CATALOG, old)?;
+    let old_at = record.as_ref().map(|(at, _)| *at);
+    let noted = note.and_then(|text| seq_identity::read(&text, old_at));
+    seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, old)?;
+    seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, new)?;
+    delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, new)?;
+    if let Some((_, record)) = record {
+        delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, old)?;
+        let at = store_view_def_at(engine, txn, POLICY_BINDINGS_CATALOG, new, &record)?;
+        // The sequences it names by identity follow the record to its new row.
+        if let Some(noted) = noted {
+            seq_identity::store(engine, txn, POLICY_BINDINGS_CATALOG, new, &noted, at)?;
         }
+    }
+    let record = load_view_def(engine, txn, DANGLING_POLICIES_CATALOG, old)?;
+    delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, new)?;
+    if let Some(record) = record {
+        delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, old)?;
+        store_view_def(engine, txn, DANGLING_POLICIES_CATALOG, new, &record)?;
     }
     Ok(())
 }
@@ -6076,12 +6113,15 @@ fn store_policy_bindings(
         p.check.as_deref().unwrap_or_default(),
         p.bindings.encode()
     );
-    store_view_def(
+    let key = policy_binding_key(&p.schema, &p.table, &p.name);
+    let at = store_view_def_at(engine, txn, POLICY_BINDINGS_CATALOG, &key, &record)?;
+    seq_identity::store(
         engine,
         txn,
         POLICY_BINDINGS_CATALOG,
-        &policy_binding_key(&p.schema, &p.table, &p.name),
-        &record,
+        &key,
+        &seq_identity::Noted::of(p.bindings.identities().to_vec()),
+        at,
     )
 }
 
@@ -6099,7 +6139,7 @@ pub fn lookup_policy_bindings(
     table: &str,
     policy: &crate::PolicyDef,
 ) -> Result<Option<crate::analyzer::NameBindings>, Error> {
-    let Some(record) = load_view_def(
+    let (Some((at, record)), note) = seq_identity::load_with_record_at(
         engine,
         txn,
         POLICY_BINDINGS_CATALOG,
@@ -6108,17 +6148,31 @@ pub fn lookup_policy_bindings(
     else {
         return Ok(None);
     };
+    let noted = note.and_then(|text| seq_identity::read(&text, Some(at)));
+    Ok(
+        policy_record_bindings(&record, policy).map(|bindings| match noted {
+            Some(noted) => bindings.with_identities(noted.identities),
+            None => bindings,
+        }),
+    )
+}
+
+/// The bindings the record `record` of `policy` holds, if it was made for its texts.
+fn policy_record_bindings(
+    record: &str,
+    policy: &crate::PolicyDef,
+) -> Option<crate::analyzer::NameBindings> {
     let mut parts = record.splitn(3, '\u{0}');
     let (Some(using), Some(check), Some(encoded)) = (parts.next(), parts.next(), parts.next())
     else {
-        return Ok(None);
+        return None;
     };
     if using != policy.using.as_deref().unwrap_or_default()
         || check != policy.check.as_deref().unwrap_or_default()
     {
-        return Ok(None);
+        return None;
     }
-    Ok(crate::analyzer::NameBindings::decode(encoded))
+    crate::analyzer::NameBindings::decode(encoded)
 }
 
 /// Production adapter: whether `schema` holds a sequence named `name` (see
@@ -6135,6 +6189,24 @@ pub fn sequence_in(
     let key = crate::analyzer::qualified_display(schema, name);
     Ok(engine.lookup_sequence(&key)?.is_some()
         && filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?)
+}
+
+/// Production adapter: the identity of the sequence `name` of `schema` (see
+/// [`Catalog::sequence_id`](crate::Catalog::sequence_id)).
+///
+/// # Errors
+/// Propagates catalog storage errors.
+pub fn sequence_id(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+) -> Result<Option<u64>, Error> {
+    let key = crate::analyzer::qualified_display(schema, name);
+    let Some(id) = engine.lookup_sequence(&key)? else {
+        return Ok(None);
+    };
+    Ok(filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?.then_some(id.0))
 }
 
 /// A row's place as the view search-path catalog records it.
@@ -7057,6 +7129,7 @@ fn delete_policy_row(
     }
     let key = policy_binding_key(schema, table, name);
     delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+    seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
     delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     Ok(present)
 }
@@ -7092,6 +7165,7 @@ pub(super) fn delete_policies_for_table(
     for name in names {
         let key = policy_binding_key(schema, table, &name);
         delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+        seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
         delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     }
     Ok(())
@@ -7827,6 +7901,13 @@ impl crate::Catalog for ExecCatalog<'_> {
             .map(str::to_owned)
     }
 
+    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+        if self.follows_session() {
+            return None;
+        }
+        self.names.as_ref()?.identity_of(schema, name)
+    }
+
     // A definition read under its record calls the function its record names, and a function
     // name the record does not hold is the default schema's, as for a view. A routine body's names
     // are its own.
@@ -7996,6 +8077,10 @@ impl crate::Catalog for ExecCatalog<'_> {
 
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         sequence_in(self.engine, self.txn, schema, name)
+    }
+
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+        sequence_id(self.engine, self.txn, schema, name)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
@@ -8437,6 +8522,10 @@ impl crate::Catalog for SessionCatalog<'_> {
 
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         sequence_in(self.engine, self.txn, schema, name)
+    }
+
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+        sequence_id(self.engine, self.txn, schema, name)
     }
 
     fn lookup_function(&self, name: &str) -> Result<Option<crate::FunctionDef>, Error> {
@@ -9229,6 +9318,30 @@ fn replace_target_owner(
 /// `CREATE MATERIALIZED VIEW`: run the body once and store its rows in a backing table named
 /// after the view, so reads are ordinary table scans, and record its defining SQL so it can be
 /// refreshed. `OR REPLACE` replaces an existing materialized view; otherwise a name clash errors.
+/// Keep in the catalogs what the materialized view `p`, over the backing table `table_id`, was made
+/// with: its definition, the sequences it reads by identity, its schema, search path and bindings,
+/// and the relations it reads.
+fn record_materialized_view(
+    p: &PhysicalMaterializedView,
+    table_id: nusadb_core::TableId,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    let at = store_view_def_at(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
+    seq_identity::store(
+        engine,
+        txn,
+        MATVIEW_TYPES_CATALOG,
+        &p.name,
+        &seq_identity::Noted::of(p.functions.identities().to_vec()),
+        at,
+    )?;
+    object_schema::record(engine, txn, object_schema::MATVIEW, &p.name, &p.schema)?;
+    store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
+    store_matview_types(engine, txn, &p.name, &p.functions)?;
+    matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)
+}
+
 fn run_create_materialized_view(
     p: PhysicalMaterializedView,
     engine: &dyn StorageEngine,
@@ -9329,11 +9442,7 @@ fn run_create_materialized_view(
     while let Some(row) = rows.try_next()? {
         engine.insert(txn, table_id, &row::encode(&row, &schema)?)?;
     }
-    store_view_def(engine, txn, MATVIEW_CATALOG, &p.name, &p.definition_sql)?;
-    object_schema::record(engine, txn, object_schema::MATVIEW, &p.name, &p.schema)?;
-    store_matview_search_path(engine, txn, &p.name, &p.search_path)?;
-    store_matview_types(engine, txn, &p.name, &p.functions)?;
-    matview_tables::record(engine, txn, table_id, &p.name, &p.tables, &p.views)?;
+    record_materialized_view(&p, table_id, engine, txn)?;
     // The functions the body calls are the ones its creation resolved, whatever the search path
     // of a later refresh.
     routine_deps::record_made_matview(engine, txn, &p.name, &p.functions)?;
@@ -9443,12 +9552,22 @@ pub(super) fn rename_materialized_view(
 ) -> Result<(), Error> {
     object_schema::forget(engine, txn, object_schema::MATVIEW, old)?;
     object_schema::record(engine, txn, object_schema::MATVIEW, new, schema)?;
+    let old_at = view_def_tid(engine, txn, MATVIEW_CATALOG, old)?;
     for catalog in [MATVIEW_CATALOG, MATVIEW_PATH_CATALOG, MATVIEW_TYPES_CATALOG] {
         if let Some(def) = load_view_def(engine, txn, catalog, old)? {
             delete_view_def(engine, txn, catalog, old)?;
             store_view_def(engine, txn, catalog, new, &def)?;
         }
     }
+    // The sequences it names by identity follow its definition to its new row.
+    let new_at = view_def_tid(engine, txn, MATVIEW_CATALOG, new)?;
+    seq_identity::rename(
+        engine,
+        txn,
+        MATVIEW_TYPES_CATALOG,
+        (old, old_at),
+        (new, new_at),
+    )?;
     if let Some(view) = ivm::registration_of(engine, txn, old)? {
         ivm::unregister_ivm_view(engine, txn, old)?;
         ivm::register_ivm_view(engine, txn, new, table, &view.base)?;
@@ -9533,6 +9652,31 @@ pub(super) fn matview_types(
     Ok(load_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name)?
         .and_then(|encoded| crate::analyzer::NameBindings::decode(&encoded))
         .unwrap_or_default())
+}
+
+/// The type bindings materialized view `name` was created with ([`matview_types`]), with the
+/// sequences it names by identity when it has a note written for its definition's row.
+pub(super) fn matview_names(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<crate::analyzer::NameBindings, Error> {
+    let types = matview_types(engine, txn, name)?;
+    Ok(match matview_noted(engine, txn, name)? {
+        Some(noted) => types.with_identities(noted.identities),
+        None => types,
+    })
+}
+
+/// What materialized view `name` notes of the sequences it names, when it has a note written for
+/// its definition's row.
+fn matview_noted(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+) -> Result<Option<seq_identity::Noted>, Error> {
+    let at = view_def_tid(engine, txn, MATVIEW_CATALOG, name)?;
+    seq_identity::load(engine, txn, MATVIEW_TYPES_CATALOG, name, at)
 }
 
 /// The `search_path` materialized view `name` was created under.
@@ -9872,7 +10016,15 @@ fn store_view_bindings(
         object_schema::mark_schema_type_names(engine, txn)?;
     }
     let record = format!("{BINDING_RECORD}{}\u{0}{}", tid_text(at), bindings.encode());
-    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)
+    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
+    seq_identity::store(
+        engine,
+        txn,
+        VIEW_PATH_CATALOG,
+        name,
+        &seq_identity::Noted::of(bindings.identities().to_vec()),
+        at,
+    )
 }
 
 /// The mark a view's binding record starts with, which no search-path record of an unreleased
@@ -9963,7 +10115,7 @@ fn run_refresh_materialized_view(
         "",
         name,
     )?
-    .with_types_of(&matview_types(engine, txn, name)?);
+    .with_types_of(&matview_names(engine, txn, name)?);
     let count = session_ctx::acting_as(&owner, || {
         let catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path)
             .reading(bound)
@@ -10322,6 +10474,7 @@ fn forget_materialized_view(
     delete_view_def(engine, txn, MATVIEW_CATALOG, name)?;
     delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
     delete_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
+    seq_identity::forget(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
     let (schema, bare) = matview_parts(engine, txn, name)?;
     object_schema::forget(engine, txn, object_schema::MATVIEW, name)?;
     ivm::unregister_ivm_view(engine, txn, name)?;
@@ -10497,6 +10650,7 @@ fn drop_view(
         delete_view_def(engine, txn, VIEW_SECURITY_CATALOG, &p.name)?;
         // Forget the search path it was made under (no-op for one made without a record).
         delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
+        seq_identity::forget(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
         comment::forget(engine, txn, &comment::view_key(&p.name))?;
     }
     if removed && let Some(object) = owner_key {

@@ -169,10 +169,27 @@ pub(super) fn filed_in(
     if !key.contains('.') {
         return Ok(None);
     }
-    Ok(rows(engine, txn)?
-        .into_iter()
-        .find(|(_, k, name, _)| k == kind && name == key)
-        .map(|(_, _, _, schema)| schema))
+    let Found::Catalog(catalog) = find(engine, txn)? else {
+        return Ok(None);
+    };
+    // Only a row holding the key's bytes can be its row, so the others are not decoded.
+    let mut scan = engine.scan(txn, catalog)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, key) {
+            continue;
+        }
+        if let [
+            ast::Value::Text(k),
+            ast::Value::Text(name),
+            ast::Value::Text(schema),
+        ] = row::decode(&bytes, &CATALOG_SCHEMA)?.as_slice()
+            && k == kind
+            && name == key
+        {
+            return Ok(Some(schema.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// Before the catalogs first file a type, a domain or a materialized view in a schema other than

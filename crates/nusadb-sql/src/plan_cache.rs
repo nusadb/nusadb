@@ -453,6 +453,12 @@ impl Catalog for RecordingCatalog<'_> {
     fn sequence_in(&self, schema: &str, name: &str) -> Result<bool, Error> {
         self.inner.sequence_in(schema, name)
     }
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+        self.inner.sequence_id(schema, name)
+    }
+    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+        self.inner.recorded_sequence_id(schema, name)
+    }
     fn lookup_composite(
         &self,
         name: &str,

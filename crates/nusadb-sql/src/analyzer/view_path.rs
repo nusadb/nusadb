@@ -49,6 +49,84 @@ pub struct NameBindings {
     sequences: Vec<(String, String)>,
     functions: Vec<(String, String)>,
     types: Vec<(String, String)>,
+    /// Each sequence the definition calls a sequence function on by a name known when it was made,
+    /// whatever its spelling, with the identity the engine gave it ([`SequenceIdentity`]). Never
+    /// part of [`Self::encode`], whose text a release that predates it reads: a record keeps it
+    /// apart ([`encode_identities`]) and the catalog adapter puts it back when it reads the record.
+    identities: Vec<SequenceIdentity>,
+    /// Whether [`Self::identities`] is what a note kept.
+    ///
+    /// A note lists every sequence the definition names by a name known when it was made, so a
+    /// sequence it does not list is one it does not read.
+    noted: bool,
+}
+
+/// One sequence a stored definition reads by a name known when it was made.
+///
+/// The definition calls `nextval`, `currval` or `setval` on it. Its identity is the one the engine
+/// gave it, which no other sequence is ever given: the definition reads that sequence and no
+/// other, and a sequence made later under the name is another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceIdentity {
+    /// The schema of the sequence.
+    pub schema: String,
+    /// The name of the sequence in its schema.
+    pub name: String,
+    /// The identity the engine gave the sequence.
+    pub id: u64,
+}
+
+/// The letter [`encode_identities`] writes before each sequence, the one a routine record writes the
+/// kind of a sequence it reached as.
+const IDENTITY_LETTER: char = 's';
+
+/// `identities` as text, ended by a NUL.
+///
+/// Each is the letter `s`, its schema and its name, each written as its byte length, a colon, and
+/// the bytes, and its identity; the whole is written as its byte length, a colon, and the bytes,
+/// the way a routine record writes the objects it reached.
+#[must_use]
+pub fn encode_identities(identities: &[SequenceIdentity]) -> String {
+    let parts: Vec<String> = identities
+        .iter()
+        .map(|i| {
+            let mut part = String::from(IDENTITY_LETTER);
+            push_parts(&mut part, [&i.schema, &i.name]);
+            part.push_str(&i.id.to_string());
+            part
+        })
+        .collect();
+    let mut out = String::new();
+    push_parts(&mut out, &parts);
+    out.push('\u{0}');
+    out
+}
+
+/// The identities [`encode_identities`] wrote at the start of `text`, and what follows them; `None`
+/// for text it did not write.
+#[must_use]
+pub fn decode_identities(text: &str) -> Option<(Vec<SequenceIdentity>, &str)> {
+    let (parts, rest) = read_parts(text)?;
+    let identities = parts
+        .iter()
+        .map(|part| {
+            let mut rest = part.strip_prefix(IDENTITY_LETTER)?;
+            let mut text = || -> Option<String> {
+                let (len, tail) = rest.split_once(':')?;
+                let len: usize = len.parse().ok()?;
+                let value = tail.get(..len)?.to_owned();
+                rest = tail.get(len..)?;
+                Some(value)
+            };
+            let (schema, name) = (text()?, text()?);
+            Some(SequenceIdentity {
+                schema,
+                name,
+                id: rest.parse().ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((identities, rest))
 }
 
 impl NameBindings {
@@ -102,6 +180,49 @@ impl NameBindings {
         !self.types.is_empty()
     }
 
+    /// Each sequence the definition names by a name known when it was made, with its identity
+    /// ([`SequenceIdentity`]).
+    #[must_use]
+    pub fn identities(&self) -> &[SequenceIdentity] {
+        &self.identities
+    }
+
+    /// The identity the record gives the sequence `name` of `schema`, if it names it.
+    #[must_use]
+    pub fn identity_of(&self, schema: &str, name: &str) -> Option<u64> {
+        self.identities
+            .iter()
+            .find(|i| i.schema == schema && i.name == name)
+            .map(|i| i.id)
+    }
+
+    /// These bindings with the sequences `identities` names put back, as a record keeps them apart
+    /// from the bindings ([`encode_identities`]).
+    #[must_use]
+    pub fn with_identities(mut self, identities: Vec<SequenceIdentity>) -> Self {
+        self.identities = identities;
+        self.noted = true;
+        self
+    }
+
+    /// Whether the sequences it notes by identity ([`Self::identities`]) are every one the
+    /// definition names by a name known when it was made, as a note kept them.
+    #[must_use]
+    pub const fn identities_noted(&self) -> bool {
+        self.noted
+    }
+
+    /// Note the sequence `name` of `schema`, whose identity is `id`, unless it is noted already.
+    pub(crate) fn note_identity(&mut self, schema: &str, name: &str, id: u64) {
+        if self.identity_of(schema, name).is_none() {
+            self.identities.push(SequenceIdentity {
+                schema: schema.to_owned(),
+                name: name.to_owned(),
+                id,
+            });
+        }
+    }
+
     fn find<'a>(entries: &'a [(String, String)], name: &str) -> Option<&'a str> {
         entries
             .iter()
@@ -109,13 +230,26 @@ impl NameBindings {
             .map(|(_, schema)| schema.as_str())
     }
 
-    /// The function and type bindings alone: what a definition whose relations are recorded
-    /// another way keeps of its names.
+    /// The function and type bindings alone, with the sequences noted by identity: what a
+    /// definition whose relations are recorded another way keeps of its names.
     #[must_use]
     pub fn functions_only(&self) -> Self {
         Self {
             functions: self.functions.clone(),
             types: self.types.clone(),
+            identities: self.identities.clone(),
+            noted: self.noted,
+            ..Self::default()
+        }
+    }
+
+    /// The sequence bindings alone, with the sequences noted by identity.
+    #[must_use]
+    pub fn sequences_only(&self) -> Self {
+        Self {
+            sequences: self.sequences.clone(),
+            identities: self.identities.clone(),
+            noted: self.noted,
             ..Self::default()
         }
     }
@@ -129,12 +263,17 @@ impl NameBindings {
         }
     }
 
-    /// These bindings with the type bindings of `other` added where these hold none of the name.
+    /// These bindings with the type bindings of `other` added where these hold none of the name,
+    /// and the sequences `other` notes by identity.
     #[must_use]
     pub fn with_types_of(mut self, other: &Self) -> Self {
         for (name, schema) in &other.types {
             self.bind_type(name, schema);
         }
+        for identity in &other.identities {
+            self.note_identity(&identity.schema, &identity.name, identity.id);
+        }
+        self.noted |= other.noted;
         self
     }
 
@@ -155,6 +294,13 @@ impl NameBindings {
             sequences: keep(&self.sequences),
             functions: keep(&self.functions),
             types: keep(&self.types),
+            identities: self
+                .identities
+                .iter()
+                .filter(|i| !i.schema.starts_with(crate::TEMP_SCHEMA_PREFIX))
+                .cloned()
+                .collect(),
+            noted: self.noted,
         }
     }
 
@@ -173,6 +319,13 @@ impl NameBindings {
             sequences: keep(&self.sequences),
             functions: keep(&self.functions),
             types: keep(&self.types),
+            identities: self
+                .identities
+                .iter()
+                .filter(|i| i.schema != schema)
+                .cloned()
+                .collect(),
+            noted: self.noted,
         }
     }
 
@@ -191,6 +344,10 @@ impl NameBindings {
         for (name, schema) in &other.types {
             self.bind_type_in_body(name, schema);
         }
+        for identity in &other.identities {
+            self.note_identity(&identity.schema, &identity.name, identity.id);
+        }
+        self.noted |= other.noted;
         self
     }
 
@@ -225,6 +382,8 @@ impl NameBindings {
             sequences: redirect(&self.sequences),
             functions: redirect(&self.functions),
             types: redirect(&self.types),
+            identities: self.identities.clone(),
+            noted: self.noted,
         }
     }
 
@@ -509,6 +668,11 @@ const ROUTINE_RECORD_WITH_OWNERS: char = '2';
 /// bound to as an earlier release left it, and the bindings.
 const ROUTINE_RECORD_COMPLETE: char = '3';
 
+/// The mark of a complete routine record that also keeps the sequences its text names by a name
+/// known when it was made, with their identities ([`NameBindings::identities`]), before the
+/// bindings: what a trigger's `WHEN` condition keeps.
+const ROUTINE_RECORD_WITH_IDENTITIES: char = '4';
+
 /// The owner a record notes for a schema that did not exist when it was kept.
 ///
 /// It is a NUL, which no role's name holds. Such a schema counts only while the routine's owner or
@@ -549,9 +713,16 @@ impl RoutineNames {
     /// way, a NUL, each object it reached (its kind's letter, its schema, a NUL and its name) the
     /// same way, a NUL, each object of [`Self::foreign`] the same way, a NUL, and the
     /// [`NameBindings::encode`] text.
+    /// A record whose bindings note sequences by identity ([`NameBindings::identities`]) is marked
+    /// `4` instead, and keeps them ([`encode_identities`]) before the bindings.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut out = String::from(ROUTINE_RECORD_COMPLETE);
+        let with_identities = !self.bindings.identities.is_empty();
+        let mut out = String::from(if with_identities {
+            ROUTINE_RECORD_WITH_IDENTITIES
+        } else {
+            ROUTINE_RECORD_COMPLETE
+        });
         push_parts(&mut out, &self.path);
         out.push('\u{0}');
         push_parts(
@@ -575,6 +746,9 @@ impl RoutineNames {
         out.push('\u{0}');
         push_parts(&mut out, &self.foreign);
         out.push('\u{0}');
+        if with_identities {
+            out.push_str(&encode_identities(&self.bindings.identities));
+        }
         out.push_str(&self.bindings.encode());
         out
     }
@@ -591,7 +765,11 @@ impl RoutineNames {
                 ..Self::default()
             });
         }
-        let (complete, rest) = if let Some(rest) = text.strip_prefix(ROUTINE_RECORD_COMPLETE) {
+        let with_identities = text.starts_with(ROUTINE_RECORD_WITH_IDENTITIES);
+        let (complete, rest) = if let Some(rest) = text
+            .strip_prefix(ROUTINE_RECORD_COMPLETE)
+            .or_else(|| text.strip_prefix(ROUTINE_RECORD_WITH_IDENTITIES))
+        {
             (true, rest)
         } else {
             (false, text.strip_prefix(ROUTINE_RECORD_WITH_OWNERS)?)
@@ -630,8 +808,18 @@ impl RoutineNames {
         } else {
             (None, Vec::new(), Vec::new(), rest)
         };
+        let (identities, bindings) = if with_identities {
+            let (identities, bindings) = decode_identities(bindings)?;
+            (Some(identities), bindings)
+        } else {
+            (None, bindings)
+        };
+        let bindings = NameBindings::decode(bindings)?;
         Some(Self {
-            bindings: NameBindings::decode(bindings)?,
+            bindings: match identities {
+                Some(identities) => bindings.with_identities(identities),
+                None => bindings,
+            },
             path,
             owners,
             frozen,
@@ -653,7 +841,9 @@ impl RoutineNames {
     #[must_use]
     pub fn decode_kept(text: &str) -> (Option<Self>, bool) {
         let names = Self::decode(text);
-        let complete = names.is_some() && text.starts_with(ROUTINE_RECORD_COMPLETE);
+        let complete = names.is_some()
+            && (text.starts_with(ROUTINE_RECORD_COMPLETE)
+                || text.starts_with(ROUTINE_RECORD_WITH_IDENTITIES));
         (names, complete)
     }
 
@@ -1371,6 +1561,17 @@ impl Catalog for Bound<'_> {
         }
         self.sequence(name).map(str::to_owned)
     }
+    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+        if let Some(body) = self.answering_body() {
+            return body.names.bindings.identity_of(schema, name);
+        }
+        if self.body.is_some() {
+            return self.inner.recorded_sequence_id(schema, name);
+        }
+        self.names
+            .identity_of(schema, name)
+            .or_else(|| self.inner.recorded_sequence_id(schema, name))
+    }
     // A routine body calls the function its record binds the name to; any other name is looked up
     // in its kept path ([`Catalog::lookup_function`]).
     fn bound_function(&self, name: &str) -> Option<String> {
@@ -1560,6 +1761,12 @@ impl Catalog for Bound<'_> {
             self.reach(ReadKind::Sequence, schema, name)?;
         }
         Ok(found)
+    }
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+        if schema == REFUSED_SCHEMA || self.shut(schema) {
+            return Ok(None);
+        }
+        self.inner.sequence_id(schema, name)
     }
     fn lookup_policy_bindings(
         &self,
@@ -1779,6 +1986,36 @@ mod tests {
             };
             assert_eq!(RoutineNames::decode(&unreadable.encode()), Some(unreadable));
         }
+        // A record noting sequences by identity is marked so, keeps them before its bindings, and
+        // reads back with them as a complete record; one noting none is written as before.
+        let mut noted = bindings.clone();
+        noted.note_identity("app", "ids", 7);
+        noted.note_identity("s:1\u{0}", "n\u{1}2", 12);
+        let names = RoutineNames {
+            bindings: noted,
+            path: vec!["public".to_owned()],
+            reached: vec![(ReadKind::Sequence, "app".to_owned(), "ids".to_owned())],
+            ..RoutineNames::default()
+        };
+        let text = names.encode();
+        assert!(text.starts_with('4'));
+        let read = RoutineNames::decode(&text).unwrap();
+        assert_eq!(read.bindings.identities(), names.bindings.identities());
+        assert!(read.bindings.identities_noted());
+        assert_eq!(read.bindings.encode(), names.bindings.encode());
+        assert!(RoutineNames::is_complete(&text));
+        assert!(RoutineNames::decode_kept(&text).1);
+        let plain = RoutineNames {
+            bindings: bindings.clone(),
+            ..RoutineNames::default()
+        };
+        assert!(plain.encode().starts_with('3'));
+        assert!(
+            !RoutineNames::decode(&plain.encode())
+                .unwrap()
+                .bindings
+                .identities_noted()
+        );
         // A record of the second form, which did not note absent schemas, reads but is to be
         // completed.
         let second = format!("23:app\u{0}3:app4:root\u{0}{}", bindings.encode());

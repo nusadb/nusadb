@@ -218,11 +218,12 @@ pub(super) fn run_create_trigger(
     };
     // A type the `WHEN` condition names by name alone, and a sequence it names as a literal, is
     // found through the search path of the session making the trigger, and stored with its schema.
-    let when = plan
+    let (when, when_noted) = plan
         .when
         .as_deref()
         .map(|when| bind_when_types(when, plan, engine, txn))
-        .transpose()?;
+        .transpose()?
+        .map_or((None, None), |(when, noted)| (Some(when), noted));
     // The `WHEN` condition must analyze, as the reference requires: a function it calls is found
     // now, through the search path of the session making the trigger, and recorded.
     let made = super::routine_deps::make_trigger(
@@ -237,7 +238,7 @@ pub(super) fn run_create_trigger(
     if let Some(when) = when.as_deref() {
         check_when_rows(plan, when, engine, txn)?;
     }
-    let when_kept = when_kept_text(engine, txn, &made, when.as_deref())?;
+    let when_kept = when_kept_text(engine, txn, &made, when.as_deref(), when_noted)?;
     let cat = ensure_trigger_catalog(engine, txn)?;
     delete_trigger_row(engine, txn, &plan.schema, &plan.table, &plan.name)?;
     let events: Vec<&str> = plan.events.iter().map(|e| e.as_str()).collect();
@@ -441,6 +442,10 @@ pub(super) fn record_legacy_triggers(
 ///
 /// # Errors
 /// Propagates storage errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "reads, binds and rewrites each condition in one pass, as the steps share its row"
+)]
 fn record_legacy_conditions(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -527,7 +532,15 @@ fn record_legacy_conditions(
             &table,
             &name,
         )?;
-        let mut kept = made_when_record(engine, txn, calls, &when)?;
+        let noted = legacy_condition_sequences(
+            engine,
+            txn,
+            (&when, &schema, &table),
+            (&label, &table_owner),
+            &mut foreign,
+            &mut lines,
+        )?;
+        let mut kept = made_when_record(engine, txn, calls, &when, noted)?;
         kept.foreign = foreign;
         if let Some(slot) = row.get_mut(5) {
             *slot = ast::Value::Text(when);
@@ -540,6 +553,65 @@ fn record_legacy_conditions(
         })?;
     }
     Ok(lines)
+}
+
+/// Every sequence the `WHEN` condition `when` of a trigger an earlier release made on `table` of
+/// `schema` names by a name known now, whatever the spelling, read as that release read it as the
+/// trigger fired: through the default schema. Each it names by a name alone that neither
+/// `table_owner` nor a superuser owns is added to `foreign` and reported in `lines` under `label`,
+/// unless `foreign` holds it already.
+///
+/// # Errors
+/// Propagates storage errors.
+fn legacy_condition_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    (when, schema, table): (&str, &str, &str),
+    (label, table_owner): (&str, &str),
+    foreign: &mut Vec<String>,
+    lines: &mut Vec<String>,
+) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+    // Every sequence it names by a name known now, whatever the spelling, read as an earlier
+    // release read it as the trigger fired: through the default schema.
+    let noted = engine
+        .lookup_table_as_of_in(txn, schema, table)?
+        .and_then(|on| {
+            when_sequence_names(
+                when,
+                &on,
+                vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+                engine,
+                txn,
+            )
+        });
+    // A sequence it names with its schema is the one it asked for, whoever owns it.
+    for identity in noted.iter().flat_map(|names| {
+        names
+            .identities()
+            .iter()
+            .filter(|i| names.sequence_schema(&i.name) == Some(i.schema.as_str()))
+    }) {
+        let seen = format!("sequence {}.{}", identity.schema, identity.name);
+        if foreign.contains(&seen) {
+            continue;
+        }
+        if let Some(owner) = super::legacy_records::foreign_owner(
+            engine,
+            txn,
+            ast::ObjectKind::Sequence,
+            &super::function::routine_key(&identity.schema, &identity.name),
+            table_owner,
+        )? {
+            lines.push(format!(
+                "{label}: its WHEN condition reads the sequence {}.{}, which {owner} owns, \
+                     not the owner of the table; it is listed in \
+                     information_schema.nusadb_routine_foreign_reads",
+                identity.schema, identity.name
+            ));
+            foreign.push(seen);
+        }
+    }
+    Ok(noted)
 }
 
 /// Note `new` instead of `old` as the owner of each schema the action record or the `WHEN` record of
@@ -1053,7 +1125,10 @@ pub(super) fn when_calls(
 /// default schema written with that schema, since the condition is read with the default schema as
 /// its search path when the trigger fires ([`crate::analyzer::binding_stored_types`]). A condition
 /// that does not analyze is kept as written, for [`super::routine_deps::make_trigger`] to refuse.
-/// Each sequence it names as a literal is then bound too ([`bind_when_sequences`]).
+/// Each sequence it names as a literal is then bound too ([`bind_when_sequences`]). With it, the
+/// sequences the analysis found it naming by a name known now, whatever the spelling, each with its
+/// identity ([`crate::analyzer::binding_stored_names`]): what its record keeps
+/// ([`made_when_record`]). `None` for a condition that does not analyze.
 ///
 /// # Errors
 /// What [`bind_when_sequences`] returns; storage errors.
@@ -1062,9 +1137,9 @@ fn bind_when_types(
     plan: &CreateTriggerPlan,
     engine: &dyn StorageEngine,
     txn: TxnId,
-) -> Result<String, Error> {
+) -> Result<(String, Option<crate::analyzer::NameBindings>), Error> {
     let Some(table) = engine.lookup_table_as_of_in(txn, &plan.schema, &plan.table)? else {
-        return Ok(when.to_owned());
+        return Ok((when.to_owned(), None));
     };
     let nulls = vec![ast::Value::Null; table.columns.len()];
     let refs = RowRefs {
@@ -1074,7 +1149,7 @@ fn bind_when_types(
         function_body: false,
     };
     let analyzed = crate::analyzer::reading_stored_text(true, || {
-        crate::analyzer::binding_stored_types(when, || {
+        crate::analyzer::binding_stored_names(when, || {
             let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
             substitute_row_refs(&mut stmt, &refs)?;
             let catalog = ExecCatalog::for_stored_definition(
@@ -1086,8 +1161,47 @@ fn bind_when_types(
             crate::analyze(stmt, &catalog).map(drop)
         })
     });
-    let bound = analyzed.map_or_else(|_| when.to_owned(), |((), bound)| bound);
-    bind_when_sequences(&bound, &plan.schema, engine, txn)
+    let (bound, noted) = analyzed.map_or_else(
+        |_| (when.to_owned(), None),
+        |((), bound, noted)| (bound, Some(noted)),
+    );
+    Ok((
+        bind_when_sequences(&bound, &plan.schema, engine, txn)?,
+        noted,
+    ))
+}
+
+/// The sequences the `WHEN` condition `when` of a trigger on `table` names by a name known now,
+/// analyzed with `path` as its search path, as [`bind_when_types`] finds them; `None` for a
+/// condition that does not analyze.
+fn when_sequence_names(
+    when: &str,
+    table: &TableSchema,
+    path: Vec<String>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Option<crate::analyzer::NameBindings> {
+    let nulls = vec![ast::Value::Null; table.columns.len()];
+    let refs = RowRefs {
+        schema: table,
+        old: Some(&nulls),
+        new: Some(&nulls),
+        function_body: false,
+    };
+    let analyzed = crate::analyzer::reading_stored_text(true, || {
+        crate::analyzer::binding_stored_names(when, || {
+            let mut stmt = crate::parse(&format!("SELECT ({when}) AS w"))?;
+            substitute_row_refs(&mut stmt, &refs)?;
+            let catalog = ExecCatalog::for_stored_definition(
+                engine,
+                txn,
+                crate::BOOTSTRAP_SUPERUSER.to_owned(),
+                path,
+            );
+            crate::analyze(stmt, &catalog).map(drop)
+        })
+    });
+    analyzed.ok().map(|((), _, noted)| noted)
 }
 
 /// Remove every trigger declared on `schema.table`, for when the table is dropped.
@@ -2129,7 +2243,11 @@ fn when_record(
             ..Default::default()
         },
     );
-    names.bindings = calls;
+    // The sequences its record binds and notes by identity, with the functions it calls.
+    names.bindings = match &trig.when_kept {
+        Some(kept) => calls.merged(&kept.bindings.sequences_only()),
+        None => calls,
+    };
     names.path = vec![nusadb_core::PUBLIC_SCHEMA.to_owned()];
     trusted_action_names(engine, txn, trig, names)
 }
@@ -2162,17 +2280,21 @@ fn when_kept_text(
     txn: TxnId,
     made: &super::routine_deps::MadeTrigger,
     when: Option<&str>,
+    noted: Option<crate::analyzer::NameBindings>,
 ) -> Result<String, Error> {
-    when.map(|when| made_when_record(engine, txn, made.bindings(), when))
+    when.map(|when| made_when_record(engine, txn, made.bindings(), when, noted))
         .transpose()
         .map(|names| names.map(|names| names.encode()).unwrap_or_default())
 }
 
 /// The record the `WHEN` condition `when` of a trigger keeps as the trigger is made, or as the
 /// upgrade pass completes one an earlier release made: the functions `calls` binds, the sequences
-/// it names with their schema, and the owner of each schema it names now, so a schema of another
-/// role it was made over (a function of a shared schema it calls) is read as long as that role
-/// owns it, and one dropped and made again by someone else is not.
+/// the analysis of the condition found it naming (`noted`, [`bind_when_types`]: each name it bound,
+/// and each sequence with its identity, whatever the spelling), and the owner of each schema it
+/// names now, so a schema of another role it was made over (a function of a shared schema it calls)
+/// is read as long as that role owns it, and one dropped and made again by someone else is not. A
+/// condition that did not analyze (`noted` `None`) keeps the sequences its text names with their
+/// schema.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -2181,11 +2303,29 @@ fn made_when_record(
     txn: TxnId,
     calls: crate::analyzer::NameBindings,
     when: &str,
+    noted: Option<crate::analyzer::NameBindings>,
 ) -> Result<crate::analyzer::RoutineNames, Error> {
+    let (bindings, reached) = match noted {
+        Some(noted) => {
+            let reached = noted
+                .identities()
+                .iter()
+                .map(|i| {
+                    (
+                        crate::analyzer::ReadKind::Sequence,
+                        i.schema.clone(),
+                        i.name.clone(),
+                    )
+                })
+                .collect();
+            (calls.merged(&noted), reached)
+        },
+        None => (calls, when_sequences(when)),
+    };
     let mut names = crate::analyzer::RoutineNames {
-        bindings: calls,
+        bindings,
         path: vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
-        reached: when_sequences(when),
+        reached,
         ..Default::default()
     };
     let (owners, _) = super::function::noted_owners(engine, txn, &names, when, &[])?;

@@ -228,6 +228,15 @@ fn rename_view(
     ] {
         move_view_row(engine, txn, catalog, &old_key, &new_key, |row| row)?;
     }
+    // The sequences it names by identity follow the definition row to its new place, as a note
+    // written for it ([`seq_identity`]).
+    seq_identity::rename(
+        engine,
+        txn,
+        VIEW_PATH_CATALOG,
+        (&old_key, made_at),
+        (&new_key, Some(moved_at)),
+    )?;
     // A binding record made for the definition row follows it to its new place. A record of
     // another place, or of an earlier form, moves as it is: the view still resolves its names as
     // it did, through its reader's path.

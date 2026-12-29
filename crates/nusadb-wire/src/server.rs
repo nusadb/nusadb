@@ -8236,6 +8236,10 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::sequence_in(self.engine, self.txn, schema, name)
     }
 
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, nusadb_sql::Error> {
+        nusadb_sql::sequence_id(self.engine, self.txn, schema, name)
+    }
+
     fn any_inheritance(&self) -> Result<bool, nusadb_sql::Error> {
         // Whether any table inherits from another — the cheap gate for parent→descendant expansion.
         nusadb_sql::inheritance_any(self.engine, self.txn)
