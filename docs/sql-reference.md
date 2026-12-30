@@ -4483,8 +4483,8 @@ subject to its policies (`ALTER TABLE ... FORCE ROW LEVEL SECURITY`), and none o
 `NO FORCE` again or the table is dropped. `nusadb_role_members` holds one row for each membership a `GRANT role TO member`
 made: `member` is a member of `role`, and `admin` is true when it was granted `WITH ADMIN OPTION`,
 else false. The `nusadb_` prefix is reserved for any other role in the names of tables,
-views, sequences and indexes too, including the index of a primary key, unique or exclusion
-constraint: creating one so named is refused with `42501`. A sequence name that is already taken
+views, materialized views, sequences and indexes too, in every schema, including the index of a
+primary key, unique or exclusion constraint: creating one so named is refused with `42501`. A sequence name that is already taken
 answers as any other taken name does (`42P07`, or a notice and nothing done with `IF NOT EXISTS`),
 once the role may create in the schema. Three are views every role may read: `nusadb_databases`;
 `nusadb_prepared_xacts`, which shows a superuser every prepared transaction of the database and

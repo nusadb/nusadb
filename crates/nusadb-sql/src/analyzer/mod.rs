@@ -1270,6 +1270,9 @@ fn analyze_statement(stmt: ast::Statement, catalog: &dyn Catalog) -> Result<Logi
         // computes and stores the rows into a backing table. Plain (non-materialized) views still
         // re-evaluate on read and are not yet implemented.
         ast::Statement::CreateView(mut cv) => {
+            // The name is reserved in every schema, as a table's is: checked before the key below
+            // qualifies it with a schema other than the default one.
+            enforce_system_catalog(&cv.name, catalog)?;
             // A view is keyed by name, like a sequence: a non-public schema qualifies the key
             // (`dev.v`), a public one keeps the bare name, and an unqualified name resolves in the
             // session's current schema. A materialized view is filed the same way, its backing

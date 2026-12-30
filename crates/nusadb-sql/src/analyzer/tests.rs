@@ -2806,6 +2806,9 @@ fn non_superuser_cannot_touch_system_catalogs() {
         "CREATE TABLE nusadb_evil (a INT)", // squat the namespace
         "CREATE INDEX idx ON nusadb_policies (polname)",
         "CREATE MATERIALIZED VIEW nusadb_evil AS SELECT id FROM users",
+        "CREATE VIEW app.nusadb_evil AS SELECT id FROM users", // squat it in another schema
+        "CREATE MATERIALIZED VIEW app.nusadb_evil AS SELECT id FROM users",
+        "CREATE TABLE app.nusadb_evil (a INT)",
         "DROP VIEW nusadb_policies",
         "COMMENT ON TABLE nusadb_policies IS 'x'",
     ] {
