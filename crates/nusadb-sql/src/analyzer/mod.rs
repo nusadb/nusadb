@@ -374,6 +374,14 @@ pub trait Catalog {
         None
     }
 
+    /// Whether the stored definition read now has a note of every sequence its text named by a
+    /// name known when it was made ([`NameBindings::identities_noted`]): a name with its schema it
+    /// has no identity for ([`Self::recorded_sequence_id`]) found no sequence then. Default `false`,
+    /// as for a definition an earlier release made, whose names are read as they always were.
+    fn notes_sequences(&self) -> bool {
+        false
+    }
+
     /// The definition of a SQL scalar function named `name`, or `None` if no such function exists.
     /// Default `None` so a minimal catalog has no functions; the production adapter reads
     /// the function catalog. The analyzer inlines the function body in place of a call to it.

@@ -1633,6 +1633,16 @@ impl Catalog for Bound<'_> {
             .identity_of(schema, name)
             .or_else(|| self.inner.recorded_sequence_id(schema, name))
     }
+    // The definition's own record says whether it noted its sequences, not one it is read under.
+    fn notes_sequences(&self) -> bool {
+        if let Some(body) = self.answering_body() {
+            return body.names.bindings.identities_noted();
+        }
+        if self.body.is_some() {
+            return self.inner.notes_sequences();
+        }
+        self.names.identities_noted()
+    }
     // A routine body calls the function its record binds the name to; any other name is looked up
     // in its kept path ([`Catalog::lookup_function`]).
     fn bound_function(&self, name: &str) -> Option<String> {

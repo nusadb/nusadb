@@ -1168,7 +1168,7 @@ pub(super) fn reads_of_view(
     let (written, name) = crate::analyzer::split_qualified(key);
     let schema = super::object_schema::filed_in(engine, txn, super::object_schema::VIEW, key)?
         .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
-    let names = super::view_bindings(engine, txn)?.remove(key);
+    let names = super::lookup_view_bindings(engine, txn, key, &def)?;
     let definition = Definition {
         kind: "view",
         identity: Some(Relation::View(key.to_owned())),

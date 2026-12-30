@@ -33,6 +33,12 @@ use super::session_ctx;
 /// and one line counting those given bindings to objects of other roles, the ones handled at an
 /// earlier open left out. Opening again finds nothing left to do.
 ///
+/// Once the records are kept, the database is marked as noted by this release, in a transaction of
+/// its own. That mark only decides whether what an earlier release changes later is reported as
+/// changed; nothing is read or refused by it. So a mark that cannot be written (the
+/// engine is out of the memory its limits give it) is a line of its own, not a failed open, and the
+/// next open tries again.
+///
 /// # Errors
 /// Storage errors; the transaction is rolled back and nothing is recorded.
 pub fn record_legacy_routines(engine: &dyn StorageEngine) -> Result<Vec<String>, Error> {
@@ -41,11 +47,37 @@ pub fn record_legacy_routines(engine: &dyn StorageEngine) -> Result<Vec<String>,
     let outcome = session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
         crate::rbac::with_owner_snapshot(engine, txn, || record_all(engine, txn))
     });
-    match outcome {
-        Ok(frozen) => {
+    let mut lines = match outcome {
+        Ok(lines) => {
             super::deferred::commit(engine, txn)?;
-            Ok(frozen)
+            lines
         },
+        Err(e) => {
+            let _ = super::deferred::rollback(engine, txn);
+            return Err(e);
+        },
+    };
+    if let Err(e) = mark_noted(engine) {
+        lines.push(format!(
+            "could not mark the database as noted by this release ({e}); a definition an earlier \
+             release changes before the next open that marks it is noted as one made before the \
+             upgrade, not reported as changed"
+        ));
+    }
+    Ok(lines)
+}
+
+/// [`super::seq_identity::mark_noted`] in a transaction of its own, committed when it wrote.
+///
+/// # Errors
+/// Storage errors; the transaction is rolled back.
+fn mark_noted(engine: &dyn StorageEngine) -> Result<(), Error> {
+    let txn = engine.begin(nusadb_core::IsolationLevel::default())?;
+    let outcome = session_ctx::acting_as(crate::BOOTSTRAP_SUPERUSER, || {
+        super::seq_identity::mark_noted(engine, txn)
+    });
+    match outcome {
+        Ok(()) => super::deferred::commit(engine, txn),
         Err(e) => {
             let _ = super::deferred::rollback(engine, txn);
             Err(e)
@@ -75,7 +107,6 @@ fn record_all(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<String>, Err
         lines.extend(super::seq_identity::record_legacy_definitions(
             engine, txn, revisited,
         )?);
-        super::seq_identity::mark_noted(engine, txn)?;
         let foreign = lines
             .iter()
             .filter(|line| line.starts_with(FOREIGN_LINE))

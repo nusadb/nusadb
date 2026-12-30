@@ -467,6 +467,9 @@ impl Catalog for RecordingCatalog<'_> {
     ) -> Option<crate::analyzer::SequenceMark> {
         self.inner.recorded_sequence_id(schema, name)
     }
+    fn notes_sequences(&self) -> bool {
+        self.inner.notes_sequences()
+    }
     fn lookup_composite(
         &self,
         name: &str,

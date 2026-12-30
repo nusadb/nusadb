@@ -828,3 +828,172 @@ async fn a_definition_over_a_sequence_still_being_made_is_refused() {
     assert_eq!(one(&mut alice, "SELECT n FROM app.v6").await, "60");
     refused(&mut other, "DROP SEQUENCE public.r6", "2BP01").await;
 }
+
+/// Each spelling of a view's call of a sequence named with its schema that does not exist when the
+/// view is made, with that sequence.
+const LATE_SPELLINGS: [(&str, &str); 10] = [
+    ("public.l1", "SELECT nextval('public.l1') AS n"),
+    ("public.l2", "SELECT nextval(('public.l2')) AS n"),
+    ("public.l3", "SELECT \"nextval\"('public.l3') AS n"),
+    ("public.l4", "SELECT nextval('\"public\".\"l4\"') AS n"),
+    (
+        "public.l5",
+        "SELECT nextval(CAST('public.l5' AS regclass)) AS n",
+    ),
+    ("public.l6", "SELECT nextval(('public.l6')::regclass) AS n"),
+    ("public.l7", "SELECT setval('public.l7', 5) AS n"),
+    ("public.l8", "SELECT currval('public.l8') AS n"),
+    (
+        "public.l9",
+        "SELECT x.n FROM (SELECT nextval('public.l9') AS n) x",
+    ),
+    ("mal.l10", "SELECT nextval('mal.l10') AS n"),
+];
+
+/// A view that names a sequence with its schema, in any spelling, that no sequence had when the
+/// view was made reads one made under that name later only when the view's owner, a superuser or
+/// the role reading owns it: another role's is refused with `42501`, also in a schema the owner
+/// named but another role owns, and also after a restart. A materialized view over such a name is
+/// refused when it is made.
+#[tokio::test]
+async fn a_view_over_a_sequence_named_with_its_schema_before_it_exists_reads_no_other_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let engine = reopened(&path);
+    let (mut alice, mut bob, _, mut mallory) = roles(&engine).await;
+    all_ok(
+        &mut mallory,
+        &["CREATE SCHEMA mal", "GRANT USAGE ON SCHEMA mal TO PUBLIC"],
+    )
+    .await;
+    for (i, (_, body)) in LATE_SPELLINGS.iter().enumerate() {
+        all_ok(
+            &mut alice,
+            &[
+                &format!("CREATE VIEW app.w{i} AS {body}"),
+                &format!("GRANT SELECT ON app.w{i} TO PUBLIC"),
+            ],
+        )
+        .await;
+        refused(
+            &mut alice,
+            &format!("CREATE MATERIALIZED VIEW app.mw{i} AS {body}"),
+            "42704",
+        )
+        .await;
+    }
+    all_ok(
+        &mut alice,
+        &[
+            "CREATE VIEW app.wo AS SELECT nextval('public.lo') AS n",
+            "GRANT SELECT ON app.wo TO PUBLIC",
+        ],
+    )
+    .await;
+    for (sequence, _) in LATE_SPELLINGS {
+        all_ok(
+            &mut mallory,
+            &[
+                &format!("CREATE SEQUENCE {sequence} START 9000"),
+                &format!("GRANT USAGE, SELECT, UPDATE ON SEQUENCE {sequence} TO PUBLIC"),
+            ],
+        )
+        .await;
+    }
+    sequence(&mut alice, "lo").await;
+    for i in 0..LATE_SPELLINGS.len() {
+        let read = format!("SELECT n FROM app.w{i}");
+        refused(&mut bob, &read, "42501").await;
+        refused(&mut alice, &read, "42501").await;
+    }
+    assert_eq!(one(&mut mallory, "SELECT n FROM app.w0").await, "9000");
+    assert_eq!(one(&mut bob, "SELECT n FROM app.wo").await, "100");
+    let mut root = open(&engine, wire_session::ROOT).await;
+    ok(&mut root, "CHECKPOINT").await;
+    drop((alice, bob, mallory, root));
+    let_go(engine).await;
+    let engine = reopened(&path);
+    let mut bob = open(&engine, "bob").await;
+    for i in 0..LATE_SPELLINGS.len() {
+        refused(&mut bob, &format!("SELECT n FROM app.w{i}"), "42501").await;
+    }
+    ok(&mut bob, "SELECT n FROM app.wo").await;
+}
+
+/// The engine over `path` under the memory limits the server is given, opened as the server opens
+/// it, with the lines it logged.
+fn limited(
+    path: &Path,
+    resident: Option<u64>,
+    txn: Option<u64>,
+) -> (Arc<dyn StorageEngine>, Vec<String>) {
+    let engine: Arc<dyn StorageEngine> = Arc::new(
+        BtreeEngine::open(path)
+            .expect("open")
+            .with_max_txn_write_bytes(txn)
+            .with_max_total_resident_bytes(resident),
+    );
+    let lines = open_as_the_server_does(&*engine);
+    (engine, lines)
+}
+
+/// A database holding sequences opens under the smallest memory limits: this release writes
+/// nothing as it opens one it has noted, and one an earlier release left holding sequences, where
+/// the mark that this release noted it cannot be written under those limits, opens with a line
+/// saying so, and is marked at the next open that can.
+#[tokio::test]
+async fn a_database_with_sequences_opens_under_the_smallest_memory_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let engine = reopened(&path);
+    let mut root = open(&engine, wire_session::ROOT).await;
+    all_ok(
+        &mut root,
+        &[
+            "CREATE SEQUENCE s",
+            "CREATE TABLE t (id SERIAL, x INT)",
+            "INSERT INTO t (x) VALUES (1)",
+        ],
+    )
+    .await;
+    drop(root);
+    let_go(engine).await;
+    let limits = [(Some(1), None), (None, Some(40))];
+    for (resident, txn) in limits {
+        let (engine, lines) = limited(&path, resident, txn);
+        assert!(lines.is_empty(), "{lines:?}");
+        drop(engine);
+    }
+    // As a database an earlier release made holds its sequences: without the catalog of makers.
+    let engine = reopened(&path);
+    let makers = engine
+        .lookup_table("nusadb_sequence_makers")
+        .unwrap()
+        .expect("the catalog of makers");
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    engine.drop_table(txn, makers.id).unwrap();
+    engine.commit(txn).unwrap();
+    drop(engine);
+    for (resident, txn) in limits {
+        let (engine, lines) = limited(&path, resident, txn);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("could not mark the database as noted by this release"),
+            "{lines:?}"
+        );
+        drop(engine);
+    }
+    let engine = reopened(&path);
+    assert!(
+        engine
+            .lookup_table("nusadb_sequence_makers")
+            .unwrap()
+            .is_some()
+    );
+    drop(engine);
+    let (engine, lines) = limited(&path, Some(1), None);
+    assert!(lines.is_empty(), "{lines:?}");
+    drop(engine);
+}

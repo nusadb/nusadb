@@ -5233,8 +5233,20 @@ fn store_view_def_at(
     name: &str,
     def_sql: &str,
 ) -> Result<nusadb_core::engine::Tid, Error> {
-    let cat = ensure_view_catalog(engine, txn, catalog)?;
     delete_view_def(engine, txn, catalog, name)?;
+    insert_view_def(engine, txn, catalog, name, def_sql)
+}
+
+/// Add the row `name`, `def_sql` to `catalog` without looking for one of the name, which the
+/// caller has removed, and return where it is.
+fn insert_view_def(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    name: &str,
+    def_sql: &str,
+) -> Result<nusadb_core::engine::Tid, Error> {
+    let cat = ensure_view_catalog(engine, txn, catalog)?;
     let row = [
         ast::Value::Text(name.to_owned()),
         ast::Value::Text(def_sql.to_owned()),
@@ -5330,6 +5342,51 @@ fn view_def_rows(
         table: Some(cat.id),
         tids,
     })
+}
+
+/// [`view_def_rows`] for every row of `catalog` named one of `names`, each of which holds `part`,
+/// in one pass over it.
+fn view_def_rows_named(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    part: &str,
+    names: &[&str],
+) -> Result<CatalogRows, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+        return Ok(CatalogRows::default());
+    };
+    let mut tids = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if !crate::rbac::may_name(&bytes, part) {
+            continue;
+        }
+        let row = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+        if matches!(row.first(), Some(ast::Value::Text(n)) if names.contains(&n.as_str())) {
+            tids.push(tid);
+        }
+    }
+    Ok(CatalogRows {
+        table: Some(cat.id),
+        tids,
+    })
+}
+
+/// Remove the record kept under `key` in `catalog` and the note of the sequences it reads
+/// ([`seq_identity::note_key`]), in one pass over the catalog.
+///
+/// # Errors
+/// Storage errors.
+fn forget_with_note(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    key: &str,
+) -> Result<(), Error> {
+    let note = seq_identity::note_key(key);
+    let rows = view_def_rows_named(engine, txn, catalog, key, &[key, &note])?;
+    delete_catalog_rows(engine, txn, &rows).map(drop)
 }
 
 /// Rows of one catalog table ([`view_def_rows`]).
@@ -5904,6 +5961,104 @@ pub(super) fn view_bindings(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<std::collections::HashMap<String, crate::analyzer::NameBindings>, Error> {
+    view_bindings_of(engine, txn, None)
+}
+
+/// Whether the stored bytes of a catalog row may hold a text that, lowercased, holds `lower`, the
+/// lowercased name a look for what reads an object searches the definitions for. Only ASCII is
+/// folded here: a row with any other byte, or a name that is not ASCII, may hold it.
+fn may_spell(bytes: &[u8], lower: &str) -> bool {
+    let needle = lower.as_bytes();
+    !lower.is_ascii()
+        || !bytes.is_ascii()
+        || needle.is_empty()
+        || bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// The records of some plain views, by view key ([`lookup_view_bindings`]).
+pub(super) type ViewRecords = std::collections::HashMap<String, crate::analyzer::NameBindings>;
+
+/// The plain views a look for what reads the object `name` (`lower`, lowercased) has to judge, as
+/// key and definition, with the records of those among them that have one: each view whose
+/// definition may spell the name, and each whose note holds it, which is how a note keeps the
+/// sequences it notes. The row of any other view is not decoded.
+///
+/// # Errors
+/// Storage errors, and a row of the view catalog that cannot be decoded.
+pub(super) fn views_naming(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    name: &str,
+    lower: &str,
+) -> Result<(Vec<(String, String)>, ViewRecords), Error> {
+    let Some(views) = engine.lookup_table_as_of(txn, VIEW_CATALOG)? else {
+        return Ok((Vec::new(), std::collections::HashMap::new()));
+    };
+    let mut noted = std::collections::HashSet::new();
+    if let Some(records) = engine.lookup_table_as_of(txn, VIEW_PATH_CATALOG)? {
+        let mut scan = engine.scan(txn, records.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            if !crate::rbac::may_name(&bytes, name) {
+                continue;
+            }
+            if let [ast::Value::Text(key), _] =
+                row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+                && let Some(view) = seq_identity::noted_key(key)
+            {
+                noted.insert(view.to_owned());
+            }
+        }
+    }
+    let may_be_noted = |bytes: &[u8]| {
+        !noted.is_empty()
+            && (noted.len() > FEW_VIEWS
+                || noted.iter().any(|key| crate::rbac::may_name(bytes, key)))
+    };
+    let mut out = Vec::new();
+    let mut wanted = std::collections::HashSet::new();
+    let mut scan = engine.scan(txn, views.id)?;
+    while let Some((_, bytes)) = scan.try_next()? {
+        let spelled = may_spell(&bytes, lower);
+        if !spelled && !may_be_noted(&bytes) {
+            continue;
+        }
+        let decoded = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?;
+        let [ast::Value::Text(key), ast::Value::Text(def)] = decoded.as_slice() else {
+            return Err(Error::Coded {
+                message: format!(
+                    "system catalog {VIEW_CATALOG} holds a row this build cannot decode; the \
+                     statement is refused rather than judged against a partial catalog"
+                ),
+                sqlstate: crate::error::INTERNAL_ERROR,
+            });
+        };
+        if spelled || noted.contains(key) {
+            wanted.insert(key.clone());
+            out.push((key.clone(), def.clone()));
+        }
+    }
+    drop(scan);
+    let bindings = if wanted.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        view_bindings_of(engine, txn, Some(&wanted))?
+    };
+    Ok((out, bindings))
+}
+
+/// How many views a lookup of some of them names before every row is decoded instead of only the
+/// rows that may hold one of their names.
+const FEW_VIEWS: usize = 64;
+
+/// [`view_bindings`], for the views of `only` when it is given: the rows that cannot hold the name
+/// of one of them are not decoded while they are few.
+fn view_bindings_of(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    only: Option<&std::collections::HashSet<String>>,
+) -> Result<std::collections::HashMap<String, crate::analyzer::NameBindings>, Error> {
     let mut out = std::collections::HashMap::new();
     let (Some(views), Some(records)) = (
         engine.lookup_table_as_of(txn, VIEW_CATALOG)?,
@@ -5911,23 +6066,41 @@ pub(super) fn view_bindings(
     ) else {
         return Ok(out);
     };
+    let may_hold = |bytes: &[u8]| {
+        only.is_none_or(|only| {
+            only.len() > FEW_VIEWS || only.iter().any(|key| crate::rbac::may_name(bytes, key))
+        })
+    };
+    let wanted = |key: &str| only.is_none_or(|only| only.contains(key));
     // Where each view's definition row is.
     let mut rows = std::collections::HashMap::new();
     let mut scan = engine.scan(txn, views.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
-        if let [ast::Value::Text(name), _] = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice() {
+        if !may_hold(&bytes) {
+            continue;
+        }
+        if let [ast::Value::Text(name), _] = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+            && wanted(name)
+        {
             rows.insert(name.clone(), tid_text(tid));
         }
     }
+    drop(scan);
     let mut notes = std::collections::HashMap::new();
     let mut scan = engine.scan(txn, records.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
+        if !may_hold(&bytes) {
+            continue;
+        }
         if let [ast::Value::Text(name), ast::Value::Text(record)] =
             row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
         {
             if let Some(view) = seq_identity::noted_key(name) {
-                notes.insert(view.to_owned(), record.clone());
-            } else if let Some((made_at, bindings)) = split_binding_record(record)
+                if wanted(view) {
+                    notes.insert(view.to_owned(), record.clone());
+                }
+            } else if wanted(name)
+                && let Some((made_at, bindings)) = split_binding_record(record)
                 && rows.get(name).is_some_and(|at| at == made_at)
             {
                 out.insert(name.clone(), bindings);
@@ -6155,6 +6328,68 @@ pub fn lookup_policy_bindings(
             None => bindings,
         }),
     )
+}
+
+/// The records and notes of every row-level security policy, read in one pass over their catalog,
+/// for [`lookup_policy_bindings`] to be answered for each policy without reading it again.
+#[derive(Debug, Default)]
+pub(super) struct PolicyRecords {
+    /// Each policy's record, by its key, with the row it is stored in.
+    records: std::collections::HashMap<String, (nusadb_core::engine::Tid, String)>,
+    /// Each note, by the key of the policy's record.
+    notes: std::collections::HashMap<String, String>,
+}
+
+impl PolicyRecords {
+    /// Read every record and note of the catalog.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub(super) fn load(engine: &dyn StorageEngine, txn: TxnId) -> Result<Self, Error> {
+        let mut out = Self::default();
+        let Some(cat) = engine.lookup_table_as_of(txn, POLICY_BINDINGS_CATALOG)? else {
+            return Ok(out);
+        };
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((tid, bytes)) = scan.try_next()? {
+            if let [ast::Value::Text(name), ast::Value::Text(text)] =
+                row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+            {
+                match seq_identity::noted_key(name) {
+                    Some(key) => {
+                        out.notes
+                            .entry(key.to_owned())
+                            .or_insert_with(|| text.clone());
+                    },
+                    None => {
+                        out.records
+                            .entry(name.clone())
+                            .or_insert_with(|| (tid, text.clone()));
+                    },
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What [`lookup_policy_bindings`] gives for `policy` of `table` in `schema`.
+    pub(super) fn bindings(
+        &self,
+        schema: &str,
+        table: &str,
+        policy: &crate::PolicyDef,
+    ) -> Option<crate::analyzer::NameBindings> {
+        let key = policy_binding_key(schema, table, &policy.name);
+        let (at, record) = self.records.get(&key)?;
+        let noted = self
+            .notes
+            .get(&key)
+            .and_then(|text| seq_identity::read(text, Some(*at)));
+        policy_record_bindings(record, policy).map(|bindings| match noted {
+            Some(noted) => bindings.with_identities(noted.identities),
+            None => bindings,
+        })
+    }
 }
 
 /// The bindings the record `record` of `policy` holds, if it was made for its texts.
@@ -7152,8 +7387,7 @@ fn delete_policy_row(
         engine.delete(txn, cat.id, tid)?;
     }
     let key = policy_binding_key(schema, table, name);
-    delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
-    seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+    forget_with_note(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
     delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     Ok(present)
 }
@@ -7188,8 +7422,7 @@ pub(super) fn delete_policies_for_table(
     }
     for name in names {
         let key = policy_binding_key(schema, table, &name);
-        delete_view_def(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
-        seq_identity::forget(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
+        forget_with_note(engine, txn, POLICY_BINDINGS_CATALOG, &key)?;
         delete_view_def(engine, txn, DANGLING_POLICIES_CATALOG, &key)?;
     }
     Ok(())
@@ -7934,6 +8167,14 @@ impl crate::Catalog for ExecCatalog<'_> {
             return None;
         }
         self.names.as_ref()?.identity_of(schema, name)
+    }
+
+    fn notes_sequences(&self) -> bool {
+        !self.follows_session()
+            && self
+                .names
+                .as_ref()
+                .is_some_and(crate::analyzer::NameBindings::identities_noted)
     }
 
     // A definition read under its record calls the function its record names, and a function
@@ -9731,6 +9972,63 @@ pub(super) fn matview_names(
     })
 }
 
+/// [`matview_names`] for every materialized view at once, by key, in one pass over the catalog of
+/// materialized views and one over the catalog of their bindings and notes.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn matview_names_of_all(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::collections::HashMap<String, crate::analyzer::NameBindings>, Error> {
+    let mut out = std::collections::HashMap::new();
+    let Some(views) = engine.lookup_table_as_of(txn, MATVIEW_CATALOG)? else {
+        return Ok(out);
+    };
+    // Where each one's definition row is.
+    let mut rows = std::collections::HashMap::new();
+    let mut scan = engine.scan(txn, views.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(name), _] = row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice() {
+            rows.insert(name.clone(), tid);
+        }
+    }
+    drop(scan);
+    let (mut types, mut notes) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    if let Some(records) = engine.lookup_table_as_of(txn, MATVIEW_TYPES_CATALOG)? {
+        let mut scan = engine.scan(txn, records.id)?;
+        while let Some((_, bytes)) = scan.try_next()? {
+            if let [ast::Value::Text(name), ast::Value::Text(text)] =
+                row::decode(&bytes, &VIEW_CATALOG_SCHEMA)?.as_slice()
+            {
+                if let Some(view) = seq_identity::noted_key(name) {
+                    notes.entry(view.to_owned()).or_insert_with(|| text.clone());
+                } else {
+                    types.entry(name.clone()).or_insert_with(|| text.clone());
+                }
+            }
+        }
+    }
+    for (name, at) in rows {
+        let bindings = types
+            .get(&name)
+            .and_then(|encoded| crate::analyzer::NameBindings::decode(encoded))
+            .unwrap_or_default();
+        let bindings = match notes
+            .get(&name)
+            .and_then(|text| seq_identity::read(text, Some(at)))
+        {
+            Some(noted) => bindings.with_identities(noted.identities),
+            None => bindings,
+        };
+        out.insert(name, bindings);
+    }
+    Ok(out)
+}
+
 /// What materialized view `name` notes of the sequences it names, when it has a note written for
 /// its definition's row.
 fn matview_noted(
@@ -10079,8 +10377,12 @@ fn store_view_bindings(
         object_schema::mark_schema_type_names(engine, txn)?;
     }
     let record = format!("{BINDING_RECORD}{}\u{0}{}", tid_text(at), bindings.encode());
-    store_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
-    seq_identity::store(
+    // The record and its note are kept in the same catalog: the rows of both go in one pass.
+    let note = seq_identity::note_key(name);
+    let rows = view_def_rows_named(engine, txn, VIEW_PATH_CATALOG, name, &[name, &note])?;
+    delete_catalog_rows(engine, txn, &rows)?;
+    insert_view_def(engine, txn, VIEW_PATH_CATALOG, name, &record)?;
+    seq_identity::store_new(
         engine,
         txn,
         VIEW_PATH_CATALOG,
@@ -10560,8 +10862,7 @@ fn forget_materialized_view(
 ) -> Result<(), Error> {
     delete_view_def(engine, txn, MATVIEW_CATALOG, name)?;
     delete_view_def(engine, txn, MATVIEW_PATH_CATALOG, name)?;
-    delete_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
-    seq_identity::forget(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
+    forget_with_note(engine, txn, MATVIEW_TYPES_CATALOG, name)?;
     let (schema, bare) = matview_parts(engine, txn, name)?;
     object_schema::forget(engine, txn, object_schema::MATVIEW, name)?;
     ivm::unregister_ivm_view(engine, txn, name)?;
@@ -10736,8 +11037,7 @@ fn drop_view(
         // Forget whether it ran as its owner (no-op for one that runs as its reader).
         delete_view_def(engine, txn, VIEW_SECURITY_CATALOG, &p.name)?;
         // Forget the search path it was made under (no-op for one made without a record).
-        delete_view_def(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
-        seq_identity::forget(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
+        forget_with_note(engine, txn, VIEW_PATH_CATALOG, &p.name)?;
         comment::forget(engine, txn, &comment::view_key(&p.name))?;
     }
     if removed && let Some(object) = owner_key {

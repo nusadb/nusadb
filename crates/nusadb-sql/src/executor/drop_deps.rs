@@ -1159,39 +1159,51 @@ fn definition_naming(
     } else {
         None
     };
-    let bindings = super::view_bindings(engine, txn)?;
-    for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
-        if let [key, def] = row.as_slice() {
+    // Each definition is judged by what it holds first, from records read once for all of them;
+    // the schema it is filed in is looked up only for one that names the object.
+    let (views, bindings) = super::views_naming(engine, txn, name, &lower)?;
+    for (key, def) in &views {
+        let names = bindings.get(key);
+        if (spelled(def) || names.is_some_and(crate::analyzer::NameBindings::identities_noted))
+            && definition_names(def, names, (kind, schema, name), current)
+        {
             let (written, _) = crate::analyzer::split_qualified(key);
             let home = object_schema::filed_in(engine, txn, object_schema::VIEW, key)?
                 .unwrap_or_else(|| written.unwrap_or(nusadb_core::PUBLIC_SCHEMA).to_owned());
-            let names = bindings.get(key);
-            if !being_dropped(&home)
-                && (spelled(def)
-                    || names.is_some_and(crate::analyzer::NameBindings::identities_noted))
-                && definition_names(def, names, (kind, schema, name), current)
-            {
+            if !being_dropped(&home) {
                 return Ok(Some(Dependent::View(key.clone())));
             }
         }
     }
-    for row in super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])? {
-        if let [key, def] = row.as_slice() {
-            let (home, _) = matview_parts(engine, txn, key)?;
-            if being_dropped(&home) || (kind != Kind::Sequence && !spelled(def)) {
-                continue;
-            }
-            let types = super::matview_names(engine, txn, key)?;
-            if definition_names(def, Some(&types), (kind, schema, name), current) {
-                return Ok(Some(Dependent::MaterializedView(key.clone())));
+    let matviews = super::ddl::scan_text_catalog(engine, txn, MATVIEW_CATALOG, &[2])?;
+    if !matviews.is_empty() {
+        let mut names = super::matview_names_of_all(engine, txn)?;
+        for row in matviews {
+            if let [key, def] = row.as_slice() {
+                if kind != Kind::Sequence && !spelled(def) {
+                    continue;
+                }
+                let types = names.remove(key).unwrap_or_default();
+                if definition_names(def, Some(&types), (kind, schema, name), current) {
+                    let (home, _) = matview_parts(engine, txn, key)?;
+                    if !being_dropped(&home) {
+                        return Ok(Some(Dependent::MaterializedView(key.clone())));
+                    }
+                }
             }
         }
     }
-    for (on_schema, table, policy) in super::all_policies(engine, txn)? {
+    let policies = super::all_policies(engine, txn)?;
+    let policy_records = if policies.is_empty() {
+        super::PolicyRecords::default()
+    } else {
+        super::PolicyRecords::load(engine, txn)?
+    };
+    for (on_schema, table, policy) in policies {
         if being_dropped(&on_schema) {
             continue;
         }
-        let names = super::lookup_policy_bindings(engine, txn, &on_schema, &table, &policy)?;
+        let names = policy_records.bindings(&on_schema, &table, &policy);
         let hit = [policy.using.as_deref(), policy.check.as_deref()]
             .into_iter()
             .flatten()

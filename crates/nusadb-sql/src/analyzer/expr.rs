@@ -999,9 +999,16 @@ fn analyze_sequence_function(
     // function inlined into its caller answers for every sequence it calls, named or not: a routine
     // body or trigger condition the call is reached from would otherwise judge the sequence against
     // its own record, not the function's.
+    // A name with its schema that the text's record notes no sequence for found none when the text
+    // was made: whatever is made under it since is judged as the call runs, as a name nothing bound
+    // is.
     if let Some(names) = super::sequence_answerer() {
         let per_row = !named || typed.first().is_some_and(names_sequence_without_schema);
-        if per_row || matches!(names.of, Some(super::RoutineOf::Function { .. })) {
+        let late = !per_row
+            && typed
+                .first()
+                .is_some_and(|arg| names_late_sequence(arg, catalog));
+        if per_row || late || matches!(names.of, Some(super::RoutineOf::Function { .. })) {
             return Ok(sequence_call_answered_by(func, typed, names, !per_row));
         }
     }
@@ -1041,6 +1048,26 @@ fn names_sequence_without_schema(arg: &TypedExpr) -> bool {
     match &arg.kind {
         TypedExprKind::Literal(ast::Value::Text(text)) => {
             super::sequence_name_parts(text).is_none_or(|parts| parts.len() < 2)
+        },
+        _ => false,
+    }
+}
+
+/// Whether the sequence name `arg` is a literal with its schema that the stored text read now,
+/// whose record notes its sequences by identity, has no note of (see
+/// [`super::NameBindings::identities`]): the name found no sequence when the text was made, so a
+/// sequence made under it since is not one the text was made over. A temporary schema's sequence
+/// is never noted, and is not judged so; nor is a name of a text an earlier release made without a
+/// note, which reads what it always read.
+fn names_late_sequence(arg: &TypedExpr, catalog: &dyn Catalog) -> bool {
+    let TypedExprKind::Literal(ast::Value::Text(text)) = &arg.kind else {
+        return false;
+    };
+    match super::sequence_name_parts(text).as_deref() {
+        Some([schema, name]) => {
+            !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+                && catalog.notes_sequences()
+                && catalog.recorded_sequence_id(schema, name).is_none()
         },
         _ => false,
     }

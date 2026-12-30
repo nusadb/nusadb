@@ -1969,7 +1969,10 @@ and a drop of that sequence in another transaction never both commit, in either 
 comes second fails with `40001` and can be retried. So does a definition over a sequence another
 transaction is still making, or whose name finds no sequence while another transaction is dropping
 one of that name, so that a drop rolled back never leaves a definition reading the sequence without
-noting it.
+noting it. A transaction prepared with `PREPARE TRANSACTION` keeps these holds until `COMMIT
+PREPARED` or `ROLLBACK PREPARED`, also across a restart: a view it made over a sequence name that
+found no sequence keeps that name held, and `CREATE SEQUENCE` of the name fails with `40001`
+meanwhile.
 
 A definition only ever reads the sequence it noted. A sequence is told apart from one made later
 under the same name by the transaction that made it as well as by its id, since the engine can give
@@ -1978,10 +1981,13 @@ noted sequence be gone and another be made under its name since, the definition 
 (`sequence app.ids that this definition was made over no longer exists`) instead of reading the new
 one; replace the definition to read it.
 
-A sequence that does not exist yet when a view or a policy is made is not noted, and holds nothing
-up. The view or policy reads it by the name its text spells, checked at each read as a name it
-computes is: it is read only when the owner of the view (of the table, for a policy), a superuser or
-the role reading it owns the sequence the name finds, and refused with `42501` otherwise. A
+A sequence that does not exist yet when a view or a policy is made, whether its text names it with
+its schema (`nextval('app.ids')`, in any spelling) or without, is not noted, and holds nothing up.
+The view or policy reads it by the name its text spells, checked at each read as a name it computes
+is: it is read only when the owner of the view (of the table, for a policy), a superuser or the role
+reading it owns the sequence the name finds, and refused with `42501` otherwise, also after a
+restart. A view an earlier release made without such a note reads its sequences by name, as it did
+there. A
 materialized view or a trigger `WHEN` condition over such a name is refused when it is made
 (`42704`): the first runs its query then, and the second looks up the sequences it names then.
 
@@ -3075,9 +3081,11 @@ reached from (a statement, a trigger's `WHEN`, a NusaScript function or a trigge
 sequence call of the body is judged by the function's own record, never by the routine or trigger it
 was reached from, so a helper of another role reading the sequence of its own schema works for every
 caller, as it does when it is not inlined. It holds too for a sequence name a view or a row-level
-security policy computes, or names as a literal without a schema that no sequence had when the view
-or policy was made, which is held to the owner of the view or of the policy's table; a view or a
-policy keeps no path, so such a name means the default schema's sequence. The condition of a
+security policy computes, or names as a literal, with its schema or without, that no sequence had
+when the view or policy was made, which is held to the owner of the view or of the policy's table:
+a sequence made under the name later is read only when that owner, a superuser or the role reading
+owns it, also in a schema the owner named but another role owns. A view or a policy keeps no path,
+so a name without a schema means the default schema's sequence. The condition of a
 trigger's `WHEN` is held the same way, to the owner of the trigger's table (see Triggers). A call in
 an inlined body that names its sequence by a literal runs where the same call written in the
 statement would, once, before the rows are read, and is refused where that call is (`0A000`, in a

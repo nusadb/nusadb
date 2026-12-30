@@ -50,16 +50,18 @@ const NOTED_KEY: &str = "noted";
 
 /// Note that this release has noted the sequences of the definitions of the database, as it opens
 /// it: a definition found afterwards without a note was made or changed since by an earlier
-/// release ([`record_legacy_definitions`]). A database where no sequence was ever made has nothing
-/// to note, and is left as it is: one made later by this release is recorded in the catalog.
+/// release ([`record_legacy_definitions`]). Nothing is written where that is known already: once
+/// the catalog of sequence makers exists, which this release alone keeps ([`noted_before`]), and in
+/// a database where no sequence was ever made, which has nothing to note (one made later by this
+/// release is recorded in that catalog).
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn mark_noted(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
-    if engine
-        .lookup_table_as_of(txn, super::seqcatalog::SEQUENCE_CATALOG)?
-        .is_some()
-        && load_view_def(engine, txn, MAKERS_CATALOG, NOTED_KEY)?.is_none()
+    if engine.lookup_table_as_of(txn, MAKERS_CATALOG)?.is_none()
+        && engine
+            .lookup_table_as_of(txn, super::seqcatalog::SEQUENCE_CATALOG)?
+            .is_some()
     {
         store_view_def(engine, txn, MAKERS_CATALOG, NOTED_KEY, "")?;
     }
@@ -385,6 +387,23 @@ pub(super) fn store(
 ) -> Result<(), Error> {
     hold(engine, txn, &noted.identities)?;
     store_view_def(engine, txn, catalog, &note_key(key), &encode(noted, at))
+}
+
+/// [`store`] for a definition whose note the caller has removed already, with its other rows of
+/// `catalog`, so that no row of the note is looked for.
+///
+/// # Errors
+/// `40001` while a sequence it notes is being dropped; storage errors.
+pub(super) fn store_new(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    key: &str,
+    noted: &Noted,
+    at: Tid,
+) -> Result<(), Error> {
+    hold(engine, txn, &noted.identities)?;
+    super::insert_view_def(engine, txn, catalog, &note_key(key), &encode(noted, at)).map(drop)
 }
 
 /// [`store`] for a note that moves with its definition, held as [`hold_moved`] holds it.

@@ -169,6 +169,9 @@ impl Catalog for ViaParent<'_> {
     ) -> Option<crate::analyzer::SequenceMark> {
         self.inner.recorded_sequence_id(schema, name)
     }
+    fn notes_sequences(&self) -> bool {
+        self.inner.notes_sequences()
+    }
     fn lookup_function(&self, name: &str) -> Result<Option<FunctionDef>, Error> {
         self.inner.lookup_function(name)
     }

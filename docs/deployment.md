@@ -2016,8 +2016,13 @@ line (`view app.v was made or changed by an earlier release since this release n
 it reads; it now reads the sequence public.ids`), with that sequence listed in
 `information_schema.nusadb_routine_foreign_reads` when neither the owner of the definition nor a
 superuser owns it. Notes and records that release left behind for definitions and sequences it
-dropped are removed at the same open. After going back and forth between releases, review the `WARN`
-lines and that listing.
+dropped are removed at the same open. A function, a procedure or a trigger's action function that
+release left unchanged keeps the record this release made of it, which names the sequences it reads
+but does not tell one apart from a sequence made again under the same name: when another role drops
+such a sequence and makes it again while that release runs, the routine reads the new one back on
+this release, and no line is logged for it. After going back and forth between releases, review the
+`WARN` lines and that listing, and the routines and trigger functions that read sequences of roles
+or schemas other than their owner's.
 
 If the routines cannot be recorded or the policies searched as the database opens, the database is
 not opened, the error is logged, and the next open tries again. To get at the data of a database
