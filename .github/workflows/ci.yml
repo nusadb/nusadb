@@ -56,6 +56,12 @@ jobs:
           key: ${{ matrix.os }}
       - name: Test
         run: cargo test --workspace --no-fail-fast
+        env:
+          # Each test binary links the whole SQL layer. With full debug info the
+          # test binaries outgrow the disk of the Linux runner, and the linker
+          # dies with a bus error. Line tables keep file and line numbers in
+          # backtraces at a fraction of the size.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
   # Builds the linux/amd64 server image from the Dockerfile without pushing it, and runs the
   # same smoke test the release runs, so a broken image shows up before a version is tagged.
