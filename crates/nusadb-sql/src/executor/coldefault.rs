@@ -78,16 +78,22 @@ fn noted_default(key: &str) -> Option<(&str, &str)> {
 
 /// Keep `noted` as the note of the default of `column` of the table filed under `table`, in the row
 /// at the place `at` ([`default_place`]), holding each sequence it notes against its drop
-/// ([`super::seq_identity::hold`]).
+/// ([`super::seq_identity::hold`], or [`super::seq_identity::hold_moved`] for a note that `moved`
+/// with its default).
 fn write_note(
     table: &str,
     column: &str,
     noted: &super::seq_identity::Noted,
     at: &str,
+    moved: bool,
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    super::seq_identity::hold(engine, txn, &noted.identities)?;
+    if moved {
+        super::seq_identity::hold_moved(engine, txn, &noted.identities)?;
+    } else {
+        super::seq_identity::hold(engine, txn, &noted.identities)?;
+    }
     super::store_view_def(
         engine,
         txn,
@@ -575,6 +581,7 @@ fn insert_default(
         ast::Value::Text(sql.to_owned()),
     ];
     let at = engine.insert(txn, cat, &row::encode(&row, &DEFAULT_CATALOG_SCHEMA)?)?;
+    let moved = carried.is_some();
     let noted = match carried {
         Some(noted) => Some(noted),
         None => default_identities(table, column, sql, engine, txn)?
@@ -582,7 +589,15 @@ fn insert_default(
     };
     // Every caller removed the column's note with its default before.
     noted.map_or(Ok(()), |noted| {
-        write_note(table, column, &noted, &default_place(at, sql), engine, txn)
+        write_note(
+            table,
+            column,
+            &noted,
+            &default_place(at, sql),
+            moved,
+            engine,
+            txn,
+        )
     })
 }
 
@@ -738,7 +753,7 @@ pub(super) fn note_default(
         .map(|(tid, _, _, sql)| default_place(tid, &sql));
     at.map_or_else(
         || forget_notes(table, Some(column), engine, txn),
-        |at| write_note(table, column, noted, &at, engine, txn),
+        |at| write_note(table, column, noted, &at, false, engine, txn),
     )
 }
 

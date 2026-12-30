@@ -3551,6 +3551,17 @@ fn create_sequence_named(
     if temporary {
         super::temp_leftovers::note_sequence(engine, txn, schema, &def.name);
     }
+    if !temporary {
+        // Held until `txn` ends: a definition noting the sequence before its making commits fails
+        // with `40001` ([`super::seq_identity::hold`]), rather than noting it without its maker.
+        super::lock_sequence(
+            engine,
+            txn,
+            home,
+            name,
+            nusadb_core::engine::RowLockMode::Exclusive,
+        )?;
+    }
     let id = engine.create_sequence(txn, def)?;
     // A definition that outlives the session never notes a temporary sequence.
     if !temporary {

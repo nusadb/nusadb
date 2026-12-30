@@ -922,13 +922,15 @@ pub(super) fn rebind_procedure(
 }
 
 /// Give each procedure whose record is not complete its record (see [`super::legacy_records`]);
-/// returns a line for each one left frozen.
+/// returns a line for each one left frozen, and, once this release has noted the database
+/// (`revisited`), one for each sequence such a procedure reads.
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn record_legacy_procedures(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
 ) -> Result<Vec<String>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, PROCEDURE_CATALOG)? else {
         return Ok(Vec::new());
@@ -964,6 +966,7 @@ pub(super) fn record_legacy_procedures(
                 &super::function::routine_key(&proc.schema, &proc.name),
             )?,
             home: Some(&proc.schema),
+            revisited,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(crate::analyzer::script_body_bindings(

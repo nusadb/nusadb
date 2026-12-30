@@ -62,10 +62,20 @@ fn record_all(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<String>, Err
         // A record of who made a sequence that an earlier release dropped is removed first, so
         // that no sequence is read as the one it records.
         super::seq_identity::collect_makers(engine, txn)?;
-        let mut lines = super::function::record_legacy_functions(engine, txn)?;
-        lines.extend(super::procedure::record_legacy_procedures(engine, txn)?);
-        lines.extend(super::trigger::record_legacy_triggers(engine, txn)?);
-        lines.extend(super::seq_identity::record_legacy_definitions(engine, txn)?);
+        // Once this release has noted the database, whatever an earlier release made or changed
+        // since is reported with each sequence it reads.
+        let revisited = super::seq_identity::noted_before(engine, txn)?;
+        let mut lines = super::function::record_legacy_functions(engine, txn, revisited)?;
+        lines.extend(super::procedure::record_legacy_procedures(
+            engine, txn, revisited,
+        )?);
+        lines.extend(super::trigger::record_legacy_triggers(
+            engine, txn, revisited,
+        )?);
+        lines.extend(super::seq_identity::record_legacy_definitions(
+            engine, txn, revisited,
+        )?);
+        super::seq_identity::mark_noted(engine, txn)?;
         let foreign = lines
             .iter()
             .filter(|line| line.starts_with(FOREIGN_LINE))
@@ -119,6 +129,10 @@ pub(super) struct Legacy<'a> {
     /// The schema of a routine an earlier release made, where a sequence its body names without a
     /// schema is looked for when its path does not find one ([`completed`]); `None` for a trigger.
     pub home: Option<&'a str>,
+    /// Whether this release noted the database before
+    /// ([`super::seq_identity::noted_before`]): the record was made or changed since by an
+    /// earlier release, and each sequence the text reads is reported ([`completed`]).
+    pub revisited: bool,
 }
 
 /// The record `legacy` keeps from now on, its body analyzed by `analyze` under the path given to
@@ -179,16 +193,34 @@ pub(super) fn completed(
     names.qualified = Vec::new();
     if unreadable.is_some() || !legacy.parses {
         names.frozen = Some(Frozen::Unreadable);
+    }
+    // What its names without a schema were bound to of other roles, counted apart.
+    let unqualified = if names.frozen.is_none() {
+        foreign_bindings(engine, txn, &found, &legacy.owner)?
     } else {
-        names.foreign = foreign_bindings(engine, txn, &found, &legacy.owner)?;
+        Vec::new()
+    };
+    if names.frozen.is_none() {
+        names.foreign.clone_from(&unqualified);
+        if legacy.revisited {
+            revisited_sequences(
+                engine,
+                txn,
+                &legacy,
+                &found,
+                &reads.found,
+                &mut names,
+                &mut lines,
+            )?;
+        }
     }
     let line = names.frozen_message(&legacy.label).map_or_else(
         || {
-            (!names.foreign.is_empty()).then(|| {
+            (!unqualified.is_empty()).then(|| {
                 format!(
                     "{FOREIGN_LINE}{} reads {}",
                     legacy.label,
-                    names.foreign.join(", ")
+                    unqualified.join(", ")
                 )
             })
         },
@@ -196,6 +228,60 @@ pub(super) fn completed(
     );
     lines.extend(line);
     Ok((names, lines))
+}
+
+/// Report each sequence the text of `legacy`, made or changed by an earlier release since this
+/// release noted the database, reads now: those its names without a schema were bound to
+/// (`found`), and those it names with one (`reads`). One that neither its owner nor a superuser
+/// owns is listed in `names` for review, however the text names it.
+///
+/// # Errors
+/// Propagates storage errors.
+fn revisited_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    legacy: &Legacy<'_>,
+    found: &NameBindings,
+    reads: &[(ReadKind, String, String)],
+    names: &mut RoutineNames,
+    lines: &mut Vec<String>,
+) -> Result<(), Error> {
+    let owned = if legacy.home.is_some() {
+        "routine"
+    } else {
+        "table"
+    };
+    let mut read: Vec<(String, String)> = Vec::new();
+    let named = found
+        .sequences()
+        .iter()
+        .map(|(name, schema)| (schema.to_owned(), name.to_owned()));
+    let qualified = reads
+        .iter()
+        .filter(|(kind, schema, _)| {
+            *kind == ReadKind::Sequence && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+        })
+        .map(|(_, schema, name)| (schema.clone(), name.clone()));
+    for sequence in named.chain(qualified) {
+        if !read.contains(&sequence) {
+            read.push(sequence);
+        }
+    }
+    for (schema, name) in read {
+        let foreign = super::seq_identity::revisited_read(
+            engine,
+            txn,
+            (&schema, &name),
+            (&legacy.owner, owned),
+            &legacy.label,
+            lines,
+        )?;
+        let shown = format!("{} {schema}.{name}", ReadKind::Sequence.word());
+        if foreign && !names.foreign.contains(&shown) {
+            names.foreign.push(shown);
+        }
+    }
+    Ok(())
 }
 
 /// Bind in `bindings` each sequence the body of the routine `legacy` of the schema `home` names
@@ -398,9 +484,11 @@ fn foreign_reason(names: Option<&RoutineNames>) -> Option<String> {
 /// of a routine body or trigger action found through its path, a sequence a routine body was bound
 /// to in its own schema, and a sequence a trigger's `WHEN` condition was bound to; and one per
 /// view, materialized view, policy and column default an earlier release made that names such a
-/// sequence by its name alone ([`super::seq_identity`]). Each was read so before the upgrade and stays bound; an operator
-/// reviews them, and replaces a routine that should read another object. Who sees which row is as
-/// for [`frozen_routines`].
+/// sequence by its name alone ([`super::seq_identity`]). One an earlier release made or changed
+/// after this release noted the database is listed with each such sequence it reads, however it
+/// names it. Each was read so before the upgrade and stays bound; an operator reviews them, and
+/// replaces a routine that should read another object. Who sees which row is as for
+/// [`frozen_routines`].
 ///
 /// # Errors
 /// Propagates storage errors.

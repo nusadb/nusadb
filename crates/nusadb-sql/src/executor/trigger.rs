@@ -354,13 +354,16 @@ pub(super) fn action_body_names(
 
 /// Give each trigger action whose record is not complete its record (see
 /// [`super::legacy_records`]); returns a line for each one left frozen. An `EXECUTE FUNCTION`
-/// action keeps none: its function keeps its own.
+/// action keeps none: its function keeps its own. Once this release has noted the database
+/// (`revisited`), a line reports each sequence such an action or a condition reads
+/// ([`record_legacy_conditions`]).
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn record_legacy_triggers(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
 ) -> Result<Vec<String>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, TRIGGER_CATALOG)? else {
         return Ok(Vec::new());
@@ -417,6 +420,7 @@ pub(super) fn record_legacy_triggers(
                 &format!("{schema}.{table}"),
             )?,
             home: None,
+            revisited,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             action_body_names(engine, txn, &schema, &table, &action, path)
@@ -429,7 +433,7 @@ pub(super) fn record_legacy_triggers(
             row::encode(v, &TRIGGER_CATALOG_SCHEMA)
         })?;
     }
-    frozen.extend(record_legacy_conditions(engine, txn, cat.id)?);
+    frozen.extend(record_legacy_conditions(engine, txn, cat.id, revisited)?);
     Ok(frozen)
 }
 
@@ -439,6 +443,10 @@ pub(super) fn record_legacy_triggers(
 /// table: the sequence of the table's own schema, else of the default schema, and the condition is
 /// stored naming it with its schema. Returns a line for each such name bound outside the default
 /// schema, and for each found in neither, which is left as written and read in the default schema.
+/// Once this release has noted the database (`revisited`), a condition without its complete record
+/// was made or changed since by an earlier release: a line reports each sequence it reads, and one
+/// that neither the owner of the table nor a superuser owns is listed for review, however the
+/// condition names it.
 ///
 /// # Errors
 /// Propagates storage errors.
@@ -450,6 +458,7 @@ fn record_legacy_conditions(
     engine: &dyn StorageEngine,
     txn: TxnId,
     cat: nusadb_core::TableId,
+    revisited: bool,
 ) -> Result<Vec<String>, Error> {
     let mut pending = Vec::new();
     let mut scan = engine.scan(txn, cat)?;
@@ -532,14 +541,25 @@ fn record_legacy_conditions(
             &table,
             &name,
         )?;
-        let noted = legacy_condition_sequences(
-            engine,
-            txn,
-            (&when, &schema, &table),
-            (&label, &table_owner),
-            &mut foreign,
-            &mut lines,
-        )?;
+        let noted = if revisited {
+            revisited_condition_sequences(
+                engine,
+                txn,
+                (&when, &schema, &table),
+                (&label, &table_owner),
+                &mut foreign,
+                &mut lines,
+            )?
+        } else {
+            legacy_condition_sequences(
+                engine,
+                txn,
+                (&when, &schema, &table),
+                (&label, &table_owner),
+                &mut foreign,
+                &mut lines,
+            )?
+        };
         let mut kept = made_when_record(engine, txn, calls, &when, noted)?;
         kept.foreign = foreign;
         if let Some(slot) = row.get_mut(5) {
@@ -553,6 +573,54 @@ fn record_legacy_conditions(
         })?;
     }
     Ok(lines)
+}
+
+/// [`legacy_condition_sequences`] for a condition an earlier release made or changed since this
+/// release noted the database: each sequence it reads is reported in `lines` under `label`, and one
+/// that neither `table_owner` nor a superuser owns is added to `foreign`, however the condition
+/// names it. A line the binding of a name without a schema gave for the sequence is replaced.
+///
+/// # Errors
+/// Propagates storage errors.
+fn revisited_condition_sequences(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    (when, schema, table): (&str, &str, &str),
+    (label, table_owner): (&str, &str),
+    foreign: &mut Vec<String>,
+    lines: &mut Vec<String>,
+) -> Result<Option<crate::analyzer::NameBindings>, Error> {
+    let noted = engine
+        .lookup_table_as_of_in(txn, schema, table)?
+        .and_then(|on| {
+            when_sequence_names(
+                when,
+                &on,
+                vec![nusadb_core::PUBLIC_SCHEMA.to_owned()],
+                engine,
+                txn,
+            )
+        });
+    for identity in noted.iter().flat_map(|names| names.identities().iter()) {
+        let seen = format!("sequence {}.{}", identity.schema, identity.name);
+        let bound = format!("as {}.{}", identity.schema, identity.name);
+        let own = format!("{label}: ");
+        lines.retain(|line| !(line.starts_with(&own) && line.contains(&bound)));
+        let other = super::seq_identity::revisited_read(
+            engine,
+            txn,
+            (&identity.schema, &identity.name),
+            (table_owner, "table"),
+            label,
+            lines,
+        )?;
+        if other && !foreign.contains(&seen) {
+            foreign.push(seen);
+        } else if !other {
+            foreign.retain(|f| *f != seen);
+        }
+    }
+    Ok(noted)
 }
 
 /// Every sequence the `WHEN` condition `when` of a trigger an earlier release made on `table` of

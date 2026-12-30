@@ -2010,13 +2010,14 @@ definitions read their sequences by name, as they did there, and nothing stops a
 being dropped and made again under its name, by any role that may create there. When this release
 opens the database again, a definition whose noted sequence is gone fails with `42P01`, unless the
 new sequence was given the same id after a checkpoint and a restart, which this release cannot then
-tell from the one noted. A definition that release made, replaced, renamed or changed is noted again
-as it reads then, and the log names it in a `WARN` line (`view app.v was made or changed by an
-earlier release since this release noted the sequences it reads; it now reads the sequence
-public.ids`), with that sequence listed in `information_schema.nusadb_routine_foreign_reads` when
-neither the owner of the definition nor a superuser owns it. Notes and records that release left
-behind for definitions and sequences it dropped are removed at the same open. After going back and
-forth between releases, review the `WARN` lines and that listing.
+tell from the one noted. A definition, a trigger condition, a function or a procedure that release
+made, replaced, renamed or changed is noted again as it reads then, and the log names it in a `WARN`
+line (`view app.v was made or changed by an earlier release since this release noted the sequences
+it reads; it now reads the sequence public.ids`), with that sequence listed in
+`information_schema.nusadb_routine_foreign_reads` when neither the owner of the definition nor a
+superuser owns it. Notes and records that release left behind for definitions and sequences it
+dropped are removed at the same open. After going back and forth between releases, review the `WARN`
+lines and that listing.
 
 If the routines cannot be recorded or the policies searched as the database opens, the database is
 not opened, the error is logged, and the next open tries again. To get at the data of a database

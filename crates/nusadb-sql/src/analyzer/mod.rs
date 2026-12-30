@@ -4483,6 +4483,12 @@ pub(super) fn recording_bindings_now() -> bool {
     BINDINGS.with(|cell| matches!(cell.borrow().as_ref(), Some((_, 0))))
 }
 
+/// Whether a definition being made notes, now, the sequences its names find: its bindings are
+/// being recorded, outside a routine body.
+pub(crate) fn noting_sequences_now() -> bool {
+    recording_bindings_now() && !in_routine_body()
+}
+
 /// Whether the names of a routine body or a trigger's action are being recorded now, as it is made
 /// or as this release first opens a database an earlier release made it in, rather than those of a
 /// definition a running body makes.

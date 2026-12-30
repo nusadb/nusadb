@@ -44,6 +44,28 @@ use crate::error::Error;
 /// made it and the key it is filed under.
 pub(super) const MAKERS_CATALOG: &str = "nusadb_sequence_makers";
 
+/// The key of the row of [`MAKERS_CATALOG`] that says this release has opened the database as a
+/// primary and noted the sequences of its definitions ([`mark_noted`]).
+const NOTED_KEY: &str = "noted";
+
+/// Note that this release has noted the sequences of the definitions of the database, as it opens
+/// it: a definition found afterwards without a note was made or changed since by an earlier
+/// release ([`record_legacy_definitions`]). A database where no sequence was ever made has nothing
+/// to note, and is left as it is: one made later by this release is recorded in the catalog.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn mark_noted(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    if engine
+        .lookup_table_as_of(txn, super::seqcatalog::SEQUENCE_CATALOG)?
+        .is_some()
+        && load_view_def(engine, txn, MAKERS_CATALOG, NOTED_KEY)?.is_none()
+    {
+        store_view_def(engine, txn, MAKERS_CATALOG, NOTED_KEY, "")?;
+    }
+    Ok(())
+}
+
 /// The key of the row of [`MAKERS_CATALOG`] for the sequence the engine gave the id `id`.
 fn maker_key(id: u64) -> String {
     format!("#{id}#")
@@ -110,6 +132,7 @@ pub(super) fn collect_makers(engine: &dyn StorageEngine, txn: TxnId) -> Result<u
     while let Some((tid, bytes)) = scan.try_next()? {
         if let [ast::Value::Text(id), ast::Value::Text(text)] =
             super::row::decode(&bytes, &super::VIEW_CATALOG_SCHEMA)?.as_slice()
+            && id != NOTED_KEY
         {
             let id: Option<u64> = id
                 .strip_prefix('#')
@@ -133,12 +156,13 @@ pub(super) fn collect_makers(engine: &dyn StorageEngine, txn: TxnId) -> Result<u
     Ok(count)
 }
 
-/// Hold each sequence of `identities` shared until `txn` ends, as a definition noting it is kept,
-/// and make sure each is still the sequence noted: a `DROP SEQUENCE` holds the sequence
-/// exclusively before it looks for what notes it, so of the two, the one that comes second fails
-/// with `40001`, and a definition is never left noting a sequence dropped beside its making. A
-/// noted sequence this transaction already sees gone or made again is not held: the definition
-/// refuses to read it.
+/// Hold each sequence of `identities`, which a definition made now notes, shared until `txn` ends,
+/// and make sure each is still the sequence noted: a `DROP SEQUENCE`, and a `CREATE SEQUENCE`, hold
+/// the name exclusively until their transaction ends, so of a definition and the drop of a sequence
+/// it notes, or one noting a sequence whose making has not committed, the one that comes second
+/// fails with `40001`; and a sequence the definition found that is gone or made again since fails
+/// it with `40001` too, to be made again over what its names find then. A definition is never left
+/// noting a sequence dropped beside its making.
 ///
 /// # Errors
 /// `40001` as above; storage errors.
@@ -147,9 +171,34 @@ pub(super) fn hold(
     txn: TxnId,
     identities: &[SequenceIdentity],
 ) -> Result<(), Error> {
+    hold_noted(engine, txn, identities, true)
+}
+
+/// [`hold`] for the note of a definition that moves with it, as it is renamed: a sequence noted
+/// that this transaction already sees gone or made again is not held, as the definition refuses to
+/// read it.
+///
+/// # Errors
+/// `40001` while a sequence still noted is being dropped or made; storage errors.
+pub(super) fn hold_moved(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    identities: &[SequenceIdentity],
+) -> Result<(), Error> {
+    hold_noted(engine, txn, identities, false)
+}
+
+fn hold_noted(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    identities: &[SequenceIdentity],
+    made_now: bool,
+) -> Result<(), Error> {
     let mut held = Vec::with_capacity(identities.len());
     for identity in identities {
-        if super::sequence_id(engine, txn, &identity.schema, &identity.name)? == Some(identity.mark)
+        if made_now
+            || super::sequence_id(engine, txn, &identity.schema, &identity.name)?
+                == Some(identity.mark)
         {
             held.push(identity);
         }
@@ -338,6 +387,22 @@ pub(super) fn store(
     store_view_def(engine, txn, catalog, &note_key(key), &encode(noted, at))
 }
 
+/// [`store`] for a note that moves with its definition, held as [`hold_moved`] holds it.
+///
+/// # Errors
+/// `40001` while a sequence it notes is being dropped; storage errors.
+pub(super) fn store_moved(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    catalog: &str,
+    key: &str,
+    noted: &Noted,
+    at: Tid,
+) -> Result<(), Error> {
+    hold_moved(engine, txn, &noted.identities)?;
+    store_view_def(engine, txn, catalog, &note_key(key), &encode(noted, at))
+}
+
 /// What the definition whose record in `catalog` is kept under `key`, and which is stored in the
 /// row at `at`, notes of its sequences; `None` when it has no note written for that row.
 ///
@@ -383,7 +448,7 @@ pub(super) fn rename(
     forget(engine, txn, catalog, old)?;
     forget(engine, txn, catalog, new)?;
     if let (Some(noted), Some(at)) = (noted, new_at) {
-        store(engine, txn, catalog, new, &noted, at)?;
+        store_moved(engine, txn, catalog, new, &noted, at)?;
     }
     Ok(())
 }
@@ -420,19 +485,19 @@ pub(super) fn all(
 /// `information_schema.nusadb_routine_foreign_reads`, and reported by a line. A text that does not
 /// analyze is given no note and is held by its text. Opening again finds nothing left to do.
 ///
-/// Once this release has noted the sequences of a database, a definition found without a note for
-/// its row was made, replaced, renamed or changed since by an earlier release: each sequence it
-/// reads now is reported by a line, and listed when another role owns it, however the definition
-/// names it ([`noted_for`]).
+/// Once this release has noted the sequences of a database (`revisited`, [`noted_before`]), a
+/// definition found without a note for its row was made, replaced, renamed or changed since by an
+/// earlier release: each sequence it reads now is reported by a line, and listed when another role
+/// owns it, however the definition names it ([`noted_for`]).
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn record_legacy_definitions(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
 ) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    let revisited = noted_before(engine, txn)?;
     record_legacy_views(engine, txn, revisited, &mut lines)?;
     record_legacy_matviews(engine, txn, revisited, &mut lines)?;
     record_legacy_policies(engine, txn, revisited, &mut lines)?;
@@ -441,9 +506,13 @@ pub(super) fn record_legacy_definitions(
     Ok(lines)
 }
 
-/// Whether this release has noted the sequences of the database before: it recorded who made a
-/// sequence, or kept a note of a definition.
-fn noted_before(engine: &dyn StorageEngine, txn: TxnId) -> Result<bool, Error> {
+/// Whether this release has noted the sequences of the database before: it opened it as a
+/// primary ([`mark_noted`]), recorded who made a sequence, or kept a note of a definition. Read as
+/// the database opens, before anything is noted.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn noted_before(engine: &dyn StorageEngine, txn: TxnId) -> Result<bool, Error> {
     if engine.lookup_table_as_of(txn, MAKERS_CATALOG)?.is_some() {
         return Ok(true);
     }
@@ -506,6 +575,54 @@ fn collect_notes(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
 /// (`changed`) is reported in `lines` with each sequence it reads now, and each of them that
 /// neither `owner` nor a superuser owns is marked foreign, however the definition names it: the
 /// sequence it was made over may have been dropped and made again by someone else in between.
+/// What a line about a sequence of `other` that a definition reads says, after the sequence: that
+/// neither the owner of the definition's `owned` (`view`, `table`) nor a superuser owns it, and
+/// where it is listed.
+fn foreign_clause(other: &str, owned: &str) -> String {
+    format!(
+        ", which {other} owns, not the owner of the {owned}; it is listed in \
+         information_schema.nusadb_routine_foreign_reads"
+    )
+}
+
+/// The line reporting that `label`, made or changed by an earlier release since this release
+/// noted the database, reads the sequence `name` of `schema` now, with `foreign` after it
+/// ([`foreign_clause`]) when another role owns it.
+fn revisited_line(label: &str, (schema, name): (&str, &str), foreign: Option<&str>) -> String {
+    format!(
+        "{label} was made or changed by an earlier release since this release noted the sequences \
+         it reads; it now reads the sequence {schema}.{name}{}",
+        foreign.unwrap_or_default()
+    )
+}
+
+/// Report `label`, a routine, a trigger action or a trigger condition an earlier release made or
+/// changed since this release noted the database, reading the sequence `name` of `schema` now: a
+/// line in `lines`, which says so when neither `owner` nor a superuser owns it, the owner of its
+/// `owned` (`routine`, `table`). Gives whether another role owns it, so it is listed for review.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn revisited_read(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    (schema, name): (&str, &str),
+    (owner, owned): (&str, &str),
+    label: &str,
+    lines: &mut Vec<String>,
+) -> Result<bool, Error> {
+    let other = super::legacy_records::foreign_owner(
+        engine,
+        txn,
+        ast::ObjectKind::Sequence,
+        &super::function::routine_key(schema, name),
+        owner,
+    )?;
+    let foreign = other.as_ref().map(|other| foreign_clause(other, owned));
+    lines.push(revisited_line(label, (schema, name), foreign.as_deref()));
+    Ok(other.is_some())
+}
+
 fn noted_for(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -527,19 +644,12 @@ fn noted_for(
             &super::function::routine_key(&identity.schema, &identity.name),
             owner,
         )?;
-        let foreign = other.as_ref().map(|other| {
-            format!(
-                ", which {other} owns, not the owner of the {owned}; it is listed in \
-                 information_schema.nusadb_routine_foreign_reads"
-            )
-        });
+        let foreign = other.as_ref().map(|other| foreign_clause(other, owned));
         if changed {
-            lines.push(format!(
-                "{label} was made or changed by an earlier release since this release noted the \
-                 sequences it reads; it now reads the sequence {}.{}{}",
-                identity.schema,
-                identity.name,
-                foreign.as_deref().unwrap_or_default()
+            lines.push(revisited_line(
+                label,
+                (&identity.schema, &identity.name),
+                foreign.as_deref(),
             ));
         } else if let Some(foreign) = &foreign {
             lines.push(format!(

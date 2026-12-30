@@ -5994,7 +5994,7 @@ fn move_policy_records(
         let at = store_view_def_at(engine, txn, POLICY_BINDINGS_CATALOG, new, &record)?;
         // The sequences it names by identity follow the record to its new row.
         if let Some(noted) = noted {
-            seq_identity::store(engine, txn, POLICY_BINDINGS_CATALOG, new, &noted, at)?;
+            seq_identity::store_moved(engine, txn, POLICY_BINDINGS_CATALOG, new, &noted, at)?;
         }
     }
     let record = load_view_def(engine, txn, DANGLING_POLICIES_CATALOG, old)?;
@@ -6179,7 +6179,8 @@ fn policy_record_bindings(
 /// [`Catalog::sequence_in`](crate::Catalog::sequence_in)).
 ///
 /// # Errors
-/// Propagates catalog storage errors.
+/// `40001` when a definition made now finds no such sequence while a drop of it has not
+/// committed; propagates catalog storage errors.
 pub fn sequence_in(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -6187,8 +6188,25 @@ pub fn sequence_in(
     name: &str,
 ) -> Result<bool, Error> {
     let key = crate::analyzer::qualified_display(schema, name);
-    Ok(engine.lookup_sequence(&key)?.is_some()
-        && filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?)
+    let found = engine.lookup_sequence(&key)?.is_some()
+        && filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?;
+    if !found
+        && crate::analyzer::noting_sequences_now()
+        && !schema.starts_with(crate::TEMP_SCHEMA_PREFIX)
+    {
+        // A definition made now that finds no such sequence holds the name until it is kept: a
+        // drop of the sequence that has not committed holds it exclusively, and if that drop rolls
+        // back, the definition would be left reading it without noting it. Of the two, the one
+        // that comes second fails with `40001`.
+        lock_sequence(
+            engine,
+            txn,
+            schema,
+            name,
+            nusadb_core::engine::RowLockMode::Shared,
+        )?;
+    }
+    Ok(found)
 }
 
 /// Production adapter: what tells the sequence `name` of `schema` apart from every other (see

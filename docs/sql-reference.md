@@ -1963,10 +1963,13 @@ refreshing it owns the sequence it finds (`42501` otherwise).
 
 `DROP SEQUENCE` and `DROP SCHEMA`, with or without `CASCADE`, are refused with `2BP01` while such a
 definition reads the sequence, however its text spells it. So is a statement that would drop a
-`SERIAL` or identity sequence along with what owns it: `DROP TABLE` (with `CASCADE` too),
-`ALTER TABLE ... DROP COLUMN` and `ALTER COLUMN ... DROP DEFAULT`. A definition being made over a
-sequence and a drop of that sequence in another transaction never both commit: the one that comes
-second fails with `40001` and can be retried.
+`SERIAL` or identity sequence along with what owns it: `DROP TABLE` (with `CASCADE` too), `ALTER
+TABLE ... DROP COLUMN` and `ALTER COLUMN ... DROP DEFAULT`. A definition being made over a sequence
+and a drop of that sequence in another transaction never both commit, in either order: the one that
+comes second fails with `40001` and can be retried. So does a definition over a sequence another
+transaction is still making, or whose name finds no sequence while another transaction is dropping
+one of that name, so that a drop rolled back never leaves a definition reading the sequence without
+noting it.
 
 A definition only ever reads the sequence it noted. A sequence is told apart from one made later
 under the same name by the transaction that made it as well as by its id, since the engine can give
@@ -1986,11 +1989,12 @@ All this holds while only this release opens the database. A database that an ea
 in between is protected only as that release protects it: it lets a noted sequence be dropped and
 made again under its name, possibly by another role and, after a checkpoint and a restart, under the
 same id, which this release cannot then tell from the one noted. When this release opens the
-database again, a definition whose noted sequence is gone fails with `42P01`, and a definition the
-earlier release made, replaced, renamed or changed is noted again as it reads then: a line is logged
-at `WARN` for it, naming the sequence it reads now, and it is listed in
-`information_schema.nusadb_routine_foreign_reads` when neither its owner nor a superuser owns that
-sequence. After going back and forth between releases, review those lines and that listing.
+database again, a definition whose noted sequence is gone fails with `42P01`, and a definition, a
+trigger condition, a function or a procedure the earlier release made, replaced, renamed or changed
+is noted again as it reads then: a line is logged at `WARN` for it, naming each sequence it reads
+now however its text names it, and it is listed in `information_schema.nusadb_routine_foreign_reads`
+when neither its owner (the owner of the table, for a trigger) nor a superuser owns that sequence.
+After going back and forth between releases, review those lines and that listing.
 
 `CASCADE` drops a policy or trigger only when it is known to read what is dropped: its analysis or
 the record kept with it shows so, or its text names the relation with its schema right after `FROM`,

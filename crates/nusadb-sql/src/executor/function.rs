@@ -1254,13 +1254,15 @@ pub(super) fn rebind_function(
 }
 
 /// Give each function whose record is not complete its record (see [`super::legacy_records`]);
-/// returns a line for each one left frozen.
+/// returns a line for each one left frozen, and, once this release has noted the database
+/// (`revisited`), one for each sequence such a function reads.
 ///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn record_legacy_functions(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
 ) -> Result<Vec<String>, Error> {
     let Some(cat) = engine.lookup_table_as_of(txn, FUNCTION_CATALOG)? else {
         return Ok(Vec::new());
@@ -1308,6 +1310,7 @@ pub(super) fn record_legacy_functions(
                 &routine_key(&f.schema, &f.name),
             )?,
             home: Some(&f.schema),
+            revisited,
         };
         let (names, line) = super::legacy_records::completed(engine, txn, legacy, |path| {
             Ok(function_body_names(&f, path, &catalog))

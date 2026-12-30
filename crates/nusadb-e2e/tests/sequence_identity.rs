@@ -45,6 +45,21 @@
 //! replace `app.v5` with the same text, then drop `app.v6`. It let `alice` drop `public.s7`,
 //! `mallory` make it again (from 9000, usable by every role), and `alice` rename `app.v7` to
 //! `app.v8`; it refreshed `public.m` and wrote `3` into `app.tw`.
+//!
+//! The fixture `changed_trigger_readers.wal` is the log of a data directory this release wrote and
+//! the release before it then opened. This release made, with the same roles, `alice`'s sequences
+//! `public.s1`, `public.s2`, `public.s3` and `public.s5` to `public.s7` (from 100 times their
+//! number), usable by every role; her triggers `w1`, `w2`, `w3` and `w7` on `app.tw1`, `app.tw2`,
+//! `app.tw3` and `app.tw7 (id)`, writable by every role, with the conditions `WHEN
+//! (nextval('public.s1') > 0)`, `WHEN (nextval('public.s2') > 0)`, `WHEN (nextval('s3') > 0)` and
+//! `WHEN (nextval('public.s7') > 0)`, running `app.note()`, which writes `TG_NAME:NEW.id` into
+//! `app.log (m)`; her trigger `w4` on `app.tw4 (id)` running `app.mark()`, which writes
+//! `TG_NAME:` and `nextval('public.s6')` into `app.log`; and her function `app.f5()`, `SELECT
+//! nextval('public.s5')`. The earlier release let `alice` drop each of those sequences and
+//! `mallory` make it again (from 9000 plus 100 times its number), usable by every role; and before
+//! that, `alice` drop and make `w1` again with the same text, and rename `w2` to `w2b` and `w3` to
+//! `w3b`; after it, she replaced `app.mark()` and `app.f5()` with the same text. `w7` it left as
+//! it was.
 
 #![allow(
     clippy::unwrap_used,
@@ -502,6 +517,58 @@ async fn a_definition_whose_sequence_was_made_again_under_an_earlier_release_rea
     assert!((9000..10000).contains(&next), "{next}");
 }
 
+/// A trigger condition, and a routine a trigger runs or anyone calls, that the release before this
+/// one made again, renamed or replaced after this release noted the database is noted again as it
+/// reads now, with a warning naming each sequence it reads, and is listed for review as it reads a
+/// sequence of another role, however it names the sequence. A condition that release left as it was
+/// reads nothing of the sequence made again under its name. Opening again logs nothing.
+#[tokio::test]
+async fn a_trigger_or_routine_an_earlier_release_changed_is_reported_and_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, mut lines) = earlier(dir.path(), "changed_trigger_readers.wal");
+    lines.sort();
+    let line = |label: &str, sequence: &str, owned: &str| {
+        format!(
+            "{label} was made or changed by an earlier release since this release noted the \
+             sequences it reads; it now reads the sequence public.{sequence}, which mallory owns, \
+             not the owner of the {owned}; it is listed in \
+             information_schema.nusadb_routine_foreign_reads"
+        )
+    };
+    let mut expected = vec![
+        line("function app.f5()", "s5", "routine"),
+        line("function app.mark()", "s6", "routine"),
+        line("trigger w1 on app.tw1", "s1", "table"),
+        line("trigger w2b on app.tw2", "s2", "table"),
+        line("trigger w3b on app.tw3", "s3", "table"),
+    ];
+    expected.sort();
+    assert_eq!(lines, expected);
+    let mut root = open(&engine, wire_session::ROOT).await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT string_agg(routine_name || ':' || reads, ',' ORDER BY routine_name) FROM \
+             information_schema.nusadb_routine_foreign_reads"
+        )
+        .await,
+        "f5:sequence public.s5,mark:sequence public.s6,w1:sequence public.s1,\
+         w2b:sequence public.s2,w3b:sequence public.s3"
+    );
+    let mut bob = open(&engine, "bob").await;
+    refused(&mut bob, "INSERT INTO app.tw7 VALUES (3)", "42P01").await;
+    for table in ["tw1", "tw2", "tw3", "tw4"] {
+        ok(&mut bob, &format!("INSERT INTO app.{table} VALUES (3)")).await;
+    }
+    let mut mallory = open(&engine, "mallory").await;
+    ok(&mut mallory, "DROP SEQUENCE public.s7").await;
+    drop((root, bob, mallory));
+    let_go(engine).await;
+    let wal = dir.path().join("btree.wal");
+    let again: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::open(&wal).expect("open"));
+    assert_eq!(open_as_the_server_does(&*again), Vec::<String>::new());
+}
+
 /// The drop of a table or a column, or of a column's default, that owns a `SERIAL` or identity
 /// sequence takes the sequence with it only while nothing else reads it: a view, a materialized
 /// view, a policy or a trigger condition that calls it refuses the drop with `2BP01`, with
@@ -656,7 +723,7 @@ async fn a_definition_and_a_drop_of_its_sequence_never_both_commit() {
     let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
     let (mut alice, ..) = roles(&engine).await;
     let mut other = open(&engine, "alice").await;
-    for seq in ["r1", "r2", "r3", "r4"] {
+    for seq in ["r1", "r2", "r3"] {
         sequence(&mut alice, seq).await;
     }
     all_ok(
@@ -667,7 +734,6 @@ async fn a_definition_and_a_drop_of_its_sequence_never_both_commit() {
         ],
     )
     .await;
-    // The definition first: the drop is refused while it is being made.
     for (seq, make) in [
         (
             "r1",
@@ -689,15 +755,76 @@ async fn a_definition_and_a_drop_of_its_sequence_never_both_commit() {
         ok(&mut alice, "COMMIT").await;
         refused(&mut other, &format!("DROP SEQUENCE public.{seq}"), "2BP01").await;
     }
-    // The drop first: the sequence is gone for a definition made while it is being dropped, which
-    // notes nothing and reads no sequence of the name it was not made over.
-    ok(&mut other, "BEGIN").await;
-    ok(&mut other, "DROP SEQUENCE public.r4").await;
-    ok(
+}
+
+/// A definition made while a drop of the sequence its name finds is pending is refused with
+/// `40001`, so that once the drop rolls back, no definition reads the sequence without noting it;
+/// made again, it holds the sequence.
+#[tokio::test]
+async fn a_definition_made_while_its_sequence_is_being_dropped_is_refused() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut alice, ..) = roles(&engine).await;
+    let mut other = open(&engine, "alice").await;
+    sequence(&mut alice, "r4").await;
+    all_ok(
         &mut alice,
-        "CREATE VIEW app.v4 AS SELECT nextval('public.r4') AS n",
+        &[
+            "CREATE TABLE app.td (k INT)",
+            "CREATE TABLE app.ser (id SERIAL, x INT)",
+        ],
+    )
+    .await;
+    for (drop, make) in [
+        (
+            "DROP SEQUENCE public.r4",
+            "CREATE VIEW app.v4 AS SELECT nextval('public.r4') AS n",
+        ),
+        (
+            "DROP TABLE app.ser",
+            "CREATE POLICY ps ON app.td USING (nextval('app.ser_id_seq') > 0)",
+        ),
+    ] {
+        ok(&mut other, "BEGIN").await;
+        ok(&mut other, drop).await;
+        refused(&mut alice, make, "40001").await;
+        ok(&mut other, "ROLLBACK").await;
+        ok(&mut alice, make).await;
+        refused(&mut other, drop, "2BP01").await;
+    }
+}
+
+/// A definition over a sequence whose making has not committed is refused with `40001`, rather
+/// than noting it without the transaction that makes it; made again once it has, the definition
+/// reads and holds it. Made in the transaction that makes the sequence, it does at once.
+#[tokio::test]
+async fn a_definition_over_a_sequence_still_being_made_is_refused() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut alice, ..) = roles(&engine).await;
+    let mut other = open(&engine, "alice").await;
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "CREATE SEQUENCE public.r5 START 50").await;
+    refused(
+        &mut alice,
+        "CREATE VIEW app.v5 AS SELECT nextval('public.r5') AS n",
+        "40001",
     )
     .await;
     ok(&mut other, "COMMIT").await;
-    refused(&mut alice, "SELECT n FROM app.v4", "42704").await;
+    ok(
+        &mut alice,
+        "CREATE VIEW app.v5 AS SELECT nextval('public.r5') AS n",
+    )
+    .await;
+    assert_eq!(one(&mut alice, "SELECT n FROM app.v5").await, "50");
+    refused(&mut other, "DROP SEQUENCE public.r5", "2BP01").await;
+    ok(&mut alice, "BEGIN").await;
+    ok(&mut alice, "CREATE SEQUENCE public.r6 START 60").await;
+    ok(
+        &mut alice,
+        "CREATE VIEW app.v6 AS SELECT nextval('public.r6') AS n",
+    )
+    .await;
+    ok(&mut alice, "COMMIT").await;
+    assert_eq!(one(&mut alice, "SELECT n FROM app.v6").await, "60");
+    refused(&mut other, "DROP SEQUENCE public.r6", "2BP01").await;
 }
