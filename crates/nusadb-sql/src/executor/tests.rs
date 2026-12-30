@@ -7109,3 +7109,74 @@ fn the_statistics_sweep_stores_nothing_for_a_table_gone_while_it_computed() {
         "but nothing was stored for a table no longer there"
     );
 }
+
+// --- How much of a table an upsert and a foreign key check read ------------------------------
+
+/// A session over `engine` that runs one statement at a time, with the rows the whole-table reads
+/// decoded while it ran.
+fn counted_runner(engine: &dyn StorageEngine) -> impl FnMut(&str) -> (ExecutionResult, usize) + '_ {
+    use super::scan::TABLE_ROWS_READ;
+
+    struct Cat<'a>(&'a dyn StorageEngine);
+    impl Catalog for Cat<'_> {
+        nusadb_test_utils::catalog_answers_as_superuser!(crate);
+        fn lookup_table(&self, name: &str) -> Result<Option<TableSchema>, Error> {
+            self.0.lookup_table(name).map_err(Into::into)
+        }
+    }
+    let mut session = super::Session::new(engine);
+    move |sql: &str| {
+        let logical = analyze(parse(sql).unwrap(), &Cat(engine)).unwrap();
+        TABLE_ROWS_READ.with(|n| n.set(0));
+        let result = session
+            .execute(plan(logical))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (result, TABLE_ROWS_READ.with(std::cell::Cell::get))
+    }
+}
+
+/// An upsert finds the row each proposed row conflicts with through the arbiter's index, so the
+/// rows it reads do not grow with the table: it used to read the whole table once per statement
+/// and walk it once per proposed row.
+#[test]
+fn an_upsert_reads_no_more_of_the_table_as_it_grows() {
+    for size in [2_000_i64, 16_000] {
+        let engine = nusadb_btree::BtreeEngine::new();
+        let mut run = counted_runner(&engine);
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)".to_owned(),
+            "CREATE TABLE c (a INT, b TEXT, v INT, CONSTRAINT c_ba UNIQUE (b, a))".to_owned(),
+            "CREATE TABLE w (id INT, k TEXT, v INT)".to_owned(),
+            "CREATE UNIQUE INDEX w_k ON w (k)".to_owned(),
+            format!("INSERT INTO t SELECT g, 0 FROM generate_series(1, {size}) g"),
+            format!("INSERT INTO c SELECT g, 'k' || g, 0 FROM generate_series(1, {size}) g"),
+            format!("INSERT INTO w SELECT g, 'k' || g, 0 FROM generate_series(1, {size}) g"),
+        ] {
+            run(&sql);
+        }
+        // Ten proposed rows update existing ones, ten insert.
+        let from = size - 9;
+        let to = size + 10;
+        for sql in [
+            format!(
+                "INSERT INTO t SELECT g, 1 FROM generate_series({from}, {to}) g \
+                 ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"
+            ),
+            format!(
+                "INSERT INTO c SELECT g, 'k' || g, 1 FROM generate_series({from}, {to}) g \
+                 ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v"
+            ),
+            format!(
+                "INSERT INTO w SELECT g, 'k' || g, 1 FROM generate_series({from}, {to}) g \
+                 ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v"
+            ),
+        ] {
+            let (result, read) = run(&sql);
+            assert_eq!(inserted_count(result), 20, "{sql}");
+            assert!(
+                read <= 64,
+                "table of {size} rows: {read} rows read by {sql}"
+            );
+        }
+    }
+}

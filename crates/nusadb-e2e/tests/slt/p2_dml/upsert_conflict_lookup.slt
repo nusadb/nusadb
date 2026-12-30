@@ -1,0 +1,219 @@
+# How INSERT ... ON CONFLICT DO UPDATE finds the row a proposed row conflicts with. The row is
+# looked up by its arbiter key, and the answer must be the same whatever form the key takes: keys
+# whose values compare equal in different spellings, composite keys named in another order,
+# partial and NULLS NOT DISTINCT arbiters, rows the transaction itself moved or removed, and a key
+# proposed twice in one statement.
+
+# --- Keys whose equal values have more than one spelling -----------------------------------------
+
+statement ok
+CREATE TABLE n (k NUMERIC PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO n VALUES (1.0, 0), (2.50, 0)
+
+statement ok
+INSERT INTO n VALUES (1.00, 1), (2.5, 1), (3, 1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v
+
+query RI rowsort
+SELECT k, v FROM n
+----
+1.0 1
+2.50 1
+3 1
+
+statement error cannot affect row a second time
+INSERT INTO n VALUES (4, 1), (4.000, 2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v
+
+statement ok
+CREATE TABLE f (k DOUBLE PRECISION PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO f VALUES (1.5, 0), (2, 0)
+
+statement ok
+INSERT INTO f VALUES (1.50, 1), (2.0, 1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v
+
+query RI rowsort
+SELECT k, v FROM f
+----
+1.500 1
+2.000 1
+
+# --- Text, composite keys named in another order, and a key the update moves -----------------------
+
+statement ok
+CREATE TABLE c (a INT, b TEXT, v INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO c VALUES (1, 'x', 0), (1, 'y', 0), (2, 'x', 0)
+
+statement ok
+INSERT INTO c VALUES (1, 'y', 1), (2, 'y', 1) ON CONFLICT (b, a) DO UPDATE SET v = EXCLUDED.v
+
+query ITI rowsort
+SELECT a, b, v FROM c
+----
+1 x 0
+1 y 1
+2 x 0
+2 y 1
+
+# The update moves the key onto a free one; the next upsert finds the row by its new key.
+statement ok
+INSERT INTO c VALUES (2, 'x', 5) ON CONFLICT (a, b) DO UPDATE SET b = 'z', v = EXCLUDED.v
+
+statement ok
+INSERT INTO c VALUES (2, 'z', 6), (2, 'x', 7) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v
+
+query ITI rowsort
+SELECT a, b, v FROM c
+----
+1 x 0
+1 y 1
+2 x 7
+2 y 1
+2 z 6
+
+# Moving the key onto one another row holds is a duplicate.
+statement error duplicate key
+INSERT INTO c VALUES (2, 'z', 0) ON CONFLICT (a, b) DO UPDATE SET b = 'y'
+
+# --- A key proposed twice, far apart in one statement --------------------------------------------
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)
+
+statement ok
+INSERT INTO t SELECT g, 0 FROM generate_series(1, 1000) g
+
+statement error cannot affect row a second time
+INSERT INTO t SELECT g % 900, 1 FROM generate_series(1, 1000) g ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
+
+statement error cannot affect row a second time
+INSERT INTO t SELECT 2000 + g % 900, 1 FROM generate_series(1, 1000) g ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
+
+query II
+SELECT count(*), sum(v) FROM t
+----
+1000 0
+
+statement ok
+INSERT INTO t SELECT g, g FROM generate_series(501, 1500) g ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE v = 0) FROM t
+----
+1500 1000500 500
+
+# --- Partial and NULLS NOT DISTINCT unique indexes as the arbiter -----------------------------------
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, code TEXT, active BOOLEAN NOT NULL)
+
+statement ok
+CREATE UNIQUE INDEX p_active_code ON p (code) WHERE active
+
+statement ok
+INSERT INTO p VALUES (1, 'a', true), (2, 'a', false)
+
+# Only the active row holds the key: an inactive proposed row inserts, an active one updates.
+statement ok
+INSERT INTO p VALUES (3, 'a', false), (4, 'a', true) ON CONFLICT (code) WHERE active DO UPDATE SET id = EXCLUDED.id
+
+query ITI rowsort
+SELECT id, code, active::INT FROM p
+----
+2 a 0
+3 a 0
+4 a 1
+
+statement ok
+CREATE TABLE nn (id INT PRIMARY KEY, k INT, s TEXT, v INT)
+
+statement ok
+CREATE UNIQUE INDEX nn_ks ON nn (k, s) NULLS NOT DISTINCT
+
+statement ok
+INSERT INTO nn VALUES (1, 1, NULL, 0)
+
+statement ok
+INSERT INTO nn VALUES (2, 1, NULL, 1), (3, 2, NULL, 1) ON CONFLICT (k, s) DO UPDATE SET v = EXCLUDED.v
+
+query IIII rowsort
+SELECT id, k, s IS NULL, v FROM nn
+----
+1 1 1 1
+3 2 1 1
+
+statement error cannot affect row a second time
+INSERT INTO nn VALUES (4, 5, NULL, 1), (5, 5, NULL, 2) ON CONFLICT (k, s) DO UPDATE SET v = EXCLUDED.v
+
+# Under the default NULLS DISTINCT a key holding NULL never conflicts.
+statement ok
+CREATE TABLE nd (id INT PRIMARY KEY, k INT, v INT, UNIQUE (k))
+
+statement ok
+INSERT INTO nd VALUES (1, NULL, 0)
+
+statement ok
+INSERT INTO nd VALUES (2, NULL, 1), (3, NULL, 1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v
+
+query I
+SELECT count(*) FROM nd WHERE k IS NULL
+----
+3
+
+# --- A unique index keyed by an expression is still enforced by the update arm --------------------
+
+statement ok
+CREATE TABLE e (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE UNIQUE INDEX e_lower ON e (lower(name))
+
+statement ok
+INSERT INTO e VALUES (1, 'ann'), (2, 'bob')
+
+statement error duplicate key
+INSERT INTO e VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET name = 'ANN'
+
+statement ok
+INSERT INTO e VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET name = 'BOB'
+
+query IT rowsort
+SELECT id, name FROM e
+----
+1 ann
+2 BOB
+
+# --- Rows the transaction itself moved or removed -------------------------------------------------
+
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO m VALUES (1, 'a'), (2, 'b')
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE m SET id = 100 WHERE id = 1
+
+statement ok
+DELETE FROM m WHERE id = 2
+
+# Key 1 and key 2 are free again; key 100 is held by the moved row.
+statement ok
+INSERT INTO m VALUES (1, 'new1'), (2, 'new2'), (100, 'moved') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT id, v FROM m
+----
+1 new1
+100 moved
+2 new2

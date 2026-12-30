@@ -2397,7 +2397,7 @@ fn upsert_rows(
     let coercions = column_coercions(table, engine, txn)?;
 
     let arbiter = resolve_arbiter(table, target, engine, txn)?;
-    let existing = scan_table(table, engine, txn)?;
+    let mut finder = ConflictFinder::new(table, &arbiter, engine, txn)?;
     let index_targets = secondary_index_targets(table, engine, txn)?;
 
     // Each conflicting row's `(tid, old image, new image)` — the old image feeds UPDATE triggers
@@ -2409,7 +2409,9 @@ fn upsert_rows(
     let mut order: Vec<(bool, usize)> = Vec::new();
     // Keys already updated/inserted this statement — a second proposed row on the same key is an
     // error (a single upsert may not affect one row twice), matching the standard upsert semantics.
-    let mut affected_keys: Vec<Vec<ast::Value>> = Vec::new();
+    // Kept ordered, so each proposed row costs a search of the set rather than a walk of it.
+    let mut affected_keys: std::collections::BTreeSet<HandledKey> =
+        std::collections::BTreeSet::new();
     // The table's CHECK constraints, compiled when the first proposed row conflicts.
     let mut hit_checks = None;
 
@@ -2424,7 +2426,8 @@ fn upsert_rows(
             inserts.push(prow);
             continue;
         };
-        if affected_keys.iter().any(|seen| unique_key_eq(seen, &key)) {
+        let key = HandledKey(key);
+        if affected_keys.contains(&key) {
             return Err(Error::Coded {
                 message: format!(
                     "ON CONFLICT DO UPDATE command cannot affect row a second time: two rows \
@@ -2434,17 +2437,8 @@ fn upsert_rows(
                 sqlstate: "21000", // cardinality_violation
             });
         }
-        let mut hit = None;
-        for (tid, erow) in &existing {
-            if arbiter
-                .key(erow)?
-                .is_some_and(|ekey| unique_key_eq(&ekey, &key))
-            {
-                hit = Some((tid, erow));
-                break;
-            }
-        }
-        if let Some((tid, erow)) = hit {
+        // The existing row holding the key, found through the arbiter's index.
+        if let Some((tid, erow)) = finder.find(&key.0, engine, txn)? {
             // The proposed row is checked against NOT NULL and CHECK even though it is not
             // inserted, as it would be before an insert, whatever the WHERE decides. So is the
             // row-level security check of an insert.
@@ -2490,11 +2484,11 @@ fn upsert_rows(
             }
             // Recompute generated columns against the updated row, like plain UPDATE.
             let new_row = finalize_updated_row(new_row, &fills, table, &coercions)?;
-            affected_keys.push(key);
+            affected_keys.insert(key);
             order.push((true, updates.len()));
-            updates.push((*tid, erow.clone(), new_row));
+            updates.push((tid, erow, new_row));
         } else {
-            affected_keys.push(key);
+            affected_keys.insert(key);
             order.push((false, inserts.len()));
             inserts.push(prow);
         }
@@ -2590,6 +2584,7 @@ fn upsert_rows(
             txn,
         )? {
             // Whole post-statement snapshot check — catches an in-statement key move.
+            let existing = finder.into_rows(engine, txn)?;
             let mut full_result: Vec<Row> = existing
                 .iter()
                 .filter(|(tid, _)| !updated_tids.contains(tid))
@@ -2703,6 +2698,192 @@ fn upsert_rows(
     let old_rows: Vec<Row> = updates.iter().map(|(_, old, _)| old.clone()).collect();
     super::ivm::maintain_on_change(table, &new_rows, &old_rows, engine, txn)?;
     Ok(affected)
+}
+
+/// A key ordered by [`unique_key_cmp`], for the set of keys one upsert has already handled. Every
+/// key of one arbiter holds values of the same column or expression types, which that order ranks
+/// totally.
+struct HandledKey(Vec<ast::Value>);
+
+impl PartialEq for HandledKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for HandledKey {}
+
+impl PartialOrd for HandledKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HandledKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        unique_key_cmp(&self.0, &other.0)
+    }
+}
+
+/// The index an upsert probes for its arbiter's key, with the key column types when the index may
+/// hold a key in more than one spelling.
+type ArbiterIndex = (nusadb_core::IndexId, Option<Vec<ColumnType>>);
+
+/// A table's rows, with the arbiter key of each row that has one and the row's position, sorted
+/// by key.
+type KeyedRows = (Vec<(Tid, Row)>, Vec<(Vec<ast::Value>, usize)>);
+
+/// How an upsert finds the existing row a proposed row conflicts with, through the statement's
+/// snapshot: by probing the index behind the arbiter, or, for a key a probe could miss, in the
+/// table's rows read once and sorted by key.
+struct ConflictFinder<'a> {
+    table: &'a TableSchema,
+    arbiter: &'a super::unique_index::ArbiterKey,
+    /// The index holding the arbiter's key, with the key column types when it may hold a key in
+    /// more than one spelling; `None` when there is no index to probe.
+    index: Option<ArbiterIndex>,
+    types: Vec<ColumnType>,
+    /// The table's rows and, sorted, the arbiter key of each that has one with its position, read
+    /// the first time a key cannot be probed.
+    rows: Option<KeyedRows>,
+}
+
+impl<'a> ConflictFinder<'a> {
+    fn new(
+        table: &'a TableSchema,
+        arbiter: &'a super::unique_index::ArbiterKey,
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Self, Error> {
+        let index = match arbiter.index {
+            // A unique index that backs no constraint. One an earlier release built over a
+            // `CHAR(n)` column may hold a key in other spellings: read through the table instead.
+            Some((id, legacy)) => (!legacy).then_some((id, None)),
+            None => arbiter_constraint_index(table, arbiter, engine, txn)?,
+        };
+        Ok(Self {
+            table,
+            arbiter,
+            index,
+            types: column_types(table),
+            rows: None,
+        })
+    }
+
+    /// The existing row holding `key`, if the statement's snapshot shows one. A unique arbiter
+    /// lets at most one visible row hold it.
+    fn find(
+        &mut self,
+        key: &[ast::Value],
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Option<(Tid, Row)>, Error> {
+        // A key holding NULL is not probed, nor a float or NUMERIC key, whose equal values may be
+        // stored in more than one byte form.
+        let probe = self.index.as_ref().filter(|_| {
+            key.iter()
+                .all(|v| !matches!(v, ast::Value::Null) && super::ops::is_hash_safe_value(v))
+        });
+        let Some((id, spellings)) = probe else {
+            return self.find_in_rows(key, engine, txn);
+        };
+        let ranges = if let Some(types) = spellings {
+            super::global_unique::probe_ranges(key, types)?
+        } else {
+            let encoded = index_key::encode_index_key(key)?;
+            vec![(
+                std::ops::Bound::Included(encoded.clone()),
+                std::ops::Bound::Included(encoded),
+            )]
+        };
+        for (lo, hi) in ranges {
+            let mut scan = engine.index_scan(txn, *id, lo, hi)?;
+            while let Some((tid, tuple)) = scan.try_next()? {
+                crate::cancel::check()?;
+                // Under a `FOR UPDATE` / `FOR SHARE` guard: hidden or replaced (see `scan_table`).
+                let tuple = match super::lock_skip::resolve(self.table.id, tid) {
+                    super::lock_skip::Seen::Hide => continue,
+                    super::lock_skip::Seen::Replace(newer) => newer,
+                    super::lock_skip::Seen::Keep => tuple,
+                };
+                // An entry may belong to an older version of a row whose key has moved since.
+                let row = row::decode(&tuple, &self.types)?;
+                if self
+                    .arbiter
+                    .key(&row)?
+                    .is_some_and(|k| unique_key_eq(&k, key))
+                {
+                    return Ok(Some((tid, row)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`ConflictFinder::find`] through the table's rows, read and sorted on first use.
+    fn find_in_rows(
+        &mut self,
+        key: &[ast::Value],
+        engine: &dyn StorageEngine,
+        txn: TxnId,
+    ) -> Result<Option<(Tid, Row)>, Error> {
+        if self.rows.is_none() {
+            let rows = scan_table(self.table, engine, txn)?;
+            let mut keys = Vec::with_capacity(rows.len());
+            for (at, (_, row)) in rows.iter().enumerate() {
+                if let Some(k) = self.arbiter.key(row)? {
+                    keys.push((k, at));
+                }
+            }
+            keys.sort_by(|a, b| unique_key_cmp(&a.0, &b.0));
+            self.rows = Some((rows, keys));
+        }
+        let Some((rows, keys)) = &self.rows else {
+            return Ok(None);
+        };
+        Ok(keys
+            .binary_search_by(|(k, _)| unique_key_cmp(k, key))
+            .ok()
+            .and_then(|i| keys.get(i))
+            .and_then(|(_, at)| rows.get(*at))
+            .cloned())
+    }
+
+    /// The table's rows as the statement's snapshot shows them: the ones already read, or a read
+    /// now.
+    fn into_rows(self, engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<(Tid, Row)>, Error> {
+        match self.rows {
+            Some((rows, _)) => Ok(rows),
+            None => scan_table(self.table, engine, txn),
+        }
+    }
+}
+
+/// The index backing the key constraint an upsert's `arbiter` stands for, with the key column
+/// types when the index may hold a key in more than one spelling, or `None` when the constraint
+/// has no index of its own.
+fn arbiter_constraint_index(
+    table: &TableSchema,
+    arbiter: &super::unique_index::ArbiterKey,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<ArbiterIndex>, Error> {
+    for c in arbiter_constraints(table, engine, txn)? {
+        // The arbiter's key columns are the constraint's, in its order, which is its index's.
+        if c.nulls_not_distinct != arbiter.nulls_not_distinct
+            || constraint_ordinals(table, &c.columns)? != arbiter.ordinals
+        {
+            continue;
+        }
+        let Some(id) = constraint_index(engine, &c)? else {
+            return Ok(None);
+        };
+        let spellings = super::global_unique::canon_state(engine, txn)?
+            .is_legacy(id)
+            .then(|| ordinal_types(table, &arbiter.ordinals));
+        return Ok(Some((id, spellings)));
+    }
+    Ok(None)
 }
 
 /// Resolve an `ON CONFLICT` arbiter to the key of the matching `PRIMARY KEY`/`UNIQUE` constraint,

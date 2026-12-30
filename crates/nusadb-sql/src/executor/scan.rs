@@ -29,9 +29,19 @@ pub(super) fn scan_table(
             super::lock_skip::Seen::Replace(newer) => newer,
             super::lock_skip::Seen::Keep => tuple,
         };
+        #[cfg(test)]
+        TABLE_ROWS_READ.with(|n| n.set(n.get() + 1));
         out.push((tid, row::decode(&tuple, &schema)?));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows the whole-table reads ([`scan_table`], [`scan_table_committed`],
+    /// [`scan_rows_committed`]) decoded on this thread, for the tests that bound how much of a
+    /// table a write reads.
+    pub(super) static TABLE_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A DML statement's target rows: those a point lookup found, or a table scan read one row at a
@@ -125,6 +135,8 @@ pub(super) fn scan_table_committed(
     let mut out = Vec::new();
     while let Some((tid, tuple)) = scan.try_next()? {
         crate::cancel::check()?;
+        #[cfg(test)]
+        TABLE_ROWS_READ.with(|n| n.set(n.get() + 1));
         out.push((tid, row::decode(&tuple, &schema)?));
     }
     Ok(out)
@@ -144,6 +156,8 @@ pub(super) fn scan_rows_committed(
     let mut out = Vec::new();
     while let Some((_, tuple)) = scan.try_next()? {
         crate::cancel::check()?;
+        #[cfg(test)]
+        TABLE_ROWS_READ.with(|n| n.set(n.get() + 1));
         out.push(row::decode(&tuple, &schema)?);
     }
     Ok(out)

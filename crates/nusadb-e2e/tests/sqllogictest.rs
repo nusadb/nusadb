@@ -864,6 +864,11 @@ fn slt_p2_upsert_referenced_keys() {
 }
 
 #[test]
+fn slt_p2_upsert_conflict_lookup() {
+    run_slt("tests/slt/p2_dml/upsert_conflict_lookup.slt");
+}
+
+#[test]
 fn slt_p5_cursor_set_operations() {
     run_slt("tests/slt/p5_advanced/cursor_set_operations.slt");
 }
