@@ -1,0 +1,294 @@
+# INSERT ... ON CONFLICT DO UPDATE that changes a key other rows reference. The update arm of an
+# upsert is an UPDATE of the conflicting row, so it carries out the foreign key's ON UPDATE action
+# exactly as UPDATE does: NO ACTION and RESTRICT refuse the change, CASCADE and SET NULL rewrite
+# the referencing rows, SET DEFAULT is refused as it is for UPDATE. An upsert that leaves the
+# referenced key as it is touches no referencing row. Each case first shows UPDATE on the same
+# data, then the upsert, so the two can be read side by side.
+
+# --- NO ACTION over a composite key -----------------------------------------------------------
+
+statement ok
+CREATE TABLE parent (id INT PRIMARY KEY, level INT NOT NULL, note TEXT, UNIQUE (id, level))
+
+statement ok
+CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, parent_level INT, FOREIGN KEY (parent_id, parent_level) REFERENCES parent (id, level))
+
+statement ok
+INSERT INTO parent VALUES (1, 1, 'a'), (2, 1, 'b')
+
+statement ok
+INSERT INTO child VALUES (10, 1, 1)
+
+statement error violates foreign key
+UPDATE parent SET level = 2 WHERE id = 1
+
+statement error violates foreign key
+INSERT INTO parent VALUES (1, 2, 'x') ON CONFLICT (id) DO UPDATE SET level = EXCLUDED.level
+
+# Nothing moved and no child lost its parent.
+query IIT rowsort
+SELECT id, level, note FROM parent
+----
+1 1 a
+2 1 b
+
+query I
+SELECT count(*) FROM child c WHERE NOT EXISTS (SELECT 1 FROM parent p WHERE p.id = c.parent_id AND p.level = c.parent_level)
+----
+0
+
+# A key no row references may move, and an upsert of the other columns leaves the key alone.
+statement ok
+INSERT INTO parent VALUES (2, 5, 'b2') ON CONFLICT (id) DO UPDATE SET level = EXCLUDED.level, note = EXCLUDED.note
+
+statement ok
+INSERT INTO parent VALUES (1, 1, 'a2') ON CONFLICT (id) DO UPDATE SET level = EXCLUDED.level, note = EXCLUDED.note
+
+query IIT rowsort
+SELECT id, level, note FROM parent
+----
+1 1 a2
+2 5 b2
+
+# Several proposed rows: the one that moves a referenced key refuses the whole statement.
+statement error violates foreign key
+INSERT INTO parent VALUES (2, 6, 'b3'), (1, 9, 'a3'), (3, 1, 'c') ON CONFLICT (id) DO UPDATE SET level = EXCLUDED.level, note = EXCLUDED.note
+
+query IIT rowsort
+SELECT id, level, note FROM parent
+----
+1 1 a2
+2 5 b2
+
+# The WHERE of DO UPDATE decides whether the row changes at all.
+statement ok
+INSERT INTO parent VALUES (1, 9, 'a4') ON CONFLICT (id) DO UPDATE SET level = EXCLUDED.level WHERE parent.note = 'nope'
+
+query II
+SELECT id, level FROM parent WHERE id = 1
+----
+1 1
+
+statement ok
+DROP TABLE child
+
+statement ok
+DROP TABLE parent
+
+# --- RESTRICT -----------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE p_r (id INT PRIMARY KEY, code INT UNIQUE)
+
+statement ok
+CREATE TABLE c_r (id INT PRIMARY KEY, code INT REFERENCES p_r (code) ON UPDATE RESTRICT)
+
+statement ok
+INSERT INTO p_r VALUES (1, 100)
+
+statement ok
+INSERT INTO c_r VALUES (1, 100)
+
+statement error violates foreign key
+UPDATE p_r SET code = 101 WHERE id = 1
+
+statement error violates foreign key
+INSERT INTO p_r VALUES (1, 101) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query II
+SELECT id, code FROM p_r
+----
+1 100
+
+# --- CASCADE ------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE p_c (id INT PRIMARY KEY, code INT UNIQUE)
+
+statement ok
+CREATE TABLE c_c (id INT PRIMARY KEY, code INT REFERENCES p_c (code) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO p_c VALUES (1, 100), (2, 200)
+
+statement ok
+INSERT INTO c_c VALUES (1, 100), (2, 100), (3, 200)
+
+statement ok
+UPDATE p_c SET code = 110 WHERE id = 1
+
+statement ok
+INSERT INTO p_c VALUES (1, 120), (2, 200) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query II rowsort
+SELECT id, code FROM c_c
+----
+1 120
+2 120
+3 200
+
+# --- SET NULL -----------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE p_n (id INT PRIMARY KEY, code INT UNIQUE)
+
+statement ok
+CREATE TABLE c_n (id INT PRIMARY KEY, code INT REFERENCES p_n (code) ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO p_n VALUES (1, 100), (2, 200)
+
+statement ok
+INSERT INTO c_n VALUES (1, 100), (2, 200)
+
+statement ok
+UPDATE p_n SET code = 201 WHERE id = 2
+
+statement ok
+INSERT INTO p_n VALUES (1, 101) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query II rowsort
+SELECT id, code FROM c_n
+----
+1 NULL
+2 NULL
+
+# --- SET DEFAULT: refused when it has to run, by UPDATE and by the upsert -------------------------
+
+statement ok
+CREATE TABLE p_d (id INT PRIMARY KEY, code INT UNIQUE)
+
+statement ok
+CREATE TABLE c_d (id INT PRIMARY KEY, code INT DEFAULT 0 REFERENCES p_d (code) ON UPDATE SET DEFAULT)
+
+statement ok
+INSERT INTO p_d VALUES (0, 0), (1, 100)
+
+statement ok
+INSERT INTO c_d VALUES (1, 100)
+
+statement error ON UPDATE SET DEFAULT cannot run: setting the referencing columns to their defaults is not supported
+UPDATE p_d SET code = 101 WHERE id = 1
+
+statement error ON UPDATE SET DEFAULT cannot run: setting the referencing columns to their defaults is not supported
+INSERT INTO p_d VALUES (1, 101) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query II rowsort
+SELECT id, code FROM p_d
+----
+0 0
+1 100
+
+query II
+SELECT id, code FROM c_d
+----
+1 100
+
+# --- A table that references itself ---------------------------------------------------------------
+
+statement ok
+CREATE TABLE node (id INT PRIMARY KEY, code INT UNIQUE, up INT REFERENCES node (code))
+
+statement ok
+INSERT INTO node VALUES (1, 10, NULL), (2, 20, 10), (3, 30, NULL)
+
+statement error violates foreign key
+UPDATE node SET code = 11 WHERE id = 1
+
+statement error violates foreign key
+INSERT INTO node VALUES (1, 11, NULL) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+# A row the upsert inserts may not point at the key the same upsert moves away.
+statement error violates foreign key
+INSERT INTO node VALUES (3, 31, NULL), (4, 40, 30) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+# Moving a key together with the only row that references it is allowed, as for UPDATE.
+statement ok
+INSERT INTO node VALUES (1, 11, NULL), (2, 20, 11) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, up = EXCLUDED.up
+
+query III rowsort
+SELECT id, code, up FROM node
+----
+1 11 NULL
+2 20 11
+3 30 NULL
+
+query I
+SELECT count(*) FROM node c WHERE c.up IS NOT NULL AND NOT EXISTS (SELECT 1 FROM node p WHERE p.code = c.up)
+----
+0
+
+statement ok
+CREATE TABLE tree (id INT PRIMARY KEY, code INT UNIQUE, up INT REFERENCES tree (code) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO tree VALUES (1, 10, NULL), (2, 20, 10), (3, 30, 20)
+
+statement ok
+INSERT INTO tree VALUES (1, 15, NULL) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query III rowsort
+SELECT id, code, up FROM tree
+----
+1 15 NULL
+2 20 15
+3 30 20
+
+# Under CASCADE too, a row the upsert inserts may not point at the key it moves away: the action
+# reaches only rows that existed before the statement, so the upsert is refused.
+statement error violates foreign key
+INSERT INTO tree VALUES (1, 16, NULL), (4, 40, 15) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+query III rowsort
+SELECT id, code, up FROM tree
+----
+1 15 NULL
+2 20 15
+3 30 20
+
+# --- A deferred foreign key is settled at COMMIT ----------------------------------------------------
+
+statement ok
+CREATE TABLE p_df (id INT PRIMARY KEY, code INT UNIQUE)
+
+statement ok
+CREATE TABLE c_df (id INT PRIMARY KEY, code INT REFERENCES p_df (code) DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+INSERT INTO p_df VALUES (1, 100)
+
+statement ok
+INSERT INTO c_df VALUES (1, 100)
+
+# The child is left pointing at the old key: the commit refuses and nothing commits.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO p_df VALUES (1, 101) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+statement error violates foreign key
+COMMIT
+
+query II
+SELECT id, code FROM p_df
+----
+1 100
+
+# The child follows before the commit: the commit succeeds.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO p_df VALUES (1, 101) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code
+
+statement ok
+UPDATE c_df SET code = 101
+
+statement ok
+COMMIT
+
+query II
+SELECT p.code, c.code FROM p_df p, c_df c
+----
+101 101

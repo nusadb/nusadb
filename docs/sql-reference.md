@@ -833,6 +833,13 @@ dropped.
 `ON DELETE SET DEFAULT` and `ON UPDATE SET DEFAULT` are accepted in a definition, but a delete or
 update that would run them is refused (`0A000`).
 
+An `INSERT ... ON CONFLICT DO UPDATE` that changes a referenced key does what an `UPDATE` of the
+conflicting row does: `NO ACTION` and `RESTRICT` refuse it with `23503` (a deferred `NO ACTION` at
+commit), `CASCADE` and `SET NULL` rewrite the referencing rows, and `SET DEFAULT` is refused with
+`0A000`. In a table that references itself, a row the same upsert inserts may not point at a key
+its update arm moves away, whatever the `ON UPDATE` action: the action reaches only rows that
+existed before the statement, so the upsert is refused with `23503`.
+
 ### Exclusion constraints
 
 An `EXCLUDE` constraint says that no two rows may have every listed operator hold between them.

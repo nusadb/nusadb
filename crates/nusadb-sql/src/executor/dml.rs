@@ -2570,9 +2570,14 @@ fn upsert_rows(
             .collect();
         // Serialize concurrent same-key writers before the snapshot scan: a
         // `DO UPDATE` matched arm that moves a key, like INSERT/UPDATE/MERGE, needs the no-wait key
-        // lock or two overlapping upserts could both commit a duplicate.
-        lock_unique_keys(table, &written, engine, txn)?;
+        // lock or two overlapping upserts could both commit a duplicate. An updated row that keeps
+        // its keys takes no lock, as in UPDATE: the lock would collide with a child row's shared
+        // hold on a key the upsert leaves where it is.
         let old_images: Vec<Row> = updates.iter().map(|(_, old, _)| old.clone()).collect();
+        let new_images: Vec<Row> = updates.iter().map(|(_, _, new)| new.clone()).collect();
+        let mut moving = rows_changing_a_unique_key(table, &old_images, &new_images, engine, txn)?;
+        moving.extend(inserts.iter().cloned());
+        lock_unique_keys(table, &moving, engine, txn)?;
         // Fast path: probe each backing index for the new keys (latest-committed, O(log n)); fall back
         // to the whole-table snapshot check + the latest-committed cross-transaction check when a
         // constraint is not probe-eligible.
@@ -2635,6 +2640,14 @@ fn upsert_rows(
                 sqlstate: "0A000",
             });
         }
+    }
+    // The update arm is an UPDATE of the conflicting row: a referenced key it moves is refused or
+    // carried to the referencing rows by each foreign key's ON UPDATE action, as UPDATE does, and
+    // as the last check before any write, because an action writes. An update that keeps every
+    // referenced key moves none and reads no referencing row.
+    if !updates.is_empty() && table_is_fk_parent(table, engine, txn)? {
+        enforce_fk_on_parent_update(table, &updates, engine, txn)?;
+        refuse_inserts_referencing_moved_keys(table, &updates, &inserts, &affected, engine, txn)?;
     }
 
     // Apply: update the conflicting rows in place, then insert the rest.
@@ -5421,6 +5434,70 @@ fn keys_this_statement_moves(
             (!unchanged).then_some((old_key, new_key))
         })
         .collect()
+}
+
+/// After [`enforce_fk_on_parent_update`] for an upsert's updates: refuse when a row the same upsert
+/// inserts references, through a foreign key from `table` to itself, a key one of its updates moves
+/// away and no row of the statement holds afterwards. The insert is checked against the table as
+/// the statement leaves it, and the referencing-row walk above reads only rows already stored, so
+/// it cannot see these. A deferred key is left to its commit-time check, which sees them.
+fn refuse_inserts_referencing_moved_keys(
+    table: &TableSchema,
+    updates: &[(Tid, Row, Row)],
+    inserts: &[Row],
+    affected: &[Row],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    if inserts.is_empty() || updates.is_empty() {
+        return Ok(());
+    }
+    let deferral = super::deferred::table_state(engine, txn, table.id)?;
+    for fk in engine.list_foreign_keys_as_of(txn, table.id)? {
+        if fk.parent_table != table.id || fk.child_table != table.id {
+            continue;
+        }
+        let constraint = super::deferred::ConstraintRef::foreign_key(table.id, &fk.name);
+        if deferral.defers(&constraint) {
+            continue;
+        }
+        let Some(parent_ordinals) = fk_parent_ordinals(table, &fk, engine, txn)? else {
+            continue;
+        };
+        let mut moved: Vec<Vec<ast::Value>> = keys_this_statement_moves(updates, &parent_ordinals)
+            .into_iter()
+            .map(|(old, _)| old)
+            .collect();
+        if moved.is_empty() {
+            continue;
+        }
+        moved.sort_by(|a, b| unique_key_cmp(a, b));
+        let mut held: Vec<Vec<ast::Value>> = affected
+            .iter()
+            .filter_map(|row| unique_key(row, &parent_ordinals, false))
+            .collect();
+        held.sort_by(|a, b| unique_key_cmp(a, b));
+        let child_ordinals = constraint_ordinals(table, &fk.child_columns)?;
+        for row in inserts {
+            let Some(key) = unique_key(row, &child_ordinals, false) else {
+                continue;
+            };
+            let found = |keys: &[Vec<ast::Value>]| {
+                keys.binary_search_by(|k| unique_key_cmp(k, &key)).is_ok()
+            };
+            if found(&moved) && !found(&held) {
+                return Err(nusadb_core::Error::ConstraintViolation(format!(
+                    "insert or update on \"{}\" violates foreign key \"{}\": no matching row in \
+                     \"{}\"",
+                    table.name,
+                    fk_declared_name(table, &fk.name, engine, txn)?,
+                    table.name
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a key change that would strand a child row, and carry out `ON UPDATE` propagation for
