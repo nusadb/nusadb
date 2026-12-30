@@ -20,3 +20,5 @@ Must follow:
 - With encryption on, any new file holding row data, names or keys is sealed and bound to its place; key material is zeroized.
 - Untrusted input is length-checked before allocation, sizes use `try_from`, recursion is bounded, and growth counts against a documented limit.
 - Describe defences in docs and comments, not ways to break them. Report suspected vulnerabilities privately.
+- A change to name resolution, owners or dependencies is checked with the multi-role probes in nusadb-security-probes, on fresh directories and on ones an earlier release wrote.
+- Names a stored definition reads are bound when it is created and held against drop; a name resolved later through the caller's `search_path` lets the caller choose what runs.

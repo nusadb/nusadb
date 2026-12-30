@@ -20,3 +20,7 @@ Must follow:
 - Recovery changes need a reopen-after-drop test in a temporary directory; log changes need `cargo dst-invariants` in release.
 - Decoders of external input get malformed-input tests and must never panic.
 - Fast paths get a differential test against the plain path.
+- A change that keeps state across a restart puts a `CHECKPOINT` and a restart inside the test; the existing fixtures never checkpoint, so they cannot show what a checkpoint loses.
+- Stored-format and catalog changes open a fixture written by the previous release (see nusadb-upgrade-compat).
+- Behaviour users reach over the wire is checked on both protocols, simple and prepared.
+- Waiting for a background effect uses a clock-based wait with a generous bound, not a count of yields; a slow runner breaks yield loops.

@@ -19,3 +19,5 @@ Must follow:
 - Look for per-row allocation first: copying `SharedTuple`, cloning schemas, building strings to compare.
 - Under contention, report commits per second and retries per commit together.
 - Numbers in a pull request carry the hardware, build, data size and run count. No comparisons with other database products.
+- Compare against the previous release and current master on the same machine, minimum of at least two rounds.
+- Work added at open is measured on a large directory for the first and the second open; per-row cost added to `INSERT` is measured inside a transaction, where the commit's fsync does not hide it.

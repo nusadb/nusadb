@@ -18,3 +18,6 @@ Must follow:
 - A finding needs evidence, ideally a failing test. Rank findings: data loss or exposure, wrong results, crashes and hangs, then the rest. Say which block the merge.
 - Ask for a split when a move is mixed with a behaviour change, or two behaviours are mixed.
 - Check that comments, docs and messages carry no tracker ids or names of other database products.
+- For a fix, re-run the reproduction of every earlier round of the same bug, not only the new one; fixes in this area tend to move the failure to the next spelling or call path.
+- When the same class of finding comes back three times, ask for a change of approach rather than another case.
+- For changes to privileges or stored data, apply nusadb-security-probes and nusadb-upgrade-compat, and check that legitimate callers still work.

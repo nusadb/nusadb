@@ -41,4 +41,7 @@ them before you start; this file is only the list of rules that must not be miss
 - Docs-only, test-only or mechanical commits may shorten Cause and Compatibility to one line each, but still say what, why and how it was checked. No long pasted logs.
 - No tracker ids other than the issue number, no codenames or names of other database products in the message, code, comments or docs.
 - The author is the person responsible for the change; do not add co-author trailers for tools.
+- When one pull request carries several commits for one issue, only the last ends `Fixes #N`; the others end `Refs #N`. Every commit compiles and passes its tests on its own.
+- To fix a message in a series, replay it and amend the message only, then check with `git diff --quiet old new` that the tree did not change.
+- A macOS job that ends `cancelled` after waiting for a runner is not a failure; rerun the failed jobs. A test failing on one platform only is usually a timing assumption in the test: fix the test, do not retry until green.
 - Then push the branch to your fork and open a pull request against `master` with the template filled in and the issue linked.
