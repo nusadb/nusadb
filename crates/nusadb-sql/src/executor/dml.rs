@@ -4725,8 +4725,9 @@ fn lock_removed_keys(
 
 /// Enforce that every foreign key on `table` references an existing parent row, for the rows being
 /// written by an INSERT/UPDATE. A row whose FK columns contain a `NULL` does not reference
-/// anything (MATCH SIMPLE) and is skipped. Scan-based (the SQL layer owns row decoding); an
-/// index-backed `fk_check` fast path is a follow-up once the index key encoder lands.
+/// anything (MATCH SIMPLE) and is skipped. Each parent key is looked up in an index over the
+/// referenced columns where one can answer for it, else by one walk of the parent (see
+/// [`parents_hold_all`]).
 ///
 /// `pending` is the set of rows this statement is about to write, and it counts as parent material
 /// for a key pointing back at `table` itself. A statement loading a tree into a self-referencing
@@ -4836,63 +4837,205 @@ fn check_fk_children(
             super::deferred::defer_keys(engine, txn, &constraint, queued);
             continue;
         }
-        let parent_rows = scan_rows_committed(&parent, engine, txn)?;
         // Rows this statement is adding to the parent table count as parents. They only can be
         // when the key points back at this same table; a key to another table is unaffected by
         // what this statement writes here.
         let self_referencing = fk.parent_table == table.id;
         let pending = if self_referencing { pending } else { &[] };
-        let candidate_keys = || {
-            parent_rows
-                .iter()
-                .chain(pending)
-                .filter_map(|prow| unique_key(prow, &parent_key, false))
-        };
-        // How the parent is searched depends on how many rows are asking, measured against how big
-        // the parent is. One row wants a lazy walk that stops at the first match — the common
-        // single-row insert, where extracting and sorting every parent key is work thrown away. A
-        // bulk statement wants the opposite: walking the parent once per row is quadratic, and a
-        // self-referencing load searches its own rows too. Sorting costs one pass over the parent
-        // and buys `log2` per lookup, so it pays once the statement carries more rows than that
-        // logarithm — a threshold that has to scale with the parent rather than sit at a constant,
-        // or a statement just above a fixed line pays for a sort a lazy walk would have beaten.
+        // Each referenced key once, less the keys the statement's own rows hold.
         //
-        // Both routes rank keys by `unique_key_cmp`, the comparison the equality check itself uses,
-        // so the answer does not depend on which one runs. The ordering is a sound one to search
-        // because a key position holds one value variant — a column has a single type — and
-        // `compare` is a total order within a variant. Across variants it is not transitive
-        // (an exact `NUMERIC` and an `INT` can each compare equal to the same `FLOAT` while
-        // differing from each other), which a binary search would not survive; that is unreachable
-        // here, and worth knowing before this ordering is reused somewhere columns do mix.
-        let lookups_saved = (parent_rows.len() + pending.len()).max(2).ilog2() as usize;
-        let sorted_keys = (rows.len() > lookups_saved).then(|| {
-            let mut keys: Vec<_> = candidate_keys().collect();
-            keys.sort_by(|a, b| unique_key_cmp(a, b));
-            keys
-        });
-        for row in rows {
-            let Some(key) = unique_key(row, &child_ordinals, false) else {
-                continue; // NULL foreign key — references nothing (MATCH SIMPLE).
-            };
-            let present = sorted_keys.as_ref().map_or_else(
-                || candidate_keys().any(|pkey| unique_key_eq(&pkey, &key)),
-                |keys| {
-                    keys.binary_search_by(|pkey| unique_key_cmp(pkey, &key))
-                        .is_ok()
-                },
-            );
-            if !present {
-                return Err(nusadb_core::Error::ConstraintViolation(format!(
-                    "insert or update on \"{}\" violates foreign key \"{}\": no matching row in \"{}\"",
-                    table.name,
-                    fk_declared_name(table, &fk.name, engine, txn)?,
-                    parent.name
-                ))
-                .into());
-            }
+        // Keys are ranked by `unique_key_cmp`, the comparison the equality check itself uses, so
+        // the answer does not depend on how a key is found. The ordering is a sound one to search
+        // because a key position holds one value variant (a column has a single type) and
+        // `compare` is a total order within a variant. Across variants it is not transitive (an
+        // exact `NUMERIC` and an `INT` can each compare equal to the same `FLOAT` while differing
+        // from each other), which a binary search would not survive; that is unreachable here, and
+        // worth knowing before this ordering is reused somewhere columns do mix.
+        let mut wanted: Vec<Vec<ast::Value>> = rows
+            .iter()
+            .filter_map(|row| unique_key(row, &child_ordinals, false))
+            .collect();
+        wanted.sort_by(|a, b| unique_key_cmp(a, b));
+        wanted.dedup_by(|a, b| unique_key_cmp(a, b) == std::cmp::Ordering::Equal);
+        if !pending.is_empty() && !wanted.is_empty() {
+            let mut held: Vec<Vec<ast::Value>> = pending
+                .iter()
+                .filter_map(|prow| unique_key(prow, &parent_key, false))
+                .collect();
+            held.sort_by(|a, b| unique_key_cmp(a, b));
+            wanted.retain(|key| held.binary_search_by(|k| unique_key_cmp(k, key)).is_err());
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        // The rest are looked up in the latest committed state, by key in the parent's index when
+        // it can answer for them, so a write of a few children does not read a large parent.
+        if !parents_hold_all(
+            table,
+            &child_ordinals,
+            &parent,
+            &parent_key,
+            &wanted,
+            engine,
+            txn,
+        )? {
+            return Err(nusadb_core::Error::ConstraintViolation(format!(
+                "insert or update on \"{}\" violates foreign key \"{}\": no matching row in \"{}\"",
+                table.name,
+                fk_declared_name(table, &fk.name, engine, txn)?,
+                parent.name
+            ))
+            .into());
         }
     }
     Ok(())
+}
+
+/// Whether a key value read from a child column of type `child` can be looked up by its index
+/// bytes in an index over a parent column of type `parent`: both types hold only values whose equal
+/// values share one byte form, and both hold the same kind of value (integers of any width, text of
+/// any length, or the same type otherwise).
+fn probes_alike(child: ColumnType, parent: ColumnType) -> bool {
+    use nusadb_core::ColumnType as T;
+    if !super::ops::is_hash_safe_key_type(child) || !super::ops::is_hash_safe_key_type(parent) {
+        return false;
+    }
+    matches!(
+        (child, parent),
+        (
+            T::Int | T::SmallInt | T::BigInt,
+            T::Int | T::SmallInt | T::BigInt
+        ) | (
+            T::Text | T::VarChar(_) | T::Char(_),
+            T::Text | T::VarChar(_) | T::Char(_)
+        )
+    ) || child == parent
+}
+
+/// Whether live parent rows hold every key of `wanted` at `parent_ordinals`, in the latest committed
+/// state plus the transaction's own writes. `wanted` is sorted by [`unique_key_cmp`], deduplicated,
+/// and holds no NULL.
+///
+/// The keys are probed in an index when one covers exactly the referenced columns, every key column
+/// can be probed (see [`probes_alike`]), and the statement looks up few keys against the parent's
+/// size. Otherwise the parent is walked once (see [`walk_parent_for_keys`]). Both answer alike: a
+/// probe compares every row it reads with the key, as the walk does.
+fn parents_hold_all(
+    child: &TableSchema,
+    child_ordinals: &[usize],
+    parent: &TableSchema,
+    parent_ordinals: &[usize],
+    wanted: &[Vec<ast::Value>],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<bool, Error> {
+    let alike = child_ordinals.len() == parent_ordinals.len()
+        && child_ordinals.iter().zip(parent_ordinals).all(|(&c, &p)| {
+            match (child.columns.get(c), parent.columns.get(p)) {
+                (Some(c), Some(p)) => probes_alike(c.ty, p.ty),
+                _ => false,
+            }
+        });
+    // A probe costs a descent of the index; a walk costs a pass over the parent. Past one key in
+    // eight of the parent's rows the walk is the cheaper.
+    let few = wanted.len() <= 64
+        || wanted.len().saturating_mul(8)
+            <= usize::try_from(engine.approx_row_count(parent.id)?).unwrap_or(usize::MAX);
+    if alike && few {
+        let columns: Vec<String> = parent_ordinals
+            .iter()
+            .filter_map(|&i| parent.columns.get(i).map(|c| c.name.clone()))
+            .collect();
+        if let Some((id, order)) = super::deferred::index_over(parent, &columns, None, engine, txn)?
+        {
+            let probe_types: Vec<ColumnType> = order
+                .iter()
+                .filter_map(|&i| parent_ordinals.get(i))
+                .filter_map(|&o| parent.columns.get(o).map(|c| c.ty))
+                .collect();
+            let types = column_types(parent);
+            for key in wanted {
+                crate::cancel::check()?;
+                let probe: Vec<ast::Value> =
+                    order.iter().filter_map(|&i| key.get(i).cloned()).collect();
+                let mut held = false;
+                // Every spelling an entry may hold the key in (see `global_unique::probe_ranges`).
+                for (_, tuple) in
+                    super::global_unique::key_entries(engine, txn, id, &probe, &probe_types)?
+                {
+                    // An entry may belong to an older version of a row whose key has moved since.
+                    let row = row::decode(&tuple, &types)?;
+                    if unique_key(&row, parent_ordinals, false)
+                        .is_some_and(|k| unique_key_eq(&k, key))
+                    {
+                        held = true;
+                        break;
+                    }
+                }
+                if !held {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+    }
+    walk_parent_for_keys(parent, parent_ordinals, wanted, engine, txn)
+}
+
+/// [`parents_hold_all`] by one walk over the parent's live rows. Only the key columns are decoded;
+/// each row's key is searched for in `wanted`, and the walk stops once every wanted key is found,
+/// so one key held by an early row costs that much of the parent and no more.
+fn walk_parent_for_keys(
+    parent: &TableSchema,
+    parent_ordinals: &[usize],
+    wanted: &[Vec<ast::Value>],
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<bool, Error> {
+    let types = column_types(parent);
+    // The key columns in stored order, and per key position its place among them.
+    let mut keep: Vec<usize> = parent_ordinals.to_vec();
+    keep.sort_unstable();
+    keep.dedup();
+    let at: Vec<usize> = parent_ordinals
+        .iter()
+        .filter_map(|o| keep.binary_search(o).ok())
+        .collect();
+    let mut found = vec![false; wanted.len()];
+    let mut left = wanted.len();
+    let mut scan = engine.scan_committed(txn, parent.id)?;
+    while let Some((_, tuple)) = scan.try_next()? {
+        crate::cancel::check()?;
+        #[cfg(test)]
+        super::scan::TABLE_ROWS_READ.with(|n| n.set(n.get() + 1));
+        let cols = row::decode_projected(&tuple, &types, &keep)?;
+        // A parent key holding NULL matches no wanted key, which never holds one.
+        let held: Option<Vec<&ast::Value>> = at
+            .iter()
+            .map(|&i| cols.get(i).filter(|v| !matches!(v, ast::Value::Null)))
+            .collect();
+        let Some(held) = held else {
+            continue;
+        };
+        let hit = wanted.binary_search_by(|key| {
+            key.iter()
+                .zip(&held)
+                .map(|(k, v)| eval::compare(k, v))
+                .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+                .unwrap_or_else(|| key.len().cmp(&held.len()))
+        });
+        if let Ok(i) = hit
+            && let Some(slot) = found.get_mut(i)
+            && !*slot
+        {
+            *slot = true;
+            left -= 1;
+            if left == 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(left == 0)
 }
 
 /// The name a violation of the foreign key `name` that `child` declares reports: a partition's copy

@@ -1517,7 +1517,7 @@ impl Lookup {
 
 /// An index whose key columns are exactly `columns` (in any order), with, per index key column,
 /// its position in `columns`.
-fn index_over(
+pub(super) fn index_over(
     table: &TableSchema,
     columns: &[String],
     preferred: Option<&str>,

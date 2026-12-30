@@ -1,0 +1,200 @@
+# How a write of a child row finds its parent. The parent is looked up by key, and the answer must
+# be the same whatever form the key takes: keys of related types, keys whose equal values have more
+# than one spelling, composite keys, keys holding NULL, parents the transaction itself wrote, moved
+# or removed, and parents added by the same statement in a table that references itself. A bulk
+# write that checks many keys at once gives the same answers.
+
+# --- Keys of related types ------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE p_big (id BIGINT PRIMARY KEY)
+
+statement ok
+CREATE TABLE c_int (id INT PRIMARY KEY, pid INT REFERENCES p_big (id))
+
+statement ok
+INSERT INTO p_big VALUES (1), (5000000000)
+
+statement ok
+INSERT INTO c_int VALUES (1, 1)
+
+statement error violates foreign key
+INSERT INTO c_int VALUES (2, 2)
+
+statement ok
+CREATE TABLE p_txt (code VARCHAR(10) PRIMARY KEY)
+
+statement ok
+CREATE TABLE c_txt (id INT PRIMARY KEY, code TEXT REFERENCES p_txt (code))
+
+statement ok
+INSERT INTO p_txt VALUES ('a'), ('b')
+
+statement ok
+INSERT INTO c_txt VALUES (1, 'a'), (2, 'b')
+
+statement error violates foreign key
+INSERT INTO c_txt VALUES (3, 'A')
+
+statement error violates foreign key
+INSERT INTO c_txt VALUES (3, 'a ')
+
+# --- Keys whose equal values have more than one spelling ----------------------------------------
+
+statement ok
+CREATE TABLE p_num (k NUMERIC PRIMARY KEY)
+
+statement ok
+CREATE TABLE c_num (id INT PRIMARY KEY, k NUMERIC REFERENCES p_num (k))
+
+statement ok
+INSERT INTO p_num VALUES (1.0), (2.50)
+
+statement ok
+INSERT INTO c_num VALUES (1, 1.00), (2, 2.5), (3, 1)
+
+statement error violates foreign key
+INSERT INTO c_num VALUES (4, 1.01)
+
+statement ok
+CREATE TABLE p_flt (k DOUBLE PRECISION PRIMARY KEY)
+
+statement ok
+CREATE TABLE c_flt (id INT PRIMARY KEY, k INT REFERENCES p_flt (k))
+
+statement ok
+INSERT INTO p_flt VALUES (1), (2.5)
+
+statement ok
+INSERT INTO c_flt VALUES (1, 1)
+
+statement error violates foreign key
+INSERT INTO c_flt VALUES (2, 2)
+
+# --- Composite keys, and keys holding NULL --------------------------------------------------------
+
+statement ok
+CREATE TABLE p_cmp (a INT, b TEXT, PRIMARY KEY (a, b))
+
+statement ok
+CREATE TABLE c_cmp (id INT PRIMARY KEY, b TEXT, a INT, FOREIGN KEY (a, b) REFERENCES p_cmp (a, b))
+
+statement ok
+INSERT INTO p_cmp VALUES (1, 'x'), (2, 'y')
+
+statement ok
+INSERT INTO c_cmp VALUES (1, 'x', 1), (2, 'y', 2)
+
+statement error violates foreign key
+INSERT INTO c_cmp VALUES (3, 'y', 1)
+
+# A key holding NULL references nothing and is not checked.
+statement ok
+INSERT INTO c_cmp VALUES (3, NULL, 1), (4, 'q', NULL)
+
+# --- Parents the transaction itself wrote, moved or removed ---------------------------------------
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, note TEXT)
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO p VALUES (4, 'd')
+
+statement ok
+UPDATE p SET id = 30 WHERE id = 3
+
+statement ok
+UPDATE p SET note = 'bb' WHERE id = 2
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement ok
+INSERT INTO c VALUES (1, 4), (2, 30), (3, 2)
+
+query II rowsort
+SELECT id, pid FROM c
+----
+1 4
+2 30
+3 2
+
+# The key the transaction moved away, then the parent it removed.
+statement error violates foreign key
+INSERT INTO c VALUES (4, 3)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement error violates foreign key
+INSERT INTO c VALUES (4, 1)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM c
+----
+0
+
+# --- A table that references itself: the statement's own rows count as parents ---------------------
+
+statement ok
+CREATE TABLE node (id INT PRIMARY KEY, up INT REFERENCES node (id))
+
+statement ok
+INSERT INTO node VALUES (2, 1), (1, NULL), (3, 2)
+
+statement error violates foreign key
+INSERT INTO node VALUES (5, 4), (6, 5)
+
+statement ok
+INSERT INTO node SELECT g, g - 1 FROM generate_series(4, 2000) g
+
+query II
+SELECT count(*), max(up) FROM node
+----
+2000 1999
+
+statement error violates foreign key
+INSERT INTO node SELECT g, g + 1 FROM generate_series(3000, 3999) g
+
+# --- A bulk write checks many keys at once and gives the same answers -----------------------------
+
+statement ok
+CREATE TABLE bp (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE bc (id INT PRIMARY KEY, pid INT REFERENCES bp (id))
+
+statement ok
+INSERT INTO bp SELECT g FROM generate_series(1, 3000) g
+
+statement ok
+INSERT INTO bc SELECT g, (g * 7) % 3000 + 1 FROM generate_series(1, 5000) g
+
+statement error violates foreign key
+INSERT INTO bc SELECT 10000 + g, g FROM generate_series(1, 3001) g
+
+statement ok
+UPDATE bc SET pid = 3001 - pid
+
+query II
+SELECT count(*), count(DISTINCT pid) FROM bc
+----
+5000 3000

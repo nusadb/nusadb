@@ -7180,3 +7180,71 @@ fn an_upsert_reads_no_more_of_the_table_as_it_grows() {
         }
     }
 }
+
+/// A child row's parent is looked up by key in the parent's index, so writing one child reads
+/// nothing of a large parent table: the check used to read the whole parent per foreign key.
+#[test]
+fn a_child_write_reads_no_more_of_the_parent_as_it_grows() {
+    for size in [2_000_i64, 16_000] {
+        let engine = nusadb_btree::BtreeEngine::new();
+        let mut run = counted_runner(&engine);
+        for sql in [
+            "CREATE TABLE parent (id INT PRIMARY KEY, lvl INT NOT NULL, UNIQUE (id, lvl))"
+                .to_owned(),
+            "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent (id), \
+             plvl INT, FOREIGN KEY (pid, plvl) REFERENCES parent (id, lvl))"
+                .to_owned(),
+            "CREATE TABLE node (id INT PRIMARY KEY, up INT REFERENCES node (id))".to_owned(),
+            format!("INSERT INTO parent SELECT g, 1 FROM generate_series(1, {size}) g"),
+            format!("INSERT INTO node SELECT g, NULL FROM generate_series(1, {size}) g"),
+        ] {
+            run(&sql);
+        }
+        for sql in [
+            format!("INSERT INTO child VALUES (1, {size}, 1)"),
+            format!("UPDATE child SET pid = {}, plvl = 1 WHERE id = 1", size - 1),
+            format!("INSERT INTO node VALUES ({}, {size})", size + 1),
+            format!(
+                "INSERT INTO child VALUES (2, {size}, 1) ON CONFLICT (id) DO UPDATE SET pid = \
+                 EXCLUDED.pid"
+            ),
+        ] {
+            let (_, read) = run(&sql);
+            assert!(
+                read <= 16,
+                "parent of {size} rows: {read} rows read by {sql}"
+            );
+        }
+    }
+}
+
+/// A parent key no index can answer for (a NUMERIC or float key, or a child column of another kind)
+/// is found by one walk of the parent that stops at the last key it needs, rather than a read of
+/// every parent row.
+#[test]
+fn a_child_write_walks_the_parent_only_until_its_keys_are_found() {
+    let size = 4_000_i64;
+    let engine = nusadb_btree::BtreeEngine::new();
+    let mut run = counted_runner(&engine);
+    for sql in [
+        "CREATE TABLE pn (id NUMERIC PRIMARY KEY)".to_owned(),
+        "CREATE TABLE pf (id DOUBLE PRECISION PRIMARY KEY)".to_owned(),
+        "CREATE TABLE cn (id INT PRIMARY KEY, pid NUMERIC REFERENCES pn (id))".to_owned(),
+        "CREATE TABLE cf (id INT PRIMARY KEY, pid INT REFERENCES pf (id))".to_owned(),
+        format!("INSERT INTO pn SELECT g FROM generate_series(1, {size}) g"),
+        format!("INSERT INTO pf SELECT g FROM generate_series(1, {size}) g"),
+    ] {
+        run(&sql);
+    }
+    for (child, far) in [("cn", "4000.00"), ("cf", "4000")] {
+        let near = format!("INSERT INTO {child} VALUES (1, 3)");
+        let (_, read) = run(&near);
+        assert!(read <= 64, "{read} parent rows read by {near}");
+        let both = format!("INSERT INTO {child} VALUES (2, 2), (3, {far})");
+        let (_, read) = run(&both);
+        assert!(
+            read <= usize::try_from(size).unwrap(),
+            "{read} parent rows read by {both}"
+        );
+    }
+}
