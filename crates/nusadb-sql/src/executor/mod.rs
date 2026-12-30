@@ -6191,7 +6191,7 @@ pub fn sequence_in(
         && filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?)
 }
 
-/// Production adapter: the identity of the sequence `name` of `schema` (see
+/// Production adapter: what tells the sequence `name` of `schema` apart from every other (see
 /// [`Catalog::sequence_id`](crate::Catalog::sequence_id)).
 ///
 /// # Errors
@@ -6201,12 +6201,18 @@ pub fn sequence_id(
     txn: TxnId,
     schema: &str,
     name: &str,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<crate::analyzer::SequenceMark>, Error> {
     let key = crate::analyzer::qualified_display(schema, name);
     let Some(id) = engine.lookup_sequence(&key)? else {
         return Ok(None);
     };
-    Ok(filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)?.then_some(id.0))
+    if !filed_key_is(engine, txn, object_schema::SEQUENCE, &key, schema)? {
+        return Ok(None);
+    }
+    Ok(Some(crate::analyzer::SequenceMark {
+        id: id.0,
+        made: seq_identity::made_by(engine, txn, &key, id.0)?,
+    }))
 }
 
 /// A row's place as the view search-path catalog records it.
@@ -7901,7 +7907,11 @@ impl crate::Catalog for ExecCatalog<'_> {
             .map(str::to_owned)
     }
 
-    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+    fn recorded_sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Option<crate::analyzer::SequenceMark> {
         if self.follows_session() {
             return None;
         }
@@ -8079,7 +8089,11 @@ impl crate::Catalog for ExecCatalog<'_> {
         sequence_in(self.engine, self.txn, schema, name)
     }
 
-    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+    fn sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::SequenceMark>, Error> {
         sequence_id(self.engine, self.txn, schema, name)
     }
 
@@ -8524,7 +8538,11 @@ impl crate::Catalog for SessionCatalog<'_> {
         sequence_in(self.engine, self.txn, schema, name)
     }
 
-    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+    fn sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::SequenceMark>, Error> {
         sequence_id(self.engine, self.txn, schema, name)
     }
 
@@ -9009,6 +9027,31 @@ pub(super) fn lock_view(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
     engine.lock_key(txn, VIEW_LOCK_SPACE, hasher.finish(), mode)?;
+    Ok(())
+}
+
+/// The key-lock namespace in which the statements that keep a definition noting a sequence meet
+/// the statements dropping that sequence. No table is ever given this id (ids are allocated upward
+/// from 1), so these locks share nothing with a real table's.
+const SEQUENCE_LOCK_SPACE: nusadb_core::TableId = nusadb_core::TableId(u64::MAX - 108);
+
+/// Take the sequence `name` of `schema` for `txn` until it ends: shared to keep a definition that
+/// notes it, exclusively to drop it. Whichever comes second is refused with `40001` (the engine
+/// does not wait).
+///
+/// # Errors
+/// `40001` while another transaction holds the sequence in a conflicting mode.
+pub(super) fn lock_sequence(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    schema: &str,
+    name: &str,
+    mode: nusadb_core::engine::RowLockMode,
+) -> Result<(), Error> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (schema, name).hash(&mut hasher);
+    engine.lock_key(txn, SEQUENCE_LOCK_SPACE, hasher.finish(), mode)?;
     Ok(())
 }
 
@@ -9614,15 +9657,15 @@ fn store_matview_search_path(
     store_view_def(engine, txn, MATVIEW_PATH_CATALOG, name, &joined)
 }
 
-/// Engine-scoped catalog of the user-defined types outside the default schema each materialized
-/// view's body names by an unqualified name: per view name, the type bindings as
+/// Engine-scoped catalog of the user-defined types outside the default schema, and the sequences,
+/// each materialized view's body names by an unqualified name: per view name, those bindings as
 /// [`NameBindings::encode`](crate::analyzer::NameBindings::encode) writes them. A view with no row
-/// names only default-schema types that way.
+/// names only default-schema types and no sequence that way.
 const MATVIEW_TYPES_CATALOG: &str = "nusadb_matview_type_bindings";
 
-/// Record the type bindings of `bindings` for materialized view `name`, or forget them when there
-/// are none.
-fn store_matview_types(
+/// Record the type and sequence bindings of `bindings` for materialized view `name`, or forget
+/// them when there are none.
+pub(super) fn store_matview_types(
     engine: &dyn StorageEngine,
     txn: TxnId,
     name: &str,
@@ -9630,12 +9673,14 @@ fn store_matview_types(
 ) -> Result<(), Error> {
     if bindings.binds_types() {
         object_schema::mark_schema_type_names(engine, txn)?;
+    }
+    if bindings.binds_types() || !bindings.sequences().is_empty() {
         store_view_def(
             engine,
             txn,
             MATVIEW_TYPES_CATALOG,
             name,
-            &bindings.types_only().encode(),
+            &bindings.types_and_sequences().encode(),
         )
     } else {
         delete_view_def(engine, txn, MATVIEW_TYPES_CATALOG, name).map(drop)
@@ -10116,13 +10161,16 @@ fn run_refresh_materialized_view(
         name,
     )?
     .with_types_of(&matview_names(engine, txn, name)?);
+    let answerer = matview_answerer(&table.schema, &table.name, path.clone());
     let count = session_ctx::acting_as(&owner, || {
         let catalog = ExecCatalog::for_stored_definition(engine, txn, owner.clone(), path)
             .reading(bound)
             .binding(functions);
         let (logical, resolved) = crate::analyzer::resolving_tables(|| {
             crate::analyzer::reading_stored_text(true, || {
-                crate::analyze(crate::parse(&def_sql)?, &catalog)
+                crate::analyzer::answering_for_sequences(answerer, || {
+                    crate::analyze(crate::parse(&def_sql)?, &catalog)
+                })
             })
         });
         crate::analyzer::refuse_temporary_in_materialized_view(
@@ -10136,6 +10184,27 @@ fn run_refresh_materialized_view(
         ivm::keep_or_stop(engine, txn, &view, &def_sql)?;
     }
     Ok(ExecutionResult::MaterializedViewRefreshed(count))
+}
+
+/// What answers for a sequence the body of the materialized view `name` of `schema` names by a name
+/// its record does not bind (one that did not exist when the view was made) or by a value it
+/// computes: the view, whose owner the sequence is checked against, with `path`, the search path it
+/// was made under, where such a name is looked up (see
+/// [`crate::analyzer::answering_for_sequences`]). A sequence its owner, a superuser or the role
+/// refreshing it does not own is refused (`42501`), as for a view.
+pub(super) fn matview_answerer(
+    schema: &str,
+    name: &str,
+    path: Vec<String>,
+) -> std::sync::Arc<crate::analyzer::RoutineNames> {
+    std::sync::Arc::new(crate::analyzer::RoutineNames {
+        of: Some(crate::analyzer::RoutineOf::MaterializedView {
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+        }),
+        path,
+        ..crate::analyzer::RoutineNames::default()
+    })
 }
 
 /// Replace the rows of materialized view `table` with what its analyzed body `logical` returns,

@@ -2,14 +2,16 @@
 //! identity.
 //!
 //! Such a definition calls `nextval`, `currval` or `setval` by a name, which its text keeps. The
-//! sequence that name found when the definition was made is noted with the identity the engine gave
-//! it ([`crate::analyzer::SequenceIdentity`]), whatever spelling the text used (`'app.ids'`,
-//! `('app.ids')::regclass`, `"nextval"('ids')`). A `DROP SEQUENCE` or `DROP SCHEMA` is held up by
-//! that note, not by what the text spells, and the definition reads that sequence and no other: one
-//! made later under the name is refused (`42P01`).
+//! sequence that name found when the definition was made is noted with what tells it apart from
+//! every other sequence ([`crate::analyzer::SequenceIdentity`]), whatever spelling the text used
+//! (`'app.ids'`, `('app.ids')::regclass`, `"nextval"('ids')`). A `DROP SEQUENCE`, a `DROP SCHEMA`,
+//! and the drop of the table or column that owns the sequence, are held up by that note, not by
+//! what the text spells, and the definition reads that sequence and no other: one made later under
+//! the name is refused (`42P01`).
 //!
 //! The note is a row of its own beside the record the definition already keeps, in the same
-//! catalog, under the record's key followed by a NUL and the word `sequences` ([`note_key`]). A
+//! catalog, under the record's key followed by a NUL and the word `sequences` ([`note_key`]); a
+//! column default's is in a catalog of its own ([`super::coldefault::DEFAULT_NOTES_CATALOG`]). A
 //! release that predates it looks a record up by its exact key and skips a row it cannot read, so
 //! it never reads the note; and nothing it writes touches the note, so a definition it replaces,
 //! renames or drops leaves the note behind. The note therefore names the place of the row the
@@ -17,6 +19,15 @@
 //! and is read only while the definition is still in that row. A definition such a release made, or
 //! made again, has no note, and is given one as this release next opens the database
 //! ([`super::legacy_records`]).
+//!
+//! The engine's id of a sequence is not enough to tell it apart: once the engine has written a
+//! checkpoint and opened again, it may give a new sequence the id a dropped one had. So each
+//! sequence this release makes is recorded in a catalog of its own, [`MAKERS_CATALOG`], with the
+//! transaction that made it, which no other transaction ever is (see
+//! [`crate::analyzer::SequenceMark`]). A release that predates the catalog does not read it, makes
+//! sequences without a row in it, and leaves the row of a sequence it drops behind; such a row is
+//! read only while it names the sequence that holds its id now, and is removed as this release
+//! opens the database.
 
 use std::collections::HashMap;
 
@@ -28,6 +39,142 @@ use super::{delete_view_def, load_view_def, store_view_def, tid_text};
 use crate::analyzer::SequenceIdentity;
 use crate::ast;
 use crate::error::Error;
+
+/// The catalog that records, for the id of each sequence this release made, the transaction that
+/// made it and the key it is filed under.
+pub(super) const MAKERS_CATALOG: &str = "nusadb_sequence_makers";
+
+/// The key of the row of [`MAKERS_CATALOG`] for the sequence the engine gave the id `id`.
+fn maker_key(id: u64) -> String {
+    format!("#{id}#")
+}
+
+/// Record that `txn` made the sequence filed under `key`, to which the engine gave the id `id`.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn record_maker(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    id: u64,
+) -> Result<(), Error> {
+    store_view_def(
+        engine,
+        txn,
+        MAKERS_CATALOG,
+        &maker_key(id),
+        &format!("{}#{key}", txn.0),
+    )
+}
+
+/// Remove the record of the sequence with the id `id` from [`MAKERS_CATALOG`].
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn forget_maker(engine: &dyn StorageEngine, txn: TxnId, id: u64) -> Result<(), Error> {
+    delete_view_def(engine, txn, MAKERS_CATALOG, &maker_key(id)).map(drop)
+}
+
+/// The transaction recorded as having made the sequence filed under `key` that holds the id `id`;
+/// `0` when there is no such record (a sequence a release that predates the record made), or the
+/// record is of another sequence that held the id before.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn made_by(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    id: u64,
+) -> Result<u64, Error> {
+    Ok(load_view_def(engine, txn, MAKERS_CATALOG, &maker_key(id))?
+        .and_then(|text| {
+            let (made, of) = text.split_once('#')?;
+            (of == key).then(|| made.parse().ok()).flatten()
+        })
+        .unwrap_or(0))
+}
+
+/// Remove each row of [`MAKERS_CATALOG`] that does not name the sequence holding its id now: a
+/// release that predates the catalog dropped that sequence. Run as the database opens.
+///
+/// # Errors
+/// Propagates storage errors.
+pub(super) fn collect_makers(engine: &dyn StorageEngine, txn: TxnId) -> Result<usize, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, MAKERS_CATALOG)? else {
+        return Ok(0);
+    };
+    let mut stale = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if let [ast::Value::Text(id), ast::Value::Text(text)] =
+            super::row::decode(&bytes, &super::VIEW_CATALOG_SCHEMA)?.as_slice()
+        {
+            let id: Option<u64> = id
+                .strip_prefix('#')
+                .and_then(|id| id.strip_suffix('#'))
+                .and_then(|id| id.parse().ok());
+            let key = text.split_once('#').map(|(_, key)| key);
+            let held = match (id, key) {
+                (Some(id), Some(key)) => engine.lookup_sequence(key)?.map(|s| s.0) == Some(id),
+                _ => false,
+            };
+            if !held {
+                stale.push(tid);
+            }
+        }
+    }
+    drop(scan);
+    let count = stale.len();
+    for tid in stale {
+        engine.delete(txn, cat.id, tid)?;
+    }
+    Ok(count)
+}
+
+/// Hold each sequence of `identities` shared until `txn` ends, as a definition noting it is kept,
+/// and make sure each is still the sequence noted: a `DROP SEQUENCE` holds the sequence
+/// exclusively before it looks for what notes it, so of the two, the one that comes second fails
+/// with `40001`, and a definition is never left noting a sequence dropped beside its making. A
+/// noted sequence this transaction already sees gone or made again is not held: the definition
+/// refuses to read it.
+///
+/// # Errors
+/// `40001` as above; storage errors.
+pub(super) fn hold(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    identities: &[SequenceIdentity],
+) -> Result<(), Error> {
+    let mut held = Vec::with_capacity(identities.len());
+    for identity in identities {
+        if super::sequence_id(engine, txn, &identity.schema, &identity.name)? == Some(identity.mark)
+        {
+            held.push(identity);
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    for identity in &held {
+        super::lock_sequence(
+            engine,
+            txn,
+            &identity.schema,
+            &identity.name,
+            nusadb_core::engine::RowLockMode::Shared,
+        )?;
+    }
+    let _latest = crate::rbac::LatestReads::begin(engine, txn)?;
+    for identity in held {
+        if super::sequence_id(engine, txn, &identity.schema, &identity.name)? != Some(identity.mark)
+        {
+            return Err(nusadb_core::Error::SerializationConflict { txn }.into());
+        }
+    }
+    Ok(())
+}
 
 /// What follows a record's key in the key of its note.
 const NOTE_SUFFIX: &str = "\u{0}sequences";
@@ -67,12 +214,16 @@ impl Noted {
         self.identity_of(schema, name).is_some()
     }
 
-    /// The identity it notes for the sequence `name` of `schema`.
-    pub(super) fn identity_of(&self, schema: &str, name: &str) -> Option<u64> {
+    /// What it notes the sequence `name` of `schema` as.
+    pub(super) fn identity_of(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Option<crate::analyzer::SequenceMark> {
         self.identities
             .iter()
             .find(|i| i.schema == schema && i.name == name)
-            .map(|i| i.id)
+            .map(|i| i.mark)
     }
 }
 
@@ -170,10 +321,11 @@ pub(super) fn load_with_record_at(
 }
 
 /// Keep `noted` for the definition whose record in `catalog` is kept under `key` and which is
-/// stored in the row at `at`, replacing any note it had.
+/// stored in the row at `at`, replacing any note it had, and hold each sequence it notes against
+/// its drop until the transaction ends ([`hold`]).
 ///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while a sequence it notes is being dropped; storage errors.
 pub(super) fn store(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -182,6 +334,7 @@ pub(super) fn store(
     noted: &Noted,
     at: Tid,
 ) -> Result<(), Error> {
+    hold(engine, txn, &noted.identities)?;
     store_view_def(engine, txn, catalog, &note_key(key), &encode(noted, at))
 }
 
@@ -267,6 +420,11 @@ pub(super) fn all(
 /// `information_schema.nusadb_routine_foreign_reads`, and reported by a line. A text that does not
 /// analyze is given no note and is held by its text. Opening again finds nothing left to do.
 ///
+/// Once this release has noted the sequences of a database, a definition found without a note for
+/// its row was made, replaced, renamed or changed since by an earlier release: each sequence it
+/// reads now is reported by a line, and listed when another role owns it, however the definition
+/// names it ([`noted_for`]).
+///
 /// # Errors
 /// Propagates storage errors.
 pub(super) fn record_legacy_definitions(
@@ -274,43 +432,122 @@ pub(super) fn record_legacy_definitions(
     txn: TxnId,
 ) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    record_legacy_views(engine, txn, &mut lines)?;
-    record_legacy_matviews(engine, txn, &mut lines)?;
-    record_legacy_policies(engine, txn, &mut lines)?;
-    record_legacy_defaults(engine, txn, &mut lines)?;
+    let revisited = noted_before(engine, txn)?;
+    record_legacy_views(engine, txn, revisited, &mut lines)?;
+    record_legacy_matviews(engine, txn, revisited, &mut lines)?;
+    record_legacy_policies(engine, txn, revisited, &mut lines)?;
+    record_legacy_defaults(engine, txn, revisited, &mut lines)?;
+    collect_notes(engine, txn)?;
     Ok(lines)
+}
+
+/// Whether this release has noted the sequences of the database before: it recorded who made a
+/// sequence, or kept a note of a definition.
+fn noted_before(engine: &dyn StorageEngine, txn: TxnId) -> Result<bool, Error> {
+    if engine.lookup_table_as_of(txn, MAKERS_CATALOG)?.is_some() {
+        return Ok(true);
+    }
+    for catalog in [
+        super::VIEW_PATH_CATALOG,
+        super::MATVIEW_TYPES_CATALOG,
+        super::POLICY_BINDINGS_CATALOG,
+    ] {
+        if !all(engine, txn, catalog)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(!super::coldefault::noted_columns(engine, txn)?.is_empty())
+}
+
+/// Remove each note no definition is in the row of any more: a release that predates the notes
+/// dropped the definition, or changed it into one that is not noted again (its text no longer
+/// analyzes, or names no sequence). Run after the definitions are noted.
+///
+/// # Errors
+/// Propagates storage errors.
+fn collect_notes(engine: &dyn StorageEngine, txn: TxnId) -> Result<(), Error> {
+    for (catalog, places_of) in [
+        (super::VIEW_PATH_CATALOG, super::VIEW_CATALOG),
+        (super::MATVIEW_TYPES_CATALOG, super::MATVIEW_CATALOG),
+        (
+            super::POLICY_BINDINGS_CATALOG,
+            super::POLICY_BINDINGS_CATALOG,
+        ),
+    ] {
+        let Some(cat) = engine.lookup_table_as_of(txn, catalog)? else {
+            continue;
+        };
+        let places = row_places(engine, txn, places_of)?;
+        let mut stale = Vec::new();
+        let mut scan = engine.scan(txn, cat.id)?;
+        while let Some((tid, bytes)) = scan.try_next()? {
+            if let [ast::Value::Text(key), ast::Value::Text(text)] =
+                super::row::decode(&bytes, &super::VIEW_CATALOG_SCHEMA)?.as_slice()
+                && let Some(record) = noted_key(key)
+                && read_at(text, places.get(record).map(String::as_str)).is_none()
+            {
+                stale.push(tid);
+            }
+        }
+        drop(scan);
+        for tid in stale {
+            engine.delete(txn, cat.id, tid)?;
+        }
+    }
+    super::coldefault::collect_default_notes(engine, txn).map(drop)
 }
 
 /// The note of `found`, the sequences a definition (`label`, as a message names it) was found
 /// naming, with each it names by its name alone that neither `owner`, the owner of its `owned`
 /// (`view`, `table`), nor a superuser owns marked foreign and reported in `lines`. A sequence it
 /// names with its schema is the one it asked for, whoever owns it.
+///
+/// A definition an earlier release made or changed since this release noted the database
+/// (`changed`) is reported in `lines` with each sequence it reads now, and each of them that
+/// neither `owner` nor a superuser owns is marked foreign, however the definition names it: the
+/// sequence it was made over may have been dropped and made again by someone else in between.
 fn noted_for(
     engine: &dyn StorageEngine,
     txn: TxnId,
     found: &crate::analyzer::NameBindings,
-    owner: &str,
-    label: &str,
-    owned: &str,
+    (owner, owned): (&str, &str),
+    (label, changed): (&str, bool),
     lines: &mut Vec<String>,
 ) -> Result<Noted, Error> {
     let mut noted = Noted::of(found.identities().to_vec());
     for identity in &noted.identities {
-        if found.sequence_schema(&identity.name) != Some(identity.schema.as_str()) {
+        let alone = found.sequence_schema(&identity.name) == Some(identity.schema.as_str());
+        if !alone && !changed {
             continue;
         }
-        if let Some(other) = super::legacy_records::foreign_owner(
+        let other = super::legacy_records::foreign_owner(
             engine,
             txn,
             ast::ObjectKind::Sequence,
             &super::function::routine_key(&identity.schema, &identity.name),
             owner,
-        )? {
+        )?;
+        let foreign = other.as_ref().map(|other| {
+            format!(
+                ", which {other} owns, not the owner of the {owned}; it is listed in \
+                 information_schema.nusadb_routine_foreign_reads"
+            )
+        });
+        if changed {
             lines.push(format!(
-                "{label} reads the sequence {}.{}, which {other} owns, not the owner of the \
-                 {owned}; it is listed in information_schema.nusadb_routine_foreign_reads",
+                "{label} was made or changed by an earlier release since this release noted the \
+                 sequences it reads; it now reads the sequence {}.{}{}",
+                identity.schema,
+                identity.name,
+                foreign.as_deref().unwrap_or_default()
+            ));
+        } else if let Some(foreign) = &foreign {
+            lines.push(format!(
+                "{label} reads the sequence {}.{}{foreign}",
                 identity.schema, identity.name
             ));
+        }
+        if other.is_some() {
             noted.foreign.push(identity.clone());
         }
     }
@@ -341,12 +578,15 @@ fn legacy_catalog<'a>(
 fn record_legacy_views(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), Error> {
     let Some(views) = engine.lookup_table_as_of(txn, super::VIEW_CATALOG)? else {
         return Ok(());
     };
     let records = super::view_bindings(engine, txn)?;
+    // A view with a note written for another row was changed since by an earlier release.
+    let notes = all(engine, txn, super::VIEW_PATH_CATALOG)?;
     let mut pending = Vec::new();
     let mut scan = engine.scan(txn, views.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
@@ -380,7 +620,15 @@ fn record_legacy_views(
             continue;
         };
         let label = format!("view {key}");
-        let noted = noted_for(engine, txn, &found, &owner, &label, "view", lines)?;
+        let changed = revisited || notes.contains_key(&key);
+        let noted = noted_for(
+            engine,
+            txn,
+            &found,
+            (&owner, "view"),
+            (&label, changed),
+            lines,
+        )?;
         store(engine, txn, super::VIEW_PATH_CATALOG, &key, &noted, at)?;
     }
     Ok(())
@@ -390,6 +638,7 @@ fn record_legacy_views(
 fn record_legacy_matviews(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), Error> {
     let Some(matviews) = engine.lookup_table_as_of(txn, super::MATVIEW_CATALOG)? else {
@@ -444,16 +693,27 @@ fn record_legacy_matviews(
             continue;
         };
         let label = format!("materialized view {key}");
+        let changed = revisited || notes.contains_key(&key);
         let noted = noted_for(
             engine,
             txn,
             &found,
-            &owner,
-            &label,
-            "materialized view",
+            (&owner, "materialized view"),
+            (&label, changed),
             lines,
         )?;
         store(engine, txn, super::MATVIEW_TYPES_CATALOG, &key, &noted, at)?;
+        // A sequence it names by a name alone is bound to the one that name found, as for a view
+        // made now, so that a refresh never looks the name up again.
+        if !found.sequences().is_empty() {
+            let kept = super::matview_types(engine, txn, &key)?;
+            super::store_matview_types(
+                engine,
+                txn,
+                &key,
+                &kept.with_types_of(&found.types_and_sequences()),
+            )?;
+        }
     }
     Ok(())
 }
@@ -462,6 +722,7 @@ fn record_legacy_matviews(
 fn record_legacy_policies(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), Error> {
     // Every record and note, read in one pass.
@@ -531,7 +792,15 @@ fn record_legacy_policies(
             policy.name,
             crate::analyzer::qualified_display(&schema, &table)
         );
-        let noted = noted_for(engine, txn, &found, &owner, &label, "table", lines)?;
+        let changed = revisited || notes.contains_key(&key);
+        let noted = noted_for(
+            engine,
+            txn,
+            &found,
+            (&owner, "table"),
+            (&label, changed),
+            lines,
+        )?;
         store(
             engine,
             txn,
@@ -548,9 +817,12 @@ fn record_legacy_policies(
 fn record_legacy_defaults(
     engine: &dyn StorageEngine,
     txn: TxnId,
+    revisited: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), Error> {
     let defaults = super::coldefault::all_defaults_noted(engine, txn)?;
+    // A default with a note written for another row was changed since by an earlier release.
+    let had_notes = super::coldefault::noted_columns(engine, txn)?;
     for (table, column, sql, noted) in defaults {
         if noted.is_some() {
             continue;
@@ -569,7 +841,15 @@ fn record_legacy_defaults(
             &format!("{schema}.{name}"),
         )?;
         let label = format!("default of column {column} of table {schema}.{name}");
-        let noted = noted_for(engine, txn, &found, &owner, &label, "table", lines)?;
+        let changed = revisited || had_notes.contains(&(table.clone(), column.clone()));
+        let noted = noted_for(
+            engine,
+            txn,
+            &found,
+            (&owner, "table"),
+            (&label, changed),
+            lines,
+        )?;
         super::coldefault::note_default(&table, &column, &noted, engine, txn)?;
     }
     Ok(())
@@ -714,14 +994,14 @@ mod tests {
     use nusadb_core::{PageId, SlotIdx};
 
     use super::{Noted, decode, encode, note_key, noted_key, read};
-    use crate::analyzer::SequenceIdentity;
+    use crate::analyzer::{SequenceIdentity, SequenceMark};
 
     #[test]
     fn a_note_reads_back_for_the_row_it_was_written_for_alone() {
         let one = |schema: &str, name: &str, id| SequenceIdentity {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            id,
+            mark: SequenceMark { id, made: id * 10 },
         };
         let noted = Noted {
             identities: vec![one("app", "ids", 7), one("public", "o:d\u{1}d", 12)],

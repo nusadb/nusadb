@@ -59,6 +59,9 @@ pub fn record_legacy_routines(engine: &dyn StorageEngine) -> Result<Vec<String>,
 /// Propagates storage errors.
 fn record_all(engine: &dyn StorageEngine, txn: TxnId) -> Result<Vec<String>, Error> {
     {
+        // A record of who made a sequence that an earlier release dropped is removed first, so
+        // that no sequence is read as the one it records.
+        super::seq_identity::collect_makers(engine, txn)?;
         let mut lines = super::function::record_legacy_functions(engine, txn)?;
         lines.extend(super::procedure::record_legacy_procedures(engine, txn)?);
         lines.extend(super::trigger::record_legacy_triggers(engine, txn)?);

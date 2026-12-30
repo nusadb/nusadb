@@ -50,7 +50,7 @@ pub struct NameBindings {
     functions: Vec<(String, String)>,
     types: Vec<(String, String)>,
     /// Each sequence the definition calls a sequence function on by a name known when it was made,
-    /// whatever its spelling, with the identity the engine gave it ([`SequenceIdentity`]). Never
+    /// whatever its spelling, with what tells it apart from every other ([`SequenceIdentity`]). Never
     /// part of [`Self::encode`], whose text a release that predates it reads: a record keeps it
     /// apart ([`encode_identities`]) and the catalog adapter puts it back when it reads the record.
     identities: Vec<SequenceIdentity>,
@@ -63,17 +63,29 @@ pub struct NameBindings {
 
 /// One sequence a stored definition reads by a name known when it was made.
 ///
-/// The definition calls `nextval`, `currval` or `setval` on it. Its identity is the one the engine
-/// gave it, which no other sequence is ever given: the definition reads that sequence and no
-/// other, and a sequence made later under the name is another one.
+/// The definition calls `nextval`, `currval` or `setval` on it, and reads that sequence and no
+/// other: a sequence made later under the name has another [`SequenceMark`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequenceIdentity {
     /// The schema of the sequence.
     pub schema: String,
     /// The name of the sequence in its schema.
     pub name: String,
-    /// The identity the engine gave the sequence.
+    /// What tells the sequence apart from every other one.
+    pub mark: SequenceMark,
+}
+
+/// What tells one sequence apart from every other.
+///
+/// The engine's id alone does not: an id a dropped sequence had can be given again after a
+/// checkpoint and a restart. The transaction that made the sequence is never another's, and no
+/// two sequences made by one transaction share an id, so the two together are never given twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SequenceMark {
+    /// The id the engine gave the sequence.
     pub id: u64,
+    /// The transaction recorded as having made it; `0` for a sequence with no such record.
+    pub made: u64,
 }
 
 /// The letter [`encode_identities`] writes before each sequence, the one a routine record writes the
@@ -83,8 +95,8 @@ const IDENTITY_LETTER: char = 's';
 /// `identities` as text, ended by a NUL.
 ///
 /// Each is the letter `s`, its schema and its name, each written as its byte length, a colon, and
-/// the bytes, and its identity; the whole is written as its byte length, a colon, and the bytes,
-/// the way a routine record writes the objects it reached.
+/// the bytes, then its id, a slash and the transaction that made it; the whole is written as its
+/// byte length, a colon, and the bytes, the way a routine record writes the objects it reached.
 #[must_use]
 pub fn encode_identities(identities: &[SequenceIdentity]) -> String {
     let parts: Vec<String> = identities
@@ -92,7 +104,9 @@ pub fn encode_identities(identities: &[SequenceIdentity]) -> String {
         .map(|i| {
             let mut part = String::from(IDENTITY_LETTER);
             push_parts(&mut part, [&i.schema, &i.name]);
-            part.push_str(&i.id.to_string());
+            part.push_str(&i.mark.id.to_string());
+            part.push('/');
+            part.push_str(&i.mark.made.to_string());
             part
         })
         .collect();
@@ -119,10 +133,14 @@ pub fn decode_identities(text: &str) -> Option<(Vec<SequenceIdentity>, &str)> {
                 Some(value)
             };
             let (schema, name) = (text()?, text()?);
+            let (id, made) = rest.split_once('/')?;
             Some(SequenceIdentity {
                 schema,
                 name,
-                id: rest.parse().ok()?,
+                mark: SequenceMark {
+                    id: id.parse().ok()?,
+                    made: made.parse().ok()?,
+                },
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -187,13 +205,13 @@ impl NameBindings {
         &self.identities
     }
 
-    /// The identity the record gives the sequence `name` of `schema`, if it names it.
+    /// What the record notes the sequence `name` of `schema` as, if it names it.
     #[must_use]
-    pub fn identity_of(&self, schema: &str, name: &str) -> Option<u64> {
+    pub fn identity_of(&self, schema: &str, name: &str) -> Option<SequenceMark> {
         self.identities
             .iter()
             .find(|i| i.schema == schema && i.name == name)
-            .map(|i| i.id)
+            .map(|i| i.mark)
     }
 
     /// These bindings with the sequences `identities` names put back, as a record keeps them apart
@@ -212,13 +230,13 @@ impl NameBindings {
         self.noted
     }
 
-    /// Note the sequence `name` of `schema`, whose identity is `id`, unless it is noted already.
-    pub(crate) fn note_identity(&mut self, schema: &str, name: &str, id: u64) {
+    /// Note the sequence `name` of `schema` as `mark`, unless it is noted already.
+    pub(crate) fn note_identity(&mut self, schema: &str, name: &str, mark: SequenceMark) {
         if self.identity_of(schema, name).is_none() {
             self.identities.push(SequenceIdentity {
                 schema: schema.to_owned(),
                 name: name.to_owned(),
-                id,
+                mark,
             });
         }
     }
@@ -263,15 +281,39 @@ impl NameBindings {
         }
     }
 
-    /// These bindings with the type bindings of `other` added where these hold none of the name,
-    /// and the sequences `other` notes by identity.
+    /// The type and sequence bindings alone: what a materialized view keeps of its names beside
+    /// the relations it records another way and the functions its calls record.
+    #[must_use]
+    pub fn types_and_sequences(&self) -> Self {
+        Self {
+            types: self.types.clone(),
+            sequences: self.sequences.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The function, type and sequence bindings, with the sequences noted by identity: what a
+    /// materialized view being made keeps of its names.
+    #[must_use]
+    pub fn without_relations(&self) -> Self {
+        Self {
+            relations: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// These bindings with the type and sequence bindings of `other` added where these hold none
+    /// of the name, and the sequences `other` notes by identity.
     #[must_use]
     pub fn with_types_of(mut self, other: &Self) -> Self {
         for (name, schema) in &other.types {
             self.bind_type(name, schema);
         }
+        for (name, schema) in &other.sequences {
+            self.bind_sequence(name, schema);
+        }
         for identity in &other.identities {
-            self.note_identity(&identity.schema, &identity.name, identity.id);
+            self.note_identity(&identity.schema, &identity.name, identity.mark);
         }
         self.noted |= other.noted;
         self
@@ -345,7 +387,7 @@ impl NameBindings {
             self.bind_type_in_body(name, schema);
         }
         for identity in &other.identities {
-            self.note_identity(&identity.schema, &identity.name, identity.id);
+            self.note_identity(&identity.schema, &identity.name, identity.mark);
         }
         self.noted |= other.noted;
         self
@@ -556,6 +598,13 @@ pub enum RoutineOf {
         /// Its name.
         name: String,
     },
+    /// The materialized view `name` of `schema`.
+    MaterializedView {
+        /// Its schema.
+        schema: String,
+        /// Its name.
+        name: String,
+    },
     /// The view `name` of `schema`.
     View {
         /// Its schema.
@@ -596,6 +645,12 @@ impl RoutineOf {
             Self::View { schema, name } => {
                 format!("view {}", super::qualified_display(schema, name))
             },
+            Self::MaterializedView { schema, name } => {
+                format!(
+                    "materialized view {}",
+                    super::qualified_display(schema, name)
+                )
+            },
             Self::Policy {
                 schema,
                 table,
@@ -617,7 +672,9 @@ impl RoutineOf {
             Self::Trigger { schema, table, .. } | Self::Policy { schema, table, .. } => {
                 (ObjectKind::Table, schema, table)
             },
-            Self::View { schema, name } => (ObjectKind::Table, schema, name),
+            Self::View { schema, name } | Self::MaterializedView { schema, name } => {
+                (ObjectKind::Table, schema, name)
+            },
         }
     }
 
@@ -1561,7 +1618,11 @@ impl Catalog for Bound<'_> {
         }
         self.sequence(name).map(str::to_owned)
     }
-    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+    fn recorded_sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Option<crate::analyzer::SequenceMark> {
         if let Some(body) = self.answering_body() {
             return body.names.bindings.identity_of(schema, name);
         }
@@ -1762,7 +1823,11 @@ impl Catalog for Bound<'_> {
         }
         Ok(found)
     }
-    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+    fn sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::SequenceMark>, Error> {
         if schema == REFUSED_SCHEMA || self.shut(schema) {
             return Ok(None);
         }
@@ -1944,11 +2009,15 @@ impl Catalog for Bound<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frozen, NameBindings, ReadKind, RoutineNames};
+    use super::{Frozen, NameBindings, ReadKind, RoutineNames, SequenceMark};
 
     /// A routine's record keeps its path and bindings through text, whatever the names hold, and
     /// refuses text it did not write.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one record written and read back in each of its forms, checked in turn"
+    )]
     fn routine_names_round_trip_through_their_record() {
         let mut bindings = NameBindings::default();
         bindings.bind_relation("flags", "public");
@@ -1989,8 +2058,17 @@ mod tests {
         // A record noting sequences by identity is marked so, keeps them before its bindings, and
         // reads back with them as a complete record; one noting none is written as before.
         let mut noted = bindings.clone();
-        noted.note_identity("app", "ids", 7);
-        noted.note_identity("s:1\u{0}", "n\u{1}2", 12);
+        noted.note_identity("app", "ids", SequenceMark { id: 7, made: 41 });
+        noted.note_identity("s:1\u{0}", "n\u{1}2", SequenceMark { id: 12, made: 0 });
+        // Two sequences that held one id are told apart by the transaction that made them.
+        assert_eq!(
+            noted.identity_of("app", "ids"),
+            Some(SequenceMark { id: 7, made: 41 })
+        );
+        assert_ne!(
+            noted.identity_of("app", "ids"),
+            Some(SequenceMark { id: 7, made: 52 })
+        );
         let names = RoutineNames {
             bindings: noted,
             path: vec!["public".to_owned()],

@@ -246,7 +246,8 @@ struct CachedView {
 }
 
 /// The catalogs a view's result columns cannot depend on: who owns or may use what, the comments,
-/// the column defaults, and the state of sequences and indexes. Leaving them out keeps a grant, a
+/// the column defaults and what they note, the transactions that made the sequences, and the state
+/// of sequences and indexes. Leaving them out keeps a grant, a
 /// comment or a `nextval` from making every view's columns be worked out again.
 const UNTYPED_CATALOGS: &[&str] = &[
     crate::rbac::OWNER_CATALOG,
@@ -259,6 +260,8 @@ const UNTYPED_CATALOGS: &[&str] = &[
     super::comment::COMMENT_CATALOG,
     super::seqcatalog::SEQUENCE_CATALOG,
     super::coldefault::DEFAULT_CATALOG,
+    super::coldefault::DEFAULT_NOTES_CATALOG,
+    super::seq_identity::MAKERS_CATALOG,
     super::char_canon::CANON_CATALOG,
     super::ops::VECTOR_GRAPH_CATALOG,
 ];

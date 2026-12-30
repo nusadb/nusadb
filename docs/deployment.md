@@ -1994,19 +1994,29 @@ since, as it did there. Before going back, drop or redefine the policies the log
 The views, materialized views, policies, trigger `WHEN` conditions and column defaults an earlier
 release made are read again at the same open, under the bindings recorded for them and the path they
 were made under, and each sequence they call by a constant name is noted as that sequence, so that
-dropping it, or its schema, is refused while they read it (see [Views, sequences, domains, schemas,
-databases](sql-reference.md#views-sequences-domains-schemas-databases)). A definition that names, by its
-name alone, a sequence that neither its owner (the owner of the table, for a policy or a default) nor
-a superuser owns keeps reading it; the log names each in a `WARN` line (`view app.v reads the sequence
-app.ids, which mallory owns, not the owner of the view; it is listed in
-information_schema.nusadb_routine_foreign_reads`) and that listing shows it with the type `VIEW`,
-`MATERIALIZED VIEW`, `POLICY` or `COLUMN DEFAULT`. A sequence name such a definition computes is
-looked up at each use, as before. The notes are kept as rows the release before this one does not
-read, so the data format does not change. Opened with that release again, those definitions read
-their sequences by name, as they did there; a definition it replaced loses its note, and the next
-open with this release notes it again. A definition whose sequence that release let be dropped and
-made again by another role fails with `42P01` once this release opens the database, instead of
-reading the new sequence.
+dropping it, or its schema, is refused while they read it (see [Views, sequences, domains,
+schemas, databases](sql-reference.md#views-sequences-domains-schemas-databases)). A definition
+that names, by its name alone, a sequence that neither its owner (the owner of the table, for a
+policy or a default) nor a superuser owns keeps reading it; the log names each in a `WARN` line
+(`view app.v reads the sequence app.ids, which mallory owns, not the owner of the view; it is
+listed in information_schema.nusadb_routine_foreign_reads`) and that listing shows it with the
+type `VIEW`, `MATERIALIZED VIEW`, `POLICY` or `COLUMN DEFAULT`. A sequence name such a definition
+computes is looked up at each use, as before. The notes, and the transaction that made each
+sequence, are kept in rows and catalogs the release before this one does not read, so the data
+format does not change.
+
+Opened with that release again, the database is protected only as that release protects it: those
+definitions read their sequences by name, as they did there, and nothing stops a noted sequence
+being dropped and made again under its name, by any role that may create there. When this release
+opens the database again, a definition whose noted sequence is gone fails with `42P01`, unless the
+new sequence was given the same id after a checkpoint and a restart, which this release cannot then
+tell from the one noted. A definition that release made, replaced, renamed or changed is noted again
+as it reads then, and the log names it in a `WARN` line (`view app.v was made or changed by an
+earlier release since this release noted the sequences it reads; it now reads the sequence
+public.ids`), with that sequence listed in `information_schema.nusadb_routine_foreign_reads` when
+neither the owner of the definition nor a superuser owns it. Notes and records that release left
+behind for definitions and sequences it dropped are removed at the same open. After going back and
+forth between releases, review the `WARN` lines and that listing.
 
 If the routines cannot be recorded or the policies searched as the database opens, the database is
 not opened, the error is logged, and the next open tries again. To get at the data of a database

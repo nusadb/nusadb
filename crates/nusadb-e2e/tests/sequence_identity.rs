@@ -29,17 +29,22 @@
 //!
 //! The fixture `downgraded_sequence_readers.wal` is the log of a data directory this release wrote
 //! and the release before it then opened. This release made, with the roles `alice` (`CREATEDB`),
-//! `bob` and `mallory` (`CREATEDB`), `alice`'s sequences `public.s2`, `public.s3`, `public.s4`,
-//! `public.sm`, `public.sp` and `public.sw` (from 100), all usable by every role, and over them:
-//! her views `app.v2` (`nextval(('public.s2')::regclass)`), `app.v3` (`nextval('s3')`) and
-//! `app.v4` (`nextval(('public.s4'))`), readable by every role; her materialized view `public.m`
+//! `bob` and `mallory` (`CREATEDB`), `alice`'s sequences `public.s2` to `public.s7`, `public.sm`,
+//! `public.sp` and `public.sw` (from 100), all usable by every role, and over them: her views
+//! `app.v2` (`nextval(('public.s2')::regclass)`), `app.v3` (`nextval('s3')`), `app.v4`
+//! (`nextval(('public.s4'))`), `app.v5` (`nextval('public.s5')`) and `app.v7`
+//! (`nextval('public.s7')`), readable by every role, and `app.v6` (`nextval('public.s6')`); her
+//! materialized view `public.m`
 //! (`SELECT nextval(('public.sm')) AS n`); the policy `pp` of her table `app.pt (id)`, `USING
 //! (currval(('public.sp')::regclass) > 0 OR true)`, row-level security on, holding `1` and
 //! readable by every role; and the trigger `w` on `app.tw (id)`, writable by every role, `WHEN
 //! (nextval(('sw')::regclass) > 0)`, running `app.note()`, which writes `TG_NAME:NEW.id` into
 //! `app.log (m)`. The earlier release then let `alice` drop the six sequences, which it held for
-//! none of them, and `mallory` made them again (from 9000), usable by every role; it refreshed
-//! `public.m` and wrote `3` into `app.tw` over them.
+//! none of them, and `mallory` made them again (from 9000), usable by every role. It let `alice`
+//! drop `public.s5`, `mallory` make it again (from 9000, usable by every role), and `alice`
+//! replace `app.v5` with the same text, then drop `app.v6`. It let `alice` drop `public.s7`,
+//! `mallory` make it again (from 9000, usable by every role), and `alice` rename `app.v7` to
+//! `app.v8`; it refreshed `public.m` and wrote `3` into `app.tw`.
 
 #![allow(
     clippy::unwrap_used,
@@ -423,13 +428,49 @@ async fn definitions_an_earlier_release_made_hold_the_sequences_they_read() {
 /// A view, a materialized view, a policy or a trigger condition this release made over a sequence
 /// that the release before it then let be dropped and made again by another role never reads that
 /// other sequence once this release opens the database: each is refused with `42P01`, as the
-/// sequence it was made over is gone. Opening the database logs nothing for them: each keeps the
-/// note this release wrote.
+/// sequence it was made over is gone, and keeps the note this release wrote. A view that release
+/// replaced or renamed is noted again as it reads now, with a warning naming the sequence, and is
+/// listed for review as it reads a sequence of another role; the note of a view that release
+/// dropped is removed.
 #[tokio::test]
 async fn a_definition_whose_sequence_was_made_again_under_an_earlier_release_reads_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, lines) = earlier(dir.path(), "downgraded_sequence_readers.wal");
-    assert_eq!(lines, Vec::<String>::new());
+    let (engine, mut lines) = earlier(dir.path(), "downgraded_sequence_readers.wal");
+    lines.sort();
+    let line = |view: &str, sequence: &str| {
+        format!(
+            "view app.{view} was made or changed by an earlier release since this release noted \
+             the sequences it reads; it now reads the sequence public.{sequence}, which mallory \
+             owns, not the owner of the view; it is listed in \
+             information_schema.nusadb_routine_foreign_reads"
+        )
+    };
+    assert_eq!(lines, vec![line("v5", "s5"), line("v8", "s7")]);
+    let mut root = open(&engine, wire_session::ROOT).await;
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT count(*) FROM nusadb_view_search_paths WHERE name LIKE 'app.v6%'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT reads FROM information_schema.nusadb_routine_foreign_reads WHERE routine_name = 'v5'"
+        )
+        .await,
+        "sequence public.s5"
+    );
+    assert_eq!(
+        one(
+            &mut root,
+            "SELECT reads FROM information_schema.nusadb_routine_foreign_reads WHERE routine_name = 'v8'"
+        )
+        .await,
+        "sequence public.s7"
+    );
     let mut bob = open(&engine, "bob").await;
     let mut alice = open(&engine, "alice").await;
     for view in ["app.v2", "app.v3", "app.v4"] {
@@ -459,4 +500,204 @@ async fn a_definition_whose_sequence_was_made_again_under_an_earlier_release_rea
         .parse()
         .unwrap();
     assert!((9000..10000).contains(&next), "{next}");
+}
+
+/// The drop of a table or a column, or of a column's default, that owns a `SERIAL` or identity
+/// sequence takes the sequence with it only while nothing else reads it: a view, a materialized
+/// view, a policy or a trigger condition that calls it refuses the drop with `2BP01`, with
+/// `CASCADE` too, as `DROP SEQUENCE` is refused.
+#[tokio::test]
+async fn a_table_drop_is_held_by_a_definition_reading_its_serial_sequence() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut alice, ..) = roles(&engine).await;
+    all_ok(
+        &mut alice,
+        &[
+            "CREATE TABLE public.ser (id SERIAL, x INT)",
+            "CREATE TABLE public.idt (id BIGINT GENERATED ALWAYS AS IDENTITY, x INT)",
+            "CREATE TABLE public.dft (id SERIAL, x INT)",
+            "CREATE TABLE public.col (k INT, id SERIAL)",
+            "CREATE TABLE public.cas (id SERIAL, x INT)",
+            "CREATE VIEW app.v AS SELECT nextval('public.ser_id_seq') AS n",
+            "CREATE MATERIALIZED VIEW app.m AS SELECT currval(('public.idt_id_seq')) AS n \
+             WHERE false",
+            "CREATE TABLE app.pt (id INT)",
+            "ALTER TABLE app.pt ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON app.pt USING (currval('public.dft_id_seq') > 0 OR true)",
+            "CREATE TABLE app.tw (id INT)",
+            "CREATE TRIGGER w BEFORE INSERT ON app.tw FOR EACH ROW WHEN \
+             (nextval(('col_id_seq')::regclass) > 0) EXECUTE FUNCTION app.note()",
+            "CREATE VIEW app.vc AS SELECT nextval('cas_id_seq') AS n",
+            "GRANT SELECT ON app.v TO PUBLIC",
+        ],
+    )
+    .await;
+    for (sql, names) in [
+        ("DROP TABLE public.ser", "view app.v"),
+        ("DROP TABLE public.idt", "materialized view app.m"),
+        ("ALTER TABLE public.dft DROP COLUMN id", "policy pp"),
+        (
+            "ALTER TABLE public.dft ALTER COLUMN id DROP DEFAULT",
+            "policy pp",
+        ),
+        ("ALTER TABLE public.col DROP COLUMN id", "trigger w"),
+        ("DROP TABLE public.cas CASCADE", "view app.vc"),
+    ] {
+        let message = wire_session::refusal(&mut alice, sql, "2BP01").await;
+        assert!(message.contains(names), "{sql}: {message}");
+    }
+    assert_eq!(one(&mut alice, "SELECT n FROM app.v").await, "1");
+    // Without what read it, the sequence goes with its table.
+    all_ok(&mut alice, &["DROP VIEW app.v", "DROP TABLE public.ser"]).await;
+    refused(&mut alice, "SELECT nextval('public.ser_id_seq')", "42704").await;
+}
+
+/// The sequence the engine gives the id of a dropped one, once it has written a checkpoint and
+/// opened again, is another sequence: a definition whose note outlived the sequence it was made
+/// over refuses it with `42P01` and never reads it, and the note does not hold up its drop.
+#[tokio::test]
+async fn a_sequence_given_the_id_of_a_dropped_one_after_a_restart_is_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let engine = reopened(&path);
+    let (mut alice, mut bob, _, mallory) = roles(&engine).await;
+    sequence(&mut alice, "q").await;
+    all_ok(
+        &mut alice,
+        &[
+            "CREATE VIEW app.v AS SELECT nextval('public.q') AS n",
+            "GRANT SELECT ON app.v TO PUBLIC",
+        ],
+    )
+    .await;
+    assert_eq!(one(&mut bob, "SELECT n FROM app.v").await, "100");
+    // The sequence goes as only a drop that holds for nothing would take it, its note left behind.
+    let id = engine.lookup_sequence("q").unwrap().unwrap();
+    let txn = engine
+        .begin(nusadb_core::IsolationLevel::default())
+        .unwrap();
+    engine.drop_sequence(txn, id).unwrap();
+    engine.commit(txn).unwrap();
+    let mut root = open(&engine, wire_session::ROOT).await;
+    ok(&mut root, "CHECKPOINT").await;
+    drop((alice, bob, mallory, root));
+    let_go(engine).await;
+    let engine = reopened(&path);
+    let mut mallory = open(&engine, "mallory").await;
+    all_ok(
+        &mut mallory,
+        &[
+            "CREATE SEQUENCE public.q START 9000",
+            "GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.q TO PUBLIC",
+        ],
+    )
+    .await;
+    assert_eq!(engine.lookup_sequence("q").unwrap(), Some(id));
+    let mut bob = open(&engine, "bob").await;
+    refused(&mut bob, "SELECT n FROM app.v", "42P01").await;
+    // The view notes the sequence it was made over, not this one, which goes when its owner says.
+    ok(&mut mallory, "DROP SEQUENCE public.q").await;
+}
+
+/// A materialized view reads the sequence a name alone found when it was made, however the role
+/// refreshing it sets its search path; a sequence it names by a value it computes is looked up in
+/// the path the view was made under, and read only when the view's owner, a superuser or the role
+/// refreshing it owns it.
+#[tokio::test]
+async fn a_materialized_view_reads_the_sequence_its_name_found_when_it_was_made() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut alice, _, _, mut mallory) = roles(&engine).await;
+    all_ok(
+        &mut alice,
+        &[
+            "CREATE SEQUENCE app.ids START 100",
+            "CREATE SEQUENCE app.lows START 500",
+            "SET search_path = app, public",
+            "CREATE MATERIALIZED VIEW public.m AS SELECT nextval('ids') AS n",
+            "CREATE TABLE app.names (s TEXT)",
+            "INSERT INTO app.names VALUES ('lows')",
+            "CREATE MATERIALIZED VIEW public.mc AS SELECT nextval((SELECT s FROM app.names)) AS n",
+            "SET search_path = DEFAULT",
+        ],
+    )
+    .await;
+    all_ok(
+        &mut mallory,
+        &[
+            "CREATE SEQUENCE public.ids START 9000",
+            "CREATE SEQUENCE public.lows START 9000",
+            "GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.ids, public.lows TO PUBLIC",
+        ],
+    )
+    .await;
+    for (view, next) in [("public.m", "101"), ("public.mc", "501")] {
+        ok(&mut alice, &format!("REFRESH MATERIALIZED VIEW {view}")).await;
+        assert_eq!(
+            one(&mut alice, &format!("SELECT n FROM {view}")).await,
+            next
+        );
+    }
+    // Dropped, the sequence a computed name found is looked for again in the view's path, where
+    // only another role's is left: it is refused, not read.
+    all_ok(&mut alice, &["DROP SEQUENCE app.lows"]).await;
+    let message =
+        wire_session::refusal(&mut alice, "REFRESH MATERIALIZED VIEW public.mc", "42501").await;
+    assert!(
+        message.contains("materialized view mc reads sequence public.lows"),
+        "{message}"
+    );
+}
+
+/// A definition being made over a sequence and a drop of that sequence never both commit: a drop
+/// while the definition is being made is refused with `40001`, and no definition is left noting a
+/// dropped sequence.
+#[tokio::test]
+async fn a_definition_and_a_drop_of_its_sequence_never_both_commit() {
+    let engine: Arc<dyn StorageEngine> = Arc::new(BtreeEngine::new());
+    let (mut alice, ..) = roles(&engine).await;
+    let mut other = open(&engine, "alice").await;
+    for seq in ["r1", "r2", "r3", "r4"] {
+        sequence(&mut alice, seq).await;
+    }
+    all_ok(
+        &mut alice,
+        &[
+            "CREATE TABLE app.tw (id INT)",
+            "CREATE TABLE app.td (k INT)",
+        ],
+    )
+    .await;
+    // The definition first: the drop is refused while it is being made.
+    for (seq, make) in [
+        (
+            "r1",
+            "CREATE VIEW app.v1 AS SELECT nextval('public.r1') AS n",
+        ),
+        (
+            "r2",
+            "CREATE TRIGGER w BEFORE INSERT ON app.tw FOR EACH ROW WHEN \
+             (nextval('public.r2') > 0) EXECUTE FUNCTION app.note()",
+        ),
+        (
+            "r3",
+            "ALTER TABLE app.td ADD COLUMN a BIGINT DEFAULT nextval('public.r3')",
+        ),
+    ] {
+        ok(&mut alice, "BEGIN").await;
+        ok(&mut alice, make).await;
+        refused(&mut other, &format!("DROP SEQUENCE public.{seq}"), "40001").await;
+        ok(&mut alice, "COMMIT").await;
+        refused(&mut other, &format!("DROP SEQUENCE public.{seq}"), "2BP01").await;
+    }
+    // The drop first: the sequence is gone for a definition made while it is being dropped, which
+    // notes nothing and reads no sequence of the name it was not made over.
+    ok(&mut other, "BEGIN").await;
+    ok(&mut other, "DROP SEQUENCE public.r4").await;
+    ok(
+        &mut alice,
+        "CREATE VIEW app.v4 AS SELECT nextval('public.r4') AS n",
+    )
+    .await;
+    ok(&mut other, "COMMIT").await;
+    refused(&mut alice, "SELECT n FROM app.v4", "42704").await;
 }

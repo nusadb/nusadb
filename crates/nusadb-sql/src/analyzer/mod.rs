@@ -64,8 +64,8 @@ pub(crate) use sql_function_body::{
 };
 use typecheck::*;
 pub use view_path::{
-    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, RoutineOf, SequenceIdentity, Temporary,
-    decode_identities, distrusted_schema, encode_identities,
+    ABSENT_OWNER, Frozen, NameBindings, RoutineNames, RoutineOf, SequenceIdentity, SequenceMark,
+    Temporary, decode_identities, distrusted_schema, encode_identities,
 };
 use window::*;
 
@@ -358,18 +358,18 @@ pub trait Catalog {
         Ok(false)
     }
 
-    /// The identity the engine gave the sequence `name` of `schema`, or `None` when there is no
-    /// such sequence ([`SequenceIdentity`]). Default `None`; the production adapter asks the
-    /// engine.
-    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, Error> {
+    /// What tells the sequence `name` of `schema` apart from every other ([`SequenceMark`]), or
+    /// `None` when there is no such sequence. Default `None`; the production adapter asks the
+    /// engine and the catalog of sequence makers.
+    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<SequenceMark>, Error> {
         let _ = (schema, name);
         Ok(None)
     }
 
     /// Under a stored definition whose record notes the sequences it names by identity
-    /// ([`NameBindings::identities`]), the identity it noted for the sequence `name` of `schema`;
-    /// `None` when it noted none for it. Default `None`.
-    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<u64> {
+    /// ([`NameBindings::identities`]), what it noted the sequence `name` of `schema` as; `None`
+    /// when it noted none for it. Default `None`.
+    fn recorded_sequence_id(&self, schema: &str, name: &str) -> Option<SequenceMark> {
         let _ = (schema, name);
         None
     }
@@ -2253,7 +2253,7 @@ fn analyze_create_materialized_view(
         definition_sql: cv.definition_sql,
         ivm_base,
         search_path: catalog.search_path(),
-        functions: bindings.functions_only(),
+        functions: bindings.without_relations(),
         tables: named_tables(resolved.tables),
         views: named_views(resolved.views),
         view_bodies: resolved.view_bodies,

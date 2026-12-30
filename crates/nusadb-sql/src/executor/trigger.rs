@@ -2271,10 +2271,11 @@ fn when_sequences(when: &str) -> Vec<(crate::analyzer::ReadKind, String, String)
 }
 
 /// The text of the record the `WHEN` condition `when` of the trigger `made` keeps
-/// ([`made_when_record`]), empty for a trigger without a condition.
+/// ([`made_when_record`]), empty for a trigger without a condition. Each sequence the condition
+/// notes is held against its drop until the transaction ends ([`super::seq_identity::hold`]).
 ///
 /// # Errors
-/// Propagates storage errors.
+/// `40001` while a sequence it notes is being dropped; storage errors.
 fn when_kept_text(
     engine: &dyn StorageEngine,
     txn: TxnId,
@@ -2282,6 +2283,10 @@ fn when_kept_text(
     when: Option<&str>,
     noted: Option<crate::analyzer::NameBindings>,
 ) -> Result<String, Error> {
+    // Each sequence the condition notes is held until the trigger is kept, against its drop.
+    if let Some(noted) = &noted {
+        super::seq_identity::hold(engine, txn, noted.identities())?;
+    }
     when.map(|when| made_when_record(engine, txn, made.bindings(), when, noted))
         .transpose()
         .map(|names| names.map(|names| names.encode()).unwrap_or_default())

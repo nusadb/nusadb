@@ -59,17 +59,180 @@ const IDENTITY_BY_DEFAULT_PREFIX: &str = "\u{0}identity_by_default:";
 /// against each fully-populated row. Always applied (and an explicit value for the column is rejected).
 const GENERATED_PREFIX: &str = "\u{0}generated:";
 
-/// What the table key of a row of [`DEFAULT_CATALOG`] that notes the sequences a default names, by
-/// identity ([`super::seq_identity`]), starts with; the table's catalog key follows, and the row's
-/// column is the default's column. A release that predates the note passes over a row whose table
-/// key starts with a NUL, as it passes over the marker [`KEYED_BY_SCHEMA_MARKER`], and never reads
-/// its text as a default. The note names the place of the default's row it was written for, and is
-/// read only while the default is in that row.
-const NOTE_TABLE_PREFIX: &str = "\u{0}sequences\u{0}";
+/// The catalog of the notes of the sequences column defaults name, by identity
+/// ([`super::seq_identity`]): one row per default that names one, keyed by [`note_key`]. It is
+/// read only by a drop and by a statement whose default calls a sequence function, never by the
+/// others. A release that predates it does not read it. The note names the place of the default's
+/// row it was written for, and is read only while the default is in that row.
+pub(super) const DEFAULT_NOTES_CATALOG: &str = "nusadb_column_default_notes";
 
-/// The table key of the notes of the defaults of the table filed under `table`.
-fn note_table(table: &str) -> String {
-    format!("{NOTE_TABLE_PREFIX}{table}")
+/// The key of the note of the default of `column` of the table filed under `table`.
+fn note_key(table: &str, column: &str) -> String {
+    format!("{table}\u{0}{column}")
+}
+
+/// The table and the column of the default whose note is kept under `key`.
+fn noted_default(key: &str) -> Option<(&str, &str)> {
+    key.split_once('\u{0}')
+}
+
+/// Keep `noted` as the note of the default of `column` of the table filed under `table`, in the row
+/// at the place `at` ([`default_place`]), holding each sequence it notes against its drop
+/// ([`super::seq_identity::hold`]).
+fn write_note(
+    table: &str,
+    column: &str,
+    noted: &super::seq_identity::Noted,
+    at: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    super::seq_identity::hold(engine, txn, &noted.identities)?;
+    super::store_view_def(
+        engine,
+        txn,
+        DEFAULT_NOTES_CATALOG,
+        &note_key(table, column),
+        &super::seq_identity::encode_note(noted, at),
+    )
+}
+
+/// The text of the note of the default of `column` of the table filed under `table`, unread.
+fn note_text(
+    table: &str,
+    column: &str,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Option<String>, Error> {
+    super::load_view_def(engine, txn, DEFAULT_NOTES_CATALOG, &note_key(table, column))
+}
+
+/// The notes of column defaults, unread, by table key and column, each with the place of its row.
+type NoteTexts = HashMap<(String, String), (nusadb_core::engine::Tid, String)>;
+
+/// The text of every note of a default of the table filed under `table` (every table, when
+/// `None`), unread, by table and column.
+fn note_texts(
+    table: Option<&str>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<NoteTexts, Error> {
+    let mut out = HashMap::new();
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_NOTES_CATALOG)? else {
+        return Ok(out);
+    };
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        if table.is_some_and(|table| !crate::rbac::may_name(&bytes, table)) {
+            continue;
+        }
+        if let [ast::Value::Text(key), ast::Value::Text(text)] =
+            row::decode(&bytes, &super::VIEW_CATALOG_SCHEMA)?.as_slice()
+            && let Some((noted_table, column)) = noted_default(key)
+            && table.is_none_or(|table| table == noted_table)
+        {
+            out.insert(
+                (noted_table.to_owned(), column.to_owned()),
+                (tid, text.clone()),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Every column with a note of its default kept, read or not, as `(table key, column)`.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn noted_columns(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<std::collections::HashSet<(String, String)>, Error> {
+    Ok(note_texts(None, engine, txn)?.into_keys().collect())
+}
+
+/// Remove the note of the default of `column` of the table filed under `table` (every note of
+/// its defaults, when `None`).
+fn forget_notes(
+    table: &str,
+    column: Option<&str>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<(), Error> {
+    if let Some(column) = column {
+        return super::delete_view_def(
+            engine,
+            txn,
+            DEFAULT_NOTES_CATALOG,
+            &note_key(table, column),
+        )
+        .map(drop);
+    }
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_NOTES_CATALOG)? else {
+        return Ok(());
+    };
+    for (tid, _) in note_texts(Some(table), engine, txn)?.into_values() {
+        engine.delete(txn, cat.id, tid)?;
+    }
+    Ok(())
+}
+
+/// Remove each note of a default that is not in the row it was written for any more: the default
+/// was dropped, or changed and not noted again, by a release that predates the notes. Run as the
+/// database opens, after the defaults are noted. Returns how many were removed.
+///
+/// # Errors
+/// Storage errors.
+pub(super) fn collect_default_notes(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<usize, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_NOTES_CATALOG)? else {
+        return Ok(0);
+    };
+    let places: HashMap<(String, String), String> = defaults_at(None, engine, txn)?
+        .into_iter()
+        .map(|(tid, table, column, sql)| ((table, column), default_place(tid, &sql)))
+        .collect();
+    let mut count = 0;
+    for (key, (tid, text)) in note_texts(None, engine, txn)? {
+        if super::seq_identity::read_at(&text, places.get(&key).map(String::as_str)).is_none() {
+            engine.delete(txn, cat.id, tid)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Every default of the table filed under `table` (every table, when `None`), each with the place
+/// of its row, as `(place, table key, column, default SQL)`.
+fn defaults_at(
+    table: Option<&str>,
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+) -> Result<Vec<(nusadb_core::engine::Tid, String, String, String)>, Error> {
+    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut scan = engine.scan(txn, cat.id)?;
+    while let Some((tid, bytes)) = scan.try_next()? {
+        // Only a row holding the table key's bytes can be one of its defaults.
+        if table.is_some_and(|table| !crate::rbac::may_name(&bytes, table)) {
+            continue;
+        }
+        if let [
+            ast::Value::Text(t),
+            ast::Value::Text(column),
+            ast::Value::Text(sql),
+        ] = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?.as_slice()
+            && !t.starts_with('\u{0}')
+            && table.is_none_or(|table| table == t)
+        {
+            out.push((tid, t.clone(), column.clone(), sql.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// If `default_sql` is the analyzer's sentinel for a `GENERATED BY DEFAULT AS IDENTITY` column, its
@@ -417,18 +580,10 @@ fn insert_default(
         None => default_identities(table, column, sql, engine, txn)?
             .map(|found| super::seq_identity::Noted::of(found.identities().to_vec())),
     };
-    if let Some(noted) = noted {
-        let row = [
-            ast::Value::Text(note_table(table)),
-            ast::Value::Text(column.to_owned()),
-            ast::Value::Text(super::seq_identity::encode_note(
-                &noted,
-                &default_place(at, sql),
-            )),
-        ];
-        engine.insert(txn, cat, &row::encode(&row, &DEFAULT_CATALOG_SCHEMA)?)?;
-    }
-    Ok(())
+    // Every caller removed the column's note with its default before.
+    noted.map_or(Ok(()), |noted| {
+        write_note(table, column, &noted, &default_place(at, sql), engine, txn)
+    })
 }
 
 /// Every sequence the stored default `sql` of `column` of the table filed under `table` calls a
@@ -507,8 +662,7 @@ fn delete_one(
     while let Some((tid, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
         if matches!((row.first(), row.get(1)),
-            (Some(ast::Value::Text(t)), Some(ast::Value::Text(c)))
-                if (t == table || is_note_of(t, table)) && c == column)
+            (Some(ast::Value::Text(t)), Some(ast::Value::Text(c))) if t == table && c == column)
         {
             victims.push(tid);
         }
@@ -516,7 +670,7 @@ fn delete_one(
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
     }
-    Ok(())
+    forget_notes(table, Some(column), engine, txn)
 }
 
 /// Remove every column-default row for `table` (used on `DROP TABLE` and before re-persisting).
@@ -532,14 +686,14 @@ pub(super) fn delete_defaults_for_table(
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((tid, bytes)) = scan.try_next()? {
         let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-        if matches!(row.first(), Some(ast::Value::Text(t)) if t == table || is_note_of(t, table)) {
+        if matches!(row.first(), Some(ast::Value::Text(t)) if t == table) {
             victims.push(tid);
         }
     }
     for tid in victims {
         engine.delete(txn, cat.id, tid)?;
     }
-    Ok(())
+    forget_notes(table, None, engine, txn)
 }
 
 /// `ALTER TABLE … RENAME TO`: re-file every default of `old` (a catalog key) under `new`, so the
@@ -578,38 +732,14 @@ pub(super) fn note_default(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<(), Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
-        return Ok(());
-    };
-    let (mut at, mut stale) = (None, Vec::new());
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-        if let (Some(ast::Value::Text(t)), Some(ast::Value::Text(c))) = (row.first(), row.get(1))
-            && c == column
-        {
-            if t == table {
-                if let Some(ast::Value::Text(sql)) = row.get(2) {
-                    at = Some(default_place(tid, sql));
-                }
-            } else if is_note_of(t, table) {
-                stale.push(tid);
-            }
-        }
-    }
-    drop(scan);
-    for tid in stale {
-        engine.delete(txn, cat.id, tid)?;
-    }
-    if let Some(at) = at {
-        let row = [
-            ast::Value::Text(note_table(table)),
-            ast::Value::Text(column.to_owned()),
-            ast::Value::Text(super::seq_identity::encode_note(noted, &at)),
-        ];
-        engine.insert(txn, cat.id, &row::encode(&row, &DEFAULT_CATALOG_SCHEMA)?)?;
-    }
-    Ok(())
+    let at = defaults_at(Some(table), engine, txn)?
+        .into_iter()
+        .find(|(_, _, c, _)| c == column)
+        .map(|(tid, _, _, sql)| default_place(tid, &sql));
+    at.map_or_else(
+        || forget_notes(table, Some(column), engine, txn),
+        |at| write_note(table, column, noted, &at, engine, txn),
+    )
 }
 
 /// The place a default's note is written for: the place of the default's row, and a digest of its
@@ -623,12 +753,6 @@ fn default_place(at: nusadb_core::engine::Tid, sql: &str) -> String {
     )
 }
 
-/// Whether the table key `key` of a row of [`DEFAULT_CATALOG`] is that of the notes of the defaults
-/// of the table filed under `table`.
-fn is_note_of(key: &str, table: &str) -> bool {
-    key.strip_prefix(NOTE_TABLE_PREFIX) == Some(table)
-}
-
 /// [`load_defaults`], each default with what it notes of the sequences it names by identity, when
 /// it has a note written for its row; in one pass over the catalog.
 ///
@@ -639,31 +763,15 @@ pub(super) fn load_defaults_noted(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<(String, String, Option<super::seq_identity::Noted>)>, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+    let defaults = defaults_at(Some(table), engine, txn)?;
+    if defaults.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut defaults = Vec::new();
-    let mut notes = HashMap::new();
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-        if let (
-            Some(ast::Value::Text(t)),
-            Some(ast::Value::Text(col)),
-            Some(ast::Value::Text(sql)),
-        ) = (row.first(), row.get(1), row.get(2))
-        {
-            if t == table {
-                defaults.push((tid, col.clone(), sql.clone()));
-            } else if is_note_of(t, table) {
-                notes.insert(col.clone(), sql.clone());
-            }
-        }
     }
+    let notes = note_texts(Some(table), engine, txn)?;
     Ok(defaults
         .into_iter()
-        .map(|(tid, col, sql)| {
-            let noted = notes.get(&col).and_then(|text| {
+        .map(|(tid, table, col, sql)| {
+            let noted = notes.get(&(table, col.clone())).and_then(|(_, text)| {
                 super::seq_identity::read_at(text, Some(&default_place(tid, &sql)))
             });
             (col, sql, noted)
@@ -684,33 +792,17 @@ pub(super) fn all_defaults_noted(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<NotedDefault>, Error> {
-    let Some(cat) = engine.lookup_table_as_of(txn, DEFAULT_CATALOG)? else {
+    let defaults = defaults_at(None, engine, txn)?;
+    if defaults.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut defaults = Vec::new();
-    let mut notes = HashMap::new();
-    let mut scan = engine.scan(txn, cat.id)?;
-    while let Some((tid, bytes)) = scan.try_next()? {
-        let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
-        if let [
-            ast::Value::Text(table),
-            ast::Value::Text(column),
-            ast::Value::Text(sql),
-        ] = row.as_slice()
-        {
-            if let Some(noted_table) = table.strip_prefix(NOTE_TABLE_PREFIX) {
-                notes.insert((noted_table.to_owned(), column.clone()), sql.clone());
-            } else if !table.starts_with('\u{0}') {
-                defaults.push((tid, table.clone(), column.clone(), sql.clone()));
-            }
-        }
     }
+    let notes = note_texts(None, engine, txn)?;
     Ok(defaults
         .into_iter()
         .map(|(tid, table, column, sql)| {
             let noted = notes
                 .get(&(table.clone(), column.clone()))
-                .and_then(|text| {
+                .and_then(|(_, text)| {
                     super::seq_identity::read_at(text, Some(&default_place(tid, &sql)))
                 });
             (table, column, sql, noted)
@@ -724,7 +816,9 @@ pub(super) fn all_defaults_noted(
 /// it ([`sequences_named_by`], the match `DROP SEQUENCE` uses). Such a sequence is kept, and
 /// the other default goes on drawing from it. Without this the sequence outlives its column, and a
 /// later table taking the same name fails to create its own. A sequence that is already gone is a
-/// no-op. Transactional: a rollback brings the sequence back.
+/// no-op. A view, a materialized view, a policy, a trigger or a routine that reads it refuses the
+/// drop (`2BP01`), as it refuses `DROP SEQUENCE` ([`super::ddl::drop_sequence_object`]).
+/// Transactional: a rollback brings the sequence back.
 pub(super) fn drop_owned_sequence(
     seq: &str,
     engine: &dyn StorageEngine,
@@ -740,11 +834,7 @@ pub(super) fn drop_owned_sequence(
         }
     }
     if let Some(id) = engine.lookup_sequence(seq)? {
-        engine.drop_sequence(txn, id)?;
-        super::seqcatalog::remove(engine, txn, seq)?;
-        super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, seq)?;
-        super::comment::forget(engine, txn, &super::comment::sequence_key(seq))?;
-        super::ownership::forget(engine, txn, crate::ast::ObjectKind::Sequence, seq)?;
+        super::ddl::drop_sequence_object(engine, txn, seq, id)?;
     }
     Ok(())
 }
@@ -1013,6 +1103,10 @@ pub(super) fn load_defaults(
     let mut out = Vec::new();
     let mut scan = engine.scan(txn, cat.id)?;
     while let Some((_, bytes)) = scan.try_next()? {
+        // Only a row holding the table key's bytes can be one of its defaults.
+        if !crate::rbac::may_name(&bytes, table) {
+            continue;
+        }
         let row = row::decode(&bytes, &DEFAULT_CATALOG_SCHEMA)?;
         if let (Some(ast::Value::Text(t)), Some(ast::Value::Text(col)), Some(ast::Value::Text(sql))) =
             (row.first(), row.get(1), row.get(2))
@@ -1064,12 +1158,13 @@ pub(super) fn column_fills(
     engine: &dyn StorageEngine,
     txn: TxnId,
 ) -> Result<Vec<Option<ColumnFill>>, Error> {
-    let stored = load_defaults_noted(&catalog_key(&table.schema, &table.name), engine, txn)?;
+    let key = catalog_key(&table.schema, &table.name);
+    let stored = defaults_at(Some(&key), engine, txn)?;
     let mut fills: Vec<Option<ColumnFill>> = (0..table.columns.len()).map(|_| None).collect();
     if stored.is_empty() {
         return Ok(fills);
     }
-    for (column, sql, noted) in stored {
+    for (at, _, column, sql) in stored {
         let Some((index, col)) = table
             .columns
             .iter()
@@ -1112,6 +1207,10 @@ pub(super) fn column_fills(
                 &StoredExprCatalog { engine, txn },
             )?;
             if super::ops::contains_sequence_function(&typed) {
+                // Only a default that calls a sequence function reads its note.
+                let noted = note_text(&key, &column, engine, txn)?.and_then(|text| {
+                    super::seq_identity::read_at(&text, Some(&default_place(at, &sql)))
+                });
                 match qualify_stored_sequences(
                     &mut typed,
                     &table.schema,

@@ -3547,10 +3547,15 @@ fn create_sequence_named(
     super::require_relation_name_free(engine, txn, home, name, super::Relation::Sequence)?;
     // The engine logs the creation at once, outside `txn`: a sequence made in a temporary schema
     // is noted first, so that the next open knows it for this creation's if `txn` never commits.
-    if super::temp_schemas::is_temporary(engine, schema) {
+    let temporary = super::temp_schemas::is_temporary(engine, schema);
+    if temporary {
         super::temp_leftovers::note_sequence(engine, txn, schema, &def.name);
     }
-    engine.create_sequence(txn, def)?;
+    let id = engine.create_sequence(txn, def)?;
+    // A definition that outlives the session never notes a temporary sequence.
+    if !temporary {
+        super::seq_identity::record_maker(engine, txn, &def.name, id.0)?;
+    }
     super::ownership::record(engine, txn, crate::ast::ObjectKind::Sequence, &def.name)
 }
 
@@ -3614,32 +3619,27 @@ pub(super) fn run_drop_sequence(
 ) -> Result<ExecutionResult, Error> {
     match sequence_named(engine, txn, &plan.name, plan.schema.as_deref())? {
         Some(id) => {
-            // A column default draws from it: a `SERIAL` or identity column's, or one that calls
-            // `nextval` on it. Dropping it would leave the column nothing to draw from, so the
-            // drop is refused, or with CASCADE takes those defaults with it. (A drop that follows
-            // a dependency, with no schema, is a `DROP SCHEMA ... CASCADE`: the tables of the
-            // schema are gone by now, and a default of a table elsewhere goes as with CASCADE.)
-            drop_sequence_dependents(&plan.name, plan.cascade, engine, txn)?;
-            // A view, a policy, a trigger or a routine naming it refuses the drop, CASCADE or not.
             let (home, bare) = super::object_schema::default_schema_parts(
                 engine,
                 txn,
                 super::object_schema::SEQUENCE,
                 &plan.name,
             )?;
-            super::drop_deps::refuse_if_named(
+            // Held before anything that reads it is looked for (see `drop_sequence_object`).
+            super::lock_sequence(
                 engine,
                 txn,
-                super::drop_deps::Kind::Sequence,
                 &home,
                 &bare,
-                &format!("sequence \"{}\"", plan.name),
+                nusadb_core::engine::RowLockMode::Exclusive,
             )?;
-            engine.drop_sequence(txn, id)?;
-            super::seqcatalog::remove(engine, txn, &plan.name)?;
-            super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, &plan.name)?;
-            super::comment::forget(engine, txn, &super::comment::sequence_key(&plan.name))?;
-            super::ownership::forget(engine, txn, crate::ast::ObjectKind::Sequence, &plan.name)?;
+            // A column default draws from it: a `SERIAL` or identity column's, or one that calls
+            // `nextval` on it. Dropping it would leave the column nothing to draw from, so the
+            // drop is refused, or with CASCADE takes those defaults with it. (A drop that follows
+            // a dependency, with no schema, is a `DROP SCHEMA ... CASCADE`: the tables of the
+            // schema are gone by now, and a default of a table elsewhere goes as with CASCADE.)
+            drop_sequence_dependents(&plan.name, plan.cascade, engine, txn)?;
+            drop_sequence_object(engine, txn, &plan.name, id)?;
         },
         None => skip_missing(
             plan.if_exists,
@@ -3650,6 +3650,53 @@ pub(super) fn run_drop_sequence(
         )?,
     }
     Ok(ExecutionResult::SequenceDropped)
+}
+
+/// Drop the sequence filed under `key`, to which the engine gave `id`, once no column default
+/// draws from it, with what the catalogs record of it. A view, a materialized view, a policy, a
+/// trigger or a routine that reads it refuses the drop (`2BP01`), `CASCADE` or not, whatever drops
+/// it: `DROP SEQUENCE`, or the drop of the table or column whose `SERIAL` or identity default
+/// owned it.
+///
+/// The sequence is held exclusively first ([`super::lock_sequence`]), and what reads it is looked
+/// for in the latest committed catalogs: a transaction keeping a definition that notes it holds it
+/// shared, so of the two, the one that comes second fails with `40001`.
+///
+/// # Errors
+/// `2BP01` naming a definition that reads it; `40001` as above; storage errors.
+pub(super) fn drop_sequence_object(
+    engine: &dyn StorageEngine,
+    txn: TxnId,
+    key: &str,
+    id: nusadb_core::SequenceId,
+) -> Result<(), Error> {
+    let (home, bare) = super::object_schema::default_schema_parts(
+        engine,
+        txn,
+        super::object_schema::SEQUENCE,
+        key,
+    )?;
+    super::lock_sequence(
+        engine,
+        txn,
+        &home,
+        &bare,
+        nusadb_core::engine::RowLockMode::Exclusive,
+    )?;
+    super::drop_deps::refuse_if_named(
+        engine,
+        txn,
+        super::drop_deps::Kind::Sequence,
+        &home,
+        &bare,
+        &format!("sequence \"{key}\""),
+    )?;
+    engine.drop_sequence(txn, id)?;
+    super::seq_identity::forget_maker(engine, txn, id.0)?;
+    super::seqcatalog::remove(engine, txn, key)?;
+    super::object_schema::forget(engine, txn, super::object_schema::SEQUENCE, key)?;
+    super::comment::forget(engine, txn, &super::comment::sequence_key(key))?;
+    super::ownership::forget(engine, txn, crate::ast::ObjectKind::Sequence, key)
 }
 
 /// The column defaults that draw from the sequence `key`: refused (`2BP01`) unless `cascade`,

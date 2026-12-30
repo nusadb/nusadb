@@ -379,9 +379,17 @@ pub(super) fn upkeep(
     )
     .passing_over_temporary_descendants()
     .binding(functions);
+    let (schema, name) = super::matview_parts(engine, txn, &view.name)?;
+    let answerer = super::matview_answerer(
+        &schema,
+        &name,
+        super::matview_search_path(engine, txn, &view.name)?,
+    );
     let analyzed = session_ctx::acting_as(&owner, || {
         crate::analyzer::reading_stored_text(true, || {
-            crate::analyze(crate::parse(def_sql)?, &catalog)
+            crate::analyzer::answering_for_sequences(answerer, || {
+                crate::analyze(crate::parse(def_sql)?, &catalog)
+            })
         })
     })?;
     match analyzed {

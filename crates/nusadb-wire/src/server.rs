@@ -8236,7 +8236,11 @@ impl Catalog for EngineCatalog<'_> {
         nusadb_sql::sequence_in(self.engine, self.txn, schema, name)
     }
 
-    fn sequence_id(&self, schema: &str, name: &str) -> Result<Option<u64>, nusadb_sql::Error> {
+    fn sequence_id(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<nusadb_sql::analyzer::SequenceMark>, nusadb_sql::Error> {
         nusadb_sql::sequence_id(self.engine, self.txn, schema, name)
     }
 

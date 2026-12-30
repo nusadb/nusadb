@@ -460,7 +460,9 @@ fn policy_reads(
             None => gone
                 .names
                 .iter()
-                .any(|(schema, name)| definition_names(sql, names, Kind::Relation, schema, name))
+                .any(|(schema, name)| {
+                    definition_names(sql, names, (Kind::Relation, schema, name), None)
+                })
                 .then_some(Reading::ByText),
         };
         how = surer(how, hit);
@@ -765,19 +767,22 @@ const fn reached_kind(kind: crate::analyzer::ReadKind) -> Kind {
 /// of `kind`: qualified with its schema, bound to it, or (a name the record does not hold) as one of
 /// the default schema, where such a name of a type or of a definition without a record resolves.
 /// A sequence is named by a definition whose record notes the sequences it names by identity
-/// ([`crate::analyzer::NameBindings::identities_noted`]) when the note lists it, whatever the text
-/// spells; the text is read only for a definition without such a note.
+/// ([`crate::analyzer::NameBindings::identities_noted`]) when the note lists it as `current`, the
+/// sequence of the name now, whatever the text spells; the text is read only for a definition
+/// without such a note. A note of another sequence that had the name names nothing a drop could
+/// break: the definition refuses to read the sequence of the name now.
 fn definition_names(
     sql: &str,
     names: Option<&crate::analyzer::NameBindings>,
-    kind: Kind,
-    schema: &str,
-    name: &str,
+    (kind, schema, name): (Kind, &str, &str),
+    current: Option<crate::analyzer::SequenceMark>,
 ) -> bool {
     if kind == Kind::Sequence
         && let Some(names) = names.filter(|names| names.identities_noted())
     {
-        return names.identity_of(schema, name).is_some();
+        return names
+            .identity_of(schema, name)
+            .is_some_and(|noted| Some(noted) == current);
     }
     let bound = names.and_then(|names| bound_schema(names, kind, name));
     let default_named = bound.is_none()
@@ -1149,6 +1154,11 @@ fn definition_naming(
         }
         return Ok(None);
     }
+    let current = if kind == Kind::Sequence {
+        super::sequence_id(engine, txn, schema, name)?
+    } else {
+        None
+    };
     let bindings = super::view_bindings(engine, txn)?;
     for row in super::ddl::scan_text_catalog(engine, txn, VIEW_CATALOG, &[2])? {
         if let [key, def] = row.as_slice() {
@@ -1159,7 +1169,7 @@ fn definition_naming(
             if !being_dropped(&home)
                 && (spelled(def)
                     || names.is_some_and(crate::analyzer::NameBindings::identities_noted))
-                && definition_names(def, names, kind, schema, name)
+                && definition_names(def, names, (kind, schema, name), current)
             {
                 return Ok(Some(Dependent::View(key.clone())));
             }
@@ -1172,7 +1182,7 @@ fn definition_naming(
                 continue;
             }
             let types = super::matview_names(engine, txn, key)?;
-            if definition_names(def, Some(&types), kind, schema, name) {
+            if definition_names(def, Some(&types), (kind, schema, name), current) {
                 return Ok(Some(Dependent::MaterializedView(key.clone())));
             }
         }
@@ -1190,7 +1200,7 @@ fn definition_naming(
                     || names
                         .as_ref()
                         .is_some_and(crate::analyzer::NameBindings::identities_noted))
-                    && definition_names(sql, names.as_ref(), kind, schema, name)
+                    && definition_names(sql, names.as_ref(), (kind, schema, name), current)
             });
         if hit {
             return Ok(Some(Dependent::Policy(on_schema, table, policy.name)));
@@ -1209,11 +1219,18 @@ fn definition_naming(
                 .as_ref()
                 .filter(|_| kind == Kind::Sequence)
                 .map_or_else(
-                    || spelled(when) && definition_names(when, None, kind, schema, name),
+                    || spelled(when) && definition_names(when, None, (kind, schema, name), None),
                     |kept| {
-                        kept.reached.iter().any(|(read, s, n)| {
-                            *read == crate::analyzer::ReadKind::Sequence && s == schema && n == name
-                        })
+                        kept.bindings.identity_of(schema, name).map_or_else(
+                            || {
+                                kept.reached.iter().any(|(read, s, n)| {
+                                    *read == crate::analyzer::ReadKind::Sequence
+                                        && s == schema
+                                        && n == name
+                                })
+                            },
+                            |noted| Some(noted) == current,
+                        )
                     },
                 )
         });

@@ -1956,12 +1956,41 @@ A view, a materialized view, a policy, a trigger's `WHEN` condition and a column
 sequence they name with a constant (`nextval('ids')`, `nextval('app.ids'::regclass)`,
 `"nextval"(('ids'))`, and any other spelling of the same call) when they are made, as that sequence
 itself, not as its name: an unqualified name is resolved through the path of the role making the
-definition. `DROP SEQUENCE` and `DROP SCHEMA`, with or without `CASCADE`, are refused with `2BP01`
-while such a definition reads the sequence, however its text spells it. A definition only ever reads
-the sequence it noted. Should that sequence be gone and another made under its name since, which only
-a database an earlier release opened in between can hold, the definition fails with `42P01`
+definition. A materialized view keeps that binding, so `REFRESH` reads the same sequence whatever
+the search path of the role refreshing it; a sequence name its query computes is looked up in the
+path the view was made under, and read only when the view's owner, a superuser or the role
+refreshing it owns the sequence it finds (`42501` otherwise).
+
+`DROP SEQUENCE` and `DROP SCHEMA`, with or without `CASCADE`, are refused with `2BP01` while such a
+definition reads the sequence, however its text spells it. So is a statement that would drop a
+`SERIAL` or identity sequence along with what owns it: `DROP TABLE` (with `CASCADE` too),
+`ALTER TABLE ... DROP COLUMN` and `ALTER COLUMN ... DROP DEFAULT`. A definition being made over a
+sequence and a drop of that sequence in another transaction never both commit: the one that comes
+second fails with `40001` and can be retried.
+
+A definition only ever reads the sequence it noted. A sequence is told apart from one made later
+under the same name by the transaction that made it as well as by its id, since the engine can give
+the id of a dropped sequence to a new one once it has written a checkpoint and restarted. Should the
+noted sequence be gone and another be made under its name since, the definition fails with `42P01`
 (`sequence app.ids that this definition was made over no longer exists`) instead of reading the new
 one; replace the definition to read it.
+
+A sequence that does not exist yet when a view or a policy is made is not noted, and holds nothing
+up. The view or policy reads it by the name its text spells, checked at each read as a name it
+computes is: it is read only when the owner of the view (of the table, for a policy), a superuser or
+the role reading it owns the sequence the name finds, and refused with `42501` otherwise. A
+materialized view or a trigger `WHEN` condition over such a name is refused when it is made
+(`42704`): the first runs its query then, and the second looks up the sequences it names then.
+
+All this holds while only this release opens the database. A database that an earlier release opened
+in between is protected only as that release protects it: it lets a noted sequence be dropped and
+made again under its name, possibly by another role and, after a checkpoint and a restart, under the
+same id, which this release cannot then tell from the one noted. When this release opens the
+database again, a definition whose noted sequence is gone fails with `42P01`, and a definition the
+earlier release made, replaced, renamed or changed is noted again as it reads then: a line is logged
+at `WARN` for it, naming the sequence it reads now, and it is listed in
+`information_schema.nusadb_routine_foreign_reads` when neither its owner nor a superuser owns that
+sequence. After going back and forth between releases, review those lines and that listing.
 
 `CASCADE` drops a policy or trigger only when it is known to read what is dropped: its analysis or
 the record kept with it shows so, or its text names the relation with its schema right after `FROM`,
