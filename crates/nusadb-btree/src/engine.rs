@@ -1920,29 +1920,79 @@ const UNDO_CHUNK: usize = 512;
 /// entries. A large transaction grows it by one small chunk at a time: nothing already written
 /// is copied as it grows, and no single allocation grows with the transaction, so the memory a
 /// large load held goes back to the allocator in pieces it reuses.
+///
+/// Every chunk but the last is full, so the list holds room for at most one chunk of entries
+/// more than it has, however small the runs it took in.
 #[derive(Debug, Default)]
 struct UndoLog {
     chunks: Vec<Vec<UndoOp>>,
     len: usize,
+    /// The room of the first chunk when the list was made for a run known to be smaller than a
+    /// chunk (see [`for_run`](Self::for_run)); zero for a full chunk.
+    first_room: usize,
 }
 
 impl UndoLog {
+    /// An empty list for a run of at most `entries` entries: its first chunk is made no larger
+    /// than the run, so a run of one entry does not allocate a whole chunk it hands over.
+    const fn for_run(entries: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+            first_room: if entries < UNDO_CHUNK { entries } else { 0 },
+        }
+    }
+
+    /// The room a new chunk is made with: a full chunk, except the first one of a short run.
+    const fn next_room(&self) -> usize {
+        if self.chunks.is_empty() && self.first_room > 0 {
+            self.first_room
+        } else {
+            UNDO_CHUNK
+        }
+    }
+
+    /// How many more entries the last chunk takes without growing.
+    fn room_in_last(&self) -> usize {
+        self.chunks
+            .last()
+            .map_or(0, |c| c.capacity().min(UNDO_CHUNK).saturating_sub(c.len()))
+    }
+
     fn push(&mut self, op: UndoOp) {
-        match self.chunks.last_mut() {
-            Some(chunk) if chunk.len() < UNDO_CHUNK => chunk.push(op),
-            _ => {
-                let mut chunk = Vec::with_capacity(UNDO_CHUNK);
-                chunk.push(op);
-                self.chunks.push(chunk);
-            },
+        if self.room_in_last() == 0 {
+            self.chunks.push(Vec::with_capacity(self.next_room()));
+        }
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.push(op);
         }
         self.len += 1;
     }
 
-    /// Move every entry of `other` to the end, in order, without copying them.
+    /// Move every entry of `other` to the end, in order. The last chunk is topped up first, so
+    /// no chunk short of full is left behind it. A chunk of `other` still at least half full
+    /// after that is then taken over as it is, without copying its entries; the entries of a
+    /// smaller one go into a new full chunk. Nothing already in the list is copied.
     fn append(&mut self, other: Self) {
         self.len += other.len;
-        self.chunks.extend(other.chunks);
+        for mut chunk in other.chunks {
+            let room = self.room_in_last().min(chunk.len());
+            if room > 0
+                && let Some(last) = self.chunks.last_mut()
+            {
+                last.extend(chunk.drain(..room));
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+            if chunk.len() * 2 >= UNDO_CHUNK.max(chunk.capacity()) {
+                self.chunks.push(chunk);
+            } else {
+                let mut fresh = Vec::with_capacity(UNDO_CHUNK);
+                fresh.append(&mut chunk);
+                self.chunks.push(fresh);
+            }
+        }
     }
 
     const fn len(&self) -> usize {
@@ -2001,6 +2051,7 @@ impl UndoLog {
         Self {
             chunks: tail,
             len: tail_len,
+            first_room: 0,
         }
     }
 }
@@ -10083,7 +10134,7 @@ impl nusadb_core::StorageEngine for BtreeEngine {
         w.next_row_id += tuples.len() as u64;
         let mut tree = ClusteredTree::open(&*self.store, t.root_id());
         let mut tids = Vec::with_capacity(tuples.len());
-        let mut undo = UndoLog::default();
+        let mut undo = UndoLog::for_run(tuples.len());
         for (i, tuple) in tuples.iter().enumerate() {
             let row_id = first_row_id + i as u64;
             let value = mvcc::encode_row(RowMeta::fresh(txn.0), tuple);
@@ -12077,7 +12128,7 @@ impl BtreeEngine {
                 (None, INDEX_INSERT_RUN.min(rest.len()))
             };
             needs_catalog = false;
-            let mut undo = UndoLog::default();
+            let mut undo = UndoLog::for_run(limit);
             let mut records = Vec::with_capacity(if durable { limit } else { 0 });
             let mut applied = Ok(());
             let mut done = 0;
@@ -13557,6 +13608,301 @@ mod tests {
             assert!(tail.is_empty());
             assert_eq!(popped, (at as u64..total).rev().collect::<Vec<_>>());
         }
+    }
+
+    /// The room the chunks of `log` hold, in entries.
+    fn capacity_of(log: &UndoLog) -> usize {
+        log.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    /// A run of `n` entries numbered from `from`, built the way a write run builds its own.
+    fn run_of(from: u64, n: u64) -> UndoLog {
+        let mut run = UndoLog::default();
+        for row in from..from + n {
+            run.push(inserted(row));
+        }
+        run
+    }
+
+    /// Every chunk but the last is full, so the list holds room for at most one chunk more than
+    /// its entries, whatever sizes of run came in.
+    fn assert_compact(log: &UndoLog) {
+        let last = log.chunks.len().saturating_sub(1);
+        for (i, chunk) in log.chunks.iter().enumerate() {
+            assert!(!chunk.is_empty(), "empty chunk {i} of {}", log.chunks.len());
+            assert!(
+                chunk.capacity() <= UNDO_CHUNK,
+                "chunk {i} holds {}",
+                chunk.capacity()
+            );
+            if i < last {
+                assert_eq!(
+                    chunk.len(),
+                    chunk.capacity(),
+                    "chunk {i} of {} not full",
+                    last + 1
+                );
+            }
+        }
+        assert!(
+            capacity_of(log) <= log.len() + UNDO_CHUNK,
+            "room for {} entries, {} held",
+            capacity_of(log),
+            log.len()
+        );
+    }
+
+    /// A transaction that appends one-entry runs, as one insert into an indexed table does for
+    /// each index, holds its entries in shared chunks: not one chunk per entry.
+    #[test]
+    fn one_entry_runs_share_the_chunks_of_the_undo_list() {
+        let n = UNDO_CHUNK as u64 * 5 + 3;
+        let mut log = UndoLog::default();
+        for row in 0..n {
+            log.append(run_of(row, 1));
+        }
+        assert_eq!(log.len(), n as usize);
+        assert_eq!(rows_of(&log), (0..n).collect::<Vec<_>>());
+        assert!(
+            log.chunks.len() <= (n as usize).div_ceil(UNDO_CHUNK) + 1,
+            "{} chunks for {n} entries",
+            log.chunks.len()
+        );
+        assert_compact(&log);
+    }
+
+    /// A run made for fewer entries than a chunk holds allocates only the room it needs; a
+    /// longer one goes on in full chunks.
+    #[test]
+    fn a_short_run_allocates_only_its_own_room() {
+        for (entries, first) in [(1, 1), (3, 3), (256, 256), (UNDO_CHUNK, UNDO_CHUNK)] {
+            let mut run = UndoLog::for_run(entries);
+            for row in 0..entries as u64 {
+                run.push(inserted(row));
+            }
+            assert_eq!(run.chunks.len(), 1);
+            assert_eq!(capacity_of(&run), first);
+        }
+        let mut run = UndoLog::for_run(10);
+        for row in 0..UNDO_CHUNK as u64 {
+            run.push(inserted(row));
+        }
+        assert_eq!(
+            run.chunks.iter().map(Vec::capacity).collect::<Vec<_>>(),
+            [10, UNDO_CHUNK]
+        );
+        let mut log = UndoLog::default();
+        log.push(inserted(0));
+        log.append(run);
+        assert_eq!(rows_of(&log)[..3], [0, 0, 1]);
+        assert_eq!(log.len(), UNDO_CHUNK + 1);
+        assert_compact(&log);
+    }
+
+    /// Runs of every size, mixed with single pushes, keep their order and leave the list
+    /// compact; popping and splitting it after that still give the entries back in order.
+    #[test]
+    fn mixed_runs_keep_the_order_of_the_undo_list() {
+        let half = UNDO_CHUNK as u64 / 2;
+        let full = UNDO_CHUNK as u64;
+        let sizes = [
+            1,
+            0,
+            3,
+            half,
+            1,
+            half - 1,
+            half + 1,
+            full,
+            2,
+            full - 1,
+            full + 1,
+            full * 2 + 17,
+            7,
+            256,
+            256,
+            1,
+            500,
+            1,
+        ];
+        let mut log = UndoLog::default();
+        let mut next = 0_u64;
+        for (i, &n) in sizes.iter().cycle().take(sizes.len() * 3).enumerate() {
+            if i % 4 == 3 {
+                log.push(inserted(next));
+                next += 1;
+            }
+            log.append(run_of(next, n));
+            next += n;
+            assert_eq!(log.len(), next as usize);
+            assert_compact(&log);
+        }
+        assert_eq!(rows_of(&log), (0..next).collect::<Vec<_>>());
+        // A split anywhere (a savepoint) leaves both halves in order, and the list grows on.
+        for at in [next as usize - 1, next as usize / 2 + 3, 700, 1] {
+            let len = log.len() as u64;
+            let mut tail = log.split_off(at);
+            assert_eq!(rows_of(&log), (0..at as u64).collect::<Vec<_>>());
+            let mut popped = Vec::new();
+            while let Some(UndoOp::Inserted { row_id, .. }) = tail.pop() {
+                popped.push(row_id);
+            }
+            assert_eq!(popped, (at as u64..len).rev().collect::<Vec<_>>());
+            let from = at as u64;
+            log.append(run_of(from, 300));
+            log.push(inserted(from + 300));
+            assert_eq!(rows_of(&log), (0..=from + 300).collect::<Vec<_>>());
+            assert_compact(&log);
+        }
+    }
+
+    /// A table `t` with `count` indexes over its one column, the first unique, committed.
+    fn table_with_indexes(engine: &BtreeEngine, count: usize) -> (TableId, Vec<IndexId>) {
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        let table = engine.create_table(txn, &t_def()).unwrap();
+        let indexes = (0..count)
+            .map(|i| {
+                let def = IndexDef {
+                    name: format!("t_v{i}"),
+                    table,
+                    columns: vec!["v".to_owned()],
+                    key_exprs: Vec::new(),
+                    predicate: None,
+                    include: Vec::new(),
+                    kind: IndexKind::BTree,
+                    unique: i == 0,
+                };
+                engine.create_index(txn, &def).unwrap()
+            })
+            .collect();
+        engine.commit(txn).unwrap();
+        (table, indexes)
+    }
+
+    /// The row a key names: four big-endian bytes.
+    fn key_row(key: &[u8]) -> u32 {
+        u32::from_be_bytes(key.try_into().unwrap())
+    }
+
+    /// The rows `txn` sees in `table`, in order.
+    fn rows_in(engine: &BtreeEngine, txn: TxnId, table: TableId) -> Vec<u32> {
+        let mut scan = engine.scan(txn, table).unwrap();
+        let mut out = Vec::new();
+        while let Some((_, tuple)) = scan.try_next().unwrap() {
+            out.push(key_row(&tuple));
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The rows `txn` finds through `index`, in key order.
+    fn rows_through(engine: &BtreeEngine, txn: TxnId, index: IndexId) -> Vec<u32> {
+        let mut scan = engine
+            .index_scan(
+                txn,
+                index,
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some((_, tuple)) = scan.try_next().unwrap() {
+            out.push(key_row(&tuple));
+        }
+        out
+    }
+
+    /// Insert rows `from..to` of `table` one at a time, each with its entry in every index.
+    fn insert_one_by_one(
+        engine: &BtreeEngine,
+        txn: TxnId,
+        (table, indexes): (TableId, &[IndexId]),
+        from: u32,
+        to: u32,
+    ) {
+        for row in from..to {
+            let key = row.to_be_bytes();
+            let tid = engine.insert(txn, table, &key).unwrap();
+            for &index in indexes {
+                engine.index_insert(txn, index, &key, tid).unwrap();
+            }
+        }
+    }
+
+    /// Many single-row inserts into a table with several indexes, in one transaction, keep an
+    /// undo list whose room stays close to its entries.
+    #[test]
+    fn single_row_index_inserts_keep_the_undo_list_compact() {
+        let engine = BtreeEngine::new();
+        let (table, indexes) = table_with_indexes(&engine, 4);
+        let rows = 3_000_u32;
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        insert_one_by_one(&engine, txn, (table, &indexes), 0, rows);
+        let entries = rows as usize * (1 + indexes.len());
+        let txns = engine.txns.lock().unwrap();
+        let undo = &txns.txns[&txn.0].undo;
+        assert_eq!(undo.len(), entries);
+        assert!(
+            undo.chunks.len() <= entries.div_ceil(UNDO_CHUNK) + 1,
+            "{} chunks for {entries} entries",
+            undo.chunks.len()
+        );
+        assert_compact(undo);
+        drop(txns);
+        engine.rollback(txn).unwrap();
+        let check = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        assert!(rows_in(&engine, check, table).is_empty());
+        for &index in &indexes {
+            assert!(rows_through(&engine, check, index).is_empty());
+        }
+        engine.commit(check).unwrap();
+    }
+
+    /// A rollback to a savepoint taken between single-row inserts, batches and index runs of
+    /// every size undoes exactly the work after it, and the transaction commits the rest.
+    #[test]
+    fn a_savepoint_rollback_after_mixed_runs_restores_the_rows_before_it() {
+        let engine = BtreeEngine::new();
+        let (table, indexes) = table_with_indexes(&engine, 3);
+        let txn = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        // Rows 0..kept: one at a time, then a batch, then one at a time again.
+        let batch = |from: u32, to: u32| {
+            let tuples: Vec<Vec<u8>> = (from..to).map(|r| r.to_be_bytes().to_vec()).collect();
+            let tids = engine.insert_batch(txn, table, &tuples).unwrap();
+            for &index in &indexes {
+                let entries = tuples.iter().cloned().zip(tids.iter().copied()).collect();
+                engine.index_insert_batch(txn, index, entries).unwrap();
+            }
+        };
+        insert_one_by_one(&engine, txn, (table, &indexes), 0, 700);
+        batch(700, 1_500);
+        insert_one_by_one(&engine, txn, (table, &indexes), 1_500, 1_601);
+        let kept = 1_601;
+        engine.savepoint(txn, "s").unwrap();
+        insert_one_by_one(&engine, txn, (table, &indexes), kept, 2_000);
+        batch(2_000, 2_003);
+        batch(2_003, 3_300);
+        insert_one_by_one(&engine, txn, (table, &indexes), 3_300, 3_400);
+        assert_eq!(rows_in(&engine, txn, table).len(), 3_400);
+        engine.rollback_to(txn, "s").unwrap();
+        let before: Vec<u32> = (0..kept).collect();
+        assert_eq!(rows_in(&engine, txn, table), before);
+        for &index in &indexes {
+            assert_eq!(rows_through(&engine, txn, index), before);
+        }
+        // The savepoint is still there and the list grows on after the rollback.
+        insert_one_by_one(&engine, txn, (table, &indexes), 5_000, 5_010);
+        engine.rollback_to(txn, "s").unwrap();
+        assert_eq!(rows_in(&engine, txn, table), before);
+        insert_one_by_one(&engine, txn, (table, &indexes), kept, kept + 5);
+        engine.commit(txn).unwrap();
+        let check = engine.begin(IsolationLevel::ReadCommitted).unwrap();
+        let committed: Vec<u32> = (0..kept + 5).collect();
+        assert_eq!(rows_in(&engine, check, table), committed);
+        for &index in &indexes {
+            assert_eq!(rows_through(&engine, check, index), committed);
+        }
+        engine.commit(check).unwrap();
     }
 
     /// Live pages of a database that only ever held an empty catalog, checkpointed and reopened.
